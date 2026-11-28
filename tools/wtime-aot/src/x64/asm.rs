@@ -3791,6 +3791,9 @@ impl Asm {
     pub fn vsqrtps_xx(&mut self, d: Xmm, s: Xmm) {
         self.vex_or_evex_rr(1, 0, false, false, d, None, s, 0x51);
     }
+    pub fn vsqrtpd_yy(&mut self, dst: Xmm, src: Xmm) {
+        self.vex3_ymm_rr(1, 1, false, dst, None, src, 0x51);
+    }
     pub fn vsqrtpd_xx(&mut self, d: Xmm, s: Xmm) {
         self.vex_or_evex_rr(1, 1, false, true, d, None, s, 0x51);
     }

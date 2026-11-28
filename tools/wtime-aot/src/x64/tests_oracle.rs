@@ -7398,3 +7398,59 @@ fn oracle_wasm_threads_atomics_all_opcodes_and_traps() {
     }
     assert_oracle_matrix("x64_wasm_threads_atomics", &wasm, &calls, &[], &[]);
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_paired_f64_roots_and_word_carry() {
+    // roots(x) writes sqrt([x,-0]), sqrt([16,x]), then sqrt(sqrt([x,-0])).
+    // Each 128-bit result stays live until all three are in registers.
+    let mut roots = vec![0x20, 0];
+    push_simd_op(&mut roots, 0xfd14); // f64x2.splat
+    roots.push(0x44);
+    roots.extend_from_slice(&(-0.0f64).to_le_bytes());
+    push_simd_op(&mut roots, 0xfd22); // f64x2.replace_lane
+    roots.push(1);
+    push_simd_op(&mut roots, 0xfdef);
+    roots.extend_from_slice(&[0x21, 1, 0x44]);
+    roots.extend_from_slice(&16.0f64.to_le_bytes());
+    push_simd_op(&mut roots, 0xfd14);
+    roots.extend_from_slice(&[0x20, 0]);
+    push_simd_op(&mut roots, 0xfd22);
+    roots.push(1);
+    push_simd_op(&mut roots, 0xfdef);
+    roots.extend_from_slice(&[0x21, 2, 0x20, 1]);
+    push_simd_op(&mut roots, 0xfdef);
+    roots.extend_from_slice(&[0x21, 3]);
+    for local in 1..=3 {
+        roots.extend_from_slice(&[0x41, 0, 0x20, local]);
+        push_simd_op(&mut roots, 0xfd0b); // v128.store
+        roots.extend_from_slice(&[4, (local - 1) * 16]);
+    }
+    roots.extend_from_slice(&[0x41, 0]);
+
+    // Return the wrapped sum XOR its carry bit. The second addend varies with x.
+    let add = [
+        0x20, 0, 0x20, 0, 0x42, 13, 0x89, 0x7c, 0x22, 1, // s = x + rotl(x,13)
+        0x20, 0, 0x54, 0xad, 0x20, 1, 0x85, // u64(s < x) XOR s
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7c], &[0x7f]), (&[0x7e], &[0x7e])]),
+        func_sec(&[0, 1]),
+        section(5, &[1, 1, 1, 1]),
+        export_sec(&[("roots", 0, 0), ("add", 0, 1), ("blot:memory", 2, 0)]),
+        code_sec(&[enc_body(&[(3, 0x7b)], &roots), enc_body(&[(1, 0x7e)], &add)]),
+    ]);
+    let mut calls = vec![OracleCall {
+        export: "roots".into(),
+        arg: ArgSpec::F64(81.0f64.to_bits()),
+        ret_mode: RetMode::Exact,
+    }];
+    for x in [0, 1, -1, i64::MIN, i64::MAX, 0x1234_5678_1234_5678] {
+        calls.push(OracleCall {
+            export: "add".into(),
+            arg: ArgSpec::I64(x),
+            ret_mode: RetMode::Exact,
+        });
+    }
+    assert_oracle_matrix("paired_roots_word_carry", &wasm, &calls, &[], &[(0, 48)]);
+}

@@ -6324,6 +6324,8 @@ enum GvnKey {
     F64ReinterpretI64(Val),
     TruncSat(TruncOp, Val),
     Select(Val, Val, Val),
+    V128Splat(SimdSplatKind, Val),
+    V128ReplaceLane(SimdLaneKind, Val, Val, u8),
     V128Un(u16, Val),
     RefEq(Val, Val),
     RefTest(Val, bool, super::ir::GcHeapTarget),
@@ -6439,6 +6441,8 @@ fn canonical_gvn_key(op: Op) -> Option<GvnKey> {
         Op::F64ReinterpretI64(a) => GvnKey::F64ReinterpretI64(a),
         Op::Trunc(t, a) if !t.can_trap() => GvnKey::TruncSat(t, a),
         Op::Select { cond, a, b } => GvnKey::Select(cond, a, b),
+        Op::V128Splat { kind, val } => GvnKey::V128Splat(kind, val),
+        Op::V128ReplaceLane { kind, v, x, lane } => GvnKey::V128ReplaceLane(kind, v, x, lane),
         Op::V128Un { op, a } => GvnKey::V128Un(op, a),
         Op::RefEq(a, b) => {
             if a.0 <= b.0 {
@@ -27076,6 +27080,66 @@ fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> bool {
     }
 
     changed_any
+}
+
+/// Bring two independent f64x2.sqrt operations together before assigning registers.
+/// Only the second root and its immediately preceding lane constructors move.
+pub(super) fn schedule_paired_roots(ir: &mut IrFunc) {
+    for bb in &mut ir.blocks {
+        let insts = &mut bb.insts;
+        let mut first = 0;
+        while first < insts.len() {
+            if !matches!(insts[first].op, Op::V128Un { op: 0xfdef, .. }) {
+                first += 1;
+                continue;
+            }
+            let end = (first + 16).min(insts.len());
+            let Some(offset) = insts[first + 1..end]
+                .iter()
+                .position(|i| matches!(i.op, Op::V128Un { op: 0xfdef, .. }))
+            else {
+                first += 1;
+                continue;
+            };
+            let second = first + 1 + offset;
+            let mut start = second;
+            while start > first + 1
+                && matches!(
+                    insts[start - 1].op,
+                    Op::V128Splat { .. } | Op::V128ReplaceLane { .. }
+                )
+            {
+                start -= 1;
+            }
+            // Calls can define multiple results outside Inst::res. Cross only ordinary
+            // register operations with a single explicit SSA definition.
+            if !insts[first + 1..start].iter().all(|i| {
+                matches!(
+                    i.op,
+                    Op::V128Bin { .. }
+                        | Op::V128Un { .. }
+                        | Op::V128ExtractLane { .. }
+                        | Op::V128Splat { .. }
+                        | Op::V128ReplaceLane { .. }
+                )
+            }) {
+                first += 1;
+                continue;
+            }
+            let mut independent = true;
+            for ins in &insts[start..=second] {
+                ins.op.for_each_use(&ir.val_pool, |v| {
+                    independent &= !insts[first..start].iter().any(|p| p.res == Some(v));
+                });
+            }
+            if independent {
+                insts[first..=second].rotate_right(second + 1 - start);
+                first += second + 2 - start;
+            } else {
+                first += 1;
+            }
+        }
+    }
 }
 
 /// Fuses adjacent checked 128-bit `f64x2` `Store(V128)` pairs fed by identical single-use

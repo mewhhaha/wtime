@@ -2844,6 +2844,9 @@ fn compile_wasm_to_x64_so_inner(
                                 )?;
                                 loc_ssa = loc_ssa.saturating_add(ts.elapsed().as_nanos() as u64);
                             }
+                            if opts.opt && opts.isa.has_avx2 {
+                                opt::schedule_paired_roots(&mut ir);
+                            }
                             if opts.verify {
                                 verify_ir(&ir, &module)?;
                             }
@@ -4676,6 +4679,9 @@ fn try_compile_defs_incremental(
                             &mut scratch,
                         )?;
                         loc_ssa = loc_ssa.saturating_add(ts.elapsed().as_nanos() as u64);
+                        if opts.opt && opts.isa.has_avx2 {
+                            opt::schedule_paired_roots(&mut ir);
+                        }
                         if opts.verify {
                             verify_ir(&ir, module)?;
                         }

@@ -569,6 +569,15 @@ enum LiveFlags {
     },
 }
 
+fn paired_root_inputs(first: super::ir::Inst, second: super::ir::Inst) -> Option<(Val, Val)> {
+    match (first.op, second.op) {
+        (Op::V128Un { op: 0xfdef, a }, Op::V128Un { op: 0xfdef, a: b }) if first.res != Some(b) => {
+            Some((a, b))
+        }
+        _ => None,
+    }
+}
+
 struct Lower<'a> {
     ir: &'a IrFunc,
     alloc: &'a AllocResult,
@@ -12493,6 +12502,61 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The wrapped sum is smaller than either addend exactly when ADD sets CF.
+    fn try_fuse_add_carry(&mut self, first: super::ir::Inst, second: super::ir::Inst) -> bool {
+        let (Op::I64Bin(IntBinOp::Add, a, b), Op::I64Cmp(op, lhs, rhs)) = (first.op, second.op)
+        else {
+            return false;
+        };
+        let sum = first.res.unwrap();
+        let (wrapped, addend) = match op {
+            CmpOp::LtU => (lhs, rhs),
+            CmpOp::GtU => (rhs, lhs),
+            _ => return false,
+        };
+        if wrapped != sum || (addend != a && addend != b) {
+            return false;
+        }
+        let (Loc::Gp(left), Loc::Gp(right), Loc::Gp(dst)) =
+            (self.loc(a), self.loc(b), self.loc(sum))
+        else {
+            return false;
+        };
+        if dst == right {
+            self.asm.add_rr(true, dst, left);
+        } else {
+            self.asm.mov_rr(true, dst, left);
+            self.asm.add_rr(true, dst, right);
+        }
+        let carry = second.res.unwrap();
+        let reg = self.gp_write_reg(carry);
+        self.asm.setcc(Cond::B, reg);
+        self.asm.movzx_rr8(reg, reg);
+        self.spill_cache.clear();
+        self.gp_commit(carry, reg);
+        self.live_flags = None;
+        true
+    }
+
+    /// Evaluate both independent halves before writing either result. Xmm14 and
+    /// Xmm15 are reserved, including when both inputs live in high EVEX registers.
+    fn try_fuse_sqrt_pair(&mut self, first: super::ir::Inst, second: super::ir::Inst) -> bool {
+        let Some((a, b)) = paired_root_inputs(first, second) else {
+            return false;
+        };
+        if !self.isa.has_avx2 {
+            return false;
+        }
+        let lo = self.fp_read_low16(a, SCRATCH_FP1);
+        let hi = self.fp_read_low16(b, SCRATCH_FP2);
+        self.asm.vinsertf128_yyx(SCRATCH_FP1, lo, hi, 1);
+        self.asm.vsqrtpd_yy(SCRATCH_FP1, SCRATCH_FP1);
+        self.asm.vextracti128_xy(SCRATCH_FP2, SCRATCH_FP1, 1);
+        self.fp_commit(first.res.unwrap(), SCRATCH_FP1);
+        self.fp_commit(second.res.unwrap(), SCRATCH_FP2);
+        true
+    }
+
     /// Fuses adjacent `(I64Bin(Mul, a, b), I64Bin(MulHiU|MulHiS, a, b))` (in either order,
     /// matching commutative operand pairs) into a single x86-64 `mul r10` / `imul r10` writing
     /// both `lo` (`RAX`) and `hi` (`RDX`).
@@ -13016,12 +13080,15 @@ pub fn lower_ir_to_x64_with_budget(
     asm.use_vex = isa.has_avx2;
     asm.guard_legacy_sse_vzeroupper = isa.has_avx2
         && ir.blocks.iter().any(|bb| {
-            bb.insts.iter().any(|ins| {
-                matches!(
-                    ins.op,
-                    Op::SlpWideChain { .. } | Op::SimdOuterLoop { .. } | Op::F64x4BinMem { .. }
-                )
-            })
+            bb.insts
+                .windows(2)
+                .any(|pair| paired_root_inputs(pair[0], pair[1]).is_some())
+                || bb.insts.iter().any(|ins| {
+                    matches!(
+                        ins.op,
+                        Op::SlpWideChain { .. } | Op::SimdOuterLoop { .. } | Op::F64x4BinMem { .. }
+                    )
+                })
         });
     let bb_labels: Vec<Label> = (0..ir.blocks.len()).map(|_| asm.new_label()).collect();
 
@@ -13255,7 +13322,10 @@ pub fn lower_ir_to_x64_with_budget(
             let inst = bb.insts[ii];
             if ii + 1 < bb.insts.len() {
                 l.spill_cache.populate_scratch = [false, false];
-                if l.try_fuse_mul_wide(inst, bb.insts[ii + 1]) {
+                if l.try_fuse_mul_wide(inst, bb.insts[ii + 1])
+                    || l.try_fuse_add_carry(inst, bb.insts[ii + 1])
+                    || l.try_fuse_sqrt_pair(inst, bb.insts[ii + 1])
+                {
                     ii += 2;
                     if (ii & 255) == 0 {
                         if let Some(b) = budget {
