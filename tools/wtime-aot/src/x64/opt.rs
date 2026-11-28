@@ -27083,7 +27083,7 @@ fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> bool {
 }
 
 /// Bring two independent f64x2.sqrt operations together before assigning registers.
-/// Only the second root and its immediately preceding lane constructors move.
+/// Only the second root and its immediately preceding pure lane inputs move.
 pub(super) fn schedule_paired_roots(ir: &mut IrFunc) {
     for bb in &mut ir.blocks {
         let insts = &mut bb.insts;
@@ -27106,7 +27106,12 @@ pub(super) fn schedule_paired_roots(ir: &mut IrFunc) {
             while start > first + 1
                 && matches!(
                     insts[start - 1].op,
-                    Op::V128Splat { .. } | Op::V128ReplaceLane { .. }
+                    Op::ConstF64(_)
+                        | Op::ConstV128(_)
+                        | Op::F64Bin(..)
+                        | Op::F64Un(..)
+                        | Op::V128Splat { .. }
+                        | Op::V128ReplaceLane { .. }
                 )
             {
                 start -= 1;

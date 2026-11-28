@@ -7453,4 +7453,27 @@ fn oracle_paired_f64_roots_and_word_carry() {
         });
     }
     assert_oracle_matrix("paired_roots_word_carry", &wasm, &calls, &[], &[(0, 48)]);
+
+    // Check code generation as well as parity: identical answers can also come
+    // from silently taking the 128-bit fallback on a capable target.
+    for has_avx2 in [false, true] {
+        let opts = X64CompileOptions {
+            isa: TargetIsa {
+                has_avx2,
+                ..Default::default()
+            },
+            opt: true,
+            verify: true,
+            ..Default::default()
+        };
+        let image = compile_wasm_to_x64_so(&wasm, &opts).unwrap();
+        let wide_root = image.windows(5).any(|w| {
+            w[0] == 0xc4
+                && w[1] & 0x1f == 1
+                && w[2] & 0x7f == 0x7d
+                && w[3] == 0x51
+                && w[4] & 0xc0 == 0xc0
+        });
+        assert_eq!(wide_root, has_avx2, "VEX.256.66.0F 51 /r (vsqrtpd)");
+    }
 }
