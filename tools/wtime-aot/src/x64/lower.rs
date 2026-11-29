@@ -2176,7 +2176,7 @@ impl<'a> Lower<'a> {
     ///
     /// Fast path (Young target `obj >= nursery_base`): 3 instructions, zero memory writes.
     /// Slow path (Old target `< nursery_base` receiving a Young/extern ref): marks 512-byte card
-    /// `card_table[(obj - arena_base) >> 9] = 1` using only `SCRATCH_GP1` + `[R15 + OFF_SCRATCH_TMP]`.
+    /// `card_table[(obj - arena_base) >> 9] = 1` through a leaf helper. Only `SCRATCH_GP1` is clobbered.
     fn emit_store_gc_write_barrier(&mut self, obj_reg: Gp, val_reg: Option<Gp>, check_null: bool) {
         if !self.layout.is_store {
             return;
@@ -2202,27 +2202,9 @@ impl<'a> Lower<'a> {
                 .cmp_rm(true, vr, Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_TO_CAP));
             self.asm.jcc(Cond::B, lbl_done);
         }
-        // Rare Old -> Young store: compute card index `(obj_reg - arena_base) >> 9` into SCRATCH_GP1.
-        self.asm.mov_rm(
-            true,
-            SCRATCH_GP1,
-            Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_FROM_BASE),
-        );
-        self.asm.neg(true, SCRATCH_GP1);
-        self.asm.add_rr(true, SCRATCH_GP1, obj_reg);
-        self.asm.shr_imm(true, SCRATCH_GP1, 9);
+        self.asm.mov_rr(true, SCRATCH_GP1, obj_reg);
         self.asm
-            .mov_mr(true, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP), SCRATCH_GP1);
-        self.asm
-            .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
-        self.asm.mov_rm(
-            true,
-            SCRATCH_GP1,
-            Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_TO_BASE),
-        );
-        self.asm
-            .add_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
-        self.asm.mov_mi8(Mem::base(SCRATCH_GP1), 1);
+            .call_reloc(RelocTarget::Helper(super::store_rt::HELPER_MARK_CARD));
         self.asm.bind(lbl_done);
     }
 

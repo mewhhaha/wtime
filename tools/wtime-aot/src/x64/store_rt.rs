@@ -1311,6 +1311,34 @@ fn emit_ud2_stub() -> Asm {
     a
 }
 
+// Slot 22 is private to the generated module. The Blot target uses its own
+// implementation for global reflection; Store has no such entry point.
+pub(super) const HELPER_MARK_CARD: u32 = super::HELPER_READ_GLOBAL;
+
+/// R11 holds the old object's header. Preserve even R10, which can still
+/// contain an operand of a bulk operation. No calls, allocation or safepoint.
+fn emit_mark_card() -> Asm {
+    let mut a = Asm::with_capacity(48);
+    let saved_r10 = Mem::base_disp(Gp::R15, super::OFF_SCRATCH_TMP);
+    a.mov_mr(true, saved_r10, Gp::R10);
+    a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+    a.sub_rm(
+        true,
+        Gp::R11,
+        Mem::base_disp(Gp::R10, gc_rt::GC_OFF_FROM_BASE),
+    );
+    a.shr_imm(true, Gp::R11, 9); // One card per 512 bytes of Old Space.
+    a.mov_rm(
+        true,
+        Gp::R10,
+        Mem::base_disp(Gp::R10, gc_rt::GC_OFF_TO_BASE),
+    );
+    a.mov_mi8(Mem::indexed(Gp::R10, Gp::R11, 1, 0), 1);
+    a.mov_rm(true, Gp::R10, saved_r10);
+    a.ret();
+    a
+}
+
 /// Emits all `NUM_HELPERS` runtime helpers for `X64Target::StoreCdylib`.
 pub fn emit_store_helpers(
     module: &X64Module,
@@ -1358,8 +1386,12 @@ pub fn emit_store_helpers(
     // 21: HELPER_INITIALIZE -> `wt_store_init_instance(ctx: *mut u8) -> u32`
     debug_assert_eq!(helpers.len(), HELPER_INITIALIZE as usize);
     helpers.push(emit_store_init_instance(module, layout, ro, tables)?);
-    // 22: HELPER_READ_GLOBAL (unused)
-    helpers.push(emit_ud2_stub());
+    debug_assert_eq!(helpers.len(), HELPER_MARK_CARD as usize);
+    helpers.push(if module.uses_gc {
+        emit_mark_card()
+    } else {
+        emit_ud2_stub()
+    });
     // 23: HELPER_GOOSE_FMT_FLOAT (unused)
     helpers.push(emit_ud2_stub());
     // 24: HELPER_EXTRA_MEM_GROW
