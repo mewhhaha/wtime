@@ -251,6 +251,9 @@ pub fn compute_abi_hash(
     ]);
     if layout.is_store {
         hash_u32(&mut h, super::store_rt::STORE_ABI_VERSION);
+        if !module.imports.is_empty() {
+            h.update(b"store-import-trampolines\0");
+        }
     }
     hash_u32(&mut h, module.imports.len() as u32);
     hash_u32(&mut h, n_defs as u32);

@@ -2049,6 +2049,10 @@ fn compile_wasm_to_x64_so_inner(
             }
         }
         X64Target::StoreCdylib => {
+            import_asms.reserve(n_imports);
+            for index in 0..n_imports {
+                import_asms.push(store_rt::emit_store_import_trampoline(index as u32));
+            }
             let sro = store_ro_info.as_ref().unwrap();
             store_host_tramp_asms.reserve(sro.host_tramp_sigs.len());
             for (ps, rs) in &sro.host_tramp_sigs {

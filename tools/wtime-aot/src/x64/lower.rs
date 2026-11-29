@@ -2742,6 +2742,11 @@ impl<'a> Lower<'a> {
     }
 
     fn emit_store_call_import(&mut self, f: u32, tail: bool) {
+        if !tail {
+            self.emit_store_save_ctx();
+            self.asm.call_reloc(RelocTarget::Func(f));
+            return;
+        }
         self.asm.mov_rm(
             true,
             SCRATCH_GP2,
