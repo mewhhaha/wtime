@@ -925,13 +925,56 @@ impl<'a> LowerA64<'a> {
         }
     }
 
-    /// Saves caller's `CTX_REG` (`X28`) and calls imported function `f` via `StoreFuncRef*`,
-    /// swapping `X28/X27/X26` while preserving all Wasm argument registers (`X0..X7, V0..V7`).
-    fn emit_store_call_import(&mut self, f: u32) {
+    fn emit_store_call_import(&mut self, f: u32, local_tail_stack: Option<i32>) {
+        emit_load_off(
+            &mut self.asm,
+            Ty::I64,
+            Some(SGP2),
+            None,
+            CTX_REG,
+            OFF_STORE_FUNC_REFS,
+            SGP3,
+        );
+        emit_load_off(
+            &mut self.asm,
+            Ty::I64,
+            Some(SGP2),
+            None,
+            SGP2,
+            (f as i32) * 8,
+            SGP3,
+        );
+        self.emit_store_funcref_call(local_tail_stack);
+    }
+
+    /// Dispatch the resolved StoreFuncRef in SGP2, preserving Wasm argument registers.
+    fn emit_store_funcref_call(&mut self, local_tail_stack: Option<i32>) {
+        if let Some(stack_bytes) = local_tail_stack {
+            let foreign = self.asm.new_label();
+            self.asm.ldr_uimm(true, SGP1, SGP2, 8);
+            self.asm.cmp_r(true, SGP1, CTX_REG);
+            self.asm.b_cond(Cond::Ne, foreign);
+            for off in (0..stack_bytes).step_by(8) {
+                emit_load_off(&mut self.asm, Ty::I64, Some(SGP1), None, Reg::SP, off, SGP3);
+                emit_store_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    Reg::SP,
+                    self.alloc.frame_size + off,
+                    SGP3,
+                );
+            }
+            self.asm.ldr_uimm(true, SGP1, SGP2, 0);
+            self.emit_epilogue_teardown();
+            self.asm.br(SGP1);
+            self.asm.bind(foreign);
+        }
         let slot = self
             .alloc
             .store_saved_ctx_off
-            .expect("store_saved_ctx_off missing");
+            .expect("Store call context slot");
         emit_store_off(
             &mut self.asm,
             Ty::I64,
@@ -941,31 +984,13 @@ impl<'a> LowerA64<'a> {
             slot,
             SGP3,
         );
-        emit_load_off(
-            &mut self.asm,
-            Ty::I64,
-            Some(SGP1),
-            None,
-            CTX_REG,
-            OFF_STORE_FUNC_REFS,
-            SGP3,
-        );
-        emit_load_off(
-            &mut self.asm,
-            Ty::I64,
-            Some(SGP1),
-            None,
-            SGP1,
-            (f as i32) * 8,
-            SGP3,
-        );
-        self.asm.ldr_uimm(true, CTX_REG, SGP1, 8);
+        self.asm.ldr_uimm(true, SGP1, SGP2, 0);
+        self.asm.ldr_uimm(true, CTX_REG, SGP2, 8);
         self.asm
             .ldr_uimm(true, MEM_BASE_REG, CTX_REG, OFF_MEM_BASE as u32);
         self.asm
             .ldr_uimm(true, SGP2, CTX_REG, OFF_MEM_RESERVE_BYTES as u32);
         self.asm.ldr_uimm(true, MEM_LEN_REG, SGP2, 8);
-        self.asm.ldr_uimm(true, SGP1, SGP1, 0);
         self.asm.blr(SGP1);
     }
 
@@ -2600,16 +2625,17 @@ impl<'a> LowerA64<'a> {
     /// `table64`) or typed `call_ref` for `ci_id`.
     /// On `is_tail_jump`, leaves resolved target PC in `SGP1` (`X16`); otherwise emits `blr SGP1`.
     /// Returns `false` if a statically empty table branched unconditionally to `TRAP_INDIRECT_CALL`.
-    fn emit_ci_dispatch(&mut self, ci_id: u32, is_tail_jump: bool) -> bool {
+    fn emit_ci_dispatch(
+        &mut self,
+        ci_id: u32,
+        is_tail_jump: bool,
+        local_tail_stack: Option<i32>,
+    ) -> bool {
         let ci = self.layout.ci_tables[ci_id as usize];
         let toob = self.trap_table_oob_lbl();
         let bad = self.trap_ci_lbl();
         if self.layout.is_store {
             debug_assert!(!is_tail_jump, "StoreCdylib indirect calls never tail-jump");
-            let slot = self
-                .alloc
-                .store_saved_ctx_off
-                .expect("store_saved_ctx_off missing");
             if ci.is_call_ref {
                 emit_load_off(
                     &mut self.asm,
@@ -2622,23 +2648,7 @@ impl<'a> LowerA64<'a> {
                 );
                 self.asm.cbz(true, SGP2, bad);
                 self.emit_speculation_barrier();
-                emit_store_off(
-                    &mut self.asm,
-                    Ty::I64,
-                    Some(CTX_REG),
-                    None,
-                    Reg::SP,
-                    slot,
-                    SGP3,
-                );
-                self.asm.ldr_uimm(true, SGP1, SGP2, 0);
-                self.asm.ldr_uimm(true, CTX_REG, SGP2, 8);
-                self.asm
-                    .ldr_uimm(true, MEM_BASE_REG, CTX_REG, OFF_MEM_BASE as u32);
-                self.asm
-                    .ldr_uimm(true, SGP2, CTX_REG, OFF_MEM_RESERVE_BYTES as u32);
-                self.asm.ldr_uimm(true, MEM_LEN_REG, SGP2, 8);
-                self.asm.blr(SGP1);
+                self.emit_store_funcref_call(local_tail_stack);
                 return true;
             }
             // `call_indirect` through `OFF_STORE_TABLE_DESCS[table_idx]` using ONLY SGP1/SGP2/SGP3!
@@ -2787,23 +2797,7 @@ impl<'a> LowerA64<'a> {
                 self.asm.b_cond(Cond::Ne, bad);
             }
             self.emit_speculation_barrier();
-            emit_store_off(
-                &mut self.asm,
-                Ty::I64,
-                Some(CTX_REG),
-                None,
-                Reg::SP,
-                slot,
-                SGP3,
-            );
-            self.asm.ldr_uimm(true, SGP1, SGP2, 0);
-            self.asm.ldr_uimm(true, CTX_REG, SGP2, 8);
-            self.asm
-                .ldr_uimm(true, MEM_BASE_REG, CTX_REG, OFF_MEM_BASE as u32);
-            self.asm
-                .ldr_uimm(true, SGP2, CTX_REG, OFF_MEM_RESERVE_BYTES as u32);
-            self.asm.ldr_uimm(true, MEM_LEN_REG, SGP2, 8);
-            self.asm.blr(SGP1);
+            self.emit_store_funcref_call(local_tail_stack);
             return true;
         }
         if ci.is_call_ref {
@@ -2960,13 +2954,13 @@ impl<'a> LowerA64<'a> {
         let mut need_store_restore = false;
         if let Some(f) = direct_func {
             if self.layout.is_store && (f as usize) < self.module.imports.len() {
-                self.emit_store_call_import(f);
+                self.emit_store_call_import(f, None);
                 need_store_restore = true;
             } else {
                 self.asm.bl_reloc(A64RelocTarget::Func(f));
             }
         } else if let Some((ci_id, _)) = ci_idx {
-            if !self.emit_ci_dispatch(ci_id, false) {
+            if !self.emit_ci_dispatch(ci_id, false, None) {
                 return Ok(());
             }
             need_store_restore = self.layout.is_store;
@@ -3052,13 +3046,13 @@ impl<'a> LowerA64<'a> {
         let mut need_store_restore = false;
         if let Some(f) = direct_func {
             if self.layout.is_store && (f as usize) < self.module.imports.len() {
-                self.emit_store_call_import(f);
+                self.emit_store_call_import(f, None);
                 need_store_restore = true;
             } else {
                 self.asm.bl_reloc(A64RelocTarget::Func(f));
             }
         } else if let Some((ci_id, _)) = ci_idx {
-            if !self.emit_ci_dispatch(ci_id, false) {
+            if !self.emit_ci_dispatch(ci_id, false, None) {
                 return Ok(());
             }
             need_store_restore = self.layout.is_store;
@@ -3148,7 +3142,7 @@ impl<'a> LowerA64<'a> {
                 emit_parallel_moves(&mut self.asm, &moves);
             }
             if let Some((ci_id, _)) = ci_idx
-                && !self.emit_ci_dispatch(ci_id, true)
+                && !self.emit_ci_dispatch(ci_id, true, None)
             {
                 return Ok(());
             }
@@ -3175,6 +3169,8 @@ impl<'a> LowerA64<'a> {
 
         // Growing-arity or cross-module StoreCdylib fallback: emit normal `bl`/`blr`
         // forwarding caller's overflow return buffer pointer, then jump to epilogue.
+        let local_tail_stack =
+            (arg_layout.stack_bytes <= self_param_stack).then_some(arg_layout.stack_bytes);
         if !arg_vals.is_empty() {
             let mut moves = Vec::with_capacity(arg_vals.len());
             for ((&av, &ty), slot) in arg_vals.iter().zip(&arg_tys).zip(arg_layout.slots) {
@@ -3202,13 +3198,13 @@ impl<'a> LowerA64<'a> {
         let mut need_store_restore = false;
         if let Some(f) = direct_func {
             if self.layout.is_store && (f as usize) < self.module.imports.len() {
-                self.emit_store_call_import(f);
+                self.emit_store_call_import(f, local_tail_stack);
                 need_store_restore = true;
             } else {
                 self.asm.bl_reloc(A64RelocTarget::Func(f));
             }
         } else if let Some((ci_id, _)) = ci_idx {
-            if !self.emit_ci_dispatch(ci_id, false) {
+            if !self.emit_ci_dispatch(ci_id, false, local_tail_stack) {
                 return Ok(());
             }
             need_store_restore = self.layout.is_store;

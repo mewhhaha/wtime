@@ -33,6 +33,40 @@ fn default_engine() -> Engine {
 }
 
 #[test]
+fn local_indirect_tail_calls_reuse_frames_and_stack_arguments() {
+    let engine = default_engine();
+    let wasm = parse_wat(
+        r#"(module
+          (type $sig (func (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+          (table 1 funcref)
+          (elem (i32.const 0) func $via_ref)
+          (elem declare func $via_table)
+          (func $via_ref (type $sig)
+            (if (i32.eqz (local.get 0)) (then (return (local.get 8))))
+            (return_call_ref $sig (i32.sub (local.get 0) (i32.const 1))
+              (local.get 1) (local.get 2) (local.get 3) (local.get 4)
+              (local.get 5) (local.get 6) (local.get 7)
+              (i32.add (local.get 8) (i32.const 1)) (ref.func $via_table)))
+          (func $via_table (type $sig)
+            (if (i32.eqz (local.get 0)) (then (return (local.get 8))))
+            (return_call_indirect (type $sig) (i32.sub (local.get 0) (i32.const 1))
+              (local.get 1) (local.get 2) (local.get 3) (local.get 4)
+              (local.get 5) (local.get 6) (local.get 7)
+              (i32.add (local.get 8) (i32.const 1)) (i32.const 0)))
+          (func (export "run") (param i32) (result i32)
+            (call $via_ref (local.get 0) (i32.const 1) (i32.const 2) (i32.const 3)
+              (i32.const 4) (i32.const 5) (i32.const 6) (i32.const 7) (i32.const 8))))"#,
+    );
+    let module = Module::new(&engine, &wasm).unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let run = instance
+        .get_typed_func::<i32, i32>(&mut store, "run")
+        .unwrap();
+    assert_eq!(run.call(&mut store, 100_000).unwrap(), 100_008);
+}
+
+#[test]
 fn multi_module_r_and_p_linking_globals_tables_memory_and_multivalue() {
     let engine = default_engine();
 
