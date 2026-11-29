@@ -131,9 +131,14 @@ its canonical name.
   ABI 8 boundaries so external trap codes `1..=22` remain unchanged, and
   `throw_ref(null)` traps with `TRAP_INDIRECT_CALL (4)` matching
   `TrapCode::NullReference`), `tail_call` (`return_call` / `return_call_indirect`
-  / `return_call_ref` with O(1)-stack frame reuse whenever
-  `callee_arg_stack <= caller_param_stack`, and overflow return-buffer pointer
-  forwarding), all 236 fixed-width 128-bit Wasm SIMD opcodes (`0xfd00..=0xfdff`),
+  / `return_call_ref` with overflow return-buffer forwarding). Standalone
+  targets reuse the caller frame when `callee_arg_stack <= caller_param_stack`.
+  On x86-64 and AArch64, Store ABI 3 also reuses it across instances and
+  growing signatures. The caller places overflow tail arguments in a
+  Store-owned buffer. The callee consumes them before its first call or GC
+  safepoint. Suspended ordinary callers recover their instance context when
+  control returns. Regenerate ABI 2 Store native images from their Wasm.
+  The backends also support all 236 fixed-width 128-bit Wasm SIMD opcodes (`0xfd00..=0xfdff`),
   and all 20 `relaxed_simd` opcodes (`0xfd 0x100..=0xfd 0x113`, bit-exact with
   `wtime-runtime`) — mirrored with multi-core parallel compilation (`--jobs`),
   constant rematerialization, 2-pass hot-fallthrough trace layout, vote-counted
