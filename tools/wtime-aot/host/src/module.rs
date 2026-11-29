@@ -370,12 +370,12 @@ impl Module {
             use sha2::{Digest, Sha256};
             let mut h = Sha256::new();
             h.update(b"WTMODFP1");
-            h.update(&STORE_ABI_VERSION.to_le_bytes());
+            h.update(STORE_ABI_VERSION.to_le_bytes());
             let arch = std::env::consts::ARCH.as_bytes();
-            h.update(&(arch.len() as u32).to_le_bytes());
+            h.update((arch.len() as u32).to_le_bytes());
             h.update(arch);
             let code_len = so.desc.code_end.saturating_sub(so.desc.code_start);
-            h.update(&(code_len as u64).to_le_bytes());
+            h.update((code_len as u64).to_le_bytes());
             if so.desc.code_start != 0 && code_len > 0 {
                 // SAFETY: `code_start..code_end` is the immutable RX `.text` segment of `so`.
                 let text = unsafe {
@@ -391,7 +391,7 @@ impl Module {
                     h.update(&text[text.len() - SAMPLE..]);
                 }
             }
-            h.update(&(meta_slice.len() as u64).to_le_bytes());
+            h.update((meta_slice.len() as u64).to_le_bytes());
             h.update(meta_slice);
             h.finalize().into()
         };
