@@ -686,7 +686,9 @@ extern "C" fn store_mem_grow_cb(
         let target = mem_desc as usize;
         for sm in &store.shared_memories {
             if (sm.desc.as_ref() as *const StoreMemDesc as usize) == target {
-                return sm.grow(delta_pages).unwrap_or(u64::MAX);
+                return sm
+                    .grow_with_limit(delta_pages, store.memory_limit_bytes)
+                    .unwrap_or(u64::MAX);
             }
         }
         return u64::MAX;

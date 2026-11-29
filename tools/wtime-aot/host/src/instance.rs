@@ -48,7 +48,12 @@ pub struct Memory {
 impl Memory {
     pub fn new(mut store: impl AsContextMut, ty: MemoryType) -> Result<Self> {
         let inner = store.as_store_inner_mut();
-        let data = PrivateMemoryData::new(ty, inner.memory_limit_bytes, inner.interrupt.clone())?;
+        let data = PrivateMemoryData::new(
+            ty,
+            inner.memory_limit_bytes,
+            inner.interrupt.clone(),
+            inner.engine.config().wasm_memory_views,
+        )?;
         let index = inner.memories.len();
         inner.memories.push(data);
         Ok(Self {
@@ -109,6 +114,26 @@ impl Memory {
             "Memory belongs to another Store"
         );
         ctx.inner.memories[self.index].data_mut()
+    }
+
+    /// Retain a fixed native view of the current pages. Successful growth
+    /// detaches this view and leaves newly requested views live.
+    ///
+    /// # Safety
+    /// For the lifetime of this capability and every clone or derived mapping,
+    /// serialize JS, Wasm and host access with the originating Store. Do not
+    /// write via an alias while a `Memory::data` borrow exists, or read or write
+    /// while a `Memory::data_mut` borrow exists. Never publish the capability to
+    /// another JS agent or to a runtime that could execute concurrently.
+    pub unsafe fn private_buffer_view(
+        &self,
+        mut store: impl AsContextMut,
+    ) -> Result<crate::PrivateMemoryView> {
+        let inner = store.as_store_inner_mut();
+        if inner.id != self.store_id {
+            return Err(crate::Error::msg("Memory belongs to another Store"));
+        }
+        inner.memories[self.index].fixed_view()
     }
 
     pub fn data_ptr(&self, store: impl AsContext) -> *mut u8 {
@@ -814,8 +839,56 @@ pub struct Instance {
 
 impl Instance {
     /// Instantiates `module` inside `store` with positional `imports` matching `module.imports()`.
-    pub fn new(mut store: impl AsContextMut, module: &Module, imports: &[Extern]) -> Result<Self> {
+    pub fn new(store: impl AsContextMut, module: &Module, imports: &[Extern]) -> Result<Self> {
+        Self::instantiate(store, module, imports, false)
+    }
+
+    /// Reconstructs an instance for a StoreSnapshot, without replaying its start function.
+    /// Normal global, element and data segment initialization still runs, establishing a
+    /// valid instance before the embedder calls `Store::restore_snapshot`.
+    pub fn new_for_snapshot_restore(
+        store: impl AsContextMut,
+        module: &Module,
+        imports: &[Extern],
+    ) -> Result<Self> {
+        if module.inner.meta.start_func.is_some()
+            && (module.inner.so.desc.flags & wtime_aot::x64::store_rt::STORE_FLAG_SKIP_START) == 0
+        {
+            return Err(Error::msg(
+                "precompiled module must be rebuilt to skip its start function",
+            ));
+        }
+        Self::instantiate(store, module, imports, true)
+    }
+
+    fn instantiate(
+        mut store: impl AsContextMut,
+        module: &Module,
+        imports: &[Extern],
+        skip_start: bool,
+    ) -> Result<Self> {
         let inner = store.as_store_inner_mut();
+        let instances = inner.instances.len();
+        let memories = inner.memories.len();
+        let shared = inner.shared_memories.len();
+        let tables = inner.tables.len();
+        let result = Self::instantiate_inner(inner, module, imports, skip_start);
+        // A trap from guest initialization can leave effects visible in imports.
+        // Earlier allocation or link failures have published no guest instance.
+        if result.is_err() && inner.instances.len() == instances {
+            inner.memories.truncate(memories);
+            inner.shared_memories.truncate(shared);
+            inner.tables.truncate(tables);
+        }
+        result
+    }
+
+    fn instantiate_inner(
+        inner: &mut StoreInner,
+        module: &Module,
+        imports: &[Extern],
+        skip_start: bool,
+    ) -> Result<Self> {
         if !Engine::same(&inner.engine, module.engine()) {
             return Err(Error::msg("Instance::new module belongs to another Engine"));
         }
@@ -888,7 +961,11 @@ impl Instance {
                     }
                     let (_, _, min_p, _, dmax, is64, shared) = &meta.imported_mems[idx];
                     let expected = MemoryType::from_raw(*min_p, *dmax, *is64, *shared);
-                    if !inner.memories[m.index].ty.matches(&expected) {
+                    let actual = &inner.memories[m.index];
+                    if !actual
+                        .ty
+                        .matches_with_size(&expected, actual.data().len() as u64 / WASM_PAGE_BYTES)
+                    {
                         return Err(Error::msg(format!(
                             "incompatible memory import `{}`::`{}`",
                             meta.imported_mems[idx].0, meta.imported_mems[idx].1
@@ -899,7 +976,12 @@ impl Instance {
                 (2, Extern::SharedMemory(sm)) => {
                     let (_, _, min_p, _, dmax, is64, shared) = &meta.imported_mems[idx];
                     let expected = MemoryType::from_raw(*min_p, *dmax, *is64, *shared);
-                    if !sm.inner.ty.matches(&expected) {
+                    if sm.data_size() > inner.memory_limit_bytes {
+                        return Err(Error::msg(
+                            "imported shared memory exceeds Store memory limit",
+                        ));
+                    }
+                    if !sm.inner.ty.matches_with_size(&expected, sm.size()) {
                         return Err(Error::msg(format!(
                             "incompatible shared memory import `{}`::`{}`",
                             meta.imported_mems[idx].0, meta.imported_mems[idx].1
@@ -944,27 +1026,6 @@ impl Instance {
         );
         let ctx_ptr = ctx_buf.as_mut_ptr();
 
-        // 3. Allocate optional passive GC element buffer (`OFF_STORE_ELEM_BUF_PTR`).
-        let (elem_buf, elem_buf_bytes) = if meta.gc_elem_buf_bytes > 0 {
-            let sz = meta.gc_elem_buf_bytes as usize;
-            let p = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    sz,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
-            };
-            if p == libc::MAP_FAILED {
-                return Err(Error::msg("failed to allocate passive GC elem buffer"));
-            }
-            (p.cast::<u8>(), sz)
-        } else {
-            (std::ptr::null_mut(), 0usize)
-        };
-
         // 4. Create defined memories & assemble `mem_desc_ptrs` (`0..total_mems`).
         let mut mem_handles: Vec<MemRef> =
             Vec::with_capacity(meta.imported_mems.len() + meta.defined_mems.len());
@@ -984,14 +1045,23 @@ impl Instance {
         for &(_mi, min_p, _eff_max, dmax, is64, shared) in &meta.defined_mems {
             let ty = MemoryType::from_raw(min_p, dmax, is64, shared);
             if shared {
+                if min_p > (inner.memory_limit_bytes as u64) / WASM_PAGE_BYTES {
+                    return Err(Error::msg(
+                        "initial shared memory exceeds Store memory limit",
+                    ));
+                }
                 let sm = SharedMemory::new(&inner.engine, ty)?;
                 let desc_ptr = sm.inner.desc.as_ref() as *const StoreMemDesc as *mut StoreMemDesc;
                 inner.shared_memories.push(Arc::clone(&sm.inner));
                 mem_handles.push(MemRef::Shared(sm));
                 mem_desc_ptrs.push(desc_ptr);
             } else {
-                let data =
-                    PrivateMemoryData::new(ty, inner.memory_limit_bytes, inner.interrupt.clone())?;
+                let data = PrivateMemoryData::new(
+                    ty,
+                    inner.memory_limit_bytes,
+                    inner.interrupt.clone(),
+                    inner.engine.config().wasm_memory_views,
+                )?;
                 let idx = inner.memories.len();
                 inner.memories.push(data);
                 let desc_ptr = inner.memories[idx].desc.as_mut() as *mut StoreMemDesc;
@@ -1030,6 +1100,27 @@ impl Instance {
             table_desc_ptrs.push(inner.tables[idx].desc.as_mut() as *mut StoreTableDesc);
         }
         let table_desc_ptrs = table_desc_ptrs.into_boxed_slice();
+
+        // Allocate the passive GC element buffer after fallible memory/table allocation.
+        let (elem_buf, elem_buf_bytes) = if meta.gc_elem_buf_bytes > 0 {
+            let sz = meta.gc_elem_buf_bytes as usize;
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    sz,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(Error::msg("failed to allocate passive GC elem buffer"));
+            }
+            (p.cast::<u8>(), sz)
+        } else {
+            (std::ptr::null_mut(), 0usize)
+        };
 
         // 6. Create defined tags & assemble `tag_ids` (`0..total_tags`).
         let mut tag_indices: Vec<usize> =
@@ -1152,6 +1243,9 @@ impl Instance {
                 .offset(OFF_STORE_TABLE_DESCS as isize)
                 .cast::<*const *mut StoreTableDesc>()) = table_desc_ptrs.as_ptr();
             *(ctx_ptr.offset(OFF_STORE_INSTANCE_ID as isize).cast::<u64>()) = inst_id as u64;
+            *(ctx_ptr
+                .offset(wtime_aot::x64::OFF_STORE_SKIP_START as isize)
+                .cast::<u32>()) = u32::from(skip_start);
             *(ctx_ptr
                 .offset(wtime_aot::x64::OFF_STORE_INTERRUPT_WORD as isize)
                 .cast::<*const u32>()) = inner.interrupt.poll_word();

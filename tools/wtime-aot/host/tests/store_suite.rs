@@ -657,6 +657,111 @@ fn cross_module_exceptions_wasm_and_host_thrown() {
     assert_eq!(payload_box.field(&mut store, 0).unwrap().unwrap_i32(), 90);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn shared_page_views_alias_only_the_reserved_pages_and_restore_the_arena() {
+    use std::sync::atomic::AtomicU8;
+    const PAGE: usize = 65536;
+    let engine = default_engine();
+    let guest = SharedMemory::new(&engine, MemoryType::shared(1, 2)).unwrap();
+    let arena = SharedMemory::new(&engine, MemoryType::shared(4, 4)).unwrap();
+    let cell = |m: &SharedMemory, offset: usize, value: u8| {
+        // All accesses here are atomic and the fixed mapping outlives each operation.
+        unsafe { AtomicU8::from_ptr(m.data()[offset].get()) }.swap(value, Ordering::SeqCst)
+    };
+    cell(&arena, PAGE - 1, 9);
+    cell(&arena, PAGE, 23);
+    cell(&arena, 2 * PAGE, 17);
+    cell(&guest, 0, 42);
+    // Only this test owns these arena pages and the calls are single-threaded.
+    let view = unsafe { guest.map_fixed_view(&arena, PAGE, PAGE) }.unwrap();
+    assert_eq!(cell(&arena, PAGE, 18), 42);
+    assert_eq!(cell(&guest, 0, 27), 18);
+    let generation = guest.growth_generation();
+    assert!(guest.grow(2).is_err());
+    assert_eq!(guest.growth_generation(), generation);
+    guest.grow(0).unwrap();
+    guest.grow(1).unwrap();
+    assert_eq!(guest.growth_generation(), generation + 2);
+    assert_eq!(cell(&arena, PAGE, 33), 27);
+    assert_eq!(cell(&arena, 2 * PAGE, 0), 17);
+    view.restore().unwrap();
+    assert_eq!(cell(&arena, PAGE, 0), 23);
+    assert_eq!(cell(&arena, PAGE - 1, 0), 9);
+    assert_eq!(cell(&guest, 0, 0), 33);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn private_views_alias_the_store_and_detach_only_on_successful_growth() {
+    use std::sync::atomic::AtomicU8;
+    const PAGE: usize = 65536;
+    let mut cfg = Config::new();
+    cfg.wasm_memory_views(true);
+    let engine = Engine::new(&cfg).unwrap();
+    let mut store = Store::new(&engine, ());
+    let memory = Memory::new(&mut store, MemoryType::new(1, Some(2))).unwrap();
+    let arena = SharedMemory::new(&engine, MemoryType::shared(2, 2)).unwrap();
+    let fixed = unsafe { memory.private_buffer_view(&mut store) }.unwrap();
+    let alias = unsafe { fixed.map_into(&arena, PAGE) }.unwrap();
+    memory.write(&mut store, 0, &[7]).unwrap();
+    assert_eq!(
+        unsafe { AtomicU8::from_ptr(arena.data()[PAGE].get()) }.swap(9, Ordering::SeqCst),
+        7
+    );
+    let mut result = [0; 1];
+    memory.read(&store, 0, &mut result).unwrap();
+    assert_eq!(result, [9]);
+    assert!(memory.grow(&mut store, 2).is_err());
+    assert_eq!(fixed.byte_length(), Some(PAGE));
+    assert_eq!(memory.grow(&mut store, 0).unwrap(), 1);
+    assert_eq!(fixed.byte_length(), None);
+    alias.restore().unwrap();
+    assert_eq!(
+        unsafe { AtomicU8::from_ptr(arena.data()[PAGE].get()) }.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(memory.grow(&mut store, 1).unwrap(), 1);
+    let new_view = unsafe { memory.private_buffer_view(&mut store) }.unwrap();
+    assert_eq!(new_view.byte_length(), Some(2 * PAGE));
+    drop(store);
+    assert_eq!(new_view.byte_length(), Some(2 * PAGE));
+}
+
+#[test]
+fn host_and_guest_notifications_share_one_wait_queue() {
+    let engine = default_engine();
+    let memory = SharedMemory::new(&engine, MemoryType::shared(1, 1)).unwrap();
+    let module = Module::new(
+        &engine,
+        parse_wat(
+            r#"(module
+        (import "env" "mem" (memory 1 1 shared))
+        (func (export "wake") (result i32) i32.const 0 i32.const 1 memory.atomic.notify))"#,
+        ),
+    )
+    .unwrap();
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[Extern::SharedMemory(memory.clone())]).unwrap();
+    let wake = inst.get_typed_func::<(), i32>(&mut store, "wake").unwrap();
+    assert!(memory.subscribe_wait32(0, 1, || true).unwrap().is_none());
+    let delivered = Arc::new(AtomicBool::new(false));
+    let check = Arc::clone(&delivered);
+    let nested = memory.clone();
+    let subscription = memory
+        .subscribe_wait64(0, 0, move || {
+            check.store(true, Ordering::Release);
+            assert_eq!(nested.atomic_notify(8, 1).unwrap(), 0);
+            true
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(wake.call(&mut store, ()).unwrap(), 1);
+    assert!(delivered.load(Ordering::Acquire));
+    drop(subscription);
+    assert_eq!(wake.call(&mut store, ()).unwrap(), 0);
+}
+
 #[test]
 fn shared_memory_multithreaded_atomics_wait_notify_and_grow() {
     let engine = default_engine();
@@ -2317,4 +2422,37 @@ fn store_snapshot_with_externs_roundtrips_host_payloads_and_weak_handles_across_
         let target_ref = restored[0].to_rooted(&mut scope).to_anyref();
         assert!(Rooted::ref_eq(&scope, &upgraded, &target_ref).unwrap());
     }
+}
+
+#[test]
+fn snapshot_restore_preserves_grown_imports_without_replaying_start() {
+    let engine = default_engine();
+    let module = Module::new(
+        &engine,
+        parse_wat(
+            r#"(module
+        (import "env" "memory" (memory 2 4))
+        (func $start
+            (if (i32.eqz (i32.load8_u (i32.const 0))) (then unreachable))
+            (i32.store8 (i32.const 0) (i32.const 0)))
+        (start $start))"#,
+        ),
+    )
+    .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let mem = Memory::new(&mut store, MemoryType::new(1, Some(4))).unwrap();
+    mem.grow(&mut store, 1).unwrap();
+    mem.write(&mut store, 0, &[1]).unwrap();
+    Instance::new(&mut store, &module, &[Extern::Memory(mem)]).unwrap();
+    assert_eq!(mem.data(&store)[0], 0);
+    mem.write(&mut store, 1, &[91]).unwrap();
+    let image = store.capture_snapshot::<Rooted<EqRef>>(&[]).unwrap();
+
+    let mut restored = Store::new(&engine, ());
+    let dest = Memory::new(&mut restored, MemoryType::new(1, Some(4))).unwrap();
+    dest.grow(&mut restored, 1).unwrap();
+    Instance::new_for_snapshot_restore(&mut restored, &module, &[Extern::Memory(dest)]).unwrap();
+    restored.restore_snapshot(&image).unwrap();
+    assert_eq!(&dest.data(&restored)[..2], &[0, 91]);
 }

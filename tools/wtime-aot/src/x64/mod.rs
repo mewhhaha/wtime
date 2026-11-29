@@ -132,6 +132,8 @@ pub const OFF_STORE_INSTANCE_ID: i32 = 208;
 /// Optional pointer to the Store's atomic interrupt trap code (zero means continue).
 /// Older Store embedders zero-initialize this reserved header word.
 pub const OFF_STORE_INTERRUPT_WORD: i32 = 216;
+/// When set during snapshot topology reconstruction, skip the module's start function.
+pub const OFF_STORE_SKIP_START: i32 = 224;
 /// 16-byte aligned header size (`240 + 8` padded to `256` so subsequent `v128` globals stay aligned).
 pub const CTX_HEADER_BYTES: usize = 256;
 

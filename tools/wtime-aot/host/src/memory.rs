@@ -1,7 +1,7 @@
 //! Private linear memory (`Memory`) and multi-threaded `SharedMemory` with `atomic.wait`/`notify`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,12 @@ const PRIVATE_RESERVE_BYTES: usize = (1usize << 32) + (32usize << 20);
 /// Default memory cap when no explicit maximum is declared on a 32-bit memory (65,536 pages = 4 GiB).
 const MAX_MEM32_PAGES: u64 = 65_536;
 
+// Linux supports zero-copy page aliases of shareable anonymous mappings.
+#[cfg(target_os = "linux")]
+const ALIAS_MAPPING_FLAGS: libc::c_int = libc::MAP_SHARED | libc::MAP_NORESERVE;
+#[cfg(not(target_os = "linux"))]
+const ALIAS_MAPPING_FLAGS: libc::c_int = libc::MAP_PRIVATE;
+
 /// Owned private linear memory mapping (lives inside `StoreInner::memories`).
 pub(crate) struct PrivateMemoryData {
     pub(crate) ty: MemoryType,
@@ -28,6 +34,8 @@ pub(crate) struct PrivateMemoryData {
     pub(crate) committed_bytes: usize,
     /// Interrupt handle for unregistering on drop and updating committed range on grow.
     pub(crate) interrupt: InterruptHandle,
+    aliasable: bool,
+    view_generation: Option<Arc<AtomicBool>>,
 }
 
 impl PrivateMemoryData {
@@ -35,6 +43,7 @@ impl PrivateMemoryData {
         ty: MemoryType,
         max_bytes_limit: usize,
         interrupt: InterruptHandle,
+        aliasable: bool,
     ) -> Result<Self> {
         if ty.is_shared() {
             return Err(Error::msg(
@@ -67,7 +76,12 @@ impl PrivateMemoryData {
                 std::ptr::null_mut(),
                 reserve_bytes,
                 libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                libc::MAP_ANONYMOUS
+                    | if aliasable {
+                        ALIAS_MAPPING_FLAGS
+                    } else {
+                        libc::MAP_PRIVATE
+                    },
                 -1,
                 0,
             )
@@ -106,15 +120,15 @@ impl PrivateMemoryData {
             reserve_bytes,
             committed_bytes: init_bytes as usize,
             interrupt,
+            aliasable,
+            view_generation: None,
         })
     }
 
     pub(crate) fn grow(&mut self, delta_pages: u64, max_bytes_limit: usize) -> Option<u64> {
         let cur_bytes = self.desc.len_bytes.load(Ordering::Acquire);
         let cur_pages = cur_bytes / WASM_PAGE_BYTES;
-        if delta_pages == 0 {
-            return Some(cur_pages);
-        }
+
         let new_pages = cur_pages.checked_add(delta_pages)?;
         if new_pages > self.desc.max_pages {
             return None;
@@ -141,7 +155,47 @@ impl PrivateMemoryData {
                 .set_region(self.desc.base as usize, self.committed_bytes);
         }
         self.desc.len_bytes.store(new_bytes, Ordering::Release);
+        if let Some(generation) = self.view_generation.take() {
+            generation.store(false, Ordering::Release);
+        }
         Some(cur_pages)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn fixed_view(&mut self) -> Result<PrivateMemoryView> {
+        Err(Error::msg("native memory views require Linux"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fixed_view(&mut self) -> Result<PrivateMemoryView> {
+        if !self.aliasable {
+            return Err(Error::msg(
+                "private memory views are disabled on this Engine",
+            ));
+        }
+        let len = self.committed_bytes;
+        let base = if len == 0 {
+            0
+        } else {
+            // A second mapping pins these physical pages independently of Store lifetime.
+            let p = unsafe { libc::mremap(self.desc.base.cast(), 0, len, libc::MREMAP_MAYMOVE) };
+            if p == libc::MAP_FAILED {
+                return Err(Error::msg(format!(
+                    "creating private memory view: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            p as usize
+        };
+        let generation = self
+            .view_generation
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(true)))
+            .clone();
+        Ok(PrivateMemoryView(Arc::new(PrivateViewMapping {
+            base,
+            len,
+            generation,
+        })))
     }
 
     #[inline]
@@ -188,13 +242,46 @@ struct Waiter {
     cv: Condvar,
 }
 
+type NotifyHostWait = dyn Fn() -> bool + Send + Sync;
+
+enum QueuedWaiter {
+    Wasm(Arc<Waiter>),
+    Host(Arc<NotifyHostWait>),
+}
+
+/// Removes the embedder's waiter from the memory's atomic notification queue on drop.
+pub struct SharedWaitRegistration {
+    memory: SharedMemory,
+    addr: usize,
+    notify: Arc<NotifyHostWait>,
+}
+
+impl Drop for SharedWaitRegistration {
+    fn drop(&mut self) {
+        let mut queues = self
+            .memory
+            .inner
+            .wait_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(waiters) = queues.get_mut(&self.addr) {
+            waiters
+                .retain(|w| !matches!(w, QueuedWaiter::Host(cb) if Arc::ptr_eq(cb, &self.notify)));
+            if waiters.is_empty() {
+                queues.remove(&self.addr);
+            }
+        }
+    }
+}
+
 pub(crate) struct SharedMemoryInner {
     pub(crate) ty: MemoryType,
     /// Stable `StoreMemDesc` shared by all threads/instances pointing to this shared memory.
     pub(crate) desc: Box<StoreMemDesc>,
     reserve_bytes: usize,
     grow_mu: Mutex<()>,
-    wait_queues: Mutex<HashMap<usize, VecDeque<Arc<Waiter>>>>,
+    generation: AtomicU64,
+    wait_queues: Mutex<HashMap<usize, VecDeque<QueuedWaiter>>>,
 }
 
 // SAFETY: Shared memory backing is a fixed-base `mmap` with atomic `len_bytes`, mutex-serialized
@@ -239,7 +326,7 @@ impl SharedMemoryInner {
                 std::ptr::null_mut(),
                 reserve_bytes,
                 libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                ALIAS_MAPPING_FLAGS | libc::MAP_ANONYMOUS,
                 -1,
                 0,
             )
@@ -276,6 +363,7 @@ impl SharedMemoryInner {
             desc,
             reserve_bytes,
             grow_mu: Mutex::new(()),
+            generation: AtomicU64::new(0),
             wait_queues: Mutex::new(HashMap::new()),
         }))
     }
@@ -289,10 +377,15 @@ impl SharedMemoryInner {
     }
 
     pub(crate) fn grow(&self, delta_pages: u64) -> Result<u64> {
+        self.grow_with_limit(delta_pages, usize::MAX)
+    }
+
+    pub(crate) fn grow_with_limit(&self, delta_pages: u64, limit_bytes: usize) -> Result<u64> {
         let _guard = self.grow_mu.lock().unwrap_or_else(|e| e.into_inner());
         let cur_bytes = self.desc.len_bytes.load(Ordering::Acquire);
         let cur_pages = cur_bytes / WASM_PAGE_BYTES;
         if delta_pages == 0 {
+            self.generation.fetch_add(1, Ordering::Release);
             return Ok(cur_pages);
         }
         let new_pages = cur_pages
@@ -304,6 +397,9 @@ impl SharedMemoryInner {
         let new_bytes = new_pages
             .checked_mul(WASM_PAGE_BYTES)
             .ok_or_else(|| Error::msg("shared memory grow byte overflow"))?;
+        if new_bytes > limit_bytes as u64 {
+            return Err(Error::msg("shared memory growth exceeds Store limit"));
+        }
         let added = (new_bytes - cur_bytes) as usize;
         if added > 0 {
             let rc = unsafe {
@@ -318,6 +414,7 @@ impl SharedMemoryInner {
             }
         }
         self.desc.len_bytes.store(new_bytes, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::Release);
         Ok(cur_pages)
     }
 
@@ -354,7 +451,7 @@ impl SharedMemoryInner {
             queues
                 .entry(addr)
                 .or_default()
-                .push_back(Arc::clone(&waiter));
+                .push_back(QueuedWaiter::Wasm(Arc::clone(&waiter)));
         }
 
         let mut notified = waiter.notified.lock().unwrap_or_else(|e| e.into_inner());
@@ -388,7 +485,10 @@ impl SharedMemoryInner {
             // Remove ourselves from queue if we timed out before any notify popped us.
             let mut queues = self.wait_queues.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(q) = queues.get_mut(&addr) {
-                if let Some(pos) = q.iter().position(|w| Arc::ptr_eq(w, &waiter)) {
+                if let Some(pos) = q
+                    .iter()
+                    .position(|w| matches!(w, QueuedWaiter::Wasm(w) if Arc::ptr_eq(w, &waiter)))
+                {
                     q.remove(pos);
                 }
                 if q.is_empty() {
@@ -410,28 +510,32 @@ impl SharedMemoryInner {
             return 0;
         }
         let addr = host_ptr as usize;
-        let to_wake: Vec<Arc<Waiter>> = {
-            let mut queues = self.wait_queues.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(q) = queues.get_mut(&addr) else {
-                return 0;
-            };
-            let take = (count as usize).min(q.len());
-            let mut out = Vec::with_capacity(take);
-            for _ in 0..take {
-                if let Some(w) = q.pop_front() {
-                    out.push(w);
+        let mut woken = 0;
+        while woken < count {
+            let notify = {
+                let mut queues = self.wait_queues.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(queue) = queues.get_mut(&addr) else {
+                    break;
+                };
+                let waiter = queue.pop_front().expect("nonempty wait queue");
+                if queue.is_empty() {
+                    queues.remove(&addr);
                 }
+                match waiter {
+                    QueuedWaiter::Wasm(w) => {
+                        *w.notified.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        w.cv.notify_one();
+                        woken += 1;
+                        None
+                    }
+                    QueuedWaiter::Host(notify) => Some(notify),
+                }
+            };
+            // Embedder callbacks can retire their registration or notify another
+            // waiter. Both operations take the queue lock themselves.
+            if let Some(notify) = notify {
+                woken += u32::from(notify());
             }
-            if q.is_empty() {
-                queues.remove(&addr);
-            }
-            out
-        };
-        let woken = to_wake.len() as u32;
-        for w in to_wake {
-            let mut flag = w.notified.lock().unwrap_or_else(|e| e.into_inner());
-            *flag = true;
-            w.cv.notify_one();
         }
         woken
     }
@@ -441,6 +545,202 @@ impl SharedMemoryInner {
 #[derive(Clone)]
 pub struct SharedMemory {
     pub(crate) inner: Arc<SharedMemoryInner>,
+}
+
+impl PartialEq for SharedMemory {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+impl Eq for SharedMemory {}
+
+/// A Store-private fixed view, detached automatically on successful linear memory growth.
+#[derive(Clone, Debug)]
+pub struct PrivateMemoryView(Arc<PrivateViewMapping>);
+
+#[derive(Debug)]
+struct PrivateViewMapping {
+    base: usize,
+    len: usize,
+    generation: Arc<AtomicBool>,
+}
+
+impl Drop for PrivateViewMapping {
+    fn drop(&mut self) {
+        if self.len != 0 {
+            unsafe {
+                libc::munmap(self.base as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+impl PartialEq for PrivateMemoryView {
+    fn eq(&self, rhs: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &rhs.0)
+    }
+}
+impl Eq for PrivateMemoryView {}
+
+impl PrivateMemoryView {
+    /// Active extent in bytes, or None for a detached view.
+    pub fn byte_length(&self) -> Option<usize> {
+        self.0
+            .generation
+            .load(Ordering::Acquire)
+            .then_some(self.0.len)
+    }
+
+    /// Alias the private pages in a disjoint arena range reserved by the embedding.
+    ///
+    /// # Safety
+    /// Keep the entire destination range exclusively reserved until restoration.
+    /// For the entire lifetime of every view and its clones, serialize all reads
+    /// and writes (including from JS and guest Wasm) with accesses in the originating
+    /// Store. An alias must never be written while a `Memory::data` slice exists,
+    /// nor accessed at all while a `Memory::data_mut` borrow of that range exists.
+    /// Do not pass the private backing to another JS agent or parallel runtime.
+    pub unsafe fn map_into(
+        &self,
+        destination: &SharedMemory,
+        offset: usize,
+    ) -> Result<SharedMemoryView> {
+        let length = self
+            .byte_length()
+            .ok_or_else(|| Error::msg("private memory view is detached"))?;
+        unsafe { SharedMemoryView::map(self.0.base as *mut u8, destination, offset, length) }
+    }
+}
+
+/// A fixed-length alias of shared Wasm pages in an embedding-owned shared arena.
+/// The source and destination reservations outlive the mapping.
+pub struct SharedMemoryView {
+    destination: SharedMemory,
+    offset: usize,
+    length: usize,
+    backup: usize,
+}
+
+impl SharedMemoryView {
+    #[cfg(not(target_os = "linux"))]
+    unsafe fn map(_: *mut u8, _: &SharedMemory, _: usize, _: usize) -> Result<Self> {
+        Err(Error::msg("native memory views require Linux"))
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe fn map(
+        source: *mut u8,
+        destination: &SharedMemory,
+        offset: usize,
+        length: usize,
+    ) -> Result<Self> {
+        if !offset.is_multiple_of(WASM_PAGE_BYTES as usize)
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > destination.data_size())
+        {
+            return Err(Error::msg("invalid arena extent for Wasm memory view"));
+        }
+        let mut backup = std::ptr::null_mut();
+        if length != 0 {
+            let dst = unsafe { destination.inner.desc.base.add(offset) }.cast::<libc::c_void>();
+            // Linux mremap(old_size = 0) duplicates a shareable mapping. Keeping
+            // this alias lets us put the original arena pages back on release.
+            backup = unsafe { libc::mremap(dst, 0, length, libc::MREMAP_MAYMOVE) };
+            if backup == libc::MAP_FAILED {
+                return Err(Error::msg(format!(
+                    "preserving shared arena pages: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            let view = unsafe {
+                libc::mremap(
+                    source.cast(),
+                    0,
+                    length,
+                    libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                    dst,
+                )
+            };
+            if view == libc::MAP_FAILED {
+                let error = std::io::Error::last_os_error();
+                // A failed fixed remap can discard the destination VMA. Reinstall
+                // the saved mapping before exposing this arena to safe reads again.
+                let saved = Self {
+                    destination: destination.clone(),
+                    offset,
+                    length,
+                    backup: backup as usize,
+                };
+                saved.restore()?;
+                return Err(Error::msg(format!("mapping shared memory view: {error}")));
+            }
+        }
+        Ok(SharedMemoryView {
+            destination: destination.clone(),
+            offset,
+            length,
+            backup: backup as usize,
+        })
+    }
+    /// Restore the original destination pages before the embedding reuses its range.
+    /// On an OS error the embedding must retire the range permanently.
+    #[cfg(not(target_os = "linux"))]
+    pub fn restore(self) -> Result<()> {
+        Err(Error::msg("native memory views require Linux"))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn restore(mut self) -> Result<()> {
+        if self.length == 0 {
+            return Ok(());
+        }
+        let target = unsafe { self.destination.inner.desc.base.add(self.offset) };
+        let result = unsafe {
+            libc::mremap(
+                self.backup as *mut libc::c_void,
+                self.length,
+                self.length,
+                libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                target.cast::<libc::c_void>(),
+            )
+        };
+        if result == libc::MAP_FAILED {
+            let error = std::io::Error::last_os_error();
+            // A fixed remap failure may leave a hole in the arena. Preserve the
+            // committed contiguous extent promised by SharedMemory::data, even
+            // when these exact pages have to be quarantined by the allocator.
+            let replacement = unsafe {
+                libc::mmap(
+                    target.cast(),
+                    self.length,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    ALIAS_MAPPING_FLAGS | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                    -1,
+                    0,
+                )
+            };
+            if replacement == libc::MAP_FAILED {
+                std::process::abort();
+            }
+            return Err(Error::msg(format!(
+                "restoring shared-memory alias: {error}"
+            )));
+        }
+        self.length = 0;
+        Ok(())
+    }
+}
+
+impl Drop for SharedMemoryView {
+    fn drop(&mut self) {
+        // restore consumes this object. If it failed (or the caller retired the arena),
+        // the kernel still owns the duplicate mapping at its destination; only release the backup.
+        if self.length != 0 {
+            unsafe {
+                libc::munmap(self.backup as *mut libc::c_void, self.length);
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for SharedMemory {
@@ -458,8 +758,38 @@ impl SharedMemory {
         })
     }
 
+    /// Map the current pages into a disjoint, exclusively reserved span of another
+    /// shared memory. Growing the source leaves this view's extent unchanged.
+    ///
+    /// # Safety
+    /// The caller must own the entire destination span, prevent all access while
+    /// installing or restoring the mapping, and keep the range reserved until
+    /// restoration succeeds. Both ranges must be contiguous native mappings.
+    pub unsafe fn map_fixed_view(
+        &self,
+        destination: &Self,
+        offset: usize,
+        length: usize,
+    ) -> Result<SharedMemoryView> {
+        if length > self.data_size()
+            || !length.is_multiple_of(WASM_PAGE_BYTES as usize)
+            || self == destination
+            || !offset.is_multiple_of(WASM_PAGE_BYTES as usize)
+            || offset
+                .checked_add(length)
+                .is_none_or(|end| end > destination.data_size())
+        {
+            return Err(Error::msg("invalid shared memory view range"));
+        }
+        unsafe { SharedMemoryView::map(self.inner.desc.base, destination, offset, length) }
+    }
     pub fn ty(&self) -> MemoryType {
         self.inner.ty.clone()
+    }
+
+    /// Number of successful growth operations, including zero-page growth.
+    pub fn growth_generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
     }
 
     pub fn size(&self) -> u64 {
@@ -472,6 +802,12 @@ impl SharedMemory {
 
     pub fn grow(&self, delta: u64) -> Result<u64> {
         self.inner.grow(delta)
+    }
+
+    /// Grow by pages while applying an embedding limit under the same lock as
+    /// concurrent Wasm and host growth.
+    pub fn grow_with_limit(&self, delta: u64, limit_bytes: usize) -> Result<u64> {
+        self.inner.grow_with_limit(delta, limit_bytes)
     }
 
     pub fn data(&self) -> &[std::cell::UnsafeCell<u8>] {
@@ -487,6 +823,70 @@ impl SharedMemory {
                 )
             }
         }
+    }
+
+    /// Atomically compare a word and enqueue a host waiter on the same FIFO as
+    /// Wasm memory.atomic.wait. The callback runs after dequeueing and returns false for an expired waiter.
+    pub fn subscribe_wait32(
+        &self,
+        addr: u64,
+        expected: i32,
+        notify: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<SharedWaitRegistration>> {
+        self.subscribe_wait(addr, u64::from(expected as u32), false, Arc::new(notify))
+    }
+
+    /// The 64-bit counterpart of `subscribe_wait32`.
+    pub fn subscribe_wait64(
+        &self,
+        addr: u64,
+        expected: i64,
+        notify: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<Option<SharedWaitRegistration>> {
+        self.subscribe_wait(addr, expected as u64, true, Arc::new(notify))
+    }
+
+    fn subscribe_wait(
+        &self,
+        addr: u64,
+        expected: u64,
+        wide: bool,
+        notify: Arc<NotifyHostWait>,
+    ) -> Result<Option<SharedWaitRegistration>> {
+        let width = if wide { 8 } else { 4 };
+        if !addr.is_multiple_of(width)
+            || addr
+                .checked_add(width)
+                .is_none_or(|end| end > self.inner.desc.len_bytes.load(Ordering::Acquire))
+        {
+            return Err(Error::msg(
+                "shared wait address is unaligned or out of bounds",
+            ));
+        }
+        let ptr = unsafe { self.inner.desc.base.add(addr as usize) };
+        let mut queues = self
+            .inner
+            .wait_queues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The width and extent were checked above and linear memory never shrinks.
+        let value = if wide {
+            unsafe { AtomicI64::from_ptr(ptr.cast()) }.load(Ordering::SeqCst) as u64
+        } else {
+            u64::from(unsafe { AtomicI32::from_ptr(ptr.cast()) }.load(Ordering::SeqCst) as u32)
+        };
+        if value != expected {
+            return Ok(None);
+        }
+        queues
+            .entry(ptr as usize)
+            .or_default()
+            .push_back(QueuedWaiter::Host(Arc::clone(&notify)));
+        Ok(Some(SharedWaitRegistration {
+            memory: self.clone(),
+            addr: ptr as usize,
+            notify,
+        }))
     }
 
     pub fn atomic_notify(&self, addr: u64, count: u32) -> Result<u32> {
