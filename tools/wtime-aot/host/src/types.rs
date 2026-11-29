@@ -65,6 +65,7 @@ pub struct CanonTypeInfo {
 /// `StoreState::type_descs_ptr` NEVER reallocates even when new modules are dynamically
 /// compiled during active Wasm execution.
 pub struct CanonicalTypeRegistry {
+    pub(crate) previous_module: std::sync::Weak<crate::module::ModuleInner>,
     group_to_canon: HashMap<Vec<SubType>, Vec<u32>>,
     pub(crate) infos: Vec<CanonTypeInfo>,
     /// Fixed virtual address slab of `MAX_CANON_TYPES` `StoreTypeDesc` slots (`4 MiB`).
@@ -107,6 +108,7 @@ impl CanonicalTypeRegistry {
             "wtime-aot-host: failed to mmap CanonicalTypeRegistry slab"
         );
         Self {
+            previous_module: Default::default(),
             group_to_canon: HashMap::new(),
             infos: Vec::new(),
             slab_ptr: ptr.cast::<StoreTypeDesc>(),
@@ -159,7 +161,21 @@ impl CanonicalTypeRegistry {
         let total_types: usize = groups.iter().map(|g| g.types.len()).sum();
         let mut type_canon = Vec::with_capacity(total_types);
 
-        for group in groups {
+        // Equal whole recursion groups at the start of two modules resolve to
+        // the same Engine-local IDs: references target this group or an earlier one.
+        let mut matched_groups = 0;
+        if let Some(previous) = self.previous_module.upgrade() {
+            let mut matched_types = 0;
+            for (a, b) in groups.iter().zip(&previous.meta.raw_type_groups) {
+                if a != b {
+                    break;
+                }
+                matched_groups += 1;
+                matched_types += a.types.len();
+            }
+            type_canon.extend_from_slice(&previous.local_type_to_global_canon[..matched_types]);
+        }
+        for group in &groups[matched_groups..] {
             let base = type_canon.len();
             let end = base + group.types.len();
             let mut normalized = group.types.clone();

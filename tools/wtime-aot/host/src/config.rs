@@ -677,11 +677,16 @@ pub(crate) struct EngineInner {
 
 impl EngineInner {
     pub(crate) fn publish_types_snapshot(&self, reg: &CanonicalTypeRegistry) {
-        let snap: Arc<[CanonTypeInfo]> = Arc::from(reg.infos.as_slice());
-        *self
+        let mut published = self
             .types_snapshot
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = snap;
+            .unwrap_or_else(|e| e.into_inner());
+        // Registry entries are append-only. Reusing an existing signature
+        // does not invalidate Stores or require cloning their descriptors.
+        if published.len() == reg.len() {
+            return;
+        }
+        *published = Arc::from(reg.infos.as_slice());
         self.types_version.fetch_add(1, Ordering::Release);
     }
 }

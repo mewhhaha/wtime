@@ -1293,6 +1293,21 @@ fn serialized_wtms0002_starts_with_elf_and_zero_copy_file_range_roundtrips() {
     v1.extend_from_slice(ver);
     v1.extend_from_slice(&(so_len as u64).to_le_bytes());
     v1.extend_from_slice(so);
+    // Subrange ownership outlives the caller and strips either envelope on reserialization.
+    for artifact in [&serialized, &v1] {
+        let mut bundle = vec![0x44; 13];
+        bundle.extend_from_slice(artifact);
+        bundle.push(0x55);
+        let bytes = Arc::new(bundle);
+        let retained = Arc::downgrade(&bytes);
+        let shared = unsafe { Module::deserialize_shared(&engine, bytes, 13..13 + artifact.len()) }
+            .expect("owned subrange");
+        assert!(retained.upgrade().is_some());
+        assert_eq!(shared.serialize().unwrap(), serialized);
+        assert_eq!(shared.fingerprint(), orig.fingerprint());
+        drop(shared);
+        assert!(retained.upgrade().is_none());
+    }
     let legacy = unsafe { Module::deserialize(&engine, &v1) }.expect("deserialize legacy WTMS0001");
     let legacy_inst = Instance::new(&mut store, &legacy, &[]).expect("instantiate legacy");
     let legacy_add = legacy_inst

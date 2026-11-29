@@ -6,12 +6,13 @@ use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 #[cfg(target_arch = "aarch64")]
 use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so};
@@ -111,14 +112,29 @@ impl Drop for LoadedSo {
     }
 }
 
+struct OwnedElf {
+    bytes: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl From<Vec<u8>> for OwnedElf {
+    fn from(bytes: Vec<u8>) -> Self {
+        let range = 0..bytes.len();
+        Self {
+            bytes: Arc::new(bytes),
+            range,
+        }
+    }
+}
+
 pub(crate) struct ModuleInner {
     pub(crate) id: u64,
-    pub(crate) fingerprint: [u8; 32],
+    fingerprint: OnceLock<[u8; 32]>,
     pub(crate) engine: Engine,
     pub(crate) so: LoadedSo,
     /// Retained raw ELF64 `.so` image for in-memory compiled modules (`None` for file-backed
     /// deserialized modules, which read from `LoadedSo::backing` on demand in `Module::serialize`).
-    pub(crate) so_bytes: Option<Vec<u8>>,
+    so_bytes: Option<OwnedElf>,
     pub(crate) meta: StoreModuleMeta,
     /// Maps module-local `type_idx` -> global `Engine` canonical type ID.
     pub(crate) local_type_to_global_canon: Box<[u32]>,
@@ -178,7 +194,39 @@ impl Module {
     /// Returns a deterministic SHA-256 fingerprint of this compiled module's metadata,
     /// ABI version, target architecture, and native code image.
     pub fn fingerprint(&self) -> [u8; 32] {
-        self.inner.fingerprint
+        *self.inner.fingerprint.get_or_init(|| {
+            use sha2::{Digest, Sha256};
+            let so = &self.inner.so;
+            // SAFETY: ModuleInner owns the immutable mapping for this entire call.
+            let meta_slice =
+                unsafe { std::slice::from_raw_parts(so.desc.metadata_ptr, so.desc.metadata_len) };
+            let mut h = Sha256::new();
+            h.update(b"WTMODFP1");
+            h.update(STORE_ABI_VERSION.to_le_bytes());
+            let arch = std::env::consts::ARCH.as_bytes();
+            h.update((arch.len() as u32).to_le_bytes());
+            h.update(arch);
+            let code_len = so.desc.code_end.saturating_sub(so.desc.code_start);
+            h.update((code_len as u64).to_le_bytes());
+            if so.desc.code_start != 0 && code_len > 0 {
+                // SAFETY: `code_start..code_end` is the immutable RX `.text` segment of `so`.
+                let text = unsafe {
+                    std::slice::from_raw_parts(so.desc.code_start as *const u8, code_len)
+                };
+                if text.len() <= 65536 {
+                    h.update(text);
+                } else {
+                    const SAMPLE: usize = 16384;
+                    let mid = (text.len() - SAMPLE) / 2;
+                    h.update(&text[..SAMPLE]);
+                    h.update(&text[mid..mid + SAMPLE]);
+                    h.update(&text[text.len() - SAMPLE..]);
+                }
+            }
+            h.update((meta_slice.len() as u64).to_le_bytes());
+            h.update(meta_slice);
+            h.finalize().into()
+        })
     }
 
     /// Validates Wasm binary bytes against the Engine's feature set without compiling.
@@ -206,10 +254,10 @@ impl Module {
     /// Loads a raw `StoreCdylib` ELF64 `.so` image into `engine`.
     pub fn from_so_bytes(engine: &Engine, so_bytes: Vec<u8>) -> Result<Self> {
         let so = load_so_from_slice(engine, &so_bytes, None, None)?;
-        Self::from_loaded_so(engine, so, Some(so_bytes))
+        Self::from_loaded_so(engine, so, Some(so_bytes.into()))
     }
 
-    fn from_loaded_so(engine: &Engine, so: LoadedSo, so_bytes: Option<Vec<u8>>) -> Result<Self> {
+    fn from_loaded_so(engine: &Engine, so: LoadedSo, so_bytes: Option<OwnedElf>) -> Result<Self> {
         // SAFETY: `metadata_ptr..metadata_ptr + metadata_len` lives inside the loaded ELF `.rodata`.
         let meta_slice =
             unsafe { std::slice::from_raw_parts(so.desc.metadata_ptr, so.desc.metadata_len) };
@@ -305,8 +353,13 @@ impl Module {
         }
 
         // Pre-materialize exports + lookup map.
-        let mut export_index = HashMap::new();
-        let mut exports_cache = Vec::new();
+        let export_count = meta.exported_funcs.len()
+            + meta.exported_globals.len()
+            + meta.exported_mems.len()
+            + meta.exported_tables.len()
+            + meta.exported_tags.len();
+        let mut export_index = HashMap::with_capacity(export_count);
+        let mut exports_cache = Vec::with_capacity(export_count);
         for (i, (name, fi, _tramp)) in meta.exported_funcs.iter().enumerate() {
             let ti = meta.func_type_idx[*fi as usize];
             let gcid = local_type_to_global_canon[ti as usize];
@@ -366,60 +419,39 @@ impl Module {
             exports_cache.push((name.clone(), ExternType::Tag(TagType::new(ft))));
         }
 
-        let fingerprint = {
-            use sha2::{Digest, Sha256};
-            let mut h = Sha256::new();
-            h.update(b"WTMODFP1");
-            h.update(STORE_ABI_VERSION.to_le_bytes());
-            let arch = std::env::consts::ARCH.as_bytes();
-            h.update((arch.len() as u32).to_le_bytes());
-            h.update(arch);
-            let code_len = so.desc.code_end.saturating_sub(so.desc.code_start);
-            h.update((code_len as u64).to_le_bytes());
-            if so.desc.code_start != 0 && code_len > 0 {
-                // SAFETY: `code_start..code_end` is the immutable RX `.text` segment of `so`.
-                let text = unsafe {
-                    std::slice::from_raw_parts(so.desc.code_start as *const u8, code_len)
-                };
-                if text.len() <= 65536 {
-                    h.update(text);
-                } else {
-                    const SAMPLE: usize = 16384;
-                    let mid = (text.len() - SAMPLE) / 2;
-                    h.update(&text[..SAMPLE]);
-                    h.update(&text[mid..mid + SAMPLE]);
-                    h.update(&text[text.len() - SAMPLE..]);
-                }
-            }
-            h.update((meta_slice.len() as u64).to_le_bytes());
-            h.update(meta_slice);
-            h.finalize().into()
-        };
-
         let id = NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed);
-        Ok(Self {
-            inner: Arc::new(ModuleInner {
-                id,
-                fingerprint,
-                engine: engine.clone(),
-                so,
-                so_bytes,
-                meta,
-                local_type_to_global_canon,
-                local_canon_to_global,
-                host_tramp_by_sig,
-                export_tramp_by_sig,
-                export_index,
-                imports_cache,
-                exports_cache,
-            }),
-        })
+        let inner = Arc::new(ModuleInner {
+            id,
+            fingerprint: OnceLock::new(),
+            engine: engine.clone(),
+            so,
+            so_bytes,
+            meta,
+            local_type_to_global_canon,
+            local_canon_to_global,
+            host_tramp_by_sig,
+            export_tramp_by_sig,
+            export_index,
+            imports_cache,
+            exports_cache,
+        });
+        inner
+            .engine
+            .inner
+            .types
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .previous_module = Arc::downgrade(&inner);
+        Ok(Self { inner })
     }
 
     /// Serializes this compiled module into a self-contained precompiled binary artifact.
     pub fn serialize(&self) -> Result<Vec<u8>> {
         if let Some(ref bytes) = self.inner.so_bytes {
-            return Ok(serialize_so_bytes(&self.inner.engine, bytes));
+            return Ok(serialize_so_bytes(
+                &self.inner.engine,
+                &bytes.bytes[bytes.range.clone()],
+            ));
         }
         #[cfg(unix)]
         if let Some((file, offset, len)) = self.inner.so.backing() {
@@ -452,7 +484,38 @@ impl Module {
         let (so_rel_off, so_len) = parse_serialized_envelope_slice(engine, bytes)?;
         let so_slice = &bytes[so_rel_off..so_rel_off + so_len];
         let so = load_so_from_slice(engine, so_slice, None, Some(bytes.len()))?;
-        Self::from_loaded_so(engine, so, Some(so_slice.to_vec()))
+        Self::from_loaded_so(engine, so, Some(so_slice.to_vec().into()))
+    }
+
+    /// Deserializes a subrange of an immutable owned artifact. The module retains
+    /// the same allocation for later serialization.
+    ///
+    /// # Safety
+    /// The selected bytes must satisfy the native code trust contract of `deserialize`.
+    pub unsafe fn deserialize_shared(
+        engine: &Engine,
+        bytes: Arc<Vec<u8>>,
+        range: Range<usize>,
+    ) -> Result<Self> {
+        let artifact = bytes
+            .get(range.clone())
+            .ok_or_else(|| Error::msg("invalid module range"))?;
+        let (offset, len) = parse_serialized_envelope_slice(engine, artifact)?;
+        let so = load_so_from_slice(
+            engine,
+            &artifact[offset..offset + len],
+            None,
+            Some(artifact.len()),
+        )?;
+        let start = range.start + offset;
+        Self::from_loaded_so(
+            engine,
+            so,
+            Some(OwnedElf {
+                bytes,
+                range: start..start + len,
+            }),
+        )
     }
 
     /// Deserializes a precompiled artifact from an open file.
