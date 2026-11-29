@@ -2751,8 +2751,15 @@ impl Rooted<ArrayRef> {
         Ok(())
     }
 
-    /// Bulk-copies all UTF-16 code units of an `i16`-packed GC array directly into `dst`.
-    pub fn copy_to_i16_slice(&self, mut store: impl AsContextMut, dst: &mut [u16]) -> Result<()> {
+    /// Reads the packed code units of an `i16` array without copying.
+    ///
+    /// The temporary slice is valid only inside `read`. An exclusive Store
+    /// borrow prevents guest execution, mutation, and moving collection.
+    pub fn with_i16_slice<T>(
+        &self,
+        mut store: impl AsContextMut,
+        read: impl FnOnce(&[u16]) -> T,
+    ) -> Result<T> {
         let inner = store.as_store_inner_mut();
         let word = self.read_abi_word(inner)?;
         let hdr = unsafe { *(word as *const u64) };
@@ -2765,22 +2772,29 @@ impl Rooted<ArrayRef> {
             }
         );
         if !is_i16 {
-            return Err(Error::msg("copy_to_i16_slice requires an i16 array"));
+            return Err(Error::msg("with_i16_slice requires an i16 array"));
         }
         let len = unsafe { *((word + 4) as *const u32) } as usize;
-        if dst.len() != len {
-            return Err(Trap::ArrayOutOfBounds.into());
+        if len > (isize::MAX as usize) / size_of::<u16>() {
+            return Err(Error::msg("i16 array exceeds the maximum slice size"));
         }
-        if len > 0 {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (word + 8) as *const u8,
-                    dst.as_mut_ptr().cast::<u8>(),
-                    len * 2,
-                );
+        // SAFETY: The Store owns this checked, rooted i16 array. The aligned
+        // eight-byte header is followed by `len` initialized packed elements.
+        // The exclusive Store borrow stays alive until `read` returns and the
+        // callback's output lifetime is independent of that of the slice.
+        let units = unsafe { std::slice::from_raw_parts((word + 8) as *const u16, len) };
+        Ok(read(units))
+    }
+
+    /// Bulk-copies all UTF-16 code units of an `i16`-packed GC array directly into `dst`.
+    pub fn copy_to_i16_slice(&self, store: impl AsContextMut, dst: &mut [u16]) -> Result<()> {
+        self.with_i16_slice(store, |units| {
+            if dst.len() != units.len() {
+                return Err(Trap::ArrayOutOfBounds.into());
             }
-        }
-        Ok(())
+            dst.copy_from_slice(units);
+            Ok(())
+        })?
     }
 }
 

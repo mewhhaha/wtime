@@ -732,6 +732,40 @@ fn recoverable_gc_oom_and_bulk_i8_array_copy() {
 }
 
 #[test]
+fn packed_i16_array_borrow_preserves_units_and_checks_store_and_storage() {
+    let engine = default_engine();
+    let units_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I16));
+    let bytes_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I8));
+    let mut store = Store::new(&engine, ());
+    let mut other = Store::new(&engine, ());
+    let units_pre = ArrayRefPre::new(&store, units_ty);
+    let bytes_pre = ArrayRefPre::new(&store, bytes_ty);
+    let input = [0, 0xde00, 0xffff];
+    let units = ArrayRef::new_from_i16_slice(&mut store, &units_pre, &input).unwrap();
+    let empty = ArrayRef::new_from_i16_slice(&mut store, &units_pre, &[]).unwrap();
+    let bytes = ArrayRef::new_from_i8_slice(&mut store, &bytes_pre, b"abc").unwrap();
+
+    assert!(
+        units
+            .with_i16_slice(&mut store, |data| data == input)
+            .unwrap()
+    );
+    assert!(
+        empty
+            .with_i16_slice(&mut store, |data| data.is_empty())
+            .unwrap()
+    );
+    assert!(bytes.with_i16_slice(&mut store, |_| ()).is_err());
+    assert!(units.with_i16_slice(&mut other, |_| ()).is_err());
+
+    store.gc(None).unwrap();
+    units.set(&mut store, 1, Val::I32(0x00ff)).unwrap();
+    let mut copied = [0; 3];
+    units.copy_to_i16_slice(&mut store, &mut copied).unwrap();
+    assert_eq!(copied, [0, 0x00ff, 0xffff]);
+}
+
+#[test]
 fn cross_module_exceptions_wasm_and_host_thrown() {
     for policy in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
         check_cross_module_exceptions(policy);
