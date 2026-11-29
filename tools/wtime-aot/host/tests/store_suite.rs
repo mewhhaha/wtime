@@ -33,6 +33,47 @@ fn default_engine() -> Engine {
 }
 
 #[test]
+fn cross_instance_tail_calls_preserve_the_suspended_callers_context() {
+    let engine = default_engine();
+    let r = parse_wat(
+        r#"(module
+        (type $sig (func (param i32) (result i32)))
+        (table (export "next") 1 funcref)
+        (global $owner i32 (i32.const 200))
+        (func (export "hop") (type $sig)
+          (if (i32.eqz (local.get 0)) (then (return (global.get $owner))))
+          (return_call_indirect (type $sig) (i32.sub (local.get 0) (i32.const 1)) (i32.const 0))))"#,
+    );
+    let p = parse_wat(
+        r#"(module
+        (type $sig (func (param i32) (result i32)))
+        (import "r" "hop" (func $foreign (type $sig)))
+        (import "r" "next" (table 1 funcref))
+        (global $owner i32 (i32.const 11))
+        (elem (i32.const 0) func $local)
+        (func $local (type $sig)
+          (if (i32.eqz (local.get 0)) (then (return (global.get $owner))))
+          (return_call $foreign (i32.sub (local.get 0) (i32.const 1))))
+        (func $through (type $sig) (return_call $local (local.get 0)))
+        (func (export "run") (type $sig)
+          (i32.add (call $through (local.get 0)) (global.get $owner))))"#,
+    );
+    let r = Module::new(&engine, &r).unwrap();
+    let p = Module::new(&engine, &p).unwrap();
+    let mut store = Store::new(&engine, ());
+    let r = Instance::new(&mut store, &r, &[]).unwrap();
+    let mut linker = Linker::new(&engine);
+    for name in ["hop", "next"] {
+        let export = r.get_export(&mut store, name).unwrap();
+        linker.define(&store, "r", name, export).unwrap();
+    }
+    let p = linker.instantiate(&mut store, &p).unwrap();
+    let run = p.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+    assert_eq!(run.call(&mut store, 100_000).unwrap(), 22);
+    assert_eq!(run.call(&mut store, 100_001).unwrap(), 211);
+}
+
+#[test]
 fn local_indirect_tail_calls_reuse_frames_and_stack_arguments() {
     let engine = default_engine();
     let wasm = parse_wat(

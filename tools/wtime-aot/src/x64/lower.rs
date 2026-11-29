@@ -2707,7 +2707,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn emit_store_call_import(&mut self, f: u32, local_tail_stack: Option<i32>) {
+    fn emit_store_call_import(&mut self, f: u32, tail: bool) {
         self.asm.mov_rm(
             true,
             SCRATCH_GP2,
@@ -2718,40 +2718,15 @@ impl<'a> Lower<'a> {
             SCRATCH_GP2,
             Mem::base_disp(SCRATCH_GP2, (f as i32) * 8),
         );
-        self.emit_store_funcref_call(local_tail_stack);
+        self.emit_store_funcref_call(tail);
     }
 
     /// Dispatch the resolved StoreFuncRef in R10, preserving Wasm argument registers.
-    fn emit_store_funcref_call(&mut self, local_tail_stack: Option<i32>) {
-        if let Some(stack_bytes) = local_tail_stack {
-            let foreign = self.asm.new_label();
-            self.asm
-                .cmp_rm(true, Gp::R15, Mem::base_disp(SCRATCH_GP2, 8));
-            self.asm.jcc(Cond::Ne, foreign);
-            // Reuse the incoming argument area. The normal-call fallback below
-            // uses the outgoing area at the bottom of this frame.
-            let incoming = self.alloc.frame_size + (self.alloc.used_callee_gp.len() as i32 + 1) * 8;
-            for off in (0..stack_bytes).step_by(8) {
-                self.asm
-                    .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::Rsp, off));
-                self.asm
-                    .mov_mr(true, Mem::base_disp(Gp::Rsp, incoming + off), SCRATCH_GP1);
-            }
-            self.asm.mov_rm(true, Gp::Rax, Mem::base(SCRATCH_GP2));
-            self.emit_epilogue_teardown();
-            if self.asm.guard_legacy_sse_vzeroupper {
-                self.asm.vzeroupper();
-            }
-            self.asm.jmp_reg(Gp::Rax);
-            self.asm.bind(foreign);
+    fn emit_store_funcref_call(&mut self, tail: bool) {
+        if !tail {
+            self.emit_store_save_ctx();
         }
-        let slot = self
-            .alloc
-            .store_saved_r15_off
-            .expect("Store call context slot");
-        self.asm
-            .mov_mr(true, Mem::base_disp(Gp::Rsp, slot), Gp::R15);
-        self.asm.mov_rm(true, SCRATCH_GP1, Mem::base(SCRATCH_GP2));
+        self.asm.mov_rm(true, Gp::Rax, Mem::base(SCRATCH_GP2));
         self.asm
             .mov_rm(true, Gp::R15, Mem::base_disp(SCRATCH_GP2, 8));
         self.asm
@@ -2763,7 +2738,18 @@ impl<'a> Lower<'a> {
         );
         self.asm
             .mov_rm(true, Gp::R13, Mem::base_disp(SCRATCH_GP2, 8));
-        self.asm.call_reg(SCRATCH_GP1);
+        if !tail {
+            self.asm.call_reg(Gp::Rax);
+        }
+    }
+
+    fn emit_store_save_ctx(&mut self) {
+        let slot = self
+            .alloc
+            .store_saved_r15_off
+            .expect("Store call context slot");
+        self.asm
+            .mov_mr(true, Mem::base_disp(Gp::Rsp, slot), Gp::R15);
     }
 
     /// Restores caller's `R15`, `R14`, and `R13` immediately after a cross-module or indirect call.
@@ -2789,24 +2775,18 @@ impl<'a> Lower<'a> {
     /// Resolves and dispatches `call_indirect` (static `.rodata`, dynamic `Ctx` table, 32-bit or
     /// `table64`) or typed `call_ref` for `ci_id`.
     /// Returns `false` if a statically empty table jumped unconditionally to `TRAP_INDIRECT_CALL`.
-    fn emit_ci_dispatch(
-        &mut self,
-        ci_id: u32,
-        is_tail_jump: bool,
-        local_tail_stack: Option<i32>,
-    ) -> bool {
+    fn emit_ci_dispatch(&mut self, ci_id: u32, is_tail_jump: bool) -> bool {
         let ci = self.layout.ci_tables[ci_id as usize];
         let toob = self.trap_table_oob_lbl();
         let bad = self.trap_ci_lbl();
         if self.layout.is_store {
-            debug_assert!(!is_tail_jump, "StoreCdylib indirect calls never tail-jump");
             if ci.is_call_ref {
                 self.asm
                     .mov_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
                 self.asm.test_rr(true, SCRATCH_GP2, SCRATCH_GP2);
                 self.asm.jcc(Cond::E, bad);
                 self.emit_speculation_barrier();
-                self.emit_store_funcref_call(local_tail_stack);
+                self.emit_store_funcref_call(is_tail_jump);
                 return true;
             }
             // `call_indirect` through `OFF_STORE_TABLE_DESCS[table_idx]`.
@@ -2902,7 +2882,7 @@ impl<'a> Lower<'a> {
                 self.asm.jcc(Cond::Ne, bad);
             }
             self.emit_speculation_barrier();
-            self.emit_store_funcref_call(local_tail_stack);
+            self.emit_store_funcref_call(is_tail_jump);
             return true;
         }
         if ci.is_call_ref {
@@ -3124,13 +3104,17 @@ impl<'a> Lower<'a> {
         let mut did_store_swap = false;
         if let Some(f) = direct_func {
             if self.layout.is_store && (f as usize) < self.module.imports.len() {
-                self.emit_store_call_import(f, None);
+                self.emit_store_call_import(f, false);
                 did_store_swap = true;
             } else {
+                if self.layout.is_store && self.ir.callee_may_switch_context(f) {
+                    self.emit_store_save_ctx();
+                    did_store_swap = true;
+                }
                 self.asm.call_reloc(RelocTarget::Func(f));
             }
         } else if let Some((ci_id, _)) = ci_idx {
-            if !self.emit_ci_dispatch(ci_id, false, None) {
+            if !self.emit_ci_dispatch(ci_id, false) {
                 return Ok(());
             }
             did_store_swap = self.layout.is_store;
@@ -3218,13 +3202,17 @@ impl<'a> Lower<'a> {
         let mut did_store_swap = false;
         if let Some(f) = direct_func {
             if self.layout.is_store && (f as usize) < self.module.imports.len() {
-                self.emit_store_call_import(f, None);
+                self.emit_store_call_import(f, false);
                 did_store_swap = true;
             } else {
+                if self.layout.is_store && self.ir.callee_may_switch_context(f) {
+                    self.emit_store_save_ctx();
+                    did_store_swap = true;
+                }
                 self.asm.call_reloc(RelocTarget::Func(f));
             }
         } else if let Some((ci_id, _)) = ci_idx {
-            if !self.emit_ci_dispatch(ci_id, false, None) {
+            if !self.emit_ci_dispatch(ci_id, false) {
                 return Ok(());
             }
             did_store_swap = self.layout.is_store;
@@ -3275,10 +3263,7 @@ impl<'a> Lower<'a> {
         let arg_vals = self.ir.pool_slice(args);
         let arg_tys: Vec<Ty> = arg_vals.iter().map(|&v| self.ty(v)).collect();
         let arg_layout = layout_args(&arg_tys)?;
-        let store_forced_fallback = self.layout.is_store
-            && (ci_idx.is_some()
-                || direct_func.is_some_and(|f| (f as usize) < self.module.imports.len()));
-        let can_tail_jump = arg_layout.stack_bytes <= self_param_stack && !store_forced_fallback;
+        let can_tail_jump = arg_layout.stack_bytes <= self_param_stack;
 
         if let Some((ci_id, idx_val)) = ci_idx {
             let ci = self.layout.ci_tables[ci_id as usize];
@@ -3313,8 +3298,13 @@ impl<'a> Lower<'a> {
                 }
                 emit_parallel_moves(&mut self.asm, &moves);
             }
+            let direct_local = direct_func
+                .filter(|&f| !self.layout.is_store || f as usize >= self.module.imports.len());
+            if let Some(f) = direct_func.filter(|_| direct_local.is_none()) {
+                self.emit_store_call_import(f, true);
+            }
             if let Some((ci_id, _)) = ci_idx
-                && !self.emit_ci_dispatch(ci_id, true, None)
+                && !self.emit_ci_dispatch(ci_id, true)
             {
                 return Ok(());
             }
@@ -3325,7 +3315,7 @@ impl<'a> Lower<'a> {
                 self.emit_publish_ret_spill(SCRATCH_GP1);
             }
             self.emit_epilogue_teardown();
-            if let Some(f) = direct_func {
+            if let Some(f) = direct_local {
                 self.asm.jmp_reloc(RelocTarget::Func(f));
             } else {
                 if self.asm.guard_legacy_sse_vzeroupper {
@@ -3338,8 +3328,6 @@ impl<'a> Lower<'a> {
 
         // Growing-arity / cross-module fallback: emit normal `call` forwarding caller's overflow
         // return buffer pointer, then restore ctx (if StoreCdylib) and return callee's regs + trap directly.
-        let local_tail_stack =
-            (arg_layout.stack_bytes <= self_param_stack).then_some(arg_layout.stack_bytes);
         if !arg_vals.is_empty() {
             let mut moves = Vec::with_capacity(arg_vals.len());
             for ((&av, &ty), slot) in arg_vals.iter().zip(&arg_tys).zip(arg_layout.slots) {
@@ -3360,13 +3348,17 @@ impl<'a> Lower<'a> {
         let mut did_store_swap = false;
         if let Some(f) = direct_func {
             if self.layout.is_store && (f as usize) < self.module.imports.len() {
-                self.emit_store_call_import(f, local_tail_stack);
+                self.emit_store_call_import(f, false);
                 did_store_swap = true;
             } else {
+                if self.layout.is_store && self.ir.callee_may_switch_context(f) {
+                    self.emit_store_save_ctx();
+                    did_store_swap = true;
+                }
                 self.asm.call_reloc(RelocTarget::Func(f));
             }
         } else if let Some((ci_id, _)) = ci_idx {
-            if !self.emit_ci_dispatch(ci_id, false, local_tail_stack) {
+            if !self.emit_ci_dispatch(ci_id, false) {
                 return Ok(());
             }
             did_store_swap = self.layout.is_store;

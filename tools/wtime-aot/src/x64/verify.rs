@@ -2954,13 +2954,7 @@ pub fn verify_alloc_with_config(
                     .map(|&v| ir.val_tys[v.0 as usize])
                     .collect();
                 let arg_layout = layout_args(&arg_tys)?;
-                let store_forced_fallback = cfg.is_store
-                    && match bb.term {
-                        Term::ReturnCall { func, .. } => (func as usize) < cfg.n_imports,
-                        Term::ReturnCallIndirect { .. } => true,
-                        _ => false,
-                    };
-                if arg_layout.stack_bytes > self_param_stack_bytes || store_forced_fallback {
+                if arg_layout.stack_bytes > self_param_stack_bytes {
                     has_any_clobber_or_call = true;
                     if arg_layout.stack_bytes > alloc.outgoing_arg_bytes {
                         return Err(format!(
@@ -3738,15 +3732,7 @@ pub fn verify_alloc_with_config(
                         .iter()
                         .map(|&v| ir.val_tys[v.0 as usize])
                         .collect();
-                    let store_forced_fallback = cfg.is_store
-                        && match bb.term {
-                            Term::ReturnCall { func, .. } => (func as usize) < cfg.n_imports,
-                            Term::ReturnCallIndirect { .. } => true,
-                            _ => false,
-                        };
-                    if layout_args(&arg_tys)?.stack_bytes > self_param_stack_bytes
-                        || store_forced_fallback
-                    {
+                    if layout_args(&arg_tys)?.stack_bytes > self_param_stack_bytes {
                         expected_safepoint_count += 1;
                         tracker.check_gc_safepoint(
                             ir,

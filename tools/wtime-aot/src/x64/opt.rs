@@ -4675,6 +4675,7 @@ pub fn inline_small_helpers_with_pgo(
                     needs_stack_check: true,
                     elided_callee_stack_bytes: 0,
                     memory64: false,
+                    context_switching_funcs: None,
                     uses_gc: false,
                     early_pruned: 0,
                 },
@@ -4987,6 +4988,46 @@ pub fn devirtualize_hot_indirect_calls(
 // ============================================================================
 // 3. Interprocedural Effect Analysis
 // ============================================================================
+
+/// A local direct call only needs to save its instance context if the callee
+/// can transfer to a foreign instance through a chain of tail calls.
+pub fn mark_context_switching_functions(
+    irs: &mut [IrFunc],
+    n_imports: usize,
+    budget: &CompileBudget,
+) -> Result<(), String> {
+    let n_funcs = n_imports + irs.len();
+    let mut changes_context = vec![false; n_funcs];
+    changes_context[..n_imports].fill(true);
+    let mut tail_callers = vec![Vec::new(); n_funcs];
+    let mut work: Vec<usize> = (0..n_imports).collect();
+    for ir in irs.iter() {
+        budget.check_deadline()?;
+        for bb in &ir.blocks {
+            match bb.term {
+                Term::ReturnCall { func, .. } => tail_callers[func as usize].push(ir.func_index),
+                Term::ReturnCallIndirect { .. } if !changes_context[ir.func_index] => {
+                    changes_context[ir.func_index] = true;
+                    work.push(ir.func_index);
+                }
+                _ => {}
+            }
+        }
+    }
+    while let Some(f) = work.pop() {
+        for &caller in &tail_callers[f] {
+            if !changes_context[caller] {
+                changes_context[caller] = true;
+                work.push(caller);
+            }
+        }
+    }
+    let effects: std::sync::Arc<[bool]> = changes_context.into();
+    for ir in irs {
+        ir.context_switching_funcs = Some(effects.clone());
+    }
+    Ok(())
+}
 
 /// Non-transitive own side-effect summary of one defined function (post-inlining, pre-Stage-2 opt).
 #[derive(Clone, PartialEq, Eq)]

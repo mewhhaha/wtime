@@ -2791,6 +2791,13 @@ fn compile_wasm_to_x64_so_inner(
         }
         check_dl()?;
 
+        // Cached native functions must continue to preserve context when a different
+        // function is recompiled. The incremental path uses the conservative default.
+        if layout.is_store && (module.uses_gc || opts.inc_cache_dir.is_none()) {
+            opt::mark_context_switching_functions(&mut irs, n_imports, &budget)
+                .map_err(X64CompileError::Failed)?;
+        }
+
         // Phase 5c (parallel, LPT-ordered + chunked batching for small fns): per-function Stage 2 IR opt,
         // optional `verify_ir`, register allocation, and optional `verify_alloc`.
         // Sort ascending by SSA value count so `.pop()` pops the largest functions FIRST (LPT).

@@ -582,7 +582,7 @@ pub fn allocate_with_config(
                 Op::Call { args, rets, .. } | Op::CallIndirect { args, rets, .. } => {
                     if cfg.is_store
                         && match inst.op {
-                            Op::Call { func, .. } => (func as usize) < cfg.n_imports,
+                            Op::Call { func, .. } => ir.callee_may_switch_context(func),
                             Op::CallIndirect { .. } => true,
                             _ => false,
                         }
@@ -705,7 +705,7 @@ pub fn allocate_with_config(
                 catch_args,
                 ..
             } => {
-                if cfg.is_store && (func as usize) < cfg.n_imports {
+                if cfg.is_store && ir.callee_may_switch_context(func) {
                     needs_store_saved_ctx = true;
                 }
                 for &v in ir.pool_slice(args) {
@@ -803,16 +803,8 @@ pub fn allocate_with_config(
                     .map(|&v| ir.val_tys[v.0 as usize])
                     .collect();
                 let arg_stack = layout_args(&arg_tys)?.stack_bytes;
-                let store_forced_fallback = cfg.is_store
-                    && match bb.term {
-                        Term::ReturnCall { func, .. } => (func as usize) < cfg.n_imports,
-                        Term::ReturnCallIndirect { .. } => true,
-                        _ => false,
-                    };
-                if store_forced_fallback {
-                    needs_store_saved_ctx = true;
-                }
-                if arg_stack > self_param_stack || store_forced_fallback {
+                if arg_stack > self_param_stack {
+                    needs_store_saved_ctx |= cfg.is_store;
                     has_calls = true;
                     clobbers.push((pos, MASK_GP_CALLER, MASK_FP_CALLER));
                     if ir.uses_gc {
@@ -2017,13 +2009,7 @@ pub fn allocate_with_config(
                         .map(|&av| ir.val_tys[av.0 as usize])
                         .collect();
                     let arg_stack_bytes = layout_args(&arg_tys)?.stack_bytes;
-                    let store_forced_fallback = cfg.is_store
-                        && match bb.term {
-                            Term::ReturnCall { func, .. } => (func as usize) < cfg.n_imports,
-                            Term::ReturnCallIndirect { .. } => true,
-                            _ => false,
-                        };
-                    if arg_stack_bytes > self_param_stack || store_forced_fallback {
+                    if arg_stack_bytes > self_param_stack {
                         safepoints.push(SafepointPlan {
                             block_id: bid,
                             inst_idx: u32::MAX,

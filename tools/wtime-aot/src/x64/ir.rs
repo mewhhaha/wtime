@@ -2200,6 +2200,8 @@ pub struct IrFunc {
     pub func_index: usize,
     pub memory64: bool,
     pub uses_gc: bool,
+    /// Which direct callees can finish in a different Store instance after a tail call.
+    pub context_switching_funcs: Option<std::sync::Arc<[bool]>>,
     pub params: Vec<Val>,
     pub result_tys: Vec<Ty>,
     pub val_tys: Vec<Ty>,
@@ -2222,6 +2224,14 @@ pub struct IrFunc {
 }
 
 impl IrFunc {
+    pub fn callee_may_switch_context(&self, f: u32) -> bool {
+        self.context_switching_funcs
+            .as_deref()
+            .and_then(|known| known.get(f as usize))
+            .copied()
+            .unwrap_or(true)
+    }
+
     /// Fallibly clones the entire `IrFunc` using `try_reserve_exact` on all owned buffers,
     /// returning `None` on allocation failure so optional incremental cache work can fall back cleanly.
     pub fn try_clone(&self) -> Option<Self> {
@@ -2299,6 +2309,7 @@ impl IrFunc {
         Some(Self {
             func_index: self.func_index,
             memory64: self.memory64,
+            context_switching_funcs: self.context_switching_funcs.clone(),
             uses_gc: self.uses_gc,
             params,
             result_tys,
@@ -2796,6 +2807,7 @@ impl Builder {
         let mut ir = IrFunc {
             func_index,
             memory64,
+            context_switching_funcs: None,
             uses_gc,
             params: Vec::new(),
             result_tys,

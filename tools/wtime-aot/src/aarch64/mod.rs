@@ -1564,6 +1564,13 @@ fn compile_wasm_to_aarch64_detailed(
             (None, None)
         };
 
+        // Cached native functions must continue to preserve context when a different
+        // function is recompiled. The incremental path uses the conservative default.
+        if layout.is_store && (module.uses_gc || opts.inc_cache_dir.is_none()) {
+            opt::mark_context_switching_functions(&mut irs, n_imports, &budget)
+                .map_err(X64CompileError::Failed)?;
+        }
+
         let alloc_cfg = A64AllocConfig {
             is_store: layout.is_store,
             n_imports,
