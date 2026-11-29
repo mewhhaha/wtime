@@ -156,7 +156,59 @@ pub struct StoreSnapshot {
     extra_roots: Vec<SnapshotRootWord>,
 }
 
+/// An initialized instance chain and its snapshot roots, all bound to one new Store.
+pub struct RestoredInstances<T> {
+    pub store: crate::Store<T>,
+    pub first: crate::Instance,
+    /// The dependent module, or the first module for a standalone instance.
+    pub last: crate::Instance,
+    pub roots: Vec<OwnedRooted<EqRef>>,
+}
+
 impl StoreSnapshot {
+    /// Bind a prepared module and its optional dependent module in a fresh Store,
+    /// restoring their captured state in lieu of running native Wasm initializers.
+    /// On failure the partially allocated Store drops before returning to the caller.
+    ///
+    /// # Safety
+    /// The destination Store and its imported memories and tables must be fresh
+    /// and zero-initialized, with no live host roots or externally accessible
+    /// shared memory. The snapshot must represent the same modules and import
+    /// bindings, in their original order. Foreign callbacks bind to this Store.
+    pub unsafe fn instantiate_prepared<T: 'static>(
+        &self,
+        mut store: crate::Store<T>,
+        first: &crate::InstancePre<T>,
+        dependent: Option<&crate::InstancePre<T>>,
+        shared: Option<&crate::SharedMemory>,
+        decode_extern: impl FnMut(&SnapshotRestoreContext, &[u8]) -> Result<Box<dyn Any + Send + Sync>>,
+    ) -> Result<RestoredInstances<T>> {
+        if store.instance_count() != 0
+            || self.instances.len() != 1 + usize::from(dependent.is_some())
+            || !std::iter::once(first)
+                .chain(dependent)
+                .zip(&self.instances)
+                .all(|(plan, saved)| plan.module().fingerprint() == saved.module_fingerprint)
+        {
+            return Err(Error::msg(
+                "snapshot requires a fresh Store and matching prepared modules",
+            ));
+        }
+        let init = crate::instance::InstanceInitialization::Restore;
+        let first = first.instantiate_inner(&mut store, None, shared, init)?;
+        let last = match dependent {
+            Some(plan) => plan.instantiate_inner(&mut store, Some(first), shared, init)?,
+            None => first,
+        };
+        let roots = restore_store_snapshot_inner(&mut store.inner, self, decode_extern, init)?;
+        Ok(RestoredInstances {
+            store,
+            first,
+            last,
+            roots,
+        })
+    }
+
     /// Returns the compacted GC heap size in bytes captured in this snapshot.
     pub fn heap_bytes_len(&self) -> usize {
         self.heap_bytes.len()
@@ -1358,11 +1410,29 @@ pub(crate) fn restore_store_snapshot(
 pub(crate) fn restore_store_snapshot_with_externs<F>(
     store: &mut StoreInner,
     snap: &StoreSnapshot,
-    mut decode_extern: F,
+    decode_extern: F,
 ) -> Result<Vec<OwnedRooted<EqRef>>>
 where
     F: FnMut(&SnapshotRestoreContext, &[u8]) -> Result<Box<dyn Any + Send + Sync>>,
 {
+    restore_store_snapshot_inner(
+        store,
+        snap,
+        decode_extern,
+        crate::instance::InstanceInitialization::Run,
+    )
+}
+
+fn restore_store_snapshot_inner<F>(
+    store: &mut StoreInner,
+    snap: &StoreSnapshot,
+    mut decode_extern: F,
+    init: crate::instance::InstanceInitialization,
+) -> Result<Vec<OwnedRooted<EqRef>>>
+where
+    F: FnMut(&SnapshotRestoreContext, &[u8]) -> Result<Box<dyn Any + Send + Sync>>,
+{
+    let pristine = init == crate::instance::InstanceInitialization::Restore;
     store.drain_dropped_owned_roots();
     store.interrupt.restore_all_rw();
 
@@ -1561,7 +1631,7 @@ where
     }
     // Zero `OLD_A` card table and release `OLD_B` so restored Store starts clean with minimal RSS.
     let card_a_commit = store.gc.old_a_card_commit;
-    if card_a_commit > 0 {
+    if !pristine && card_a_commit > 0 {
         unsafe {
             std::ptr::write_bytes(
                 store.gc.card_table_start(false) as *mut u8,
@@ -1747,7 +1817,9 @@ where
                 Error::msg("StoreSnapshot linear memory size exceeds destination StoreLimits")
             })?;
         }
-        mem.clear_contents();
+        if !pristine {
+            mem.clear_contents();
+        }
         let dst = mem.data_mut();
         for (off, page) in &smem.nonzero_pages {
             let end = (*off + 4096).min(dst.len());
@@ -1768,12 +1840,15 @@ where
         if len > 0 {
             // Fresh shared memory has no other holders yet; copy non-zero pages (zeroing others if needed).
             let dst = unsafe { std::slice::from_raw_parts_mut(sm.desc.base, len) };
-            let mut written: HashSet<usize> = HashSet::with_capacity(ssm.nonzero_pages.len());
+            let mut written = (!pristine).then(|| HashSet::with_capacity(ssm.nonzero_pages.len()));
             for (off, page) in &ssm.nonzero_pages {
                 let end = (*off + 4096).min(len);
                 dst[*off..end].copy_from_slice(&page[..end - *off]);
-                written.insert(*off);
+                if let Some(written) = &mut written {
+                    written.insert(*off);
+                }
             }
+            let Some(written) = written else { continue };
             let mut off = 0usize;
             while off < len {
                 if !written.contains(&off) {

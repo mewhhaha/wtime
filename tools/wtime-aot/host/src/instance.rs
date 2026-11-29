@@ -841,10 +841,17 @@ pub struct Instance {
     pub(crate) index: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstanceInitialization {
+    Run,
+    SkipStart,
+    Restore,
+}
+
 impl Instance {
     /// Instantiates `module` inside `store` with positional `imports` matching `module.imports()`.
     pub fn new(store: impl AsContextMut, module: &Module, imports: &[Extern]) -> Result<Self> {
-        Self::instantiate(store, module, imports, false)
+        Self::instantiate(store, module, imports, InstanceInitialization::Run)
     }
 
     /// Reconstructs an instance for a StoreSnapshot, without replaying its start function.
@@ -862,21 +869,21 @@ impl Instance {
                 "precompiled module must be rebuilt to skip its start function",
             ));
         }
-        Self::instantiate(store, module, imports, true)
+        Self::instantiate(store, module, imports, InstanceInitialization::SkipStart)
     }
 
     fn instantiate(
         mut store: impl AsContextMut,
         module: &Module,
         imports: &[Extern],
-        skip_start: bool,
+        init: InstanceInitialization,
     ) -> Result<Self> {
         let inner = store.as_store_inner_mut();
         let instances = inner.instances.len();
         let memories = inner.memories.len();
         let shared = inner.shared_memories.len();
         let tables = inner.tables.len();
-        let result = Self::instantiate_inner(inner, module, imports, skip_start);
+        let result = Self::instantiate_inner(inner, module, imports, init);
         // A trap from guest initialization can leave effects visible in imports.
         // Earlier allocation or link failures have published no guest instance.
         if result.is_err() && inner.instances.len() == instances {
@@ -891,7 +898,7 @@ impl Instance {
         inner: &mut StoreInner,
         module: &Module,
         imports: &[Extern],
-        skip_start: bool,
+        init: InstanceInitialization,
     ) -> Result<Self> {
         if !Engine::same(&inner.engine, module.engine()) {
             return Err(Error::msg("Instance::new module belongs to another Engine"));
@@ -1261,7 +1268,7 @@ impl Instance {
             *(ctx_ptr.offset(OFF_STORE_INSTANCE_ID as isize).cast::<u64>()) = inst_id as u64;
             *(ctx_ptr
                 .offset(wtime_aot::x64::OFF_STORE_SKIP_START as isize)
-                .cast::<u32>()) = u32::from(skip_start);
+                .cast::<u32>()) = u32::from(init == InstanceInitialization::SkipStart);
             *(ctx_ptr
                 .offset(wtime_aot::x64::OFF_STORE_INTERRUPT_WORD as isize)
                 .cast::<*const u32>()) = inner.interrupt.poll_word();
@@ -1290,6 +1297,14 @@ impl Instance {
         inner.stamp_stack_floors();
         inner.state.last_trap_code = 0;
 
+        let instance = Instance {
+            store_id: inner.id,
+            index: inst_id,
+        };
+        if init == InstanceInitialization::Restore {
+            // The private snapshot constructor owns the Store until relocation finishes.
+            return Ok(instance);
+        }
         let init_fn = module.init_instance_fn();
         let prev_entry = inner.active_entry_instance;
         inner.active_entry_instance = Some(inst_id);
@@ -1321,10 +1336,7 @@ impl Instance {
         inner.active_entry_instance = prev_entry;
         interpret_wasm_status(inner, status)?;
 
-        Ok(Instance {
-            store_id: inner.id,
-            index: inst_id,
-        })
+        Ok(instance)
     }
 
     pub fn get_export(&self, mut store: impl AsContextMut, name: &str) -> Option<Extern> {
@@ -1771,7 +1783,7 @@ impl<T: 'static> InstancePre<T> {
     }
 
     pub fn instantiate(&self, store: impl AsContextMut<Data = T>) -> Result<Instance> {
-        self.instantiate_inner(store, None, None)
+        self.instantiate_inner(store, None, None, InstanceInitialization::Run)
     }
 
     pub fn instantiate_with_shared_memory(
@@ -1779,7 +1791,7 @@ impl<T: 'static> InstancePre<T> {
         store: impl AsContextMut<Data = T>,
         shared: &SharedMemory,
     ) -> Result<Instance> {
-        self.instantiate_inner(store, None, Some(shared))
+        self.instantiate_inner(store, None, Some(shared), InstanceInitialization::Run)
     }
 
     pub fn instantiate_with_module_exports(
@@ -1788,14 +1800,15 @@ impl<T: 'static> InstancePre<T> {
         runtime: Instance,
         shared: Option<&SharedMemory>,
     ) -> Result<Instance> {
-        self.instantiate_inner(store, Some(runtime), shared)
+        self.instantiate_inner(store, Some(runtime), shared, InstanceInitialization::Run)
     }
 
-    fn instantiate_inner(
+    pub(crate) fn instantiate_inner(
         &self,
         mut store: impl AsContextMut<Data = T>,
         runtime: Option<Instance>,
         shared: Option<&SharedMemory>,
+        init: InstanceInitialization,
     ) -> Result<Instance> {
         let mut resolved = Vec::with_capacity(self.plan.len());
         for entry in &self.plan {
@@ -1826,7 +1839,7 @@ impl<T: 'static> InstancePre<T> {
                 }
             }
         }
-        Instance::new(store, &self.module, &resolved)
+        Instance::instantiate(store, &self.module, &resolved, init)
     }
 }
 
