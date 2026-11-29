@@ -1953,7 +1953,7 @@ impl Term {
 
 #[derive(Clone)]
 pub struct BrTableData {
-    /// Raw dispatch entries in table-index order (used only for jump-table codegen).
+    /// Raw dispatch entries in table-index order (used only for dispatch codegen).
     pub targets: Vec<(BlockId, ValRange)>,
     pub default: (BlockId, ValRange),
     /// Deduplicated `(target_bb, args)` edges across `targets` + `default` (used by liveness, CFG, and DCE).

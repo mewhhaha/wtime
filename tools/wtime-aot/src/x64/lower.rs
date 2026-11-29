@@ -12858,7 +12858,25 @@ impl<'a> Lower<'a> {
                 let bt = &self.ir.br_tables[table_idx as usize];
                 let n_targets = bt.targets.len();
                 let default = bt.default;
-                if n_targets == 0 {
+                // Tiny switches can dispatch with direct branches, saving
+                // the range check and dependent load from the jump table.
+                if n_targets <= 4 {
+                    if n_targets != 0 {
+                        let index = self.gp_read(idx, SCRATCH_GP2);
+                        for case in 0..n_targets {
+                            let (bb, args) = bt.targets[case];
+                            if (bb, args) == default {
+                                continue;
+                            }
+                            let label = self.edge_target_label(bb.0, args);
+                            if case == 0 {
+                                self.asm.test_rr(false, index, index);
+                            } else {
+                                self.asm.cmp_ri(false, index, case as i32);
+                            }
+                            self.asm.jcc(Cond::E, label);
+                        }
+                    }
                     self.emit_edge_moves(default.0.0, default.1);
                     if next_bb != Some(default.0.0) {
                         self.asm.jmp(self.bb_labels[default.0.0 as usize]);
