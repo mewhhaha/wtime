@@ -26,7 +26,9 @@ use super::module::{
     GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT, GcCompositeInfo, GcStorageKind,
     MAX_BLOCKS_PER_FN, MAX_FN_CODE_BYTES, MAX_FN_LOCAL_RODATA_BYTES, X64Module,
 };
-use super::regalloc::{AbiSlot, AllocResult, Loc, RematConst, layout_args, layout_rets};
+use super::regalloc::{
+    AbiSlot, AllocResult, CALL_GP_ARGS, Loc, RematConst, layout_args, layout_rets,
+};
 use super::{
     CtxLayout, HELPER_ATOMIC_NOTIFY, HELPER_ATOMIC_WAIT, HELPER_EXTRA_MEM_COPY,
     HELPER_EXTRA_MEM_FILL, HELPER_EXTRA_MEM_GROW, HELPER_GC_ARRAY_COPY, HELPER_GC_ARRAY_FILL,
@@ -631,6 +633,9 @@ struct Lower<'a> {
     /// Intra-block spill-slot register cache (zero-gap non-scratch commits + audited
     /// multi-instruction `SCRATCH_GP1`/`SCRATCH_GP2` value caching).
     spill_cache: SpillRegCache,
+    /// Incoming integer arguments still in their ABI registers after the
+    /// prologue moves. These aliases expire as soon as body code is emitted.
+    entry_call_args: Option<(usize, [Option<Val>; CALL_GP_ARGS.len()])>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3085,6 +3090,9 @@ impl<'a> Lower<'a> {
         // Marshal arguments using the unified typed ABI layout shared with `regalloc`.
         let arg_vals = self.ir.pool_slice(args);
         if !arg_vals.is_empty() {
+            let entry_args = self.entry_call_args.as_ref().filter(|(end, _)| {
+                direct_func.is_some() && self.cur_bb == 0 && *end == self.asm.code.len()
+            });
             let arg_tys: Vec<Ty> = arg_vals.iter().map(|&v| self.ty(v)).collect();
             let arg_layout = layout_args(&arg_tys)?;
             let mut moves = Vec::with_capacity(arg_vals.len());
@@ -3094,7 +3102,14 @@ impl<'a> Lower<'a> {
                     AbiSlot::Xmm(x) => MoveLoc::Xmm(x),
                     AbiSlot::Stack(off) => MoveLoc::Stack(off),
                 };
-                moves.push((dst, MoveLoc::from(self.loc(av)), ty));
+                let forwarded = matches!(dst, MoveLoc::Gp(reg) if entry_args.is_some_and(|(_, params)| {
+                    CALL_GP_ARGS.iter().zip(params).any(|(&incoming, &param)| {
+                        incoming == reg && param == Some(av)
+                    })
+                }));
+                if !forwarded {
+                    moves.push((dst, MoveLoc::from(self.loc(av)), ty));
+                }
             }
             emit_parallel_moves(&mut self.asm, &moves);
         }
@@ -13149,6 +13164,7 @@ pub fn lower_ir_to_x64_with_budget(
         val_upper32_zero: None,
         live_flags: None,
         spill_cache: SpillRegCache::default(),
+        entry_call_args: None,
     };
 
     let bb_nonnull_in = if ir.uses_gc {
@@ -13254,6 +13270,34 @@ pub fn lower_ir_to_x64_with_budget(
             moves.push((MoveLoc::from(alloc.locs[pv.0 as usize]), src, ty));
         }
         emit_parallel_moves(&mut l.asm, &moves);
+
+        // The parallel moves use dedicated scratch registers. An incoming
+        // register survives unless another prologue move writes it.
+        let overwritten = moves.iter().fold(0u16, |mask, &(dst, src, _)| match dst {
+            MoveLoc::Gp(reg) if dst != src => mask | (1 << reg.id()),
+            _ => mask,
+        });
+        let mut retained = [None; CALL_GP_ARGS.len()];
+        for (&param, &(dst, src, _)) in ir.params.iter().zip(&moves) {
+            if let (MoveLoc::Stack(_), MoveLoc::Gp(reg)) = (dst, src)
+                && (overwritten & (1 << reg.id())) == 0
+                && let Some(index) = CALL_GP_ARGS.iter().position(|&arg_reg| arg_reg == reg)
+            {
+                retained[index] = Some(param);
+            }
+        }
+        if retained.iter().any(Option::is_some) {
+            // On a backedge to bb0, only the allocated homes are valid.
+            let mut has_entry_edge = false;
+            for block in &ir.blocks {
+                block.term.for_each_succ(&ir.br_tables, |successor| {
+                    has_entry_edge |= successor.0 == 0;
+                });
+            }
+            if !has_entry_edge {
+                l.entry_call_args = Some((l.asm.code.len(), retained));
+            }
+        }
     }
 
     let mut charged_code = 0usize;

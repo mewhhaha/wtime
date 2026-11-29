@@ -5403,7 +5403,7 @@ fn x64_regalloc_live_range_splitting_and_address_remat() {
     //   a = n + 1; b = n + 2; c = n ^ 3; d = n + 4; e = n * 3; f = n + 6;
     //   acc = f0(3)
     //   for i in 0..n { acc = acc ^ ((a + i) * b + c * d + e - f) }
-    //   acc + f0(2) + a + b + c + d + e + f
+    //   acc + f0(a) + a + b + c + d + e + f
     let f1_body = vec![
         // locals 1..=6 = a..=f derived from n (local 0)
         0x20, 0, 0x41, 1, 0x6a, 0x21, 1, // a = n + 1
@@ -5419,8 +5419,8 @@ fn x64_regalloc_live_range_splitting_and_address_remat() {
         0x20, 7, 0x20, 1, 0x20, 8, 0x6a, 0x20, 2, 0x6c, 0x20, 3, 0x20, 4, 0x6c, 0x6a, 0x20, 5,
         0x6a, 0x20, 6, 0x6b, 0x73, 0x21, 7, // i += 1; br_if 0 (i < n)
         0x20, 8, 0x41, 1, 0x6a, 0x22, 8, 0x20, 0, 0x49, 0x0d, 0, 0x0b,
-        // return acc + f0(2) + a + b + c + d + e + f
-        0x20, 7, 0x41, 2, 0x10, 0, 0x6a, 0x20, 1, 0x6a, 0x20, 2, 0x6a, 0x20, 3, 0x6a, 0x20, 4, 0x6a,
+        // return acc + f0(a) + a + b + c + d + e + f
+        0x20, 7, 0x20, 1, 0x10, 0, 0x6a, 0x20, 1, 0x6a, 0x20, 2, 0x6a, 0x20, 3, 0x6a, 0x20, 4, 0x6a,
         0x20, 5, 0x6a, 0x20, 6, 0x6a,
     ];
     let split_wasm = wasm_module(&[
@@ -5443,16 +5443,17 @@ fn x64_regalloc_live_range_splitting_and_address_remat() {
             .unwrap();
     super::opt::optimize_func_stage2(&mut ir_split, &mod_split, &eff_split, None).unwrap();
     verify_ir(&ir_split, &mod_split).unwrap();
-    let copy_count = ir_split
+    let loop_copies: Vec<_> = ir_split
         .blocks
         .iter()
         .flat_map(|b| b.insts.iter())
         .filter(|i| matches!(i.op, Op::Copy(_)))
-        .count();
-    assert!(
-        copy_count >= 1,
-        "expected live-range splitting to insert Op::Copy before call-free loop"
-    );
+        .filter_map(|i| i.res)
+        .collect();
+    let feeds_exit_call = ir_split.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i.op, Op::Call { args, .. } if ir_split.pool_slice(args).iter().any(|arg| loop_copies.contains(arg)))
+    });
+    assert!(feeds_exit_call, "expected the loop copy to feed f0(a)");
     let alloc_split = super::regalloc::allocate(&ir_split).unwrap();
     verify_alloc(&ir_split, &alloc_split).unwrap();
 
@@ -5558,7 +5559,7 @@ fn x64_regalloc_live_range_splitting_and_address_remat() {
             let term = (a + i) * b + c * d + e - f;
             expected_split ^= term;
         }
-        expected_split += 3 + a + b + c + d + e + f; // + f0(2) + a..f
+        expected_split += a * (a + 1) / 2 + a + b + c + d + e + f;
         let sp_path = root.0.join("split.so");
         std::fs::write(&sp_path, split_so).unwrap();
         let mut child = Command::new(driver)

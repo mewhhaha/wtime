@@ -17874,7 +17874,8 @@ fn schedule_loop_fp_chains(ir: &mut IrFunc, dom: &CfgDom) -> bool {
 /// and force spills inside the inner loop when callee-saved registers are full. Inserting
 /// `v_loop = Op::Copy(v)` at the end of `ph` and rewriting `L`'s uses to `v_loop` lets `v_loop`
 /// live in a fast caller-saved register throughout `L` while coalescing to 0 bytes whenever `v`
-/// already fits in a callee-saved register.
+/// already fits in a callee-saved register. The same copy can serve the loop's exit paths up to
+/// the next call, including that call's arguments.
 fn split_live_ranges_for_regalloc(
     ir: &mut IrFunc,
     dom: &CfgDom,
@@ -17999,6 +18000,7 @@ fn split_live_ranges_for_regalloc(
     // 3. Visit loop headers in RPO (outermost call-free loops first).
     let mut in_body = vec![false; n_blocks];
     let mut body_blocks: Vec<u32> = Vec::new();
+    let mut exit_blocks: Vec<(u32, Option<usize>)> = Vec::new();
     let mut reaches_ph = vec![false; n_blocks];
     let mut body_use_cnt = vec![0u32; n_init_vals];
     let mut body_used_vals: Vec<Val> = Vec::new();
@@ -18006,6 +18008,8 @@ fn split_live_ranges_for_regalloc(
     let mut total_splits = 0usize;
     const MAX_SPLITS_PER_LOOP: usize = 16;
     const MAX_SPLITS_PER_FN: usize = 128;
+    const MAX_EXIT_BLOCKS_PER_LOOP: usize = 16;
+    const MAX_EXIT_EDGES_PER_LOOP: usize = 256;
 
     let headers: Vec<u32> = dom
         .rpo
@@ -18224,7 +18228,62 @@ fn split_live_ranges_for_regalloc(
         }
 
         if !split_map.is_empty() {
-            // Rewrite uses inside `body_blocks`, cloning any modified `ValRange` slice so shared
+            // Extend the copies along exits whose predecessors all still have
+            // the copies live. A join reachable through a call or an outside
+            // edge must keep using the original values.
+            exit_blocks.clear();
+            let mut frontier = body_blocks.clone();
+            let mut next = 0;
+            let mut edges_left = MAX_EXIT_EDGES_PER_LOOP;
+            'walk: while next < frontier.len() && exit_blocks.len() < MAX_EXIT_BLOCKS_PER_LOOP {
+                let predecessor = frontier[next];
+                next += 1;
+                for &exit in dom.succs(predecessor) {
+                    if edges_left == 0 {
+                        break 'walk;
+                    }
+                    edges_left -= 1;
+                    let b = exit as usize;
+                    if in_body[b]
+                        || ir.blocks[b].is_loop_header
+                        || !dom.dominates(h, exit)
+                        || dom.preds(exit).iter().any(|&p| !in_body[p as usize])
+                        || exit_blocks.iter().any(|&(seen, _)| seen == exit)
+                    {
+                        continue;
+                    }
+                    let stop = ir.blocks[b]
+                        .insts
+                        .iter()
+                        .position(|inst| op_clobbers_caller(&inst.op));
+                    exit_blocks.push((exit, stop));
+                    if stop.is_none() && !term_clobbers_caller(&ir.blocks[b].term) {
+                        in_body[b] = true;
+                        frontier.push(exit);
+                    }
+                    if exit_blocks.len() == MAX_EXIT_BLOCKS_PER_LOOP {
+                        break;
+                    }
+                }
+            }
+            // Extending a hot loop's ranges can increase register pressure.
+            // Do it only if a split value reaches a call as an argument.
+            let feeds_call = exit_blocks.iter().any(|&(b, stop)| {
+                stop.is_some_and(|at| match ir.blocks[b as usize].insts[at].op {
+                    Op::Call { args, .. } | Op::CallIndirect { args, .. } => ir
+                        .pool_slice(args)
+                        .iter()
+                        .any(|arg| split_map.contains_key(arg)),
+                    _ => false,
+                })
+            });
+            if !feeds_call {
+                for (b, _) in exit_blocks.drain(..) {
+                    in_body[b as usize] = false;
+                }
+            }
+
+            // Clone any modified `ValRange` slice so shared
             // pool slices outside the loop can never be mutated.
             let remap_val = |v: &mut Val, map: &HashMap<Val, Val>| {
                 if let Some(&nv) = map.get(v) {
@@ -18252,9 +18311,14 @@ fn split_live_ranges_for_regalloc(
                         len: r.len,
                     }
                 };
-            for &b in &body_blocks {
+            for (b, stop) in body_blocks
+                .iter()
+                .map(|&b| (b, None))
+                .chain(exit_blocks.iter().copied())
+            {
                 let bb = &mut ir.blocks[b as usize];
-                for inst in &mut bb.insts {
+                let end = stop.unwrap_or(bb.insts.len());
+                for inst in &mut bb.insts[..end] {
                     remap_op_uses_map(&mut inst.op, &split_map);
                     match &mut inst.op {
                         Op::Call { args, .. }
@@ -18268,6 +18332,21 @@ fn split_live_ranges_for_regalloc(
                         }
                         _ => {}
                     }
+                }
+                if let Some(at) = stop {
+                    // Arguments are read before a normal call clobbers the
+                    // registers. Results and the rest of the block use homes.
+                    match &mut bb.insts[at].op {
+                        Op::Call { args, .. } => {
+                            *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
+                        }
+                        Op::CallIndirect { idx, args, .. } => {
+                            remap_val(idx, &split_map);
+                            *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
                 match &mut bb.term {
                     Term::Jump { args, .. } => {
@@ -18330,36 +18409,20 @@ fn split_live_ranges_for_regalloc(
                     Term::Return { vals } => {
                         *vals = clone_remapped_range(&mut ir.val_pool, *vals, &split_map);
                     }
-                    Term::ReturnCall { args, .. } => {
-                        *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
-                    }
-                    Term::ReturnCallIndirect { idx, args, .. } => {
-                        remap_val(idx, &split_map);
-                        *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
-                    }
-                    Term::CallCatch {
-                        args, catch_args, ..
-                    } => {
-                        *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
-                        *catch_args =
-                            clone_remapped_range(&mut ir.val_pool, *catch_args, &split_map);
-                    }
-                    Term::CallIndirectCatch {
-                        idx,
-                        args,
-                        catch_args,
-                        ..
-                    } => {
-                        remap_val(idx, &split_map);
-                        *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
-                        *catch_args =
-                            clone_remapped_range(&mut ir.val_pool, *catch_args, &split_map);
-                    }
-                    Term::ThrowActive | Term::Unreachable => {}
+                    // Catch-edge arguments are used after the call clobber.
+                    Term::ReturnCall { .. }
+                    | Term::ReturnCallIndirect { .. }
+                    | Term::CallCatch { .. }
+                    | Term::CallIndirectCatch { .. }
+                    | Term::ThrowActive
+                    | Term::Unreachable => {}
                 }
             }
         }
 
+        for (b, _) in exit_blocks.drain(..) {
+            in_body[b as usize] = false;
+        }
         for &b in &body_blocks {
             in_body[b as usize] = false;
         }
