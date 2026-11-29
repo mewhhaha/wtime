@@ -13855,6 +13855,17 @@ fn compute_gc_nonnull_info(
                 | Op::RefCast {
                     nullable: false, ..
                 } => true,
+                // Late live-range splitting and select fusion preserve a proven
+                // non-null reference when every possible source is non-null.
+                Op::Copy(v)
+                | Op::RefCast {
+                    val: v,
+                    nullable: true,
+                    ..
+                } => global_nn[v.0 as usize],
+                Op::Select { a, b, .. } | Op::CmpSelect { tv: a, fv: b, .. } => {
+                    global_nn[a.0 as usize] && global_nn[b.0 as usize]
+                }
                 Op::StructGet { ty, field, .. } => {
                     matches!(
                         &module.gc_type(ty).composite,

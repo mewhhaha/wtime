@@ -167,7 +167,8 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
 ### Register Convention
 - Pinned: `Rsp` (16-byte aligned guest stack), `R15` (`Ctx*`), `R14` (`mem_base`,
   `NULL` for 0-capacity memories), `R13` (`mem_len`), `R12` (optional hottest
-  mutable `i32`/`i64` global, synced at every C/host boundary).
+  mutable `i32`/`i64` global, synced at every C/host boundary). Optimized leaf
+  functions in modules without linear memory may save and reuse `R14`.
 - Scratch: `R11` / `Xmm15` (trap code `R11d = 0 | 1..22`, cycle break),
   `R10` / `Xmm14` (secondary scratch).
 - Allocatable: GP `Rax, Rcx, Rdx, Rsi, Rdi, R8, R9` (caller-saved) + `Rbx, Rbp`

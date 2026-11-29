@@ -4556,12 +4556,24 @@ pub fn emit_a64_helper_standalone_fs() -> Result<A64Asm, String> {
     a.str_uimm(true, Reg::X5, Reg::X2, 8);
     a.mov_imm64(Reg::X6, RESOLVE_BENEATH);
     a.str_uimm(true, Reg::X6, Reg::X2, 16);
+    // RESOLVE_BENEATH can return EAGAIN if a concurrent rename races with
+    // traversal through a symlink containing "..". Retry with the same policy.
+    let lbl_open = a.new_label();
+    let lbl_open_done = a.new_label();
+    a.mov_imm32(Reg::X7, 8);
+    a.mov_imm64(Reg::X6, (-11i64) as u64); // -EAGAIN
+    a.bind(lbl_open);
     a.mov_imm32(Reg::X3, POLICY_OFF_DIR_FDS as u32);
     a.add_r(true, Reg::X3, Reg::X21, Reg::X3);
     a.ldr_reg_scaled(true, Reg::X0, Reg::X3, Reg::X24, false);
     // X1 = rel_path, X2 = &open_how
     a.mov_imm32(Reg::X3, 24);
     emit_syscall(&mut a, SYS_OPENAT2);
+    a.cmp_r(true, Reg::X0, Reg::X6);
+    a.b_cond(Cond::Ne, lbl_open_done);
+    a.sub_imm(false, Reg::X7, Reg::X7, 1);
+    a.cbnz(false, Reg::X7, lbl_open);
+    a.bind(lbl_open_done);
     let lbl_no_restore = a.new_label();
     a.ldr_uimm(true, Reg::X4, Reg::SP, 80);
     a.cbz(true, Reg::X4, lbl_no_restore);

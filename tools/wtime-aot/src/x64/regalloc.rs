@@ -72,6 +72,8 @@ pub struct AllocConfig {
     pub allow_r12: bool,
     /// True when `layout.fixed_mem_bytes.is_some()`, freeing `R13` as a 4th callee-saved GP register.
     pub allow_r13: bool,
+    /// Free the memory base in memoryless leaf functions.
+    pub allow_r14: bool,
     /// True when BMI2 `shlx`/`shrx`/`sarx` are enabled, eliminating `RCX` clobbers on variable shifts.
     pub has_bmi2: bool,
     /// True when AVX-512VL (`x64-v4`) is enabled, unlocking `Xmm16..Xmm31` (30 allocatable XMM regs).
@@ -83,7 +85,26 @@ pub struct AllocConfig {
 }
 
 impl AllocConfig {
-    pub fn gp_alloc(self) -> ([Gp; 11], usize) {
+    /// Calls can switch memory contexts, including when the caller has no memory.
+    /// Only borrow the incoming base across code that cannot make a Wasm call.
+    pub fn for_function(mut self, ir: &IrFunc) -> Self {
+        self.allow_r14 = self.allow_r14
+            && !ir.blocks.iter().any(|bb| {
+                matches!(
+                    bb.term,
+                    Term::ReturnCall { .. }
+                        | Term::ReturnCallIndirect { .. }
+                        | Term::CallCatch { .. }
+                        | Term::CallIndirectCatch { .. }
+                ) || bb
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }))
+            });
+        self
+    }
+
+    pub fn gp_alloc(self) -> ([Gp; 12], usize) {
         let mut regs = [
             Gp::Rax,
             Gp::Rcx,
@@ -96,6 +117,7 @@ impl AllocConfig {
             Gp::Rbp,
             Gp::R12,
             Gp::R13,
+            Gp::R14,
         ];
         let mut n = 9usize;
         if self.allow_r12 {
@@ -106,11 +128,15 @@ impl AllocConfig {
             regs[n] = Gp::R13;
             n += 1;
         }
+        if self.allow_r14 {
+            regs[n] = Gp::R14;
+            n += 1;
+        }
         (regs, n)
     }
 
-    pub fn gp_callee_saved(self) -> ([Gp; 4], usize) {
-        let mut regs = [Gp::Rbx, Gp::Rbp, Gp::R12, Gp::R13];
+    pub fn gp_callee_saved(self) -> ([Gp; 5], usize) {
+        let mut regs = [Gp::Rbx, Gp::Rbp, Gp::R12, Gp::R13, Gp::R14];
         let mut n = 2usize;
         if self.allow_r12 {
             regs[n] = Gp::R12;
@@ -118,6 +144,10 @@ impl AllocConfig {
         }
         if self.allow_r13 {
             regs[n] = Gp::R13;
+            n += 1;
+        }
+        if self.allow_r14 {
+            regs[n] = Gp::R14;
             n += 1;
         }
         (regs, n)
@@ -128,6 +158,7 @@ impl AllocConfig {
         matches!(g, Gp::Rbx | Gp::Rbp)
             || (self.allow_r12 && matches!(g, Gp::R12))
             || (self.allow_r13 && matches!(g, Gp::R13))
+            || (self.allow_r14 && matches!(g, Gp::R14))
     }
 
     #[inline]
@@ -137,6 +168,7 @@ impl AllocConfig {
             Gp::Rax | Gp::Rcx | Gp::Rdx | Gp::Rsi | Gp::Rdi | Gp::R8 | Gp::R9 | Gp::Rbx | Gp::Rbp
         ) || (self.allow_r12 && matches!(g, Gp::R12))
             || (self.allow_r13 && matches!(g, Gp::R13))
+            || (self.allow_r14 && matches!(g, Gp::R14))
     }
 
     #[inline]
@@ -3076,7 +3108,7 @@ pub fn allocate_with_config_and_scratch(
     const GP_CALLER_COUNT: usize = 7;
     // Preferred free-reg order (indices into `gp_alloc`): non-fixed caller-saved first (`R8, R9, Rsi, Rdi`),
     // then `Rcx, Rdx, Rax`, then callee-saved (`Rbx, Rbp, R12, R13`).
-    const GP_PREF_ORDER: [usize; 11] = [5, 6, 3, 4, 1, 2, 0, 7, 8, 9, 10];
+    const GP_PREF_ORDER: [usize; 12] = [5, 6, 3, 4, 1, 2, 0, 7, 8, 9, 10, 11];
 
     for (idx, iv) in gp_intervals.iter().enumerate() {
         if let Some(bg) = budget

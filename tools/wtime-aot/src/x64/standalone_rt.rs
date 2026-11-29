@@ -4265,8 +4265,19 @@ pub fn emit_helper_standalone_fs() -> Result<Asm, String> {
     );
     a.lea(true, Gp::Rdx, Mem::base_disp(Gp::Rbx, POLICY_OFF_OPEN_HOW));
     a.mov_ri32(Gp::R10, 24);
+    // RESOLVE_BENEATH can return EAGAIN if a concurrent rename races with
+    // traversal through a symlink containing "..". Retry with the same policy.
+    let lbl_open = a.new_label();
+    let lbl_open_done = a.new_label();
+    a.mov_ri32(Gp::R8, 8);
+    a.bind(lbl_open);
     a.mov_ri32(Gp::Rax, SYS_OPENAT2);
     a.syscall();
+    a.cmp_ri(true, Gp::Rax, -11); // -EAGAIN
+    a.jcc(Cond::Ne, lbl_open_done);
+    a.sub_ri(false, Gp::R8, 1);
+    a.jcc(Cond::Ne, lbl_open);
+    a.bind(lbl_open_done);
     let lbl_no_restore = a.new_label();
     a.mov_rm(true, Gp::Rcx, split_at);
     a.test_rr(true, Gp::Rcx, Gp::Rcx);
