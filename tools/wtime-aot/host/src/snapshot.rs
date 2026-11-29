@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use wtime_aot::sha256::Sha256;
+use sha2::{Digest, Sha256};
 use wtime_aot::x64::CTX_HEADER_BYTES;
 use wtime_aot::x64::module::{
     GC_HDR_KIND_ARRAY, GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT, GcStorageKind,
@@ -312,9 +312,7 @@ impl StoreSnapshot {
             write_root_word(&mut out, rw);
         }
 
-        let mut hasher = Sha256::new();
-        hasher.update(&out);
-        let digest = hasher.finish();
+        let digest = Sha256::digest(&out);
         out.extend_from_slice(&digest);
         out
     }
@@ -327,10 +325,7 @@ impl StoreSnapshot {
         let payload_len = bytes.len() - 32;
         let payload = &bytes[..payload_len];
         let expected_digest = &bytes[payload_len..];
-        let mut hasher = Sha256::new();
-        hasher.update(payload);
-        let actual_digest = hasher.finish();
-        if actual_digest.as_slice() != expected_digest {
+        if &Sha256::digest(payload)[..] != expected_digest {
             return Err(Error::msg("StoreSnapshot SHA-256 checksum mismatch"));
         }
 

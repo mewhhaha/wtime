@@ -14,6 +14,7 @@ wtime-aot = { path = ".." }
 wtime-types = { path = "../../../crates/wtime-types" }
 wtime-validate = { path = "../../../crates/wtime-validate" }
 libc = "0.2"
+sha2 = "0.10.9"
 
 [dev-dependencies]
 wat = "1"
