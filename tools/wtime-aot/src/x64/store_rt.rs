@@ -34,6 +34,9 @@ use super::{
 /// Current `StoreCdylib` binary ABI version verified by `wtime-aot-host`.
 pub const STORE_ABI_VERSION: u32 = 2;
 
+/// Descriptor flag for modules whose initializer honors the skip-start header field.
+pub const STORE_FLAG_SKIP_START: u32 = 1 << 3;
+
 /// Single exported ELF symbol for every `X64Target::StoreCdylib` `.so` image.
 pub const STORE_EXPORT_NAMES: [&str; 1] = ["wt_store_get_desc"];
 
@@ -1135,7 +1138,12 @@ pub fn emit_store_get_desc(
     let mut a = Asm::with_capacity(256);
     let flags = u32::from(module.uses_gc)
         | (u32::from(module.uses_exceptions) << 1)
-        | (u32::from(module.uses_threads) << 2);
+        | (u32::from(module.uses_threads) << 2)
+        | if module.start.is_some() {
+            STORE_FLAG_SKIP_START
+        } else {
+            0
+        };
     a.mov_mi32(false, Mem::base_disp(Gp::Rdi, 0), STORE_ABI_VERSION as i32);
     a.mov_mi32(false, Mem::base_disp(Gp::Rdi, 4), flags as i32);
     a.mov_ri64(Gp::Rax, layout.total_bytes as u64);
@@ -2389,6 +2397,13 @@ fn emit_store_init_instance(
     // 6. Execute `start` function `() -> ()` (if any), managing `gc_walk_stop_rsp` cleanly.
     a.xor_rr(false, Gp::R11, Gp::R11);
     if let Some(s) = module.start {
+        a.mov_rm(
+            false,
+            Gp::Rax,
+            Mem::base_disp(Gp::R15, super::OFF_STORE_SKIP_START),
+        );
+        a.test_rr(false, Gp::Rax, Gp::Rax);
+        a.jcc(Cond::Ne, lbl_done);
         // Align `rsp % 16 == 0` for `call`: currently `rsp % 16 == 8`, so `sub rsp, 8`!
         a.sub_ri(true, Gp::Rsp, 8);
         a.mov_rm(true, Gp::Rbx, Mem::base_disp(Gp::R15, OFF_STORE_PTR));

@@ -1,8 +1,9 @@
 //! Process-wide fault handler (`SIGSEGV`/`SIGBUS`/`SIGFPE`/`SIGILL`) and fault-based
-//! `InterruptHandle` for zero-overhead Wasm execution preemption.
+//! `InterruptHandle` for Wasm execution preemption.
 //!
 //! When `InterruptHandle::interrupt()` is called on a `Store`, it `mprotect(..., PROT_NONE)`s
-//! the Store's active GC heap and private linear memories.
+//! the Store's active GC heap and private linear memories. Native Store loop headers also
+//! read the Store's interrupt code, so register-only loops observe the same request.
 //! - If Wasm code (`RIP` inside a registered `StoreCdylib` code range) faults on an interrupted
 //!   range, the handler restores `PROT_READ | PROT_WRITE` and `siglongjmp`s back to the active
 //!   export-entry boundary with `Trap::Interrupt`.
@@ -11,7 +12,7 @@
 //!   cleanly (the deadline thread re-applies `interrupt()` shortly after).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
 use crate::abi::{StoreState, TRAP_INTERRUPT_CODE};
@@ -188,7 +189,7 @@ fn free_interrupt_slot(idx: usize) {
 /// Internal shared state behind `InterruptHandle`.
 pub(crate) struct InterruptState {
     mu: Mutex<Vec<InterruptRegion>>,
-    interrupted: AtomicBool,
+    interrupt_code: AtomicU32,
     /// `true` whenever `interrupt()` has `PROT_NONE`'d one or more regions and they have not yet
     /// been restored via `cancel()` or `restore_all_rw()`. Lets `restore_all_rw()` skip locking
     /// and `mprotect` completely on the hot GC path when no interrupt has fired.
@@ -225,10 +226,15 @@ impl InterruptHandle {
         Self {
             state: Arc::new(InterruptState {
                 mu: Mutex::new(Vec::new()),
-                interrupted: AtomicBool::new(false),
+                interrupt_code: AtomicU32::new(0),
                 any_protected: AtomicBool::new(false),
             }),
         }
+    }
+
+    /// The Store retains the Arc behind this word for the lifetime of every instance.
+    pub(crate) fn poll_word(&self) -> *const u32 {
+        self.state.interrupt_code.as_ptr()
     }
 
     /// Registers or updates an interruptible committed RW memory range `[base, base + rw_len)`.
@@ -265,8 +271,10 @@ impl InterruptHandle {
     /// Preempts Wasm code executing in the target `Store` by removing access to its GC heap and
     /// private linear memories. Safe to call repeatedly from any thread.
     pub fn interrupt(&self) {
-        self.state.interrupted.store(true, Ordering::Release);
         let regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.state
+            .interrupt_code
+            .store(TRAP_INTERRUPT_CODE, Ordering::Release);
         self.state.any_protected.store(true, Ordering::Release);
         for r in regions.iter() {
             if r.base == 0 || r.rw_len == 0 {
@@ -286,9 +294,8 @@ impl InterruptHandle {
 
     /// Withdraws any pending interrupt and restores RW access to all protected Store regions.
     pub fn cancel(&self) {
-        self.state.interrupted.store(false, Ordering::Release);
         let regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.state.interrupted.store(false, Ordering::Release);
+        self.state.interrupt_code.store(0, Ordering::Release);
         if !self.state.any_protected.load(Ordering::Acquire) {
             return;
         }
@@ -314,9 +321,7 @@ impl InterruptHandle {
     /// Restores RW permissions on all regions after trapping or before host GC/memory operations.
     #[inline]
     pub(crate) fn restore_all_rw(&self) {
-        if !self.state.any_protected.load(Ordering::Acquire)
-            && !self.state.interrupted.load(Ordering::Acquire)
-        {
+        if !self.state.any_protected.load(Ordering::Acquire) && !self.is_interrupted() {
             return;
         }
         let regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -343,7 +348,7 @@ impl InterruptHandle {
 
     #[inline]
     pub fn is_interrupted(&self) -> bool {
-        self.state.interrupted.load(Ordering::Acquire)
+        self.state.interrupt_code.load(Ordering::Acquire) != 0
     }
 }
 

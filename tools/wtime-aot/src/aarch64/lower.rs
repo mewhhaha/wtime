@@ -8988,6 +8988,21 @@ pub fn lower_ir_to_aarch64(
             }
         }
         l.asm.bind(l.bb_labels[bid as usize]);
+        if l.layout.is_store && l.ir.blocks[bid as usize].is_loop_header {
+            let resume = l.asm.new_label();
+            let trap = l.epilogue_trap_lbl();
+            l.asm.ldr_uimm(
+                true,
+                SGP1,
+                CTX_REG,
+                crate::x64::OFF_STORE_INTERRUPT_WORD as u32,
+            );
+            l.asm.cbz(true, SGP1, resume);
+            l.asm.ldr_uimm(false, SGP1, SGP1, 0);
+            l.asm.cbz(false, SGP1, resume);
+            l.asm.b(trap);
+            l.asm.bind(resume);
+        }
         l.cur_bb = bid;
         l.live_flags = None;
         let bb = &l.ir.blocks[bid as usize];

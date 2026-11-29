@@ -355,6 +355,7 @@ pub struct Config {
     pub(crate) wasm_exceptions: bool,
     pub(crate) wasm_threads: bool,
     pub(crate) shared_memory: bool,
+    pub(crate) wasm_memory_views: bool,
     pub(crate) wasm_multi_memory: bool,
     pub(crate) wasm_tail_call: bool,
     pub(crate) wasm_branch_hinting: bool,
@@ -397,6 +398,7 @@ impl Config {
             wasm_exceptions: true,
             wasm_threads: true,
             shared_memory: true,
+            wasm_memory_views: false,
             wasm_multi_memory: true,
             wasm_tail_call: true,
             wasm_branch_hinting: true,
@@ -488,6 +490,12 @@ impl Config {
 
     pub fn shared_memory(&mut self, enable: bool) -> &mut Self {
         self.shared_memory = enable;
+        self
+    }
+
+    /// Enable exporting fixed native views of Store-private linear memories.
+    pub fn wasm_memory_views(&mut self, enable: bool) -> &mut Self {
+        self.wasm_memory_views = enable;
         self
     }
 

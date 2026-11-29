@@ -1362,10 +1362,14 @@ impl MemoryType {
 
     /// Wasm import-matching check (`self` = actual memory type, `expected` = import requirement).
     pub fn matches(&self, expected: &Self) -> bool {
+        self.matches_with_size(expected, self.minimum())
+    }
+
+    pub(crate) fn matches_with_size(&self, expected: &Self, pages: u64) -> bool {
         if self.is_64 != expected.is_64 || self.shared != expected.shared {
             return false;
         }
-        if self.min_pages < expected.min_pages {
+        if pages < expected.min_pages {
             return false;
         }
         match (self.max_pages, expected.max_pages) {

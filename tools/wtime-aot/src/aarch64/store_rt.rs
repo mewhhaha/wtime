@@ -267,7 +267,12 @@ pub fn emit_a64_store_get_desc(
     let mut a = A64Asm::new();
     let flags = u32::from(module.uses_gc)
         | (u32::from(module.uses_exceptions) << 1)
-        | (u32::from(module.uses_threads) << 2);
+        | (u32::from(module.uses_threads) << 2)
+        | if module.start.is_some() {
+            crate::x64::store_rt::STORE_FLAG_SKIP_START
+        } else {
+            0
+        };
     a.mov_imm32(Reg::X1, STORE_ABI_VERSION);
     a.str_uimm(false, Reg::X1, Reg::X0, 0);
     a.mov_imm32(Reg::X1, flags);
@@ -2445,6 +2450,13 @@ fn emit_a64_store_init_instance(
     // 6. Execute `start` function `() -> ()` (if any), managing `gc_walk_stop_rsp` cleanly.
     a.movz(false, SGP1, 0, 0);
     if let Some(s) = module.start {
+        a.ldr_uimm(
+            false,
+            Reg::X9,
+            CTX_REG,
+            crate::x64::OFF_STORE_SKIP_START as u32,
+        );
+        a.cbnz(false, Reg::X9, lbl_done);
         a.ldr_uimm(true, Reg::X19, CTX_REG, OFF_STORE_PTR as u32);
         a.ldr_uimm(true, Reg::X20, Reg::X19, GC_OFF_WALK_STOP_RSP as u32);
         a.sub_imm(true, Reg::X0, Reg::SP, 8);
