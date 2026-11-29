@@ -1,7 +1,7 @@
 //! Private linear memory (`Memory`) and multi-threaded `SharedMemory` with `atomic.wait`/`notify`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,106 @@ const ALIAS_MAPPING_FLAGS: libc::c_int = libc::MAP_SHARED | libc::MAP_NORESERVE;
 #[cfg(not(target_os = "linux"))]
 const ALIAS_MAPPING_FLAGS: libc::c_int = libc::MAP_PRIVATE;
 
+/// An optional aggregate cap on committed linear memory bytes. Clones share the same
+/// counter. Imports and buffer views keep the original backing's charge.
+#[derive(Clone, Debug)]
+pub struct LinearMemoryBudget(Arc<BudgetState>);
+
+#[derive(Debug)]
+struct BudgetState {
+    limit: usize,
+    used: AtomicUsize,
+}
+
+impl LinearMemoryBudget {
+    /// Create a budget measured in bytes for new Wasm memory allocations.
+    pub fn new(limit: usize) -> Self {
+        Self(Arc::new(BudgetState {
+            limit,
+            used: AtomicUsize::new(0),
+        }))
+    }
+
+    /// Committed bytes currently charged to this budget.
+    pub fn used(&self) -> usize {
+        self.0.used.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug)]
+struct BackingCharge {
+    budget: LinearMemoryBudget,
+    bytes: AtomicUsize,
+}
+
+impl Drop for BackingCharge {
+    fn drop(&mut self) {
+        self.budget
+            .0
+            .used
+            .fetch_sub(*self.bytes.get_mut(), Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+struct MemoryAccount(Option<Arc<BackingCharge>>);
+
+impl MemoryAccount {
+    fn new(budget: Option<&LinearMemoryBudget>) -> Self {
+        Self(budget.map(|budget| {
+            Arc::new(BackingCharge {
+                budget: budget.clone(),
+                bytes: AtomicUsize::new(0),
+            })
+        }))
+    }
+
+    fn reserve(&self, bytes: usize) -> Result<MemoryReservation<'_>> {
+        if let Some(charge) = &self.0 {
+            let budget = &charge.budget.0;
+            budget
+                .used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(bytes)
+                        .filter(|&total| total <= budget.limit)
+                })
+                .map_err(|_| Error::msg("aggregate linear memory budget exceeded"))?;
+        }
+        Ok(MemoryReservation {
+            account: self,
+            bytes,
+        })
+    }
+}
+
+struct MemoryReservation<'a> {
+    account: &'a MemoryAccount,
+    bytes: usize,
+}
+
+impl MemoryReservation<'_> {
+    fn commit(mut self) {
+        if let Some(charge) = &self.account.0 {
+            charge.bytes.fetch_add(self.bytes, Ordering::Relaxed);
+        }
+        self.bytes = 0;
+    }
+}
+
+impl Drop for MemoryReservation<'_> {
+    fn drop(&mut self) {
+        if self.bytes != 0
+            && let Some(charge) = &self.account.0
+        {
+            charge
+                .budget
+                .0
+                .used
+                .fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Owned private linear memory mapping (lives inside `StoreInner::memories`).
 pub(crate) struct PrivateMemoryData {
     pub(crate) ty: MemoryType,
@@ -35,6 +135,7 @@ pub(crate) struct PrivateMemoryData {
     /// Interrupt handle for unregistering on drop and updating committed range on grow.
     pub(crate) interrupt: InterruptHandle,
     aliasable: bool,
+    account: MemoryAccount,
     view_generation: Option<Arc<AtomicBool>>,
 }
 
@@ -44,6 +145,7 @@ impl PrivateMemoryData {
         max_bytes_limit: usize,
         interrupt: InterruptHandle,
         aliasable: bool,
+        budget: Option<&LinearMemoryBudget>,
     ) -> Result<Self> {
         if ty.is_shared() {
             return Err(Error::msg(
@@ -59,6 +161,11 @@ impl PrivateMemoryData {
                 "memory initial size ({init_bytes} B) exceeds Store limit ({max_bytes_limit} B)"
             )));
         }
+        let account = MemoryAccount::new(budget);
+        let charge = account.reserve(
+            usize::try_from(init_bytes)
+                .map_err(|_| Error::msg("memory size exceeds host address space"))?,
+        )?;
         let max_cap_pages = if ty.is_64() {
             (max_bytes_limit as u64 / WASM_PAGE_BYTES).max(MAX_MEM32_PAGES)
         } else {
@@ -114,9 +221,11 @@ impl PrivateMemoryData {
             max_pages: eff_max_pages,
             flags,
         });
+        charge.commit();
         Ok(Self {
             ty,
             desc,
+            account,
             reserve_bytes,
             committed_bytes: init_bytes as usize,
             interrupt,
@@ -139,6 +248,7 @@ impl PrivateMemoryData {
         }
         let added = (new_bytes as usize) - self.committed_bytes;
         if added > 0 {
+            let charge = self.account.reserve(added).ok()?;
             // SAFETY: Within the reserved `mmap` range `[base, base + reserve_bytes)`.
             let rc = unsafe {
                 libc::mprotect(
@@ -150,6 +260,7 @@ impl PrivateMemoryData {
             if rc != 0 {
                 return None;
             }
+            charge.commit();
             self.committed_bytes = new_bytes as usize;
             self.interrupt
                 .set_region(self.desc.base as usize, self.committed_bytes);
@@ -192,10 +303,31 @@ impl PrivateMemoryData {
             .get_or_insert_with(|| Arc::new(AtomicBool::new(true)))
             .clone();
         Ok(PrivateMemoryView(Arc::new(PrivateViewMapping {
+            account: self.account.clone(),
             base,
             len,
             generation,
         })))
+    }
+
+    pub(crate) fn clear_contents(&mut self) {
+        if self.committed_bytes == 0 {
+            return;
+        }
+        // DONTNEED drops private pages, but shared anonymous mappings retain
+        // their backing contents. REMOVE punches holes in that Linux backing.
+        #[cfg(target_os = "linux")]
+        let advice = if self.aliasable {
+            libc::MADV_REMOVE
+        } else {
+            libc::MADV_DONTNEED
+        };
+        #[cfg(not(target_os = "linux"))]
+        let advice = libc::MADV_DONTNEED;
+        // SAFETY: this Store owns the complete committed, writable mapping.
+        if unsafe { libc::madvise(self.desc.base.cast(), self.committed_bytes, advice) } != 0 {
+            self.data_mut().fill(0);
+        }
     }
 
     #[inline]
@@ -275,6 +407,7 @@ impl Drop for SharedWaitRegistration {
 }
 
 pub(crate) struct SharedMemoryInner {
+    account: MemoryAccount,
     pub(crate) ty: MemoryType,
     /// Stable `StoreMemDesc` shared by all threads/instances pointing to this shared memory.
     pub(crate) desc: Box<StoreMemDesc>,
@@ -300,7 +433,7 @@ impl Drop for SharedMemoryInner {
 }
 
 impl SharedMemoryInner {
-    pub(crate) fn new(ty: MemoryType) -> Result<Arc<Self>> {
+    pub(crate) fn new(ty: MemoryType, budget: Option<&LinearMemoryBudget>) -> Result<Arc<Self>> {
         if !ty.is_shared() {
             return Err(Error::msg("SharedMemory::new requires a shared MemoryType"));
         }
@@ -314,6 +447,11 @@ impl SharedMemoryInner {
             .minimum()
             .checked_mul(WASM_PAGE_BYTES)
             .ok_or_else(|| Error::msg("shared memory initial byte size overflow"))?;
+        let account = MemoryAccount::new(budget);
+        let charge = account.reserve(
+            usize::try_from(init_bytes)
+                .map_err(|_| Error::msg("shared memory exceeds host address space"))?,
+        )?;
         let max_bytes = max_pages
             .checked_mul(WASM_PAGE_BYTES)
             .ok_or_else(|| Error::msg("shared memory max byte size overflow"))?;
@@ -358,7 +496,9 @@ impl SharedMemoryInner {
             max_pages,
             flags,
         });
+        charge.commit();
         Ok(Arc::new(Self {
+            account,
             ty,
             desc,
             reserve_bytes,
@@ -402,6 +542,7 @@ impl SharedMemoryInner {
         }
         let added = (new_bytes - cur_bytes) as usize;
         if added > 0 {
+            let charge = self.account.reserve(added)?;
             let rc = unsafe {
                 libc::mprotect(
                     self.desc.base.add(cur_bytes as usize).cast(),
@@ -412,6 +553,7 @@ impl SharedMemoryInner {
             if rc != 0 {
                 return Err(Error::msg("shared memory mprotect commit failed"));
             }
+            charge.commit();
         }
         self.desc.len_bytes.store(new_bytes, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
@@ -560,6 +702,7 @@ pub struct PrivateMemoryView(Arc<PrivateViewMapping>);
 
 #[derive(Debug)]
 struct PrivateViewMapping {
+    account: MemoryAccount,
     base: usize,
     len: usize,
     generation: Arc<AtomicBool>,
@@ -607,13 +750,22 @@ impl PrivateMemoryView {
         let length = self
             .byte_length()
             .ok_or_else(|| Error::msg("private memory view is detached"))?;
-        unsafe { SharedMemoryView::map(self.0.base as *mut u8, destination, offset, length) }
+        unsafe {
+            SharedMemoryView::map(
+                self.0.base as *mut u8,
+                destination,
+                offset,
+                length,
+                &self.0.account,
+            )
+        }
     }
 }
 
 /// A fixed-length alias of shared Wasm pages in an embedding-owned shared arena.
 /// The source and destination reservations outlive the mapping.
 pub struct SharedMemoryView {
+    _source_charge: MemoryAccount,
     destination: SharedMemory,
     offset: usize,
     length: usize,
@@ -622,7 +774,13 @@ pub struct SharedMemoryView {
 
 impl SharedMemoryView {
     #[cfg(not(target_os = "linux"))]
-    unsafe fn map(_: *mut u8, _: &SharedMemory, _: usize, _: usize) -> Result<Self> {
+    unsafe fn map(
+        _: *mut u8,
+        _: &SharedMemory,
+        _: usize,
+        _: usize,
+        _: &MemoryAccount,
+    ) -> Result<Self> {
         Err(Error::msg("native memory views require Linux"))
     }
 
@@ -632,6 +790,7 @@ impl SharedMemoryView {
         destination: &SharedMemory,
         offset: usize,
         length: usize,
+        source_account: &MemoryAccount,
     ) -> Result<Self> {
         if !offset.is_multiple_of(WASM_PAGE_BYTES as usize)
             || offset
@@ -666,6 +825,7 @@ impl SharedMemoryView {
                 // A failed fixed remap can discard the destination VMA. Reinstall
                 // the saved mapping before exposing this arena to safe reads again.
                 let saved = Self {
+                    _source_charge: source_account.clone(),
                     destination: destination.clone(),
                     offset,
                     length,
@@ -676,6 +836,7 @@ impl SharedMemoryView {
             }
         }
         Ok(SharedMemoryView {
+            _source_charge: source_account.clone(),
             destination: destination.clone(),
             offset,
             length,
@@ -754,7 +915,7 @@ impl std::fmt::Debug for SharedMemory {
 impl SharedMemory {
     pub fn new(_engine: &Engine, ty: MemoryType) -> Result<Self> {
         Ok(Self {
-            inner: SharedMemoryInner::new(ty)?,
+            inner: SharedMemoryInner::new(ty, None)?,
         })
     }
 
@@ -781,7 +942,15 @@ impl SharedMemory {
         {
             return Err(Error::msg("invalid shared memory view range"));
         }
-        unsafe { SharedMemoryView::map(self.inner.desc.base, destination, offset, length) }
+        unsafe {
+            SharedMemoryView::map(
+                self.inner.desc.base,
+                destination,
+                offset,
+                length,
+                &self.inner.account,
+            )
+        }
     }
     pub fn ty(&self) -> MemoryType {
         self.inner.ty.clone()

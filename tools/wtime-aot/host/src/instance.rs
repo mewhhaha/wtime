@@ -48,11 +48,15 @@ pub struct Memory {
 impl Memory {
     pub fn new(mut store: impl AsContextMut, ty: MemoryType) -> Result<Self> {
         let inner = store.as_store_inner_mut();
+        if inner.memories.len() + inner.shared_memories.len() >= inner.memory_count_limit {
+            return Err(Error::msg("Store memory count limit exceeded"));
+        }
         let data = PrivateMemoryData::new(
             ty,
             inner.memory_limit_bytes,
             inner.interrupt.clone(),
             inner.engine.config().wasm_memory_views,
+            inner.linear_memory_budget.as_ref(),
         )?;
         let index = inner.memories.len();
         inner.memories.push(data);
@@ -1016,6 +1020,12 @@ impl Instance {
             }
         }
 
+        if inner.memories.len() + inner.shared_memories.len() + meta.defined_mems.len()
+            > inner.memory_count_limit
+        {
+            return Err(Error::msg("Store memory count limit exceeded"));
+        }
+
         // 2. Allocate 16-byte aligned zeroed instance `Ctx` buffer.
         let ctx_bytes = (meta.ctx_total_bytes as usize).max(CTX_HEADER_BYTES);
         let mut ctx_buf: Box<[u8]> = vec![0u8; ctx_bytes].into_boxed_slice();
@@ -1050,7 +1060,12 @@ impl Instance {
                         "initial shared memory exceeds Store memory limit",
                     ));
                 }
-                let sm = SharedMemory::new(&inner.engine, ty)?;
+                let sm = SharedMemory {
+                    inner: crate::memory::SharedMemoryInner::new(
+                        ty,
+                        inner.linear_memory_budget.as_ref(),
+                    )?,
+                };
                 let desc_ptr = sm.inner.desc.as_ref() as *const StoreMemDesc as *mut StoreMemDesc;
                 inner.shared_memories.push(Arc::clone(&sm.inner));
                 mem_handles.push(MemRef::Shared(sm));
@@ -1061,6 +1076,7 @@ impl Instance {
                     inner.memory_limit_bytes,
                     inner.interrupt.clone(),
                     inner.engine.config().wasm_memory_views,
+                    inner.linear_memory_budget.as_ref(),
                 )?;
                 let idx = inner.memories.len();
                 inner.memories.push(data);

@@ -26,6 +26,7 @@ static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
 /// Resource limits for a `Store` (`StoreLimits` / `StoreLimitsBuilder`).
 #[derive(Clone, Debug)]
 pub struct StoreLimits {
+    pub(crate) linear_memory_budget: Option<crate::LinearMemoryBudget>,
     pub(crate) memory_size: usize,
     pub(crate) table_elements: usize,
     pub(crate) instances: usize,
@@ -36,6 +37,7 @@ pub struct StoreLimits {
 impl Default for StoreLimits {
     fn default() -> Self {
         Self {
+            linear_memory_budget: None,
             memory_size: usize::MAX,
             table_elements: 10_000_000,
             instances: 10_000,
@@ -57,6 +59,13 @@ impl StoreLimitsBuilder {
 
     pub fn memory_size(mut self, bytes: usize) -> Self {
         self.limits.memory_size = bytes;
+        self
+    }
+
+    /// Charge new private and shared memory backings to this aggregate byte budget.
+    /// Set it before creating memories. Existing imports retain their owner's budget.
+    pub fn linear_memory_budget(mut self, budget: crate::LinearMemoryBudget) -> Self {
+        self.limits.linear_memory_budget = Some(budget);
         self
     }
 
@@ -247,6 +256,8 @@ pub struct StoreInner {
     pub(crate) interrupt: InterruptHandle,
     pub(crate) gc: GcHeap,
     pub(crate) memory_limit_bytes: usize,
+    pub(crate) memory_count_limit: usize,
+    pub(crate) linear_memory_budget: Option<crate::LinearMemoryBudget>,
     pub(crate) table_elements_limit: usize,
     pub(crate) instances: Vec<InstanceData>,
     pub(crate) memories: Vec<PrivateMemoryData>,
@@ -350,6 +361,8 @@ impl StoreInner {
             interrupt,
             gc,
             memory_limit_bytes: usize::MAX,
+            memory_count_limit: usize::MAX,
+            linear_memory_budget: None,
             table_elements_limit: 10_000_000,
             instances: Vec::new(),
             memories: Vec::new(),
@@ -475,6 +488,9 @@ impl StoreInner {
     /// Applies `StoreLimits` (clamping private memory cap, table element cap, and GC heap cap).
     pub(crate) fn apply_limits(&mut self, limits: &StoreLimits) {
         self.memory_limit_bytes = limits.memory_size;
+        self.memory_count_limit = limits.memories;
+        self.linear_memory_budget
+            .clone_from(&limits.linear_memory_budget);
         self.table_elements_limit = limits.table_elements;
         let cap = limits
             .memory_size

@@ -28,7 +28,9 @@ pub use instance::{
     Caller, Extern, Func, Global, Instance, InstancePre, IntoFunc, Linker, Memory, Table, Tag,
     TypedFunc, WasmParams, WasmResults, WasmRet, WasmTy,
 };
-pub use memory::{PrivateMemoryView, SharedMemory, SharedMemoryView, SharedWaitRegistration};
+pub use memory::{
+    LinearMemoryBudget, PrivateMemoryView, SharedMemory, SharedMemoryView, SharedWaitRegistration,
+};
 pub use module::Module;
 pub use signal::InterruptHandle;
 pub use snapshot::{SnapshotRestoreContext, StoreSnapshot};

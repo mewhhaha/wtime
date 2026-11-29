@@ -1747,14 +1747,7 @@ where
                 Error::msg("StoreSnapshot linear memory size exceeds destination StoreLimits")
             })?;
         }
-        // Reset committed pages via `MADV_DONTNEED` so any bytes written by `init_instance_fn`
-        // become guaranteed zero without faulting untouched zero pages.
-        let reset_len = mem.committed_bytes;
-        if reset_len > 0 {
-            unsafe {
-                let _ = libc::madvise(mem.desc.base.cast(), reset_len, libc::MADV_DONTNEED);
-            }
-        }
+        mem.clear_contents();
         let dst = mem.data_mut();
         for (off, page) in &smem.nonzero_pages {
             let end = (*off + 4096).min(dst.len());
@@ -1769,7 +1762,7 @@ where
         let cur_len = sm.desc.len_bytes.load(Ordering::Acquire);
         if cur_len < ssm.len_bytes {
             let delta_pages = (ssm.len_bytes - cur_len) / WASM_PAGE_BYTES;
-            sm.grow(delta_pages)?;
+            sm.grow_with_limit(delta_pages, mem_limit)?;
         }
         let len = sm.desc.len_bytes.load(Ordering::Acquire) as usize;
         if len > 0 {

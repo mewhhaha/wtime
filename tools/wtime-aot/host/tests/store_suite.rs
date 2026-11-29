@@ -2456,3 +2456,91 @@ fn snapshot_restore_preserves_grown_imports_without_replaying_start() {
     restored.restore_snapshot(&image).unwrap();
     assert_eq!(&dest.data(&restored)[..2], &[0, 91]);
 }
+
+#[test]
+fn aggregate_linear_memory_budget_tracks_guest_growth_and_last_owner() {
+    const PAGE: usize = 65536;
+    let engine = default_engine();
+    let budget = wtime_aot_host::LinearMemoryBudget::new(4 * PAGE);
+    let mut store = Store::new(
+        &engine,
+        StoreLimitsBuilder::new()
+            .linear_memory_budget(budget.clone())
+            .build(),
+    );
+    store.limiter(|limits| limits);
+    let failed = Module::new(
+        &engine,
+        parse_wat("(module (memory 2) (memory 3 3 shared))"),
+    )
+    .unwrap();
+    assert!(Instance::new(&mut store, &failed, &[]).is_err());
+    assert_eq!(budget.used(), 0);
+
+    let owner = Module::new(
+        &engine,
+        parse_wat(
+            r#"(module
+        (memory (export "private") 1 4)
+        (memory (export "shared") 1 4 shared)
+    )"#,
+        ),
+    )
+    .unwrap();
+    let owner = Instance::new(&mut store, &owner, &[]).unwrap();
+    let private = owner.get_memory(&mut store, "private").unwrap();
+    let shared = owner.get_shared_memory(&mut store, "shared").unwrap();
+    let guest = Module::new(
+        &engine,
+        parse_wat(
+            r#"(module
+        (import "x" "p" (memory $p 1 4))
+        (import "x" "s" (memory $s 1 4 shared))
+        (func (export "gp") (param i32) (result i32) (memory.grow $p (local.get 0)))
+        (func (export "gs") (param i32) (result i32) (memory.grow $s (local.get 0)))
+    )"#,
+        ),
+    )
+    .unwrap();
+    let guest =
+        Instance::new(&mut store, &guest, &[private.into(), shared.clone().into()]).unwrap();
+    assert_eq!(budget.used(), 2 * PAGE);
+    let gp = guest.get_typed_func::<i32, i32>(&mut store, "gp").unwrap();
+    let gs = guest.get_typed_func::<i32, i32>(&mut store, "gs").unwrap();
+    assert_eq!(gp.call(&mut store, 1).unwrap(), 1);
+    assert_eq!(gs.call(&mut store, 1).unwrap(), 1);
+    assert_eq!(gp.call(&mut store, 1).unwrap(), -1);
+    assert_eq!(gs.call(&mut store, 1).unwrap(), -1);
+    assert!(shared.grow(1).is_err());
+    assert_eq!(budget.used(), 4 * PAGE);
+    drop(store);
+    assert_eq!(budget.used(), 2 * PAGE);
+    drop(shared);
+    assert_eq!(budget.used(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_discards_initial_data_in_aliasable_private_pages() {
+    let mut config = Config::new();
+    config.wasm_memory_views(true);
+    let engine = Engine::new(&config).unwrap();
+    let module = Module::new(
+        &engine,
+        parse_wat(r#"(module (memory (export "m") 1) (data (i32.const 0) "x"))"#),
+    )
+    .unwrap();
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let memory = instance.get_memory(&mut store, "m").unwrap();
+    memory.write(&mut store, 0, &[0]).unwrap();
+    let image = store.capture_snapshot::<Rooted<EqRef>>(&[]).unwrap();
+    let mut restored = Store::new(&engine, ());
+    let dest = Instance::new_for_snapshot_restore(&mut restored, &module, &[])
+        .unwrap()
+        .get_memory(&mut restored, "m")
+        .unwrap();
+    assert_eq!(dest.data(&restored)[0], b'x');
+    restored.restore_snapshot(&image).unwrap();
+    assert_eq!(dest.data(&restored)[0], 0);
+}
