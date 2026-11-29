@@ -138,6 +138,11 @@ its canonical name.
   Store-owned buffer. The callee consumes them before its first call or GC
   safepoint. Suspended ordinary callers recover their instance context when
   control returns. Regenerate ABI 2 Store native images from their Wasm.
+  On x86-64, GC-enabled Store images set descriptor version bit 31 to require
+  compact safepoint support. A supporting host also loads ordinary ABI 3
+  images. Older hosts reject that bit before registering native code. The
+  collector binary-searches the mapped return PCs and visits the root stream
+  for each live frame. Large frames and root counts use the full-width format.
   The backends also support all 236 fixed-width 128-bit Wasm SIMD opcodes (`0xfd00..=0xfdff`),
   and all 20 `relaxed_simd` opcodes (`0xfd 0x100..=0xfd 0x113`, bit-exact with
   `wtime-runtime`) — mirrored with multi-core parallel compilation (`--jobs`),

@@ -20,7 +20,8 @@ use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so};
 use wtime_aot::x64::lower::TargetIsa;
 use wtime_aot::x64::module::X64Target;
 use wtime_aot::x64::store_rt::{
-    STORE_ABI_VERSION, StoreModuleMeta, decode_store_metadata, ty_to_code, val_type_to_machine_ty,
+    STORE_ABI_VERSION, STORE_COMPACT_MAP_DESC, StoreModuleMeta, decode_store_metadata, ty_to_code,
+    val_type_to_machine_ty,
 };
 #[cfg(target_arch = "x86_64")]
 use wtime_aot::x64::{X64CompileOptions, compile_wasm_to_x64_so};
@@ -1416,7 +1417,7 @@ fn load_so_mmap_file(
     unsafe {
         get_desc(&mut desc);
     }
-    if desc.abi_version != STORE_ABI_VERSION {
+    if !matches!(desc.abi_version, STORE_ABI_VERSION | STORE_COMPACT_MAP_DESC) {
         return Err(Error::msg(format!(
             "StoreCdylib descriptor ABI mismatch: got {}, expected {STORE_ABI_VERSION}",
             desc.abi_version
@@ -1504,7 +1505,7 @@ fn load_so_mmap_slice(
     unsafe {
         get_desc(&mut desc);
     }
-    if desc.abi_version != STORE_ABI_VERSION {
+    if !matches!(desc.abi_version, STORE_ABI_VERSION | STORE_COMPACT_MAP_DESC) {
         return Err(Error::msg(format!(
             "StoreCdylib descriptor ABI mismatch: got {}, expected {STORE_ABI_VERSION}",
             desc.abi_version
@@ -1626,7 +1627,7 @@ fn load_so_dlopen(
     unsafe {
         get_desc(&mut desc);
     }
-    if desc.abi_version != STORE_ABI_VERSION {
+    if !matches!(desc.abi_version, STORE_ABI_VERSION | STORE_COMPACT_MAP_DESC) {
         unsafe {
             let _ = libc::dlclose(dl_handle);
         }

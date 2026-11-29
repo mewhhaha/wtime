@@ -37,6 +37,10 @@ pub const STORE_ABI_VERSION: u32 = 3;
 /// Descriptor flag for modules whose initializer honors the skip-start header field.
 pub const STORE_FLAG_SKIP_START: u32 = 1 << 3;
 
+/// Required descriptor capability. Older hosts check the full ABI word for
+/// equality and reject the image before publishing its safepoint table.
+pub const STORE_COMPACT_MAP_DESC: u32 = STORE_ABI_VERSION | (1 << 31);
+
 /// Single exported ELF symbol for every `X64Target::StoreCdylib` `.so` image.
 pub const STORE_EXPORT_NAMES: [&str; 1] = ["wt_store_get_desc"];
 
@@ -1225,7 +1229,12 @@ pub fn emit_store_get_desc(
         } else {
             0
         };
-    a.mov_mi32(false, Mem::base_disp(Gp::Rdi, 0), STORE_ABI_VERSION as i32);
+    let desc_version = if module.uses_gc {
+        STORE_COMPACT_MAP_DESC
+    } else {
+        STORE_ABI_VERSION
+    };
+    a.mov_mi32(false, Mem::base_disp(Gp::Rdi, 0), desc_version as i32);
     a.mov_mi32(false, Mem::base_disp(Gp::Rdi, 4), flags as i32);
     a.mov_ri64(Gp::Rax, layout.total_bytes as u64);
     a.mov_mr(true, Mem::base_disp(Gp::Rdi, 8), Gp::Rax);

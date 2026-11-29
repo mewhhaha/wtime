@@ -242,7 +242,7 @@ const _: () = assert!(std::mem::size_of::<GcStackChainNode>() == 24);
 #[derive(Clone, Copy, Debug)]
 pub struct SafepointHeader {
     pub num_entries: u32,
-    pub _pad: u32,
+    pub encoding: u32,
     pub entries_rel_off: i32,
     pub slots_rel_off: i32,
 }
@@ -255,6 +255,17 @@ pub struct SafepointEntry {
     pub frame_caller_ret_off: u32,
     pub first_slot_idx: u32,
     pub num_slots: u32,
+}
+
+/// 12-byte Store safepoint record. Slots are relative to the byte stream
+/// following its little-endian u32 length.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct CompactSafepointEntry {
+    pub ret_pc_rel: u32,
+    pub first_byte: u32,
+    pub frame_words: u16,
+    pub num_slots: u16,
 }
 
 /// Type of the `wt_store_get_desc` ELF symbol.

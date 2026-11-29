@@ -472,46 +472,20 @@ pub(crate) fn build_deduped_safepoint_slot_pool<'a>(
     Ok((n_entries, SafepointSlotPool { pool, offsets }))
 }
 
-/// Computes exact byte size of the post-link sorted `SafepointHeader + entries + slots` table.
-pub fn planned_safepoint_table_bytes(def_asms: &[Asm]) -> Result<usize, String> {
-    let (n_entries, slot_pool) = build_deduped_safepoint_slot_pool(
-        def_asms
-            .iter()
-            .flat_map(|asm| asm.safepoints.iter())
-            .map(|sp| (sp.gc_slots.as_slice(), sp.ext_slots.as_slice())),
-    )?;
-    16usize
-        .checked_add(
-            n_entries
-                .checked_mul(16)
-                .ok_or("x64: safepoint table size overflow")?,
-        )
-        .and_then(|v| {
-            v.checked_add(
-                slot_pool
-                    .pool
-                    .len()
-                    .checked_mul(4)
-                    .ok_or("x64: safepoint slots size overflow")
-                    .ok()?,
-            )
-        })
-        .ok_or_else(|| "x64: safepoint table size overflow".into())
-}
+/// In a Store image, a compact entry has a fixed PC key and a byte offset into
+/// the prefix-shared root stream. A common root uses one unsigned stack-word
+/// delta, while 255 introduces a full signed i32 byte offset.
+pub const STORE_COMPACT_SAFEPOINTS: u32 = 1;
 
-/// Appends the post-link sorted `SafepointHeader + entries + slots` table into `rodata` at
-/// `expected_off` (8-byte aligned), returning its `.rodata` offset.
-pub fn emit_safepoint_table_rodata(
-    rodata: &mut Vec<u8>,
-    expected_off: usize,
+/// Builds the final table after text layout so the ELF planner can reserve its
+/// exact length. Standalone collectors use the original fixed-width format.
+pub fn build_safepoint_table(
     def_asms: &[Asm],
     func_text_offs: &[u64],
     n_imports: usize,
     defs_start_off: usize,
-) -> Result<(), String> {
-    debug_assert!(expected_off >= rodata.len());
-    rodata.resize(expected_off, 0);
-
+    store: bool,
+) -> Result<Vec<u8>, String> {
     let mut flat: Vec<(u32, u32, &SafepointRecord)> = Vec::new();
     for (bi, asm) in def_asms.iter().enumerate() {
         let fn_off = func_text_offs[n_imports + bi];
@@ -538,6 +512,85 @@ pub fn emit_safepoint_table_rodata(
     )?;
 
     let num_entries = u32::try_from(flat.len()).map_err(|_| "x64: safepoint count exceeds u32")?;
+    let cap = super::module::MAX_TOTAL_RODATA_BYTES;
+    let wide_len = 16u64 + 16 * u64::from(num_entries) + 4 * slot_pool.pool.len() as u64;
+    let min_compact_len = 20u64 + 12 * u64::from(num_entries) + slot_pool.pool.len() as u64;
+    if wide_len.min(min_compact_len) > cap as u64 {
+        return Err("x64: safepoint table exceeds .rodata cap".into());
+    }
+    let compact = store
+        && flat
+            .iter()
+            .all(|&(_, frame, _)| frame.is_multiple_of(8) && u16::try_from(frame / 8).is_ok())
+        && slot_pool
+            .offsets
+            .keys()
+            .all(|slots| u16::try_from(slots.len()).is_ok());
+    let mut table = Vec::new();
+    if compact {
+        let mut starts: Vec<u32> = slot_pool.offsets.values().copied().collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut offsets = std::collections::HashMap::with_capacity(starts.len());
+        let mut stream = Vec::with_capacity(slot_pool.pool.len());
+        // Each start denotes one maximal vector. Its prefixes share the same
+        // byte offset and stop earlier, even when their last root is escaped.
+        for (i, &start) in starts.iter().enumerate() {
+            let end = starts
+                .get(i + 1)
+                .map_or(slot_pool.pool.len(), |v| *v as usize);
+            offsets.insert(
+                start,
+                u32::try_from(stream.len()).map_err(|_| "compact root pool exceeds u32")?,
+            );
+            let mut prev = 0i32;
+            for &slot in &slot_pool.pool[start as usize..end] {
+                let delta = i64::from(slot) - i64::from(prev);
+                if (0..255 * 8).contains(&delta) && delta % 8 == 0 {
+                    stream.push((delta / 8) as u8);
+                } else {
+                    stream.push(255);
+                    stream.extend_from_slice(&slot.to_le_bytes());
+                }
+                prev = slot;
+            }
+        }
+        let byte_len = u32::try_from(stream.len()).map_err(|_| "compact root pool exceeds u32")?;
+        let slot_off =
+            i32::try_from(16 + 12 * flat.len()).map_err(|_| "compact root section exceeds i32")?;
+        // Some unusual stack layouts consist entirely of 5-byte escapes.
+        let compact_len = slot_off as usize + 4 + stream.len();
+        if (compact_len as u64) < wide_len {
+            if compact_len > cap {
+                return Err("x64: compact safepoint table exceeds .rodata cap".into());
+            }
+            table.reserve_exact(compact_len);
+            ro_push_u32(&mut table, num_entries);
+            ro_push_u32(&mut table, STORE_COMPACT_SAFEPOINTS);
+            ro_push_i32(&mut table, 16);
+            ro_push_i32(&mut table, slot_off);
+            for &(pc, frame, sp) in &flat {
+                let canon = canonical_safepoint_slots(&sp.gc_slots, &sp.ext_slots);
+                let start = if canon.is_empty() {
+                    0
+                } else {
+                    offsets[&slot_pool.offsets[&canon]]
+                };
+                ro_push_u32(&mut table, pc);
+                ro_push_u32(&mut table, start);
+                table.extend_from_slice(&((frame / 8) as u16).to_le_bytes());
+                table.extend_from_slice(&(canon.len() as u16).to_le_bytes());
+            }
+            ro_push_u32(&mut table, byte_len);
+            table.append(&mut stream);
+            return Ok(table);
+        }
+    }
+    if wide_len > cap as u64 {
+        return Err("x64: safepoint table exceeds .rodata cap".into());
+    }
+    table.reserve_exact(wide_len as usize);
+    let rodata = &mut table;
     let entries_rel_off: i32 = 16;
     let slots_rel_off = i32::try_from(16usize + flat.len() * 16)
         .map_err(|_| "x64: safepoint slots offset exceeds i32")?;
@@ -568,7 +621,7 @@ pub fn emit_safepoint_table_rodata(
     for &off in &slot_pool.pool {
         ro_push_i32(rodata, off);
     }
-    Ok(())
+    Ok(table)
 }
 
 /// Emits `HELPER_GC_COLLECT`: preserve-all Cheney semi-space copying garbage collector.

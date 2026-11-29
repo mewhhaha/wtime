@@ -14,7 +14,8 @@ use wtime_aot::x64::module::{
 };
 
 use crate::abi::{
-    GcStackChainNode, SafepointEntry, StoreState, decode_host_extern_slot, encode_host_extern_raw,
+    CompactSafepointEntry, GcStackChainNode, SafepointEntry, StoreState, decode_host_extern_slot,
+    encode_host_extern_raw,
 };
 use crate::config::RegisteredCodeRange;
 use crate::error::{Error, GcHeapOutOfMemory, Result, Trap};
@@ -983,13 +984,11 @@ impl<'a> Collector<'a> {
                 break;
             };
             let frame_rsp = cur_ret_rsp + 8;
-            let slots_base = sp.slots_ptr;
-            for i in 0..sp.entry.num_slots {
-                let slot_off = unsafe { *slots_base.add((sp.entry.first_slot_idx + i) as usize) };
+            for slot_off in sp.slots {
                 let addr = (frame_rsp as i64 + i64::from(slot_off)) as *mut u64;
                 unsafe { self.trace_slot(addr) };
             }
-            cur_ret_rsp = frame_rsp + u64::from(sp.entry.frame_caller_ret_off);
+            cur_ret_rsp = frame_rsp + u64::from(sp.frame_caller_ret_off);
         }
     }
 }
@@ -1735,13 +1734,52 @@ unsafe fn collect_major_gc(
     Ok(())
 }
 
-struct SafepointHit {
-    entry: SafepointEntry,
-    slots_ptr: *const i32,
+enum SafepointSlots<'a> {
+    Wide(std::slice::Iter<'a, i32>),
+    Compact {
+        bytes: &'a [u8],
+        remaining: u16,
+        previous: i32,
+    },
+}
+
+impl Iterator for SafepointSlots<'_> {
+    type Item = i32;
+
+    fn next(&mut self) -> Option<i32> {
+        match self {
+            Self::Wide(roots) => roots.next().copied(),
+            Self::Compact {
+                bytes,
+                remaining,
+                previous,
+            } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                let (&first, rest) = bytes.split_first().expect("truncated compact safepoint");
+                if first == 255 {
+                    let (absolute, tail) = rest.split_at(4);
+                    *previous = i32::from_le_bytes(absolute.try_into().unwrap());
+                    *bytes = tail;
+                } else {
+                    *previous += i32::from(first) * 8;
+                    *bytes = rest;
+                }
+                *remaining -= 1;
+                Some(*previous)
+            }
+        }
+    }
+}
+
+struct SafepointHit<'a> {
+    frame_caller_ret_off: u32,
+    slots: SafepointSlots<'a>,
 }
 
 #[inline]
-fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<SafepointHit> {
+fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<SafepointHit<'_>> {
     let idx = ranges.partition_point(|r| r.code_end <= ret_pc);
     let range = ranges.get(idx)?;
     if ret_pc < range.code_start || ret_pc >= range.code_end || range.safepoint_header.is_null() {
@@ -1752,23 +1790,94 @@ fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<Saf
     if hdr.num_entries == 0 {
         return None;
     }
+    // The registered native module owns these immutable, compiler-produced
+    // rodata ranges. No index or slot data is copied into a worker's heap.
     let hdr_bytes = range.safepoint_header.cast::<u8>();
+    let entries = unsafe { hdr_bytes.offset(hdr.entries_rel_off as isize) };
+    let slots = unsafe { hdr_bytes.offset(hdr.slots_rel_off as isize) };
+    if hdr.encoding == wtime_aot::x64::gc_rt::STORE_COMPACT_SAFEPOINTS {
+        let entries = unsafe {
+            std::slice::from_raw_parts(
+                entries.cast::<CompactSafepointEntry>(),
+                hdr.num_entries as usize,
+            )
+        };
+        let e = entries[entries
+            .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
+            .ok()?];
+        let len = unsafe { slots.cast::<u32>().read() } as usize;
+        let stream = unsafe { std::slice::from_raw_parts(slots.add(4), len) };
+        return Some(SafepointHit {
+            frame_caller_ret_off: u32::from(e.frame_words) * 8,
+            slots: SafepointSlots::Compact {
+                bytes: &stream[e.first_byte as usize..],
+                remaining: e.num_slots,
+                previous: 0,
+            },
+        });
+    }
+    assert_eq!(hdr.encoding, 0, "unknown native safepoint encoding");
     let entries = unsafe {
+        std::slice::from_raw_parts(entries.cast::<SafepointEntry>(), hdr.num_entries as usize)
+    };
+    let e = entries[entries
+        .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
+        .ok()?];
+    let roots = unsafe {
         std::slice::from_raw_parts(
-            hdr_bytes
-                .offset(hdr.entries_rel_off as isize)
-                .cast::<SafepointEntry>(),
-            hdr.num_entries as usize,
+            slots.cast::<i32>().add(e.first_slot_idx as usize),
+            e.num_slots as usize,
         )
     };
-    let pos = entries
-        .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
-        .ok()?;
-    let slots_ptr = unsafe { hdr_bytes.offset(hdr.slots_rel_off as isize).cast::<i32>() };
     Some(SafepointHit {
-        entry: entries[pos],
-        slots_ptr,
+        frame_caller_ret_off: e.frame_caller_ret_off,
+        slots: SafepointSlots::Wide(roots.iter()),
     })
+}
+
+#[cfg(test)]
+#[test]
+fn mapped_safepoints_preserve_prefixes_escapes_and_wide_frames() {
+    use wtime_aot::x64::{
+        asm::{Asm, SafepointRecord},
+        gc_rt::build_safepoint_table,
+    };
+    let slots = [-16, 0, 8, 3000, 3021];
+    for (store, frame, expected_encoding) in [(false, 32, 0), (true, 32, 1), (true, 524288, 0)] {
+        let mut asm = Asm::new();
+        for (i, n) in [0, 1, 3, 4, 5, 4].into_iter().enumerate() {
+            asm.safepoints.push(SafepointRecord {
+                code_off: 2 * i as u32,
+                frame_caller_ret_off: frame,
+                gc_slots: slots[..n].to_vec(),
+                ext_slots: slots[..n.min(1)].to_vec(),
+            });
+        }
+        let table = build_safepoint_table(&[asm], &[16], 0, 16, store).unwrap();
+        // Simulate mapped rodata with the alignment guaranteed by the ELF emitter.
+        let mut mapped = vec![0u32; table.len().div_ceil(4)];
+        for (dst, bytes) in mapped.iter_mut().zip(table.chunks(4)) {
+            let mut word = [0; 4];
+            word[..bytes.len()].copy_from_slice(bytes);
+            *dst = u32::from_le_bytes(word);
+        }
+        assert_eq!(mapped[1], expected_encoding);
+        let ranges = [RegisteredCodeRange {
+            code_start: 100,
+            code_end: 112,
+            safepoint_header: mapped.as_ptr().cast(),
+        }];
+        for (i, n) in [0, 1, 3, 4, 5, 4].into_iter().enumerate() {
+            let pc = 100 + i * 2;
+            let hit = lookup_safepoint(&ranges, pc).unwrap();
+            assert_eq!(hit.frame_caller_ret_off, frame);
+            assert_eq!(hit.slots.collect::<Vec<_>>(), slots[..n]);
+            assert!(lookup_safepoint(&ranges, pc + 1).is_none());
+        }
+        for pc in [99, 112] {
+            assert!(lookup_safepoint(&ranges, pc).is_none());
+        }
+    }
 }
 
 /// Allocates `size_bytes` (8-byte aligned) in the Store's active GC semi-space, triggering GC

@@ -3337,14 +3337,6 @@ fn compile_wasm_to_x64_so_inner(
                 fn_local_rodata_offs.push(reserve_local_ro_len(asm.local_rodata.len())?);
             }
         }
-        let gc_safepoint_ro_off: Option<u64> = if module.uses_gc {
-            let sp_bytes =
-                gc_rt::planned_safepoint_table_bytes(&def_asms).map_err(X64CompileError::Failed)?;
-            Some(reserve_local_ro_len(sp_bytes)?)
-        } else {
-            None
-        };
-
         // 6b. Precompute exact merged `.text` offsets (16-byte aligned per item) without copying
         //     bytes yet, in deterministic order: 1. exports / `_start`, 2. shared helpers,
         //     3. import trampolines, 4. defined functions.
@@ -3434,6 +3426,25 @@ fn compile_wasm_to_x64_so_inner(
         } else {
             planned_text_len
         };
+
+        let safepoint_table = if module.uses_gc {
+            Some(
+                gc_rt::build_safepoint_table(
+                    &def_asms,
+                    &func_text_offs,
+                    n_imports,
+                    defs_start_off,
+                    opts.target == X64Target::StoreCdylib,
+                )
+                .map_err(X64CompileError::Failed)?,
+            )
+        } else {
+            None
+        };
+        let gc_safepoint_ro_off = safepoint_table
+            .as_ref()
+            .map(|table| reserve_local_ro_len(table.len()))
+            .transpose()?;
 
         // 6c. Plan ELF64 layout (shared object or static executable).
         enum PlannedElf {
@@ -3557,16 +3568,9 @@ fn compile_wasm_to_x64_so_inner(
                 }
             }
         }
-        if let Some(sp_off) = gc_safepoint_ro_off {
-            gc_rt::emit_safepoint_table_rodata(
-                &mut rodata,
-                sp_off as usize,
-                &def_asms,
-                &func_text_offs,
-                n_imports,
-                defs_start_off,
-            )
-            .map_err(X64CompileError::Failed)?;
+        if let (Some(sp_off), Some(table)) = (gc_safepoint_ro_off, safepoint_table) {
+            rodata.resize(sp_off as usize, 0);
+            rodata.extend_from_slice(&table);
         }
         debug_assert_eq!(rodata.len(), planned_rodata_len);
 
