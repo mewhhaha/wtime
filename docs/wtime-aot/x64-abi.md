@@ -278,3 +278,12 @@ See [`docs/architecture/security-model.md`](../architecture/security-model.md) f
   `clock_gettime` syscalls completely when `--timing-json` is absent, and Goose skips internal
   `Instant::now()` / `SystemTime::now()` calls when `--timing-json` and `--time-limit` are absent)
   and `--clock-coarsen-ns N` (truncates guest-visible timestamps to multiples of `N` nanoseconds).
+
+### Store loop interruption
+
+In native Store modules, instance header offset 216 holds an optional pointer to a
+Store-owned, aligned 32-bit interrupt word. Store ABI v2 embedders can leave this
+reserved word zero to disable polling. x64 and AArch64 loop headers read the word
+and propagate a nonzero trap code through the ordinary trap epilogue. The Rust
+host retains the word across calls and initializes the pointer again when it
+restores an instance from a snapshot.

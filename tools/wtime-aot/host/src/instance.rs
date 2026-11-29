@@ -1152,6 +1152,9 @@ impl Instance {
                 .offset(OFF_STORE_TABLE_DESCS as isize)
                 .cast::<*const *mut StoreTableDesc>()) = table_desc_ptrs.as_ptr();
             *(ctx_ptr.offset(OFF_STORE_INSTANCE_ID as isize).cast::<u64>()) = inst_id as u64;
+            *(ctx_ptr
+                .offset(wtime_aot::x64::OFF_STORE_INTERRUPT_WORD as isize)
+                .cast::<*const u32>()) = inner.interrupt.poll_word();
         }
 
         inner.instances.push(InstanceData {

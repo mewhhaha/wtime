@@ -13305,6 +13305,21 @@ pub fn lower_ir_to_x64_with_budget(
             l.asm.mark_align16(l.bb_labels[bid as usize]);
         }
         l.asm.bind(l.bb_labels[bid as usize]);
+        if layout.is_store && bb.is_loop_header {
+            let resume = l.asm.new_label();
+            let trap = l.epilogue_trap_lbl();
+            l.asm.mov_rm(
+                true,
+                SCRATCH_GP1,
+                Mem::base_disp(Gp::R15, super::OFF_STORE_INTERRUPT_WORD),
+            );
+            l.asm.test_rr(true, SCRATCH_GP1, SCRATCH_GP1);
+            l.asm.jcc(Cond::E, resume);
+            l.asm.mov_rm(false, SCRATCH_GP1, Mem::base(SCRATCH_GP1));
+            l.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+            l.asm.jcc(Cond::Ne, trap);
+            l.asm.bind(resume);
+        }
         l.cur_bb = bid;
         l.live_flags = None;
         l.spill_cache.clear();

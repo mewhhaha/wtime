@@ -733,6 +733,53 @@ fn shared_memory_multithreaded_atomics_wait_notify_and_grow() {
 }
 
 #[test]
+fn interrupt_finite_compute_and_reuse_store() {
+    let engine = default_engine();
+    let wasm = parse_wat(
+        r#"(module
+        (import "host" "started" (func $started))
+        (func (export "checksum") (param $count i32) (result i32)
+            (local $hash i32)
+            call $started
+            (loop $next
+                local.get $hash i32.const 1664525 i32.mul i32.const 1013904223 i32.add local.set $hash
+                local.get $count i32.const 1 i32.sub local.tee $count br_if $next)
+            local.get $hash))"#,
+    );
+    let module = Module::new(&engine, &wasm).unwrap();
+    let (started, notification) = std::sync::mpsc::channel();
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap("host", "started", move || {
+            let _ = started.send(());
+        })
+        .unwrap();
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let checksum = inst
+        .get_typed_func::<i32, i32>(&mut store, "checksum")
+        .unwrap();
+    let handle = store.interrupt_handle();
+    let timer = std::thread::spawn(move || {
+        notification.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let start = Instant::now();
+        handle.interrupt();
+        (handle, start)
+    });
+    let result = checksum.call(&mut store, 250_000_000);
+    let finished = Instant::now();
+    let (handle, requested) = timer.join().unwrap();
+    assert_eq!(
+        result.unwrap_err().downcast_ref::<Trap>(),
+        Some(&Trap::Interrupt)
+    );
+    assert!(finished.saturating_duration_since(requested) < Duration::from_secs(1));
+    handle.cancel();
+    assert_eq!(checksum.call(&mut store, 1).unwrap(), 1013904223);
+}
+
+#[test]
 fn interrupt_handle_preempts_infinite_wasm_loop_and_recovers() {
     let engine = default_engine();
     let wasm = parse_wat(
