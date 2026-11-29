@@ -1654,10 +1654,12 @@ where
             );
         }
         // Rebase all GC heap pointers with a tight linear pass (`*slot += delta`).
-        for &off in &snap.gc_ref_offsets {
-            let slot = (new_old_base + u64::from(off)) as *mut u64;
-            unsafe {
-                *slot = (*slot).wrapping_add(delta);
+        if delta != 0 {
+            for &off in &snap.gc_ref_offsets {
+                let slot = (new_old_base + u64::from(off)) as *mut u64;
+                unsafe {
+                    *slot = (*slot).wrapping_add(delta);
+                }
             }
         }
         // Remap all `StoreFuncRef` pointers inside GC structs/arrays.
