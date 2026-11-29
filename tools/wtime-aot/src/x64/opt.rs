@@ -16753,11 +16753,13 @@ pub fn optimize_func_stage2_with_options(
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
             }
             if allow_bce {
-                let slp2 = (op_flags & OP_FLAG_F64_LOAD) != 0 && slp_vectorize_f64x2(ir, &dom);
-                if slp2 {
+                let packed = ((op_flags & OP_FLAG_F64_LOAD) != 0 && slp_vectorize_f64x2(ir, &dom))
+                    | slp_vectorize_f32_packs(ir)
+                    | ((op_flags & OP_FLAG_V128_MEM) != 0 && narrow_checked_vector_loads(ir));
+                if packed {
                     optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 }
-                if (slp2 || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
+                if (packed || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
                     && (slp_fuse_f64x4(ir) | slp_fuse_v128_wide(ir))
                 {
                     optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
@@ -16784,11 +16786,14 @@ pub fn optimize_func_stage2_with_options(
                 let op_flags = scratch.op_flags;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 if allow_bce {
-                    let slp2 = (op_flags & OP_FLAG_F64_LOAD) != 0 && slp_vectorize_f64x2(ir, &dom);
-                    if slp2 {
+                    let packed = ((op_flags & OP_FLAG_F64_LOAD) != 0
+                        && slp_vectorize_f64x2(ir, &dom))
+                        | slp_vectorize_f32_packs(ir)
+                        | ((op_flags & OP_FLAG_V128_MEM) != 0 && narrow_checked_vector_loads(ir));
+                    if packed {
                         optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                     }
-                    if (slp2 || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
+                    if (packed || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
                         && (slp_fuse_f64x4(ir) | slp_fuse_v128_wide(ir))
                     {
                         optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
@@ -17070,8 +17075,10 @@ pub fn optimize_func_stage2_with_options(
             }
         }
         if allow_bce {
-            let slp2 = (op_flags & OP_FLAG_F64_LOAD) != 0 && slp_vectorize_f64x2(ir, &dom);
-            if slp2 {
+            let packed = ((op_flags & OP_FLAG_F64_LOAD) != 0 && slp_vectorize_f64x2(ir, &dom))
+                | slp_vectorize_f32_packs(ir)
+                | ((op_flags & OP_FLAG_V128_MEM) != 0 && narrow_checked_vector_loads(ir));
+            if packed {
                 post_rot_changed = true;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
@@ -17079,7 +17086,7 @@ pub fn optimize_func_stage2_with_options(
                     let _ = prune_block_params_with_scratch(ir, &dom, budget, &mut prune_sc)?;
                 }
             }
-            if (slp2 || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
+            if (packed || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
                 && (slp_fuse_f64x4(ir) | slp_fuse_v128_wide(ir))
             {
                 post_rot_changed = true;
@@ -25911,6 +25918,398 @@ fn lower_loop_magic_div_i32(ir: &mut IrFunc, dom: &CfgDom) -> bool {
     }
 
     changed
+}
+
+/// Scalarize a lane read from a checked vector load. Any original bounds
+/// checks still cover all 16 bytes. A write or call ends the forwarding window.
+fn narrow_checked_vector_loads(ir: &mut IrFunc) -> bool {
+    if ir.val_tys.len() > 65_536 {
+        return false;
+    }
+    let mut defs = vec![None; ir.val_tys.len()];
+    let mut version = 0;
+    let mut changed = false;
+    for bb in &mut ir.blocks {
+        version += 1;
+        for inst in &mut bb.insts {
+            if inst.op.has_side_effect()
+                && !matches!(inst.op, Op::BoundsCheck { .. } | Op::Load { .. })
+            {
+                version += 1;
+            }
+            let Some(res) = inst.res else { continue };
+            if let Some(load) = narrow_checked_load(inst.op, &defs, version) {
+                inst.op = load;
+                changed = true;
+            }
+            if let Op::Load {
+                kind: LoadKind::V128 | LoadKind::I64,
+                checked: true,
+                ..
+            } = inst.op
+            {
+                defs[res.0 as usize] = Some((version, inst.op));
+            }
+        }
+    }
+    changed
+}
+
+fn narrow_checked_load(op: Op, defs: &[Option<(u32, Op)>], version: u32) -> Option<Op> {
+    let (val, source, kind, displacement) = match op {
+        Op::V128ExtractLane {
+            kind: SimdLaneKind::I64x2,
+            v,
+            lane,
+        } => (v, LoadKind::V128, LoadKind::I64, u64::from(lane) * 8),
+        Op::V128ExtractLane {
+            kind: SimdLaneKind::I32x4,
+            v,
+            lane,
+        } => (v, LoadKind::V128, LoadKind::I32, u64::from(lane) * 4),
+        Op::I32WrapI64(v) => (v, LoadKind::I64, LoadKind::I32, 0),
+        _ => return None,
+    };
+    let (
+        read_version,
+        Op::Load {
+            kind: read_kind,
+            addr,
+            offset,
+            checked: true,
+        },
+    ) = defs[val.0 as usize]?
+    else {
+        return None;
+    };
+    if read_version == version && read_kind == source {
+        Some(Op::Load {
+            kind,
+            addr,
+            offset: offset.checked_add(displacement)?,
+            checked: true,
+        })
+    } else {
+        None
+    }
+}
+
+/// Reconstruct lane-wise F32 arithmetic before a complete four-lane pack.
+fn slp_vectorize_f32_packs(ir: &mut IrFunc) -> bool {
+    if ir.uses_gc || ir.val_tys.len() > 65_536 {
+        return false;
+    }
+    if !ir.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
+        matches!(
+            inst.op,
+            Op::V128ReplaceLane {
+                kind: SimdLaneKind::F32x4,
+                lane: 3,
+                ..
+            }
+        )
+    }) {
+        return false;
+    }
+
+    let mut defs = vec![None; ir.val_tys.len()];
+    let mut uses = vec![0u32; ir.val_tys.len()];
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let Some(res) = inst.res {
+                defs[res.0 as usize] = Some(inst.op);
+            }
+            inst.op
+                .for_each_use(&ir.val_pool, |v| uses[v.0 as usize] += 1);
+        }
+        bb.term
+            .for_each_use(&ir.val_pool, &ir.br_tables, |v| uses[v.0 as usize] += 1);
+    }
+
+    let mut changed = false;
+    for bb in &mut ir.blocks {
+        if !bb.insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                Op::V128ReplaceLane {
+                    kind: SimdLaneKind::F32x4,
+                    lane: 3,
+                    ..
+                }
+            )
+        }) {
+            continue;
+        }
+        let mut rebuilt = Vec::with_capacity(bb.insts.len());
+        for inst in bb.insts.drain(..) {
+            let Op::V128ReplaceLane {
+                kind: SimdLaneKind::F32x4,
+                lane: 3,
+                v,
+                x,
+            } = inst.op
+            else {
+                rebuilt.push(inst);
+                continue;
+            };
+            let Some(lanes) = f32_pack_lanes(&defs, &uses, v, x) else {
+                rebuilt.push(inst);
+                continue;
+            };
+            let mut pack = F32Pack {
+                defs: &defs,
+                uses: &uses,
+                insts: Vec::new(),
+                masks: Vec::new(),
+                first_val: ir.val_tys.len(),
+                first_mask: ir.v128_consts.len(),
+                saved: 4,
+            };
+            pack.emit_lanes(lanes, 0);
+            if pack.insts.len() >= pack.saved
+                || pack.saved == 4
+                || pack.first_val + pack.insts.len() > MAX_IR_VALS_PER_FN
+            {
+                rebuilt.push(inst);
+                continue;
+            }
+            // The final instruction takes the old result ID. Dead scalar work and the
+            // original splat/insert chain are removed by the ordinary use-driven DCE.
+            let Some(last) = pack.insts.last_mut() else {
+                rebuilt.push(inst);
+                continue;
+            };
+            last.res = inst.res;
+            ir.val_tys
+                .extend(std::iter::repeat_n(Ty::V128, pack.insts.len() - 1));
+            ir.v128_consts.extend(pack.masks);
+            rebuilt.extend(pack.insts);
+            changed = true;
+        }
+        bb.insts = rebuilt;
+    }
+    changed
+}
+
+fn f32_pack_lanes(defs: &[Option<Op>], uses: &[u32], mut v: Val, x: Val) -> Option<[Val; 4]> {
+    let mut lanes = [x; 4];
+    for lane in (1..=2).rev() {
+        if uses[v.0 as usize] != 1 {
+            return None;
+        }
+        let Op::V128ReplaceLane {
+            kind: SimdLaneKind::F32x4,
+            lane: actual,
+            v: prev,
+            x,
+        } = defs[v.0 as usize]?
+        else {
+            return None;
+        };
+        if actual != lane {
+            return None;
+        }
+        lanes[lane as usize] = x;
+        v = prev;
+    }
+    if uses[v.0 as usize] != 1 {
+        return None;
+    }
+    let Op::V128Splat {
+        kind: SimdSplatKind::F32x4,
+        val,
+    } = defs[v.0 as usize]?
+    else {
+        return None;
+    };
+    lanes[0] = val;
+    Some(lanes)
+}
+
+struct F32Pack<'a> {
+    defs: &'a [Option<Op>],
+    uses: &'a [u32],
+    insts: Vec<Inst>,
+    masks: Vec<[u8; 16]>,
+    first_val: usize,
+    first_mask: usize,
+    saved: usize,
+}
+
+impl F32Pack<'_> {
+    fn emit(&mut self, op: Op) -> Val {
+        let val = Val((self.first_val + self.insts.len()) as u32);
+        self.insts.push(Inst { res: Some(val), op });
+        val
+    }
+
+    fn emit_lanes(&mut self, lanes: [Val; 4], depth: u8) -> Val {
+        if lanes.iter().all(|v| *v == lanes[0]) {
+            return self.emit(Op::V128Splat {
+                kind: SimdSplatKind::F32x4,
+                val: lanes[0],
+            });
+        }
+        if depth < 5
+            && let Some(Op::F32Bin(bin, ..)) = self.defs[lanes[0].0 as usize]
+            && let Some(op) = match bin {
+                FloatBinOp::Add => Some(0xfde4),
+                FloatBinOp::Sub => Some(0xfde5),
+                FloatBinOp::Mul => Some(0xfde6),
+                _ => None,
+            }
+            && lanes.iter().all(|v| {
+                self.uses[v.0 as usize] == 1
+                    && matches!(self.defs[v.0 as usize], Some(Op::F32Bin(kind, ..)) if kind == bin)
+            })
+        {
+            let mut left = lanes;
+            let mut right = lanes;
+            for (i, v) in lanes.into_iter().enumerate() {
+                let Some(Op::F32Bin(_, a, b)) = self.defs[v.0 as usize] else {
+                    unreachable!()
+                };
+                left[i] = a;
+                right[i] = b;
+            }
+            let a = self.emit_lanes(left, depth + 1);
+            let b = self.emit_lanes(right, depth + 1);
+            self.saved += 4;
+            return self.emit(Op::V128Bin { op, a, b });
+        }
+
+        if let Some((a, b, mask)) = self.extract_shuffle(lanes) {
+            if a == b && mask == std::array::from_fn(|i| i as u8) {
+                return a;
+            }
+            let lanes_idx = (self.first_mask + self.masks.len()) as u32;
+            self.masks.push(mask);
+            return self.emit(Op::V128Shuffle { a, b, lanes_idx });
+        }
+
+        let mut v = self.emit(Op::V128Splat {
+            kind: SimdSplatKind::F32x4,
+            val: lanes[0],
+        });
+        for (lane, x) in lanes.into_iter().enumerate().skip(1) {
+            if x != lanes[0] {
+                v = self.emit(Op::V128ReplaceLane {
+                    kind: SimdLaneKind::F32x4,
+                    v,
+                    x,
+                    lane: lane as u8,
+                });
+            }
+        }
+        v
+    }
+
+    fn extract_shuffle(&self, lanes: [Val; 4]) -> Option<(Val, Val, [u8; 16])> {
+        let mut a = None;
+        let mut b = None;
+        let mut mask = [0; 16];
+        for (i, x) in lanes.into_iter().enumerate() {
+            let Op::V128ExtractLane {
+                kind: SimdLaneKind::F32x4,
+                v,
+                lane,
+            } = self.defs[x.0 as usize]?
+            else {
+                return None;
+            };
+            let base = if *a.get_or_insert(v) == v {
+                0
+            } else if *b.get_or_insert(v) == v {
+                16
+            } else {
+                return None;
+            };
+            for byte in 0..4 {
+                mask[i * 4 + byte] = base + lane * 4 + byte as u8;
+            }
+        }
+        Some((a?, b.or(a)?, mask))
+    }
+}
+
+#[cfg(test)]
+mod scalar_packing_tests {
+    use super::*;
+
+    #[test]
+    fn narrow_load_retains_checked_extent_and_memory_version() {
+        let vector = Op::Load {
+            kind: LoadKind::V128,
+            addr: Val(0),
+            offset: 7,
+            checked: true,
+        };
+        let read = Op::V128ExtractLane {
+            kind: SimdLaneKind::I64x2,
+            v: Val(1),
+            lane: 1,
+        };
+        let defs = [None, Some((1, vector))];
+        assert!(matches!(
+            narrow_checked_load(read, &defs, 1),
+            Some(Op::Load {
+                kind: LoadKind::I64,
+                addr: Val(0),
+                offset: 15,
+                checked: true
+            })
+        ));
+        assert!(narrow_checked_load(read, &defs, 2).is_none());
+        let unchecked = Op::Load {
+            kind: LoadKind::V128,
+            addr: Val(0),
+            offset: 7,
+            checked: false,
+        };
+        assert!(narrow_checked_load(read, &[None, Some((1, unchecked))], 1).is_none());
+    }
+
+    #[test]
+    fn f32_pack_keeps_subtraction_operand_order() {
+        let mut defs = vec![None; 12];
+        let mut uses = vec![0; 12];
+        let lanes = std::array::from_fn(|i| {
+            defs[i + 8] = Some(Op::F32Bin(
+                FloatBinOp::Sub,
+                Val(i as u32),
+                Val((i + 4) as u32),
+            ));
+            uses[i + 8] = 1;
+            Val((i + 8) as u32)
+        });
+        let mut pack = F32Pack {
+            defs: &defs,
+            uses: &uses,
+            insts: Vec::new(),
+            masks: Vec::new(),
+            first_val: defs.len(),
+            first_mask: 0,
+            saved: 0,
+        };
+        pack.emit_lanes(lanes, 0);
+        assert_eq!(pack.saved, 4);
+        assert!(matches!(
+            pack.insts[0].op,
+            Op::V128Splat { val: Val(0), .. }
+        ));
+        assert!(matches!(
+            pack.insts[4].op,
+            Op::V128Splat { val: Val(4), .. }
+        ));
+        assert!(matches!(
+            pack.insts[8].op,
+            Op::V128Bin {
+                op: 0xfde5,
+                a: Val(15),
+                b: Val(19)
+            }
+        ));
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
