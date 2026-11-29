@@ -2681,6 +2681,58 @@ fn push_simd_op(out: &mut Vec<u8>, op: u16) {
     leb_u32(out, u32::from(op & 0xff));
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_adjacent_f32_loads_keep_lane_bits_and_trap_before_store() {
+    let mut body = Vec::new();
+    for lane in 0..4 {
+        body.extend_from_slice(&[0x20, 0, 0x2a, 2, lane * 4, 0x21, lane + 1]);
+    }
+
+    // Store the packed results at byte 128. A failed last load must not
+    // partially update the result of the previous successful call.
+    body.push(0x41);
+    leb_i32(&mut body, 128);
+    for lane in 0..4 {
+        body.extend_from_slice(&[0x20, lane + 1, 0x43]);
+        body.extend_from_slice(&2.0f32.to_le_bytes());
+        body.push(0x94); // f32.mul
+        if lane == 0 {
+            push_simd_op(&mut body, 0xfd13);
+        } else {
+            push_simd_op(&mut body, 0xfd20);
+            body.push(lane);
+        }
+    }
+    push_simd_op(&mut body, 0xfd0b);
+    body.extend_from_slice(&[0, 0, 0x41, 0]);
+
+    let mut data = vec![1, 0, 0x41];
+    leb_i32(&mut data, 65_520);
+    data.extend_from_slice(&[0x0b, 16]);
+    for value in [1.0f32, -0.0, -2.5, f32::INFINITY] {
+        data.extend_from_slice(&value.to_le_bytes());
+    }
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        section(5, &[1, 1, 1, 1]),
+        export_sec(&[("blot:memory", 2, 0), ("pack", 0, 0)]),
+        code_sec(&[enc_body(&[(4, 0x7d)], &body)]),
+        section(11, &data),
+    ]);
+    assert_oracle_matrix(
+        "adjacent_f32_edge",
+        &wasm,
+        &[
+            c("pack", ArgSpec::I32(65_520)),
+            c("pack", ArgSpec::I32(65_521)),
+        ],
+        &[],
+        &[(128, 16)],
+    );
+}
+
 fn push_v128_const(out: &mut Vec<u8>, bytes: [u8; 16]) {
     out.push(0xfd);
     leb_u32(out, 12);

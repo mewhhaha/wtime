@@ -26012,6 +26012,7 @@ fn slp_vectorize_f32_packs(ir: &mut IrFunc) -> bool {
         return false;
     }
 
+    let mut changed = pack_adjacent_f32_loads(ir);
     let mut defs = vec![None; ir.val_tys.len()];
     let mut uses = vec![0u32; ir.val_tys.len()];
     for bb in &ir.blocks {
@@ -26026,7 +26027,6 @@ fn slp_vectorize_f32_packs(ir: &mut IrFunc) -> bool {
             .for_each_use(&ir.val_pool, &ir.br_tables, |v| uses[v.0 as usize] += 1);
     }
 
-    let mut changed = false;
     for bb in &mut ir.blocks {
         if !bb.insts.iter().any(|inst| {
             matches!(
@@ -26091,6 +26091,82 @@ fn slp_vectorize_f32_packs(ir: &mut IrFunc) -> bool {
     changed
 }
 
+/// Adjacent scalar reads can supply a packed consumer and retain scalar lane
+/// uses. Widen only across consecutive loads, so even when loads can trap
+/// the combined read observes the same bytes before any intervening effects.
+fn pack_adjacent_f32_loads(ir: &mut IrFunc) -> bool {
+    let mut changed = false;
+    for bb in &mut ir.blocks {
+        if bb.insts.len() < 4 {
+            continue;
+        }
+        let mut at = 0;
+        let mut packed = Vec::new();
+        while let Some(group) = bb.insts.get(at..at + 4) {
+            let Op::Load {
+                kind: LoadKind::F32,
+                addr,
+                offset,
+                checked: _,
+            } = group[0].op
+            else {
+                at += 1;
+                continue;
+            };
+            if offset.checked_add(16).is_none()
+                || ir.val_tys.len() == MAX_IR_VALS_PER_FN
+                || !group.iter().enumerate().all(|(lane, inst)| {
+                    matches!(inst.op, Op::Load { kind: LoadKind::F32, addr: a, offset: o, .. }
+                        if a == addr && o == offset + lane as u64 * 4)
+                })
+            {
+                at += 1;
+                continue;
+            }
+            let checked = group
+                .iter()
+                .all(|inst| matches!(inst.op, Op::Load { checked: true, .. }));
+            let vector = Val(ir.val_tys.len() as u32);
+            ir.val_tys.push(Ty::V128);
+            packed.push((
+                at,
+                Inst {
+                    res: Some(vector),
+                    op: Op::Load {
+                        kind: LoadKind::V128,
+                        addr,
+                        offset,
+                        checked,
+                    },
+                },
+            ));
+            for lane in 0..4 {
+                bb.insts[at + lane].op = Op::V128ExtractLane {
+                    kind: SimdLaneKind::F32x4,
+                    v: vector,
+                    lane: lane as u8,
+                };
+            }
+            at += 4;
+        }
+        if !packed.is_empty() {
+            changed = true;
+            let mut loads = packed.into_iter().peekable();
+            let mut rebuilt = Vec::with_capacity(bb.insts.len() + loads.len());
+            for (index, inst) in bb.insts.drain(..).enumerate() {
+                if loads.peek().is_some_and(|(insert, _)| *insert == index)
+                    && let Some((_, load)) = loads.next()
+                {
+                    rebuilt.push(load);
+                }
+                rebuilt.push(inst);
+            }
+            bb.insts = rebuilt;
+        }
+    }
+    changed
+}
+
 fn f32_pack_lanes(defs: &[Option<Op>], uses: &[u32], mut v: Val, x: Val) -> Option<[Val; 4]> {
     let mut lanes = [x; 4];
     for lane in (1..=2).rev() {
@@ -26144,12 +26220,6 @@ impl F32Pack<'_> {
     }
 
     fn emit_lanes(&mut self, lanes: [Val; 4], depth: u8) -> Val {
-        if lanes.iter().all(|v| *v == lanes[0]) {
-            return self.emit(Op::V128Splat {
-                kind: SimdSplatKind::F32x4,
-                val: lanes[0],
-            });
-        }
         if depth < 5
             && let Some(Op::F32Bin(bin, ..)) = self.defs[lanes[0].0 as usize]
             && let Some(op) = match bin {
@@ -26187,6 +26257,12 @@ impl F32Pack<'_> {
             return self.emit(Op::V128Shuffle { a, b, lanes_idx });
         }
 
+        if lanes.iter().all(|v| *v == lanes[0]) {
+            return self.emit(Op::V128Splat {
+                kind: SimdSplatKind::F32x4,
+                val: lanes[0],
+            });
+        }
         let mut v = self.emit(Op::V128Splat {
             kind: SimdSplatKind::F32x4,
             val: lanes[0],
