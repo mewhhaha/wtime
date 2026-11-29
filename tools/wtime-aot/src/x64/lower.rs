@@ -2578,7 +2578,9 @@ impl<'a> Lower<'a> {
                                 Mem::base_disp(SCRATCH_GP1, (gt.canon_id as i32) * 4),
                             );
                             self.asm.shl_imm(false, SCRATCH_GP1, 3);
-                            self.asm.or_ri(false, SCRATCH_GP1, expected_kind as i32);
+                            if expected_kind != 0 {
+                                self.asm.or_ri(false, SCRATCH_GP1, expected_kind as i32);
+                            }
                             self.asm.cmp_rr(false, SCRATCH_GP2, SCRATCH_GP1);
                             self.asm.jcc(Cond::Ne, lbl_false);
                         } else {

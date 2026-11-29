@@ -1765,8 +1765,21 @@ impl Asm {
         self.modrm_reg(b.lo(), a.lo());
     }
 
-    /// `test r/m32/64, imm32` (`[REX.W+B] F7 /0 id`).
+    /// Tests a register against an immediate, preserving the flags of a 32- or 64-bit TEST.
     pub fn test_ri(&mut self, is64: bool, a: Gp, imm: i32) {
+        // With bit 7 and all higher mask bits clear, byte TEST gives the same
+        // zero, parity and sign flags as the full-width operation.
+        if (0..=127).contains(&imm) {
+            if a == Gp::Rax {
+                self.emit_u8(0xa8);
+            } else {
+                self.rex(false, 0, 0, a.hi(), a.lo() >= 4);
+                self.emit_u8(0xf6);
+                self.modrm_reg(0, a.lo());
+            }
+            self.emit_u8(imm as u8);
+            return;
+        }
         self.rex(is64, 0, 0, a.hi(), false);
         self.emit_u8(0xf7);
         self.modrm_reg(0, a.lo());

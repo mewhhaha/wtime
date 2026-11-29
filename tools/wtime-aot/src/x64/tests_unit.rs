@@ -492,6 +492,82 @@ fn asm_rejects_non_pow2_align_local_rodata() {
 }
 
 #[test]
+fn small_test_masks_select_the_byte_register_and_preserve_the_sign_boundary() {
+    for wide in [false, true] {
+        for (reg, mask, bytes) in [
+            (Gp::Rax, 0, &[0xa8, 0][..]),
+            (Gp::Rcx, 1, &[0xf6, 0xc1, 1]),
+            (Gp::Rsp, 1, &[0x40, 0xf6, 0xc4, 1]),
+            (Gp::Rdi, 127, &[0x40, 0xf6, 0xc7, 127]),
+            (Gp::R8, 127, &[0x41, 0xf6, 0xc0, 127]),
+        ] {
+            let mut a = Asm::new();
+            a.test_ri(wide, reg, mask);
+            assert_eq!(a.code, bytes);
+        }
+        let mut a = Asm::new();
+        a.test_ri(wide, Gp::R8, 128);
+        assert_eq!(
+            a.code,
+            [if wide { 0x49 } else { 0x41 }, 0xf7, 0xc0, 128, 0, 0, 0]
+        );
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_immediate_test_flags_match_full_width() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    let mut a = Asm::new();
+    let fail = a.new_label();
+    for wide in [false, true] {
+        for mask in [0, 1, 63, 127, 128, -1] {
+            for value in [0u64, 1, 3, 0x80, 0x81, 1 << 31, 1 << 63, u64::MAX] {
+                let result = value & mask as u64 & if wide { u64::MAX } else { u32::MAX as u64 };
+                a.mov_ri64(Gp::Rdi, value);
+                a.test_ri(wide, Gp::Rdi, mask);
+                for (condition, expected) in [
+                    (Cond::E, result == 0),
+                    (Cond::P, (result as u8).count_ones().is_multiple_of(2)),
+                    (Cond::S, result & (1 << if wide { 63 } else { 31 }) != 0),
+                    (Cond::B, false),
+                    (Cond::O, false),
+                ] {
+                    a.jcc(
+                        if expected {
+                            condition.invert()
+                        } else {
+                            condition
+                        },
+                        fail,
+                    );
+                }
+            }
+        }
+    }
+    a.mov_ri32(Gp::Rdi, 0);
+    let finish = a.new_label();
+    a.jmp(finish);
+    a.bind(fail);
+    a.mov_ri32(Gp::Rdi, 1);
+    a.bind(finish);
+    a.mov_ri32(Gp::Rax, 60); // Linux x86-64 exit(status).
+    a.syscall();
+    a.finish_labels().unwrap();
+    let elf = super::elf::ElfExecLayout::plan(0)
+        .unwrap()
+        .emit(&[], &a.code, 0)
+        .unwrap();
+    let root = crate::build::create_fresh_test_root("wtime-aot-test-flags");
+    let executable = root.0.join("test-flags");
+    crate::build::assert_inside_test_root(&root.0, &executable);
+    fs::write(&executable, elf).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(Command::new(executable).status().unwrap().success());
+}
+
+#[test]
 fn asm_byte_level_encodings() {
     // R12 as valid SIB index: `mov rax, [r14 + r12*4]` -> 4b 8b 04 a6
     let mut a = Asm::new();
@@ -563,10 +639,10 @@ fn asm_byte_level_encodings() {
     // Track 2 additions: test_ri, adc_ri8, shrd_cl, xgetbv, vzeroupper, 256-bit AVX2 VEX, lea_rip_label
     let mut a = Asm::new();
     a.test_ri(false, Gp::Rbp, 8);
-    assert_eq!(a.code, [0xf7, 0xc5, 0x08, 0x00, 0x00, 0x00]);
+    assert_eq!(a.code, [0x40, 0xf6, 0xc5, 0x08]);
     let mut a = Asm::new();
     a.test_ri(true, Gp::R12, 1);
-    assert_eq!(a.code, [0x49, 0xf7, 0xc4, 0x01, 0x00, 0x00, 0x00]);
+    assert_eq!(a.code, [0x41, 0xf6, 0xc4, 0x01]);
     let mut a = Asm::new();
     a.adc_ri8(true, Gp::Rdx, 0);
     assert_eq!(a.code, [0x48, 0x83, 0xd2, 0x00]);

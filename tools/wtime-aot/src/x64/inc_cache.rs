@@ -233,6 +233,7 @@ pub fn compute_abi_hash(
     h.update(MAGIC);
     hash_u32(&mut h, FORMAT_VERSION);
     h.update(salt);
+    h.update(b"compact-immediate-tests\0");
     h.update(&[
         u8::from(isa.has_abm_bmi1),
         u8::from(isa.has_bmi2),
