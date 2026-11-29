@@ -367,7 +367,8 @@ impl Module {
         }
 
         let fingerprint = {
-            let mut h = wtime_aot::sha256::Sha256::new();
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
             h.update(b"WTMODFP1");
             h.update(&STORE_ABI_VERSION.to_le_bytes());
             let arch = std::env::consts::ARCH.as_bytes();
@@ -392,7 +393,7 @@ impl Module {
             }
             h.update(&(meta_slice.len() as u64).to_le_bytes());
             h.update(meta_slice);
-            h.finish()
+            h.finalize().into()
         };
 
         let id = NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed);
