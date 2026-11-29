@@ -766,6 +766,28 @@ fn packed_i16_array_borrow_preserves_units_and_checks_store_and_storage() {
 }
 
 #[test]
+fn packed_i8_array_has_zeroed_padding_after_collection() {
+    let engine = default_engine();
+    let ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I8));
+    let mut store = Store::new(&engine, ());
+    let pre = ArrayRefPre::new(&store, ty);
+    for len in [0, 1, 7, 8, 9] {
+        {
+            let mut garbage = RootScope::new(&mut store);
+            let _ = ArrayRef::new_from_i8_slice(&mut garbage, &pre, &[0xff; 16]).unwrap();
+        }
+        store.gc(None).unwrap();
+        let mut scope = RootScope::new(&mut store);
+        let array =
+            ArrayRef::new_from_i8_slice_padded(&mut scope, &pre, &[0xa5; 16][..len]).unwrap();
+        let mut bytes = vec![0xff; len.next_multiple_of(8)];
+        array.copy_to_i8_slice(&mut scope, &mut bytes).unwrap();
+        assert!(bytes[..len].iter().all(|&byte| byte == 0xa5));
+        assert!(bytes[len..].iter().all(|&byte| byte == 0));
+    }
+}
+
+#[test]
 fn cross_module_exceptions_wasm_and_host_thrown() {
     for policy in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
         check_cross_module_exceptions(policy);

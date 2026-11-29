@@ -3158,12 +3158,41 @@ impl ArrayRef {
 
     /// Allocates an `i8`-packed GC array initialized directly from `bytes` via bulk `memcpy`.
     pub fn new_from_i8_slice(
-        mut store: impl AsContextMut,
+        store: impl AsContextMut,
         pre: &ArrayRefPre,
         bytes: &[u8],
     ) -> Result<Rooted<ArrayRef>> {
         let len = u32::try_from(bytes.len())
             .map_err(|_| Error::from(GcHeapOutOfMemory::new((), bytes.len() as u64)))?;
+        Self::new_i8_slice_with_extent(store, pre, bytes, len)
+    }
+
+    /// Copies `bytes` into a fresh packed GC array, padding its length up to
+    /// a multiple of eight with zeros. The caller retains the logical length.
+    pub fn new_from_i8_slice_padded(
+        store: impl AsContextMut,
+        pre: &ArrayRefPre,
+        bytes: &[u8],
+    ) -> Result<Rooted<ArrayRef>> {
+        let len = (bytes.len() as u64)
+            .checked_add(7)
+            .map(|len| len & !7)
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(|| {
+                Error::from(GcHeapOutOfMemory::new(
+                    (),
+                    (bytes.len() as u64).saturating_add(7),
+                ))
+            })?;
+        Self::new_i8_slice_with_extent(store, pre, bytes, len)
+    }
+
+    fn new_i8_slice_with_extent(
+        mut store: impl AsContextMut,
+        pre: &ArrayRefPre,
+        bytes: &[u8],
+        len: u32,
+    ) -> Result<Rooted<ArrayRef>> {
         let inner = store.as_store_inner_mut();
         let cid = pre.ty.canon_id;
         let is_i8 = matches!(
@@ -3184,6 +3213,10 @@ impl ArrayRef {
             *((ptr + 4) as *mut u32) = len;
             if !bytes.is_empty() {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), (ptr + 8) as *mut u8, bytes.len());
+            }
+            let padding = len as usize - bytes.len();
+            if padding != 0 {
+                std::ptr::write_bytes((ptr + 8 + bytes.len() as u64) as *mut u8, 0, padding);
             }
         }
         Ok(Rooted::from_abi_word(inner, ptr, false, false))
