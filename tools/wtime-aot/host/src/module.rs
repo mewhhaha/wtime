@@ -145,12 +145,8 @@ pub(crate) struct ModuleInner {
     pub(crate) host_tramp_by_sig: HashMap<(Vec<u8>, Vec<u8>), usize>,
     /// Maps `(param_ty_codes, result_ty_codes)` -> index into `desc.export_tramp_table`.
     pub(crate) export_tramp_by_sig: HashMap<(Vec<u8>, Vec<u8>), usize>,
-    /// Export name -> `(ExportKind, index within exported_*)` for fast O(1) lookup.
-    pub(crate) export_index: HashMap<String, (ExportKind, usize)>,
     /// Pre-materialized imports in exact Wasm declaration order.
     pub(crate) imports_cache: Vec<(String, String, ExternType)>,
-    /// Pre-materialized exports.
-    pub(crate) exports_cache: Vec<(String, ExternType)>,
 }
 
 /// Function index descriptor yielded by [`Module::functions`].
@@ -352,73 +348,6 @@ impl Module {
             }
         }
 
-        // Pre-materialize exports + lookup map.
-        let export_count = meta.exported_funcs.len()
-            + meta.exported_globals.len()
-            + meta.exported_mems.len()
-            + meta.exported_tables.len()
-            + meta.exported_tags.len();
-        let mut export_index = HashMap::with_capacity(export_count);
-        let mut exports_cache = Vec::with_capacity(export_count);
-        for (i, (name, fi, _tramp)) in meta.exported_funcs.iter().enumerate() {
-            let ti = meta.func_type_idx[*fi as usize];
-            let gcid = local_type_to_global_canon[ti as usize];
-            let ft = FuncType::from_canon(Arc::clone(&engine.inner), gcid);
-            export_index.insert(name.clone(), (ExportKind::Func, i));
-            exports_cache.push((name.clone(), ExternType::Func(ft)));
-        }
-        for (i, (name, _gi, vt, mutable, _off)) in meta.exported_globals.iter().enumerate() {
-            let content =
-                ValType::from_module_wasm(&engine.inner, *vt, &local_type_to_global_canon);
-            let gt = GlobalType::new(
-                content,
-                if *mutable {
-                    Mutability::Var
-                } else {
-                    Mutability::Const
-                },
-            );
-            export_index.insert(name.clone(), (ExportKind::Global, i));
-            exports_cache.push((name.clone(), ExternType::Global(gt)));
-        }
-        for (i, (name, mi)) in meta.exported_mems.iter().enumerate() {
-            let mi = *mi as usize;
-            let mem_ty = if mi < meta.imported_mems.len() {
-                let (_, _, min_p, _, dmax, is64, shared) = &meta.imported_mems[mi];
-                MemoryType::from_raw(*min_p, *dmax, *is64, *shared)
-            } else {
-                let (_, min_p, _, dmax, is64, shared) =
-                    &meta.defined_mems[mi - meta.imported_mems.len()];
-                MemoryType::from_raw(*min_p, *dmax, *is64, *shared)
-            };
-            export_index.insert(name.clone(), (ExportKind::Memory, i));
-            exports_cache.push((name.clone(), ExternType::Memory(mem_ty)));
-        }
-        for (i, (name, ti)) in meta.exported_tables.iter().enumerate() {
-            let ti = *ti as usize;
-            let raw_tt = if ti < meta.imported_tables.len() {
-                meta.imported_tables[ti].2
-            } else {
-                meta.defined_tables[ti - meta.imported_tables.len()].6
-            };
-            let table_ty =
-                TableType::from_module_wasm(&engine.inner, raw_tt, &local_type_to_global_canon);
-            export_index.insert(name.clone(), (ExportKind::Table, i));
-            exports_cache.push((name.clone(), ExternType::Table(table_ty)));
-        }
-        for (i, (name, tag_i)) in meta.exported_tags.iter().enumerate() {
-            let tag_i = *tag_i as usize;
-            let type_idx = if tag_i < meta.imported_tags.len() {
-                meta.imported_tags[tag_i].2
-            } else {
-                meta.defined_tags[tag_i - meta.imported_tags.len()].1
-            };
-            let gcid = local_type_to_global_canon[type_idx as usize];
-            let ft = FuncType::from_canon(Arc::clone(&engine.inner), gcid);
-            export_index.insert(name.clone(), (ExportKind::Tag, i));
-            exports_cache.push((name.clone(), ExternType::Tag(TagType::new(ft))));
-        }
-
         let id = NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed);
         let inner = Arc::new(ModuleInner {
             id,
@@ -431,9 +360,7 @@ impl Module {
             local_canon_to_global,
             host_tramp_by_sig,
             export_tramp_by_sig,
-            export_index,
             imports_cache,
-            exports_cache,
         });
         inner
             .engine
@@ -614,22 +541,83 @@ impl Module {
     }
 
     pub fn exports(&self) -> impl ExactSizeIterator<Item = ExportType<'_>> + '_ {
-        self.inner.exports_cache.iter().map(|(n, ty)| ExportType {
-            name: n.as_str(),
-            ty: ty.clone(),
+        let meta = &self.inner.meta;
+        (0..meta.export_count()).map(|ordinal| {
+            let (kind, i, name) = meta.export_at(ordinal).unwrap();
+            ExportType {
+                name,
+                ty: self.export_type(kind, i),
+            }
         })
     }
 
+    fn export_type(&self, kind: ExportKind, i: usize) -> ExternType {
+        let meta = &self.inner.meta;
+        let engine = &self.inner.engine.inner;
+        let ids = &self.inner.local_type_to_global_canon;
+        let func = |ty: u32| FuncType::from_canon(Arc::clone(engine), ids[ty as usize]);
+        match kind {
+            ExportKind::Func => {
+                let (_, f, _) = meta.exported_funcs[i];
+                ExternType::Func(func(meta.func_type_idx[f as usize]))
+            }
+            ExportKind::Global => {
+                let (_, _, vt, mutable, _) = meta.exported_globals[i];
+                let content = ValType::from_module_wasm(engine, vt, ids);
+                ExternType::Global(GlobalType::new(
+                    content,
+                    if mutable {
+                        Mutability::Var
+                    } else {
+                        Mutability::Const
+                    },
+                ))
+            }
+            ExportKind::Memory => {
+                let mi = meta.exported_mems[i].1 as usize;
+                let ty = if let Some((_, _, min, _, max, is64, shared)) = meta.imported_mems.get(mi)
+                {
+                    MemoryType::from_raw(*min, *max, *is64, *shared)
+                } else {
+                    let (_, min, _, max, is64, shared) =
+                        meta.defined_mems[mi - meta.imported_mems.len()];
+                    MemoryType::from_raw(min, max, is64, shared)
+                };
+                ExternType::Memory(ty)
+            }
+            ExportKind::Table => {
+                let ti = meta.exported_tables[i].1 as usize;
+                let raw = if let Some((_, _, tt)) = meta.imported_tables.get(ti) {
+                    *tt
+                } else {
+                    meta.defined_tables[ti - meta.imported_tables.len()].6
+                };
+                ExternType::Table(TableType::from_module_wasm(engine, raw, ids))
+            }
+            ExportKind::Tag => {
+                let tag = meta.exported_tags[i].1 as usize;
+                let ti = if let Some((_, _, ti)) = meta.imported_tags.get(tag) {
+                    *ti
+                } else {
+                    meta.defined_tags[tag - meta.imported_tags.len()].1
+                };
+                ExternType::Tag(TagType::new(func(ti)))
+            }
+        }
+    }
+
     pub fn get_export(&self, name: &str) -> Option<ExternType> {
-        self.inner
-            .exports_cache
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, ty)| ty.clone())
+        let export = self.get_export_index(name)?;
+        Some(self.export_type(export.kind, export.index))
     }
 
     pub fn get_export_index(&self, name: &str) -> Option<ModuleExport> {
-        let &(kind, index) = self.inner.export_index.get(name)?;
+        let meta = &self.inner.meta;
+        let pos = meta
+            .exports_by_name
+            .binary_search_by(|&i| meta.export_at(i as usize).unwrap().2.cmp(name))
+            .ok()?;
+        let (kind, index, _) = meta.export_at(meta.exports_by_name[pos] as usize)?;
         Some(ModuleExport {
             module_id: self.inner.id,
             kind,

@@ -140,6 +140,52 @@ pub struct StoreModuleMeta {
     pub elem_dropped_off: Option<i32>,
     pub host_tramp_sigs: Vec<(Vec<u8>, Vec<u8>)>,
     pub export_tramp_sigs: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Export ordinals sorted by external name, in the same five-kind order as reflection.
+    pub exports_by_name: Vec<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StoreExportKind {
+    Func,
+    Global,
+    Memory,
+    Table,
+    Tag,
+}
+
+impl StoreModuleMeta {
+    pub fn export_count(&self) -> usize {
+        self.exported_funcs.len()
+            + self.exported_globals.len()
+            + self.exported_mems.len()
+            + self.exported_tables.len()
+            + self.exported_tags.len()
+    }
+
+    pub fn export_at(&self, mut ordinal: usize) -> Option<(StoreExportKind, usize, &str)> {
+        macro_rules! lookup {
+            ($entries:expr, $kind:ident) => {
+                if let Some(entry) = $entries.get(ordinal) {
+                    return Some((StoreExportKind::$kind, ordinal, entry.0.as_str()));
+                } else {
+                    ordinal -= $entries.len();
+                }
+            };
+        }
+        lookup!(self.exported_funcs, Func);
+        lookup!(self.exported_globals, Global);
+        lookup!(self.exported_mems, Memory);
+        lookup!(self.exported_tables, Table);
+        self.exported_tags
+            .get(ordinal)
+            .map(|e| (StoreExportKind::Tag, ordinal, e.0.as_str()))
+    }
+
+    fn index_exports(&self) -> Vec<u32> {
+        let mut ordinals: Vec<u32> = (0..self.export_count() as u32).collect();
+        ordinals.sort_unstable_by_key(|&i| self.export_at(i as usize).unwrap().2);
+        ordinals
+    }
 }
 
 // ---- Compact binary metadata codec (shared by compiler and host loader) ----
@@ -642,6 +688,10 @@ pub fn encode_store_metadata(m: &StoreModuleMeta) -> Vec<u8> {
         e.u32(rs.len() as u32);
         e.buf.extend_from_slice(rs);
     }
+    // Optional trailing index. Older readers finish after the trampoline signatures.
+    for &ordinal in &m.exports_by_name {
+        e.u32(ordinal);
+    }
     e.buf
 }
 
@@ -812,7 +862,7 @@ pub fn decode_store_metadata(bytes: &[u8]) -> Result<StoreModuleMeta, String> {
         let rs = d.take(nr)?.to_vec();
         export_tramp_sigs.push((ps, rs));
     }
-    Ok(StoreModuleMeta {
+    let mut meta = StoreModuleMeta {
         abi_version,
         uses_gc,
         uses_exceptions,
@@ -846,7 +896,36 @@ pub fn decode_store_metadata(bytes: &[u8]) -> Result<StoreModuleMeta, String> {
         elem_dropped_off,
         host_tramp_sigs,
         export_tramp_sigs,
-    })
+        exports_by_name: Vec::new(),
+    };
+    if d.pos == bytes.len() {
+        meta.exports_by_name = meta.index_exports();
+    } else {
+        let count = meta.export_count();
+        if bytes.len() - d.pos
+            != count
+                .checked_mul(4)
+                .ok_or("store_meta: export index overflow")?
+        {
+            return Err("store_meta: invalid export directory length".into());
+        }
+        // A strictly sorted list of count valid names is a complete permutation.
+        let mut ordinals = Vec::with_capacity(count);
+        let mut previous = None;
+        for _ in 0..count {
+            let ordinal = d.u32()?;
+            let (_, _, name) = meta
+                .export_at(ordinal as usize)
+                .ok_or("store_meta: invalid export ordinal")?;
+            if previous.is_some_and(|prev| prev >= name) {
+                return Err("store_meta: unsorted export directory".into());
+            }
+            previous = Some(name);
+            ordinals.push(ordinal);
+        }
+        meta.exports_by_name = ordinals;
+    }
+    Ok(meta)
 }
 
 fn ref_family_code(f: GcRefFamily) -> u8 {
@@ -1052,7 +1131,7 @@ pub fn build_store_rodata(
         0
     };
 
-    let meta = StoreModuleMeta {
+    let mut meta = StoreModuleMeta {
         abi_version: STORE_ABI_VERSION,
         uses_gc: module.uses_gc,
         uses_exceptions: module.uses_exceptions,
@@ -1086,7 +1165,9 @@ pub fn build_store_rodata(
         elem_dropped_off: layout.elem_dropped_off,
         host_tramp_sigs: host_tramp_codes,
         export_tramp_sigs: export_tramp_codes,
+        exports_by_name: Vec::new(),
     };
+    meta.exports_by_name = meta.index_exports();
     let meta_bytes = encode_store_metadata(&meta);
 
     // 3. Reserve `.rodata` tables (patched post-link once `.text` offsets are final).

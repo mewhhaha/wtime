@@ -1343,8 +1343,8 @@ impl Instance {
         let inner = store.as_store_inner_mut();
         assert_eq!(inner.id, self.store_id, "Instance belongs to another Store");
         let inst = &inner.instances[self.index];
-        let &(kind, idx) = inst.module.inner.export_index.get(name)?;
-        self.extract_export(inner, kind, idx)
+        let export = inst.module.get_export_index(name)?;
+        self.extract_export(inner, export.kind, export.index)
     }
 
     pub fn get_module_export(
@@ -1585,12 +1585,9 @@ impl<T: 'static> Linker<T> {
             if inner.id != instance.store_id {
                 return Err(Error::msg("Instance belongs to another Store"));
             }
-            inner.instances[instance.index]
-                .module
-                .inner
-                .exports_cache
-                .iter()
-                .map(|(n, _)| n.clone())
+            let meta = &inner.instances[instance.index].module.inner.meta;
+            (0..meta.export_count())
+                .map(|i| meta.export_at(i).unwrap().2.to_owned())
                 .collect()
         };
         for name in export_names {

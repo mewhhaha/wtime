@@ -1638,11 +1638,4 @@ pub struct ModuleExport {
     pub(crate) index: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ExportKind {
-    Func,
-    Global,
-    Memory,
-    Table,
-    Tag,
-}
+pub(crate) use wtime_aot::x64::store_rt::StoreExportKind as ExportKind;
