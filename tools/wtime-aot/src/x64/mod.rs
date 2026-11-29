@@ -151,7 +151,11 @@ pub const STORE_OFF_TABLE_GROW_FN: i32 = 176;
 pub const STORE_OFF_HOST_CALL_FN: i32 = 184;
 pub const STORE_OFF_RET_SPILL_PTR: i32 = 192;
 pub const STORE_OFF_LAST_TRAP_CODE: i32 = 200;
-pub const STORE_STATE_BYTES: usize = 208;
+/// Pointer to the current call's overflow argument area (native caller frame or tail_arg_buf).
+pub const STORE_OFF_ARG_SPILL_PTR: i32 = 208;
+/// Store-owned, 16-byte-aligned transfer buffer shared by tail calls, consumed on callee entry.
+pub const STORE_OFF_TAIL_ARG_BUF: i32 = 216;
+pub const STORE_STATE_BYTES: usize = 224;
 
 // ---- Canonical trap codes `1..=22` ----
 pub const TRAP_UNREACHABLE: u8 = 1;

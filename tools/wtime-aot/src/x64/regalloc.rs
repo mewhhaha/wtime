@@ -1613,8 +1613,9 @@ pub fn allocate_with_config_and_scratch(
                         .iter()
                         .map(|&av| ir.val_tys[av.0 as usize]),
                 )?;
-                if arg_stack_bytes > self_param_stack_bytes {
-                    needs_store_saved_r15 |= cfg.is_store;
+                if cfg.is_store {
+                    max_outgoing_arg_bytes = max_outgoing_arg_bytes.max(arg_stack_bytes);
+                } else if arg_stack_bytes > self_param_stack_bytes {
                     clobbers.push(Clobber {
                         pos: pos_term,
                         gp_mask: MASK_GP_CALLER,
@@ -3969,7 +3970,7 @@ pub fn allocate_with_config_and_scratch(
                             .iter()
                             .map(|&av| ir.val_tys[av.0 as usize]),
                     )?;
-                    if arg_stack_bytes > self_param_stack_bytes {
+                    if !cfg.is_store && arg_stack_bytes > self_param_stack_bytes {
                         safepoints.push(SafepointPlan {
                             block_id: bid,
                             inst_idx: u32::MAX,

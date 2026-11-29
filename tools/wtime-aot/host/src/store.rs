@@ -250,6 +250,7 @@ pub(crate) enum MemRef {
 #[repr(C)]
 pub struct StoreInner {
     pub(crate) state: StoreState,
+    pub(crate) tail_arg_buf: Vec<u128>,
     pub(crate) id: u64,
     pub(crate) engine: Engine,
     pub(crate) user_data_ptr: *mut (),
@@ -350,11 +351,14 @@ impl StoreInner {
             host_call_fn: store_host_call_cb,
             ret_spill_ptr: std::ptr::null_mut(),
             last_trap_code: 0,
+            arg_spill_ptr: std::ptr::null(),
+            tail_arg_buf: std::ptr::null_mut(),
             _pad: 0,
         };
 
         Ok(Box::new(Self {
             state,
+            tail_arg_buf: Vec::new(),
             id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
             engine: engine.clone(),
             user_data_ptr,

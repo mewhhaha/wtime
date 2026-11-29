@@ -33,6 +33,34 @@ fn default_engine() -> Engine {
 }
 
 #[test]
+fn tail_argument_area_can_grow_on_each_trip_through_a_cycle() {
+    let engine = default_engine();
+    // The wider signature spills both integer and vector-class arguments on x64 and AArch64.
+    let wasm = parse_wat(
+        r#"(module
+      (type $box (struct (field i32)))
+      (func $narrow (export "run") (param i32) (result i32)
+        (return_call $wide (local.get 0)
+          (i32.const 2) (i32.const 3) (i32.const 4) (i32.const 5)
+          (i32.const 6) (i32.const 7) (i32.const 8) (i32.const 9)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)
+          (f64.const 0) (f64.const 0) (f64.const 0) (f64.const 0)
+          (f64.const 42) (struct.new $box (i32.const 11))))
+      (func $wide (param i32 i32 i32 i32 i32 i32 i32 i32 i32
+                         f64 f64 f64 f64 f64 f64 f64 f64 f64 (ref $box)) (result i32)
+        (if (i32.eqz (local.get 0))
+          (then (return (i32.add (i32.add (local.get 8) (i32.trunc_f64_s (local.get 17)))
+                                (struct.get $box 0 (local.get 18))))))
+        (return_call $narrow (i32.sub (local.get 0) (i32.const 1)))))"#,
+    );
+    let module = Module::new(&engine, &wasm).unwrap();
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).unwrap();
+    let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+    assert_eq!(run.call(&mut store, 100_000).unwrap(), 62);
+}
+
+#[test]
 fn cross_instance_tail_calls_preserve_the_suspended_callers_context() {
     let engine = default_engine();
     let r = parse_wat(

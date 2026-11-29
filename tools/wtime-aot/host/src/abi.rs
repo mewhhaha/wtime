@@ -94,10 +94,18 @@ pub struct StoreState {
     pub ret_spill_ptr: *mut u8,
     pub last_trap_code: u32,
     pub _pad: u32,
+    pub arg_spill_ptr: *const u8,
+    pub tail_arg_buf: *mut u8,
 }
 
 const _: () = {
     assert!(std::mem::size_of::<StoreState>() == STORE_STATE_BYTES);
+    assert!(
+        offset_of!(StoreState, arg_spill_ptr) == wtime_aot::x64::STORE_OFF_ARG_SPILL_PTR as usize
+    );
+    assert!(
+        offset_of!(StoreState, tail_arg_buf) == wtime_aot::x64::STORE_OFF_TAIL_ARG_BUF as usize
+    );
     assert!(offset_of!(StoreState, gc_alloc_ptr) == GC_OFF_ALLOC_PTR as usize);
     assert!(offset_of!(StoreState, gc_alloc_limit) == GC_OFF_ALLOC_LIMIT as usize);
     assert!(offset_of!(StoreState, gc_from_base) == GC_OFF_FROM_BASE as usize);

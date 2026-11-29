@@ -2954,14 +2954,16 @@ pub fn verify_alloc_with_config(
                     .map(|&v| ir.val_tys[v.0 as usize])
                     .collect();
                 let arg_layout = layout_args(&arg_tys)?;
-                if arg_layout.stack_bytes > self_param_stack_bytes {
-                    has_any_clobber_or_call = true;
-                    if arg_layout.stack_bytes > alloc.outgoing_arg_bytes {
-                        return Err(format!(
-                            "verify_alloc fn {}: outgoing_arg_bytes ({}) < tail-call fallback needed ({})",
-                            ir.func_index, alloc.outgoing_arg_bytes, arg_layout.stack_bytes
-                        ));
-                    }
+                let falls_back_to_call =
+                    !cfg.is_store && arg_layout.stack_bytes > self_param_stack_bytes;
+                has_any_clobber_or_call |= falls_back_to_call;
+                if (cfg.is_store || falls_back_to_call)
+                    && arg_layout.stack_bytes > alloc.outgoing_arg_bytes
+                {
+                    return Err(format!(
+                        "verify_alloc fn {}: outgoing_arg_bytes ({}) < tail-call arguments ({})",
+                        ir.func_index, alloc.outgoing_arg_bytes, arg_layout.stack_bytes
+                    ));
                 }
             }
             _ => {}
@@ -3732,7 +3734,8 @@ pub fn verify_alloc_with_config(
                         .iter()
                         .map(|&v| ir.val_tys[v.0 as usize])
                         .collect();
-                    if layout_args(&arg_tys)?.stack_bytes > self_param_stack_bytes {
+                    if !cfg.is_store && layout_args(&arg_tys)?.stack_bytes > self_param_stack_bytes
+                    {
                         expected_safepoint_count += 1;
                         tracker.check_gc_safepoint(
                             ir,

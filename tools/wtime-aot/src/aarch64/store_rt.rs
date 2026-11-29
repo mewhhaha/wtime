@@ -2568,7 +2568,6 @@ pub fn emit_a64_store_host_trampoline(
     let fp_lr_off = gp_save_off + 16;
     let frame_sz = fp_lr_off + 16;
     let entry_ret_rsp_off = fp_lr_off + 8; // == frame_sz - 8 == SP_caller - 8!
-    let incoming_stack_base = frame_sz;
 
     let mut a = A64Asm::new();
     let lbl_trapped = a.new_label();
@@ -2612,6 +2611,14 @@ pub fn emit_a64_store_host_trampoline(
     }
 
     // 1. Pack Wasm ABI arguments (`X0..X7`, `V0..V7`, `[SP + frame_sz + soff]`) into `[SP + 0..]`.
+    if arg_layout.stack_bytes > 0 {
+        a.ldr_uimm(
+            true,
+            SGP2,
+            Reg::X19,
+            crate::x64::STORE_OFF_ARG_SPILL_PTR as u32,
+        );
+    }
     for ((&ty, &slot), &foff) in param_tys.iter().zip(&arg_layout.slots).zip(&arg_flat_offs) {
         match slot {
             A64AbiSlot::Gp(r) => {
@@ -2636,18 +2643,18 @@ pub fn emit_a64_store_host_trampoline(
                 _ => unreachable!(),
             },
             A64AbiSlot::Stack(soff) => {
-                let src_off = incoming_stack_base + soff;
+                let src_off = soff;
                 match ty {
                     Ty::I32 | Ty::F32 => {
-                        emit_load_off(&mut a, Ty::I32, Some(SGP1), None, Reg::SP, src_off, SGP3);
+                        emit_load_off(&mut a, Ty::I32, Some(SGP1), None, SGP2, src_off, SGP3);
                         emit_store_off(&mut a, Ty::I64, Some(SGP1), None, Reg::SP, foff, SGP3);
                     }
                     Ty::I64 | Ty::F64 => {
-                        emit_load_off(&mut a, Ty::I64, Some(SGP1), None, Reg::SP, src_off, SGP3);
+                        emit_load_off(&mut a, Ty::I64, Some(SGP1), None, SGP2, src_off, SGP3);
                         emit_store_off(&mut a, Ty::I64, Some(SGP1), None, Reg::SP, foff, SGP3);
                     }
                     Ty::V128 => {
-                        emit_load_off(&mut a, Ty::V128, None, Some(SFP1), Reg::SP, src_off, SGP3);
+                        emit_load_off(&mut a, Ty::V128, None, Some(SFP1), SGP2, src_off, SGP3);
                         emit_store_off(&mut a, Ty::V128, None, Some(SFP1), Reg::SP, foff, SGP3);
                     }
                 }
@@ -2864,6 +2871,15 @@ pub fn emit_a64_store_export_entry(param_tys: &[Ty], result_tys: &[Ty]) -> Resul
     }
 
     // Save previous `gc_walk_stop_rsp` and set `gc_walk_stop_rsp = SP - 8` right before `blr X21`.
+    if arg_layout.stack_bytes > 0 {
+        a.add_i32_checked(true, SGP1, Reg::SP, 0, SGP3);
+        a.str_uimm(
+            true,
+            SGP1,
+            Reg::X20,
+            crate::x64::STORE_OFF_ARG_SPILL_PTR as u32,
+        );
+    }
     a.ldr_uimm(true, SGP1, Reg::X20, GC_OFF_WALK_STOP_RSP as u32);
     emit_store_off(
         &mut a,

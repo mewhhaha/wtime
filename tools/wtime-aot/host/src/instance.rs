@@ -915,6 +915,18 @@ impl Instance {
             )));
         }
 
+        // A callee consumes transfer arguments before it can reenter the host or allocate.
+        // A nested instantiation may therefore grow the buffer between transfers.
+        let slots = module.inner.tail_arg_slots;
+        if inner.tail_arg_buf.len() < slots {
+            inner
+                .tail_arg_buf
+                .try_reserve_exact(slots - inner.tail_arg_buf.len())
+                .map_err(|_| Error::msg("cannot allocate Store tail-call argument buffer"))?;
+            inner.tail_arg_buf.resize(slots, 0);
+            inner.state.tail_arg_buf = inner.tail_arg_buf.as_mut_ptr().cast();
+        }
+
         // Patch any previously created host functions that didn't have a trampoline yet.
         inner.patch_pending_host_tramps_from(module);
 

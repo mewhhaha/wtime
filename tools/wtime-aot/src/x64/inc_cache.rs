@@ -249,6 +249,9 @@ pub fn compute_abi_hash(
             super::module::X64Target::StoreCdylib => 2,
         },
     ]);
+    if layout.is_store {
+        hash_u32(&mut h, super::store_rt::STORE_ABI_VERSION);
+    }
     hash_u32(&mut h, module.imports.len() as u32);
     hash_u32(&mut h, n_defs as u32);
     hash_u32(&mut h, layout.imported_global_count);

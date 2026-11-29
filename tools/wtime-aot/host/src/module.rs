@@ -136,6 +136,7 @@ pub(crate) struct ModuleInner {
     /// deserialized modules, which read from `LoadedSo::backing` on demand in `Module::serialize`).
     so_bytes: Option<OwnedElf>,
     pub(crate) meta: StoreModuleMeta,
+    pub(crate) tail_arg_slots: usize,
     /// Maps module-local `type_idx` -> global `Engine` canonical type ID.
     pub(crate) local_type_to_global_canon: Box<[u32]>,
     /// Maps module-local `canon_id` (`0..meta.n_local_canon`) -> global `Engine` canonical type ID.
@@ -349,7 +350,21 @@ impl Module {
         }
 
         let id = NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed);
+        // Both native ABIs have at least six integer and eight FP argument registers.
+        // Beyond the first six parameters, one 16-byte slot covers any scalar or v128,
+        // including alignment padding for mixed signatures.
+        let tail_arg_slots = meta
+            .raw_type_groups
+            .iter()
+            .flat_map(|g| &g.types)
+            .filter_map(|ty| match &ty.composite {
+                wtime_types::CompositeType::Func(f) => Some(f.params.len().saturating_sub(6)),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
         let inner = Arc::new(ModuleInner {
+            tail_arg_slots,
             id,
             fingerprint: OnceLock::new(),
             engine: engine.clone(),

@@ -32,7 +32,7 @@ use super::{
 };
 
 /// Current `StoreCdylib` binary ABI version verified by `wtime-aot-host`.
-pub const STORE_ABI_VERSION: u32 = 2;
+pub const STORE_ABI_VERSION: u32 = 3;
 
 /// Descriptor flag for modules whose initializer honors the skip-start header field.
 pub const STORE_FLAG_SKIP_START: u32 = 1 << 3;
@@ -2600,7 +2600,6 @@ pub fn emit_store_host_trampoline(param_tys: &[Ty], result_tys: &[Ty]) -> Result
         frame_sz
     };
     let entry_ret_rsp_off = frame_sz + 48; // points to caller's return address!
-    let incoming_stack_base = entry_ret_rsp_off + 8;
 
     let mut a = Asm::with_capacity(256);
     let lbl_trapped = a.new_label();
@@ -2626,6 +2625,13 @@ pub fn emit_store_host_trampoline(param_tys: &[Ty], result_tys: &[Ty]) -> Result
 
     // 1. Pack Wasm ABI arguments into `[rsp + 0 .. arg_flat_bytes]`.
     //    (Note: `Rdi, Rsi, Rdx, Rcx, R8, R9, Xmm0..7` are all untouched so far!)
+    if arg_layout.stack_bytes > 0 {
+        a.mov_rm(
+            true,
+            Gp::R12,
+            Mem::base_disp(Gp::Rbx, crate::x64::STORE_OFF_ARG_SPILL_PTR),
+        );
+    }
     for ((&ty, &slot), &foff) in param_tys.iter().zip(&arg_layout.slots).zip(&arg_flat_offs) {
         let dst = Mem::base_disp(Gp::Rsp, foff);
         match slot {
@@ -2648,7 +2654,7 @@ pub fn emit_store_host_trampoline(param_tys: &[Ty], result_tys: &[Ty]) -> Result
                 _ => unreachable!(),
             },
             AbiSlot::Stack(soff) => {
-                let src = Mem::base_disp(Gp::Rsp, incoming_stack_base + soff);
+                let src = Mem::base_disp(Gp::R12, soff);
                 match ty {
                     Ty::I32 | Ty::F32 => {
                         a.mov_rm(false, Gp::R10, src);
@@ -2880,6 +2886,13 @@ pub fn emit_store_export_entry(
         }
     }
 
+    if arg_layout.stack_bytes > 0 {
+        a.mov_mr(
+            true,
+            Mem::base_disp(Gp::Rbp, crate::x64::STORE_OFF_ARG_SPILL_PTR),
+            Gp::Rsp,
+        );
+    }
     // Save previous `gc_walk_stop_rsp` and set `gc_walk_stop_rsp = RSP - 8` (just before `call r12`).
     a.mov_rm(true, Gp::Rax, Mem::base_disp(Gp::Rbp, GC_OFF_WALK_STOP_RSP));
     a.mov_mr(true, Mem::base_disp(Gp::Rsp, prev_stop_off), Gp::Rax);

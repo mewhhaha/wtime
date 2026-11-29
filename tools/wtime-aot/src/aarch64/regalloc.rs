@@ -803,8 +803,9 @@ pub fn allocate_with_config(
                     .map(|&v| ir.val_tys[v.0 as usize])
                     .collect();
                 let arg_stack = layout_args(&arg_tys)?.stack_bytes;
-                if arg_stack > self_param_stack {
-                    needs_store_saved_ctx |= cfg.is_store;
+                if cfg.is_store {
+                    max_out_args = max_out_args.max(arg_stack);
+                } else if arg_stack > self_param_stack {
                     has_calls = true;
                     clobbers.push((pos, MASK_GP_CALLER, MASK_FP_CALLER));
                     if ir.uses_gc {
@@ -2009,7 +2010,7 @@ pub fn allocate_with_config(
                         .map(|&av| ir.val_tys[av.0 as usize])
                         .collect();
                     let arg_stack_bytes = layout_args(&arg_tys)?.stack_bytes;
-                    if arg_stack_bytes > self_param_stack {
+                    if !cfg.is_store && arg_stack_bytes > self_param_stack {
                         safepoints.push(SafepointPlan {
                             block_id: bid,
                             inst_idx: u32::MAX,

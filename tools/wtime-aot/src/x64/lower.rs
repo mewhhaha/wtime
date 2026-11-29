@@ -2707,6 +2707,40 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Normal callees read overflow arguments from their caller's native frame.
+    /// Tail callees consume a Store-owned buffer before the next safepoint or call.
+    fn emit_store_overflow_args(&mut self, bytes: i32, tail: bool) {
+        if !self.layout.is_store || bytes == 0 {
+            return;
+        }
+        self.asm
+            .mov_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+        if tail {
+            self.asm.mov_rm(
+                true,
+                SCRATCH_GP1,
+                Mem::base_disp(SCRATCH_GP2, crate::x64::STORE_OFF_TAIL_ARG_BUF),
+            );
+            self.asm.mov_mr(
+                true,
+                Mem::base_disp(SCRATCH_GP2, crate::x64::STORE_OFF_ARG_SPILL_PTR),
+                SCRATCH_GP1,
+            );
+            for off in (0..bytes).step_by(8) {
+                self.asm
+                    .mov_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::Rsp, off));
+                self.asm
+                    .mov_mr(true, Mem::base_disp(SCRATCH_GP1, off), SCRATCH_GP2);
+            }
+        } else {
+            self.asm.mov_mr(
+                true,
+                Mem::base_disp(SCRATCH_GP2, crate::x64::STORE_OFF_ARG_SPILL_PTR),
+                Gp::Rsp,
+            );
+        }
+    }
+
     fn emit_store_call_import(&mut self, f: u32, tail: bool) {
         self.asm.mov_rm(
             true,
@@ -3086,6 +3120,7 @@ impl<'a> Lower<'a> {
                 }
             }
             emit_parallel_moves(&mut self.asm, &moves);
+            self.emit_store_overflow_args(arg_layout.stack_bytes, false);
         }
 
         // If the callee has overflow return values, publish our caller-owned stack return buffer pointer.
@@ -3185,6 +3220,7 @@ impl<'a> Lower<'a> {
                 moves.push((dst, MoveLoc::from(self.loc(av)), ty));
             }
             emit_parallel_moves(&mut self.asm, &moves);
+            self.emit_store_overflow_args(arg_layout.stack_bytes, false);
         }
 
         let ret_vals = self.ir.blocks[ok_bb.0 as usize].params.clone();
@@ -3263,7 +3299,7 @@ impl<'a> Lower<'a> {
         let arg_vals = self.ir.pool_slice(args);
         let arg_tys: Vec<Ty> = arg_vals.iter().map(|&v| self.ty(v)).collect();
         let arg_layout = layout_args(&arg_tys)?;
-        let can_tail_jump = arg_layout.stack_bytes <= self_param_stack;
+        let can_tail_jump = self.layout.is_store || arg_layout.stack_bytes <= self_param_stack;
 
         if let Some((ci_id, idx_val)) = ci_idx {
             let ci = self.layout.ci_tables[ci_id as usize];
@@ -3287,6 +3323,7 @@ impl<'a> Lower<'a> {
                     let dst = match slot {
                         AbiSlot::Gp(r) => MoveLoc::Gp(r),
                         AbiSlot::Xmm(x) => MoveLoc::Xmm(x),
+                        AbiSlot::Stack(off) if self.layout.is_store => MoveLoc::Stack(off),
                         AbiSlot::Stack(off) => {
                             let s = incoming_stack_base
                                 .checked_add(off)
@@ -3297,6 +3334,7 @@ impl<'a> Lower<'a> {
                     moves.push((dst, MoveLoc::from(self.loc(av)), ty));
                 }
                 emit_parallel_moves(&mut self.asm, &moves);
+                self.emit_store_overflow_args(arg_layout.stack_bytes, true);
             }
             let direct_local = direct_func
                 .filter(|&f| !self.layout.is_store || f as usize >= self.module.imports.len());
@@ -13243,11 +13281,16 @@ pub fn lower_ir_to_x64_with_budget(
             .map(|&pv| ir.val_tys[pv.0 as usize])
             .collect();
         let arg_layout = layout_args(&param_tys)?;
+        let mut overflow = Vec::new();
         let mut moves = Vec::with_capacity(ir.params.len());
         for ((&pv, &ty), slot) in ir.params.iter().zip(&param_tys).zip(arg_layout.slots) {
             let src = match slot {
                 AbiSlot::Gp(r) => MoveLoc::Gp(r),
                 AbiSlot::Xmm(x) => MoveLoc::Xmm(x),
+                AbiSlot::Stack(off) if l.layout.is_store => {
+                    overflow.push((pv, ty, off));
+                    continue;
+                }
                 AbiSlot::Stack(off) => {
                     let s = incoming_stack_base
                         .checked_add(off)
@@ -13258,32 +13301,51 @@ pub fn lower_ir_to_x64_with_budget(
             moves.push((MoveLoc::from(alloc.locs[pv.0 as usize]), src, ty));
         }
         emit_parallel_moves(&mut l.asm, &moves);
-
-        // The parallel moves use dedicated scratch registers. An incoming
-        // register survives unless another prologue move writes it.
-        let overwritten = moves.iter().fold(0u16, |mask, &(dst, src, _)| match dst {
-            MoveLoc::Gp(reg) if dst != src => mask | (1 << reg.id()),
-            _ => mask,
-        });
-        let mut retained = [None; CALL_GP_ARGS.len()];
-        for (&param, &(dst, src, _)) in ir.params.iter().zip(&moves) {
-            if let (MoveLoc::Stack(_), MoveLoc::Gp(reg)) = (dst, src)
-                && (overwritten & (1 << reg.id())) == 0
-                && let Some(index) = CALL_GP_ARGS.iter().position(|&arg_reg| arg_reg == reg)
-            {
-                retained[index] = Some(param);
+        if !overflow.is_empty() {
+            l.asm
+                .mov_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+            l.asm.mov_rm(
+                true,
+                SCRATCH_GP2,
+                Mem::base_disp(SCRATCH_GP2, crate::x64::STORE_OFF_ARG_SPILL_PTR),
+            );
+            for (pv, ty, off) in overflow {
+                let src = Mem::base_disp(SCRATCH_GP2, off);
+                if ty.is_gp() {
+                    l.asm.mov_rm(ty == Ty::I64, SCRATCH_GP1, src);
+                    l.gp_commit(pv, SCRATCH_GP1);
+                } else {
+                    emit_fp_load(&mut l.asm, SCRATCH_FP1, src, ty);
+                    l.fp_commit(pv, SCRATCH_FP1);
+                }
             }
-        }
-        if retained.iter().any(Option::is_some) {
-            // On a backedge to bb0, only the allocated homes are valid.
-            let mut has_entry_edge = false;
-            for block in &ir.blocks {
-                block.term.for_each_succ(&ir.br_tables, |successor| {
-                    has_entry_edge |= successor.0 == 0;
-                });
+        } else {
+            // The parallel moves use dedicated scratch registers. An incoming
+            // register survives unless another prologue move writes it.
+            let overwritten = moves.iter().fold(0u16, |mask, &(dst, src, _)| match dst {
+                MoveLoc::Gp(reg) if dst != src => mask | (1 << reg.id()),
+                _ => mask,
+            });
+            let mut retained = [None; CALL_GP_ARGS.len()];
+            for (&param, &(dst, src, _)) in ir.params.iter().zip(&moves) {
+                if let (MoveLoc::Stack(_), MoveLoc::Gp(reg)) = (dst, src)
+                    && (overwritten & (1 << reg.id())) == 0
+                    && let Some(index) = CALL_GP_ARGS.iter().position(|&arg_reg| arg_reg == reg)
+                {
+                    retained[index] = Some(param);
+                }
             }
-            if !has_entry_edge {
-                l.entry_call_args = Some((l.asm.code.len(), retained));
+            if retained.iter().any(Option::is_some) {
+                // On a backedge to bb0, only the allocated homes are valid.
+                let mut has_entry_edge = false;
+                for block in &ir.blocks {
+                    block.term.for_each_succ(&ir.br_tables, |successor| {
+                        has_entry_edge |= successor.0 == 0;
+                    });
+                }
+                if !has_entry_edge {
+                    l.entry_call_args = Some((l.asm.code.len(), retained));
+                }
             }
         }
     }

@@ -925,6 +925,29 @@ impl<'a> LowerA64<'a> {
         }
     }
 
+    /// Normal callees read overflow arguments from their caller's native frame.
+    /// Tail callees consume a Store-owned buffer before the next safepoint or call.
+    fn emit_store_overflow_args(&mut self, bytes: i32, tail: bool) {
+        if !self.layout.is_store || bytes == 0 {
+            return;
+        }
+        self.asm.ldr_uimm(true, SGP2, CTX_REG, OFF_STORE_PTR as u32);
+        if tail {
+            self.asm
+                .ldr_uimm(true, SGP1, SGP2, crate::x64::STORE_OFF_TAIL_ARG_BUF as u32);
+            self.asm
+                .str_uimm(true, SGP1, SGP2, crate::x64::STORE_OFF_ARG_SPILL_PTR as u32);
+            for off in (0..bytes).step_by(8) {
+                emit_load_off(&mut self.asm, Ty::I64, Some(SGP2), None, Reg::SP, off, SGP3);
+                emit_store_off(&mut self.asm, Ty::I64, Some(SGP2), None, SGP1, off, SGP3);
+            }
+        } else {
+            self.asm.add_i32_checked(true, SGP1, Reg::SP, 0, SGP3);
+            self.asm
+                .str_uimm(true, SGP1, SGP2, crate::x64::STORE_OFF_ARG_SPILL_PTR as u32);
+        }
+    }
+
     fn emit_store_call_import(&mut self, f: u32, tail: bool) {
         emit_load_off(
             &mut self.asm,
@@ -2920,6 +2943,7 @@ impl<'a> LowerA64<'a> {
                 moves.push((dst, MoveLoc::from(self.loc(av)), ty));
             }
             emit_parallel_moves(&mut self.asm, &moves);
+            self.emit_store_overflow_args(arg_layout.stack_bytes, false);
         }
 
         let ret_vals = self.ir.pool_slice(rets);
@@ -3016,6 +3040,7 @@ impl<'a> LowerA64<'a> {
                 moves.push((dst, MoveLoc::from(self.loc(av)), ty));
             }
             emit_parallel_moves(&mut self.asm, &moves);
+            self.emit_store_overflow_args(arg_layout.stack_bytes, false);
         }
 
         let ret_vals = self.ir.blocks[ok_bb.0 as usize].params.clone();
@@ -3089,7 +3114,7 @@ impl<'a> LowerA64<'a> {
         let arg_vals = self.ir.pool_slice(args);
         let arg_tys: Vec<Ty> = arg_vals.iter().map(|&v| self.ty(v)).collect();
         let arg_layout = layout_args(&arg_tys)?;
-        let can_tail_jump = arg_layout.stack_bytes <= self_param_stack;
+        let can_tail_jump = self.layout.is_store || arg_layout.stack_bytes <= self_param_stack;
 
         if let Some((ci_id, idx_val)) = ci_idx {
             let ci = self.layout.ci_tables[ci_id as usize];
@@ -3120,11 +3145,13 @@ impl<'a> LowerA64<'a> {
                     let dst = match slot {
                         A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
                         A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
+                        A64AbiSlot::Stack(off) if self.layout.is_store => MoveLoc::Stack(off),
                         A64AbiSlot::Stack(off) => MoveLoc::Stack(self.alloc.frame_size + off),
                     };
                     moves.push((dst, MoveLoc::from(self.loc(av)), ty));
                 }
                 emit_parallel_moves(&mut self.asm, &moves);
+                self.emit_store_overflow_args(arg_layout.stack_bytes, true);
             }
             let direct_local = direct_func
                 .filter(|&f| !self.layout.is_store || f as usize >= self.module.imports.len());
@@ -8940,16 +8967,35 @@ pub fn lower_ir_to_aarch64(
         .map(|&pv| ir.val_tys[pv.0 as usize])
         .collect();
     let param_layout = layout_args(&param_tys)?;
+    let mut overflow = Vec::new();
     let mut param_moves = Vec::with_capacity(ir.params.len());
     for ((&pv, &ty), slot) in ir.params.iter().zip(&param_tys).zip(param_layout.slots) {
         let src = match slot {
             A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
             A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
+            A64AbiSlot::Stack(off) if l.layout.is_store => {
+                overflow.push((pv, ty, off));
+                continue;
+            }
             A64AbiSlot::Stack(off) => MoveLoc::Stack(l.alloc.frame_size + off),
         };
         param_moves.push((MoveLoc::from(l.loc(pv)), src, ty));
     }
     emit_parallel_moves(&mut l.asm, &param_moves);
+    if !overflow.is_empty() {
+        l.asm.ldr_uimm(true, SGP2, CTX_REG, OFF_STORE_PTR as u32);
+        l.asm
+            .ldr_uimm(true, SGP2, SGP2, crate::x64::STORE_OFF_ARG_SPILL_PTR as u32);
+        for (pv, ty, off) in overflow {
+            if ty.is_gp() {
+                emit_load_off(&mut l.asm, ty, Some(SGP1), None, SGP2, off, SGP3);
+                l.gp_commit(pv, SGP1);
+            } else {
+                emit_load_off(&mut l.asm, ty, None, Some(SFP1), SGP2, off, SGP3);
+                l.fp_commit(pv, SFP1);
+            }
+        }
+    }
 
     // Count value uses once so adjacent single-use `mul` + `add`/`sub` fuse into `madd`/`msub`!
     let mut use_cnt = vec![0u32; ir.val_tys.len()];
