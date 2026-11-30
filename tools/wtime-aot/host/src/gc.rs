@@ -256,8 +256,9 @@ pub(crate) struct GcHeap {
     /// Generational host root table (`Rooted` & `OwnedRooted`).
     pub(crate) host_roots: Vec<HostRootSlot>,
     pub(crate) host_roots_free: Vec<u32>,
-    /// Stack of `RootScope` frames storing slot indices to free on scope drop.
-    pub(crate) scope_stack: Vec<Vec<(u32, u32)>>,
+    /// Each frame lists the first root it owns in the shared stack.
+    scope_starts: Vec<usize>,
+    scoped_roots: Vec<(u32, u32)>,
     /// Generational `WeakAnyRef` table.
     pub(crate) weak_refs: Vec<WeakRefEntry>,
     pub(crate) weak_refs_free: Vec<u32>,
@@ -383,7 +384,8 @@ impl GcHeap {
             interrupt,
             host_roots: Vec::new(),
             host_roots_free: Vec::new(),
-            scope_stack: Vec::new(),
+            scope_starts: Vec::new(),
+            scoped_roots: Vec::new(),
             weak_refs: Vec::new(),
             weak_refs_free: Vec::new(),
             weak_retire_count: 0,
@@ -697,6 +699,26 @@ impl GcHeap {
         w != 0 && (w & 1) == 0 && w >= self.nursery_base()
     }
 
+    pub(crate) fn push_root_scope(&mut self) {
+        self.scope_starts.push(self.scoped_roots.len());
+    }
+
+    pub(crate) fn pop_root_scope(&mut self) {
+        let Some(start) = self.scope_starts.pop() else {
+            return;
+        };
+        for index in start..self.scoped_roots.len() {
+            let (slot, generation) = self.scoped_roots[index];
+            self.free_host_root(slot, generation);
+        }
+        self.scoped_roots.truncate(start);
+        // Keep enough capacity for ordinary calls. Large nested calls can
+        // grow the stack while active and release it after the outer scope.
+        if self.scope_starts.is_empty() && self.scoped_roots.capacity() > 128 {
+            self.scoped_roots = Vec::new();
+        }
+    }
+
     /// Allocates a host root slot; if a `RootScope` is active, attaches it to the innermost scope.
     pub(crate) fn alloc_host_root(
         &mut self,
@@ -727,8 +749,8 @@ impl GcHeap {
             });
             (idx, 1)
         };
-        if !owned && let Some(scope) = self.scope_stack.last_mut() {
-            scope.push((idx, generation));
+        if !owned && !self.scope_starts.is_empty() {
+            self.scoped_roots.push((idx, generation));
         }
         (idx, generation)
     }
@@ -2375,7 +2397,7 @@ pub struct RootScope<'a, S: AsContextMut> {
 
 impl<'a, S: AsContextMut> RootScope<'a, S> {
     pub fn new(store: &'a mut S) -> Self {
-        store.as_store_inner_mut().gc.scope_stack.push(Vec::new());
+        store.as_store_inner_mut().gc.push_root_scope();
         Self { store }
     }
 }
@@ -2383,11 +2405,7 @@ impl<'a, S: AsContextMut> RootScope<'a, S> {
 impl<S: AsContextMut> Drop for RootScope<'_, S> {
     fn drop(&mut self) {
         let inner = self.store.as_store_inner_mut();
-        if let Some(frame) = inner.gc.scope_stack.pop() {
-            for (idx, gen_id) in frame {
-                inner.gc.free_host_root(idx, gen_id);
-            }
-        }
+        inner.gc.pop_root_scope();
     }
 }
 
@@ -3018,11 +3036,35 @@ impl Rooted<ExternRef> {
 #[derive(Clone, Debug)]
 pub struct StructRefPre {
     pub(crate) ty: StructType,
+    fields: Arc<[(u32, GcStorageKind)]>,
+    total_bytes: u32,
 }
 
 impl StructRefPre {
     pub fn new(_store: impl AsContext, ty: StructType) -> Self {
-        Self { ty }
+        let (fields, total_bytes) = {
+            let registry = ty.engine.types.read().unwrap_or_else(|e| e.into_inner());
+            let CanonComposite::Struct {
+                fields,
+                total_bytes,
+                ..
+            } = &registry.infos[ty.canon_id as usize].composite
+            else {
+                unreachable!("StructType refers to a canonical struct");
+            };
+            (
+                fields
+                    .iter()
+                    .map(|field| (field.offset, field.storage))
+                    .collect(),
+                *total_bytes,
+            )
+        };
+        Self {
+            ty,
+            fields,
+            total_bytes,
+        }
     }
 }
 
@@ -3033,32 +3075,25 @@ impl StructRef {
         fields: &[Val],
     ) -> Result<Rooted<StructRef>> {
         let inner = store.as_store_inner_mut();
+        if inner.engine.inner.id != pre.ty.engine.id {
+            return Err(Error::msg("StructRefPre belongs to another Engine"));
+        }
+        if fields.len() != pre.fields.len() {
+            return Err(Error::msg("StructRef::new field count mismatch"));
+        }
         let cid = pre.ty.canon_id;
-        let (total_bytes, field_specs) = {
-            let CanonComposite::Struct {
-                fields: fdefs,
-                total_bytes,
-                ..
-            } = &inner.ensure_type_info(cid).composite
-            else {
-                return Err(Error::msg("StructRefPre is not a struct type"));
-            };
-            if fields.len() != fdefs.len() {
-                return Err(Error::msg("StructRef::new field count mismatch"));
-            }
-            let specs: Vec<(u32, GcStorageKind)> =
-                fdefs.iter().map(|f| (f.offset, f.storage)).collect();
-            (*total_bytes, specs)
-        };
-        let ptr = unsafe { gc_bump_alloc(inner, u64::from(total_bytes)) }.map_err(Error::from)?;
+        // A prevalidated layout may come from another Store on this Engine.
+        inner.ensure_type_info(cid);
+        let ptr =
+            unsafe { gc_bump_alloc(inner, u64::from(pre.total_bytes)) }.map_err(Error::from)?;
         let hdr = u64::from((cid << 3) | GC_HDR_KIND_STRUCT);
         unsafe {
-            std::ptr::write_bytes(ptr as *mut u8, 0, total_bytes as usize);
+            std::ptr::write_bytes(ptr as *mut u8, 0, pre.total_bytes as usize);
             *(ptr as *mut u64) = hdr;
         }
-        // Write fields AFTER allocation (values are already rooted in `Val`, so `read_abi_word` reads
-        // post-GC moved pointers if `gc_bump_alloc` triggered a collection!).
-        for ((off, sk), val) in field_specs.into_iter().zip(fields.iter()) {
+        // Values are already rooted. Read the fields after allocation so a
+        // collection during allocation can move references safely.
+        for (&(off, sk), val) in pre.fields.iter().zip(fields) {
             unsafe { write_gc_storage(inner, ptr, (ptr + u64::from(off)) as *mut u8, sk, val)? };
         }
         Ok(Rooted::from_abi_word(inner, ptr, false, false))

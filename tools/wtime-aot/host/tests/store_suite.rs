@@ -3535,3 +3535,75 @@ fn minor_gc_preserves_nursery_headroom_for_large_array_alloc() {
     let got = alloc_three_large.call(&mut store, 2_000_000).unwrap();
     assert_eq!(got, 11 + 22 + 33);
 }
+
+#[test]
+fn nested_root_scopes_keep_outer_roots_and_reject_cross_engine_layouts() {
+    let engine = default_engine();
+    let mut store = Store::new(&engine, ());
+    let ty = StructType::new(
+        &engine,
+        [FieldType::new(
+            Mutability::Const,
+            StorageType::ValType(ValType::I32),
+        )],
+    )
+    .unwrap();
+    let pre = StructRefPre::new(&store, ty);
+    let mut other_store = Store::new(&engine, ());
+    let shared = StructRef::new(&mut other_store, &pre, &[Val::I32(19)]).unwrap();
+    assert_eq!(shared.field(&mut other_store, 0).unwrap().unwrap_i32(), 19);
+
+    let mut foreign_store = Store::new(&default_engine(), ());
+    assert!(StructRef::new(&mut foreign_store, &pre, &[Val::I32(19)]).is_err());
+    let mut outer = RootScope::new(&mut store);
+    let preserved = StructRef::new(&mut outer, &pre, &[Val::I32(23)]).unwrap();
+    for _ in 0..3 {
+        let retired = {
+            let mut inner = RootScope::new(&mut outer);
+            let root = StructRef::new(&mut inner, &pre, &[Val::I32(42)]).unwrap();
+            for index in 0..160 {
+                StructRef::new(&mut inner, &pre, &[Val::I32(index)]).unwrap();
+            }
+            assert_eq!(root.field(&mut inner, 0).unwrap().unwrap_i32(), 42);
+            root
+        };
+        assert!(retired.field(&mut outer, 0).is_err());
+        assert_eq!(preserved.field(&mut outer, 0).unwrap().unwrap_i32(), 23);
+    }
+}
+
+#[test]
+fn wide_dynamic_callbacks_keep_simd_words_and_recover_after_a_trap() {
+    use wtime_aot_host::{Error, Func, FuncType};
+
+    let engine = default_engine();
+    let mut store = Store::new(&engine, ());
+    let ty = FuncType::new(
+        &engine,
+        [const { ValType::V128 }; 9],
+        [const { ValType::V128 }; 5],
+    );
+    let callback = Func::new(&mut store, ty, |_, args, results| {
+        if matches!(args[0], Val::V128(0)) {
+            return Err(Error::msg("test host trap"));
+        }
+        results.copy_from_slice(&args[4..]);
+        Ok(())
+    });
+    let args = std::array::from_fn::<_, 9, _>(|i| Val::V128(((i + 1) as u128) << 72 | i as u128));
+    for _ in 0..3 {
+        let mut results = [Val::V128(0); 5];
+        assert!(
+            callback
+                .call(&mut store, &[Val::V128(0); 9], &mut results)
+                .is_err()
+        );
+        callback.call(&mut store, &args, &mut results).unwrap();
+        for (i, result) in results.into_iter().enumerate() {
+            let Val::V128(expected) = args[i + 4] else {
+                unreachable!()
+            };
+            assert!(matches!(result, Val::V128(bits) if bits == expected));
+        }
+    }
+}

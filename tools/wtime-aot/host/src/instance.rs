@@ -418,7 +418,7 @@ impl Func {
         // Pack flat u64 args buffer.
         let mut args_buf = Vec::with_capacity(wparams.len() * 2);
         for (val, &vt) in params.iter().zip(&wparams) {
-            pack_val_flat(inner, val, vt, &mut args_buf)?;
+            append_flat_words(inner, val, vt, |word| args_buf.push(word))?;
         }
         let ret_words: usize = wresults
             .iter()
@@ -1911,52 +1911,58 @@ fn make_dynamic_host_callback<T: 'static>(
     let (wparams, wresults) = ty.wasm_params_results();
     Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
         let inner = unsafe { &mut *store_ptr };
-        let data = unsafe { &mut *(user_data as *mut T) };
-        inner.gc.scope_stack.push(Vec::new());
-
-        let mut in_vals = Vec::with_capacity(wparams.len());
-        let mut cursor = 0usize;
-        for &vt in &wparams {
-            let n = if vt == wtime_types::ValType::V128 {
-                2
-            } else {
-                1
+        inner.gc.push_root_scope();
+        let res = (|| {
+            let data = unsafe { &mut *(user_data as *mut T) };
+            let mut in_stack = [const { Val::I32(0) }; 8];
+            let mut in_heap;
+            let in_vals = match in_stack.get_mut(..wparams.len()) {
+                Some(values) => values,
+                None => {
+                    in_heap = vec![Val::I32(0); wparams.len()];
+                    in_heap.as_mut_slice()
+                }
             };
-            let words = unsafe { std::slice::from_raw_parts(args_ptr.add(cursor), n) };
-            cursor += n;
-            in_vals.push(Val::from_abi_words(inner, vt, words)?);
-        }
-        let mut out_vals: Vec<Val> = wresults.iter().map(|&vt| default_val_for(vt)).collect();
-        let caller = Caller { inner, data };
-        let res = func(caller, &in_vals, &mut out_vals);
+            let mut out_stack = [const { Val::I32(0) }; 4];
+            let mut out_heap;
+            let out_vals = match out_stack.get_mut(..wresults.len()) {
+                Some(values) => values,
+                None => {
+                    out_heap = vec![Val::I32(0); wresults.len()];
+                    out_heap.as_mut_slice()
+                }
+            };
+
+            let mut cursor = 0usize;
+            for (slot, &vt) in in_vals.iter_mut().zip(&wparams) {
+                let n = if vt == wtime_types::ValType::V128 {
+                    2
+                } else {
+                    1
+                };
+                let words = unsafe { std::slice::from_raw_parts(args_ptr.add(cursor), n) };
+                cursor += n;
+                *slot = Val::from_abi_words(inner, vt, words)?;
+            }
+            for (slot, &vt) in out_vals.iter_mut().zip(&wresults) {
+                *slot = default_val_for(vt);
+            }
+            func(Caller { inner, data }, in_vals, out_vals)?;
+
+            let inner = unsafe { &mut *store_ptr };
+            let mut cursor = 0usize;
+            for (val, &vt) in out_vals.iter().zip(&wresults) {
+                append_flat_words(inner, val, vt, |word| {
+                    unsafe { *rets_ptr.add(cursor) = word };
+                    cursor += 1;
+                })?;
+            }
+            Ok(())
+        })();
 
         let inner = unsafe { &mut *store_ptr };
-        let write_res = if res.is_ok() {
-            let mut rcur = 0usize;
-            let mut r_ok = Ok(());
-            for (val, &vt) in out_vals.iter().zip(&wresults) {
-                let mut flat = Vec::with_capacity(2);
-                if let Err(e) = pack_val_flat(inner, val, vt, &mut flat) {
-                    r_ok = Err(e);
-                    break;
-                }
-                for w in flat {
-                    unsafe { *rets_ptr.add(rcur) = w };
-                    rcur += 1;
-                }
-            }
-            r_ok
-        } else {
-            Ok(())
-        };
-
-        if let Some(frame) = inner.gc.scope_stack.pop() {
-            for (idx, gen_id) in frame {
-                inner.gc.free_host_root(idx, gen_id);
-            }
-        }
-        res?;
-        write_res
+        inner.gc.pop_root_scope();
+        res
     })
 }
 
@@ -2074,20 +2080,20 @@ fn default_val_for(vt: wtime_types::ValType) -> Val {
     }
 }
 
-fn pack_val_flat(
+fn append_flat_words(
     inner: &StoreInner,
     val: &Val,
     vt: wtime_types::ValType,
-    out: &mut Vec<u64>,
+    mut append: impl FnMut(u64),
 ) -> Result<()> {
     if vt == wtime_types::ValType::V128 {
         let Val::V128(v) = *val else {
             return Err(Error::msg("expected V128 argument"));
         };
-        out.push(v as u64);
-        out.push((v >> 64) as u64);
+        append(v as u64);
+        append((v >> 64) as u64);
     } else {
-        out.push(val.to_abi_word(inner)?);
+        append(val.to_abi_word(inner)?);
     }
     Ok(())
 }
@@ -2708,7 +2714,7 @@ macro_rules! impl_into_func {
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, _user_data, args_ptr, rets_ptr| {
                     let inner = unsafe { &mut *store_ptr };
-                    inner.gc.scope_stack.push(Vec::new());
+                    inner.gc.push_root_scope();
                     let args_slice = if n_params == 0 {
                         &[]
                     } else {
@@ -2730,11 +2736,7 @@ macro_rules! impl_into_func {
                         }
                         Err(e) => Err(e),
                     };
-                    if let Some(frame) = inner.gc.scope_stack.pop() {
-                        for (idx, gen_id) in frame {
-                            inner.gc.free_host_root(idx, gen_id);
-                        }
-                    }
+                    inner.gc.pop_root_scope();
                     write_res
                 });
                 (ft, cb)
@@ -2761,7 +2763,7 @@ macro_rules! impl_into_func {
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
                     let inner = unsafe { &mut *store_ptr };
                     let data = unsafe { &mut *(user_data as *mut T) };
-                    inner.gc.scope_stack.push(Vec::new());
+                    inner.gc.push_root_scope();
                     let args_slice = if n_params == 0 {
                         &[]
                     } else {
@@ -2784,11 +2786,7 @@ macro_rules! impl_into_func {
                         }
                         Err(e) => Err(e),
                     };
-                    if let Some(frame) = inner.gc.scope_stack.pop() {
-                        for (idx, gen_id) in frame {
-                            inner.gc.free_host_root(idx, gen_id);
-                        }
-                    }
+                    inner.gc.pop_root_scope();
                     write_res
                 });
                 (ft, cb)
