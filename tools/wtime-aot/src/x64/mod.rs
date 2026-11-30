@@ -251,6 +251,17 @@ pub struct PgoGenLayout {
     pub path_ro_off: u32,
 }
 
+/// How an x86-64 Store function restores its instance registers after a potentially
+/// cross-instance call. This changes native code size and call cost, preserving the Store ABI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StoreContextRestore {
+    /// Emit a save and restore at each call site.
+    #[default]
+    Inline,
+    /// Save the context once per frame and call one restore sequence per function.
+    Shared,
+}
+
 /// Checked `Ctx` layout consumed by `lower.rs` and `runtime.rs`.
 #[derive(Clone, Debug)]
 pub struct CtxLayout {
@@ -304,6 +315,7 @@ pub struct CtxLayout {
     pub gc: Option<gc_rt::GcCtxLayout>,
     /// `true` iff compiled for multi-module `X64Target::StoreCdylib`.
     pub is_store: bool,
+    pub store_context_restore: StoreContextRestore,
     /// Number of imported globals (`0..imported_global_count` hold `*mut u8` pointers in `Ctx`).
     pub imported_global_count: u32,
     pub total_bytes: usize,
@@ -594,6 +606,7 @@ impl CtxLayout {
                 && !module.memory64
                 && module.memory.is_some(),
             spectre_mitigations: false,
+            store_context_restore: StoreContextRestore::Inline,
             global_offs,
             table_lens: module.table_lens.clone(),
             table_is64: module.table_is64.clone(),
@@ -669,6 +682,8 @@ impl std::fmt::Display for X64CompileError {
 #[derive(Clone, Debug)]
 pub struct X64CompileOptions {
     pub target: X64Target,
+    /// Selects x86-64 Store context restoration. Applies only to StoreCdylib.
+    pub store_context_restore: StoreContextRestore,
     pub isa: TargetIsa,
     /// Worker count: `0` = auto (`available_parallelism().min(64)`), explicit clamped `1..=64`.
     pub jobs: usize,
@@ -701,6 +716,7 @@ impl Default for X64CompileOptions {
     fn default() -> Self {
         Self {
             target: X64Target::BlotCdylib,
+            store_context_restore: StoreContextRestore::Inline,
             isa: TargetIsa {
                 has_abm_bmi1: false,
                 has_bmi2: false,
@@ -1945,6 +1961,11 @@ fn compile_wasm_to_x64_so_inner(
         }
     }
     let mut layout = CtxLayout {
+        store_context_restore: if preliminary_layout.is_store {
+            opts.store_context_restore
+        } else {
+            StoreContextRestore::Inline
+        },
         ci_tables,
         func_sig_ro_off: tables.func_sig_ro_off,
         func_addr_ro_off: tables.func_addr_ro_off,

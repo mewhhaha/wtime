@@ -240,12 +240,23 @@ impl Module {
 
     /// Compiles Wasm binary bytes into a native x86-64 `StoreCdylib` module and loads it.
     pub fn new(engine: &Engine, wasm_bytes: impl AsRef<[u8]>) -> Result<Self> {
+        Self::new_with_store_context_restore(engine, wasm_bytes, crate::StoreContextRestore::Inline)
+    }
+
+    /// Compiles this module with the selected x86-64 Store context restore policy.
+    /// Other architectures use their usual lowering. Both policies share the native
+    /// execution ABI; embedders caching compilation results should key on the policy.
+    pub fn new_with_store_context_restore(
+        engine: &Engine,
+        wasm_bytes: impl AsRef<[u8]>,
+        policy: crate::StoreContextRestore,
+    ) -> Result<Self> {
         if !engine.config().compiler_enabled {
             return Err(Error::msg(
                 "cannot compile Wasm module: compiler is disabled on this Engine",
             ));
         }
-        let so_bytes = compile_wasm_so(engine, wasm_bytes.as_ref())?;
+        let so_bytes = compile_wasm_so(engine, wasm_bytes.as_ref(), policy)?;
         Self::from_so_bytes(engine, so_bytes)
     }
 
@@ -783,7 +794,13 @@ fn host_cache_salt() -> [u8; 32] {
     })
 }
 
-pub(crate) fn compile_wasm_so(engine: &Engine, wasm_bytes: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn compile_wasm_so(
+    engine: &Engine,
+    wasm_bytes: &[u8],
+    policy: crate::StoreContextRestore,
+) -> Result<Vec<u8>> {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = policy;
     let cfg = engine.config();
     let max_gc_bytes = cfg
         .gc_heap_reservation
@@ -804,6 +821,7 @@ pub(crate) fn compile_wasm_so(engine: &Engine, wasm_bytes: &[u8]) -> Result<Vec<
         let cache_key_salt = inc_cache_dir.as_ref().map(|_| host_cache_salt());
         let opts = X64CompileOptions {
             target: X64Target::StoreCdylib,
+            store_context_restore: policy,
             isa,
             opt: cfg.opt_level != OptLevel::None,
             verify: false,

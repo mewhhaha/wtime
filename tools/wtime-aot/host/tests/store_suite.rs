@@ -8,8 +8,8 @@ use wtime_aot_host::{
     AnyRef, ArrayRef, ArrayRefPre, ArrayType, Caller, Collector, Config, Engine, EqRef, ExnRef,
     ExnRefPre, ExnType, Extern, ExternRef, FieldType, GcEphemeron, GcEphemeronUpdate,
     GcHeapOutOfMemory, I31, Instance, Linker, Memory, MemoryType, Module, Mutability, RootScope,
-    Rooted, SharedMemory, StorageType, Store, StoreLimits, StoreLimitsBuilder, StructRef,
-    StructRefPre, StructType, Tag, Trap, Val, ValType, WeakAnyRef,
+    Rooted, SharedMemory, StorageType, Store, StoreContextRestore, StoreLimits, StoreLimitsBuilder,
+    StructRef, StructRefPre, StructType, Tag, Trap, Val, ValType, WeakAnyRef,
 };
 #[cfg(target_arch = "x86_64")]
 use wtime_aot_host::{Cache, CacheConfig};
@@ -62,12 +62,19 @@ fn tail_argument_area_can_grow_on_each_trip_through_a_cycle() {
 
 #[test]
 fn cross_instance_tail_calls_preserve_the_suspended_callers_context() {
+    for policy in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
+        check_suspended_caller(policy);
+    }
+}
+
+fn check_suspended_caller(policy: StoreContextRestore) {
     let engine = default_engine();
     let r = parse_wat(
         r#"(module
         (type $sig (func (param i32) (result i32)))
         (table (export "next") 1 funcref)
-        (global $owner i32 (i32.const 200))
+        (memory 1 4)
+        (global $owner (mut i32) (i32.const 200))
         (func (export "hop") (type $sig)
           (if (i32.eqz (local.get 0)) (then (return (global.get $owner))))
           (return_call_indirect (type $sig) (i32.sub (local.get 0) (i32.const 1)) (i32.const 0))))"#,
@@ -77,17 +84,21 @@ fn cross_instance_tail_calls_preserve_the_suspended_callers_context() {
         (type $sig (func (param i32) (result i32)))
         (import "r" "hop" (func $foreign (type $sig)))
         (import "r" "next" (table 1 funcref))
-        (global $owner i32 (i32.const 11))
+        (memory 2 4)
+        (data (i32.const 0) "*")
+        (global $owner (mut i32) (i32.const 11))
         (elem (i32.const 0) func $local)
         (func $local (type $sig)
           (if (i32.eqz (local.get 0)) (then (return (global.get $owner))))
           (return_call $foreign (i32.sub (local.get 0) (i32.const 1))))
         (func $through (type $sig) (return_call $local (local.get 0)))
         (func (export "run") (type $sig)
-          (i32.add (call $through (local.get 0)) (global.get $owner))))"#,
+          (i32.add
+            (i32.add (call $through (local.get 0)) (global.get $owner))
+            (i32.add (i32.load8_u (i32.const 0)) (memory.size)))))"#,
     );
     let r = Module::new(&engine, &r).unwrap();
-    let p = Module::new(&engine, &p).unwrap();
+    let p = Module::new_with_store_context_restore(&engine, &p, policy).unwrap();
     let mut store = Store::new(&engine, ());
     let r = Instance::new(&mut store, &r, &[]).unwrap();
     let mut linker = Linker::new(&engine);
@@ -97,8 +108,8 @@ fn cross_instance_tail_calls_preserve_the_suspended_callers_context() {
     }
     let p = linker.instantiate(&mut store, &p).unwrap();
     let run = p.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
-    assert_eq!(run.call(&mut store, 100_000).unwrap(), 22);
-    assert_eq!(run.call(&mut store, 100_001).unwrap(), 211);
+    assert_eq!(run.call(&mut store, 100_000).unwrap(), 22 + 42 + 2);
+    assert_eq!(run.call(&mut store, 100_001).unwrap(), 211 + 42 + 2);
 }
 
 #[test]
@@ -665,6 +676,12 @@ fn recoverable_gc_oom_and_bulk_i8_array_copy() {
 
 #[test]
 fn cross_module_exceptions_wasm_and_host_thrown() {
+    for policy in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
+        check_cross_module_exceptions(policy);
+    }
+}
+
+fn check_cross_module_exceptions(policy: StoreContextRestore) {
     let engine = default_engine();
     let wasm = parse_wat(
         r#"
@@ -686,7 +703,7 @@ fn cross_module_exceptions_wasm_and_host_thrown() {
         )
         "#,
     );
-    let module = Module::new(&engine, &wasm).unwrap();
+    let module = Module::new_with_store_context_restore(&engine, &wasm, policy).unwrap();
     let err_tag_ty = match module
         .imports()
         .find(|i| i.name() == "err_tag")
@@ -1287,6 +1304,29 @@ fn store_cdylib_incremental_cache_bit_exact_and_reuses_unchanged() {
     assert_eq!(eval(&inc_v1), 142);
     // v2: f0(5)=15 + f1(5)=(105+42)=147 + f2(5)=15 = 177
     assert_eq!(eval(&inc_v2), 177);
+
+    // Changing the restore policy with the same Wasm, engine and cache directory
+    // must select that policy's native call sites, including after switching back.
+    let shared = |engine| {
+        Module::new_with_store_context_restore(engine, &wasm_v2, StoreContextRestore::Shared)
+            .unwrap()
+    };
+    let cold_shared = shared(&cold_engine);
+    let shared_bytes = cold_shared.serialize().unwrap();
+    assert_ne!(cold_v2.fingerprint(), cold_shared.fingerprint());
+    for _ in 0..2 {
+        let cached_shared = shared(&inc_engine);
+        assert_eq!(cached_shared.serialize().unwrap(), shared_bytes);
+        assert_eq!(eval(&cached_shared), 177);
+        let cached_inline = Module::new_with_store_context_restore(
+            &inc_engine,
+            &wasm_v2,
+            StoreContextRestore::Inline,
+        )
+        .unwrap();
+        assert_eq!(cached_inline.serialize().unwrap(), cold_v2_bytes);
+        assert_eq!(eval(&cached_inline), 177);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

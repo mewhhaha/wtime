@@ -252,6 +252,9 @@ pub fn compute_abi_hash(
     ]);
     if layout.is_store {
         hash_u32(&mut h, super::store_rt::STORE_ABI_VERSION);
+        if layout.store_context_restore == super::StoreContextRestore::Shared {
+            h.update(b"shared-store-context-restore\0");
+        }
         if !module.imports.is_empty() {
             h.update(b"store-import-trampolines\0");
         }

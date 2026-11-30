@@ -600,6 +600,7 @@ struct Lower<'a> {
     trap_alloc: Option<Label>,
     trap_unaligned: Option<Label>,
     trap_prop: Option<Label>,
+    restore_ctx: Option<Label>,
     epilogue_ok: Option<Label>,
     epilogue_trap: Option<Label>,
     /// Current basic block ID and instruction index (`u32::MAX` for terminator) for GC safepoint lookup.
@@ -2785,6 +2786,9 @@ impl<'a> Lower<'a> {
     }
 
     fn emit_store_save_ctx(&mut self) {
+        if self.layout.store_context_restore == super::StoreContextRestore::Shared {
+            return; // Saved in the function prologue.
+        }
         let slot = self
             .alloc
             .store_saved_r15_off
@@ -2800,6 +2804,15 @@ impl<'a> Lower<'a> {
             .alloc
             .store_saved_r15_off
             .expect("store_saved_r15_off missing");
+        if self.layout.store_context_restore == super::StoreContextRestore::Shared {
+            let label = *self.restore_ctx.get_or_insert_with(|| self.asm.new_label());
+            self.asm.call_label(label);
+        } else {
+            self.emit_store_restore_ctx_from_slot(slot);
+        }
+    }
+
+    fn emit_store_restore_ctx_from_slot(&mut self, slot: i32) {
         self.asm
             .mov_rm(true, Gp::R15, Mem::base_disp(Gp::Rsp, slot));
         self.asm
@@ -13177,6 +13190,7 @@ pub fn lower_ir_to_x64_with_budget(
         trap_alloc: None,
         trap_unaligned: None,
         trap_prop: None,
+        restore_ctx: None,
         epilogue_ok: None,
         epilogue_trap: None,
         cur_bb: 0,
@@ -13249,6 +13263,11 @@ pub fn lower_ir_to_x64_with_budget(
     }
     if alloc.frame_size > 0 {
         l.asm.sub_ri(true, Gp::Rsp, alloc.frame_size);
+    }
+    if layout.store_context_restore == super::StoreContextRestore::Shared
+        && let Some(slot) = alloc.store_saved_r15_off
+    {
+        l.asm.mov_mr(true, Mem::base_disp(Gp::Rsp, slot), Gp::R15);
     }
     for (i, &x) in alloc.used_callee_xmm.iter().enumerate() {
         l.asm.movdqu_mx(
@@ -13648,6 +13667,18 @@ pub fn lower_ir_to_x64_with_budget(
         l.asm.bind(slow_lbl);
         l.emit_slp_wide_overlap_fallback(desc_idx, args);
         l.asm.jmp(resume_lbl);
+        check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
+    }
+
+    if let Some(restore) = l.restore_ctx {
+        // The helper reuses the return-address word just vacated by the guest call.
+        // No collection or guest call can observe this extra native return address.
+        let slot = alloc
+            .store_saved_r15_off
+            .expect("Store restore context slot");
+        l.asm.bind(restore);
+        l.emit_store_restore_ctx_from_slot(slot + 8);
+        l.asm.ret();
         check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
     }
 
