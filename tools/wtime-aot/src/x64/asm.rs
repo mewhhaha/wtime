@@ -274,6 +274,8 @@ pub enum RelocTarget {
     GuardState,
     /// Virtual address of the post-link sorted GC `SafepointHeader` table in `.rodata` (GC modules only).
     GcSafepointHeader,
+    /// Store metadata blob, placed independently from lookup tables.
+    StoreMetadata,
 }
 
 /// A PC-relative 32-bit displacement inside emitted code:
@@ -329,9 +331,21 @@ struct LocalFixup {
     kind: FixupKind,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct FragmentPatch {
+    pub patch_off: u32,
+    pub next_ip_off: u32,
+    pub target_off: u32,
+}
+
 pub struct Asm {
     outlining: Option<Box<outline::Recorder>>,
     pub code: Vec<u8>,
+    pub(super) layout_profiled: bool,
+    // Canonical reachable RPO, with both endpoints resolved after branch relaxation.
+    pub(super) block_labels: Vec<(Label, Label)>,
+    fragment_split: Option<Label>,
+    pub(super) fragment_patches: Vec<FragmentPatch>,
     /// Pre-relaxation byte length of `code` charged to `CompileBudget` during emission
     /// (recorded by `finish_labels()` so warm incremental reuse charges identical code caps).
     pub pre_relax_code_len: u32,
@@ -366,6 +380,10 @@ impl Asm {
             local_rodata: Vec::new(),
             jt_patches: Vec::new(),
             safepoints: Vec::new(),
+            layout_profiled: false,
+            block_labels: Vec::new(),
+            fragment_split: None,
+            fragment_patches: Vec::new(),
             labels: Vec::new(),
             align_labels: Vec::new(),
             has_align32: false,
@@ -386,6 +404,10 @@ impl Asm {
             local_rodata: Vec::new(),
             jt_patches: Vec::new(),
             safepoints: Vec::new(),
+            layout_profiled: false,
+            block_labels: Vec::new(),
+            fragment_split: None,
+            fragment_patches: Vec::new(),
             labels: Vec::new(),
             align_labels: Vec::new(),
             has_align32: false,
@@ -485,6 +507,33 @@ impl Asm {
         self.labels[label.0 as usize] = Some(self.pos());
     }
 
+    pub(super) fn block_range_offsets(&self) -> Result<Vec<std::ops::Range<u32>>, String> {
+        self.block_labels
+            .iter()
+            .map(|&(start, end)| {
+                let a = self.labels[start.0 as usize].ok_or("unbound startup block start")?;
+                let b = self.labels[end.0 as usize].ok_or("unbound startup block end")?;
+                if b < a {
+                    return Err("inverted startup block range".into());
+                }
+                Ok(a..b)
+            })
+            .collect()
+    }
+
+    pub(super) fn mark_fragment_split(&mut self) {
+        debug_assert!(self.fragment_split.is_none());
+        let label = self.new_label();
+        self.bind(label);
+        self.mark_align32(label);
+        self.fragment_split = Some(label);
+    }
+
+    pub(super) fn fragment_split(&self) -> Option<u32> {
+        self.fragment_split
+            .and_then(|label| self.labels[label.0 as usize])
+    }
+
     /// Appends `n` bytes of canonical x86-64 multi-byte NOP padding (1..=15 bytes).
     fn emit_nops(buf: &mut Vec<u8>, mut n: usize) {
         const NOPS: [&[u8]; 9] = [
@@ -520,6 +569,8 @@ impl Asm {
         self.pre_relax_code_len = self.code.len() as u32;
         let has_align16 = self.align_labels.iter().any(|&a| a != 0);
         let n_fix = self.fixups.len();
+        let split = self.fragment_split();
+        let retain_branches = has_align16 || split.is_some();
         if n_fix == 0 && !has_align16 {
             return Ok(());
         }
@@ -597,6 +648,9 @@ impl Asm {
                 prefix[idx]
             };
             for (i, f) in self.fixups.iter().enumerate() {
+                if split.is_some_and(|offset| (f.inst_off < offset) != (target_orig[i] < offset)) {
+                    continue;
+                }
                 let cur_m = mode[i];
                 let cur_save = save_for(f.kind, cur_m);
                 let t_cur = i64::from(target_orig[i])
@@ -651,11 +705,12 @@ impl Asm {
         struct PostBranch {
             inst_off: u32,
             patch_off: u32,
+            next_ip_off: u32,
             target_off: u32,
             cur_rel: i64,
             is_rel8: bool,
         }
-        let mut post_branches: Vec<PostBranch> = if has_align16 {
+        let mut post_branches: Vec<PostBranch> = if retain_branches {
             Vec::with_capacity(n_fix)
         } else {
             Vec::new()
@@ -677,10 +732,11 @@ impl Asm {
                     ));
                 }
                 self.code[p..end].copy_from_slice(&rel32.to_le_bytes());
-                if has_align16 {
+                if retain_branches {
                     post_branches.push(PostBranch {
                         inst_off: f.inst_off,
                         patch_off: f.patch_off,
+                        next_ip_off: f.next_ip_off,
                         target_off: target_orig[i],
                         cur_rel: i64::from(rel32),
                         is_rel8: false,
@@ -734,10 +790,11 @@ impl Asm {
                             }
                             FixupKind::LeaRip => unreachable!(),
                         }
-                        if has_align16 {
+                        if retain_branches {
                             post_branches.push(PostBranch {
                                 inst_off: new_inst_off,
                                 patch_off: new_inst_off + 1,
+                                next_ip_off: new_next_ip,
                                 target_off: target_new,
                                 cur_rel: i64::from(rel8),
                                 is_rel8: true,
@@ -771,10 +828,11 @@ impl Asm {
                                 new_inst_off + (p_rel as u32)
                             }
                         };
-                        if has_align16 {
+                        if retain_branches {
                             post_branches.push(PostBranch {
                                 inst_off: new_inst_off,
                                 patch_off,
+                                next_ip_off: new_next_ip,
                                 target_off: target_new,
                                 cur_rel: i64::from(rel32),
                                 is_rel8: false,
@@ -894,8 +952,13 @@ impl Asm {
                 debug_assert_eq!(padded.len(), self.code.len() + total_pad as usize);
 
                 // Patch all branch displacements at their shifted offsets.
-                for br in &post_branches {
-                    let p = (br.patch_off + pad_shift(br.inst_off)) as usize;
+                for br in &mut post_branches {
+                    let shift = pad_shift(br.inst_off);
+                    br.inst_off += shift;
+                    br.patch_off += shift;
+                    br.next_ip_off += shift;
+                    br.target_off += pad_shift(br.target_off);
+                    let p = br.patch_off as usize;
                     if br.is_rel8 {
                         padded[p] = (br.cur_rel as i8) as u8;
                     } else {
@@ -920,6 +983,25 @@ impl Asm {
                 }
                 self.code = padded;
                 self.pre_relax_code_len = self.pre_relax_code_len.max(self.code.len() as u32);
+            }
+        }
+        if let Some(split) = self.fragment_split() {
+            if split == 0 || split >= self.pos() || !split.is_multiple_of(32) {
+                // The original relative branches and contiguous layout remain valid.
+                self.fragment_split = None;
+            } else {
+                for branch in post_branches {
+                    if (branch.inst_off < split) != (branch.target_off < split) {
+                        if branch.is_rel8 {
+                            return Err("cross-fragment branch was shortened".into());
+                        }
+                        self.fragment_patches.push(FragmentPatch {
+                            patch_off: branch.patch_off,
+                            next_ip_off: branch.next_ip_off,
+                            target_off: branch.target_off,
+                        });
+                    }
+                }
             }
         }
         Ok(())
@@ -954,6 +1036,10 @@ impl Asm {
             local_rodata,
             jt_patches,
             safepoints: Vec::new(),
+            layout_profiled: false,
+            block_labels: Vec::new(),
+            fragment_split: None,
+            fragment_patches: Vec::new(),
             labels,
             align_labels: Vec::new(),
             has_align32: false,
@@ -990,15 +1076,21 @@ impl Asm {
         &mut self,
         fn_vaddr: u64,
         local_rodata_vaddr: u64,
+        cold_vaddr: Option<u64>,
     ) -> Result<(), String> {
+        let cold = self.fragment_split().zip(cold_vaddr);
         for jt in &self.jt_patches {
             let label_off = self
                 .labels
                 .get(jt.label.0 as usize)
                 .and_then(|&o| o)
                 .ok_or_else(|| format!("unbound jt label {}", jt.label.0))?;
-            let target_vaddr = fn_vaddr
-                .checked_add(u64::from(label_off))
+            let (base, relative) = match cold {
+                Some((split, cold)) if label_off >= split => (cold, label_off - split),
+                _ => (fn_vaddr, label_off),
+            };
+            let target_vaddr = base
+                .checked_add(u64::from(relative))
                 .ok_or("jump table target vaddr overflow")?;
             let base_vaddr = local_rodata_vaddr
                 .checked_add(u64::from(jt.table_rodata_off))

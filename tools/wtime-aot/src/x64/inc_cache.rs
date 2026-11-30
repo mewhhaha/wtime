@@ -1507,6 +1507,7 @@ fn write_cached_fn(
             RelocTarget::GuestCodeEnd => (5u8, 0),
             RelocTarget::GuardState => (6u8, 0),
             RelocTarget::GcSafepointHeader => (7u8, 0),
+            RelocTarget::StoreMetadata => (8u8, 0),
         };
         w.write_u8(kind);
         w.write_u32(val);

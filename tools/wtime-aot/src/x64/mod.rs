@@ -9,7 +9,11 @@ pub mod ir;
 pub mod lower;
 pub mod module;
 mod outline;
+mod startup;
 pub use outline::{NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite};
+pub use startup::{
+    NativeStartupFunction, NativeStartupFunctionRange, NativeStartupLayout, NativeStartupPlan,
+};
 pub mod opt;
 pub mod regalloc;
 pub mod runtime;
@@ -1376,6 +1380,7 @@ struct LinkContext<'a> {
     gc_safepoint_vaddr: Option<u64>,
     func_text_offs: &'a [u64],
     helper_text_offs: &'a [u64],
+    store_metadata_vaddr: Option<u64>,
 }
 
 fn patch_relocs_in_slice(
@@ -1427,6 +1432,9 @@ fn patch_relocs_in_slice(
             }
             RelocTarget::GuestCodeStart => ctx.guest_code_start_vaddr,
             RelocTarget::GuestCodeEnd => ctx.guest_code_end_vaddr,
+            RelocTarget::StoreMetadata => ctx
+                .store_metadata_vaddr
+                .ok_or("Store metadata relocation outside Store module")?,
             RelocTarget::GuardState => ctx
                 .guard_state_vaddr
                 .ok_or("x64: GuardState reloc without guard-pages ET_DYN layout")?,
@@ -1526,13 +1534,53 @@ pub fn compile_wasm_to_x64_so_with_layout_and_outline(
     defined_order: &[u32],
     outline: &NativeOutlinePlan,
 ) -> Result<Vec<u8>, X64CompileError> {
+    compile_native_store_layout(wasm, opts, defined_order, outline, None)
+}
+
+/// Emit a native Store image and exact ELF file ranges for startup profiling.
+/// Optional block hints change placement only. Always captures post-link ranges.
+pub fn compile_wasm_to_x64_so_with_startup_layout(
+    wasm: &[u8],
+    opts: &X64CompileOptions,
+    defined_order: &[u32],
+    outline: &NativeOutlinePlan,
+    startup: Option<&NativeStartupPlan>,
+) -> Result<(Vec<u8>, NativeStartupLayout), X64CompileError> {
+    if opts.target != X64Target::StoreCdylib {
+        return Err(X64CompileError::Failed(
+            "startup layout requires StoreCdylib".into(),
+        ));
+    }
+    if let Some(plan) = startup {
+        plan.check_input(wasm).map_err(X64CompileError::Failed)?;
+    }
+    let mut map = NativeStartupLayout::default();
+    let bytes = compile_native_store_layout(
+        wasm,
+        opts,
+        defined_order,
+        outline,
+        Some((startup, &mut map)),
+    )?;
+    Ok((bytes, map))
+}
+
+type StartupBuild<'a> = (Option<&'a NativeStartupPlan>, &'a mut NativeStartupLayout);
+
+fn compile_native_store_layout(
+    wasm: &[u8],
+    opts: &X64CompileOptions,
+    defined_order: &[u32],
+    outline: &NativeOutlinePlan,
+    startup: Option<StartupBuild<'_>>,
+) -> Result<Vec<u8>, X64CompileError> {
     if !outline.is_empty() && !matches!(opts.target, X64Target::StoreCdylib) {
         return Err(X64CompileError::Failed(
             "native outlines require a StoreCdylib target".into(),
         ));
     }
     let mut uncached;
-    let opts = if !outline.is_empty() && opts.inc_cache_dir.is_some() {
+    let opts = if (!outline.is_empty() || startup.is_some()) && opts.inc_cache_dir.is_some() {
         uncached = opts.clone();
         uncached.inc_cache_dir = None;
         uncached.cache_key_salt = None;
@@ -1540,7 +1588,7 @@ pub fn compile_wasm_to_x64_so_with_layout_and_outline(
     } else {
         opts
     };
-    let (img, pending) = compile_with_pending_layout(wasm, opts, defined_order, outline)?;
+    let (img, pending) = compile_with_pending_layout(wasm, opts, defined_order, outline, startup)?;
     if let Some(done) = pending {
         wait_pending_inc_cache_save(done, opts.deadline);
     }
@@ -1553,7 +1601,7 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
     wasm: &[u8],
     opts: &X64CompileOptions,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
-    compile_with_pending_layout(wasm, opts, &[], &NativeOutlinePlan::default())
+    compile_with_pending_layout(wasm, opts, &[], &NativeOutlinePlan::default(), None)
 }
 
 fn compile_with_pending_layout(
@@ -1561,9 +1609,10 @@ fn compile_with_pending_layout(
     opts: &X64CompileOptions,
     defined_order: &[u32],
     outline: &NativeOutlinePlan,
+    startup: Option<StartupBuild<'_>>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_wasm_to_x64_so_inner(wasm, opts, defined_order, outline)
+        compile_wasm_to_x64_so_inner(wasm, opts, defined_order, outline, startup)
     })) {
         Ok(res) => res,
         Err(payload) => {
@@ -1761,7 +1810,10 @@ fn compile_wasm_to_x64_so_inner(
     opts: &X64CompileOptions,
     defined_order: &[u32],
     outline: &NativeOutlinePlan,
+    startup: Option<StartupBuild<'_>>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
+    let capture_blocks = startup.is_some();
+    let plan = startup.as_ref().and_then(|(plan, _)| *plan);
     let t_total = Instant::now();
     let budget = CompileBudget::new(opts.deadline);
     let check_dl = || budget.check_deadline().map_err(X64CompileError::Failed);
@@ -2078,6 +2130,10 @@ fn compile_wasm_to_x64_so_inner(
     // 4. Emit shared runtime helpers, import trampolines, and target entry points / exports.
     let n_imports = module.imports.len();
     let n_defs = validated.decoded().code.len();
+    if let Some(plan) = plan {
+        plan.check_definitions(n_defs)
+            .map_err(X64CompileError::Failed)?;
+    }
     outline
         .check_definitions(n_defs)
         .map_err(X64CompileError::Failed)?;
@@ -2105,6 +2161,17 @@ fn compile_wasm_to_x64_so_inner(
             store_rt::build_store_rodata(&mut rodata, &module, &layout, n_defs)
                 .map_err(X64CompileError::Failed)?,
         )
+    } else {
+        None
+    };
+    // Keep the exact Store metadata blob next to the beginning of executable
+    // text, after per-function lookup data. No Store descriptor schema changes.
+    let late_store_metadata = if plan.is_some_and(|p| p.metadata_adjacent) {
+        store_ro_info.as_ref().map(|info| {
+            let offset = info.meta_ro_off as usize;
+            debug_assert_eq!(rodata.len() - offset, info.meta_len as usize);
+            rodata.split_off(offset)
+        })
     } else {
         None
     };
@@ -3144,6 +3211,8 @@ fn compile_wasm_to_x64_so_inner(
                     fn_can_trap_ref,
                     Some(&budget),
                     outline.function(bi).map(|f| (f, first_outline_helper)),
+                    plan.and_then(|p| p.function(bi)),
+                    capture_blocks,
                 );
                 loc_em = loc_em.saturating_add(te.elapsed().as_nanos() as u64);
                 match res {
@@ -3505,17 +3574,76 @@ fn compile_wasm_to_x64_so_inner(
             .filter(|_| link_cache.is_none() && defined_order.is_empty())
             .map(|profile| profile.text_layout_order());
         let text_order = pgo_order.as_deref().unwrap_or(&data_order);
+        let split_layout =
+            plan.is_some() && def_asms.iter().any(|asm| asm.fragment_split().is_some());
+        let promote = plan.is_some_and(|_| def_asms.iter().any(|asm| asm.layout_profiled));
+        let promoted: Vec<usize> = if promote {
+            text_order
+                .iter()
+                .copied()
+                .filter(|&bi| def_asms[bi].layout_profiled)
+                .chain(
+                    text_order
+                        .iter()
+                        .copied()
+                        .filter(|&bi| !def_asms[bi].layout_profiled),
+                )
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let text_order = if promote {
+            promoted.as_slice()
+        } else {
+            text_order
+        };
         let prefix_end_len = planned_text_len;
         func_text_offs.resize(n_imports + n_defs, 0);
+        let mut cold_offsets = if split_layout {
+            vec![None; n_defs]
+        } else {
+            Vec::new()
+        };
         for (pos, &bi) in text_order.iter().enumerate() {
             if (pos & 1023) == 1023 {
                 check_dl()?;
             }
             let len = match &link_cache {
                 Some(cache) => cache.funcs[bi].code.len(),
-                None => def_asms[bi].code.len(),
+                None => def_asms[bi]
+                    .fragment_split()
+                    .map_or(def_asms[bi].code.len(), |split| split as usize),
             };
+            if split_layout {
+                planned_text_len =
+                    align_up_checked(planned_text_len, 32).map_err(X64CompileError::Failed)?;
+            }
             func_text_offs[n_imports + bi] = reserve_text_off(&mut planned_text_len, len)?;
+        }
+        if split_layout {
+            for &bi in text_order {
+                let asm = &mut def_asms[bi];
+                let Some(split) = asm.fragment_split() else {
+                    continue;
+                };
+                planned_text_len =
+                    align_up_checked(planned_text_len, 32).map_err(X64CompileError::Failed)?;
+                let cold =
+                    reserve_text_off(&mut planned_text_len, asm.code.len() - split as usize)?;
+                cold_offsets[bi] = Some(cold);
+                let advance = cold - func_text_offs[n_imports + bi];
+                for sp in &mut asm.safepoints {
+                    // A return PC exactly at the cut belongs to the preceding hot CALL.
+                    if sp.code_off > split {
+                        sp.code_off = u32::try_from(advance + u64::from(sp.code_off - split))
+                            .map_err(|_| {
+                                X64CompileError::Failed(
+                                    "cold safepoint outside native image".into(),
+                                )
+                            })?;
+                    }
+                }
+            }
         }
         let outlines_start = planned_text_len;
         let outline_text = if outline.is_empty() {
@@ -3528,6 +3656,7 @@ fn compile_wasm_to_x64_so_inner(
             .charge_code(outline_text.len())
             .map_err(X64CompileError::Failed)?;
         planned_text_len += outline_text.len();
+
         let defs_start_off: usize = if n_defs > 0 {
             func_text_offs[n_imports + text_order[0]] as usize
         } else {
@@ -3552,7 +3681,13 @@ fn compile_wasm_to_x64_so_inner(
             .as_ref()
             .map(|table| reserve_local_ro_len(table.len()))
             .transpose()?;
-
+        let late_store_meta_off = late_store_metadata
+            .as_ref()
+            .map(|bytes| reserve_local_ro_len(bytes.len()))
+            .transpose()?;
+        let store_metadata_offset = store_ro_info
+            .as_ref()
+            .map(|info| late_store_meta_off.unwrap_or(u64::from(info.meta_ro_off)));
         // 6c. Plan ELF64 layout (shared object or static executable).
         enum PlannedElf {
             So(ElfLayout),
@@ -3668,8 +3803,16 @@ fn compile_wasm_to_x64_so_inner(
                             .ok_or_else(|| {
                                 X64CompileError::Failed("x64: local_rodata vaddr overflow".into())
                             })?;
-                    asm.patch_jump_tables(fn_vaddr, lro_vaddr)
-                        .map_err(X64CompileError::Failed)?;
+                    asm.patch_jump_tables(
+                        fn_vaddr,
+                        lro_vaddr,
+                        cold_offsets
+                            .get(bi)
+                            .copied()
+                            .flatten()
+                            .map(|off| tx_vaddr + off),
+                    )
+                    .map_err(X64CompileError::Failed)?;
                     let target_off = fn_local_rodata_offs[bi] as usize;
                     debug_assert!(target_off >= rodata.len());
                     rodata.resize(target_off, 0);
@@ -3680,6 +3823,10 @@ fn compile_wasm_to_x64_so_inner(
         if let (Some(sp_off), Some(table)) = (gc_safepoint_ro_off, safepoint_table) {
             rodata.resize(sp_off as usize, 0);
             rodata.extend_from_slice(&table);
+        }
+        if let (Some(metadata), Some(offset)) = (late_store_metadata, late_store_meta_off) {
+            rodata.resize(offset as usize, 0);
+            rodata.extend_from_slice(&metadata);
         }
         debug_assert_eq!(rodata.len(), planned_rodata_len);
 
@@ -3811,6 +3958,7 @@ fn compile_wasm_to_x64_so_inner(
             gc_safepoint_vaddr,
             func_text_offs: &func_text_offs,
             helper_text_offs: &helper_text_offs,
+            store_metadata_vaddr: store_metadata_offset.map(|off| ro_vaddr + off),
         };
         let (prefix_slice, defs_slice) = text.split_at_mut(defs_start_off);
         {
@@ -3889,7 +4037,70 @@ fn compile_wasm_to_x64_so_inner(
             prefix_slice[cursor..defs_start_off].fill(0xcc);
         }
 
-        if n_defs > 0 {
+        if split_layout {
+            defs_slice.fill(0xcc);
+            // Place and relocate each fragment with the same typed relocation path used by
+            // unsplit functions. Every original function still has one callable entry.
+            let defs_base = defs_start_off as u64;
+
+            for (bi, asm) in def_asms.iter().enumerate() {
+                let hot_base = func_text_offs[n_imports + bi];
+                let lro = (!asm.local_rodata.is_empty()).then_some(fn_local_rodata_offs[bi]);
+                let split = asm.fragment_split().unwrap_or(asm.pos());
+                let cold_base = cold_offsets[bi];
+                let place = |off: u32| -> u64 {
+                    if let Some(cold) = cold_base
+                        && off >= split
+                    {
+                        cold + u64::from(off - split)
+                    } else {
+                        hot_base + u64::from(off)
+                    }
+                };
+                let mut write_fragment = |origin: u32, end: u32, base: u64| -> Result<(), String> {
+                    let out = (base - defs_base) as usize;
+                    let len = (end - origin) as usize;
+                    defs_slice[out..out + len]
+                        .copy_from_slice(&asm.code[origin as usize..end as usize]);
+                    for r in asm
+                        .relocs
+                        .iter()
+                        .filter(|r| (origin..end).contains(&r.patch_off))
+                    {
+                        let shifted = Reloc {
+                            patch_off: r.patch_off - origin,
+                            next_ip_off: r.next_ip_off - origin,
+                            target: r.target,
+                        };
+                        patch_relocs_in_slice(
+                            defs_slice,
+                            defs_base,
+                            base,
+                            &[shifted],
+                            lro,
+                            &link_ctx,
+                        )?;
+                    }
+                    Ok(())
+                };
+                write_fragment(0, split, hot_base).map_err(X64CompileError::Failed)?;
+                if let Some(cold) = cold_base {
+                    write_fragment(split, asm.pos(), cold).map_err(X64CompileError::Failed)?;
+                }
+                for patch in &asm.fragment_patches {
+                    let start = place(patch.patch_off);
+                    // The next IP shares the source fragment even when it is exactly the cut.
+                    let next = start + u64::from(patch.next_ip_off - patch.patch_off);
+                    let target = place(patch.target_off);
+                    let delta =
+                        i32::try_from(i128::from(target) - i128::from(next)).map_err(|_| {
+                            X64CompileError::Failed("cross-fragment branch out of range".into())
+                        })?;
+                    let out = (start - defs_base) as usize;
+                    defs_slice[out..out + 4].copy_from_slice(&delta.to_le_bytes());
+                }
+            }
+        } else if n_defs > 0 {
             let link_cache_ref = link_cache.as_deref();
             let def_asms_ref = def_asms.as_slice();
             let fn_local_rodata_ref = fn_local_rodata_offs.as_slice();
@@ -4080,6 +4291,46 @@ fn compile_wasm_to_x64_so_inner(
         check_dl()?;
 
         text[outlines_start..].copy_from_slice(&outline_text);
+        if let Some((_, map)) = startup {
+            let meta = store_ro_info.as_ref().ok_or_else(|| {
+                X64CompileError::Failed("missing Store metadata for startup receipt".into())
+            })?;
+            let at = (ro_vaddr + store_metadata_offset.expect("Store metadata")) as usize;
+            map.store_metadata = at..at + meta.meta_len as usize;
+            map.functions.reserve(n_defs);
+            for (bi, asm) in def_asms.iter().enumerate() {
+                let entry = (tx_vaddr + func_text_offs[n_imports + bi]) as usize;
+                let split = asm.fragment_split().unwrap_or(asm.pos());
+                let cold = cold_offsets.get(bi).copied().flatten().map(|off| {
+                    let base = (tx_vaddr + off) as usize;
+                    base..base + (asm.pos() - split) as usize
+                });
+                let local = (ro_vaddr + fn_local_rodata_offs[bi]) as usize;
+                let blocks = asm
+                    .block_range_offsets()
+                    .map_err(X64CompileError::Failed)?
+                    .into_iter()
+                    .map(|r| {
+                        if let Some(cold) = &cold
+                            && r.start >= split
+                        {
+                            cold.start + (r.start - split) as usize
+                                ..cold.start + (r.end - split) as usize
+                        } else {
+                            entry + r.start as usize..entry + r.end as usize
+                        }
+                    })
+                    .collect();
+                map.functions.push(NativeStartupFunctionRange {
+                    defined_ordinal: bi as u32,
+                    entry: entry..entry + split as usize,
+                    cold,
+                    local_rodata: (!asm.local_rodata.is_empty())
+                        .then_some(local..local + asm.local_rodata.len()),
+                    blocks,
+                });
+            }
+        }
         // 6h. Emit ELF64 shared library or static executable image.
         let text_len = text.len();
         let rodata_len = rodata.len();

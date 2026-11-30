@@ -2951,6 +2951,19 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn emit_store_restore_ctx_stub(&mut self) {
+        if let Some(label) = self.restore_ctx {
+            // The helper reuses the return-address word vacated by the guest call.
+            let slot = self
+                .alloc
+                .store_saved_r15_off
+                .expect("Store restore context slot");
+            self.asm.bind(label);
+            self.emit_store_restore_ctx_from_slot(slot + 8);
+            self.asm.ret();
+        }
+    }
+
     /// Resolves and dispatches `call_indirect` (static `.rodata`, dynamic `Ctx` table, 32-bit or
     /// `table64`) or typed `call_ref` for `ci_id`.
     /// Returns `false` if a statically empty table jumped unconditionally to `TRAP_INDIRECT_CALL`.
@@ -3438,7 +3451,7 @@ impl<'a> Lower<'a> {
         args: ValRange,
         ci_idx: Option<(u32, Val)>,
         direct_func: Option<u32>,
-        next_bb: Option<u32>,
+        epilogue_follows: bool,
     ) -> Result<(), String> {
         let param_tys: Vec<Ty> = self.ir.params.iter().map(|&pv| self.ty(pv)).collect();
         let self_param_stack = layout_args(&param_tys)?.stack_bytes;
@@ -3553,7 +3566,7 @@ impl<'a> Lower<'a> {
         }
         // Return values & R11d trap status are already in exact ABI registers; tear down and return.
         let ep = *self.epilogue_ok.get_or_insert_with(|| self.asm.new_label());
-        if next_bb.is_some() {
+        if !epilogue_follows {
             self.asm.jmp(ep);
         }
         Ok(())
@@ -12846,6 +12859,7 @@ impl<'a> Lower<'a> {
         &mut self,
         term: Term,
         next_bb: Option<u32>,
+        epilogue_follows: bool,
         budget: Option<&CompileBudget>,
         charged_rodata: &mut usize,
     ) -> Result<(), String> {
@@ -13213,18 +13227,17 @@ impl<'a> Lower<'a> {
                     self.asm.ret();
                 } else {
                     let ep = *self.epilogue_ok.get_or_insert_with(|| self.asm.new_label());
-                    // `epilogue_ok` is emitted immediately after the last basic block, so `next_bb.is_none()`
-                    // falls straight through without a jump!
-                    if next_bb.is_some() {
+                    // The last emitted block can fall straight into `epilogue_ok`.
+                    if !epilogue_follows {
                         self.asm.jmp(ep);
                     }
                 }
             }
             Term::ReturnCall { func, args } => {
-                self.emit_tail_call(args, None, Some(func), next_bb)?;
+                self.emit_tail_call(args, None, Some(func), epilogue_follows)?;
             }
             Term::ReturnCallIndirect { ci_id, idx, args } => {
-                self.emit_tail_call(args, Some((ci_id, idx)), None, next_bb)?;
+                self.emit_tail_call(args, Some((ci_id, idx)), None, epilogue_follows)?;
             }
             Term::CallCatch {
                 func,
@@ -13312,6 +13325,8 @@ pub fn lower_ir_to_x64_with_budget(
         fn_can_trap,
         budget,
         None,
+        None,
+        false,
     )
 }
 
@@ -13326,6 +13341,8 @@ pub(super) fn lower_ir_to_x64_with_outline(
     fn_can_trap: Option<&[bool]>,
     budget: Option<&CompileBudget>,
     outline: Option<(&super::outline::FunctionPlan, u32)>,
+    placement: Option<&super::NativeStartupFunction>,
+    capture_blocks: bool,
 ) -> Result<Asm, String> {
     if ir.blocks.len() > MAX_BLOCKS_PER_FN {
         return Err(format!(
@@ -13686,7 +13703,37 @@ pub(super) fn lower_ir_to_x64_with_outline(
         l.asm.begin_outlining(plan);
     }
     // ---- Basic Blocks ----
-    for (oi, &bid) in alloc.block_order.iter().enumerate() {
+    let packed_blocks = placement.map(|f| f.order(&alloc.block_order)).transpose()?;
+    l.asm.layout_profiled = placement.is_some();
+    let split = packed_blocks
+        .as_ref()
+        .and_then(|(order, hot)| (*hot < order.len()).then_some(*hot));
+    let emission_order = packed_blocks
+        .as_ref()
+        .map_or(alloc.block_order.as_slice(), |(order, _)| order.as_slice());
+    let hot_helpers = split.is_some();
+    let mut end_for_block = Vec::new();
+    if capture_blocks {
+        end_for_block.resize(ir.blocks.len(), None);
+        for &bid in &alloc.block_order {
+            let end = l.asm.new_label();
+            end_for_block[bid as usize] = Some(end);
+            l.asm.block_labels.push((l.bb_labels[bid as usize], end));
+        }
+    }
+    for (oi, &bid) in emission_order.iter().enumerate() {
+        if split == Some(oi) {
+            let ep = *l.epilogue_ok.get_or_insert_with(|| l.asm.new_label());
+            l.asm.bind(ep);
+            l.emit_epilogue_body();
+            if layout.store_context_restore == super::StoreContextRestore::Shared
+                && alloc.store_saved_r15_off.is_some()
+            {
+                l.restore_ctx.get_or_insert_with(|| l.asm.new_label());
+                l.emit_store_restore_ctx_stub();
+            }
+            l.asm.mark_fragment_split();
+        }
         if let Some(b) = budget
             && (oi & 63) == 0
         {
@@ -13727,7 +13774,16 @@ pub(super) fn lower_ir_to_x64_with_outline(
                 l.mark_known_nonnull(Val(vid));
             }
         }
-        let next_bb = alloc.block_order.get(oi + 1).copied();
+        let epilogue_follows = if hot_helpers {
+            split == Some(oi + 1)
+        } else {
+            oi + 1 == emission_order.len()
+        };
+        let next_bb = if split == Some(oi + 1) {
+            None
+        } else {
+            emission_order.get(oi + 1).copied()
+        };
         let mut term_fused = false;
         let mut ii = 0usize;
         while ii < bb.insts.len() {
@@ -13789,6 +13845,7 @@ pub(super) fn lower_ir_to_x64_with_outline(
                             else_args,
                         },
                         next_bb,
+                        epilogue_follows,
                         budget,
                         &mut charged_rodata,
                     )?;
@@ -13900,7 +13957,17 @@ pub(super) fn lower_ir_to_x64_with_outline(
             if outline.is_some() {
                 l.asm.outline_frame_boundary();
             }
-            l.emit_term(bb.term, next_bb, budget, &mut charged_rodata)?;
+            l.emit_term(
+                bb.term,
+                next_bb,
+                epilogue_follows,
+                budget,
+                &mut charged_rodata,
+            )?;
+        }
+        if capture_blocks {
+            l.asm
+                .bind(end_for_block[bid as usize].expect("reachable block has end label"));
         }
         check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
     }
@@ -13910,7 +13977,7 @@ pub(super) fn lower_ir_to_x64_with_outline(
     }
 
     // ---- Shared Normal Epilogue (placed immediately after basic blocks for zero-jump fallthrough) ----
-    if let Some(ep) = l.epilogue_ok {
+    if !hot_helpers && let Some(ep) = l.epilogue_ok {
         l.asm.bind(ep);
         l.emit_epilogue_body();
     }
@@ -13943,15 +14010,8 @@ pub(super) fn lower_ir_to_x64_with_outline(
         check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
     }
 
-    if let Some(restore) = l.restore_ctx {
-        // The helper reuses the return-address word just vacated by the guest call.
-        // No collection or guest call can observe this extra native return address.
-        let slot = alloc
-            .store_saved_r15_off
-            .expect("Store restore context slot");
-        l.asm.bind(restore);
-        l.emit_store_restore_ctx_from_slot(slot + 8);
-        l.asm.ret();
+    if !hot_helpers && l.restore_ctx.is_some() {
+        l.emit_store_restore_ctx_stub();
         check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
     }
 

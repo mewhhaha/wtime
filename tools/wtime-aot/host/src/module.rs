@@ -302,6 +302,46 @@ impl Module {
         Self::from_so_bytes(engine, so_bytes)
     }
 
+    /// Compile and return exact linked file ranges for profiling. An absent
+    /// plan records ranges using normal layout. Store the receipt with the
+    /// matching native image when profiling later in another process.
+    /// On Linux x86-64, selected entry fragments precede unselected definitions
+    /// in the supplied function order, with cold fragments at the end. This
+    /// build bypasses cached function bodies because they lack block labels.
+    /// Include the startup plan in any final image cache key.
+    pub fn new_with_store_startup_layout(
+        engine: &Engine,
+        wasm: &[u8],
+        policy: crate::StoreContextRestore,
+        defined_order: &[u32],
+        outline: &crate::NativeOutlinePlan,
+        startup: Option<&crate::NativeStartupPlan>,
+    ) -> Result<(Self, crate::NativeStartupLayout)> {
+        if !engine.config().compiler_enabled {
+            return Err(Error::msg(
+                "cannot compile Wasm module: compiler is disabled on this Engine",
+            ));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let opts = x64_store_options(engine, policy);
+            let (bytes, ranges) = wtime_aot::x64::compile_wasm_to_x64_so_with_startup_layout(
+                wasm,
+                &opts,
+                defined_order,
+                outline,
+                startup,
+            )
+            .map_err(|e| Error::msg(format!("wtime-aot x64 layout failed: {e}")))?;
+            Ok((Self::from_so_bytes(engine, bytes)?, ranges))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            let _ = (wasm, policy, defined_order, outline, startup);
+            Err(Error::msg("native startup layout requires Linux x86-64"))
+        }
+    }
+
     /// Loads a raw `StoreCdylib` ELF64 `.so` image into `engine`.
     pub fn from_so_bytes(engine: &Engine, so_bytes: Vec<u8>) -> Result<Self> {
         let so = load_so_from_slice(engine, &so_bytes, None, None)?;
@@ -744,6 +784,9 @@ impl Module {
         unsafe { std::slice::from_raw_parts(start as *const u8, end - start) }
     }
 
+    /// Entry points and distances to the next physical entry point. For
+    /// split functions the startup build receipt identifies cold fragments
+    /// and the precise lengths of both regions.
     pub fn functions(&self) -> impl ExactSizeIterator<Item = ModuleFunction> + '_ {
         let n_imp = self.inner.meta.n_imports;
         let n_defs = self.inner.meta.n_defs as usize;
@@ -864,6 +907,39 @@ fn host_cache_salt() -> [u8; 32] {
     })
 }
 
+#[cfg(target_arch = "x86_64")]
+fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64CompileOptions {
+    let cfg = engine.config();
+    let max_gc_bytes = cfg
+        .gc_heap_reservation
+        .min(crate::gc::SEMI_SPACE_RESERVE_BYTES as u64);
+    let isa = TargetIsa {
+        has_abm_bmi1: std::is_x86_feature_detected!("lzcnt")
+            && std::is_x86_feature_detected!("bmi1"),
+        has_bmi2: std::is_x86_feature_detected!("bmi2"),
+        has_avx2: std::is_x86_feature_detected!("avx2"),
+        has_avx512: false,
+    };
+    let inc_cache_dir = cfg
+        .cache
+        .as_ref()
+        .and_then(|c| c.config().directory().map(|p| p.to_path_buf()));
+    let cache_key_salt = inc_cache_dir.as_ref().map(|_| host_cache_salt());
+    X64CompileOptions {
+        target: X64Target::StoreCdylib,
+        store_context_restore: policy,
+        isa,
+        opt: cfg.opt_level != OptLevel::None,
+        verify: false,
+        jobs: if cfg.parallel_compilation { 0 } else { 1 },
+        inc_cache_dir,
+        cache_key_salt,
+        gc_initial_heap_bytes: cfg.gc_heap_initial_size,
+        gc_max_heap_bytes: max_gc_bytes,
+        ..X64CompileOptions::default()
+    }
+}
+
 pub(crate) fn compile_wasm_so(
     engine: &Engine,
     wasm_bytes: &[u8],
@@ -881,37 +957,9 @@ pub(crate) fn compile_wasm_so(
             return Err(Error::msg("explicit function placement requires x86-64"));
         }
     }
-    let cfg = engine.config();
-    let max_gc_bytes = cfg
-        .gc_heap_reservation
-        .min(crate::gc::SEMI_SPACE_RESERVE_BYTES as u64);
     #[cfg(target_arch = "x86_64")]
     {
-        let isa = TargetIsa {
-            has_abm_bmi1: std::is_x86_feature_detected!("lzcnt")
-                && std::is_x86_feature_detected!("bmi1"),
-            has_bmi2: std::is_x86_feature_detected!("bmi2"),
-            has_avx2: std::is_x86_feature_detected!("avx2"),
-            has_avx512: false,
-        };
-        let inc_cache_dir = cfg
-            .cache
-            .as_ref()
-            .and_then(|c| c.config().directory().map(|p| p.to_path_buf()));
-        let cache_key_salt = inc_cache_dir.as_ref().map(|_| host_cache_salt());
-        let opts = X64CompileOptions {
-            target: X64Target::StoreCdylib,
-            store_context_restore: policy,
-            isa,
-            opt: cfg.opt_level != OptLevel::None,
-            verify: false,
-            jobs: if cfg.parallel_compilation { 0 } else { 1 },
-            inc_cache_dir,
-            cache_key_salt,
-            gc_initial_heap_bytes: cfg.gc_heap_initial_size,
-            gc_max_heap_bytes: max_gc_bytes,
-            ..X64CompileOptions::default()
-        };
+        let opts = x64_store_options(engine, policy);
         wtime_aot::x64::compile_wasm_to_x64_so_with_layout_and_outline(
             wasm_bytes,
             &opts,
@@ -922,6 +970,10 @@ pub(crate) fn compile_wasm_so(
     }
     #[cfg(target_arch = "aarch64")]
     {
+        let cfg = engine.config();
+        let max_gc_bytes = cfg
+            .gc_heap_reservation
+            .min(crate::gc::SEMI_SPACE_RESERVE_BYTES as u64);
         let opts = A64CompileOptions {
             target: X64Target::StoreCdylib,
             optimize: cfg.opt_level != OptLevel::None,
@@ -935,7 +987,7 @@ pub(crate) fn compile_wasm_so(
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = (wasm_bytes, max_gc_bytes);
+        let _ = wasm_bytes;
         Err(Error::msg(format!(
             "wtime-aot-host: unsupported target architecture `{}`",
             std::env::consts::ARCH

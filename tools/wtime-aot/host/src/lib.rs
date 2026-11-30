@@ -43,5 +43,6 @@ pub use types::{
     TagType, ValType,
 };
 pub use wtime_aot::x64::{
-    NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite, StoreContextRestore,
+    NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite, NativeStartupFunction,
+    NativeStartupFunctionRange, NativeStartupLayout, NativeStartupPlan, StoreContextRestore,
 };

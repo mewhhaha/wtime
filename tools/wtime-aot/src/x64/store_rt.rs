@@ -1260,7 +1260,7 @@ pub fn emit_store_get_desc(
     a.mov_mr(true, Mem::base_disp(Gp::Rdi, 32), Gp::Rax);
     a.lea_rip(Gp::Rax, RelocTarget::Rodata(0));
     a.mov_mr(true, Mem::base_disp(Gp::Rdi, 40), Gp::Rax);
-    a.lea_rip(Gp::Rax, RelocTarget::Rodata(store_ro.meta_ro_off));
+    a.lea_rip(Gp::Rax, RelocTarget::StoreMetadata);
     a.mov_mr(true, Mem::base_disp(Gp::Rdi, 48), Gp::Rax);
     a.mov_ri64(Gp::Rax, store_ro.meta_len);
     a.mov_mr(true, Mem::base_disp(Gp::Rdi, 56), Gp::Rax);
