@@ -802,9 +802,8 @@ extern "C" fn store_exn_alloc_cb(
     if ptr.is_null() {
         return std::ptr::null_mut();
     }
-    unsafe {
-        *(ptr as *mut u32) = global_tag_id;
-    }
+    // A guest catch compares the Store tag ID in the native exception header.
+    unsafe { ptr.cast::<u32>().write(global_tag_id) };
     let traced_fields: Vec<(i32, bool)> = store
         .tags
         .iter()

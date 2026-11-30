@@ -811,8 +811,14 @@ fn check_cross_module_exceptions(policy: StoreContextRestore) {
             ;; Stack now has: [i32 code, (ref null $box)]
             (i32.add (struct.get $box 0) ))
 
-          (func (export "throw_to_host") (param i32)
+          (func $guest_throw (export "throw_to_host") (param i32)
             (throw $err (local.get 0) (struct.new $box (i32.mul (local.get 0) (i32.const 10)))))
+
+          (func (export "catch_guest_throw") (param i32) (result i32)
+            (block $caught (result i32 (ref null $box))
+              (try_table (catch $err $caught) (call $guest_throw (local.get 0)))
+              (return (i32.const -1)))
+            (i32.add (struct.get $box 0)))
         )
         "#,
     );
@@ -868,6 +874,11 @@ fn check_cross_module_exceptions(policy: StoreContextRestore) {
         .get_typed_func::<i32, i32>(&mut store, "catch_host_throw")
         .unwrap();
     assert_eq!(catch_fn.call(&mut store, 7).unwrap(), 7 + 700);
+
+    let catch_guest = inst
+        .get_typed_func::<i32, i32>(&mut store, "catch_guest_throw")
+        .unwrap();
+    assert_eq!(catch_guest.call(&mut store, 8).unwrap(), 8 + 80);
 
     // Wasm throws uncaught exception -> host inspects payload!
     let throw_fn = inst
