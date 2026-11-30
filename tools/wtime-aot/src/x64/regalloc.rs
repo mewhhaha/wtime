@@ -3690,6 +3690,22 @@ pub fn allocate_with_config_and_scratch(
         }
     }
 
+    let outgoing_arg_bytes = max_outgoing_arg_bytes;
+    let ret_buf_off = outgoing_arg_bytes;
+    let ret_buf_bytes = max_ret_buf_bytes;
+    let spill_base = ret_buf_off
+        .checked_add(ret_buf_bytes)
+        .and_then(|v| v.checked_add(15))
+        .ok_or("x64: stack frame size overflow")?
+        & !15;
+    // Admission includes the aligned outgoing areas and the incoming argument address.
+    // Bound the candidate before replacing the already valid linear-scan allocation.
+    let max_pushes = (1 + gp_callee.len() as i64) * 8;
+    let frame_cap = i64::from(MAX_FRAME_BYTES);
+    let incoming_limit = 2 * frame_cap - i64::from(self_param_stack_bytes) - max_pushes;
+    // Up to two 16-byte alignment roundings, six XMM saves, and two pointer slots.
+    let max_frame_tail = 2 * 15 + 16 * XMM_CALLEE_SAVED.len() as i64 + 2 * 8;
+    let spill_limit = frame_cap.min(incoming_limit) - i64::from(spill_base) - max_frame_tail;
     coalesce::apply(
         join_edges,
         gp_intervals,
@@ -3698,6 +3714,7 @@ pub fn allocate_with_config_and_scratch(
         &mut locs,
         &val_uses,
         hint_gp,
+        spill_limit,
         &mut next_spill_off,
     );
     if let Some(budget) = budget {
@@ -3741,14 +3758,6 @@ pub fn allocate_with_config_and_scratch(
             used_callee_xmm.push(x);
         }
     }
-    let outgoing_arg_bytes = max_outgoing_arg_bytes;
-    let ret_buf_off = outgoing_arg_bytes;
-    let ret_buf_bytes = max_ret_buf_bytes;
-    let spill_base = ret_buf_off
-        .checked_add(ret_buf_bytes)
-        .and_then(|v| v.checked_add(15))
-        .ok_or("x64: stack frame size overflow")?
-        & !15;
     if spill_base > 0 {
         for loc in &mut locs {
             if let Loc::Spill(off) = loc {

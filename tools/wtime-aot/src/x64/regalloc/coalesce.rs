@@ -306,6 +306,7 @@ pub(super) fn apply(
     locs: &mut Vec<Loc>,
     uses: &[u32],
     abi: &[Option<Gp>],
+    spill_limit: i64,
     frame: &mut i32,
 ) {
     if !edges.active
@@ -332,9 +333,62 @@ pub(super) fn apply(
             *frame,
             &mut work,
         )
-        && bytes <= super::MAX_FRAME_BYTES
+        && bytes <= *frame
+        && i64::from(bytes) <= spill_limit
     {
         *locs = tentative;
         *frame = bytes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interval(val: u32, start: u32, end: u32) -> Interval {
+        Interval {
+            val,
+            start,
+            end,
+            seg_off: 0,
+            seg_len: 0,
+            ty: Ty::I64,
+            clob_gp: 0,
+            clob_xmm: 0,
+            score: 0,
+            remat: None,
+            remat_addr: None,
+            remat_hoisted: false,
+        }
+    }
+
+    #[test]
+    fn joining_endpoints_of_an_interference_path_keeps_the_admitted_frame() {
+        // Original interference graph A-B-C-D needs two slots. Coalescing A with D
+        // makes a triangle, requiring three slots despite their own disjoint lifetimes.
+        let intervals = [
+            interval(0, 0, 2),
+            interval(1, 1, 4),
+            interval(2, 3, 6),
+            interval(3, 5, 7),
+        ];
+        let original = vec![Loc::Spill(0), Loc::Spill(8), Loc::Spill(0), Loc::Spill(8)];
+        let mut locs = original.clone();
+        let mut frame = 16;
+        let mut edges = JoinEdges::new(true, 4);
+        edges.add(0, 3, 32);
+        apply(
+            edges,
+            &intervals,
+            &[],
+            &[],
+            &mut locs,
+            &[1; 4],
+            &[None; 4],
+            i64::MAX,
+            &mut frame,
+        );
+        assert_eq!(frame, 16);
+        assert_eq!(locs, original);
     }
 }
