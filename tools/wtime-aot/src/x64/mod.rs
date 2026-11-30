@@ -2291,6 +2291,9 @@ fn compile_wasm_to_x64_so_inner(
     };
 
     let alloc_cfg = AllocConfig {
+        coalesce_joins: opts.opt
+            && layout.is_store
+            && layout.store_context_restore == StoreContextRestore::Shared,
         allow_r12: layout.pinned_global.is_none(),
         allow_r13: layout.fixed_mem_bytes.is_some() && layout.pinned_global_2.is_none(),
         allow_r14: opts.opt && module.memory.is_none(),

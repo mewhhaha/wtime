@@ -18,6 +18,8 @@
 //!   - Caller-saved (8): `Xmm0..Xmm7`
 //!   - Callee-saved (6, Stage 2 internal convention): `Xmm8..Xmm13`
 
+mod coalesce;
+
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -82,6 +84,8 @@ pub struct AllocConfig {
     pub is_store: bool,
     /// Number of imported functions (`0..n_imports`), used to identify cross-module calls in `StoreCdylib`.
     pub n_imports: usize,
+    /// Coalesce block arguments for optimized shared-context Store modules.
+    pub coalesce_joins: bool,
 }
 
 impl AllocConfig {
@@ -2549,6 +2553,7 @@ pub fn allocate_with_config_and_scratch(
     reset_fill(&mut scratch.val_non_trap, n_vals, false);
     let val_non_trap = &mut scratch.val_non_trap;
     let mut val_uses = vec![0u32; n_vals];
+    let mut join_edges = coalesce::JoinEdges::new(cfg.coalesce_joins, n_vals);
     for (oi, &bid) in block_order.iter().enumerate() {
         let bb = &ir.blocks[bid as usize];
         let is_cold_trap =
@@ -2698,6 +2703,7 @@ pub fn allocate_with_config_and_scratch(
             let params = &ir.blocks[target_bb as usize].params;
             let avals = ir.pool_slice(args);
             for (&p, &a) in params.iter().zip(avals) {
+                join_edges.add(p.0, a.0, w);
                 add_phi_peer(hint_peers, p.0, a.0);
                 add_phi_peer(hint_peers, a.0, p.0);
                 if a != p {
@@ -3682,6 +3688,20 @@ pub fn allocate_with_config_and_scratch(
                 assigned[iv.val as usize] = true;
             }
         }
+    }
+
+    coalesce::apply(
+        join_edges,
+        gp_intervals,
+        fp_intervals,
+        &segs_pool,
+        &mut locs,
+        &val_uses,
+        hint_gp,
+        &mut next_spill_off,
+    );
+    if let Some(budget) = budget {
+        budget.check_deadline()?;
     }
 
     // 6. Compute exact used callee-saved sets from final assignments and aligned stack frame layout:
