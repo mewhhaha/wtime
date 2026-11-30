@@ -14465,6 +14465,20 @@ pub(super) fn lower_ir_to_x64_with_outline(
     if let Some((plan, first_helper)) = outline {
         l.asm.finish_outlining(plan, first_helper)?;
     }
+    if layout.is_store && layout.store_context_restore == super::StoreContextRestore::Shared {
+        l.asm.share_trap_branches(&[
+            l.trap_oob,
+            l.trap_table_oob,
+            l.trap_ci,
+            l.trap_div0,
+            l.trap_int_ovf,
+            l.trap_unreach,
+            l.trap_alloc,
+            l.trap_unaligned,
+            l.trap_prop,
+            l.epilogue_trap,
+        ]);
+    }
     l.asm.finish_labels()?;
     check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
     Ok(l.asm)

@@ -554,6 +554,52 @@ impl Asm {
         }
     }
 
+    /// A taken Jcc preserves EFLAGS. A short jump to the same Jcc predicate
+    /// at a nearby site therefore reaches the original cold trap without
+    /// affecting registers, the stack, or the fallthrough fast path.
+    pub(super) fn share_trap_branches(&mut self, traps: &[Option<Label>]) {
+        if self.fixups.len() < 2 || traps.iter().all(Option::is_none) {
+            return;
+        }
+        let split = self.fragment_split();
+        let crosses_cut = |a: u32, b: u32| split.is_some_and(|cut| (a < cut) != (b < cut));
+        // Keep the last unmodified guard for each (trap, condition). Anchors
+        // stay in the same fragment and are never themselves redirected.
+        let mut anchors = HashMap::<(u32, u8), (u32, Option<Label>)>::new();
+        for i in (0..self.fixups.len()).rev() {
+            let fix = self.fixups[i];
+            let FixupKind::Jcc(condition) = fix.kind else {
+                continue;
+            };
+            if !traps.contains(&Some(fix.label)) {
+                continue;
+            }
+            let Some(target) = self.labels[fix.label.0 as usize] else {
+                continue;
+            };
+            // Allow ordinary relaxation to shorten branches already near their target.
+            if !crosses_cut(fix.inst_off, target) && fix.inst_off.abs_diff(target) < 176 {
+                continue;
+            }
+            let (pos, label) = anchors
+                .entry((target, condition))
+                .or_insert((fix.inst_off, None));
+            if *pos == fix.inst_off {
+                continue;
+            }
+            if *pos - fix.inst_off > 120 || crosses_cut(fix.inst_off, *pos) {
+                *pos = fix.inst_off;
+                *label = None;
+                continue;
+            }
+            self.fixups[i].label = *label.get_or_insert_with(|| {
+                let anchor = self.new_label();
+                self.labels[anchor.0 as usize] = Some(*pos);
+                anchor
+            });
+        }
+    }
+
     /// Resolves all local branch fixups, relaxing branches whose target lies within `rel8`
     /// (`[-128, 127]`) from 5/6-byte `rel32` encodings to 2-byte `rel8` encodings while
     /// keeping `labels` and `relocs` exact, then pads `align16`-marked labels (e.g. loop
