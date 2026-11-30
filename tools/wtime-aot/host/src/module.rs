@@ -17,14 +17,14 @@ use std::sync::{Arc, OnceLock};
 #[cfg(target_arch = "aarch64")]
 use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so};
 #[cfg(target_arch = "x86_64")]
+use wtime_aot::x64::X64CompileOptions;
+#[cfg(target_arch = "x86_64")]
 use wtime_aot::x64::lower::TargetIsa;
 use wtime_aot::x64::module::X64Target;
 use wtime_aot::x64::store_rt::{
     STORE_ABI_VERSION, STORE_COMPACT_MAP_DESC, StoreModuleMeta, decode_store_metadata, ty_to_code,
     val_type_to_machine_ty,
 };
-#[cfg(target_arch = "x86_64")]
-use wtime_aot::x64::{X64CompileOptions, compile_wasm_to_x64_so};
 
 use crate::abi::{StoreModuleDesc, WtStoreExportTrampFn, WtStoreGetDescFn, WtStoreInitInstanceFn};
 use crate::config::{Engine, OptLevel, RegisteredCodeRange};
@@ -251,12 +251,24 @@ impl Module {
         wasm_bytes: impl AsRef<[u8]>,
         policy: crate::StoreContextRestore,
     ) -> Result<Self> {
+        Self::new_with_store_context_restore_and_layout(engine, wasm_bytes, policy, &[])
+    }
+
+    /// Places the listed defined functions and their local read-only data first on x86-64.
+    /// Ordinals start at zero after imports. Unlisted functions retain their relative
+    /// order. An empty list preserves the default layout on every supported target.
+    pub fn new_with_store_context_restore_and_layout(
+        engine: &Engine,
+        wasm_bytes: impl AsRef<[u8]>,
+        policy: crate::StoreContextRestore,
+        defined_order: &[u32],
+    ) -> Result<Self> {
         if !engine.config().compiler_enabled {
             return Err(Error::msg(
                 "cannot compile Wasm module: compiler is disabled on this Engine",
             ));
         }
-        let so_bytes = compile_wasm_so(engine, wasm_bytes.as_ref(), policy)?;
+        let so_bytes = compile_wasm_so(engine, wasm_bytes.as_ref(), policy, defined_order)?;
         Self::from_so_bytes(engine, so_bytes)
     }
 
@@ -684,12 +696,17 @@ impl Module {
         let n_defs = self.inner.meta.n_defs as usize;
         let base = self.inner.so.desc.code_start;
         let end = self.inner.so.desc.code_end;
-        let mut addrs: Vec<usize> = (0..n_defs).map(|i| self.def_fn_ptr(i) as usize).collect();
-        addrs.push(end);
+        let addrs: Vec<usize> = (0..n_defs).map(|i| self.def_fn_ptr(i) as usize).collect();
+        let mut physical = addrs.clone();
+        if !physical.is_sorted() {
+            physical.sort_unstable();
+        }
         let mut out = Vec::with_capacity(n_defs);
-        for i in 0..n_defs {
-            let start = addrs[i];
-            let next = addrs[i + 1].max(start);
+        for (i, &start) in addrs.iter().enumerate() {
+            let next = physical
+                .get(physical.partition_point(|&addr| addr <= start))
+                .copied()
+                .unwrap_or(end);
             out.push(ModuleFunction {
                 index: ModuleFuncIndex(n_imp + i as u32),
                 name: None,
@@ -798,9 +815,15 @@ pub(crate) fn compile_wasm_so(
     engine: &Engine,
     wasm_bytes: &[u8],
     policy: crate::StoreContextRestore,
+    defined_order: &[u32],
 ) -> Result<Vec<u8>> {
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = policy;
+    {
+        let _ = policy;
+        if !defined_order.is_empty() {
+            return Err(Error::msg("explicit function placement requires x86-64"));
+        }
+    }
     let cfg = engine.config();
     let max_gc_bytes = cfg
         .gc_heap_reservation
@@ -832,7 +855,7 @@ pub(crate) fn compile_wasm_so(
             gc_max_heap_bytes: max_gc_bytes,
             ..X64CompileOptions::default()
         };
-        compile_wasm_to_x64_so(wasm_bytes, &opts)
+        wtime_aot::x64::compile_wasm_to_x64_so_with_layout(wasm_bytes, &opts, defined_order)
             .map_err(|e| Error::msg(format!("wtime-aot x64 compile failed: {e}")))
     }
     #[cfg(target_arch = "aarch64")]

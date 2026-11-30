@@ -1496,7 +1496,18 @@ pub fn compile_wasm_to_x64_so(
     wasm: &[u8],
     opts: &X64CompileOptions,
 ) -> Result<Vec<u8>, X64CompileError> {
-    let (img, pending) = compile_wasm_to_x64_so_with_pending_save(wasm, opts)?;
+    compile_wasm_to_x64_so_with_layout(wasm, opts, &[])
+}
+
+/// Places the listed zero-based defined function ordinals first in both .text and
+/// function-local .rodata. Unlisted functions retain normal order. Only linker
+/// placement changes; the profile is independent of PGO optimization decisions.
+pub fn compile_wasm_to_x64_so_with_layout(
+    wasm: &[u8],
+    opts: &X64CompileOptions,
+    defined_order: &[u32],
+) -> Result<Vec<u8>, X64CompileError> {
+    let (img, pending) = compile_with_pending_layout(wasm, opts, defined_order)?;
     if let Some(done) = pending {
         wait_pending_inc_cache_save(done, opts.deadline);
     }
@@ -1509,8 +1520,16 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
     wasm: &[u8],
     opts: &X64CompileOptions,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
+    compile_with_pending_layout(wasm, opts, &[])
+}
+
+fn compile_with_pending_layout(
+    wasm: &[u8],
+    opts: &X64CompileOptions,
+    defined_order: &[u32],
+) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_wasm_to_x64_so_inner(wasm, opts)
+        compile_wasm_to_x64_so_inner(wasm, opts, defined_order)
     })) {
         Ok(res) => res,
         Err(payload) => {
@@ -1706,6 +1725,7 @@ fn val_body_entry_from_summary(
 fn compile_wasm_to_x64_so_inner(
     wasm: &[u8],
     opts: &X64CompileOptions,
+    defined_order: &[u32],
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     let t_total = Instant::now();
     let budget = CompileBudget::new(opts.deadline);
@@ -2023,6 +2043,25 @@ fn compile_wasm_to_x64_so_inner(
     // 4. Emit shared runtime helpers, import trampolines, and target entry points / exports.
     let n_imports = module.imports.len();
     let n_defs = validated.decoded().code.len();
+    let mut seen = vec![false; n_defs];
+    for &ordinal in defined_order {
+        let Some(slot) = seen.get_mut(ordinal as usize) else {
+            return Err(X64CompileError::Failed(format!(
+                "layout ordinal {ordinal} exceeds defined function count {n_defs}"
+            )));
+        };
+        if std::mem::replace(slot, true) {
+            return Err(X64CompileError::Failed(format!(
+                "duplicate layout ordinal {ordinal}"
+            )));
+        }
+    }
+    let data_order: Vec<usize> = defined_order
+        .iter()
+        .map(|&id| id as usize)
+        .chain((0..n_defs).filter(|&id| !seen[id]))
+        .collect();
+
     let store_ro_info = if opts.target == X64Target::StoreCdylib {
         Some(
             store_rt::build_store_rodata(&mut rodata, &module, &layout, n_defs)
@@ -3346,21 +3385,16 @@ fn compile_wasm_to_x64_so_inner(
         for asm in &store_export_tramp_asms {
             store_export_local_rodata_offs.push(reserve_local_ro_len(asm.local_rodata.len())?);
         }
-        let mut fn_local_rodata_offs: Vec<u64> = Vec::with_capacity(n_defs);
-        if let Some(ref cache_arc) = link_cache {
-            for (bi, cf) in cache_arc.funcs.iter().enumerate() {
-                if (bi & 1023) == 1023 {
-                    check_dl()?;
-                }
-                fn_local_rodata_offs.push(reserve_local_ro_len(cf.local_rodata.len())?);
+        let mut fn_local_rodata_offs = vec![0u64; n_defs];
+        for (pos, &bi) in data_order.iter().enumerate() {
+            if (pos & 1023) == 1023 {
+                check_dl()?;
             }
-        } else {
-            for (bi, asm) in def_asms.iter().enumerate() {
-                if (bi & 1023) == 1023 {
-                    check_dl()?;
-                }
-                fn_local_rodata_offs.push(reserve_local_ro_len(asm.local_rodata.len())?);
-            }
+            let len = match &link_cache {
+                Some(cache) => cache.funcs[bi].local_rodata.len(),
+                None => def_asms[bi].local_rodata.len(),
+            };
+            fn_local_rodata_offs[bi] = reserve_local_ro_len(len)?;
         }
         // 6b. Precompute exact merged `.text` offsets (16-byte aligned per item) without copying
         //     bytes yet, in deterministic order: 1. exports / `_start`, 2. shared helpers,
@@ -3423,28 +3457,23 @@ fn compile_wasm_to_x64_so_inner(
         for asm in &store_export_tramp_asms {
             store_export_tramp_offs.push(reserve_text_off(&mut planned_text_len, asm.code.len())?);
         }
-        let text_order: Vec<usize> = match opts.pgo_use.as_ref() {
-            Some(prof) if link_cache.is_none() => prof.text_layout_order(),
-            _ => (0..n_defs).collect(),
-        };
+        let pgo_order = opts
+            .pgo_use
+            .as_ref()
+            .filter(|_| link_cache.is_none() && defined_order.is_empty())
+            .map(|profile| profile.text_layout_order());
+        let text_order = pgo_order.as_deref().unwrap_or(&data_order);
         let prefix_end_len = planned_text_len;
         func_text_offs.resize(n_imports + n_defs, 0);
-        if let Some(ref cache_arc) = link_cache {
-            for (bi, cf) in cache_arc.funcs.iter().enumerate() {
-                if (bi & 1023) == 1023 {
-                    check_dl()?;
-                }
-                func_text_offs[n_imports + bi] =
-                    reserve_text_off(&mut planned_text_len, cf.code.len())?;
+        for (pos, &bi) in text_order.iter().enumerate() {
+            if (pos & 1023) == 1023 {
+                check_dl()?;
             }
-        } else {
-            for (pos, &bi) in text_order.iter().enumerate() {
-                if (pos & 1023) == 1023 {
-                    check_dl()?;
-                }
-                func_text_offs[n_imports + bi] =
-                    reserve_text_off(&mut planned_text_len, def_asms[bi].code.len())?;
-            }
+            let len = match &link_cache {
+                Some(cache) => cache.funcs[bi].code.len(),
+                None => def_asms[bi].code.len(),
+            };
+            func_text_offs[n_imports + bi] = reserve_text_off(&mut planned_text_len, len)?;
         }
         let defs_start_off: usize = if n_defs > 0 {
             func_text_offs[n_imports + text_order[0]] as usize
@@ -3536,8 +3565,9 @@ fn compile_wasm_to_x64_so_inner(
         }
         if let Some(ref cache_arc) = link_cache {
             let backing = cache_arc.backing.as_deref().map(Vec::as_slice);
-            for (bi, cf) in cache_arc.funcs.iter().enumerate() {
-                if (bi & 1023) == 1023 {
+            for (pos, &bi) in data_order.iter().enumerate() {
+                let cf = &cache_arc.funcs[bi];
+                if (pos & 1023) == 1023 {
                     check_dl()?;
                 }
                 if !cf.local_rodata.is_empty() {
@@ -3570,8 +3600,9 @@ fn compile_wasm_to_x64_so_inner(
                 }
             }
         } else {
-            for (bi, asm) in def_asms.iter_mut().enumerate() {
-                if (bi & 1023) == 1023 {
+            for (pos, &bi) in data_order.iter().enumerate() {
+                let asm = &mut def_asms[bi];
+                if (pos & 1023) == 1023 {
                     check_dl()?;
                 }
                 if !asm.local_rodata.is_empty() {
@@ -3809,7 +3840,7 @@ fn compile_wasm_to_x64_so_inner(
             let link_cache_ref = link_cache.as_deref();
             let def_asms_ref = def_asms.as_slice();
             let fn_local_rodata_ref = fn_local_rodata_offs.as_slice();
-            let text_order_ref = text_order.as_slice();
+            let text_order_ref = text_order;
             let link_ctx_ref = &link_ctx;
             let budget_ref = &budget;
             let write_and_patch_range = |start_pos: usize,
@@ -3819,11 +3850,10 @@ fn compile_wasm_to_x64_so_inner(
              -> Result<(), String> {
                 if let Some(cache_arc) = link_cache_ref {
                     let backing = cache_arc.backing.as_deref().map(Vec::as_slice);
-                    for (rel_bi, &lro_off) in
-                        fn_local_rodata_ref[start_pos..end_pos].iter().enumerate()
-                    {
-                        let bi = start_pos + rel_bi;
-                        if (bi & 1023) == 1023 {
+                    for pos in start_pos..end_pos {
+                        let bi = text_order_ref[pos];
+                        let lro_off = fn_local_rodata_ref[bi];
+                        if (pos & 1023) == 1023 {
                             budget_ref.check_deadline()?;
                         }
                         let cf = &cache_arc.funcs[bi];
@@ -3832,8 +3862,9 @@ fn compile_wasm_to_x64_so_inner(
                         let code = cf.code.as_slice(backing);
                         let code_end = local_off + code.len();
                         chunk[local_off..code_end].copy_from_slice(code);
-                        let next_off = if bi + 1 < end_pos {
-                            (link_ctx_ref.func_text_offs[n_imports + bi + 1] - chunk_base_off)
+                        let next_off = if pos + 1 < end_pos {
+                            let next_bi = text_order_ref[pos + 1];
+                            (link_ctx_ref.func_text_offs[n_imports + next_bi] - chunk_base_off)
                                 as usize
                         } else {
                             chunk.len()

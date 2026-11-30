@@ -32,6 +32,63 @@ fn default_engine() -> Engine {
     Engine::new(&cfg).expect("engine")
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn precompile_layout_preserves_function_identity_and_calls() {
+    let engine = default_engine();
+    let wasm = parse_wat(
+        r#"(module
+          (import "env" "inc" (func $inc (param i32) (result i32)))
+          (global $scale (mut i32) (i32.const 3))
+          (func $mul (export "mul") (param i32) (result i32)
+            (i32.mul (local.get 0) (global.get $scale)))
+          (func $add (export "add") (param i32) (result i32)
+            (i32.add (call $inc (local.get 0)) (global.get $scale)))
+          (func (export "run") (param i32) (result i32)
+            (call $add (call $mul (local.get 0)))))"#,
+    );
+    let compile = |policy, order: &[u32]| {
+        Module::new_with_store_context_restore_and_layout(&engine, &wasm, policy, order)
+    };
+    for policy in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
+        let stock = Module::new_with_store_context_restore(&engine, &wasm, policy).unwrap();
+        assert_eq!(
+            compile(policy, &[]).unwrap().serialize().unwrap(),
+            stock.serialize().unwrap()
+        );
+    }
+    let shared = StoreContextRestore::Shared;
+    assert!(compile(shared, &[3]).is_err());
+    assert!(compile(shared, &[2, 2]).is_err());
+    let module = compile(shared, &[2]).unwrap();
+    let definitions: Vec<_> = module.functions().collect();
+    assert_eq!(
+        definitions
+            .iter()
+            .map(|f| f.index.as_u32())
+            .collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        definitions[2].offset + definitions[2].len,
+        definitions[0].offset
+    );
+    assert_eq!(
+        definitions[0].offset + definitions[0].len,
+        definitions[1].offset
+    );
+    assert!(definitions.iter().all(|f| f.len > 0));
+
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    linker.func_wrap("env", "inc", |x: i32| x + 1).unwrap();
+    let instance = linker.instantiate(&mut store, &module).unwrap();
+    let run = instance
+        .get_typed_func::<i32, i32>(&mut store, "run")
+        .unwrap();
+    assert_eq!(run.call(&mut store, 7).unwrap(), 25);
+}
+
 #[test]
 fn tail_argument_area_can_grow_on_each_trip_through_a_cycle() {
     let engine = default_engine();
