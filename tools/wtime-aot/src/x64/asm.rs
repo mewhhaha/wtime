@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+pub(super) mod outline;
+
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -328,6 +330,7 @@ struct LocalFixup {
 }
 
 pub struct Asm {
+    outlining: Option<Box<outline::Recorder>>,
     pub code: Vec<u8>,
     /// Pre-relaxation byte length of `code` charged to `CompileBudget` during emission
     /// (recorded by `finish_labels()` so warm incremental reuse charges identical code caps).
@@ -369,6 +372,7 @@ impl Asm {
             use_vex: false,
             guard_legacy_sse_vzeroupper: false,
             fixups: Vec::new(),
+            outlining: None,
             f32_pool: HashMap::new(),
             f64_pool: HashMap::new(),
         }
@@ -388,6 +392,7 @@ impl Asm {
             use_vex: false,
             guard_legacy_sse_vzeroupper: false,
             fixups: Vec::new(),
+            outlining: None,
             f32_pool: HashMap::new(),
             f64_pool: HashMap::new(),
         }
@@ -475,6 +480,7 @@ impl Asm {
 
     #[inline]
     pub fn bind(&mut self, label: Label) {
+        self.end_outline_frame();
         debug_assert!(self.labels[label.0 as usize].is_none(), "label bound twice");
         self.labels[label.0 as usize] = Some(self.pos());
     }
@@ -954,6 +960,7 @@ impl Asm {
             use_vex: false,
             guard_legacy_sse_vzeroupper: false,
             fixups: Vec::new(),
+            outlining: None,
             f32_pool: HashMap::new(),
             f64_pool: HashMap::new(),
         }
@@ -1487,35 +1494,43 @@ impl Asm {
     // ---- GP moves, loads, stores, lea ----
 
     pub fn mov_rr(&mut self, is64: bool, dst: Gp, src: Gp) {
-        if is64 && dst == src {
-            return;
-        }
-        self.rex(is64, src.hi(), 0, dst.hi(), false);
-        self.emit_u8(0x89);
-        self.modrm_reg(src.lo(), dst.lo());
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            if is64 && dst == src {
+                return;
+            }
+            asm.rex(is64, src.hi(), 0, dst.hi(), false);
+            asm.emit_u8(0x89);
+            asm.modrm_reg(src.lo(), dst.lo());
+        });
     }
 
     /// Loads 32-bit zero-extended immediate into `dst` without modifying `RFLAGS` (even for `0`).
     pub fn mov_ri32_preserve_flags(&mut self, dst: Gp, imm: u32) {
-        self.rex(false, 0, 0, dst.hi(), false);
-        self.emit_u8(0xb8 + dst.lo());
-        self.emit_u32(imm);
+        self.outline_gp(dst != Gp::Rsp, |asm| {
+            asm.rex(false, 0, 0, dst.hi(), false);
+            asm.emit_u8(0xb8 + dst.lo());
+            asm.emit_u32(imm);
+        });
     }
 
     /// Loads 64-bit immediate into `dst` without modifying `RFLAGS` (even for `0`).
     pub fn mov_ri64_preserve_flags(&mut self, dst: Gp, imm: u64) {
         if imm <= u32::MAX as u64 {
             self.mov_ri32_preserve_flags(dst, imm as u32);
-        } else if (imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64 {
-            self.rex(true, 0, 0, dst.hi(), false);
-            self.emit_u8(0xc7);
-            self.modrm_reg(0, dst.lo());
-            self.emit_i32(imm as i32);
-        } else {
-            self.rex(true, 0, 0, dst.hi(), false);
-            self.emit_u8(0xb8 + dst.lo());
-            self.emit_u64(imm);
+            return;
         }
+        self.outline_gp(dst != Gp::Rsp, |asm| {
+            if (imm as i64) >= i32::MIN as i64 && (imm as i64) <= i32::MAX as i64 {
+                asm.rex(true, 0, 0, dst.hi(), false);
+                asm.emit_u8(0xc7);
+                asm.modrm_reg(0, dst.lo());
+                asm.emit_i32(imm as i32);
+            } else {
+                asm.rex(true, 0, 0, dst.hi(), false);
+                asm.emit_u8(0xb8 + dst.lo());
+                asm.emit_u64(imm);
+            }
+        });
     }
 
     /// Loads 32-bit zero-extended immediate into `dst`.
@@ -1540,15 +1555,19 @@ impl Asm {
     }
 
     pub fn mov_rm(&mut self, is64: bool, dst: Gp, mem: Mem) {
-        self.rex_mem(is64, dst.hi(), mem, false);
-        self.emit_u8(0x8b);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, dst.hi(), mem, false);
+            asm.emit_u8(0x8b);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     pub fn mov_mr(&mut self, is64: bool, mem: Mem, src: Gp) {
-        self.rex_mem(is64, src.hi(), mem, false);
-        self.emit_u8(0x89);
-        self.modrm_mem(src.lo(), mem);
+        self.outline_mem(src != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, src.hi(), mem, false);
+            asm.emit_u8(0x89);
+            asm.modrm_mem(src.lo(), mem);
+        });
     }
 
     /// `lock cmpxchg [mem], src`: compares `RAX/EAX` with `[mem]`; if equal, stores `src` into
@@ -1637,118 +1656,150 @@ impl Asm {
     }
 
     pub fn mov_mr8(&mut self, mem: Mem, src: Gp) {
-        self.rex_mem(false, src.hi(), mem, src.id() >= 4);
-        self.emit_u8(0x88);
-        self.modrm_mem(src.lo(), mem);
+        self.outline_mem(src != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(false, src.hi(), mem, src.id() >= 4);
+            asm.emit_u8(0x88);
+            asm.modrm_mem(src.lo(), mem);
+        });
     }
 
     pub fn mov_mr16(&mut self, mem: Mem, src: Gp) {
-        self.emit_u8(0x66);
-        self.rex_mem(false, src.hi(), mem, false);
-        self.emit_u8(0x89);
-        self.modrm_mem(src.lo(), mem);
+        self.outline_mem(src != Gp::Rsp, mem, |asm, mem| {
+            asm.emit_u8(0x66);
+            asm.rex_mem(false, src.hi(), mem, false);
+            asm.emit_u8(0x89);
+            asm.modrm_mem(src.lo(), mem);
+        });
     }
 
     pub fn mov_mi32(&mut self, is64: bool, mem: Mem, imm: i32) {
-        self.rex_mem(is64, 0, mem, false);
-        self.emit_u8(0xc7);
-        self.modrm_mem(0, mem);
-        self.emit_i32(imm);
+        self.outline_mem(true, mem, |asm, mem| {
+            asm.rex_mem(is64, 0, mem, false);
+            asm.emit_u8(0xc7);
+            asm.modrm_mem(0, mem);
+            asm.emit_i32(imm);
+        });
     }
 
     pub fn mov_mi8(&mut self, mem: Mem, imm: u8) {
-        self.rex_mem(false, 0, mem, false);
-        self.emit_u8(0xc6);
-        self.modrm_mem(0, mem);
-        self.emit_u8(imm);
+        self.outline_mem(true, mem, |asm, mem| {
+            asm.rex_mem(false, 0, mem, false);
+            asm.emit_u8(0xc6);
+            asm.modrm_mem(0, mem);
+            asm.emit_u8(imm);
+        });
     }
 
     pub fn movzx_rm8(&mut self, is64: bool, dst: Gp, mem: Mem) {
-        self.rex_mem(is64, dst.hi(), mem, false);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xb6);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, dst.hi(), mem, false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xb6);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     pub fn movzx_rm16(&mut self, is64: bool, dst: Gp, mem: Mem) {
-        self.rex_mem(is64, dst.hi(), mem, false);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xb7);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, dst.hi(), mem, false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xb7);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     pub fn movsx_rm8(&mut self, is64: bool, dst: Gp, mem: Mem) {
-        self.rex_mem(is64, dst.hi(), mem, false);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xbe);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, dst.hi(), mem, false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xbe);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     pub fn movsx_rm16(&mut self, is64: bool, dst: Gp, mem: Mem) {
-        self.rex_mem(is64, dst.hi(), mem, false);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xbf);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, dst.hi(), mem, false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xbf);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     pub fn movsxd_rm(&mut self, dst: Gp, mem: Mem) {
-        self.rex_mem(true, dst.hi(), mem, false);
-        self.emit_u8(0x63);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(true, dst.hi(), mem, false);
+            asm.emit_u8(0x63);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     pub fn movzx_rr8(&mut self, dst: Gp, src: Gp) {
-        self.rex(false, dst.hi(), 0, src.hi(), src.id() >= 4);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xb6);
-        self.modrm_reg(dst.lo(), src.lo());
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(false, dst.hi(), 0, src.hi(), src.id() >= 4);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xb6);
+            asm.modrm_reg(dst.lo(), src.lo());
+        });
     }
 
     pub fn movsx_rr8(&mut self, is64: bool, dst: Gp, src: Gp) {
-        self.rex(is64, dst.hi(), 0, src.hi(), src.id() >= 4);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xbe);
-        self.modrm_reg(dst.lo(), src.lo());
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(is64, dst.hi(), 0, src.hi(), src.id() >= 4);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xbe);
+            asm.modrm_reg(dst.lo(), src.lo());
+        });
     }
 
     pub fn movsx_rr16(&mut self, is64: bool, dst: Gp, src: Gp) {
-        self.rex(is64, dst.hi(), 0, src.hi(), false);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xbf);
-        self.modrm_reg(dst.lo(), src.lo());
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(is64, dst.hi(), 0, src.hi(), false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xbf);
+            asm.modrm_reg(dst.lo(), src.lo());
+        });
     }
 
     pub fn movsxd_rr(&mut self, dst: Gp, src: Gp) {
-        self.rex(true, dst.hi(), 0, src.hi(), false);
-        self.emit_u8(0x63);
-        self.modrm_reg(dst.lo(), src.lo());
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(true, dst.hi(), 0, src.hi(), false);
+            asm.emit_u8(0x63);
+            asm.modrm_reg(dst.lo(), src.lo());
+        });
     }
 
     pub fn lea(&mut self, is64: bool, dst: Gp, mem: Mem) {
-        self.rex_mem(is64, dst.hi(), mem, false);
-        self.emit_u8(0x8d);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, dst.hi(), mem, false);
+            asm.emit_u8(0x8d);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     // ---- GP ALU ----
 
     fn alu_rr(&mut self, op: u8, is64: bool, dst: Gp, src: Gp) {
-        self.rex(is64, src.hi(), 0, dst.hi(), false);
-        self.emit_u8(op);
-        self.modrm_reg(src.lo(), dst.lo());
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(is64, src.hi(), 0, dst.hi(), false);
+            asm.emit_u8(op);
+            asm.modrm_reg(src.lo(), dst.lo());
+        });
     }
 
     fn alu_ri(&mut self, ext: u8, is64: bool, dst: Gp, imm: i32) {
-        self.rex(is64, 0, 0, dst.hi(), false);
-        if let Ok(b) = i8::try_from(imm) {
-            self.emit_u8(0x83);
-            self.modrm_reg(ext, dst.lo());
-            self.emit_u8(b as u8);
-        } else {
-            self.emit_u8(0x81);
-            self.modrm_reg(ext, dst.lo());
-            self.emit_i32(imm);
-        }
+        self.outline_gp(dst != Gp::Rsp, |asm| {
+            asm.rex(is64, 0, 0, dst.hi(), false);
+            if let Ok(b) = i8::try_from(imm) {
+                asm.emit_u8(0x83);
+                asm.modrm_reg(ext, dst.lo());
+                asm.emit_u8(b as u8);
+            } else {
+                asm.emit_u8(0x81);
+                asm.modrm_reg(ext, dst.lo());
+                asm.emit_i32(imm);
+            }
+        });
     }
 
     pub fn add_rr(&mut self, is64: bool, dst: Gp, src: Gp) {
@@ -1801,9 +1852,11 @@ impl Asm {
     }
 
     fn alu_rm(&mut self, op: u8, is64: bool, dst: Gp, mem: Mem) {
-        self.rex_mem(is64, dst.hi(), mem, false);
-        self.emit_u8(op);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, dst.hi(), mem, false);
+            asm.emit_u8(op);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     pub fn add_rm(&mut self, is64: bool, dst: Gp, mem: Mem) {
@@ -1826,69 +1879,83 @@ impl Asm {
     }
 
     pub fn imul_rm(&mut self, is64: bool, dst: Gp, mem: Mem) {
-        self.rex_mem(is64, dst.hi(), mem, false);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xaf);
-        self.modrm_mem(dst.lo(), mem);
+        self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
+            asm.rex_mem(is64, dst.hi(), mem, false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xaf);
+            asm.modrm_mem(dst.lo(), mem);
+        });
     }
 
     pub fn test_rr(&mut self, is64: bool, a: Gp, b: Gp) {
-        self.rex(is64, b.hi(), 0, a.hi(), false);
-        self.emit_u8(0x85);
-        self.modrm_reg(b.lo(), a.lo());
+        self.outline_gp(a != Gp::Rsp && b != Gp::Rsp, |asm| {
+            asm.rex(is64, b.hi(), 0, a.hi(), false);
+            asm.emit_u8(0x85);
+            asm.modrm_reg(b.lo(), a.lo());
+        });
     }
 
     /// Tests a register against an immediate, preserving the flags of a 32- or 64-bit TEST.
     pub fn test_ri(&mut self, is64: bool, a: Gp, imm: i32) {
-        // With bit 7 and all higher mask bits clear, byte TEST gives the same
-        // zero, parity and sign flags as the full-width operation.
-        if (0..=127).contains(&imm) {
-            if a == Gp::Rax {
-                self.emit_u8(0xa8);
-            } else {
-                self.rex(false, 0, 0, a.hi(), a.lo() >= 4);
-                self.emit_u8(0xf6);
-                self.modrm_reg(0, a.lo());
+        self.outline_gp(a != Gp::Rsp, |asm| {
+            // With bit 7 and all higher mask bits clear, byte TEST gives the same
+            // zero, parity and sign flags as the full-width operation.
+            if (0..=127).contains(&imm) {
+                if a == Gp::Rax {
+                    asm.emit_u8(0xa8);
+                } else {
+                    asm.rex(false, 0, 0, a.hi(), a.lo() >= 4);
+                    asm.emit_u8(0xf6);
+                    asm.modrm_reg(0, a.lo());
+                }
+                asm.emit_u8(imm as u8);
+                return;
             }
-            self.emit_u8(imm as u8);
-            return;
-        }
-        self.rex(is64, 0, 0, a.hi(), false);
-        self.emit_u8(0xf7);
-        self.modrm_reg(0, a.lo());
-        self.emit_i32(imm);
+            asm.rex(is64, 0, 0, a.hi(), false);
+            asm.emit_u8(0xf7);
+            asm.modrm_reg(0, a.lo());
+            asm.emit_i32(imm);
+        });
     }
 
     pub fn imul_rr(&mut self, is64: bool, dst: Gp, src: Gp) {
-        self.rex(is64, dst.hi(), 0, src.hi(), false);
-        self.emit_u8(0x0f);
-        self.emit_u8(0xaf);
-        self.modrm_reg(dst.lo(), src.lo());
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(is64, dst.hi(), 0, src.hi(), false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xaf);
+            asm.modrm_reg(dst.lo(), src.lo());
+        });
     }
 
     pub fn imul_rri(&mut self, is64: bool, dst: Gp, src: Gp, imm: i32) {
-        self.rex(is64, dst.hi(), 0, src.hi(), false);
-        if let Ok(b) = i8::try_from(imm) {
-            self.emit_u8(0x6b);
-            self.modrm_reg(dst.lo(), src.lo());
-            self.emit_u8(b as u8);
-        } else {
-            self.emit_u8(0x69);
-            self.modrm_reg(dst.lo(), src.lo());
-            self.emit_i32(imm);
-        }
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(is64, dst.hi(), 0, src.hi(), false);
+            if let Ok(b) = i8::try_from(imm) {
+                asm.emit_u8(0x6b);
+                asm.modrm_reg(dst.lo(), src.lo());
+                asm.emit_u8(b as u8);
+            } else {
+                asm.emit_u8(0x69);
+                asm.modrm_reg(dst.lo(), src.lo());
+                asm.emit_i32(imm);
+            }
+        });
     }
 
     pub fn neg(&mut self, is64: bool, r: Gp) {
-        self.rex(is64, 0, 0, r.hi(), false);
-        self.emit_u8(0xf7);
-        self.modrm_reg(3, r.lo());
+        self.outline_gp(r != Gp::Rsp, |asm| {
+            asm.rex(is64, 0, 0, r.hi(), false);
+            asm.emit_u8(0xf7);
+            asm.modrm_reg(3, r.lo());
+        });
     }
 
     pub fn not(&mut self, is64: bool, r: Gp) {
-        self.rex(is64, 0, 0, r.hi(), false);
-        self.emit_u8(0xf7);
-        self.modrm_reg(2, r.lo());
+        self.outline_gp(r != Gp::Rsp, |asm| {
+            asm.rex(is64, 0, 0, r.hi(), false);
+            asm.emit_u8(0xf7);
+            asm.modrm_reg(2, r.lo());
+        });
     }
 
     pub fn cdq(&mut self) {
@@ -1925,21 +1992,25 @@ impl Asm {
     }
 
     fn shift_cl(&mut self, ext: u8, is64: bool, dst: Gp) {
-        self.rex(is64, 0, 0, dst.hi(), false);
-        self.emit_u8(0xd3);
-        self.modrm_reg(ext, dst.lo());
+        self.outline_gp(dst != Gp::Rsp, |asm| {
+            asm.rex(is64, 0, 0, dst.hi(), false);
+            asm.emit_u8(0xd3);
+            asm.modrm_reg(ext, dst.lo());
+        });
     }
 
     fn shift_imm(&mut self, ext: u8, is64: bool, dst: Gp, imm: u8) {
-        self.rex(is64, 0, 0, dst.hi(), false);
-        if imm == 1 {
-            self.emit_u8(0xd1);
-            self.modrm_reg(ext, dst.lo());
-        } else {
-            self.emit_u8(0xc1);
-            self.modrm_reg(ext, dst.lo());
-            self.emit_u8(imm);
-        }
+        self.outline_gp(dst != Gp::Rsp, |asm| {
+            asm.rex(is64, 0, 0, dst.hi(), false);
+            if imm == 1 {
+                asm.emit_u8(0xd1);
+                asm.modrm_reg(ext, dst.lo());
+            } else {
+                asm.emit_u8(0xc1);
+                asm.modrm_reg(ext, dst.lo());
+                asm.emit_u8(imm);
+            }
+        });
     }
 
     pub fn rol_cl(&mut self, is64: bool, dst: Gp) {
@@ -2049,17 +2120,21 @@ impl Asm {
     }
 
     pub fn setcc(&mut self, cond: Cond, dst: Gp) {
-        self.rex(false, 0, 0, dst.hi(), dst.id() >= 4);
-        self.emit_u8(0x0f);
-        self.emit_u8(0x90 + cond as u8);
-        self.modrm_reg(0, dst.lo());
+        self.outline_gp(dst != Gp::Rsp, |asm| {
+            asm.rex(false, 0, 0, dst.hi(), dst.id() >= 4);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0x90 + cond as u8);
+            asm.modrm_reg(0, dst.lo());
+        });
     }
 
     pub fn cmovcc(&mut self, cond: Cond, is64: bool, dst: Gp, src: Gp) {
-        self.rex(is64, dst.hi(), 0, src.hi(), false);
-        self.emit_u8(0x0f);
-        self.emit_u8(0x40 + cond as u8);
-        self.modrm_reg(dst.lo(), src.lo());
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(is64, dst.hi(), 0, src.hi(), false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0x40 + cond as u8);
+            asm.modrm_reg(dst.lo(), src.lo());
+        });
     }
 
     // ---- SSE2 / SSE4.1 FP & V128 ----

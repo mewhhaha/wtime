@@ -42,4 +42,6 @@ pub use types::{
     ImportType, MemoryType, ModuleExport, Mutability, RefType, StorageType, StructType, TableType,
     TagType, ValType,
 };
-pub use wtime_aot::x64::StoreContextRestore;
+pub use wtime_aot::x64::{
+    NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite, StoreContextRestore,
+};

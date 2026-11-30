@@ -878,8 +878,13 @@ impl Engine {
 
     /// Precompiles Wasm bytes into a serialized `wtime-aot-host` native image without loading it.
     pub fn precompile_module(&self, wasm: &[u8]) -> Result<Vec<u8>> {
-        let so_bytes =
-            crate::module::compile_wasm_so(self, wasm, crate::StoreContextRestore::Inline, &[])?;
+        let so_bytes = crate::module::compile_wasm_so(
+            self,
+            wasm,
+            crate::StoreContextRestore::Inline,
+            &[],
+            &crate::NativeOutlinePlan::default(),
+        )?;
         Ok(crate::module::serialize_so_bytes(self, &so_bytes))
     }
 

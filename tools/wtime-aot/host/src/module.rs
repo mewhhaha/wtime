@@ -274,12 +274,31 @@ impl Module {
         policy: crate::StoreContextRestore,
         defined_order: &[u32],
     ) -> Result<Self> {
+        Self::new_with_store_context_restore_layout_and_outline(
+            engine,
+            wasm_bytes.as_ref(),
+            policy,
+            defined_order,
+            &crate::NativeOutlinePlan::default(),
+        )
+    }
+
+    /// Apply checked machine-code sharing to the supplied program only.
+    /// Embedders that cache final images must key on the input plan as well as
+    /// compiler version, ISA, Wasm bytes, context policy and placement.
+    pub fn new_with_store_context_restore_layout_and_outline(
+        engine: &Engine,
+        wasm_bytes: &[u8],
+        policy: crate::StoreContextRestore,
+        defined_order: &[u32],
+        outline: &crate::NativeOutlinePlan,
+    ) -> Result<Self> {
         if !engine.config().compiler_enabled {
             return Err(Error::msg(
                 "cannot compile Wasm module: compiler is disabled on this Engine",
             ));
         }
-        let so_bytes = compile_wasm_so(engine, wasm_bytes.as_ref(), policy, defined_order)?;
+        let so_bytes = compile_wasm_so(engine, wasm_bytes, policy, defined_order, outline)?;
         Self::from_so_bytes(engine, so_bytes)
     }
 
@@ -850,7 +869,11 @@ pub(crate) fn compile_wasm_so(
     wasm_bytes: &[u8],
     policy: crate::StoreContextRestore,
     defined_order: &[u32],
+    outline: &crate::NativeOutlinePlan,
 ) -> Result<Vec<u8>> {
+    if !cfg!(all(target_arch = "x86_64", target_os = "linux")) && !outline.is_empty() {
+        return Err(Error::msg("native outlining requires Linux x86-64"));
+    }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = policy;
@@ -889,8 +912,13 @@ pub(crate) fn compile_wasm_so(
             gc_max_heap_bytes: max_gc_bytes,
             ..X64CompileOptions::default()
         };
-        wtime_aot::x64::compile_wasm_to_x64_so_with_layout(wasm_bytes, &opts, defined_order)
-            .map_err(|e| Error::msg(format!("wtime-aot x64 compile failed: {e}")))
+        wtime_aot::x64::compile_wasm_to_x64_so_with_layout_and_outline(
+            wasm_bytes,
+            &opts,
+            defined_order,
+            outline,
+        )
+        .map_err(|e| Error::msg(format!("wtime-aot x64 compile failed: {e}")))
     }
     #[cfg(target_arch = "aarch64")]
     {

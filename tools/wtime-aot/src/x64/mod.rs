@@ -8,6 +8,8 @@ pub mod inc_cache;
 pub mod ir;
 pub mod lower;
 pub mod module;
+mod outline;
+pub use outline::{NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite};
 pub mod opt;
 pub mod regalloc;
 pub mod runtime;
@@ -1507,7 +1509,38 @@ pub fn compile_wasm_to_x64_so_with_layout(
     opts: &X64CompileOptions,
     defined_order: &[u32],
 ) -> Result<Vec<u8>, X64CompileError> {
-    let (img, pending) = compile_with_pending_layout(wasm, opts, defined_order)?;
+    compile_wasm_to_x64_so_with_layout_and_outline(
+        wasm,
+        opts,
+        defined_order,
+        &NativeOutlinePlan::default(),
+    )
+}
+
+/// Compile the checked cold-site plan into an x86-64 Store image. Incremental
+/// object reuse is disabled for this compilation because cached functions do
+/// not retain typed assembler records or module-wide outline groups.
+pub fn compile_wasm_to_x64_so_with_layout_and_outline(
+    wasm: &[u8],
+    opts: &X64CompileOptions,
+    defined_order: &[u32],
+    outline: &NativeOutlinePlan,
+) -> Result<Vec<u8>, X64CompileError> {
+    if !outline.is_empty() && !matches!(opts.target, X64Target::StoreCdylib) {
+        return Err(X64CompileError::Failed(
+            "native outlines require a StoreCdylib target".into(),
+        ));
+    }
+    let mut uncached;
+    let opts = if !outline.is_empty() && opts.inc_cache_dir.is_some() {
+        uncached = opts.clone();
+        uncached.inc_cache_dir = None;
+        uncached.cache_key_salt = None;
+        &uncached
+    } else {
+        opts
+    };
+    let (img, pending) = compile_with_pending_layout(wasm, opts, defined_order, outline)?;
     if let Some(done) = pending {
         wait_pending_inc_cache_save(done, opts.deadline);
     }
@@ -1520,16 +1553,17 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
     wasm: &[u8],
     opts: &X64CompileOptions,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
-    compile_with_pending_layout(wasm, opts, &[])
+    compile_with_pending_layout(wasm, opts, &[], &NativeOutlinePlan::default())
 }
 
 fn compile_with_pending_layout(
     wasm: &[u8],
     opts: &X64CompileOptions,
     defined_order: &[u32],
+    outline: &NativeOutlinePlan,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_wasm_to_x64_so_inner(wasm, opts, defined_order)
+        compile_wasm_to_x64_so_inner(wasm, opts, defined_order, outline)
     })) {
         Ok(res) => res,
         Err(payload) => {
@@ -1726,6 +1760,7 @@ fn compile_wasm_to_x64_so_inner(
     wasm: &[u8],
     opts: &X64CompileOptions,
     defined_order: &[u32],
+    outline: &NativeOutlinePlan,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     let t_total = Instant::now();
     let budget = CompileBudget::new(opts.deadline);
@@ -2043,6 +2078,9 @@ fn compile_wasm_to_x64_so_inner(
     // 4. Emit shared runtime helpers, import trampolines, and target entry points / exports.
     let n_imports = module.imports.len();
     let n_defs = validated.decoded().code.len();
+    outline
+        .check_definitions(n_defs)
+        .map_err(X64CompileError::Failed)?;
     let mut seen = vec![false; n_defs];
     for &ordinal in defined_order {
         let Some(slot) = seen.get_mut(ordinal as usize) else {
@@ -2094,6 +2132,7 @@ fn compile_wasm_to_x64_so_inner(
                 .map_err(X64CompileError::Failed)?
         }
     };
+    let first_outline_helper = helper_asms.len() as u32;
     let mut import_asms = Vec::new();
     let mut store_host_tramp_asms = Vec::new();
     let mut store_export_tramp_asms = Vec::new();
@@ -3095,7 +3134,7 @@ fn compile_wasm_to_x64_so_inner(
                 }
                 let bi = order_5e[pos];
                 let te = Instant::now();
-                let res = lower_ir_to_x64_with_budget(
+                let res = lower::lower_ir_to_x64_with_outline(
                     &irs[bi],
                     &allocs[bi],
                     &module,
@@ -3104,6 +3143,7 @@ fn compile_wasm_to_x64_so_inner(
                     opts.isa,
                     fn_can_trap_ref,
                     Some(&budget),
+                    outline.function(bi).map(|f| (f, first_outline_helper)),
                 );
                 loc_em = loc_em.saturating_add(te.elapsed().as_nanos() as u64);
                 match res {
@@ -3477,6 +3517,17 @@ fn compile_wasm_to_x64_so_inner(
             };
             func_text_offs[n_imports + bi] = reserve_text_off(&mut planned_text_len, len)?;
         }
+        let outlines_start = planned_text_len;
+        let outline_text = if outline.is_empty() {
+            Vec::new()
+        } else {
+            asm::outline::link_leaves(&mut def_asms, &mut helper_text_offs, planned_text_len)
+                .map_err(X64CompileError::Failed)?
+        };
+        budget
+            .charge_code(outline_text.len())
+            .map_err(X64CompileError::Failed)?;
+        planned_text_len += outline_text.len();
         let defs_start_off: usize = if n_defs > 0 {
             func_text_offs[n_imports + text_order[0]] as usize
         } else {
@@ -4028,6 +4079,7 @@ fn compile_wasm_to_x64_so_inner(
         }
         check_dl()?;
 
+        text[outlines_start..].copy_from_slice(&outline_text);
         // 6h. Emit ELF64 shared library or static executable image.
         let text_len = text.len();
         let rodata_len = rodata.len();

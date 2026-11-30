@@ -13302,6 +13302,31 @@ pub fn lower_ir_to_x64_with_budget(
     fn_can_trap: Option<&[bool]>,
     budget: Option<&CompileBudget>,
 ) -> Result<Asm, String> {
+    lower_ir_to_x64_with_outline(
+        ir,
+        alloc,
+        module,
+        layout,
+        ro,
+        isa,
+        fn_can_trap,
+        budget,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn lower_ir_to_x64_with_outline(
+    ir: &IrFunc,
+    alloc: &AllocResult,
+    module: &X64Module,
+    layout: &CtxLayout,
+    ro: &RodataConsts,
+    isa: TargetIsa,
+    fn_can_trap: Option<&[bool]>,
+    budget: Option<&CompileBudget>,
+    outline: Option<(&super::outline::FunctionPlan, u32)>,
+) -> Result<Asm, String> {
     if ir.blocks.len() > MAX_BLOCKS_PER_FN {
         return Err(format!(
             "x64: function {} block count ({}) exceeds cap {MAX_BLOCKS_PER_FN}",
@@ -13638,6 +13663,28 @@ pub fn lower_ir_to_x64_with_budget(
         }
     }
 
+    if let Some((plan, _)) = outline {
+        // A leaf CALL pushes precisely eight bytes. Reuse headroom already
+        // included in the original prospective check. Stubs and teardown
+        // never establish a frame boundary for outlining.
+        let checked_headroom = ir.elided_callee_stack_bytes >= 8
+            || (ir.uses_gc
+                && alloc
+                    .safepoints
+                    .iter()
+                    .any(|sp| !sp.gc_regs.is_empty() || !sp.ext_regs.is_empty()));
+        if !layout.is_store
+            || !ir.needs_stack_check
+            || !checked_headroom
+            || l.asm.guard_legacy_sse_vzeroupper
+        {
+            return Err(format!(
+                "native outline definition {} lacks a checked stable frame",
+                plan.ordinal
+            ));
+        }
+        l.asm.begin_outlining(plan);
+    }
     // ---- Basic Blocks ----
     for (oi, &bid) in alloc.block_order.iter().enumerate() {
         if let Some(b) = budget
@@ -13684,6 +13731,9 @@ pub fn lower_ir_to_x64_with_budget(
         let mut term_fused = false;
         let mut ii = 0usize;
         while ii < bb.insts.len() {
+            if outline.is_some() {
+                l.asm.outline_frame_boundary();
+            }
             let inst = bb.insts[ii];
             if ii + 1 < bb.insts.len() {
                 l.spill_cache.populate_scratch = [false, false];
@@ -13847,11 +13897,17 @@ pub fn lower_ir_to_x64_with_budget(
             }
             l.spill_cache.populate_scratch = [false, false];
             l.cur_inst = u32::MAX;
+            if outline.is_some() {
+                l.asm.outline_frame_boundary();
+            }
             l.emit_term(bb.term, next_bb, budget, &mut charged_rodata)?;
         }
         check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
     }
     let _ = &mut use_cnt;
+    if outline.is_some() {
+        l.asm.end_outline_frame();
+    }
 
     // ---- Shared Normal Epilogue (placed immediately after basic blocks for zero-jump fallthrough) ----
     if let Some(ep) = l.epilogue_ok {
@@ -14346,6 +14402,9 @@ pub fn lower_ir_to_x64_with_budget(
     }
 
     check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
+    if let Some((plan, first_helper)) = outline {
+        l.asm.finish_outlining(plan, first_helper)?;
+    }
     l.asm.finish_labels()?;
     check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
     Ok(l.asm)
