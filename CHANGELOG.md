@@ -2,6 +2,62 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.1.19] - 2026-12-01
+
+Edge-function (`StoreCdylib` / WasmGC) compiler and `wtime-aot-host` runtime
+performance release: small `br_table` helper inlining, nested non-escaping
+`ArrayNewFixed` + `StructNew` scalar replacement, single-store folded GC
+bump-pointer allocation batches with live-anchor `lea` addressing, shared cold
+GC allocation stubs, hoisted/elided loop cancellation polls with preserved
+16-byte loop alignment, Old-only Minor GC root skipping, and lower-overhead
+warm `StoreSnapshot` restoration. Core crates (`wtime-types`, `wtime-decode`,
+`wtime-validate`, `wtime-runtime`) and `wtime-cli` remain
+`#![forbid(unsafe_code)]` with zero external production dependencies, and
+`tools/wtime-aot` remains `#![forbid(unsafe_code)]` with zero external
+production dependencies.
+
+### Ahead-of-time compiler (`tools/wtime-aot`)
+- **Edge-worker WasmGC IR & inlining (`x64`)**:
+  - Allowed small `br_table` helpers (`<= 2` switch tables, `<= 16` total
+    targets) to inline into callers while keeping the 64-target `br_table`
+    DoS cap intact (`1.90x` on switch-dispatch loops).
+  - Added non-escaping `ArrayNewFixed` scalar replacement (`len <= 8`,
+    constant in-bounds indices) paired with `StructNew` SRA and trivial copy
+    propagation in a 2-round fixed point run both before and after GVN so
+    nested temporary `ArrayNewFixed` + `StructNew` pairs collapse cleanly to
+    SSA values (`5.38x` on nested array/struct churn).
+- **Bump-pointer allocation folding, cold stub dedup, and loop codegen (`x64`)**:
+  - Coalesced consecutive pure-separated fixed GC allocations (`<= 1024 B`)
+    into a single limit check, single cold stub, and single `gc_alloc_ptr`
+    commit, deriving subsequent batch object pointers via `lea [anchor + delta]`
+    from live in-register batch objects (or zero-store `gc_alloc_ptr - tail`
+    fallback), yielding `1.30x` on 3-object allocation bursts.
+  - Deduplicated per-function `StoreCdylib` `ColdGcAllocStub`s sharing identical
+    live root sets into one local shared helper with zero callee-saved GC spill
+    overhead (`-8.9%` `.text` on 20-site allocation functions).
+  - Hoisted `[R15 + OFF_STORE_INTERRUPT_WORD]` into an unused caller-saved
+    register across call/helper/safepoint-free `StoreCdylib` loops (`1.30x` on
+    GC array scans), elided cancellation polling on provably terminating
+    bounded (`<= 256` total iterations) leaf loops including unrolled
+    constant-increment chains, and skipped dead prologue interrupt loads when
+    all loops are elided.
+  - Reserved `align16` padding headroom during `Asm::finish_labels` branch
+    relaxation so crossing branches near `+/-127 B` stay `rel32` instead of
+    preventing 16-byte loop-header alignment.
+  - Bumped incremental cache `FORMAT_VERSION` (`x64` to `32`, `aarch64` to
+    `21`).
+
+### Store runtime (`tools/wtime-aot/host`)
+- **Generational Minor GC root skipping**:
+  - Split defined instance GC globals into mutable vs. immutable offsets with a
+    `const_roots_may_have_young` flag, and added conservative O(1) Young-dirty
+    flags for host roots, weak refs, ephemerons, and exception objects so Minor
+    GC skips Old-only root sets (`2.08x` under 2,000 Old-space roots).
+- **Warm `StoreSnapshot` restoration**:
+  - Cleared only the dirty prefix of `OLD_A` cards when `OLD_A` is active,
+    guarded pointer rebasing on `delta != 0`, skipped empty patch allocations,
+    and reused existing `Vec` capacities (`1.14x` on 500x warm restores).
+
 ## [0.1.18] - 2026-12-01
 
 Major Store ABI 3, WasmGC compiler, and `wtime-aot-host` runtime performance
