@@ -10,6 +10,7 @@ description = "Ahead-of-time WebAssembly compiler with safe Rust, C99/Clang, and
 [workspace]
 
 [dependencies]
+sha2 = "0.10.9"
 wtime-validate = { path = "../../crates/wtime-validate" }
 wtime-types = { path = "../../crates/wtime-types" }
 

@@ -190,6 +190,7 @@ dependencies = [
 name = "wtime-aot"
 version = "0.1.19"
 dependencies = [
+ "sha2",
  "wtime-types",
  "wtime-validate",
 ]
