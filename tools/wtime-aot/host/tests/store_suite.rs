@@ -3016,6 +3016,141 @@ fn callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls() {
     );
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn compact_v3_large_frame_roots_survive_minor_and_major_gc() {
+    use std::fmt::Write as _;
+    use wtime_aot::x64::gc_rt::{
+        STORE_COMPACT_SAFEPOINTS_V3, STORE_COMPACT_SAFEPOINTS_V3_SENTINEL,
+    };
+    use wtime_aot_host::AsContextMut as _;
+
+    const ROOTS: usize = 2300;
+    let mut wat = format!(
+        r#"(module
+        (type $box (struct (field i32)))
+        (type $roots (array (mut (ref null $box))))
+        (type $bytes (array (mut i8)))
+        (import "env" "major" (func $major))
+        (func $make_roots (result (ref $roots))
+            (local $roots (ref $roots)) (local $i i32)
+            (local.set $roots (array.new_default $roots (i32.const {ROOTS})))
+            (loop $fill
+                (array.set $roots (local.get $roots) (local.get $i)
+                    (struct.new $box (local.get $i)))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br_if $fill (i32.lt_u (local.get $i) (i32.const {ROOTS}))))
+            (local.get $roots))
+        (func (export "run") (param $len i32)
+            (local $roots (ref null $roots)) (local $major_done i32)
+            (local {})"#,
+        "(ref null $box) ".repeat(ROOTS)
+    );
+    wat.push_str("(local.set $roots (call $make_roots))\n");
+    for i in 0..ROOTS {
+        writeln!(
+            wat,
+            "(local.set {} (array.get $roots (local.get $roots) (i32.const {i})))",
+            i + 3
+        )
+        .unwrap();
+    }
+    wat.push_str(
+        r#"(local.set $roots (ref.null $roots))
+        (drop (array.new_default $bytes (local.get $len)))
+        (drop (array.new_default $bytes (local.get $len)))
+        (loop $check"#,
+    );
+    for i in 0..ROOTS {
+        writeln!(
+            wat,
+            "(if (i32.ne (struct.get $box 0 (local.get {})) (i32.const {i})) (then unreachable))",
+            i + 3
+        )
+        .unwrap();
+    }
+    wat.push_str(
+        r#"(if (i32.eqz (local.get $major_done))
+              (then (call $major) (local.set $major_done (i32.const 1)) (br $check))))))"#,
+    );
+
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .gc_heap_initial_size(256 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(&engine, parse_wat(&wat)).unwrap();
+
+    let table = store_safepoint_table(&module);
+    let word = |offset| u32::from_le_bytes(table[offset..offset + 4].try_into().unwrap());
+    assert_eq!(word(4), STORE_COMPACT_SAFEPOINTS_V3);
+    let run = module.functions().find(|f| f.index.as_u32() == 2).unwrap();
+    let entries_off = word(8) as usize;
+    let entries_end = entries_off + 12 * word(0) as usize;
+    let sentinel = STORE_COMPACT_SAFEPOINTS_V3_SENTINEL;
+    assert!((entries_off..entries_end).step_by(12).any(|off| {
+        let ret_pc = word(off) as usize;
+        let packed = word(off + 8);
+        let frame_field = packed as u16 & sentinel;
+        let count_field = (packed >> 16) as u16 & sentinel;
+        (run.offset..run.offset + run.len).contains(&ret_pc)
+            && frame_field < sentinel
+            && 8 + u32::from(frame_field) * 16 > 16 * 1024
+            && count_field == sentinel
+    }));
+
+    let mut store = Store::new(&engine, ());
+    let major = wtime_aot_host::Func::wrap(&mut store, |mut caller: Caller<'_, ()>| {
+        caller.as_context_mut().gc(None).unwrap();
+    });
+    let instance = Instance::new(&mut store, &module, &[major.into()]).unwrap();
+    let run = instance
+        .get_typed_func::<i32, ()>(&mut store, "run")
+        .unwrap();
+    let minor_before = store.gc_minor_count();
+    let major_before = store.gc_major_count();
+    // Two 90,000-byte allocations cannot both fit in the 128 KiB nursery.
+    run.call(&mut store, 90_000).unwrap();
+    assert!(store.gc_minor_count() > minor_before);
+    assert_eq!(store.gc_major_count(), major_before + 1);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn store_safepoint_table(module: &Module) -> &[u8] {
+    use wtime_aot_host::abi::{StoreModuleDesc, WtStoreGetDescFn};
+
+    let elf = module.serialize().unwrap();
+    let u32_at = |off| u32::from_le_bytes(elf[off..off + 4].try_into().unwrap()) as usize;
+    let u64_at = |off| u64::from_le_bytes(elf[off..off + 8].try_into().unwrap()) as usize;
+    let sections = u64_at(40);
+    let section_size = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+    let section_count = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+    let dynsym = (0..section_count)
+        .map(|i| sections + i * section_size)
+        .find(|&off| u32_at(off + 4) == 11) // SHT_DYNSYM
+        .unwrap();
+    let symbols = u64_at(dynsym + 24);
+    let dynstr = u64_at(sections + section_size * u32_at(dynsym + 40) + 24);
+    let symbol_size = u64_at(dynsym + 56);
+    let getter = (symbols..symbols + u64_at(dynsym + 32))
+        .step_by(symbol_size)
+        .find(|&off| elf[dynstr + u32_at(off)..].starts_with(b"wt_store_get_desc\0"))
+        .unwrap();
+
+    let image = module.image_range();
+    let getter = image.start.wrapping_add(u64_at(getter + 8));
+    assert!((image.start..image.end).contains(&getter));
+    let mut desc = StoreModuleDesc::default();
+    // The symbol belongs to the compiler-produced image kept alive by module.
+    unsafe { std::mem::transmute::<*const u8, WtStoreGetDescFn>(getter)(&mut desc) };
+    let table = desc.safepoint_header.cast::<u8>();
+    assert!((image.start..image.end).contains(&table));
+    assert!(table.addr() + 20 <= desc.code_start);
+    let size = unsafe { table.add(16).cast::<u32>().read() } as usize;
+    assert!(size <= desc.code_start - table.addr());
+    unsafe { std::slice::from_raw_parts(table, size) }
+}
+
 #[test]
 fn edge_alloc_fold_stub_dedup_minor_root_skips_and_warm_restore() {
     let mut cfg = Config::new();
