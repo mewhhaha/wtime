@@ -1425,9 +1425,11 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
         .nursery_dirty
         .max(nursery_used_pages)
         .min(store.gc.nursery_commit);
+    // Keep nurseries <= 1 MiB (L2-resident) for small/medium heaps; only expand up to 4 MiB
+    // on large (>= 32 MiB) old spaces where card-table scanning dominates Minor GC cost.
     let adaptive_max =
-        if store.gc.nursery_init_cap >= 512 * 1024 && store.gc.old_cap >= 4 * 1024 * 1024 {
-            (store.gc.old_cap / 4)
+        if store.gc.nursery_init_cap >= 512 * 1024 && store.gc.old_cap >= 32 * 1024 * 1024 {
+            (store.gc.old_cap / 16)
                 .min(4 * 1024 * 1024)
                 .min(store.gc.heap_cap / 4)
                 .max(store.gc.nursery_init_cap)
@@ -1869,8 +1871,8 @@ struct SafepointHit<'a> {
 #[derive(Clone, Copy)]
 struct SafepointPcCacheEntry {
     ret_pc: usize,
-    range_idx: usize,
-    entry_idx: usize,
+    range_idx: u32,
+    entry_idx: u32,
 }
 
 #[inline]
@@ -2002,14 +2004,19 @@ fn lookup_safepoint_cached<'a>(
         let slot = ((ret_pc >> 2) ^ (ret_pc >> 8)) & 63;
         let ce = pc_cache[slot];
         if ce.ret_pc == ret_pc {
-            return Some(unsafe { decode_safepoint_entry(&ranges[ce.range_idx], ce.entry_idx) });
+            return Some(unsafe {
+                decode_safepoint_entry(&ranges[ce.range_idx as usize], ce.entry_idx as usize)
+            });
         }
         let (range_idx, entry_idx, hit) = lookup_safepoint_indexed(ranges, ret_pc)?;
-        pc_cache[slot] = SafepointPcCacheEntry {
-            ret_pc,
-            range_idx,
-            entry_idx,
-        };
+        if let (Ok(range_idx), Ok(entry_idx)) = (u32::try_from(range_idx), u32::try_from(entry_idx))
+        {
+            pc_cache[slot] = SafepointPcCacheEntry {
+                ret_pc,
+                range_idx,
+                entry_idx,
+            };
+        }
         return Some(hit);
     }
     None

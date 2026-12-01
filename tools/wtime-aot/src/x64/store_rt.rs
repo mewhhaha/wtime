@@ -2775,7 +2775,7 @@ pub fn emit_store_host_trampoline(param_tys: &[Ty], result_tys: &[Ty]) -> Result
         }
     }
 
-    // 2. Save Wasm callee-saved `Xmm8..Xmm13` + Wasm MXCSR (SysV C ABI treats all XMMs as caller-saved!).
+    // 2. Save Wasm callee-saved `Xmm8..Xmm13` (SysV C ABI treats all XMMs as caller-saved!).
     for (i, xmm) in [
         Xmm::Xmm8,
         Xmm::Xmm9,
@@ -2789,7 +2789,6 @@ pub fn emit_store_host_trampoline(param_tys: &[Ty], result_tys: &[Ty]) -> Result
     {
         a.movdqu_mx(Mem::base_disp(Gp::Rsp, xmm_save_off + (i as i32) * 16), xmm);
     }
-    a.stmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_save_off));
 
     // 3. Push `GcStackChainNode` onto `store->gc_stack_chain` and pause `gc_walk_stop_rsp = 0`.
     a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::Rbx, GC_OFF_STACK_CHAIN));
@@ -2860,15 +2859,11 @@ pub fn emit_store_host_trampoline(param_tys: &[Ty], result_tys: &[Ty]) -> Result
     }
 
     a.bind(lbl_trapped);
-    // Restore Wasm MXCSR (only executing serializing `ldmxcsr` when host mutated MXCSR)
-    // and callee-saved `Xmm8..Xmm13` on BOTH normal return and trap/exn paths!
-    let lbl_mxcsr_ok = a.new_label();
-    a.stmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_save_off + 4));
-    a.mov_rm(false, Gp::R10, Mem::base_disp(Gp::Rsp, mxcsr_save_off + 4));
-    a.cmp_rm(false, Gp::R10, Mem::base_disp(Gp::Rsp, mxcsr_save_off));
-    a.jcc(Cond::E, lbl_mxcsr_ok);
-    a.ldmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_save_off));
-    a.bind(lbl_mxcsr_ok);
+    // Restore callee-saved `Xmm8..Xmm13` and Wasm default MXCSR control/mask bits (`0x1f80`)
+    // on BOTH normal return and trap/exn paths. Issue `stmxcsr` before the XMM loads so
+    // store-to-load forwarding latency overlaps the 6 independent `movdqu` loads; sticky FP
+    // exception flags (bits 0..5) are unobservable in Wasm and ignored.
+    a.stmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_save_off));
     for (i, xmm) in [
         Xmm::Xmm8,
         Xmm::Xmm9,
@@ -2882,6 +2877,14 @@ pub fn emit_store_host_trampoline(param_tys: &[Ty], result_tys: &[Ty]) -> Result
     {
         a.movdqu_xm(xmm, Mem::base_disp(Gp::Rsp, xmm_save_off + (i as i32) * 16));
     }
+    let lbl_mxcsr_ok = a.new_label();
+    a.mov_rm(false, Gp::R10, Mem::base_disp(Gp::Rsp, mxcsr_save_off));
+    a.and_ri(false, Gp::R10, 0xffc0_u32 as i32);
+    a.cmp_ri(false, Gp::R10, 0x1f80);
+    a.jcc(Cond::E, lbl_mxcsr_ok);
+    a.mov_mi32(false, Mem::base_disp(Gp::Rsp, mxcsr_save_off), 0x1f80);
+    a.ldmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_save_off));
+    a.bind(lbl_mxcsr_ok);
     a.add_ri(true, Gp::Rsp, frame_sz);
     a.pop(Gp::R15);
     a.pop(Gp::R14);
