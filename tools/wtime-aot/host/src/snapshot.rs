@@ -612,7 +612,7 @@ impl StoreSnapshot {
             return Err(Error::msg("StoreSnapshot has unexpected trailing bytes"));
         }
 
-        Ok(Self {
+        let snap = Self {
             source_old_base,
             heap_bytes,
             old_card_first_obj,
@@ -634,7 +634,113 @@ impl StoreSnapshot {
             extern_free,
             extern_entries,
             extra_roots,
-        })
+        };
+        snap.validate_internal_invariants()?;
+        Ok(snap)
+    }
+
+    /// Validates all internal patch/root/table/extern offsets once at snapshot construction
+    /// or deserialization so warm `restore_snapshot` calls skip redundant O(N) scans.
+    fn validate_internal_invariants(&self) -> Result<()> {
+        let live_bytes = self.heap_bytes.len();
+        for &off in &self.gc_ref_offsets {
+            if (off as usize).saturating_add(8) > live_bytes {
+                return Err(Error::msg("StoreSnapshot gc_ref_offset out of bounds"));
+            }
+        }
+        for &(off, _) in &self.func_ref_patches {
+            if (off as usize).saturating_add(8) > live_bytes {
+                return Err(Error::msg(
+                    "StoreSnapshot func_ref_patch offset out of bounds",
+                ));
+            }
+        }
+        for sinst in &self.instances {
+            for &off in &sinst.gc_global_offs {
+                if off < CTX_HEADER_BYTES as i32
+                    || (off as usize).saturating_add(8) > sinst.ctx_len
+                {
+                    return Err(Error::msg("StoreSnapshot gc_global_off out of bounds"));
+                }
+            }
+            for &(off, _) in &sinst.func_global_patches {
+                if off < CTX_HEADER_BYTES as i32
+                    || (off as usize).saturating_add(8) > sinst.ctx_len
+                {
+                    return Err(Error::msg("StoreSnapshot func_global_patch out of bounds"));
+                }
+            }
+            for &off in &sinst.elem_gc_offs {
+                if (off as usize).saturating_add(8) > sinst.elem_bytes.len() {
+                    return Err(Error::msg("StoreSnapshot elem_gc_off out of bounds"));
+                }
+            }
+        }
+        for stbl in &self.tables {
+            if stbl.is_traced && stbl.traced_words.len() != stbl.cur_len as usize {
+                return Err(Error::msg(
+                    "StoreSnapshot table traced_words length mismatch",
+                ));
+            }
+            for &idx in &stbl.traced_gc_indices {
+                if idx >= stbl.cur_len {
+                    return Err(Error::msg(
+                        "StoreSnapshot table traced_gc_index out of bounds",
+                    ));
+                }
+            }
+            for &(idx, _) in &stbl.func_entries {
+                if idx >= stbl.cur_len {
+                    return Err(Error::msg(
+                        "StoreSnapshot table func_entry index out of bounds",
+                    ));
+                }
+            }
+        }
+        for &off in &self.weak_tables_offs {
+            if off >= live_bytes as u64 {
+                return Err(Error::msg("StoreSnapshot weak_table offset out of bounds"));
+            }
+        }
+        for w in &self.weak_refs {
+            if w.live && (w.owner_off >= live_bytes as u64 || w.target_off >= live_bytes as u64) {
+                return Err(Error::msg("StoreSnapshot weak_ref offset out of bounds"));
+            }
+        }
+        for e in &self.ephemerons {
+            if e.live {
+                if e.owner_off >= live_bytes as u64 || e.key_off >= live_bytes as u64 {
+                    return Err(Error::msg("StoreSnapshot ephemeron offset out of bounds"));
+                }
+                if let SnapshotRootWord::HeapOff(off) = e.value
+                    && off >= live_bytes as u64
+                {
+                    return Err(Error::msg(
+                        "StoreSnapshot ephemeron value offset out of bounds",
+                    ));
+                }
+            }
+        }
+        for &rw in &self.extra_roots {
+            if let SnapshotRootWord::HeapOff(off) = rw
+                && off >= live_bytes as u64
+            {
+                return Err(Error::msg("StoreSnapshot extra_root offset out of bounds"));
+            }
+        }
+        for &idx in &self.extern_free {
+            if idx >= self.extern_arena_len {
+                return Err(Error::msg("StoreSnapshot extern_free index out of bounds"));
+            }
+        }
+        for &(idx, _) in &self.extern_entries {
+            if idx >= self.extern_arena_len {
+                return Err(Error::msg(
+                    "StoreSnapshot extern_entry index out of bounds",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1371,7 +1477,7 @@ where
         }
     }
 
-    Ok(StoreSnapshot {
+    let snap = StoreSnapshot {
         source_old_base: old_base,
         heap_bytes,
         old_card_first_obj: store.gc.old_card_first_obj.clone(),
@@ -1393,7 +1499,9 @@ where
         extern_free,
         extern_entries,
         extra_roots: captured_roots,
-    })
+    };
+    snap.validate_internal_invariants()?;
+    Ok(snap)
 }
 
 pub(crate) fn restore_store_snapshot(
@@ -1444,7 +1552,8 @@ where
             store.instances.len()
         )));
     }
-    let mut cid_remap: Option<HashMap<u32, u32>> = None;
+    let mut needs_cid_remap = false;
+    let mut max_src_cid = 0u32;
     for (inst, sinst) in store.instances.iter().zip(snap.instances.iter()) {
         if inst.module.fingerprint() != sinst.module_fingerprint
             || inst.ctx_buf.len() != sinst.ctx_len
@@ -1460,35 +1569,40 @@ where
         if inst.module.inner.local_canon_to_global.as_ref()
             != sinst.local_canon_to_global.as_slice()
         {
-            let map = cid_remap.get_or_insert_with(HashMap::new);
-            for (&src_cid, &dst_cid) in sinst
-                .local_canon_to_global
-                .iter()
-                .zip(inst.module.inner.local_canon_to_global.iter())
-            {
-                if let Some(&prev) = map.get(&src_cid)
-                    && prev != dst_cid
-                {
-                    return Err(Error::msg(
-                        "StoreSnapshot inconsistent canonical type remapping",
-                    ));
-                }
-                map.insert(src_cid, dst_cid);
-            }
+            needs_cid_remap = true;
+        }
+        for &src_cid in &sinst.local_canon_to_global {
+            max_src_cid = max_src_cid.max(src_cid);
         }
     }
-    if let Some(map) = cid_remap.as_mut() {
-        // Ensure all identity mappings from matching instances are also present in `cid_remap`.
+    let cid_remap: Option<Vec<u32>> = if needs_cid_remap {
+        const MAX_FLAT_CID_TABLE: usize = 1 << 20;
+        let table_len = (max_src_cid as usize).saturating_add(1);
+        if table_len > MAX_FLAT_CID_TABLE {
+            return Err(Error::msg(
+                "StoreSnapshot canonical type remap table exceeds limit",
+            ));
+        }
+        let mut table = vec![u32::MAX; table_len];
         for (inst, sinst) in store.instances.iter().zip(snap.instances.iter()) {
             for (&src_cid, &dst_cid) in sinst
                 .local_canon_to_global
                 .iter()
                 .zip(inst.module.inner.local_canon_to_global.iter())
             {
-                map.entry(src_cid).or_insert(dst_cid);
+                let slot = &mut table[src_cid as usize];
+                if *slot != u32::MAX && *slot != dst_cid {
+                    return Err(Error::msg(
+                        "StoreSnapshot inconsistent canonical type remapping",
+                    ));
+                }
+                *slot = dst_cid;
             }
         }
-    }
+        Some(table)
+    } else {
+        None
+    };
     if store.memories.len() != snap.memories.len()
         || store.shared_memories.len() != snap.shared_memories.len()
         || store.tables.len() != snap.tables.len()
@@ -1504,8 +1618,12 @@ where
         .iter()
         .zip(snap.host_func_canon_types.iter())
     {
-        let mapped_cid = match cid_remap.as_ref() {
-            Some(map) => map.get(&expected_cid).copied().unwrap_or(expected_cid),
+        let mapped_cid = match cid_remap.as_deref() {
+            Some(table) => table
+                .get(expected_cid as usize)
+                .copied()
+                .filter(|&v| v != u32::MAX)
+                .unwrap_or(expected_cid),
             None => expected_cid,
         };
         if hf.func_ref.canon_type_id != mapped_cid {
@@ -1519,100 +1637,11 @@ where
     if live_bytes > store.gc.heap_cap {
         return Err(Error::from(GcHeapOutOfMemory::new((), live_bytes as u64)));
     }
-    // Validate patch/root offsets before writing to raw heap/ctx memory.
-    for &off in &snap.gc_ref_offsets {
-        if (off as usize).saturating_add(8) > live_bytes {
-            return Err(Error::msg("StoreSnapshot gc_ref_offset out of bounds"));
-        }
-    }
-    for &(off, _) in &snap.func_ref_patches {
-        if (off as usize).saturating_add(8) > live_bytes {
-            return Err(Error::msg(
-                "StoreSnapshot func_ref_patch offset out of bounds",
-            ));
-        }
-    }
-    for sinst in &snap.instances {
-        for &off in &sinst.gc_global_offs {
-            if off < CTX_HEADER_BYTES as i32 || (off as usize).saturating_add(8) > sinst.ctx_len {
-                return Err(Error::msg("StoreSnapshot gc_global_off out of bounds"));
-            }
-        }
-        for &(off, _) in &sinst.func_global_patches {
-            if off < CTX_HEADER_BYTES as i32 || (off as usize).saturating_add(8) > sinst.ctx_len {
-                return Err(Error::msg("StoreSnapshot func_global_patch out of bounds"));
-            }
-        }
-        for &off in &sinst.elem_gc_offs {
-            if (off as usize).saturating_add(8) > sinst.elem_bytes.len() {
-                return Err(Error::msg("StoreSnapshot elem_gc_off out of bounds"));
-            }
-        }
-    }
-    for stbl in &snap.tables {
-        if stbl.is_traced && stbl.traced_words.len() != stbl.cur_len as usize {
-            return Err(Error::msg(
-                "StoreSnapshot table traced_words length mismatch",
-            ));
-        }
-        for &idx in &stbl.traced_gc_indices {
-            if idx >= stbl.cur_len {
-                return Err(Error::msg(
-                    "StoreSnapshot table traced_gc_index out of bounds",
-                ));
-            }
-        }
-        for &(idx, _) in &stbl.func_entries {
-            if idx >= stbl.cur_len {
-                return Err(Error::msg(
-                    "StoreSnapshot table func_entry index out of bounds",
-                ));
-            }
-        }
-    }
-    for &off in &snap.weak_tables_offs {
-        if off >= live_bytes as u64 {
-            return Err(Error::msg("StoreSnapshot weak_table offset out of bounds"));
-        }
-    }
-    for w in &snap.weak_refs {
-        if w.live && (w.owner_off >= live_bytes as u64 || w.target_off >= live_bytes as u64) {
-            return Err(Error::msg("StoreSnapshot weak_ref offset out of bounds"));
-        }
-    }
-    for e in &snap.ephemerons {
-        if e.live {
-            if e.owner_off >= live_bytes as u64 || e.key_off >= live_bytes as u64 {
-                return Err(Error::msg("StoreSnapshot ephemeron offset out of bounds"));
-            }
-            if let SnapshotRootWord::HeapOff(off) = e.value
-                && off >= live_bytes as u64
-            {
-                return Err(Error::msg(
-                    "StoreSnapshot ephemeron value offset out of bounds",
-                ));
-            }
-        }
-    }
-    for &rw in &snap.extra_roots {
-        if let SnapshotRootWord::HeapOff(off) = rw
-            && off >= live_bytes as u64
-        {
-            return Err(Error::msg("StoreSnapshot extra_root offset out of bounds"));
-        }
-    }
-    for &idx in &snap.extern_free {
-        if idx >= snap.extern_arena_len {
-            return Err(Error::msg("StoreSnapshot extern_free index out of bounds"));
-        }
-    }
+    // Internal offsets were validated once when `StoreSnapshot` was constructed/deserialized.
     let restore_ctx = SnapshotRestoreContext { store_id: store.id };
     let mut decoded_externs: Vec<(u32, Box<dyn Any + Send + Sync>)> =
         Vec::with_capacity(snap.extern_entries.len());
     for (idx, payload) in &snap.extern_entries {
-        if *idx >= snap.extern_arena_len {
-            return Err(Error::msg("StoreSnapshot extern_entry index out of bounds"));
-        }
         decoded_externs.push((*idx, decode_extern(&restore_ctx, payload)?));
     }
 
@@ -1682,11 +1711,15 @@ where
                 match kind {
                     GC_HDR_KIND_STRUCT => {
                         let old_cid = hdr_lo >> 3;
-                        let &new_cid = remap.get(&old_cid).ok_or_else(|| {
-                            Error::msg(format!(
-                                "StoreSnapshot missing canonical type remap for struct cid {old_cid}"
-                            ))
-                        })?;
+                        let new_cid = remap
+                            .get(old_cid as usize)
+                            .copied()
+                            .filter(|&v| v != u32::MAX)
+                            .ok_or_else(|| {
+                                Error::msg(format!(
+                                    "StoreSnapshot missing canonical type remap for struct cid {old_cid}"
+                                ))
+                            })?;
                         unsafe {
                             *(cur as *mut u32) = (new_cid << 3) | (hdr_lo & 7);
                         }
@@ -1701,11 +1734,15 @@ where
                     }
                     GC_HDR_KIND_ARRAY => {
                         let old_cid = hdr_lo >> 3;
-                        let &new_cid = remap.get(&old_cid).ok_or_else(|| {
-                            Error::msg(format!(
-                                "StoreSnapshot missing canonical type remap for array cid {old_cid}"
-                            ))
-                        })?;
+                        let new_cid = remap
+                            .get(old_cid as usize)
+                            .copied()
+                            .filter(|&v| v != u32::MAX)
+                            .ok_or_else(|| {
+                                Error::msg(format!(
+                                    "StoreSnapshot missing canonical type remap for array cid {old_cid}"
+                                ))
+                            })?;
                         unsafe {
                             *(cur as *mut u32) = (new_cid << 3) | (hdr_lo & 7);
                         }

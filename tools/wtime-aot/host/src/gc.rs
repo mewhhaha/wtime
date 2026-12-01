@@ -757,7 +757,7 @@ pub(crate) unsafe fn collect_store_gc(
 
     let can_minor = !reclaim_old
         && nursery_used > 0
-        && req_usize <= store.gc.nursery_init_cap
+        && req_usize <= store.gc.nursery_cap.max(store.gc.nursery_init_cap)
         && old_used.saturating_add(nursery_used) <= store.gc.old_cap
         && old_used
             .saturating_add(nursery_used)
@@ -978,6 +978,7 @@ impl<'a> Collector<'a> {
     unsafe fn walk_stack_segment(
         &mut self,
         code_ranges: &[RegisteredCodeRange],
+        pc_cache: &mut [SafepointPcCacheEntry; 64],
         mut cur_ret_rsp: u64,
         stop_rsp: u64,
     ) {
@@ -994,7 +995,7 @@ impl<'a> Collector<'a> {
         ];
         while cur_ret_rsp < stop_rsp {
             let ret_pc = unsafe { *(cur_ret_rsp as *const usize) };
-            let Some(sp) = lookup_safepoint(code_ranges, ret_pc) else {
+            let Some(sp) = lookup_safepoint_cached(code_ranges, pc_cache, ret_pc) else {
                 break;
             };
             let frame_rsp = cur_ret_rsp + 8;
@@ -1039,10 +1040,21 @@ unsafe fn trace_all_strong_roots(
     code_ranges: &[RegisteredCodeRange],
     gc_call_ret_rsp: u64,
 ) {
+    let mut pc_cache = [SafepointPcCacheEntry {
+        ret_pc: 0,
+        range_idx: 0,
+        entry_idx: 0,
+    }; 64];
+
     // (a) Active Wasm stack segment (if GC was triggered from compiled Wasm code).
     if gc_call_ret_rsp != 0 && state.gc_walk_stop_rsp != 0 {
         unsafe {
-            col.walk_stack_segment(code_ranges, gc_call_ret_rsp, state.gc_walk_stop_rsp);
+            col.walk_stack_segment(
+                code_ranges,
+                &mut pc_cache,
+                gc_call_ret_rsp,
+                state.gc_walk_stop_rsp,
+            );
         }
     }
 
@@ -1052,7 +1064,12 @@ unsafe fn trace_all_strong_roots(
         let node = unsafe { *(chain_ptr as *const GcStackChainNode) };
         if node.outer_paused_ret_rsp != 0 && node.outer_stop_rsp != 0 {
             unsafe {
-                col.walk_stack_segment(code_ranges, node.outer_paused_ret_rsp, node.outer_stop_rsp);
+                col.walk_stack_segment(
+                    code_ranges,
+                    &mut pc_cache,
+                    node.outer_paused_ret_rsp,
+                    node.outer_stop_rsp,
+                );
             }
         }
         chain_ptr = node.prev_chain;
@@ -1142,16 +1159,18 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
     let card_base = store.gc.card_table_start(old_is_b) as *mut u8;
 
     // Partition registered WeakMaps into already-Old (assumed alive during Minor GC) vs Young.
-    let all_weak_tables = std::mem::take(&mut store.gc.weak_tables);
     let mut young_weak_tables: HashSet<u64> = HashSet::new();
     let mut live_weak_tables: Vec<u64> = Vec::new();
     let mut live_weak_table_set: HashSet<u64> = HashSet::new();
-    for t in all_weak_tables {
-        if t < nursery_base {
-            live_weak_tables.push(t);
-            live_weak_table_set.insert(t);
-        } else {
-            young_weak_tables.insert(t);
+    if !store.gc.weak_tables.is_empty() {
+        let all_weak_tables = std::mem::take(&mut store.gc.weak_tables);
+        for t in all_weak_tables {
+            if t < nursery_base {
+                live_weak_tables.push(t);
+                live_weak_table_set.insert(t);
+            } else {
+                young_weak_tables.insert(t);
+            }
         }
     }
 
@@ -1240,51 +1259,66 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
     unsafe { col.scan_to_completion() };
 
     // 4. Ephemeron + WeakMap fixed-point loop (Old pointers are assumed live in Minor GC).
-    for e in &mut store.gc.ephemerons {
-        e.activated = false;
-    }
-    let mut progress = true;
-    while progress {
-        progress = false;
-
-        // (a) Explicit `GcEphemeron` entries.
+    if !store.gc.ephemerons.is_empty() || !col.live_weak_tables.is_empty() {
         for e in &mut store.gc.ephemerons {
-            if !e.live || e.activated {
-                continue;
-            }
-            let owner_alive =
-                !col.in_from(e.owner) || unsafe { col.forwarded_addr(e.owner).is_some() };
-            let key_alive = !col.in_from(e.key) || unsafe { col.forwarded_addr(e.key).is_some() };
-            if owner_alive && key_alive {
-                e.activated = true;
-                if e.value != 0 && (e.value & 1) == 0 && col.in_from(e.value) {
-                    let was_fwd = unsafe { col.forwarded_addr(e.value).is_some() };
-                    e.value = unsafe { col.evacuate(e.value) };
-                    if !was_fwd {
-                        progress = true;
-                        unsafe { col.scan_to_completion() };
+            e.activated = false;
+        }
+        let mut progress = true;
+        while progress {
+            progress = false;
+
+            // (a) Explicit `GcEphemeron` entries.
+            for e in &mut store.gc.ephemerons {
+                if !e.live || e.activated {
+                    continue;
+                }
+                let owner_alive =
+                    !col.in_from(e.owner) || unsafe { col.forwarded_addr(e.owner).is_some() };
+                let key_alive =
+                    !col.in_from(e.key) || unsafe { col.forwarded_addr(e.key).is_some() };
+                if owner_alive && key_alive {
+                    e.activated = true;
+                    if e.value != 0 && (e.value & 1) == 0 && col.in_from(e.value) {
+                        let was_fwd = unsafe { col.forwarded_addr(e.value).is_some() };
+                        e.value = unsafe { col.evacuate(e.value) };
+                        if !was_fwd {
+                            progress = true;
+                            unsafe { col.scan_to_completion() };
+                        }
                     }
                 }
             }
-        }
 
-        // (b) Registered WeakMap reference arrays (both Old and newly promoted Young tables).
-        let mut ti = 0usize;
-        while ti < col.live_weak_tables.len() {
-            let arr_ptr = col.live_weak_tables[ti];
-            ti += 1;
-            let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
-            let pairs = len / 2;
-            for p in 0..pairs {
-                let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
-                let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
-                let k = unsafe { *key_slot };
-                if k == 0 {
-                    continue;
-                }
-                if col.in_from(k) {
-                    if let Some(k_fwd) = unsafe { col.forwarded_addr(k) } {
-                        unsafe { *key_slot = k_fwd };
+            // (b) Registered WeakMap reference arrays (both Old and newly promoted Young tables).
+            let mut ti = 0usize;
+            while ti < col.live_weak_tables.len() {
+                let arr_ptr = col.live_weak_tables[ti];
+                ti += 1;
+                let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
+                let pairs = len / 2;
+                for p in 0..pairs {
+                    let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
+                    let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
+                    let k = unsafe { *key_slot };
+                    if k == 0 {
+                        continue;
+                    }
+                    if col.in_from(k) {
+                        if let Some(k_fwd) = unsafe { col.forwarded_addr(k) } {
+                            unsafe { *key_slot = k_fwd };
+                            let v = unsafe { *val_slot };
+                            if v != 0 && (v & 1) == 0 && col.in_from(v) {
+                                let was_fwd = unsafe { col.forwarded_addr(v).is_some() };
+                                let nv = unsafe { col.evacuate(v) };
+                                unsafe { *val_slot = nv };
+                                if !was_fwd {
+                                    progress = true;
+                                    unsafe { col.scan_to_completion() };
+                                }
+                            }
+                        }
+                    } else {
+                        // Key is in Old Space or is an i31 (alive during Minor GC).
                         let v = unsafe { *val_slot };
                         if v != 0 && (v & 1) == 0 && col.in_from(v) {
                             let was_fwd = unsafe { col.forwarded_addr(v).is_some() };
@@ -1294,18 +1328,6 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
                                 progress = true;
                                 unsafe { col.scan_to_completion() };
                             }
-                        }
-                    }
-                } else {
-                    // Key is in Old Space or is an i31 (alive during Minor GC).
-                    let v = unsafe { *val_slot };
-                    if v != 0 && (v & 1) == 0 && col.in_from(v) {
-                        let was_fwd = unsafe { col.forwarded_addr(v).is_some() };
-                        let nv = unsafe { col.evacuate(v) };
-                        unsafe { *val_slot = nv };
-                        if !was_fwd {
-                            progress = true;
-                            unsafe { col.scan_to_completion() };
                         }
                     }
                 }
@@ -1390,7 +1412,11 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
     store.gc.old_alloc_ptr = final_old_alloc;
     store.gc.weak_tables = live_weak_table_set;
 
-    // 6. Reset Young Nursery bump pointer & update dirty watermark (zero syscalls in steady state).
+    // 6. Reset Young Nursery bump pointer, adapt nursery cap for large low-survival heaps,
+    //    and update dirty watermark (zero syscalls in steady state).
+    let nursery_used = nursery_end.saturating_sub(nursery_base) as usize;
+    let promoted_bytes = final_old_alloc.saturating_sub(old_alloc_before) as usize;
+    let old_used_after = final_old_alloc.saturating_sub(old_base) as usize;
     let nursery_used_pages =
         ((nursery_end.saturating_sub(store.gc.nursery_start() as u64) as usize + 4095) & !4095)
             .min(store.gc.nursery_commit);
@@ -1399,7 +1425,36 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
         .nursery_dirty
         .max(nursery_used_pages)
         .min(store.gc.nursery_commit);
-    if store.gc.nursery_cap > store.gc.nursery_init_cap {
+    let adaptive_max = if store.gc.nursery_init_cap >= 512 * 1024
+        && store.gc.old_cap >= 4 * 1024 * 1024
+    {
+        (store.gc.old_cap / 4)
+            .min(4 * 1024 * 1024)
+            .min(store.gc.heap_cap / 4)
+            .max(store.gc.nursery_init_cap)
+            & !4095
+    } else {
+        store.gc.nursery_init_cap
+    };
+    if adaptive_max > store.gc.nursery_cap
+        && nursery_used >= store.gc.nursery_cap / 2
+        && promoted_bytes.saturating_mul(4) <= nursery_used
+    {
+        let grown = (store.gc.nursery_cap.saturating_mul(2))
+            .min(adaptive_max)
+            & !4095;
+        if grown > store.gc.nursery_cap
+            && old_used_after.saturating_add(grown) <= store.gc.old_cap
+            && old_used_after.saturating_add(grown) <= store.gc.heap_cap
+            && store.gc.ensure_nursery_committed(grown)
+        {
+            store.gc.nursery_cap = grown;
+        }
+    } else if store.gc.nursery_cap > store.gc.nursery_init_cap
+        && (store.gc.nursery_cap > adaptive_max
+            || promoted_bytes.saturating_mul(2) > nursery_used
+            || old_used_after.saturating_add(store.gc.nursery_cap) > store.gc.old_cap)
+    {
         let cap = store.gc.nursery_init_cap;
         store.gc.shrink_nursery(cap);
         store.gc.nursery_cap = cap;
@@ -1814,20 +1869,19 @@ struct SafepointHit<'a> {
     pushed_callee_mask: u8,
 }
 
+#[derive(Clone, Copy)]
+struct SafepointPcCacheEntry {
+    ret_pc: usize,
+    range_idx: usize,
+    entry_idx: usize,
+}
+
 #[inline]
-fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<SafepointHit<'_>> {
-    let idx = ranges.partition_point(|r| r.code_end <= ret_pc);
-    let range = ranges.get(idx)?;
-    if ret_pc < range.code_start || ret_pc >= range.code_end || range.safepoint_header.is_null() {
-        return None;
-    }
-    let rel_pc = u32::try_from(ret_pc - range.code_start).ok()?;
+unsafe fn decode_safepoint_entry(
+    range: &RegisteredCodeRange,
+    entry_idx: usize,
+) -> SafepointHit<'_> {
     let hdr = unsafe { *range.safepoint_header };
-    if hdr.num_entries == 0 {
-        return None;
-    }
-    // The registered native module owns these immutable, compiler-produced
-    // rodata ranges. No index or slot data is copied into a worker's heap.
     let hdr_bytes = range.safepoint_header.cast::<u8>();
     let entries = unsafe { hdr_bytes.offset(hdr.entries_rel_off as isize) };
     let slots = unsafe { hdr_bytes.offset(hdr.slots_rel_off as isize) };
@@ -1840,9 +1894,7 @@ fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<Saf
                 hdr.num_entries as usize,
             )
         };
-        let e = entries[entries
-            .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
-            .ok()?];
+        let e = entries[entry_idx];
         let len = unsafe { slots.cast::<u32>().read() } as usize;
         let stream = unsafe { std::slice::from_raw_parts(slots.add(4), len) };
         let (frame_words, num_slots, live_callee_mask, pushed_callee_mask) =
@@ -1856,7 +1908,7 @@ fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<Saf
             } else {
                 (e.frame_words, e.num_slots, 0, 0)
             };
-        return Some(SafepointHit {
+        return SafepointHit {
             frame_caller_ret_off: u32::from(frame_words) * 8,
             slots: SafepointSlots::Compact {
                 bytes: &stream[e.first_byte as usize..],
@@ -1865,19 +1917,12 @@ fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<Saf
             },
             live_callee_mask,
             pushed_callee_mask,
-        });
+        };
     }
-    assert!(
-        hdr.encoding == 0 || hdr.encoding == wtime_aot::x64::gc_rt::STORE_WIDE_SAFEPOINTS_V2,
-        "unknown native safepoint encoding {}",
-        hdr.encoding
-    );
     let entries = unsafe {
         std::slice::from_raw_parts(entries.cast::<SafepointEntry>(), hdr.num_entries as usize)
     };
-    let e = entries[entries
-        .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
-        .ok()?];
+    let e = entries[entry_idx];
     let (num_slots, live_callee_mask, pushed_callee_mask) =
         if hdr.encoding == wtime_aot::x64::gc_rt::STORE_WIDE_SAFEPOINTS_V2 {
             (
@@ -1894,12 +1939,85 @@ fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<Saf
             num_slots,
         )
     };
-    Some(SafepointHit {
+    SafepointHit {
         frame_caller_ret_off: e.frame_caller_ret_off,
         slots: SafepointSlots::Wide(roots.iter()),
         live_callee_mask,
         pushed_callee_mask,
-    })
+    }
+}
+
+#[inline]
+fn lookup_safepoint_indexed(
+    ranges: &[RegisteredCodeRange],
+    ret_pc: usize,
+) -> Option<(usize, usize, SafepointHit<'_>)> {
+    let idx = ranges.partition_point(|r| r.code_end <= ret_pc);
+    let range = ranges.get(idx)?;
+    if ret_pc < range.code_start || ret_pc >= range.code_end || range.safepoint_header.is_null() {
+        return None;
+    }
+    let rel_pc = u32::try_from(ret_pc - range.code_start).ok()?;
+    let hdr = unsafe { *range.safepoint_header };
+    if hdr.num_entries == 0 {
+        return None;
+    }
+    // The registered native module owns these immutable, compiler-produced
+    // rodata ranges. No index or slot data is copied into a worker's heap.
+    let hdr_bytes = range.safepoint_header.cast::<u8>();
+    let entries = unsafe { hdr_bytes.offset(hdr.entries_rel_off as isize) };
+    let entry_idx = if hdr.encoding == wtime_aot::x64::gc_rt::STORE_COMPACT_SAFEPOINTS
+        || hdr.encoding == wtime_aot::x64::gc_rt::STORE_COMPACT_SAFEPOINTS_V2
+    {
+        let entries = unsafe {
+            std::slice::from_raw_parts(
+                entries.cast::<CompactSafepointEntry>(),
+                hdr.num_entries as usize,
+            )
+        };
+        entries.binary_search_by_key(&rel_pc, |e| e.ret_pc_rel).ok()?
+    } else {
+        assert!(
+            hdr.encoding == 0 || hdr.encoding == wtime_aot::x64::gc_rt::STORE_WIDE_SAFEPOINTS_V2,
+            "unknown native safepoint encoding {}",
+            hdr.encoding
+        );
+        let entries = unsafe {
+            std::slice::from_raw_parts(entries.cast::<SafepointEntry>(), hdr.num_entries as usize)
+        };
+        entries.binary_search_by_key(&rel_pc, |e| e.ret_pc_rel).ok()?
+    };
+    let hit = unsafe { decode_safepoint_entry(range, entry_idx) };
+    Some((idx, entry_idx, hit))
+}
+
+#[inline]
+fn lookup_safepoint_cached<'a>(
+    ranges: &'a [RegisteredCodeRange],
+    pc_cache: &mut [SafepointPcCacheEntry; 64],
+    ret_pc: usize,
+) -> Option<SafepointHit<'a>> {
+    if ret_pc != 0 {
+        let slot = ((ret_pc >> 2) ^ (ret_pc >> 8)) & 63;
+        let ce = pc_cache[slot];
+        if ce.ret_pc == ret_pc {
+            return Some(unsafe { decode_safepoint_entry(&ranges[ce.range_idx], ce.entry_idx) });
+        }
+        let (range_idx, entry_idx, hit) = lookup_safepoint_indexed(ranges, ret_pc)?;
+        pc_cache[slot] = SafepointPcCacheEntry {
+            ret_pc,
+            range_idx,
+            entry_idx,
+        };
+        return Some(hit);
+    }
+    None
+}
+
+#[cfg(test)]
+#[inline]
+fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<SafepointHit<'_>> {
+    lookup_safepoint_indexed(ranges, ret_pc).map(|(_, _, h)| h)
 }
 
 #[cfg(test)]
