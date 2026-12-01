@@ -274,6 +274,12 @@ pub(crate) struct GcHeap {
     /// All Store-allocated `StoreExnObject`s (kept alive while Store lives, traced during GC).
     pub(crate) exn_objects: Vec<StoreExnBox>,
     pub(crate) exn_by_ptr: HashMap<usize, usize>,
+    /// Conservative Minor-GC dirty flags cleared whenever a collection or snapshot restore
+    /// guarantees all pointers in the corresponding root set live in Old Space (or are immediates).
+    pub(crate) host_roots_may_have_young: bool,
+    pub(crate) weak_refs_may_have_young: bool,
+    pub(crate) ephemerons_may_have_young: bool,
+    pub(crate) exn_objects_may_have_young: bool,
 }
 
 impl Drop for GcHeap {
@@ -388,6 +394,10 @@ impl GcHeap {
             extern_free: Vec::new(),
             exn_objects: Vec::new(),
             exn_by_ptr: HashMap::new(),
+            host_roots_may_have_young: false,
+            weak_refs_may_have_young: false,
+            ephemerons_may_have_young: false,
+            exn_objects_may_have_young: false,
         })
     }
 
@@ -424,6 +434,28 @@ impl GcHeap {
     #[inline]
     pub(crate) fn card_table_start(&self, is_b: bool) -> usize {
         self.arena_base + CARD_TABLE_OFFSET + if is_b { OLD_SPACE_CARDS_BYTES } else { 0 }
+    }
+
+    /// Zeroes the potentially dirty prefix of `OLD_A`'s card table before restoring a snapshot.
+    /// When `OLD_A` is active, only cards covering `[old_space_start .. old_alloc_ptr)` can be
+    /// non-zero; when `OLD_B` is active, `OLD_A` may retain warm pre-Major-GC cards, so the full
+    /// committed `OLD_A` card prefix is cleared.
+    pub(crate) fn clear_old_a_dirty_cards(&mut self) {
+        if self.old_a_card_commit == 0 {
+            return;
+        }
+        let len = if self.old_active_is_b {
+            self.old_a_card_commit
+        } else {
+            let used = (self.old_alloc_ptr as usize).saturating_sub(self.old_space_start(false));
+            let dirty_cards = (used + CARD_BYTES - 1) >> CARD_SHIFT;
+            dirty_cards.min(self.old_a_card_commit)
+        };
+        if len > 0 {
+            unsafe {
+                std::ptr::write_bytes(self.card_table_start(false) as *mut u8, 0, len);
+            }
+        }
     }
 
     #[inline]
@@ -643,6 +675,11 @@ impl GcHeap {
             || (ptr >= nursery_base && ptr < state.gc_alloc_ptr)
     }
 
+    #[inline]
+    pub(crate) fn word_is_young(&self, w: u64) -> bool {
+        w != 0 && (w & 1) == 0 && w >= self.nursery_base()
+    }
+
     /// Allocates a host root slot; if a `RootScope` is active, attaches it to the innermost scope.
     pub(crate) fn alloc_host_root(
         &mut self,
@@ -651,6 +688,9 @@ impl GcHeap {
         is_exn: bool,
         owned: bool,
     ) -> (u32, u32) {
+        if !is_exn && self.word_is_young(value) {
+            self.host_roots_may_have_young = true;
+        }
         let (idx, generation) = if let Some(idx) = self.host_roots_free.pop() {
             let slot = &mut self.host_roots[idx as usize];
             slot.generation = slot.generation.wrapping_add(1).max(1);
@@ -1029,6 +1069,7 @@ impl<'a> Collector<'a> {
 /// Traces all Store strong roots (Wasm stack frames, reentrant chain, init roots, globals,
 /// passive elem ranges, standalone globals, dynamic tables, host roots, exception objects).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn trace_all_strong_roots(
     col: &mut Collector<'_>,
     state: &StoreState,
@@ -1039,6 +1080,9 @@ unsafe fn trace_all_strong_roots(
     exn_objects: &[StoreExnBox],
     code_ranges: &[RegisteredCodeRange],
     gc_call_ret_rsp: u64,
+    is_minor: bool,
+    scan_host_roots: bool,
+    scan_exn_objects: bool,
 ) {
     let mut pc_cache = [SafepointPcCacheEntry {
         ret_pc: 0,
@@ -1086,25 +1130,30 @@ unsafe fn trace_all_strong_roots(
     // (d) All instantiated modules' defined traced globals + live passive GC elem buffers.
     for inst in instances {
         let ctx_ptr = inst.ctx_buf.as_ptr() as *mut u8;
-        for &goff in &inst.traced_defined_global_offs {
+        for &goff in &inst.traced_mut_defined_global_offs {
             unsafe { col.trace_slot(ctx_ptr.offset(goff as isize).cast::<u64>()) };
         }
-        if !inst.elem_buf.is_null() {
-            let elem_dropped_base = inst
-                .module
-                .inner
-                .meta
-                .elem_dropped_off
-                .map(|off| unsafe { ctx_ptr.offset(off as isize) });
-            for &(seg_idx, byte_off, count) in &inst.module.inner.meta.passive_gc_elem_ranges {
-                let dropped =
-                    elem_dropped_base.is_some_and(|p| unsafe { *p.add(seg_idx as usize) != 0 });
-                if dropped {
-                    continue;
-                }
-                let base = unsafe { inst.elem_buf.offset(byte_off as isize).cast::<u64>() };
-                for i in 0..count {
-                    unsafe { col.trace_slot(base.add(i as usize)) };
+        if !is_minor || inst.const_roots_may_have_young {
+            for &goff in &inst.traced_const_defined_global_offs {
+                unsafe { col.trace_slot(ctx_ptr.offset(goff as isize).cast::<u64>()) };
+            }
+            if !inst.elem_buf.is_null() {
+                let elem_dropped_base = inst
+                    .module
+                    .inner
+                    .meta
+                    .elem_dropped_off
+                    .map(|off| unsafe { ctx_ptr.offset(off as isize) });
+                for &(seg_idx, byte_off, count) in &inst.module.inner.meta.passive_gc_elem_ranges {
+                    let dropped =
+                        elem_dropped_base.is_some_and(|p| unsafe { *p.add(seg_idx as usize) != 0 });
+                    if dropped {
+                        continue;
+                    }
+                    let base = unsafe { inst.elem_buf.offset(byte_off as isize).cast::<u64>() };
+                    for i in 0..count {
+                        unsafe { col.trace_slot(base.add(i as usize)) };
+                    }
                 }
             }
         }
@@ -1127,16 +1176,20 @@ unsafe fn trace_all_strong_roots(
     }
 
     // (g) All host `RootScope` / `Rooted` / `OwnedRooted` slots.
-    for slot in host_roots {
-        if slot.alive && !slot.is_exn {
-            unsafe { col.trace_slot(&mut slot.value as *mut u64) };
+    if scan_host_roots {
+        for slot in host_roots {
+            if slot.alive && !slot.is_exn {
+                unsafe { col.trace_slot(&mut slot.value as *mut u64) };
+            }
         }
     }
 
     // (h) All Store exception objects' traced payload fields.
-    for exn in exn_objects {
-        for &(foff, _is_ext) in &exn.traced_fields {
-            unsafe { col.trace_slot(exn.ptr.offset(foff as isize).cast::<u64>()) };
+    if scan_exn_objects {
+        for exn in exn_objects {
+            for &(foff, _is_ext) in &exn.traced_fields {
+                unsafe { col.trace_slot(exn.ptr.offset(foff as isize).cast::<u64>()) };
+            }
         }
     }
 }
@@ -1195,6 +1248,8 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
     };
 
     // 1. Trace all strong roots (stack, globals, tables, host roots, exceptions).
+    let scan_host_roots = store.gc.host_roots_may_have_young;
+    let scan_exn_objects = store.gc.exn_objects_may_have_young;
     unsafe {
         trace_all_strong_roots(
             &mut col,
@@ -1206,6 +1261,9 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
             &store.gc.exn_objects,
             &code_ranges,
             gc_call_ret_rsp,
+            true,
+            scan_host_roots,
+            scan_exn_objects,
         );
     }
 
@@ -1259,31 +1317,36 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
     unsafe { col.scan_to_completion() };
 
     // 4. Ephemeron + WeakMap fixed-point loop (Old pointers are assumed live in Minor GC).
-    if !store.gc.ephemerons.is_empty() || !col.live_weak_tables.is_empty() {
-        for e in &mut store.gc.ephemerons {
-            e.activated = false;
+    let scan_ephemerons = store.gc.ephemerons_may_have_young && !store.gc.ephemerons.is_empty();
+    if scan_ephemerons || !col.live_weak_tables.is_empty() {
+        if scan_ephemerons {
+            for e in &mut store.gc.ephemerons {
+                e.activated = false;
+            }
         }
         let mut progress = true;
         while progress {
             progress = false;
 
             // (a) Explicit `GcEphemeron` entries.
-            for e in &mut store.gc.ephemerons {
-                if !e.live || e.activated {
-                    continue;
-                }
-                let owner_alive =
-                    !col.in_from(e.owner) || unsafe { col.forwarded_addr(e.owner).is_some() };
-                let key_alive =
-                    !col.in_from(e.key) || unsafe { col.forwarded_addr(e.key).is_some() };
-                if owner_alive && key_alive {
-                    e.activated = true;
-                    if e.value != 0 && (e.value & 1) == 0 && col.in_from(e.value) {
-                        let was_fwd = unsafe { col.forwarded_addr(e.value).is_some() };
-                        e.value = unsafe { col.evacuate(e.value) };
-                        if !was_fwd {
-                            progress = true;
-                            unsafe { col.scan_to_completion() };
+            if scan_ephemerons {
+                for e in &mut store.gc.ephemerons {
+                    if !e.live || e.activated {
+                        continue;
+                    }
+                    let owner_alive =
+                        !col.in_from(e.owner) || unsafe { col.forwarded_addr(e.owner).is_some() };
+                    let key_alive =
+                        !col.in_from(e.key) || unsafe { col.forwarded_addr(e.key).is_some() };
+                    if owner_alive && key_alive {
+                        e.activated = true;
+                        if e.value != 0 && (e.value & 1) == 0 && col.in_from(e.value) {
+                            let was_fwd = unsafe { col.forwarded_addr(e.value).is_some() };
+                            e.value = unsafe { col.evacuate(e.value) };
+                            if !was_fwd {
+                                progress = true;
+                                unsafe { col.scan_to_completion() };
+                            }
                         }
                     }
                 }
@@ -1352,55 +1415,60 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
         }
     }
 
-    for (idx, e) in store.gc.ephemerons.iter_mut().enumerate() {
-        if !e.live {
-            continue;
-        }
-        if e.activated {
-            if col.in_from(e.owner) {
-                e.owner = unsafe { col.forwarded_addr(e.owner).expect("activated young owner") };
+    if scan_ephemerons {
+        for (idx, e) in store.gc.ephemerons.iter_mut().enumerate() {
+            if !e.live {
+                continue;
             }
-            if col.in_from(e.key) {
-                e.key = unsafe { col.forwarded_addr(e.key).expect("activated young key") };
+            if e.activated {
+                if col.in_from(e.owner) {
+                    e.owner =
+                        unsafe { col.forwarded_addr(e.owner).expect("activated young owner") };
+                }
+                if col.in_from(e.key) {
+                    e.key = unsafe { col.forwarded_addr(e.key).expect("activated young key") };
+                }
+                e.activated = false;
+            } else {
+                e.live = false;
+                e.owner = 0;
+                e.key = 0;
+                e.value = 0;
+                store.gc.ephemerons_free.push(idx as u32);
             }
-            e.activated = false;
-        } else {
-            e.live = false;
-            e.owner = 0;
-            e.key = 0;
-            e.value = 0;
-            store.gc.ephemerons_free.push(idx as u32);
         }
     }
 
-    let mut retired_any_weak = false;
-    for (idx, w) in store.gc.weak_refs.iter_mut().enumerate() {
-        if !w.live {
-            continue;
+    if store.gc.weak_refs_may_have_young && !store.gc.weak_refs.is_empty() {
+        let mut retired_any_weak = false;
+        for (idx, w) in store.gc.weak_refs.iter_mut().enumerate() {
+            if !w.live {
+                continue;
+            }
+            let o_new = if col.in_from(w.owner) {
+                unsafe { col.forwarded_addr(w.owner) }
+            } else {
+                Some(w.owner)
+            };
+            let t_new = if col.in_from(w.target) {
+                unsafe { col.forwarded_addr(w.target) }
+            } else {
+                Some(w.target)
+            };
+            if let (Some(o), Some(t)) = (o_new, t_new) {
+                w.owner = o;
+                w.target = t;
+            } else {
+                w.live = false;
+                w.owner = 0;
+                w.target = 0;
+                store.gc.weak_refs_free.push(idx as u32);
+                retired_any_weak = true;
+            }
         }
-        let o_new = if col.in_from(w.owner) {
-            unsafe { col.forwarded_addr(w.owner) }
-        } else {
-            Some(w.owner)
-        };
-        let t_new = if col.in_from(w.target) {
-            unsafe { col.forwarded_addr(w.target) }
-        } else {
-            Some(w.target)
-        };
-        if let (Some(o), Some(t)) = (o_new, t_new) {
-            w.owner = o;
-            w.target = t;
-        } else {
-            w.live = false;
-            w.owner = 0;
-            w.target = 0;
-            store.gc.weak_refs_free.push(idx as u32);
-            retired_any_weak = true;
+        if retired_any_weak {
+            store.gc.weak_retire_count = store.gc.weak_retire_count.wrapping_add(1);
         }
-    }
-    if retired_any_weak {
-        store.gc.weak_retire_count = store.gc.weak_retire_count.wrapping_add(1);
     }
 
     debug_assert!(!col.oom, "Minor GC headroom precondition violated");
@@ -1411,6 +1479,13 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
     store.gc.old_card_first_obj = card_first_obj;
     store.gc.old_alloc_ptr = final_old_alloc;
     store.gc.weak_tables = live_weak_table_set;
+    for inst in &mut store.instances {
+        inst.const_roots_may_have_young = false;
+    }
+    store.gc.host_roots_may_have_young = false;
+    store.gc.weak_refs_may_have_young = false;
+    store.gc.ephemerons_may_have_young = false;
+    store.gc.exn_objects_may_have_young = false;
 
     // 6. Reset Young Nursery bump pointer, adapt nursery cap for large low-survival heaps,
     //    and update dirty watermark (zero syscalls in steady state).
@@ -1543,6 +1618,9 @@ unsafe fn collect_major_gc(
             &store.gc.exn_objects,
             &code_ranges,
             gc_call_ret_rsp,
+            false,
+            true,
+            true,
         );
     }
 
@@ -1697,6 +1775,13 @@ unsafe fn collect_major_gc(
 
     store.gc.weak_tables = live_weak_table_set;
     store.gc.old_card_first_obj = new_card_first_obj;
+    for inst in &mut store.instances {
+        inst.const_roots_may_have_young = false;
+    }
+    store.gc.host_roots_may_have_young = false;
+    store.gc.weak_refs_may_have_young = false;
+    store.gc.ephemerons_may_have_young = false;
+    store.gc.exn_objects_may_have_young = false;
 
     // ---- 5. Sweep unreachable `ExternRef` host payloads (strictly AFTER ephemeron fixed-point!) ----
     let mut dropped_payloads: Vec<Box<dyn Any + Send + Sync>> = Vec::new();
@@ -3203,6 +3288,7 @@ impl ExnRef {
                 }
             }
         }
+        let has_traced = !traced_fields.is_empty();
         let obj_idx = inner.gc.exn_objects.len();
         inner.gc.exn_by_ptr.insert(ptr as usize, obj_idx);
         inner.gc.exn_objects.push(StoreExnBox {
@@ -3211,6 +3297,9 @@ impl ExnRef {
             global_tag_id: tag_info.global_tag_id,
             traced_fields,
         });
+        if has_traced {
+            inner.gc.exn_objects_may_have_young = true;
+        }
         Ok(Rooted::from_abi_word(inner, ptr as u64, false, true))
     }
 }
@@ -3319,6 +3408,9 @@ impl WeakAnyRef {
             return Err(Error::msg(
                 "WeakAnyRef requires non-null, non-i31 GC heap objects",
             ));
+        }
+        if inner.gc.word_is_young(owner_w) || inner.gc.word_is_young(target_w) {
+            inner.gc.weak_refs_may_have_young = true;
         }
         let (slot_idx, generation) = if let Some(idx) = inner.gc.weak_refs_free.pop() {
             let e = &mut inner.gc.weak_refs[idx as usize];
@@ -3467,6 +3559,9 @@ impl RawGcEphemerons<'_> {
             return Err(Error::msg("invalid raw ephemeron value"));
         }
         e.value = val_w;
+        if self.gc.word_is_young(val_w) {
+            self.gc.ephemerons_may_have_young = true;
+        }
         Ok(GcEphemeronUpdate::Updated)
     }
 
@@ -3485,6 +3580,12 @@ impl RawGcEphemerons<'_> {
         }
         if val_w != 0 && (val_w & 1) == 0 && !self.gc.is_valid_active_heap_ptr(val_w, self.state) {
             return Err(Error::msg("invalid raw ephemeron value"));
+        }
+        if self.gc.word_is_young(owner_w)
+            || self.gc.word_is_young(key_w)
+            || self.gc.word_is_young(val_w)
+        {
+            self.gc.ephemerons_may_have_young = true;
         }
         let (slot_idx, generation) = if let Some(idx) = self.gc.ephemerons_free.pop() {
             let e = &mut self.gc.ephemerons[idx as usize];
@@ -3710,6 +3811,9 @@ impl GcEphemeron {
             return Err(Error::msg("GcEphemeron is retired"));
         }
         e.value = val_w;
+        if inner.gc.word_is_young(val_w) {
+            inner.gc.ephemerons_may_have_young = true;
+        }
         Ok(())
     }
 
@@ -3732,6 +3836,9 @@ impl GcEphemeron {
             return Err(Error::msg("GcEphemeron is retired"));
         }
         e.value = val_w;
+        if inner.gc.word_is_young(val_w) {
+            inner.gc.ephemerons_may_have_young = true;
+        }
         Ok(())
     }
 

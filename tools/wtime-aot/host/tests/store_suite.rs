@@ -1724,17 +1724,20 @@ fn generational_minor_gc_write_barriers_preserve_old_to_young_edges() {
                             (ref.cast (ref $arr) (local.get 0))
                             (local.get 1)))))
 
-            ;; Allocates short-lived garbage to trigger multiple Minor GCs.
+            (global $churn_sink (mut (ref null $node)) (ref.null $node))
+            ;; Allocates escaping short-lived garbage to trigger multiple Minor GCs even under SRA.
             (func (export "churn") (param $n i32) (result i32)
                 (local $i i32)
                 (local $sum i32)
+                (local $tmp (ref $node))
                 (loop $lp
+                    (local.set $tmp (struct.new $node (ref.null $node) (local.get $i)))
+                    (global.set $churn_sink (local.get $tmp))
                     (local.set $sum
-                        (i32.add (local.get $sum)
-                            (struct.get $node 1
-                                (struct.new $node (ref.null $node) (local.get $i)))))
+                        (i32.add (local.get $sum) (struct.get $node 1 (local.get $tmp))))
                     (local.set $i (i32.add (local.get $i) (i32.const 1)))
                     (br_if $lp (i32.lt_u (local.get $i) (local.get $n))))
+                (global.set $churn_sink (ref.null $node))
                 (local.get $sum))
 
             ;; Keeps 8 live GC refs in registers across allocation safepoints (Hill 10 + Hill 11).
@@ -2944,4 +2947,219 @@ fn callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls() {
         "expected >= 4 moving GCs during callee-saved reg stress test, got {}",
         store.gc_count()
     );
+}
+
+#[test]
+fn edge_alloc_fold_stub_dedup_minor_root_skips_and_warm_restore() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .wasm_exceptions(true)
+        .gc_heap_initial_size(256 * 1024);
+    let engine = Engine::new(&cfg).expect("engine");
+
+    // Exercises:
+    // - immutable GC global (`$const_box`) promoted on first GC and skipped in subsequent Minor GCs
+    // - folded consecutive fixed allocations (`struct.new $pair (struct.new $leaf) (struct.new $leaf)`)
+    // - deduplicated cold GC stubs sharing identical live callee-saved roots across a global.set barrier
+    // - small br_table inlined helper + nested ArrayNewFixed/StructNew SRA + bounded <=256 loop
+    // - Old-space OwnedRooted / WeakAnyRef / GcEphemeron updated with a Young value (`set_value`)
+    // - Warm StoreSnapshot restore after Major GC (testing clear_old_a_dirty_cards + Vec reuse)
+    let wasm = parse_wat(
+        r#"(module
+            (type $leaf (struct (field (mut i32))))
+            (type $pair (struct (field (ref $leaf)) (field (ref $leaf))))
+            (type $arr2 (array (mut (ref $leaf))))
+            (global $const_box (ref $leaf) (struct.new $leaf (i32.const 777)))
+            (global $sink (mut (ref null $leaf)) (ref.null $leaf))
+            (global $pair_sink (mut (ref null $pair)) (ref.null $pair))
+
+            (func $small_switch (param $k i32) (result i32)
+                (block $d
+                    (block $c
+                        (block $b
+                            (block $a
+                                (br_table $a $b $c $d (local.get $k)))
+                            (return (i32.const 10)))
+                        (return (i32.const 20)))
+                    (return (i32.const 30)))
+                (i32.const 40))
+
+            (func (export "alloc_and_verify") (param $n i32) (result i32)
+                (local $keep1 (ref $leaf))
+                (local $keep2 (ref $leaf))
+                (local $p (ref $pair))
+                (local $tmp_arr (ref $arr2))
+                (local $i i32)
+                (local $acc i32)
+                (local.set $keep1 (struct.new $leaf (i32.const 11)))
+                (local.set $keep2 (struct.new $leaf (i32.const 22)))
+                (loop $lp
+                    (if (i32.lt_s (local.get $i) (local.get $n))
+                        (then
+                            ;; Folded 3-alloc batch escaping to `$pair_sink` so it triggers Minor GC mid-loop
+                            (local.set $p
+                                (struct.new $pair
+                                    (struct.new $leaf (local.get $i))
+                                    (struct.new $leaf (i32.add (local.get $i) (i32.const 1)))))
+                            (global.set $pair_sink (local.get $p))
+                            ;; Barrier-separated allocations sharing live ($keep1, $keep2) -> shared cold stub!
+                            (global.set $sink (struct.new $leaf (local.get $i)))
+                            (global.set $sink (struct.new $leaf (i32.add (local.get $i) (i32.const 2))))
+                            ;; Nested non-escaping ArrayNewFixed + StructNew -> SRA eliminated
+                            (local.set $tmp_arr
+                                (array.new_fixed $arr2 2
+                                    (struct.new $leaf (call $small_switch (i32.and (local.get $i) (i32.const 3))))
+                                    (struct.new $leaf (i32.const 5))))
+                            (local.set $acc
+                                (i32.add (local.get $acc)
+                                    (i32.add
+                                        (struct.get $leaf 0 (struct.get $pair 0 (local.get $p)))
+                                        (i32.add
+                                            (struct.get $leaf 0 (array.get $arr2 (local.get $tmp_arr) (i32.const 0)))
+                                            (struct.get $leaf 0 (array.get $arr2 (local.get $tmp_arr) (i32.const 1)))))))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $lp))))
+                (i32.add (local.get $acc)
+                    (i32.add
+                        (struct.get $leaf 0 (global.get $const_box))
+                        (i32.add (struct.get $leaf 0 (local.get $keep1))
+                                 (struct.get $leaf 0 (local.get $keep2))))))
+
+            (func (export "make_leaf") (param $v i32) (result (ref $leaf))
+                (struct.new $leaf (local.get $v)))
+            (func (export "read_leaf") (param $r eqref) (result i32)
+                (struct.get $leaf 0 (ref.cast (ref $leaf) (local.get $r))))
+            (func (export "read_const") (result i32)
+                (struct.get $leaf 0 (global.get $const_box)))
+        )"#,
+    );
+
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).expect("instantiate");
+    let alloc_and_verify = inst
+        .get_typed_func::<i32, i32>(&mut store, "alloc_and_verify")
+        .unwrap();
+    let make_leaf = inst
+        .get_typed_func::<i32, Rooted<AnyRef>>(&mut store, "make_leaf")
+        .unwrap();
+    let read_leaf = inst
+        .get_typed_func::<Option<Rooted<EqRef>>, i32>(&mut store, "read_leaf")
+        .unwrap();
+    let read_const = inst
+        .get_typed_func::<(), i32>(&mut store, "read_const")
+        .unwrap();
+
+    // Seed Old-space OwnedRooted, WeakAnyRef, and GcEphemeron via Major GC, then update
+    // ephemeron with a fresh Young Nursery value and trigger multiple Minor GCs!
+    let (owner_root, key_root, weak, eph) = {
+        let mut scope = RootScope::new(&mut store);
+        let owner = make_leaf
+            .call(&mut scope, 100)
+            .unwrap()
+            .to_owned_rooted(&mut scope)
+            .unwrap();
+        let key = make_leaf
+            .call(&mut scope, 200)
+            .unwrap()
+            .to_owned_rooted(&mut scope)
+            .unwrap();
+        let weak = WeakAnyRef::new(&mut scope, &owner, &key).unwrap();
+        let eph = GcEphemeron::new(
+            &mut scope,
+            &owner,
+            &key,
+            None::<&wtime_aot_host::OwnedRooted<AnyRef>>,
+        )
+        .unwrap();
+        (owner, key, weak, eph)
+    };
+    // Promote everything to Old Space (clears all `*_may_have_young` flags).
+    store.gc(None).unwrap();
+
+    // Attach a brand-new Young Nursery object to the Old-space ephemeron (`ephemerons_may_have_young = true`).
+    {
+        let mut scope = RootScope::new(&mut store);
+        let young_val = make_leaf.call(&mut scope, 4242).unwrap();
+        eph.set_value(&mut scope, Some(&young_val)).unwrap();
+    }
+
+    // Churn enough allocations to run multiple Minor GCs (testing folded allocs, shared cold stubs,
+    // immutable global skip, Old weak_refs skip, and dirty ephemeron Young promotion!).
+    let n = 4_000i32;
+    let got = alloc_and_verify.call(&mut store, n).unwrap();
+    let expected_sum: i32 = (0..n)
+        .map(|i| {
+            let sw = match i & 3 {
+                0 => 10,
+                1 => 20,
+                2 => 30,
+                _ => 40,
+            };
+            i + sw + 5
+        })
+        .sum::<i32>()
+        + 777
+        + 11
+        + 22;
+    assert_eq!(got, expected_sum);
+    assert!(
+        store.gc_count() >= 3,
+        "expected >= 3 GCs during alloc_and_verify, got {}",
+        store.gc_count()
+    );
+
+    // Verify Old-space weak ref, immutable global, and ephemeron's newly promoted Young value survived!
+    assert_eq!(read_const.call(&mut store, ()).unwrap(), 777);
+    {
+        let mut scope = RootScope::new(&mut store);
+        let upgraded = weak
+            .upgrade(&mut scope)
+            .unwrap()
+            .expect("weak target must stay alive");
+        let eq = upgraded.as_eqref(&scope).unwrap().unwrap();
+        assert_eq!(read_leaf.call(&mut scope, Some(eq)).unwrap(), 200);
+        let ev = eph
+            .value(&mut scope)
+            .unwrap()
+            .expect("ephemeron young value must survive Minor GC");
+        let eq_v = ev.as_eqref(&scope).unwrap().unwrap();
+        assert_eq!(read_leaf.call(&mut scope, Some(eq_v)).unwrap(), 4242);
+    }
+
+    // Capture snapshot, run Major GC on dst (flipping OLD_A -> OLD_B), then warm-restore multiple times.
+    let snap = store
+        .capture_snapshot::<wtime_aot_host::OwnedRooted<EqRef>>(&[])
+        .unwrap();
+    let mut dst = Store::new(&engine, ());
+    let dst_inst = Instance::new(&mut dst, &module, &[]).unwrap();
+    let dst_run = dst_inst
+        .get_typed_func::<i32, i32>(&mut dst, "alloc_and_verify")
+        .unwrap();
+    let dst_const = dst_inst
+        .get_typed_func::<(), i32>(&mut dst, "read_const")
+        .unwrap();
+    dst.gc(None).unwrap(); // flips OLD_A -> OLD_B before warm restore!
+    for _ in 0..5 {
+        dst.restore_snapshot(&snap).unwrap();
+        assert_eq!(dst_const.call(&mut dst, ()).unwrap(), 777);
+        assert_eq!(dst_run.call(&mut dst, 500).unwrap(), {
+            (0..500)
+                .map(|i| {
+                    let sw = match i & 3 {
+                        0 => 10,
+                        1 => 20,
+                        2 => 30,
+                        _ => 40,
+                    };
+                    i + sw + 5
+                })
+                .sum::<i32>()
+                + 777
+                + 11
+                + 22
+        });
+    }
+    drop((owner_root, key_root));
 }

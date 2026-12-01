@@ -220,8 +220,14 @@ pub(crate) struct InstanceData {
     pub(crate) table_indices: Vec<usize>,
     /// Store-local indices for every tag `0..total_tags` (for export extraction).
     pub(crate) tag_indices: Vec<usize>,
-    /// `Ctx` byte offsets of this instance's defined traced globals (for Cheney GC root walk).
-    pub(crate) traced_defined_global_offs: Vec<i32>,
+    /// `Ctx` byte offsets of this instance's mutable defined traced globals (always scanned in GC).
+    pub(crate) traced_mut_defined_global_offs: Vec<i32>,
+    /// `Ctx` byte offsets of this instance's immutable defined traced globals (scanned only on
+    /// Major GC or while `const_roots_may_have_young` is set before first promotion).
+    pub(crate) traced_const_defined_global_offs: Vec<i32>,
+    /// True until the first GC or snapshot restore guarantees this instance's immutable traced
+    /// globals and passive GC elem segments hold only Old-space / immediate references.
+    pub(crate) const_roots_may_have_young: bool,
     /// Global handles for every global `0..total_globals` (imported pointer OR own `ctx_buf + off`).
     pub(crate) global_ptrs: Vec<(*mut u8, GlobalType)>,
 }
@@ -799,7 +805,7 @@ extern "C" fn store_exn_alloc_cb(
     unsafe {
         *(ptr as *mut u32) = global_tag_id;
     }
-    let traced_fields = store
+    let traced_fields: Vec<(i32, bool)> = store
         .tags
         .iter()
         .find(|t| t.global_tag_id == global_tag_id)
@@ -811,6 +817,7 @@ extern "C" fn store_exn_alloc_cb(
                 .collect()
         })
         .unwrap_or_default();
+    let has_traced = !traced_fields.is_empty();
     let idx = store.gc.exn_objects.len();
     store.gc.exn_by_ptr.insert(ptr as usize, idx);
     store.gc.exn_objects.push(StoreExnBox {
@@ -819,6 +826,9 @@ extern "C" fn store_exn_alloc_cb(
         global_tag_id,
         traced_fields,
     });
+    if has_traced {
+        store.gc.exn_objects_may_have_young = true;
+    }
     ptr
 }
 

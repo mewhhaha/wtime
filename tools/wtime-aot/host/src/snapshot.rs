@@ -1654,16 +1654,9 @@ where
     if !store.gc.ensure_old_committed(false, target_old_cap) {
         return Err(Error::from(GcHeapOutOfMemory::new((), live_bytes as u64)));
     }
-    // Zero `OLD_A` card table and release `OLD_B` so restored Store starts clean with minimal RSS.
-    let card_a_commit = store.gc.old_a_card_commit;
-    if !pristine && card_a_commit > 0 {
-        unsafe {
-            std::ptr::write_bytes(
-                store.gc.card_table_start(false) as *mut u8,
-                0,
-                card_a_commit,
-            );
-        }
+    // Zero only the potentially dirty `OLD_A` cards and release `OLD_B` so restored Store starts clean.
+    if !pristine {
+        store.gc.clear_old_a_dirty_cards();
     }
     store.gc.shrink_old_space(true, 0);
 
@@ -1779,36 +1772,53 @@ where
     store.gc.old_active_is_b = false;
     store.gc.old_alloc_ptr = new_old_base + live_bytes as u64;
     store.gc.old_cap = target_old_cap;
-    store.gc.old_card_first_obj = snap.old_card_first_obj.clone();
+    store
+        .gc
+        .old_card_first_obj
+        .clone_from(&snap.old_card_first_obj);
     store.state.gc_alloc_ptr = nursery_base;
     store.state.gc_alloc_limit = nursery_base + store.gc.nursery_cap as u64;
 
     // 3. Restore per-instance `ctx_buf` tails (preserving imported-global pointers!) and `elem_buf`.
-    // Resolve `func_global_patches` before mutably borrowing `store.instances`.
-    let mut resolved_inst_funcs: Vec<Vec<(i32, u64)>> = Vec::with_capacity(snap.instances.len());
-    for sinst in &snap.instances {
-        let mut patches = Vec::with_capacity(sinst.func_global_patches.len());
-        for &(off, target) in &sinst.func_global_patches {
-            patches.push((off, resolve_func_ref(store, target)?));
+    // Resolve `func_global_patches` before mutably borrowing `store.instances` (skip allocs if empty).
+    let has_inst_func_patches = snap
+        .instances
+        .iter()
+        .any(|s| !s.func_global_patches.is_empty());
+    let mut resolved_inst_funcs: Vec<Vec<(i32, u64)>> = if has_inst_func_patches {
+        let mut out = Vec::with_capacity(snap.instances.len());
+        for sinst in &snap.instances {
+            let mut patches = Vec::with_capacity(sinst.func_global_patches.len());
+            for &(off, target) in &sinst.func_global_patches {
+                patches.push((off, resolve_func_ref(store, target)?));
+            }
+            out.push(patches);
         }
-        resolved_inst_funcs.push(patches);
-    }
+        out
+    } else {
+        Vec::new()
+    };
 
-    for ((inst, sinst), func_patches) in store
+    for (inst_idx, (inst, sinst)) in store
         .instances
         .iter_mut()
         .zip(snap.instances.iter())
-        .zip(resolved_inst_funcs)
+        .enumerate()
     {
         let meta = &inst.module.inner.meta;
-        let mut saved_imp_globals: Vec<(i32, u64)> =
-            Vec::with_capacity(meta.imported_globals.len());
-        for &(_, _, _, _, off) in &meta.imported_globals {
-            if off >= 0 {
-                let ptr = unsafe { *(inst.ctx_buf.as_ptr().offset(off as isize).cast::<u64>()) };
-                saved_imp_globals.push((off, ptr));
+        let saved_imp_globals: Vec<(i32, u64)> = if meta.imported_globals.is_empty() {
+            Vec::new()
+        } else {
+            let mut saved = Vec::with_capacity(meta.imported_globals.len());
+            for &(_, _, _, _, off) in &meta.imported_globals {
+                if off >= 0 {
+                    let ptr =
+                        unsafe { *(inst.ctx_buf.as_ptr().offset(off as isize).cast::<u64>()) };
+                    saved.push((off, ptr));
+                }
             }
-        }
+            saved
+        };
         inst.ctx_buf[CTX_HEADER_BYTES..].copy_from_slice(&sinst.ctx_tail);
         let ctx_mut = inst.ctx_buf.as_mut_ptr();
         for (off, ptr) in saved_imp_globals {
@@ -1816,15 +1826,19 @@ where
                 *(ctx_mut.offset(off as isize).cast::<u64>()) = ptr;
             }
         }
-        for &off in &sinst.gc_global_offs {
-            let slot = unsafe { ctx_mut.offset(off as isize).cast::<u64>() };
-            unsafe {
-                *slot = (*slot).wrapping_add(delta);
+        if delta != 0 {
+            for &off in &sinst.gc_global_offs {
+                let slot = unsafe { ctx_mut.offset(off as isize).cast::<u64>() };
+                unsafe {
+                    *slot = (*slot).wrapping_add(delta);
+                }
             }
         }
-        for (off, resolved) in func_patches {
-            unsafe {
-                *(ctx_mut.offset(off as isize).cast::<u64>()) = resolved;
+        if has_inst_func_patches {
+            for &(off, resolved) in &resolved_inst_funcs[inst_idx] {
+                unsafe {
+                    *(ctx_mut.offset(off as isize).cast::<u64>()) = resolved;
+                }
             }
         }
         if !inst.elem_buf.is_null() && !sinst.elem_bytes.is_empty() {
@@ -1834,13 +1848,18 @@ where
                     inst.elem_buf,
                     sinst.elem_bytes.len(),
                 );
-                for &off in &sinst.elem_gc_offs {
-                    let slot = inst.elem_buf.add(off as usize).cast::<u64>();
-                    *slot = (*slot).wrapping_add(delta);
+                if delta != 0 {
+                    for &off in &sinst.elem_gc_offs {
+                        let slot = inst.elem_buf.add(off as usize).cast::<u64>();
+                        *slot = (*slot).wrapping_add(delta);
+                    }
                 }
             }
         }
+        // All restored objects live in OLD_A; immutable roots hold no Young pointers.
+        inst.const_roots_may_have_young = false;
     }
+    resolved_inst_funcs.clear();
 
     // 4. Restore private and shared linear memories.
     let mem_limit = store.memory_limit_bytes;
@@ -1907,21 +1926,22 @@ where
     }
 
     // 5. Restore dynamic tables (resolve FuncRefs before mutably borrowing `store.tables`).
-    let mut resolved_table_funcs: Vec<Vec<(u32, u64)>> = Vec::with_capacity(snap.tables.len());
-    for stbl in &snap.tables {
-        let mut entries = Vec::with_capacity(stbl.func_entries.len());
-        for &(idx, target) in &stbl.func_entries {
-            entries.push((idx, resolve_func_ref(store, target)?));
+    let has_table_funcs = snap.tables.iter().any(|t| !t.func_entries.is_empty());
+    let resolved_table_funcs: Vec<Vec<(u32, u64)>> = if has_table_funcs {
+        let mut out = Vec::with_capacity(snap.tables.len());
+        for stbl in &snap.tables {
+            let mut entries = Vec::with_capacity(stbl.func_entries.len());
+            for &(idx, target) in &stbl.func_entries {
+                entries.push((idx, resolve_func_ref(store, target)?));
+            }
+            out.push(entries);
         }
-        resolved_table_funcs.push(entries);
-    }
+        out
+    } else {
+        Vec::new()
+    };
     let tbl_limit = store.table_elements_limit;
-    for ((tbl, stbl), func_entries) in store
-        .tables
-        .iter_mut()
-        .zip(snap.tables.iter())
-        .zip(resolved_table_funcs)
-    {
+    for (ti, (tbl, stbl)) in store.tables.iter_mut().zip(snap.tables.iter()).enumerate() {
         if tbl.desc.cur_len < stbl.cur_len {
             let delta_len = u64::from(stbl.cur_len - tbl.desc.cur_len);
             tbl.grow(0, delta_len, tbl_limit)
@@ -1931,53 +1951,65 @@ where
             let dst =
                 unsafe { std::slice::from_raw_parts_mut(tbl.desc.ptr, stbl.cur_len as usize) };
             dst.copy_from_slice(&stbl.traced_words);
-            for &idx in &stbl.traced_gc_indices {
-                dst[idx as usize] = dst[idx as usize].wrapping_add(delta);
+            if delta != 0 {
+                for &idx in &stbl.traced_gc_indices {
+                    dst[idx as usize] = dst[idx as usize].wrapping_add(delta);
+                }
             }
         } else {
             let dst =
                 unsafe { std::slice::from_raw_parts_mut(tbl.desc.ptr, stbl.cur_len as usize) };
             dst.fill(0);
-            for (idx, resolved) in func_entries {
-                dst[idx as usize] = resolved;
+            if has_table_funcs {
+                for &(idx, resolved) in &resolved_table_funcs[ti] {
+                    dst[idx as usize] = resolved;
+                }
             }
         }
     }
 
     // 6. Restore standalone globals.
-    let mut resolved_sg_funcs: Vec<Option<u64>> = Vec::with_capacity(snap.standalone_globals.len());
-    for sg in &snap.standalone_globals {
-        resolved_sg_funcs.push(match sg.func_target {
-            Some(target) => Some(resolve_func_ref(store, target)?),
-            None => None,
-        });
-    }
-    for ((g, sg), func_ptr) in store
-        .standalone_globals
-        .iter_mut()
-        .zip(snap.standalone_globals.iter())
-        .zip(resolved_sg_funcs)
-    {
-        let mut words = sg.words;
-        if sg.is_traced && sg.is_gc_ptr {
-            words[0] = words[0].wrapping_add(delta);
-        } else if let Some(fp) = func_ptr {
-            words[0] = fp;
+    if !snap.standalone_globals.is_empty() {
+        let mut resolved_sg_funcs: Vec<Option<u64>> =
+            Vec::with_capacity(snap.standalone_globals.len());
+        for sg in &snap.standalone_globals {
+            resolved_sg_funcs.push(match sg.func_target {
+                Some(target) => Some(resolve_func_ref(store, target)?),
+                None => None,
+            });
         }
-        *g.cell = words;
+        for ((g, sg), func_ptr) in store
+            .standalone_globals
+            .iter_mut()
+            .zip(snap.standalone_globals.iter())
+            .zip(resolved_sg_funcs)
+        {
+            let mut words = sg.words;
+            if sg.is_traced && sg.is_gc_ptr {
+                if delta != 0 {
+                    words[0] = words[0].wrapping_add(delta);
+                }
+            } else if let Some(fp) = func_ptr {
+                words[0] = fp;
+            }
+            *g.cell = words;
+        }
     }
 
     // 7. Restore WeakMap tables, WeakRefs, Ephemerons, and clear past caught exceptions.
     store.gc.weak_tables.clear();
-    store.gc.weak_tables.reserve(snap.weak_tables_offs.len());
-    for &off in &snap.weak_tables_offs {
-        store.gc.weak_tables.insert(new_old_base + off);
+    if !snap.weak_tables_offs.is_empty() {
+        store.gc.weak_tables.reserve(snap.weak_tables_offs.len());
+        for &off in &snap.weak_tables_offs {
+            store.gc.weak_tables.insert(new_old_base + off);
+        }
     }
 
-    store.gc.weak_refs = snap
+    store.gc.weak_refs.clear();
+    store
+        .gc
         .weak_refs
-        .iter()
-        .map(|w| WeakRefEntry {
+        .extend(snap.weak_refs.iter().map(|w| WeakRefEntry {
             owner: if w.live {
                 new_old_base + w.owner_off
             } else {
@@ -1990,15 +2022,15 @@ where
             },
             generation: w.generation,
             live: w.live,
-        })
-        .collect();
-    store.gc.weak_refs_free = snap.weak_refs_free.clone();
+        }));
+    store.gc.weak_refs_free.clone_from(&snap.weak_refs_free);
     store.gc.weak_retire_count = snap.weak_retire_count;
 
-    store.gc.ephemerons = snap
+    store.gc.ephemerons.clear();
+    store
+        .gc
         .ephemerons
-        .iter()
-        .map(|e| EphemeronEntry {
+        .extend(snap.ephemerons.iter().map(|e| EphemeronEntry {
             owner: if e.live {
                 new_old_base + e.owner_off
             } else {
@@ -2016,19 +2048,27 @@ where
             generation: e.generation,
             live: e.live,
             activated: false,
-        })
-        .collect();
-    store.gc.ephemerons_free = snap.ephemerons_free.clone();
-    store.gc.extern_arena = (0..snap.extern_arena_len)
-        .map(|_| ExternArenaSlot { data: None })
-        .collect();
+        }));
+    store.gc.ephemerons_free.clone_from(&snap.ephemerons_free);
+    store.gc.extern_arena.clear();
+    store
+        .gc
+        .extern_arena
+        .resize_with(snap.extern_arena_len as usize, || ExternArenaSlot {
+            data: None,
+        });
     for (idx, payload) in decoded_externs {
         store.gc.extern_arena[idx as usize].data = Some(payload);
     }
-    store.gc.extern_free = snap.extern_free.clone();
+    store.gc.extern_free.clone_from(&snap.extern_free);
     store.gc.exn_objects.clear();
     store.gc.exn_by_ptr.clear();
     store.state.exn_active_ptr = 0;
+    // Every restored reference points into OLD_A (zero Young Nursery references).
+    store.gc.host_roots_may_have_young = false;
+    store.gc.weak_refs_may_have_young = false;
+    store.gc.ephemerons_may_have_young = false;
+    store.gc.exn_objects_may_have_young = false;
 
     // 8. Reconstruct caller's `OwnedRooted<EqRef>` roots in destination Store.
     let mut out_roots = Vec::with_capacity(snap.extra_roots.len());

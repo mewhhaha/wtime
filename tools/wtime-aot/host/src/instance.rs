@@ -1219,7 +1219,8 @@ impl Instance {
             }
             global_ptrs.push((cell_ptr, gty));
         }
-        let mut traced_defined_global_offs = Vec::new();
+        let mut traced_mut_defined_global_offs = Vec::new();
+        let mut traced_const_defined_global_offs = Vec::new();
         for &(_gi, vt, mutable, off, is_traced) in &meta.defined_globals {
             let content = ValType::from_module_wasm(
                 &inner.engine.inner,
@@ -1236,7 +1237,11 @@ impl Instance {
             );
             let cell_ptr = if off >= 0 {
                 if is_traced {
-                    traced_defined_global_offs.push(off);
+                    if mutable {
+                        traced_mut_defined_global_offs.push(off);
+                    } else {
+                        traced_const_defined_global_offs.push(off);
+                    }
                 }
                 unsafe { ctx_ptr.offset(off as isize) }
             } else {
@@ -1304,7 +1309,9 @@ impl Instance {
             mem_handles,
             table_indices,
             tag_indices,
-            traced_defined_global_offs,
+            traced_mut_defined_global_offs,
+            traced_const_defined_global_offs,
+            const_roots_may_have_young: true,
             global_ptrs,
         });
 
