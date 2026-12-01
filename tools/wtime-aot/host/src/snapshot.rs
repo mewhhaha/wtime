@@ -222,7 +222,27 @@ impl StoreSnapshot {
     /// Encodes this snapshot into a self-contained, SHA-256 integrity-checked binary buffer
     /// suitable for persistence across process restarts or separate `Engine` instances.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.heap_bytes.len() + 4096);
+        let estimated_cap = self.heap_bytes.len()
+            + self.old_card_first_obj.len() * 2
+            + self.gc_ref_offsets.len() * 4
+            + self.func_ref_patches.len() * 13
+            + self
+                .instances
+                .iter()
+                .map(|i| {
+                    64 + i.local_canon_to_global.len() * 4
+                        + i.ctx_tail.len()
+                        + i.gc_global_offs.len() * 4
+                        + i.func_global_patches.len() * 13
+                        + i.elem_bytes.len()
+                        + i.elem_gc_offs.len() * 4
+                })
+                .sum::<usize>()
+            + (self.memories.iter().chain(&self.shared_memories))
+                .map(|m| 12 + m.nonzero_pages.len() * (8 + 4096))
+                .sum::<usize>()
+            + 4096;
+        let mut out = Vec::with_capacity(estimated_cap);
         out.extend_from_slice(SNAPSHOT_WIRE_MAGIC);
         write_u32(&mut out, SNAPSHOT_WIRE_VERSION);
         write_u32(&mut out, STORE_ABI_VERSION);
@@ -231,15 +251,8 @@ impl StoreSnapshot {
         write_u64(&mut out, self.source_old_base);
         write_bytes(&mut out, &self.heap_bytes);
 
-        write_u32(&mut out, self.old_card_first_obj.len() as u32);
-        for &v in &self.old_card_first_obj {
-            write_u16(&mut out, v);
-        }
-
-        write_u32(&mut out, self.gc_ref_offsets.len() as u32);
-        for &off in &self.gc_ref_offsets {
-            write_u32(&mut out, off);
-        }
+        write_u16_slice(&mut out, &self.old_card_first_obj);
+        write_u32_slice(&mut out, &self.gc_ref_offsets);
 
         write_u32(&mut out, self.func_ref_patches.len() as u32);
         for &(off, target) in &self.func_ref_patches {
@@ -250,16 +263,10 @@ impl StoreSnapshot {
         write_u32(&mut out, self.instances.len() as u32);
         for inst in &self.instances {
             out.extend_from_slice(&inst.module_fingerprint);
-            write_u32(&mut out, inst.local_canon_to_global.len() as u32);
-            for &cid in &inst.local_canon_to_global {
-                write_u32(&mut out, cid);
-            }
+            write_u32_slice(&mut out, &inst.local_canon_to_global);
             write_u32(&mut out, inst.ctx_len as u32);
             write_bytes(&mut out, &inst.ctx_tail);
-            write_u32(&mut out, inst.gc_global_offs.len() as u32);
-            for &off in &inst.gc_global_offs {
-                write_i32(&mut out, off);
-            }
+            write_i32_slice(&mut out, &inst.gc_global_offs);
             write_u32(&mut out, inst.func_global_patches.len() as u32);
             for &(off, target) in &inst.func_global_patches {
                 write_i32(&mut out, off);
@@ -267,10 +274,7 @@ impl StoreSnapshot {
             }
             write_u32(&mut out, inst.elem_buf_bytes as u32);
             write_bytes(&mut out, &inst.elem_bytes);
-            write_u32(&mut out, inst.elem_gc_offs.len() as u32);
-            for &off in &inst.elem_gc_offs {
-                write_u32(&mut out, off);
-            }
+            write_u32_slice(&mut out, &inst.elem_gc_offs);
         }
 
         write_memories(&mut out, &self.memories);
@@ -280,14 +284,8 @@ impl StoreSnapshot {
         for tbl in &self.tables {
             write_u32(&mut out, tbl.cur_len);
             out.push(u8::from(tbl.is_traced));
-            write_u32(&mut out, tbl.traced_words.len() as u32);
-            for &w in &tbl.traced_words {
-                write_u64(&mut out, w);
-            }
-            write_u32(&mut out, tbl.traced_gc_indices.len() as u32);
-            for &idx in &tbl.traced_gc_indices {
-                write_u32(&mut out, idx);
-            }
+            write_u64_slice(&mut out, &tbl.traced_words);
+            write_u32_slice(&mut out, &tbl.traced_gc_indices);
             write_u32(&mut out, tbl.func_entries.len() as u32);
             for &(idx, target) in &tbl.func_entries {
                 write_u32(&mut out, idx);
@@ -310,15 +308,8 @@ impl StoreSnapshot {
             }
         }
 
-        write_u32(&mut out, self.host_func_canon_types.len() as u32);
-        for &cid in &self.host_func_canon_types {
-            write_u32(&mut out, cid);
-        }
-
-        write_u32(&mut out, self.weak_tables_offs.len() as u32);
-        for &off in &self.weak_tables_offs {
-            write_u64(&mut out, off);
-        }
+        write_u32_slice(&mut out, &self.host_func_canon_types);
+        write_u64_slice(&mut out, &self.weak_tables_offs);
 
         write_u32(&mut out, self.weak_refs.len() as u32);
         for w in &self.weak_refs {
@@ -328,10 +319,7 @@ impl StoreSnapshot {
             out.push(u8::from(w.live));
         }
 
-        write_u32(&mut out, self.weak_refs_free.len() as u32);
-        for &idx in &self.weak_refs_free {
-            write_u32(&mut out, idx);
-        }
+        write_u32_slice(&mut out, &self.weak_refs_free);
         write_u64(&mut out, self.weak_retire_count);
 
         write_u32(&mut out, self.ephemerons.len() as u32);
@@ -343,16 +331,10 @@ impl StoreSnapshot {
             out.push(u8::from(e.live));
         }
 
-        write_u32(&mut out, self.ephemerons_free.len() as u32);
-        for &idx in &self.ephemerons_free {
-            write_u32(&mut out, idx);
-        }
+        write_u32_slice(&mut out, &self.ephemerons_free);
 
         write_u32(&mut out, self.extern_arena_len);
-        write_u32(&mut out, self.extern_free.len() as u32);
-        for &idx in &self.extern_free {
-            write_u32(&mut out, idx);
-        }
+        write_u32_slice(&mut out, &self.extern_free);
         write_u32(&mut out, self.extern_entries.len() as u32);
         for (idx, payload) in &self.extern_entries {
             write_u32(&mut out, *idx);
@@ -409,17 +391,8 @@ impl StoreSnapshot {
         let source_old_base = r.read_u64()?;
         let heap_bytes = r.read_bytes()?;
 
-        let card_len = r.read_count(2)?;
-        let mut old_card_first_obj = Vec::with_capacity(card_len);
-        for _ in 0..card_len {
-            old_card_first_obj.push(r.read_u16()?);
-        }
-
-        let gc_ref_len = r.read_count(4)?;
-        let mut gc_ref_offsets = Vec::with_capacity(gc_ref_len);
-        for _ in 0..gc_ref_len {
-            gc_ref_offsets.push(r.read_u32()?);
-        }
+        let old_card_first_obj = r.read_u16_vec()?;
+        let gc_ref_offsets = r.read_u32_vec()?;
 
         let func_patch_len = r.read_count(9)?;
         let mut func_ref_patches = Vec::with_capacity(func_patch_len);
@@ -434,18 +407,10 @@ impl StoreSnapshot {
         for _ in 0..inst_len {
             let mut module_fingerprint = [0u8; 32];
             module_fingerprint.copy_from_slice(r.read_exact(32)?);
-            let canon_len = r.read_count(4)?;
-            let mut local_canon_to_global = Vec::with_capacity(canon_len);
-            for _ in 0..canon_len {
-                local_canon_to_global.push(r.read_u32()?);
-            }
+            let local_canon_to_global = r.read_u32_vec()?;
             let ctx_len = r.read_u32()? as usize;
             let ctx_tail = r.read_bytes()?;
-            let gc_g_len = r.read_count(4)?;
-            let mut gc_global_offs = Vec::with_capacity(gc_g_len);
-            for _ in 0..gc_g_len {
-                gc_global_offs.push(r.read_i32()?);
-            }
+            let gc_global_offs = r.read_i32_vec()?;
             let fg_len = r.read_count(9)?;
             let mut func_global_patches = Vec::with_capacity(fg_len);
             for _ in 0..fg_len {
@@ -455,11 +420,7 @@ impl StoreSnapshot {
             }
             let elem_buf_bytes = r.read_u32()? as usize;
             let elem_bytes = r.read_bytes()?;
-            let eg_len = r.read_count(4)?;
-            let mut elem_gc_offs = Vec::with_capacity(eg_len);
-            for _ in 0..eg_len {
-                elem_gc_offs.push(r.read_u32()?);
-            }
+            let elem_gc_offs = r.read_u32_vec()?;
             instances.push(SnapshotInstance {
                 module_fingerprint,
                 local_canon_to_global,
@@ -481,16 +442,8 @@ impl StoreSnapshot {
         for _ in 0..tbl_len {
             let cur_len = r.read_u32()?;
             let is_traced = r.read_bool()?;
-            let tw_len = r.read_count(8)?;
-            let mut traced_words = Vec::with_capacity(tw_len);
-            for _ in 0..tw_len {
-                traced_words.push(r.read_u64()?);
-            }
-            let ti_len = r.read_count(4)?;
-            let mut traced_gc_indices = Vec::with_capacity(ti_len);
-            for _ in 0..ti_len {
-                traced_gc_indices.push(r.read_u32()?);
-            }
+            let traced_words = r.read_u64_vec()?;
+            let traced_gc_indices = r.read_u32_vec()?;
             let fe_len = r.read_count(9)?;
             let mut func_entries = Vec::with_capacity(fe_len);
             for _ in 0..fe_len {
@@ -531,17 +484,8 @@ impl StoreSnapshot {
             });
         }
 
-        let hf_len = r.read_count(4)?;
-        let mut host_func_canon_types = Vec::with_capacity(hf_len);
-        for _ in 0..hf_len {
-            host_func_canon_types.push(r.read_u32()?);
-        }
-
-        let wt_len = r.read_count(8)?;
-        let mut weak_tables_offs = Vec::with_capacity(wt_len);
-        for _ in 0..wt_len {
-            weak_tables_offs.push(r.read_u64()?);
-        }
+        let host_func_canon_types = r.read_u32_vec()?;
+        let weak_tables_offs = r.read_u64_vec()?;
 
         let wr_len = r.read_count(21)?;
         let mut weak_refs = Vec::with_capacity(wr_len);
@@ -558,11 +502,7 @@ impl StoreSnapshot {
             });
         }
 
-        let wrf_len = r.read_count(4)?;
-        let mut weak_refs_free = Vec::with_capacity(wrf_len);
-        for _ in 0..wrf_len {
-            weak_refs_free.push(r.read_u32()?);
-        }
+        let weak_refs_free = r.read_u32_vec()?;
         let weak_retire_count = r.read_u64()?;
 
         let eph_len = r.read_count(30)?;
@@ -582,18 +522,10 @@ impl StoreSnapshot {
             });
         }
 
-        let ephf_len = r.read_count(4)?;
-        let mut ephemerons_free = Vec::with_capacity(ephf_len);
-        for _ in 0..ephf_len {
-            ephemerons_free.push(r.read_u32()?);
-        }
+        let ephemerons_free = r.read_u32_vec()?;
 
         let extern_arena_len = r.read_u32()?;
-        let extf_len = r.read_count(4)?;
-        let mut extern_free = Vec::with_capacity(extf_len);
-        for _ in 0..extf_len {
-            extern_free.push(r.read_u32()?);
-        }
+        let extern_free = r.read_u32_vec()?;
         let exte_len = r.read_count(8)?;
         let mut extern_entries = Vec::with_capacity(exte_len);
         for _ in 0..exte_len {
@@ -643,13 +575,28 @@ impl StoreSnapshot {
     /// or deserialization so warm `restore_snapshot` calls skip redundant O(N) scans.
     fn validate_internal_invariants(&self) -> Result<()> {
         let live_bytes = self.heap_bytes.len();
-        for &off in &self.gc_ref_offsets {
-            if (off as usize).saturating_add(8) > live_bytes {
+        if let Some(max_off) = live_bytes.checked_sub(8) {
+            if self
+                .gc_ref_offsets
+                .iter()
+                .any(|&off| (off as usize) > max_off)
+            {
                 return Err(Error::msg("StoreSnapshot gc_ref_offset out of bounds"));
             }
-        }
-        for &(off, _) in &self.func_ref_patches {
-            if (off as usize).saturating_add(8) > live_bytes {
+            if self
+                .func_ref_patches
+                .iter()
+                .any(|&(off, _)| (off as usize) > max_off)
+            {
+                return Err(Error::msg(
+                    "StoreSnapshot func_ref_patch offset out of bounds",
+                ));
+            }
+        } else {
+            if !self.gc_ref_offsets.is_empty() {
+                return Err(Error::msg("StoreSnapshot gc_ref_offset out of bounds"));
+            }
+            if !self.func_ref_patches.is_empty() {
                 return Err(Error::msg(
                     "StoreSnapshot func_ref_patch offset out of bounds",
                 ));
@@ -741,10 +688,6 @@ impl StoreSnapshot {
 }
 
 #[inline]
-fn write_u16(out: &mut Vec<u8>, v: u16) {
-    out.extend_from_slice(&v.to_le_bytes());
-}
-#[inline]
 fn write_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -755,6 +698,66 @@ fn write_i32(out: &mut Vec<u8>, v: i32) {
 #[inline]
 fn write_u64(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&v.to_le_bytes());
+}
+#[inline]
+fn write_u16_slice(out: &mut Vec<u8>, slice: &[u16]) {
+    write_u32(out, slice.len() as u32);
+    #[cfg(target_endian = "little")]
+    if !slice.is_empty() {
+        let byte_len = std::mem::size_of_val(slice);
+        // SAFETY: `u16` has no padding bytes; little-endian in-memory layout matches wire format.
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+#[inline]
+fn write_u32_slice(out: &mut Vec<u8>, slice: &[u32]) {
+    write_u32(out, slice.len() as u32);
+    #[cfg(target_endian = "little")]
+    if !slice.is_empty() {
+        let byte_len = std::mem::size_of_val(slice);
+        // SAFETY: `u32` has no padding bytes; little-endian in-memory layout matches wire format.
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+#[inline]
+fn write_i32_slice(out: &mut Vec<u8>, slice: &[i32]) {
+    write_u32(out, slice.len() as u32);
+    #[cfg(target_endian = "little")]
+    if !slice.is_empty() {
+        let byte_len = std::mem::size_of_val(slice);
+        // SAFETY: `i32` has no padding bytes; little-endian in-memory layout matches wire format.
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+#[inline]
+fn write_u64_slice(out: &mut Vec<u8>, slice: &[u64]) {
+    write_u32(out, slice.len() as u32);
+    #[cfg(target_endian = "little")]
+    if !slice.is_empty() {
+        let byte_len = std::mem::size_of_val(slice);
+        // SAFETY: `u64` has no padding bytes; little-endian in-memory layout matches wire format.
+        let bytes = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+        out.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for &v in slice {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
 }
 #[inline]
 fn write_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -839,10 +842,6 @@ impl<'a> SnapReader<'a> {
             ))),
         }
     }
-    fn read_u16(&mut self) -> Result<u16> {
-        let b = self.read_exact(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
-    }
     fn read_u32(&mut self) -> Result<u32> {
         let b = self.read_exact(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
@@ -870,6 +869,84 @@ impl<'a> SnapReader<'a> {
     fn read_bytes(&mut self) -> Result<Vec<u8>> {
         let n = self.read_count(1)?;
         Ok(self.read_exact(n)?.to_vec())
+    }
+    fn read_u16_vec(&mut self) -> Result<Vec<u16>> {
+        let n = self.read_count(2)?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = self.read_exact(n * 2)?;
+        let mut out = Vec::<u16>::with_capacity(n);
+        #[cfg(target_endian = "little")]
+        unsafe {
+            // SAFETY: `raw.len() == n * 2` and `out` has capacity `n` of POD `u16`.
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
+            out.set_len(n);
+        }
+        #[cfg(not(target_endian = "little"))]
+        for chunk in raw.chunks_exact(2) {
+            out.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(out)
+    }
+    fn read_u32_vec(&mut self) -> Result<Vec<u32>> {
+        let n = self.read_count(4)?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = self.read_exact(n * 4)?;
+        let mut out = Vec::<u32>::with_capacity(n);
+        #[cfg(target_endian = "little")]
+        unsafe {
+            // SAFETY: `raw.len() == n * 4` and `out` has capacity `n` of POD `u32`.
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
+            out.set_len(n);
+        }
+        #[cfg(not(target_endian = "little"))]
+        for chunk in raw.chunks_exact(4) {
+            out.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
+    fn read_i32_vec(&mut self) -> Result<Vec<i32>> {
+        let n = self.read_count(4)?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = self.read_exact(n * 4)?;
+        let mut out = Vec::<i32>::with_capacity(n);
+        #[cfg(target_endian = "little")]
+        unsafe {
+            // SAFETY: `raw.len() == n * 4` and `out` has capacity `n` of POD `i32`.
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
+            out.set_len(n);
+        }
+        #[cfg(not(target_endian = "little"))]
+        for chunk in raw.chunks_exact(4) {
+            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
+    fn read_u64_vec(&mut self) -> Result<Vec<u64>> {
+        let n = self.read_count(8)?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = self.read_exact(n * 8)?;
+        let mut out = Vec::<u64>::with_capacity(n);
+        #[cfg(target_endian = "little")]
+        unsafe {
+            // SAFETY: `raw.len() == n * 8` and `out` has capacity `n` of POD `u64`.
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), out.as_mut_ptr().cast::<u8>(), raw.len());
+            out.set_len(n);
+        }
+        #[cfg(not(target_endian = "little"))]
+        for chunk in raw.chunks_exact(8) {
+            out.push(u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        Ok(out)
     }
     fn read_func_target(&mut self) -> Result<FuncRefTarget> {
         match self.read_u8()? {
@@ -1681,11 +1758,40 @@ where
             }
         }
         // Remap all `StoreFuncRef` pointers inside GC structs/arrays.
-        for &(off, target) in &snap.func_ref_patches {
-            let resolved = resolve_func_ref(store, target)?;
-            let slot = (new_old_base + u64::from(off)) as *mut u64;
-            unsafe {
-                *slot = resolved;
+        if !snap.func_ref_patches.is_empty() {
+            let def_tables: Vec<(*const StoreFuncRef, usize)> = store
+                .instances
+                .iter()
+                .map(|inst| (inst._def_func_refs.as_ptr(), inst._def_func_refs.len()))
+                .collect();
+            let host_ptrs: Vec<u64> = store
+                .host_funcs
+                .iter()
+                .map(|hf| hf.func_ref.as_ref() as *const StoreFuncRef as u64)
+                .collect();
+            for &(off, target) in &snap.func_ref_patches {
+                let resolved = match target {
+                    FuncRefTarget::Defined { inst_idx, def_idx } => {
+                        let &(base, len) = def_tables.get(inst_idx as usize).ok_or_else(|| {
+                            Error::msg("StoreSnapshot instance index out of bounds")
+                        })?;
+                        if (def_idx as usize) >= len {
+                            return Err(Error::msg(
+                                "StoreSnapshot defined function index out of bounds",
+                            ));
+                        }
+                        unsafe { base.add(def_idx as usize) as u64 }
+                    }
+                    FuncRefTarget::Host(hf_idx) => {
+                        *host_ptrs.get(hf_idx as usize).ok_or_else(|| {
+                            Error::msg("StoreSnapshot host function index out of bounds")
+                        })?
+                    }
+                };
+                let slot = (new_old_base + u64::from(off)) as *mut u64;
+                unsafe {
+                    *slot = resolved;
+                }
             }
         }
         // Cross-Engine / different load-order restore: rewrite GC object header canonical type IDs.

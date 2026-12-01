@@ -446,6 +446,8 @@ impl GcHeap {
         }
         let len = if self.old_active_is_b {
             self.old_a_card_commit
+        } else if self.old_alloc_ptr == self.old_base(false) {
+            return;
         } else {
             let used = (self.old_alloc_ptr as usize).saturating_sub(self.old_space_start(false));
             let dirty_cards = (used + CARD_BYTES - 1) >> CARD_SHIFT;
@@ -591,11 +593,26 @@ impl GcHeap {
         }
     }
 
-    /// Releases physical pages of the inactive Old Space (and its card table) back to the OS,
-    /// plus releases dirty physical pages of the Young Nursery if the Nursery is currently empty.
+    /// Releases physical pages of the inactive Old Space (and its card table), the unused
+    /// committed tail of the active Old Space above `old_alloc_ptr`, and dirty physical pages
+    /// of the Young Nursery (when empty) back to the OS.
     pub(crate) fn reclaim_inactive_space(&mut self, nursery_is_empty: bool) {
         let inactive_is_b = !self.old_active_is_b;
         self.shrink_old_space(inactive_is_b, 0);
+        let active_is_b = self.old_active_is_b;
+        let active_start = self.old_space_start(active_is_b);
+        let active_commit = *self.old_commit_mut(active_is_b);
+        let used_aligned =
+            ((self.old_alloc_ptr as usize).saturating_sub(active_start) + 4095) & !4095;
+        if active_commit > used_aligned {
+            unsafe {
+                let _ = libc::madvise(
+                    (active_start + used_aligned) as *mut libc::c_void,
+                    active_commit - used_aligned,
+                    libc::MADV_DONTNEED,
+                );
+            }
+        }
         if nursery_is_empty {
             self.shrink_nursery(self.nursery_init_cap);
             self.nursery_cap = self.nursery_init_cap;
