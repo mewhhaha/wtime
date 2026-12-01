@@ -1,6 +1,7 @@
 //! Fixed-width SIMD instruction emission, including outlining stack effects.
 
-use super::{CEmitter, Res};
+use super::{CEmitter, Module, MultiRets, Res, emit_c_insn};
+use std::collections::BTreeMap;
 use wtime_types::ValType;
 use wtime_validate::{Immediate, Instruction};
 
@@ -251,4 +252,150 @@ fn emit_memory(e: &mut CEmitter, ml: &str, insn: &Instruction) -> Res<()> {
         _ => format!("(wt_v128){raw}"),
     };
     e.push(ValType::V128, &result)
+}
+
+// Recognizes two to four v128 loads with consecutive addresses. The matching
+// region contains only local reads and writes, wrapping i32 adds, and the loads.
+// Keep a small symbolic view of the addresses so intermediate local assignments
+// and commuted additions do not prevent pairing.
+#[derive(Clone, Default)]
+struct SimdLoadAddress {
+    locals: Vec<u32>,
+    delta: u32,
+}
+
+pub(super) fn match_load_run(code: &[Instruction], pc: usize, locals: &[ValType]) -> Option<usize> {
+    if code.get(pc)?.opcode != 0x20 {
+        return None;
+    }
+    let mut stack = Vec::<SimdLoadAddress>::new();
+    let mut definitions = BTreeMap::<u32, SimdLoadAddress>::new();
+    let mut first: Option<SimdLoadAddress> = None;
+    let (mut count, mut end) = (0, pc);
+    let mut cur = pc;
+    while let Some(insn) = code.get(cur).filter(|_| cur - pc < 64) {
+        match (insn.opcode, &insn.immediate) {
+            (0x20, Immediate::Index(local))
+                if locals.get(*local as usize) == Some(&ValType::I32) =>
+            {
+                let address = definitions
+                    .get(local)
+                    .cloned()
+                    .unwrap_or_else(|| SimdLoadAddress {
+                        locals: vec![*local],
+                        delta: 0,
+                    });
+                stack.push(address);
+            }
+            (0x41, Immediate::I32(value)) => {
+                stack.push(SimdLoadAddress {
+                    delta: *value as u32,
+                    ..Default::default()
+                });
+            }
+            (0x6a, _) if stack.len() >= 2 => {
+                let right = stack.pop().unwrap();
+                let left = stack.last_mut().unwrap();
+                if left.locals.len() + right.locals.len() > 8 {
+                    break;
+                }
+                left.locals.extend(right.locals);
+                left.locals.sort_unstable();
+                left.delta = left.delta.wrapping_add(right.delta);
+            }
+            (0x21, Immediate::Index(local))
+                if !stack.is_empty() && locals.get(*local as usize) == Some(&ValType::I32) =>
+            {
+                definitions.insert(*local, stack.pop().unwrap());
+            }
+            (
+                0xfd00,
+                Immediate::MemArg {
+                    memory: 0,
+                    offset: 0,
+                    ..
+                },
+            ) if stack.len() == 1 => {
+                let Some(Instruction {
+                    opcode: 0x21,
+                    immediate: Immediate::Index(dst),
+                    ..
+                }) = code.get(cur + 1)
+                else {
+                    break;
+                };
+                if locals.get(*dst as usize) != Some(&ValType::V128) {
+                    break;
+                }
+                let address = stack.pop().unwrap();
+                if let Some(first) = &first {
+                    if first.locals != address.locals
+                        || address.delta.wrapping_sub(first.delta) != 16 * count as u32
+                    {
+                        break;
+                    }
+                } else {
+                    first = Some(address);
+                }
+                count += 1;
+                cur += 1;
+                end = cur + 1;
+                if count == 4 {
+                    break;
+                }
+            }
+            _ => break,
+        }
+        cur += 1;
+    }
+    (count >= 2).then_some(end)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_load_run(
+    module: &Module,
+    multi: &MultiRets,
+    locals: &[ValType],
+    ml: &str,
+    e: &mut CEmitter,
+    code: &[Instruction],
+    mut pc: usize,
+    end: usize,
+    loop_written_globals: &BTreeMap<usize, Vec<u32>>,
+) -> Res<()> {
+    e.line("{");
+    // Every load result goes into a v128 local. The integer address
+    // prelude can move before the loads without reading the destinations.
+    let mut dests = Vec::new();
+    while pc < end {
+        let insn = &code[pc];
+        if insn.opcode == 0xfd00 {
+            let (addr, _) = e.pop()?;
+            if dests.is_empty() {
+                e.line(&format!("uint64_t wt_sa = (uint32_t)({addr});"));
+            }
+            let Immediate::Index(dst) = code[pc + 1].immediate else {
+                unreachable!()
+            };
+            dests.push(dst);
+            pc += 2;
+        } else {
+            emit_c_insn(module, multi, locals, ml, e, pc, insn, loop_written_globals)?;
+            pc += 1;
+        }
+    }
+    e.materialize(|d| d.locals.iter().any(|local| dests.contains(local)), None)?;
+    let bytes = 16 * dests.len();
+    let go = e.trap_oob_goto();
+    e.line(&format!(
+        "if (WT_UNLIKELY((uint64_t)wt_sa + {bytes}u > (uint64_t)({ml}))) {go}"
+    ));
+    e.line(&format!("WT_SPEC_CLAMP_MEM(wt_sa, {bytes}u, {ml});"));
+    e.line(&format!("wt_v128 wt_sv[{}];", dests.len()));
+    e.line(&format!("memcpy(wt_sv, mb + wt_sa, {bytes}u);"));
+    for (n, dst) in dests.iter().enumerate() {
+        e.line(&format!("l{dst} = wt_sv[{n}];"));
+    }
+    e.line("}");
+    Ok(())
 }

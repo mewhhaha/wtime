@@ -1803,7 +1803,41 @@ fn emit_c_function(
     let mut pc = 0usize;
     let mut cstore_id = 0usize;
     let mut coalesced_ops = 0usize;
+    // With at least one full Wasm page below 4 GiB, a run whose i32
+    // address would wrap already traps on its first load. This lets the
+    // C emitter use one nonwrapping memory check for the entire run.
+    let coalesce_simd_loads = usize::BITS >= 64
+        && (1..=u32::MAX as usize).contains(&module.cap32)
+        && code
+            .iter()
+            .filter(|insn| insn.opcode == 0xfd00)
+            .take(2)
+            .count()
+            == 2;
     while pc < code.len() {
+        if coalesce_simd_loads
+            && e.frames.last().is_some_and(|f| !f.unreachable)
+            && let Some(end) = simd::match_load_run(code, pc, &locals)
+        {
+            simd::emit_load_run(
+                module,
+                multi,
+                &locals,
+                &ml_expr,
+                &mut e,
+                code,
+                pc,
+                end,
+                &loop_written_globals,
+            )?;
+            pc = end;
+            if e.over {
+                return Err(format!(
+                    "the generated source exceeds {MAX_SOURCE_BYTES} bytes"
+                ));
+            }
+            continue;
+        }
         if e.frames.last().is_some_and(|f| !f.unreachable)
             && let Some((next_pc, ops)) =
                 try_emit_coalesced_mem_run(&mut e, code, pc, &locals, &ml_expr, &mut cstore_id)?
@@ -7644,7 +7678,11 @@ mod tests {
         // f11: recurse (t1: depth -> depth, tests real calling-thread stack exhaustion trap)
         // f12: big_frame (t0: 20,000 i64 locals = 160 KiB frame, tests pre-prologue stub on 128 KiB pthread)
         // f13: byte_signs (t1: address -> i8x16.bitmask)
-        wasm.extend(section(3, &[14, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 0, 1]));
+        // f14: byte_pair_signs (t1: address -> consecutive i8x16.bitmask words)
+        wasm.extend(section(
+            3,
+            &[15, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 0, 1, 1],
+        ));
         // Table 0: funcref min=8 max=8
         wasm.extend(section(4, &[1, 0x70, 0x01, 8, 8]));
         // Memory 0: 1 fixed page (65536 bytes)
@@ -7664,6 +7702,7 @@ mod tests {
             ("recurse", 11),
             ("big_frame", 12),
             ("byte_signs", 13),
+            ("byte_pair_signs", 14),
         ];
         let mut exp = vec![exports.len() as u8];
         for (name, idx) in exports {
@@ -7813,6 +7852,16 @@ mod tests {
             0x0b,
         ];
 
+        let f14 = vec![
+            2, 1, 0x7f, 2, 0x7b, // i32 address temp, two v128 loads
+            0x20, 0, 0xfd, 0, 0, 0, 0x21, 2, // l2 = v128.load(arg)
+            0x20, 0, 0x41, 16, 0x6a, 0x21, 1, // l1 = arg + 16
+            0x20, 1, 0xfd, 0, 0, 0, 0x21, 3, // l3 = v128.load(l1)
+            0x20, 2, 0xfd, 0x64, // i8x16.bitmask(l2)
+            0x20, 3, 0xfd, 0x64, 0x41, 16, 0x74, // i8x16.bitmask(l3) << 16
+            0x72, 0x0b, // bitwise or, end
+        ];
+
         let bodies = [
             f0,
             f1,
@@ -7828,6 +7877,7 @@ mod tests {
             f11,
             f12,
             f13,
+            f14,
         ];
         let mut code = vec![bodies.len() as u8];
         for b in &bodies {
@@ -7925,6 +7975,16 @@ mod tests {
             src_dir.join("f10_st.h").is_file(),
             "expected f10 to be outlined"
         );
+
+        if usize::BITS >= 64 {
+            let generated = generate_c_sources(&wasm, COpt::Auto, false, false, None).unwrap();
+            assert!(
+                generated
+                    .shards
+                    .iter()
+                    .any(|(_, source, _, _)| { source.contains("WT_SPEC_CLAMP_MEM(wt_sa, 32u,") })
+            );
+        }
 
         // Compile to shared library and execute via a tiny C test driver.
         build_c_blot_cdylib(
@@ -8061,6 +8121,21 @@ int main(int argc, char **argv) {
                     signs, (unsigned long long)res, tr);
             return 17;
         }
+    }
+
+    // Two v128 loads can share one guard, including unaligned and last-byte accesses.
+    for (unsigned lane = 0; lane < 32; ++lane) {
+        uint8_t value = (uint8_t)((((0xd625e184u >> lane) & 1) << 7) | (lane * 3u));
+        mp[2049 + lane] = value;
+        mp[ml - 32 + lane] = value;
+    }
+    if (call_i32(blot_call, h, "byte_pair_signs", 2049, &res, &tr) != 0 || res != 0xd625e184u ||
+        call_i32(blot_call, h, "byte_pair_signs", ml - 32, &res, &tr) != 0 || res != 0xd625e184u ||
+        call_i32(blot_call, h, "byte_pair_signs", ml - 31, &res, &tr) != 1 || tr != 2 ||
+        call_i32(blot_call, h, "byte_pair_signs", 0xfffffff0u, &res, &tr) != 1 || tr != 2) {
+        fprintf(stderr, "byte_pair_signs failed: res=0x%llx tr=%u\n",
+                (unsigned long long)res, tr);
+        return 23;
     }
 
     // 6. call_indirect static table (slot 3 -> f7 -> (10+3)+(10*3) = 43; slot 7 -> trap 4)
