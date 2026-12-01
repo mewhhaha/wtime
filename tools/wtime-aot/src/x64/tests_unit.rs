@@ -12427,3 +12427,289 @@ fn x64_dominated_gc_guards_and_dynamic_array_scratch() {
         assert_eq!(dominated_guards, 1);
     }
 }
+
+fn spill_test_alloc(wasm: &[u8], func: usize) -> (IrFunc, super::regalloc::AllocResult) {
+    use super::regalloc::{AllocConfig, allocate_with_config};
+    use super::verify::verify_alloc_with_config;
+
+    let val =
+        wtime_validate::validate(wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let ir = lower_wasm_to_ir_unopt(val.decoded(), &module, func).unwrap();
+    let cfg = AllocConfig {
+        allow_r12: true,
+        ..AllocConfig::default()
+    }
+    .for_function(&ir);
+    let alloc = allocate_with_config(&ir, cfg, None).unwrap();
+    verify_alloc_with_config(&ir, &alloc, cfg).unwrap();
+    (ir, alloc)
+}
+
+fn spill_test_run(wasm: &[u8], calls: &[(u64, u64)], gc_heap: u64) -> usize {
+    let opts = X64CompileOptions {
+        opt: false,
+        verify: true,
+        gc_initial_heap_bytes: gc_heap,
+        ..X64CompileOptions::default()
+    };
+    let image = compile_wasm_to_x64_so(wasm, &opts).unwrap();
+    // The second ELF64 program header describes the executable .text segment.
+    let read_u64 = |off| u64::from_le_bytes(image[off..off + 8].try_into().unwrap()) as usize;
+    let text_len = read_u64(read_u64(32) + 56 + 32);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = super::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let root = crate::build::create_fresh_test_root("wtime-aot-x64-spill-color");
+        let so_path = root.0.join("spill.so");
+        std::fs::write(&so_path, &image).unwrap();
+        let mut child = Command::new(driver)
+            .arg(so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut expected = String::from("NEW_OK\n");
+        for &(arg, result) in calls {
+            use std::fmt::Write as _;
+            writeln!(input, "call run {arg:x}").unwrap();
+            writeln!(expected, "CALL 0 {result:016x} 0 0").unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = calls;
+    text_len
+}
+
+fn spill_test_define(body: &mut Vec<u8>, locals: std::ops::Range<u8>) {
+    for local in locals {
+        body.extend_from_slice(&[0x20, 0, 0x42]); // local.get 0; i64.const
+        leb_i64(body, i64::from(local));
+        body.extend_from_slice(&[0x85, 0x21, local]); // i64.xor; local.set
+    }
+}
+
+fn spill_test_sum(body: &mut Vec<u8>, locals: std::ops::Range<u8>) {
+    for local in locals {
+        body.extend_from_slice(&[0x20, local, 0x7c]); // local.get; i64.add
+    }
+}
+
+fn spill_test_wasm(body: &[u8], n_locals: u32) -> Vec<u8> {
+    wasm_module(&[
+        type_sec(&[(&[], &[]), (&[0x7e], &[0x7e])]),
+        func_sec(&[0, 1]),
+        export_sec(&[("run", 0, 1)]),
+        code_sec(&[enc_body(&[], &[]), enc_body(&[(n_locals, 0x7e)], body)]),
+    ])
+}
+
+#[test]
+fn x64_spill_coloring_reuses_holes() {
+    let mut body = Vec::new();
+    spill_test_define(&mut body, 1..25);
+    body.extend_from_slice(&[0x20, 0, 0xa7, 0x04, 0x7e]); // if (i32.wrap_i64 x) -> i64
+    body.extend_from_slice(&[0x10, 0, 0x42, 0]); // call barrier; i64.const 0
+    spill_test_sum(&mut body, 1..25);
+    body.push(0x05); // else
+    spill_test_define(&mut body, 25..49);
+    body.extend_from_slice(&[0x10, 0, 0x42, 0]); // call barrier; i64.const 0
+    spill_test_sum(&mut body, 25..49);
+    body.push(0x0b);
+
+    let wasm = spill_test_wasm(&body, 48);
+    let (_, alloc) = spill_test_alloc(&wasm, 1);
+    let calls = [0u64, 1, 0xdead_beef_0123_4567].map(|arg| {
+        let locals = if arg as u32 == 0 { 25..49 } else { 1..25 };
+        (arg, locals.fold(0u64, |sum, i| sum.wrapping_add(arg ^ i)))
+    });
+    let text_len = spill_test_run(&wasm, &calls, 0);
+    eprintln!(
+        "spill holes: frame={} B, .text={text_len} B",
+        alloc.frame_size
+    );
+    // With eager hull-based allocation the two branches needed a 336-byte frame.
+    assert!(alloc.frame_size <= 208, "frame={}", alloc.frame_size);
+    assert!(text_len < 5684, ".text={text_len}");
+}
+
+#[test]
+fn x64_spill_packing_prioritizes_hot_colors() {
+    let mut body = Vec::new();
+    spill_test_define(&mut body, 1..33);
+    body.extend_from_slice(&[0x10, 0, 0x42, 0]); // call barrier; i64.const 0
+    for _ in 0..10 {
+        spill_test_sum(&mut body, 25..33);
+    }
+    spill_test_sum(&mut body, 1..25);
+    let wasm = spill_test_wasm(&body, 32);
+    let (ir, alloc) = spill_test_alloc(&wasm, 1);
+    assert_eq!(alloc.outgoing_arg_bytes, 0);
+
+    let offsets: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter(|inst| {
+            matches!(
+                inst.op,
+                Op::I64Bin(IntBinOp::Xor, ..) | Op::I64BinImm(IntBinOp::Xor, ..)
+            )
+        })
+        .map(|inst| alloc.locs[inst.res.unwrap().0 as usize])
+        .collect();
+    assert_eq!(offsets.len(), 32);
+    let spill_offset = |loc: &Loc| {
+        if let Loc::Spill(off) = *loc {
+            Some(off)
+        } else {
+            None
+        }
+    };
+    let hot_max = offsets[24..].iter().filter_map(spill_offset).max().unwrap();
+    let cold_min = offsets[..24].iter().filter_map(spill_offset).min().unwrap();
+    assert!(hot_max <= 120 && hot_max < cold_min);
+    assert!(
+        offsets[..24]
+            .iter()
+            .filter_map(spill_offset)
+            .any(|off| off > 120)
+    );
+    let calls = [0u64, 1, 0xfedc_ba98_7654_3210].map(|arg| {
+        let cold = (1..25).fold(0u64, |sum, i| sum.wrapping_add(arg ^ i));
+        let hot = (25..33).fold(0u64, |sum, i| sum.wrapping_add(arg ^ i));
+        (arg, cold.wrapping_add(hot.wrapping_mul(10)))
+    });
+    let text_len = spill_test_run(&wasm, &calls, 0);
+    eprintln!(
+        "hot spill packing: frame={} B, .text={text_len} B",
+        alloc.frame_size
+    );
+    // Eager spill placement emitted 5,628 bytes on this fixture with the same frame.
+    assert!(text_len < 5628, ".text={text_len}");
+}
+
+#[test]
+fn x64_spill_coloring_reuses_precise_gc_roots() {
+    // Type 0: a mutable i64 box. Type 1: a mutable i32 array for heap churn.
+    // Functions 0 and 1 are an allocation-heavy callee and the exported caller.
+    let types = [
+        4, 0x5f, 1, 0x7e, 1, 0x5e, 0x7f, 1, 0x60, 0, 0, 0x60, 1, 0x7e, 1, 0x7e,
+    ];
+    let mut churn = Vec::new();
+    for len in [1024; 48].into_iter().chain([70_000]) {
+        churn.push(0x41); // i32.const len
+        leb_i32(&mut churn, len);
+        churn.extend_from_slice(&[0xfb, 0x07, 1, 0x1a]); // array.new_default 1; drop
+    }
+
+    let mut body = Vec::new();
+    let hash_local = 37;
+    for (phase, locals) in [(0, 1..13), (1, 13..25), (2, 25..37)] {
+        for local in locals.clone() {
+            body.extend_from_slice(&[0x20, 0, 0x42]); // local.get arg; i64.const local
+            leb_i64(&mut body, i64::from(local));
+            body.push(0x85); // i64.xor
+            if phase != 0 {
+                body.extend_from_slice(&[0xfb, 0x00, 0]); // struct.new 0
+            }
+            if phase == 2 {
+                body.extend_from_slice(&[0xfb, 0x1b]); // extern.convert_any
+            }
+            body.extend_from_slice(&[0x21, local]); // local.set
+        }
+        body.extend_from_slice(&[0x10, 0]); // call churn with all 12 values live
+        for local in locals {
+            // Multiply the running hash so swapping any two roots changes the result.
+            body.extend_from_slice(&[0x20, hash_local, 0x42, 31, 0x7e, 0x20, local]);
+            if phase == 2 {
+                body.extend_from_slice(&[0xfb, 0x1a]); // any.convert_extern
+            }
+            if phase != 0 {
+                body.extend_from_slice(&[0xfb, 0x16, 0, 0xfb, 0x02, 0, 0]); // cast; struct.get
+            }
+            body.extend_from_slice(&[0x7c, 0x21, hash_local]); // i64.add; local.set
+        }
+    }
+    body.extend_from_slice(&[0x20, hash_local]);
+    let wasm = wasm_module(&[
+        section(1, &types),
+        func_sec(&[2, 3]),
+        export_sec(&[("run", 0, 1)]),
+        code_sec(&[
+            enc_body(&[], &churn),
+            enc_body(&[(12, 0x7e), (12, 0x6e), (12, 0x6f), (1, 0x7e)], &body),
+        ]),
+    ]);
+
+    let (ir, alloc) = spill_test_alloc(&wasm, 1);
+    let at_call: Vec<_> = alloc
+        .safepoints
+        .iter()
+        .filter(|sp| {
+            matches!(
+                ir.blocks[sp.block_id as usize].insts[sp.inst_idx as usize].op,
+                Op::Call { func: 0, .. }
+            )
+        })
+        .collect();
+    let [scalar, gc, ext] = at_call.as_slice() else {
+        panic!("expected three calls to churn");
+    };
+    assert!(scalar.gc_slots.is_empty() && scalar.ext_slots.is_empty());
+    assert_eq!(gc.gc_slots.len(), 12);
+    assert_eq!(ext.ext_slots.len(), 12);
+    assert!(gc.ext_slots.is_empty() && ext.gc_slots.is_empty());
+
+    let scalar_slots: Vec<_> = ir.blocks[scalar.block_id as usize].insts
+        [..scalar.inst_idx as usize]
+        .iter()
+        .filter_map(|inst| {
+            if matches!(inst.op, Op::I64Bin(IntBinOp::Xor, ..))
+                && let Loc::Spill(off) = alloc.locs[inst.res.unwrap().0 as usize]
+            {
+                Some(off)
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(gc.gc_slots, ext.ext_slots);
+    assert!(scalar_slots.len() >= 8);
+    assert!(scalar_slots.iter().all(|off| gc.gc_slots.contains(off)));
+    let calls = [0u64, 1, 0xabcd_0123_8765_4321].map(|arg| {
+        let hash = (1..=36).fold(0u64, |sum, i| sum.wrapping_mul(31).wrapping_add(arg ^ i));
+        (arg, hash)
+    });
+    let text_len = spill_test_run(&wasm, &calls, 4096);
+    eprintln!(
+        "GC spills: frame={} B, .text={text_len} B",
+        alloc.frame_size
+    );
+
+    // Check deterministic placement and safepoint serialization through the
+    // optimized Store pipeline, including the optional join coalescer.
+    let cache = crate::build::create_fresh_test_root("wtime-aot-x64-spill-color-cache");
+    let opts = X64CompileOptions {
+        target: super::module::X64Target::StoreCdylib,
+        store_context_restore: super::StoreContextRestore::Shared,
+        jobs: 1,
+        opt: true,
+        verify: true,
+        inc_cache_dir: Some(cache.0.clone()),
+        cache_key_salt: Some([0x42; 32]),
+        ..X64CompileOptions::default()
+    };
+    let image = compile_wasm_to_x64_so(&wasm, &opts).unwrap();
+    assert_eq!(
+        image,
+        compile_wasm_to_x64_so(&wasm, &X64CompileOptions { jobs: 2, ..opts }).unwrap()
+    );
+}
