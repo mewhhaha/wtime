@@ -10929,3 +10929,124 @@ fn x64_wave_b_mul_wide_widen_reduce_and_spill_cache_parity() {
         }
     }
 }
+
+#[test]
+fn x64_store_callee_saved_gc_regs_avoid_spills_and_verify() {
+    use super::ir::lower_wasm_to_ir;
+    use super::module::{X64Target, admit_x64_module_for_target};
+    use super::regalloc::{AllocConfig, allocate_with_config};
+    use super::verify::verify_alloc_with_config;
+
+    // Memoryless GC Store module with an imported `gc_hook` so `caller` cannot inline it:
+    //   type 0: (struct (field i32))
+    //   type 1: (func (param i32) (result i32))
+    //   type 2: (func (param i32) (result i32))
+    // `caller(x)` allocates 3 distinct structs, calls imported `gc_hook(x)` (call safepoint!),
+    // then reads fields from all 3 structs and sums them.
+    let mut ty_body = Vec::new();
+    leb_u32(&mut ty_body, 2);
+    // type 0: (struct (field i32))
+    ty_body.extend_from_slice(&[0x5f, 0x01, 0x7f, 0x00]);
+    // type 1: (func (param i32) (result i32))
+    ty_body.extend_from_slice(&[0x60, 0x01, 0x7f, 0x01, 0x7f]);
+
+    // Import 0: env.gc_hook : type 1
+    let mut imp_body = Vec::new();
+    leb_u32(&mut imp_body, 1);
+    imp_body.push(3);
+    imp_body.extend_from_slice(b"env");
+    imp_body.push(7);
+    imp_body.extend_from_slice(b"gc_hook");
+    imp_body.push(0x00); // func
+    leb_u32(&mut imp_body, 1);
+
+    // Function 1 (defined 0): caller(x: i32) -> i32
+    // Locals: 1, 2, 3 : (ref null 0)
+    let mut body = Vec::new();
+    leb_u32(&mut body, 1); // 1 local decl group
+    body.extend_from_slice(&[3, 0x63, 0x00]); // 3 x (ref null 0)
+    // s1 = struct.new 0 (x + 1)
+    body.extend_from_slice(&[0x20, 0, 0x41, 1, 0x6a, 0xfb, 0x00, 0x00, 0x21, 1]);
+    // s2 = struct.new 0 (x + 2)
+    body.extend_from_slice(&[0x20, 0, 0x41, 2, 0x6a, 0xfb, 0x00, 0x00, 0x21, 2]);
+    // s3 = struct.new 0 (x + 3)
+    body.extend_from_slice(&[0x20, 0, 0x41, 3, 0x6a, 0xfb, 0x00, 0x00, 0x21, 3]);
+    // r = call 0 (x)
+    body.extend_from_slice(&[0x20, 0, 0x10, 0]);
+    // return r + s1.0 + s2.0 + s3.0
+    body.extend_from_slice(&[
+        0x20, 1, 0xfb, 0x02, 0x00, 0x00, 0x6a, // + s1.0
+        0x20, 2, 0xfb, 0x02, 0x00, 0x00, 0x6a, // + s2.0
+        0x20, 3, 0xfb, 0x02, 0x00, 0x00, 0x6a, // + s3.0
+        0x0b,
+    ]);
+    let mut code_body = Vec::new();
+    leb_u32(&mut code_body, 1);
+    leb_u32(&mut code_body, body.len() as u32);
+    code_body.extend_from_slice(&body);
+
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        section(2, &imp_body),
+        func_sec(&[1]),
+        export_sec(&[("caller", 0, 1)]),
+        section(10, &code_body),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let dec = val.decoded();
+    let module = admit_x64_module_for_target(dec, X64Target::StoreCdylib, None).unwrap();
+    let ir = lower_wasm_to_ir(dec, &module, 1).unwrap();
+    let cfg = AllocConfig {
+        allow_r12: true,
+        allow_r13: false,
+        allow_r14: false,
+        has_bmi2: false,
+        allow_xmm16_31: false,
+        is_store: true,
+        n_imports: 1,
+    }
+    .for_function(&ir);
+    let alloc = allocate_with_config(&ir, cfg, None).unwrap();
+    verify_alloc_with_config(&ir, &alloc, cfg)
+        .expect("verify_alloc must accept callee-saved GC regs");
+
+    // All 3 live structs across `call 0` must stay in Rbx, Rbp, R12 with ZERO stack root spills!
+    let call_sp = alloc
+        .safepoints
+        .iter()
+        .find(|sp| {
+            let bb = &ir.blocks[sp.block_id as usize];
+            matches!(
+                bb.insts.get(sp.inst_idx as usize).map(|i| i.op),
+                Some(Op::Call { func: 0, .. })
+            )
+        })
+        .expect("call safepoint missing");
+    assert_eq!(
+        call_sp.gc_regs.len(),
+        3,
+        "expected all 3 live structs in callee-saved regs across call, got regs={:?} slots={:?}",
+        call_sp.gc_regs,
+        call_sp.gc_slots
+    );
+    assert!(
+        call_sp.gc_slots.is_empty(),
+        "expected zero spilled GC slots when 3 callee-saved regs are free, got {:?}",
+        call_sp.gc_slots
+    );
+
+    // Full StoreCdylib compilation with verify=true must also succeed.
+    let so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("StoreCdylib compile with callee-saved GC regs must succeed");
+    assert!(!so.is_empty());
+}

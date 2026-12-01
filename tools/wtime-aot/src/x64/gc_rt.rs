@@ -477,6 +477,15 @@ pub(crate) fn build_deduped_safepoint_slot_pool<'a>(
 /// delta, while 255 introduces a full signed i32 byte offset.
 pub const STORE_COMPACT_SAFEPOINTS: u32 = 1;
 
+/// Compact Store safepoint encoding with 5-bit `pushed_callee_mask` packed into the top 5 bits
+/// of `frame_words: u16` (low 11 bits = `frame_caller_ret_off / 8`) and 5-bit `live_callee_mask`
+/// packed into the top 5 bits of `num_slots: u16` (low 11 bits = stack root count).
+pub const STORE_COMPACT_SAFEPOINTS_V2: u32 = 2;
+
+/// Wide Store safepoint encoding with 5-bit `live_callee_mask` (bits 22..27) and 5-bit
+/// `pushed_callee_mask` (bits 27..32) packed into `SafepointEntry::num_slots` (low 22 bits).
+pub const STORE_WIDE_SAFEPOINTS_V2: u32 = 3;
+
 /// Builds the final table after text layout so the ELF planner can reserve its
 /// exact length. Standalone collectors use the original fixed-width format.
 pub fn build_safepoint_table(
@@ -518,14 +527,28 @@ pub fn build_safepoint_table(
     if wide_len.min(min_compact_len) > cap as u64 {
         return Err("x64: safepoint table exceeds .rodata cap".into());
     }
+    let any_callee_masks = store
+        && flat
+            .iter()
+            .any(|&(_, _, sp)| sp.live_callee_mask != 0 || sp.pushed_callee_mask != 0);
+    let max_compact_words: u32 = if any_callee_masks {
+        0x07ff
+    } else {
+        u32::from(u16::MAX)
+    };
+    let max_compact_slots: usize = if any_callee_masks {
+        0x07ff
+    } else {
+        usize::from(u16::MAX)
+    };
     let compact = store
         && flat
             .iter()
-            .all(|&(_, frame, _)| frame.is_multiple_of(8) && u16::try_from(frame / 8).is_ok())
+            .all(|&(_, frame, _)| frame.is_multiple_of(8) && (frame / 8) <= max_compact_words)
         && slot_pool
             .offsets
             .keys()
-            .all(|slots| u16::try_from(slots.len()).is_ok());
+            .all(|slots| slots.len() <= max_compact_slots);
     let mut table = Vec::new();
     if compact {
         let mut starts: Vec<u32> = slot_pool.offsets.values().copied().collect();
@@ -566,7 +589,14 @@ pub fn build_safepoint_table(
             }
             table.reserve_exact(compact_len);
             ro_push_u32(&mut table, num_entries);
-            ro_push_u32(&mut table, STORE_COMPACT_SAFEPOINTS);
+            ro_push_u32(
+                &mut table,
+                if any_callee_masks {
+                    STORE_COMPACT_SAFEPOINTS_V2
+                } else {
+                    STORE_COMPACT_SAFEPOINTS
+                },
+            );
             ro_push_i32(&mut table, 16);
             ro_push_i32(&mut table, slot_off);
             for &(pc, frame, sp) in &flat {
@@ -578,8 +608,18 @@ pub fn build_safepoint_table(
                 };
                 ro_push_u32(&mut table, pc);
                 ro_push_u32(&mut table, start);
-                table.extend_from_slice(&((frame / 8) as u16).to_le_bytes());
-                table.extend_from_slice(&(canon.len() as u16).to_le_bytes());
+                let frame_word = if any_callee_masks {
+                    ((frame / 8) as u16) | (u16::from(sp.pushed_callee_mask & 0x1f) << 11)
+                } else {
+                    (frame / 8) as u16
+                };
+                let slot_word = if any_callee_masks {
+                    (canon.len() as u16) | (u16::from(sp.live_callee_mask & 0x1f) << 11)
+                } else {
+                    canon.len() as u16
+                };
+                table.extend_from_slice(&frame_word.to_le_bytes());
+                table.extend_from_slice(&slot_word.to_le_bytes());
             }
             ro_push_u32(&mut table, byte_len);
             table.append(&mut stream);
@@ -595,26 +635,43 @@ pub fn build_safepoint_table(
     let slots_rel_off = i32::try_from(16usize + flat.len() * 16)
         .map_err(|_| "x64: safepoint slots offset exceeds i32")?;
 
-    // Header (16 bytes): num_entries, pad, entries_rel_off, slots_rel_off.
+    // Header (16 bytes): num_entries, encoding, entries_rel_off, slots_rel_off.
     ro_push_u32(rodata, num_entries);
-    ro_push_u32(rodata, 0);
+    ro_push_u32(
+        rodata,
+        if any_callee_masks {
+            STORE_WIDE_SAFEPOINTS_V2
+        } else {
+            0
+        },
+    );
     ro_push_i32(rodata, entries_rel_off);
     ro_push_i32(rodata, slots_rel_off);
 
-    // Entries (16 bytes each): ret_pc_rel, frame_caller_ret_off, first_slot_idx, num_slots.
+    // Entries (16 bytes each): ret_pc_rel, frame_caller_ret_off, first_slot_idx, num_slots[+masks].
     for &(pc_rel, frame_ret_off, sp) in &flat {
         let canon = canonical_safepoint_slots(&sp.gc_slots, &sp.ext_slots);
         let n_sp_slots =
             u32::try_from(canon.len()).map_err(|_| "x64: safepoint slot count exceeds u32")?;
+        if any_callee_masks && n_sp_slots > 0x003f_ffff {
+            return Err("x64: safepoint slot count exceeds 22-bit V2 encoding".into());
+        }
         let first_idx = if n_sp_slots == 0 {
             0
         } else {
             slot_pool.offsets[&canon]
         };
+        let packed_slots = if any_callee_masks {
+            n_sp_slots
+                | (u32::from(sp.live_callee_mask & 0x1f) << 22)
+                | (u32::from(sp.pushed_callee_mask & 0x1f) << 27)
+        } else {
+            n_sp_slots
+        };
         ro_push_u32(rodata, pc_rel);
         ro_push_u32(rodata, frame_ret_off);
         ro_push_u32(rodata, first_idx);
-        ro_push_u32(rodata, n_sp_slots);
+        ro_push_u32(rodata, packed_slots);
     }
 
     // Shared deduplicated slots (`[i32]`).

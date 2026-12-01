@@ -969,6 +969,12 @@ impl<'a> Collector<'a> {
     }
 
     /// Walks one contiguous Wasm call-stack segment from `start_ret_rsp` up to `stop_rsp`.
+    ///
+    /// On x86-64, both `emit_store_gc_collect_stub` and `emit_store_host_trampoline` push the
+    /// 5 canonical callee-saved GP registers `[Rbx, Rbp, R12, R13, R14]` immediately below
+    /// `start_ret_rsp` (`start_ret_rsp - 8*(k+1)`), seeding `callee_saved_addrs`. As each
+    /// frame unwinds, any registers pushed in its prologue (`sp.pushed_callee_mask`, stored in
+    /// canonical order at `caller_ret_rsp - 8*(pos+1)`) update `callee_saved_addrs` for its caller.
     unsafe fn walk_stack_segment(
         &mut self,
         code_ranges: &[RegisteredCodeRange],
@@ -978,6 +984,14 @@ impl<'a> Collector<'a> {
         if cur_ret_rsp == 0 || stop_rsp == 0 {
             return;
         }
+        #[cfg(target_arch = "x86_64")]
+        let mut callee_saved_addrs: [u64; 5] = [
+            cur_ret_rsp.wrapping_sub(8),
+            cur_ret_rsp.wrapping_sub(16),
+            cur_ret_rsp.wrapping_sub(24),
+            cur_ret_rsp.wrapping_sub(32),
+            cur_ret_rsp.wrapping_sub(40),
+        ];
         while cur_ret_rsp < stop_rsp {
             let ret_pc = unsafe { *(cur_ret_rsp as *const usize) };
             let Some(sp) = lookup_safepoint(code_ranges, ret_pc) else {
@@ -988,7 +1002,25 @@ impl<'a> Collector<'a> {
                 let addr = (frame_rsp as i64 + i64::from(slot_off)) as *mut u64;
                 unsafe { self.trace_slot(addr) };
             }
-            cur_ret_rsp = frame_rsp + u64::from(sp.frame_caller_ret_off);
+            let caller_ret_rsp = frame_rsp + u64::from(sp.frame_caller_ret_off);
+            #[cfg(target_arch = "x86_64")]
+            {
+                let mut live = sp.live_callee_mask;
+                while live != 0 {
+                    let reg_idx = live.trailing_zeros() as usize;
+                    live &= live - 1;
+                    unsafe { self.trace_slot(callee_saved_addrs[reg_idx] as *mut u64) };
+                }
+                let mut pushed = sp.pushed_callee_mask;
+                let mut push_pos = 1u64;
+                while pushed != 0 {
+                    let reg_idx = pushed.trailing_zeros() as usize;
+                    pushed &= pushed - 1;
+                    callee_saved_addrs[reg_idx] = caller_ret_rsp.wrapping_sub(push_pos * 8);
+                    push_pos += 1;
+                }
+            }
+            cur_ret_rsp = caller_ret_rsp;
         }
     }
 }
@@ -1776,6 +1808,10 @@ impl Iterator for SafepointSlots<'_> {
 struct SafepointHit<'a> {
     frame_caller_ret_off: u32,
     slots: SafepointSlots<'a>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    live_callee_mask: u8,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pushed_callee_mask: u8,
 }
 
 #[inline]
@@ -1795,7 +1831,9 @@ fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<Saf
     let hdr_bytes = range.safepoint_header.cast::<u8>();
     let entries = unsafe { hdr_bytes.offset(hdr.entries_rel_off as isize) };
     let slots = unsafe { hdr_bytes.offset(hdr.slots_rel_off as isize) };
-    if hdr.encoding == wtime_aot::x64::gc_rt::STORE_COMPACT_SAFEPOINTS {
+    if hdr.encoding == wtime_aot::x64::gc_rt::STORE_COMPACT_SAFEPOINTS
+        || hdr.encoding == wtime_aot::x64::gc_rt::STORE_COMPACT_SAFEPOINTS_V2
+    {
         let entries = unsafe {
             std::slice::from_raw_parts(
                 entries.cast::<CompactSafepointEntry>(),
@@ -1807,31 +1845,60 @@ fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<Saf
             .ok()?];
         let len = unsafe { slots.cast::<u32>().read() } as usize;
         let stream = unsafe { std::slice::from_raw_parts(slots.add(4), len) };
+        let (frame_words, num_slots, live_callee_mask, pushed_callee_mask) =
+            if hdr.encoding == wtime_aot::x64::gc_rt::STORE_COMPACT_SAFEPOINTS_V2 {
+                (
+                    e.frame_words & 0x07ff,
+                    e.num_slots & 0x07ff,
+                    (e.num_slots >> 11) as u8,
+                    (e.frame_words >> 11) as u8,
+                )
+            } else {
+                (e.frame_words, e.num_slots, 0, 0)
+            };
         return Some(SafepointHit {
-            frame_caller_ret_off: u32::from(e.frame_words) * 8,
+            frame_caller_ret_off: u32::from(frame_words) * 8,
             slots: SafepointSlots::Compact {
                 bytes: &stream[e.first_byte as usize..],
-                remaining: e.num_slots,
+                remaining: num_slots,
                 previous: 0,
             },
+            live_callee_mask,
+            pushed_callee_mask,
         });
     }
-    assert_eq!(hdr.encoding, 0, "unknown native safepoint encoding");
+    assert!(
+        hdr.encoding == 0 || hdr.encoding == wtime_aot::x64::gc_rt::STORE_WIDE_SAFEPOINTS_V2,
+        "unknown native safepoint encoding {}",
+        hdr.encoding
+    );
     let entries = unsafe {
         std::slice::from_raw_parts(entries.cast::<SafepointEntry>(), hdr.num_entries as usize)
     };
     let e = entries[entries
         .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
         .ok()?];
+    let (num_slots, live_callee_mask, pushed_callee_mask) =
+        if hdr.encoding == wtime_aot::x64::gc_rt::STORE_WIDE_SAFEPOINTS_V2 {
+            (
+                (e.num_slots & 0x003f_ffff) as usize,
+                ((e.num_slots >> 22) & 0x1f) as u8,
+                ((e.num_slots >> 27) & 0x1f) as u8,
+            )
+        } else {
+            (e.num_slots as usize, 0, 0)
+        };
     let roots = unsafe {
         std::slice::from_raw_parts(
             slots.cast::<i32>().add(e.first_slot_idx as usize),
-            e.num_slots as usize,
+            num_slots,
         )
     };
     Some(SafepointHit {
         frame_caller_ret_off: e.frame_caller_ret_off,
         slots: SafepointSlots::Wide(roots.iter()),
+        live_callee_mask,
+        pushed_callee_mask,
     })
 }
 
@@ -1843,7 +1910,13 @@ fn mapped_safepoints_preserve_prefixes_escapes_and_wide_frames() {
         gc_rt::build_safepoint_table,
     };
     let slots = [-16, 0, 8, 3000, 3021];
-    for (store, frame, expected_encoding) in [(false, 32, 0), (true, 32, 1), (true, 524288, 0)] {
+    for (store, frame, live_mask, pushed_mask, expected_encoding) in [
+        (false, 32, 0u8, 0u8, 0u32),
+        (true, 32, 0, 0, 1),
+        (true, 524288, 0, 0, 0),
+        (true, 32, 0b10101, 0b11011, 2),
+        (true, 20000, 0b01011, 0b11111, 3),
+    ] {
         let mut asm = Asm::new();
         for (i, n) in [0, 1, 3, 4, 5, 4].into_iter().enumerate() {
             asm.safepoints.push(SafepointRecord {
@@ -1851,6 +1924,8 @@ fn mapped_safepoints_preserve_prefixes_escapes_and_wide_frames() {
                 frame_caller_ret_off: frame,
                 gc_slots: slots[..n].to_vec(),
                 ext_slots: slots[..n.min(1)].to_vec(),
+                live_callee_mask: live_mask,
+                pushed_callee_mask: pushed_mask,
             });
         }
         let table = build_safepoint_table(&[asm], &[16], 0, 16, store).unwrap();
@@ -1871,6 +1946,8 @@ fn mapped_safepoints_preserve_prefixes_escapes_and_wide_frames() {
             let pc = 100 + i * 2;
             let hit = lookup_safepoint(&ranges, pc).unwrap();
             assert_eq!(hit.frame_caller_ret_off, frame);
+            assert_eq!(hit.live_callee_mask, live_mask);
+            assert_eq!(hit.pushed_callee_mask, pushed_mask);
             assert_eq!(hit.slots.collect::<Vec<_>>(), slots[..n]);
             assert!(lookup_safepoint(&ranges, pc + 1).is_none());
         }

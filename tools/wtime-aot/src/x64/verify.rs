@@ -3338,10 +3338,12 @@ pub fn verify_alloc_with_config(
             &self,
             ir: &IrFunc,
             alloc: &AllocResult,
+            cfg: AllocConfig,
             expected_remat: &[Option<RematConst>],
             bb: u32,
             inst_idx: u32,
-            allow_regs: bool,
+            allow_all_regs: bool,
+            allow_callee_regs: bool,
         ) -> Result<(), String> {
             let Some(plan) = alloc.safepoint_for(bb, inst_idx) else {
                 return Err(format!(
@@ -3356,7 +3358,9 @@ pub fn verify_alloc_with_config(
                     && ir.val_ref_kind(Val(vi)).is_traced()
                     && expected_remat[vi as usize].is_none()
                 {
-                    if allow_regs && let Loc::Gp(g) = alloc.locs[vi as usize] {
+                    if let Loc::Gp(g) = alloc.locs[vi as usize]
+                        && (allow_all_regs || (allow_callee_regs && cfg.is_callee_saved_gp(g)))
+                    {
                         match ir.val_ref_kind(Val(vi)) {
                             ValRefKind::GcRef => exp_gc_regs.push(g),
                             ValRefKind::ExternRef => exp_ext_regs.push(g),
@@ -3683,7 +3687,16 @@ pub fn verify_alloc_with_config(
                 }
                 if ir.uses_gc {
                     expected_safepoint_count += 1;
-                    tracker.check_gc_safepoint(ir, alloc, &expected_remat, b, u32::MAX, false)?;
+                    tracker.check_gc_safepoint(
+                        ir,
+                        alloc,
+                        cfg,
+                        &expected_remat,
+                        b,
+                        u32::MAX,
+                        false,
+                        cfg.is_store,
+                    )?;
                 }
                 for &v in ir.pool_slice(args) {
                     tracker.insert(v.0, ir, alloc, b, "term.args", None)?;
@@ -3720,7 +3733,16 @@ pub fn verify_alloc_with_config(
                 }
                 if ir.uses_gc {
                     expected_safepoint_count += 1;
-                    tracker.check_gc_safepoint(ir, alloc, &expected_remat, b, u32::MAX, false)?;
+                    tracker.check_gc_safepoint(
+                        ir,
+                        alloc,
+                        cfg,
+                        &expected_remat,
+                        b,
+                        u32::MAX,
+                        false,
+                        cfg.is_store,
+                    )?;
                 }
                 tracker.insert(idx.0, ir, alloc, b, "term.idx", None)?;
                 for &v in ir.pool_slice(args) {
@@ -3740,9 +3762,11 @@ pub fn verify_alloc_with_config(
                         tracker.check_gc_safepoint(
                             ir,
                             alloc,
+                            cfg,
                             &expected_remat,
                             b,
                             u32::MAX,
+                            false,
                             false,
                         )?;
                     }
@@ -3915,7 +3939,16 @@ pub fn verify_alloc_with_config(
             }
             if ir.uses_gc && matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }) {
                 expected_safepoint_count += 1;
-                tracker.check_gc_safepoint(ir, alloc, &expected_remat, b, ii as u32, false)?;
+                tracker.check_gc_safepoint(
+                    ir,
+                    alloc,
+                    cfg,
+                    &expected_remat,
+                    b,
+                    ii as u32,
+                    false,
+                    cfg.is_store,
+                )?;
             }
             let mut use_err: Option<String> = None;
             inst.op.for_each_use(&ir.val_pool, |v| {
@@ -3930,7 +3963,16 @@ pub fn verify_alloc_with_config(
             }
             if ir.uses_gc && inst.op.is_gc_alloc() {
                 expected_safepoint_count += 1;
-                tracker.check_gc_safepoint(ir, alloc, &expected_remat, b, ii as u32, true)?;
+                tracker.check_gc_safepoint(
+                    ir,
+                    alloc,
+                    cfg,
+                    &expected_remat,
+                    b,
+                    ii as u32,
+                    true,
+                    true,
+                )?;
             }
         }
         // At block entry, all params + live_in must be mutually disjoint.

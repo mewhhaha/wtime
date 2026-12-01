@@ -2956,11 +2956,18 @@ pub fn allocate_with_config_and_scratch(
                 range_crosses_call_sp(start, last_use[vi].max(start))
             };
             if needs_spill {
-                // Force traced non-remat GC/extern refs live across any call safepoint into a
-                // spill slot so the precise copying GC can relocate them directly in `[rsp + off]`.
-                // Traced refs that only cross inline bump-alloc safepoints stay in GP registers
-                // and are spilled/reloaded strictly on the cold out-of-line GC stub!
-                clob_gp = u16::MAX;
+                if cfg.is_store {
+                    // In StoreCdylib, traced GC/extern refs live across call safepoints may stay
+                    // in callee-saved GP registers (`Rbx, Rbp, R12, R13, R14`); the host GC stack
+                    // walker tracks each frame's pushed callee-saved slots and relocates them in place.
+                    clob_gp |= MASK_GP_CALLER;
+                } else {
+                    // Force traced non-remat GC/extern refs live across any call safepoint into a
+                    // spill slot so the precise copying GC can relocate them directly in `[rsp + off]`.
+                    // Traced refs that only cross inline bump-alloc safepoints stay in GP registers
+                    // and are spilled/reloaded strictly on the cold out-of-line GC stub!
+                    clob_gp = u16::MAX;
+                }
             }
         }
         let clob_xmm = clob_xmm | val_clob_xmm[vi];
@@ -3867,7 +3874,8 @@ pub fn allocate_with_config_and_scratch(
             };
         let snapshot_plan = |block_id: u32,
                              inst_idx: u32,
-                             allow_regs: bool,
+                             allow_all_regs: bool,
+                             allow_callee_regs: bool,
                              live_vals: &mut Vec<u32>,
                              live_stamp: &[u32],
                              cur_stamp: u32,
@@ -3887,11 +3895,15 @@ pub fn allocate_with_config_and_scratch(
                         ValRefKind::ExternRef => ext_slots.push(off),
                         ValRefKind::None => {}
                     },
-                    Loc::Gp(g) if allow_regs => match kind {
-                        ValRefKind::GcRef => gc_regs.push(g),
-                        ValRefKind::ExternRef => ext_regs.push(g),
-                        ValRefKind::None => {}
-                    },
+                    Loc::Gp(g)
+                        if allow_all_regs || (allow_callee_regs && cfg.is_callee_saved_gp(g)) =>
+                    {
+                        match kind {
+                            ValRefKind::GcRef => gc_regs.push(g),
+                            ValRefKind::ExternRef => ext_regs.push(g),
+                            ValRefKind::None => {}
+                        }
+                    }
                     other => {
                         return Err(format!(
                             "x64: GC safepoint fn {} bb{block_id} inst {inst_idx}: live traced v{vi} ({kind:?}) in {other:?}",
@@ -3959,6 +3971,7 @@ pub fn allocate_with_config_and_scratch(
                         bid,
                         u32::MAX,
                         false,
+                        cfg.is_store,
                         &mut live_vals,
                         &live_stamp,
                         stamp,
@@ -3982,6 +3995,7 @@ pub fn allocate_with_config_and_scratch(
                         bid,
                         u32::MAX,
                         false,
+                        cfg.is_store,
                         &mut live_vals,
                         &live_stamp,
                         stamp,
@@ -4032,6 +4046,7 @@ pub fn allocate_with_config_and_scratch(
                             bid,
                             ii as u32,
                             false,
+                            cfg.is_store,
                             &mut live_vals,
                             &live_stamp,
                             stamp,
@@ -4048,6 +4063,7 @@ pub fn allocate_with_config_and_scratch(
                     snapshot_plan(
                         bid,
                         ii as u32,
+                        true,
                         true,
                         &mut live_vals,
                         &live_stamp,

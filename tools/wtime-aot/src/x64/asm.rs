@@ -298,12 +298,17 @@ pub struct JumpTablePatch {
 /// `frame_caller_ret_off` equals `frame_size + used_callee_gp.len() * 8`: when unwinding from
 /// this return address (`frame_rsp = ret_addr_rsp + 8`), the caller's return address sits at
 /// `[frame_rsp + frame_caller_ret_off]`, and live GC/extern roots sit at `[frame_rsp + slot]`.
+/// On x86-64 `StoreCdylib`, `live_callee_mask` (5 bits for `[Rbx, Rbp, R12, R13, R14]`) lists
+/// live traced GC/extern refs kept in callee-saved GP registers across a call, and
+/// `pushed_callee_mask` lists the subset pushed in canonical order at `[caller_ret_rsp - 8*(pos+1)]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafepointRecord {
     pub code_off: u32,
     pub frame_caller_ret_off: u32,
     pub gc_slots: Vec<i32>,
     pub ext_slots: Vec<i32>,
+    pub live_callee_mask: u8,
+    pub pushed_callee_mask: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -421,11 +426,25 @@ impl Asm {
         gc_slots: Vec<i32>,
         ext_slots: Vec<i32>,
     ) {
+        self.record_safepoint_with_callee_masks(frame_caller_ret_off, gc_slots, ext_slots, 0, 0);
+    }
+
+    /// Records a precise GC safepoint with x86-64 `StoreCdylib` callee-saved GP register masks.
+    pub fn record_safepoint_with_callee_masks(
+        &mut self,
+        frame_caller_ret_off: u32,
+        gc_slots: Vec<i32>,
+        ext_slots: Vec<i32>,
+        live_callee_mask: u8,
+        pushed_callee_mask: u8,
+    ) {
         self.safepoints.push(SafepointRecord {
             code_off: self.pos(),
             frame_caller_ret_off,
             gc_slots,
             ext_slots,
+            live_callee_mask,
+            pushed_callee_mask,
         });
     }
 

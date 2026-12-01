@@ -139,14 +139,18 @@ its canonical name.
   safepoint. Suspended ordinary callers recover their instance context when
   control returns. Regenerate ABI 2 Store native images from their Wasm.
   On x86-64, GC-enabled Store images set descriptor version bit 31 to require
-  compact safepoint support. On x86-64 and AArch64, GC-enabled Store images also
-  set descriptor version bit 30 to require the extended `OFF_STORE_CANON_MAP`
-  table (`[global_cid..., (global_cid << 3) | kind_bits...]`), allowing direct
-  pre-shifted GC object header writes and final-type checks. A supporting host
-  also loads ordinary ABI 3 images. Older hosts reject unknown capability bits
-  before registering native code. The collector binary-searches the mapped
-  return PCs and visits the root stream for each live frame. Large frames and
-  root counts use the full-width format.
+  compact safepoint support and bit 29 to require callee-saved GC register
+  safepoint unwinding (`STORE_COMPACT_SAFEPOINTS_V2` / `STORE_WIDE_SAFEPOINTS_V2`,
+  packing 5-bit live and prologue-pushed masks for `[Rbx, Rbp, R12, R13, R14]`,
+  with `HELPER_GC_COLLECT` and host trampolines pushing those 5 registers in
+  canonical order immediately below the return address). On x86-64 and AArch64,
+  GC-enabled Store images also set descriptor version bit 30 to require the
+  extended `OFF_STORE_CANON_MAP` table (`[global_cid..., (global_cid << 3) | kind_bits...]`),
+  allowing direct pre-shifted GC object header writes and final-type checks. A
+  supporting host also loads ordinary ABI 3 images. Older hosts reject unknown
+  capability bits before registering native code. The collector binary-searches
+  the mapped return PCs and visits the root stream and live callee-saved slots
+  for each live frame. Large frames and root counts use the full-width format.
   The backends also support all 236 fixed-width 128-bit Wasm SIMD opcodes (`0xfd00..=0xfdff`),
   and all 20 `relaxed_simd` opcodes (`0xfd 0x100..=0xfd 0x113`, bit-exact with
   `wtime-runtime`) — mirrored with multi-core parallel compilation (`--jobs`),

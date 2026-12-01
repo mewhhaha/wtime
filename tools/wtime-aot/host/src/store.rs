@@ -796,6 +796,9 @@ extern "C" fn store_exn_alloc_cb(
     if ptr.is_null() {
         return std::ptr::null_mut();
     }
+    unsafe {
+        *(ptr as *mut u32) = global_tag_id;
+    }
     let traced_fields = store
         .tags
         .iter()

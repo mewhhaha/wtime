@@ -22,14 +22,16 @@ use wtime_aot::x64::X64CompileOptions;
 use wtime_aot::x64::lower::TargetIsa;
 use wtime_aot::x64::module::{GC_HDR_KIND_ARRAY, GC_HDR_KIND_STRUCT, X64Target};
 use wtime_aot::x64::store_rt::{
-    STORE_ABI_VERSION, STORE_COMPACT_MAP_DESC, STORE_HEADER_TABLE_BIT, StoreModuleMeta,
-    decode_store_metadata, ty_to_code, val_type_to_machine_ty,
+    STORE_ABI_VERSION, STORE_CALLEE_SAFEPOINT_BIT, STORE_COMPACT_MAP_DESC,
+    STORE_HEADER_TABLE_BIT, StoreModuleMeta, decode_store_metadata, ty_to_code,
+    val_type_to_machine_ty,
 };
 
 #[inline]
 fn is_supported_store_abi(desc_version: u32) -> bool {
-    const ALLOWED_CAPS: u32 =
-        (STORE_COMPACT_MAP_DESC ^ STORE_ABI_VERSION) | STORE_HEADER_TABLE_BIT;
+    const ALLOWED_CAPS: u32 = (STORE_COMPACT_MAP_DESC ^ STORE_ABI_VERSION)
+        | STORE_HEADER_TABLE_BIT
+        | STORE_CALLEE_SAFEPOINT_BIT;
     (desc_version & !ALLOWED_CAPS) == STORE_ABI_VERSION
 }
 

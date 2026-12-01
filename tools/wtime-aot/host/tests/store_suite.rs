@@ -2759,3 +2759,189 @@ fn restore_discards_initial_data_in_aliasable_private_pages() {
     restored.restore_snapshot(&image).unwrap();
     assert_eq!(dest.data(&restored)[0], 0);
 }
+
+#[test]
+fn callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls() {
+    // Exercises live GC structs + externrefs held in callee-saved GP registers (`Rbx, Rbp, R12`
+    // and memoryless `R13, R14`) across:
+    //  1. Nested direct calls with mixed callee-saved push subsets (0, 2, 5 regs) + nursery churn.
+    //  2. Reentrant Wasm -> Host (`store.gc(None)` + re-entering Wasm to churn nursery) -> Wasm.
+    //  3. `try_table (catch)` where the callee triggers moving GC and then throws an exception.
+    //  4. Tail-call chains (`return_call` / `return_call_ref`) triggering moving GC at the tail.
+    let wat = r#"(module
+        (type $box (struct (field (mut i32)) (field (mut anyref))))
+        (type $arr (array (mut i8)))
+        (type $tail_sig (func (param i32) (result i32)))
+        (tag $boom (param i32))
+
+        (import "env" "host_gc" (func $host_gc (param i32 externref) (result i32)))
+
+        (table $ft 1 funcref)
+        (elem (i32.const 0) $tail_leaf)
+
+        ;; Leaf that allocates enough garbage to force Minor/Major GC, pushing few regs.
+        (func $churn_leaf (export "churn_leaf") (param $n i32) (result i32)
+            (local $i i32)
+            (local $acc i32)
+            (loop $lp
+                (if (i32.lt_s (local.get $i) (local.get $n))
+                    (then
+                        (drop (array.new_default $arr (i32.const 4096)))
+                        (local.set $acc (i32.add (local.get $acc) (i32.const 1)))
+                        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                        (br $lp))))
+            (local.get $acc))
+
+        ;; Intermediate callee that itself holds 4 live GC structs across `$churn_leaf`
+        ;; (pushes multiple callee-saved regs, overwriting caller's saved slots!).
+        (func $mid_heavy (param $base i32) (param $n i32) (result i32)
+            (local $a (ref null $box))
+            (local $b (ref null $box))
+            (local $c (ref null $box))
+            (local $d (ref null $box))
+            (local.set $a (struct.new $box (i32.add (local.get $base) (i32.const 1)) (ref.null any)))
+            (local.set $b (struct.new $box (i32.add (local.get $base) (i32.const 2)) (local.get $a)))
+            (local.set $c (struct.new $box (i32.add (local.get $base) (i32.const 3)) (local.get $b)))
+            (local.set $d (struct.new $box (i32.add (local.get $base) (i32.const 4)) (local.get $c)))
+            (drop (call $churn_leaf (local.get $n)))
+            (i32.add
+                (i32.add
+                    (struct.get $box 0 (local.get $a))
+                    (struct.get $box 0 (local.get $b)))
+                (i32.add
+                    (struct.get $box 0 (local.get $c))
+                    (struct.get $box 0 (local.get $d)))))
+
+        ;; Intermediate callee that does NOT allocate/hold GC refs (pushes 0 or 1 callee-saved reg)
+        ;; and forwards straight to `$mid_heavy`.
+        (func $mid_light (param $base i32) (param $n i32) (result i32)
+            (call $mid_heavy (local.get $base) (local.get $n)))
+
+        ;; Tail-call chain: `$tail_entry` uses callee-saved regs then `return_call_ref` -> `$tail_leaf`.
+        (func $tail_leaf (type $tail_sig)
+            (drop (call $churn_leaf (local.get 0)))
+            (i32.const 77))
+
+        (func $tail_entry (param $n i32) (result i32)
+            (local $tmp (ref null $box))
+            (local.set $tmp (struct.new $box (local.get $n) (ref.null any)))
+            (return_call_ref $tail_sig
+                (struct.get $box 0 (local.get $tmp))
+                (ref.func $tail_leaf)))
+
+        ;; Callee that forces moving GC and then throws `$boom`.
+        (func $gc_and_throw (param $n i32) (result i32)
+            (drop (call $mid_heavy (i32.const 50) (local.get $n)))
+            (throw $boom (i32.const 123)))
+
+        ;; Outer orchestrator holding 5 live GC structs + 1 live externref across ALL 4 call kinds!
+        (func (export "run") (param $n i32) (param $ext externref) (result i32)
+            (local $s1 (ref null $box))
+            (local $s2 (ref null $box))
+            (local $s3 (ref null $box))
+            (local $s4 (ref null $box))
+            (local $s5 (ref null $box))
+            (local $sum i32)
+            (local $caught i32)
+            (local.set $s1 (struct.new $box (i32.const 10) (ref.null any)))
+            (local.set $s2 (struct.new $box (i32.const 20) (local.get $s1)))
+            (local.set $s3 (struct.new $box (i32.const 30) (local.get $s2)))
+            (local.set $s4 (struct.new $box (i32.const 40) (local.get $s3)))
+            (local.set $s5 (struct.new $box (i32.const 50) (local.get $s4)))
+
+            ;; 1. Direct nested call through light + heavy frames forcing moving GC.
+            (local.set $sum (call $mid_light (i32.const 100) (local.get $n)))
+            ;; 2. Reentrant Host -> GC + Wasm churn -> return (checks externref survival too!).
+            (local.set $sum (i32.add (local.get $sum) (call $host_gc (local.get $n) (local.get $ext))))
+            ;; 3. Tail-call chain forcing moving GC.
+            (local.set $sum (i32.add (local.get $sum) (call $tail_entry (local.get $n))))
+            ;; 4. try_table catch after moving GC inside callee!
+            (local.set $caught
+                (block $on_boom (result i32)
+                    (try_table (result i32) (catch $boom $on_boom)
+                        (call $gc_and_throw (local.get $n)))))
+            (local.set $sum (i32.add (local.get $sum) (local.get $caught)))
+
+            ;; Verify all 5 structs AND their chained references survived every relocation intact!
+            (local.set $sum (i32.add (local.get $sum) (struct.get $box 0 (local.get $s1))))
+            (local.set $sum (i32.add (local.get $sum) (struct.get $box 0 (local.get $s2))))
+            (local.set $sum (i32.add (local.get $sum) (struct.get $box 0 (local.get $s3))))
+            (local.set $sum (i32.add (local.get $sum) (struct.get $box 0 (local.get $s4))))
+            (local.set $sum (i32.add (local.get $sum) (struct.get $box 0 (local.get $s5))))
+            ;; Chase s5 -> s4 -> s3 -> s2 -> s1 to verify interior pointer updates too!
+            (local.set $sum
+                (i32.add (local.get $sum)
+                    (struct.get $box 0
+                        (ref.cast (ref $box)
+                            (struct.get $box 1
+                                (ref.cast (ref $box)
+                                    (struct.get $box 1
+                                        (ref.cast (ref $box)
+                                            (struct.get $box 1
+                                                (ref.cast (ref $box)
+                                                    (struct.get $box 1 (local.get $s5))))))))))))
+            ;; Verify externref survived intact by passing it back to host!
+            (local.set $sum (i32.add (local.get $sum) (call $host_gc (i32.const 0) (local.get $ext))))
+            (local.get $sum))
+    )"#;
+
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .wasm_exceptions(true)
+        .wasm_tail_call(true)
+        .gc_heap_initial_size(64 * 1024);
+    let engine = Engine::new(&cfg).expect("engine");
+    let module = Module::new(&engine, parse_wat(wat)).expect("compile module");
+    let mut store = Store::new(&engine, ());
+
+    let host_gc = wtime_aot_host::Func::wrap(
+        &mut store,
+        |mut caller: Caller<'_, ()>, n: i32, ext: Option<Rooted<ExternRef>>| -> i32 {
+            use wtime_aot_host::AsContextMut as _;
+            let payload = ext
+                .as_ref()
+                .and_then(|e| e.data(&caller).ok().flatten())
+                .and_then(|a| a.downcast_ref::<i32>().copied())
+                .expect("externref payload must survive moving GC");
+            assert_eq!(payload, 9001);
+            if n > 0 {
+                // Force full Major GC while outer Wasm frame is paused on `gc_stack_chain`,
+                // AND re-enter Wasm to churn the nursery!
+                caller.as_context_mut().gc(None).unwrap();
+                if let Some(churn_ext) = caller.get_export("churn_leaf")
+                    && let Some(churn_func) = churn_ext.into_func()
+                {
+                    let churn = churn_func.typed::<i32, i32>(&caller).unwrap();
+                    let _ = churn.call(&mut caller, n).unwrap();
+                }
+                caller.as_context_mut().gc(None).unwrap();
+            }
+            payload
+        },
+    );
+
+    let inst = Instance::new(&mut store, &module, &[host_gc.into()]).expect("instantiate");
+    let run = inst
+        .get_typed_func::<(i32, Option<Rooted<ExternRef>>), i32>(&mut store, "run")
+        .unwrap();
+
+    let got = {
+        let mut scope = RootScope::new(&mut store);
+        let ext = ExternRef::new(&mut scope, 9001i32).unwrap();
+        run.call(&mut scope, (40, Some(ext))).unwrap()
+    };
+    // mid_light(100) = 101+102+103+104 = 410
+    // host_gc #1 = 9001
+    // tail_entry = 77
+    // caught boom = 123
+    // s1..s5 = 10+20+30+40+50 = 150
+    // chain s5->s1 = 10
+    // host_gc #2 = 9001
+    assert_eq!(got, 410 + 9001 + 77 + 123 + 150 + 10 + 9001);
+    assert!(
+        store.gc_count() >= 4,
+        "expected >= 4 moving GCs during callee-saved reg stress test, got {}",
+        store.gc_count()
+    );
+}

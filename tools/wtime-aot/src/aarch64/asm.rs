@@ -243,6 +243,8 @@ impl A64Asm {
             frame_caller_ret_off,
             gc_slots,
             ext_slots,
+            live_callee_mask: 0,
+            pushed_callee_mask: 0,
         });
     }
 

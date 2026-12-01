@@ -45,6 +45,11 @@ pub const STORE_COMPACT_MAP_DESC: u32 = STORE_ABI_VERSION | (1 << 31);
 /// table appends pre-shifted GC object header words at `[n_local_canon .. 2*n_local_canon)`.
 pub const STORE_HEADER_TABLE_BIT: u32 = 1 << 30;
 
+/// Required descriptor capability for x86-64 GC modules that keep traced references
+/// in callee-saved GP registers across calls (`STORE_COMPACT_SAFEPOINTS_V2` / `V2` wide
+/// safepoint encodings and canonical `[Rbx, Rbp, R12, R13, R14]` saves in `HELPER_GC_COLLECT`).
+pub const STORE_CALLEE_SAFEPOINT_BIT: u32 = 1 << 29;
+
 /// Single exported ELF symbol for every `X64Target::StoreCdylib` `.so` image.
 pub const STORE_EXPORT_NAMES: [&str; 1] = ["wt_store_get_desc"];
 
@@ -1234,7 +1239,7 @@ pub fn emit_store_get_desc(
             0
         };
     let desc_version = if module.uses_gc {
-        STORE_COMPACT_MAP_DESC | STORE_HEADER_TABLE_BIT
+        STORE_COMPACT_MAP_DESC | STORE_HEADER_TABLE_BIT | STORE_CALLEE_SAFEPOINT_BIT
     } else {
         STORE_ABI_VERSION
     };
@@ -1505,8 +1510,17 @@ pub fn emit_store_helpers(
 fn emit_store_gc_collect_stub(has_avx512: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(if has_avx512 { 448 } else { 256 });
     let xmm_bytes = if has_avx512 { 512 } else { 256 };
-    // Entry `rsp % 16 == 8`. Push 9 GPs (72B) => `rsp % 16 == 0`; `gc_call_ret_rsp = rsp + 72`.
+    // Entry `rsp % 16 == 8`.
+    // Push the 5 canonical callee-saved GPs FIRST (`[gc_call_ret_rsp - 8*(k+1)]`), matching
+    // `emit_store_host_trampoline` so `walk_stack_segment` can trace and relocate live GC/extern
+    // refs held in callee-saved registers. Total 13 pushes (104B) => `rsp % 16 == 0`;
+    // `gc_call_ret_rsp = rsp + 104`.
     let saved_gps = [
+        Gp::Rbx,
+        Gp::Rbp,
+        Gp::R12,
+        Gp::R13,
+        Gp::R14,
         Gp::Rax,
         Gp::Rcx,
         Gp::Rdx,
@@ -1515,7 +1529,6 @@ fn emit_store_gc_collect_stub(has_avx512: bool) -> Result<Asm, String> {
         Gp::R8,
         Gp::R9,
         Gp::R10,
-        Gp::Rbp,
     ];
     for &g in &saved_gps {
         a.push(g);

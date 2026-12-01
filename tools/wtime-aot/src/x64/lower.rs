@@ -2189,6 +2189,32 @@ impl<'a> Lower<'a> {
         (self.alloc.frame_size as u32) + (self.alloc.used_callee_gp.len() as u32) * 8
     }
 
+    #[inline]
+    const fn callee_gp_bit(g: Gp) -> Option<u8> {
+        match g {
+            Gp::Rbx => Some(1 << 0),
+            Gp::Rbp => Some(1 << 1),
+            Gp::R12 => Some(1 << 2),
+            Gp::R13 => Some(1 << 3),
+            Gp::R14 => Some(1 << 4),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn pushed_callee_mask(&self) -> u8 {
+        if !self.layout.is_store {
+            return 0;
+        }
+        let mut mask = 0u8;
+        for &g in &self.alloc.used_callee_gp {
+            if let Some(bit) = Self::callee_gp_bit(g) {
+                mask |= bit;
+            }
+        }
+        mask
+    }
+
     /// Records a machine-code GC safepoint at the current `asm.pos()` (the return address
     /// immediately following a `call` instruction) for `(self.cur_bb, inst_idx)`.
     fn record_gc_safepoint(&mut self, inst_idx: u32) -> Result<(), String> {
@@ -2204,16 +2230,30 @@ impl<'a> Lower<'a> {
                     self.ir.func_index, self.cur_bb
                 )
             })?;
-        if !plan.gc_regs.is_empty() || !plan.ext_regs.is_empty() {
+        let mut live_callee_mask = 0u8;
+        if self.layout.is_store {
+            for &g in plan.gc_regs.iter().chain(plan.ext_regs.iter()) {
+                let bit = Self::callee_gp_bit(g).ok_or_else(|| {
+                    format!(
+                        "x64: non-callee-saved GC reg {g:?} at call safepoint fn {} bb{} inst {inst_idx}",
+                        self.ir.func_index, self.cur_bb
+                    )
+                })?;
+                live_callee_mask |= bit;
+            }
+        } else if !plan.gc_regs.is_empty() || !plan.ext_regs.is_empty() {
             return Err(format!(
                 "x64: unexpected live GC regs at call safepoint fn {} bb{} inst {inst_idx}",
                 self.ir.func_index, self.cur_bb
             ));
         }
-        self.asm.record_safepoint(
+        let pushed_callee_mask = self.pushed_callee_mask();
+        self.asm.record_safepoint_with_callee_masks(
             self.frame_caller_ret_off(),
             plan.gc_slots.clone(),
             plan.ext_slots.clone(),
+            live_callee_mask,
+            pushed_callee_mask,
         );
         Ok(())
     }
@@ -13821,8 +13861,14 @@ pub fn lower_ir_to_x64_with_budget(
                 ColdGcAllocKind::DynStandalone => {}
             }
             l.asm.call_reloc(RelocTarget::Helper(HELPER_GC_COLLECT));
-            l.asm
-                .record_safepoint(caller_ret_off + (pad as u32), stub_gc_slots, stub_ext_slots);
+            let pushed_callee_mask = l.pushed_callee_mask();
+            l.asm.record_safepoint_with_callee_masks(
+                caller_ret_off + (pad as u32),
+                stub_gc_slots,
+                stub_ext_slots,
+                0,
+                pushed_callee_mask,
+            );
             if pad > 0 {
                 let mut reload_i = 0i32;
                 for &g in &plan.gc_regs {
