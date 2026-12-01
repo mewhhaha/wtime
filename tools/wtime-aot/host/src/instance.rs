@@ -1204,6 +1204,10 @@ impl Instance {
             if p == libc::MAP_FAILED {
                 return Err(Error::msg("failed to allocate passive GC elem buffer"));
             }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let _ = libc::madvise(p, sz, libc::MADV_NOHUGEPAGE);
+            }
             (p.cast::<u8>(), sz)
         } else {
             (std::ptr::null_mut(), 0usize)

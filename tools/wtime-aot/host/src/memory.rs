@@ -198,6 +198,15 @@ impl PrivateMemoryData {
                 "failed to reserve virtual address space for linear memory",
             ));
         }
+        #[cfg(target_os = "linux")]
+        if init_bytes <= 1024 * 1024 {
+            // Keep the first 1 MiB on 4 KiB base pages so small/sparse linear memories
+            // avoid 2 MiB THP inflation while larger grown regions still benefit from THP.
+            let nohp_len = (1024 * 1024).min(reserve_bytes);
+            unsafe {
+                let _ = libc::madvise(base, nohp_len, libc::MADV_NOHUGEPAGE);
+            }
+        }
         if init_bytes > 0 {
             let rc = unsafe {
                 libc::mprotect(
@@ -473,6 +482,13 @@ impl SharedMemoryInner {
             return Err(Error::msg(
                 "failed to reserve virtual address space for shared memory",
             ));
+        }
+        #[cfg(target_os = "linux")]
+        if init_bytes <= 1024 * 1024 {
+            let nohp_len = (1024 * 1024).min(reserve_bytes);
+            unsafe {
+                let _ = libc::madvise(base, nohp_len, libc::MADV_NOHUGEPAGE);
+            }
         }
         if init_bytes > 0 {
             let rc = unsafe {

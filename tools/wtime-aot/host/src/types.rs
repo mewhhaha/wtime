@@ -107,6 +107,12 @@ impl CanonicalTypeRegistry {
             ptr != libc::MAP_FAILED,
             "wtime-aot-host: failed to mmap CanonicalTypeRegistry slab"
         );
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Keep the 4 MiB type-descriptor slab on 4 KiB base pages so sparse engines
+            // do not fault a 2 MiB transparent hugepage for a few KiB of canonical types.
+            let _ = libc::madvise(ptr, slab_bytes, libc::MADV_NOHUGEPAGE);
+        }
         Self {
             previous_module: Default::default(),
             group_to_canon: HashMap::new(),

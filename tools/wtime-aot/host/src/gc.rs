@@ -267,8 +267,13 @@ pub(crate) struct GcHeap {
     /// Generational `GcEphemeron` table.
     pub(crate) ephemerons: Vec<EphemeronEntry>,
     pub(crate) ephemerons_free: Vec<u32>,
-    /// Set of active-heap addresses of WeakMap reference arrays registered via `register_table_raw`.
-    pub(crate) weak_tables: HashSet<u64>,
+    /// Active-heap addresses of WeakMap reference arrays already residing in Old Space.
+    /// Maintained as both a dense `Vec` (for Minor GC fixed-point iteration) and a `HashSet`
+    /// (for O(1) dedup and Major GC lookup) so Minor GC never rebuilds Old WeakMap sets.
+    pub(crate) old_weak_tables: Vec<u64>,
+    pub(crate) old_weak_table_set: HashSet<u64>,
+    /// Active-heap addresses of WeakMap reference arrays currently in Young Nursery.
+    pub(crate) young_weak_tables: HashSet<u64>,
     /// Arena of host-owned `ExternRef` payloads (swept after ephemeron fixed-point on Major GC).
     pub(crate) extern_arena: Vec<ExternArenaSlot>,
     pub(crate) extern_free: Vec<u32>,
@@ -323,6 +328,17 @@ impl GcHeap {
             return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
         }
         let arena_base = base as usize;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Keep Young Nursery and Card Table on 4 KiB base pages so sparse young
+            // allocations and 512-byte card marks do not fault 2 MiB THPs per idle Store.
+            // OLD_A and OLD_B retain default THP for fast snapshot memcpy and dTLB hits.
+            let _ = libc::madvise(
+                (arena_base + NURSERY_OFFSET) as *mut libc::c_void,
+                NURSERY_RESERVE_BYTES + OLD_SPACE_CARDS_BYTES * 2,
+                libc::MADV_NOHUGEPAGE,
+            );
+        }
 
         // Commit `OLD_A`, its 512-byte card table, and the Young Nursery.
         let old_a_commit = (SPACE_START_PAD + init_cap + 4095) & !4095;
@@ -391,7 +407,9 @@ impl GcHeap {
             weak_retire_count: 0,
             ephemerons: Vec::new(),
             ephemerons_free: Vec::new(),
-            weak_tables: HashSet::new(),
+            old_weak_tables: Vec::new(),
+            old_weak_table_set: HashSet::new(),
+            young_weak_tables: HashSet::new(),
             extern_arena: Vec::new(),
             extern_free: Vec::new(),
             exn_objects: Vec::new(),
@@ -883,6 +901,8 @@ struct Collector<'a> {
     extern_live: Option<&'a mut [bool]>,
     /// Unpromoted WeakMap table addresses in the collected `from` region(s).
     from_weak_tables: &'a HashSet<u64>,
+    /// Optional secondary `from` WeakMap set (Major GC checks both Old and Young sets without merging).
+    from_weak_tables_extra: Option<&'a HashSet<u64>>,
     /// Surviving WeakMap table addresses (in Minor GC, starts pre-populated with Old WeakMaps).
     live_weak_tables: &'a mut Vec<u64>,
     live_weak_table_set: &'a mut HashSet<u64>,
@@ -977,11 +997,13 @@ impl<'a> Collector<'a> {
         }
         self.record_card_first_obj(new_ptr);
         if kind == GC_HDR_KIND_ARRAY
-            && !self.from_weak_tables.is_empty()
-            && self.from_weak_tables.contains(&old_ptr)
+            && ((!self.from_weak_tables.is_empty() && self.from_weak_tables.contains(&old_ptr))
+                || self
+                    .from_weak_tables_extra
+                    .is_some_and(|extra| !extra.is_empty() && extra.contains(&old_ptr)))
+            && self.live_weak_table_set.insert(new_ptr)
         {
             self.live_weak_tables.push(new_ptr);
-            self.live_weak_table_set.insert(new_ptr);
         }
         new_ptr
     }
@@ -1265,21 +1287,10 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, req_usize: usize, gc_call_ret
     let nursery_end = store.state.gc_alloc_ptr;
     let card_base = store.gc.card_table_start(old_is_b) as *mut u8;
 
-    // Partition registered WeakMaps into already-Old (assumed alive during Minor GC) vs Young.
-    let mut young_weak_tables: HashSet<u64> = HashSet::new();
-    let mut live_weak_tables: Vec<u64> = Vec::new();
-    let mut live_weak_table_set: HashSet<u64> = HashSet::new();
-    if !store.gc.weak_tables.is_empty() {
-        let all_weak_tables = std::mem::take(&mut store.gc.weak_tables);
-        for t in all_weak_tables {
-            if t < nursery_base {
-                live_weak_tables.push(t);
-                live_weak_table_set.insert(t);
-            } else {
-                young_weak_tables.insert(t);
-            }
-        }
-    }
+    // Reuse persistent Old WeakMap table containers directly (zero HashSet rebuilds on Minor GC).
+    let young_weak_tables = std::mem::take(&mut store.gc.young_weak_tables);
+    let mut live_weak_tables = std::mem::take(&mut store.gc.old_weak_tables);
+    let mut live_weak_table_set = std::mem::take(&mut store.gc.old_weak_table_set);
 
     let mut card_first_obj = std::mem::take(&mut store.gc.old_card_first_obj);
 
@@ -1296,6 +1307,7 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, req_usize: usize, gc_call_ret
         to_card_first_obj: &mut card_first_obj,
         extern_live: None,
         from_weak_tables: &young_weak_tables,
+        from_weak_tables_extra: None,
         live_weak_tables: &mut live_weak_tables,
         live_weak_table_set: &mut live_weak_table_set,
         oom: false,
@@ -1532,7 +1544,8 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, req_usize: usize, gc_call_ret
 
     store.gc.old_card_first_obj = card_first_obj;
     store.gc.old_alloc_ptr = final_old_alloc;
-    store.gc.weak_tables = live_weak_table_set;
+    store.gc.old_weak_tables = live_weak_tables;
+    store.gc.old_weak_table_set = live_weak_table_set;
     for inst in &mut store.instances {
         inst.const_roots_may_have_young = false;
     }
@@ -1638,7 +1651,9 @@ unsafe fn collect_major_gc(
     let code_ranges = store.sync_code_ranges();
 
     let mut extern_live = vec![false; store.gc.extern_arena.len()];
-    let old_weak_tables = std::mem::take(&mut store.gc.weak_tables);
+    let prev_old_weak_tables = std::mem::take(&mut store.gc.old_weak_tables);
+    let prev_old_weak_table_set = std::mem::take(&mut store.gc.old_weak_table_set);
+    let prev_young_weak_tables = std::mem::take(&mut store.gc.young_weak_tables);
     let mut live_weak_tables: Vec<u64> = Vec::new();
     let mut live_weak_table_set: HashSet<u64> = HashSet::new();
     let mut new_card_first_obj: Vec<u16> = Vec::new();
@@ -1655,7 +1670,9 @@ unsafe fn collect_major_gc(
         to_limit: to_base + target_cap as u64,
         to_card_first_obj: &mut new_card_first_obj,
         extern_live: Some(&mut extern_live),
-        from_weak_tables: &old_weak_tables,
+        from_weak_tables: &prev_old_weak_table_set,
+        from_weak_tables_extra: (!prev_young_weak_tables.is_empty())
+            .then_some(&prev_young_weak_tables),
         live_weak_tables: &mut live_weak_tables,
         live_weak_table_set: &mut live_weak_table_set,
         oom: false,
@@ -1764,7 +1781,9 @@ unsafe fn collect_major_gc(
     // ---- 4. Finalize weak tables, ephemerons, weak refs, and check OOM ----
     if col.oom {
         let _ = col;
-        store.gc.weak_tables = old_weak_tables;
+        store.gc.old_weak_tables = prev_old_weak_tables;
+        store.gc.old_weak_table_set = prev_old_weak_table_set;
+        store.gc.young_weak_tables = prev_young_weak_tables;
         store.gc.shrink_old_space(to_is_b, 0);
         return Err(GcHeapOutOfMemory::new((), req_bytes));
     }
@@ -1828,7 +1847,8 @@ unsafe fn collect_major_gc(
     let _ = col;
     drop(types_snap);
 
-    store.gc.weak_tables = live_weak_table_set;
+    store.gc.old_weak_tables = live_weak_tables;
+    store.gc.old_weak_table_set = live_weak_table_set;
     store.gc.old_card_first_obj = new_card_first_obj;
     for inst in &mut store.instances {
         inst.const_roots_may_have_young = false;
@@ -3799,7 +3819,13 @@ impl GcEphemeron {
         if (hdr as u32 & 6) != GC_HDR_KIND_ARRAY {
             return Err(Error::msg("register_table_raw target is not a GC array"));
         }
-        inner.gc.weak_tables.insert(ptr);
+        if ptr < inner.gc.nursery_base() {
+            if inner.gc.old_weak_table_set.insert(ptr) {
+                inner.gc.old_weak_tables.push(ptr);
+            }
+        } else {
+            inner.gc.young_weak_tables.insert(ptr);
+        }
         Ok(())
     }
 

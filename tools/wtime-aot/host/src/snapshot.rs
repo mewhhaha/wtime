@@ -1465,8 +1465,8 @@ where
         .collect();
 
     // 7. Capture WeakMap tables, WeakRefs, Ephemerons, and caller's extra roots.
-    let mut weak_tables_offs = Vec::with_capacity(store.gc.weak_tables.len());
-    for &ptr in &store.gc.weak_tables {
+    let mut weak_tables_offs = Vec::with_capacity(store.gc.old_weak_tables.len());
+    for &ptr in &store.gc.old_weak_tables {
         if ptr < old_base || ptr >= old_end {
             return Err(Error::msg("StoreSnapshot saw out-of-heap weak table"));
         }
@@ -2103,11 +2103,23 @@ where
     }
 
     // 7. Restore WeakMap tables, WeakRefs, Ephemerons, and clear past caught exceptions.
-    store.gc.weak_tables.clear();
+    store.gc.old_weak_tables.clear();
+    store.gc.old_weak_table_set.clear();
+    store.gc.young_weak_tables.clear();
     if !snap.weak_tables_offs.is_empty() {
-        store.gc.weak_tables.reserve(snap.weak_tables_offs.len());
+        store
+            .gc
+            .old_weak_tables
+            .reserve(snap.weak_tables_offs.len());
+        store
+            .gc
+            .old_weak_table_set
+            .reserve(snap.weak_tables_offs.len());
         for &off in &snap.weak_tables_offs {
-            store.gc.weak_tables.insert(new_old_base + off);
+            let ptr = new_old_base + off;
+            if store.gc.old_weak_table_set.insert(ptr) {
+                store.gc.old_weak_tables.push(ptr);
+            }
         }
     }
 
