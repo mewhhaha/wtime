@@ -3163,3 +3163,145 @@ fn edge_alloc_fold_stub_dedup_minor_root_skips_and_warm_restore() {
     }
     drop((owner_root, key_root));
 }
+
+#[test]
+fn single_local_gc_alloc_loop_and_spilled_folded_batch_survive_minor_gc() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .gc_heap_initial_size(64 * 1024);
+    let engine = Engine::new(&cfg).expect("engine");
+    let wasm = parse_wat(
+        r#"(module
+            (type $leaf (struct (field (mut i32))))
+            (type $pair (struct (field (ref $leaf)) (field (ref $leaf))))
+            (type $quad (struct (field (ref $leaf)) (field (ref $leaf)) (field (ref $leaf)) (field (ref $leaf))))
+            (global $sink_l (mut (ref null $leaf)) (ref.null $leaf))
+            (global $sink_q (mut (ref null $quad)) (ref.null $quad))
+
+            ;; Only 1 local ($i) besides param $n: R8/R9 are unused by Wasm locals, so
+            ;; pick_hoisted_interrupt_ptr_reg MUST NOT hoist across the ColdGcAllocStub!
+            (func (export "churn_one_local") (param $n i32) (result i32)
+                (local $i i32)
+                (loop $lp
+                    (if (i32.lt_s (local.get $i) (local.get $n))
+                        (then
+                            (global.set $sink_l (struct.new $leaf (local.get $i)))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $lp))))
+                (struct.get $leaf 0 (ref.as_non_null (global.get $sink_l))))
+
+            ;; High register pressure around a 5-object folded batch (4 leaves + 1 quad) to
+            ;; exercise both in-register LEA anchors and spilled tail-offset fallback across GC.
+            (func (export "spilled_batch") (param $n i32) (result i32)
+                (local $i i32) (local $acc i32)
+                (local $a i32) (local $b i32) (local $c i32) (local $d i32)
+                (local $e i32) (local $f i32) (local $g i32) (local $h i32)
+                (local $k i32) (local $m i32)
+                (local $q (ref null $quad))
+                (local.set $a (i32.const 1)) (local.set $b (i32.const 2))
+                (local.set $c (i32.const 3)) (local.set $d (i32.const 4))
+                (local.set $e (i32.const 5)) (local.set $f (i32.const 6))
+                (local.set $g (i32.const 7)) (local.set $h (i32.const 8))
+                (local.set $k (i32.const 9)) (local.set $m (i32.const 10))
+                (loop $lp
+                    (if (i32.lt_s (local.get $i) (local.get $n))
+                        (then
+                            (local.set $q
+                                (struct.new $quad
+                                    (struct.new $leaf (i32.add (local.get $i) (local.get $a)))
+                                    (struct.new $leaf (i32.add (local.get $i) (local.get $b)))
+                                    (struct.new $leaf (i32.add (local.get $i) (local.get $c)))
+                                    (struct.new $leaf (i32.add (local.get $i) (local.get $d)))))
+                            (global.set $sink_q (local.get $q))
+                            (local.set $acc
+                                (i32.add (local.get $acc)
+                                    (i32.add
+                                        (i32.add
+                                            (struct.get $leaf 0 (struct.get $quad 0 (ref.as_non_null (local.get $q))))
+                                            (struct.get $leaf 0 (struct.get $quad 1 (ref.as_non_null (local.get $q)))))
+                                        (i32.add
+                                            (struct.get $leaf 0 (struct.get $quad 2 (ref.as_non_null (local.get $q))))
+                                            (struct.get $leaf 0 (struct.get $quad 3 (ref.as_non_null (local.get $q))))))))
+                            (local.set $a (i32.xor (local.get $a) (local.get $e)))
+                            (local.set $b (i32.xor (local.get $b) (local.get $f)))
+                            (local.set $c (i32.xor (local.get $c) (local.get $g)))
+                            (local.set $d (i32.xor (local.get $d) (local.get $h)))
+                            (local.set $e (i32.xor (local.get $e) (local.get $k)))
+                            (local.set $f (i32.xor (local.get $f) (local.get $m)))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $lp))))
+                (local.get $acc))
+
+            ;; Unrolled 64-iteration bounded inner loop inside an outer loop.
+            (func (export "bounded_hash") (param $reps i32) (result i64)
+                (local $r i32) (local $i i32) (local $h i32) (local $acc i64)
+                (loop $outer
+                    (if (i32.lt_s (local.get $r) (local.get $reps))
+                        (then
+                            (local.set $i (i32.const 0))
+                            (local.set $h (local.get $r))
+                            (loop $inner
+                                (local.set $h (i32.add (i32.mul (local.get $h) (i32.const 31)) (local.get $i)))
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br_if $inner (i32.lt_s (local.get $i) (i32.const 64))))
+                            (local.set $acc (i64.add (local.get $acc) (i64.extend_i32_s (local.get $h))))
+                            (local.set $r (i32.add (local.get $r) (i32.const 1)))
+                            (br $outer))))
+                (local.get $acc))
+        )"#,
+    );
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).expect("instantiate");
+    let churn = inst
+        .get_typed_func::<i32, i32>(&mut store, "churn_one_local")
+        .unwrap();
+    let spilled = inst
+        .get_typed_func::<i32, i32>(&mut store, "spilled_batch")
+        .unwrap();
+    let bounded = inst
+        .get_typed_func::<i32, i64>(&mut store, "bounded_hash")
+        .unwrap();
+
+    assert_eq!(churn.call(&mut store, 20_000).unwrap(), 19_999);
+    assert!(
+        store.gc_count() >= 5,
+        "expected >= 5 GCs during churn_one_local, got {}",
+        store.gc_count()
+    );
+
+    let gc_before = store.gc_count();
+    let got_spilled = spilled.call(&mut store, 4_000).unwrap();
+    assert!(
+        store.gc_count() > gc_before,
+        "expected GCs during spilled_batch"
+    );
+    let mut expected_spilled = 0i32;
+    let (mut a, mut b, mut c, mut d, mut e, mut f, g, h, k, m) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    for i in 0..4_000i32 {
+        expected_spilled = expected_spilled
+            .wrapping_add(i.wrapping_add(a))
+            .wrapping_add(i.wrapping_add(b))
+            .wrapping_add(i.wrapping_add(c))
+            .wrapping_add(i.wrapping_add(d));
+        a ^= e;
+        b ^= f;
+        c ^= g;
+        d ^= h;
+        e ^= k;
+        f ^= m;
+    }
+    assert_eq!(got_spilled, expected_spilled);
+
+    let got_hash = bounded.call(&mut store, 200).unwrap();
+    let mut expected_hash = 0i64;
+    for r in 0..200i32 {
+        let mut hv = r;
+        for i in 0..64i32 {
+            hv = hv.wrapping_mul(31).wrapping_add(i);
+        }
+        expected_hash = expected_hash.wrapping_add(i64::from(hv));
+    }
+    assert_eq!(got_hash, expected_hash);
+}

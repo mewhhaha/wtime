@@ -3811,9 +3811,10 @@ fn stage5_wave2_rotation_alignment_memcopy_forward_and_inc_v6() {
         );
     }
     {
-        // `rel8` boundary safety: forward `jcc` crosses a misaligned `align16` label with
-        // displacement `+124` (after relaxation); inserting 13 B of NOPs would push it to `+137 > 127`,
-        // so `finish_labels` must skip padding that label rather than overflowing `i8`.
+        // `rel8` / `align16` boundary safety: forward `jcc` crosses a misaligned `align16` label
+        // with displacement `+124`; keeping it `rel32` preserves 16-byte alignment of `lbl_mid`
+        // without overflowing `i8` (1 B nop + 6 B `je rel32` + 9 B align pad => `lbl_mid` at 16,
+        // displacement `+133` to `lbl_far`).
         let mut a = Asm::new();
         let lbl_mid = a.new_label();
         let lbl_far = a.new_label();
@@ -3827,10 +3828,15 @@ fn stage5_wave2_rotation_alignment_memcopy_forward_and_inc_v6() {
         a.bind(lbl_far);
         a.ret();
         a.finish_labels().unwrap();
-        assert_eq!(a.code[1], 0x74, "expected relaxed je rel8");
         assert_eq!(
-            a.code[2] as i8, 124,
-            "rel8 displacement must stay exact +124"
+            &a.code[1..3],
+            &[0x0f, 0x84],
+            "crossing jcc near +127 B must stay je rel32 to preserve align16 headroom"
+        );
+        let disp = i32::from_le_bytes(a.code[3..7].try_into().unwrap());
+        assert_eq!(
+            disp, 133,
+            "je rel32 displacement must include the exact 9 B alignment pad (+133)"
         );
     }
 
@@ -11494,6 +11500,16 @@ fn x64_edge_opt_br_table_inline_array_sra_alloc_fold_and_stub_dedup() {
         "3 back-to-back fixed GC allocations must fold into 1 safepoint, got {}",
         asm3.safepoints.len()
     );
+    // Single-store batch commit: `mov [r11], r10` (`4d 89 13`) must appear only once for all 3 allocs.
+    let alloc_ptr_stores = asm3
+        .code
+        .windows(3)
+        .filter(|w| *w == [0x4d, 0x89, 0x13])
+        .count();
+    assert_eq!(
+        alloc_ptr_stores, 1,
+        "3 folded fixed GC allocations must commit gc_alloc_ptr once, got {alloc_ptr_stores}"
+    );
 
     let cfg4 = base_cfg.for_function(&irs[4]);
     let alloc4 = allocate_with_config(&irs[4], cfg4, None).unwrap();
@@ -11511,6 +11527,55 @@ fn x64_edge_opt_br_table_inline_array_sra_alloc_fold_and_stub_dedup() {
         1,
         "2 cold GC stubs with identical root set must deduplicate into 1 shared safepoint, got {}",
         asm4.safepoints.len()
+    );
+
+    // 4. Bounded 64-iteration leaf loop `f5` (even after 4x unrolling) elides the cancellation poll.
+    let cfg5 = base_cfg.for_function(&irs[5]);
+    let alloc5 = allocate_with_config(&irs[5], cfg5, None).unwrap();
+    let asm5 = super::lower::lower_ir_to_x64(
+        &irs[5],
+        &alloc5,
+        &module,
+        &layout,
+        &shared.consts,
+        TargetIsa::default(),
+    )
+    .unwrap();
+    let int_word_loads = asm5
+        .code
+        .windows(4)
+        .filter(|w| *w == (super::OFF_STORE_INTERRUPT_WORD).to_le_bytes())
+        .count();
+    assert_eq!(
+        int_word_loads, 0,
+        "bounded 64-iter leaf loop must elide cancellation poll even when unrolled, got {int_word_loads}"
+    );
+
+    // 5. Branch relaxation must preserve 16-byte loop alignment when a crossing branch sits near +127 B.
+    let mut align_asm = Asm::new();
+    let lbl_loop = align_asm.new_label();
+    let lbl_cold = align_asm.new_label();
+    align_asm.test_rr(false, Gp::Rdi, Gp::Rdi);
+    align_asm.jcc(Cond::Le, lbl_cold);
+    align_asm.xor_rr(false, Gp::Rax, Gp::Rax);
+    align_asm.mark_align16(lbl_loop);
+    align_asm.bind(lbl_loop);
+    align_asm.call_reloc(super::asm::RelocTarget::Func(0));
+    for _ in 0..37 {
+        align_asm.add_ri(false, Gp::Rax, 1); // ~116..125 bytes crossing loop
+    }
+    align_asm.cmp_rr(false, Gp::Rax, Gp::Rdi);
+    align_asm.jcc(Cond::L, lbl_loop);
+    align_asm.ret();
+    align_asm.bind(lbl_cold);
+    align_asm.xor_rr(false, Gp::Rax, Gp::Rax);
+    align_asm.ret();
+    align_asm.finish_labels().unwrap();
+    let loop_off = align_asm.relocs[0].patch_off - 1;
+    assert_eq!(
+        loop_off & 15,
+        0,
+        "crossing branch near +127 B must stay rel32 so loop header stays 16-byte aligned (off={loop_off:#x})"
     );
 
     // Full StoreCdylib compile with verify=true must succeed cleanly!

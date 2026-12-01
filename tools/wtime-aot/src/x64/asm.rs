@@ -527,6 +527,46 @@ impl Asm {
                 .ok_or_else(|| format!("unbound label {}", f.label.0))?;
             target_orig.push(t);
         }
+        // Precompute worst-case loop-alignment padding crossed by each branch so relaxing a
+        // cold prologue/trap branch near +/-127 bytes to `rel8` never prevents 16-byte loop
+        // alignment of a hot loop header it jumps over.
+        let align_pad_margin: Vec<i64> = if has_align16 && n_fix > 0 {
+            let code_len = self.code.len() as u32;
+            let mut sites: Vec<(u32, u8)> = self
+                .labels
+                .iter()
+                .zip(&self.align_labels)
+                .filter_map(|(&off, &want)| (want != 0).then_some(off).flatten().map(|o| (o, want)))
+                .filter(|&(off, _)| off > 0 && off < code_len)
+                .collect();
+            sites.sort_unstable_by_key(|&(off, _)| off);
+            let mut dedup: Vec<(u32, u8)> = Vec::with_capacity(sites.len());
+            for (off, req) in sites {
+                if let Some(last) = dedup.last_mut()
+                    && last.0 == off
+                {
+                    last.1 = last.1.max(req);
+                } else {
+                    dedup.push((off, req));
+                }
+            }
+            self.fixups
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let tgt = target_orig[i];
+                    let mut m = 0i64;
+                    for &(off, req) in &dedup {
+                        if (f.inst_off < off && tgt >= off) || (f.inst_off >= off && tgt < off) {
+                            m += i64::from(req.saturating_sub(1));
+                        }
+                    }
+                    m
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Monotonic branch relaxation (up to 4 passes catch cascading shrinks cleanly):
         // - `jmp` directly to the immediately following instruction (`rel == 0`): 5 B -> 0 B (saves 5 B)
@@ -578,7 +618,13 @@ impl Asm {
                         0
                     };
                     let rel = (t_cur - adj) - ip_cur;
-                    if i8::try_from(rel).is_ok() {
+                    let margin = align_pad_margin.get(i).copied().unwrap_or(0);
+                    let fits_with_margin = if rel >= 0 {
+                        i8::try_from(rel.saturating_add(margin)).is_ok()
+                    } else {
+                        i8::try_from(rel.saturating_sub(margin)).is_ok()
+                    };
+                    if i8::try_from(rel).is_ok() && fits_with_margin {
                         mode[i] = 1;
                         any_changed = true;
                         changed = true;
