@@ -699,19 +699,24 @@ impl GcHeap {
         w != 0 && (w & 1) == 0 && w >= self.nursery_base()
     }
 
+    #[inline]
     pub(crate) fn push_root_scope(&mut self) {
         self.scope_starts.push(self.scoped_roots.len());
     }
 
+    #[inline]
     pub(crate) fn pop_root_scope(&mut self) {
         let Some(start) = self.scope_starts.pop() else {
             return;
         };
-        for index in start..self.scoped_roots.len() {
-            let (slot, generation) = self.scoped_roots[index];
-            self.free_host_root(slot, generation);
+        let len = self.scoped_roots.len();
+        if start < len {
+            for index in start..len {
+                let (slot, generation) = self.scoped_roots[index];
+                self.free_host_root(slot, generation);
+            }
+            self.scoped_roots.truncate(start);
         }
-        self.scoped_roots.truncate(start);
         // Keep enough capacity for ordinary calls. Large nested calls can
         // grow the stack while active and release it after the outer scope.
         if self.scope_starts.is_empty() && self.scoped_roots.capacity() > 128 {
@@ -720,6 +725,7 @@ impl GcHeap {
     }
 
     /// Allocates a host root slot; if a `RootScope` is active, attaches it to the innermost scope.
+    #[inline]
     pub(crate) fn alloc_host_root(
         &mut self,
         value: u64,
@@ -755,6 +761,7 @@ impl GcHeap {
         (idx, generation)
     }
 
+    #[inline]
     pub(crate) fn free_host_root(&mut self, idx: u32, generation: u32) {
         if let Some(slot) = self.host_roots.get_mut(idx as usize)
             && slot.alive

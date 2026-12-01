@@ -2175,6 +2175,9 @@ where
     store.gc.weak_refs_may_have_young = false;
     store.gc.ephemerons_may_have_young = false;
     store.gc.exn_objects_may_have_young = false;
+    store.stamped_stack_floor = 0;
+    store.stamped_instances_len = 0;
+    store.last_caller_code_range = (0, 0, 0, 0);
 
     // 8. Reconstruct caller's `OwnedRooted<EqRef>` roots in destination Store.
     let mut out_roots = Vec::with_capacity(snap.extra_roots.len());

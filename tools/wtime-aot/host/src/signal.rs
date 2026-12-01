@@ -41,7 +41,7 @@ unsafe extern "C" {
 #[repr(C)]
 pub(crate) struct ActiveWasmFrame {
     pub(crate) prev: *mut ActiveWasmFrame,
-    pub(crate) jmp_buf: SigJmpBuf,
+    pub(crate) jmp_buf: std::mem::MaybeUninit<SigJmpBuf>,
     pub(crate) store_ptr: *mut StoreState,
     pub(crate) trap_code: u32,
 }
@@ -435,7 +435,7 @@ unsafe extern "C" fn trap_signal_handler(
                 if !frame.is_null() {
                     unsafe {
                         (*frame).trap_code = TRAP_INTERRUPT_CODE;
-                        siglongjmp(std::ptr::addr_of_mut!((*frame).jmp_buf), 1);
+                        siglongjmp((*frame).jmp_buf.as_mut_ptr(), 1);
                     }
                 }
             }
@@ -472,7 +472,7 @@ unsafe extern "C" fn trap_signal_handler(
             };
             unsafe {
                 (*frame).trap_code = code;
-                siglongjmp(std::ptr::addr_of_mut!((*frame).jmp_buf), 1);
+                siglongjmp((*frame).jmp_buf.as_mut_ptr(), 1);
             }
         }
     }

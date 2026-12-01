@@ -117,6 +117,15 @@ impl std::error::Error for ThrownExnSignal {}
 pub type ErasedHostCallback =
     Arc<dyn Fn(*mut StoreInner, *mut (), *const u64, *mut u64) -> Result<()> + Send + Sync>;
 
+const NO_INSTANCE: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+pub(crate) enum ActiveCaller {
+    None,
+    Resolved(u32),
+    Unresolved { gc_stack_chain: usize, entry: u32 },
+}
+
 pub(crate) struct HostFuncEntry {
     pub(crate) ty: FuncType,
     pub(crate) cb: ErasedHostCallback,
@@ -248,15 +257,6 @@ pub(crate) enum MemRef {
     Shared(SharedMemory),
 }
 
-/// Tracks the calling Wasm instance during a Wasm -> Host callback, resolved lazily only if
-/// the host callback actually calls `Caller::get_export` / `Caller::get_module_export`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActiveCaller {
-    None,
-    Unresolved,
-    Resolved(Option<usize>),
-}
-
 /// Core non-generic Store runtime state.
 ///
 /// `#[repr(C)]` with `state: StoreState` at offset `0` so C callbacks receiving `*mut StoreState`
@@ -291,9 +291,10 @@ pub struct StoreInner {
     pub(crate) pending_exn_ptr: Option<u64>,
     pub(crate) fuel: Option<u64>,
     pub(crate) active_entry_instance: Option<usize>,
-    pub(crate) active_caller_instance: ActiveCaller,
-    pub(crate) last_stamped_stack_floor: u64,
-    pub(crate) last_stamped_instance_count: usize,
+    pub(crate) active_caller: ActiveCaller,
+    pub(crate) last_caller_code_range: (usize, usize, usize, usize),
+    pub(crate) stamped_stack_floor: u64,
+    pub(crate) stamped_instances_len: usize,
     pub(crate) types_snapshot: Arc<[CanonTypeInfo]>,
     pub(crate) synced_types_version: u64,
     pub(crate) code_ranges_snapshot: Arc<[RegisteredCodeRange]>,
@@ -400,9 +401,10 @@ impl StoreInner {
             pending_exn_ptr: None,
             fuel: if cfg.consume_fuel { Some(0) } else { None },
             active_entry_instance: None,
-            active_caller_instance: ActiveCaller::None,
-            last_stamped_stack_floor: 0,
-            last_stamped_instance_count: 0,
+            active_caller: ActiveCaller::None,
+            last_caller_code_range: (0, 0, 0, 0),
+            stamped_stack_floor: 0,
+            stamped_instances_len: 0,
             types_snapshot,
             synced_types_version,
             code_ranges_snapshot,
@@ -497,9 +499,7 @@ impl StoreInner {
     /// Stamps `OFF_STACK_FLOOR` on every instantiated module `Ctx` for the current OS thread/fiber.
     pub(crate) fn stamp_stack_floors(&mut self) {
         let floor = current_thread_stack_floor(self.engine.config().max_wasm_stack);
-        if floor == self.last_stamped_stack_floor
-            && self.instances.len() == self.last_stamped_instance_count
-        {
+        if self.stamped_stack_floor == floor && self.stamped_instances_len == self.instances.len() {
             return;
         }
         for inst in &mut self.instances {
@@ -511,20 +511,64 @@ impl StoreInner {
             };
             unsafe { *ptr = floor };
         }
-        self.last_stamped_stack_floor = floor;
-        self.last_stamped_instance_count = self.instances.len();
+        self.stamped_stack_floor = floor;
+        self.stamped_instances_len = self.instances.len();
     }
 
+    #[inline]
     pub(crate) fn resolve_active_caller(&mut self) -> Option<usize> {
-        match self.active_caller_instance {
+        match self.active_caller {
             ActiveCaller::None => None,
-            ActiveCaller::Resolved(idx) => idx,
-            ActiveCaller::Unresolved => {
-                let resolved = resolve_caller_instance(self);
-                self.active_caller_instance = ActiveCaller::Resolved(resolved);
+            ActiveCaller::Resolved(idx) => Some(idx as usize),
+            ActiveCaller::Unresolved {
+                gc_stack_chain,
+                entry,
+            } => {
+                let entry_opt = (entry != NO_INSTANCE).then_some(entry as usize);
+                let resolved = self.resolve_caller_instance_inner(gc_stack_chain, entry_opt);
+                self.active_caller = match resolved {
+                    Some(idx) if idx < NO_INSTANCE as usize => ActiveCaller::Resolved(idx as u32),
+                    _ => ActiveCaller::None,
+                };
                 resolved
             }
         }
+    }
+
+    fn resolve_caller_instance_inner(
+        &mut self,
+        chain_ptr: usize,
+        entry: Option<usize>,
+    ) -> Option<usize> {
+        if chain_ptr != 0 {
+            let node = unsafe { *(chain_ptr as *const crate::abi::GcStackChainNode) };
+            if node.outer_paused_ret_rsp != 0 {
+                let ret_pc = unsafe { *(node.outer_paused_ret_rsp as *const usize) };
+                if let Some(entry_idx) = entry
+                    && let Some(inst) = self.instances.get(entry_idx)
+                {
+                    let d = &inst.module.inner.so.desc;
+                    if ret_pc >= d.code_start && ret_pc < d.code_end {
+                        return Some(entry_idx);
+                    }
+                }
+                let instances_len = self.instances.len();
+                let (cached_start, cached_end, cached_idx, cached_len) =
+                    self.last_caller_code_range;
+                if cached_len == instances_len && ret_pc >= cached_start && ret_pc < cached_end {
+                    return Some(cached_idx);
+                }
+                for (idx, inst) in self.instances.iter().enumerate().rev() {
+                    let d = &inst.module.inner.so.desc;
+                    if ret_pc >= d.code_start && ret_pc < d.code_end {
+                        self.last_caller_code_range =
+                            (d.code_start, d.code_end, idx, instances_len);
+                        return Some(idx);
+                    }
+                }
+            }
+        }
+        entry
     }
 
     /// Applies `StoreLimits` (clamping private memory cap, table element cap, and GC heap cap).
@@ -862,21 +906,28 @@ extern "C" fn store_host_call_cb(
         store.state.last_trap_code = TRAP_HOST_STORED_ERROR;
         return TRAP_HOST_STORED_ERROR;
     };
-    // SAFETY: `store.host_funcs` is strictly append-only for the lifetime of `StoreInner`;
-    // the heap-allocated `Arc` inner target stays pinned and alive even if the `Vec` grows.
+    // SAFETY: `store.host_funcs` is append-only for the lifetime of `StoreInner`,
+    // so the `Arc`-owned callback at `cb_ptr` remains alive at a stable address
+    // even if the callback re-entrantly registers new host functions.
     let cb_ptr = Arc::as_ptr(&entry.cb);
     let user_data = store.user_data_ptr;
 
-    // Resolve the calling Wasm instance lazily only if `Caller::get_export` is invoked.
-    let prev_caller = store.active_caller_instance;
-    store.active_caller_instance = ActiveCaller::Unresolved;
+    let prev_caller = store.active_caller;
+    store.active_caller = ActiveCaller::Unresolved {
+        gc_stack_chain: store.state.gc_stack_chain as usize,
+        entry: store
+            .active_entry_instance
+            .and_then(|idx| u32::try_from(idx).ok())
+            .filter(|&idx| idx != NO_INSTANCE)
+            .unwrap_or(NO_INSTANCE),
+    };
 
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        (*cb_ptr)(store as *mut StoreInner, user_data, args_ptr, rets_ptr)
+        (&*cb_ptr)(store as *mut StoreInner, user_data, args_ptr, rets_ptr)
     }));
 
     let store = unsafe { &mut *(store_ptr as *mut StoreInner) };
-    store.active_caller_instance = prev_caller;
+    store.active_caller = prev_caller;
 
     match res {
         Ok(Ok(())) => 0,
@@ -896,31 +947,6 @@ extern "C" fn store_host_call_cb(
             TRAP_HOST_PANIC
         }
     }
-}
-
-fn resolve_caller_instance(store: &StoreInner) -> Option<usize> {
-    let chain_ptr = store.state.gc_stack_chain;
-    if chain_ptr != 0 {
-        let node = unsafe { *(chain_ptr as *const crate::abi::GcStackChainNode) };
-        if node.outer_paused_ret_rsp != 0 {
-            let ret_pc = unsafe { *(node.outer_paused_ret_rsp as *const usize) };
-            if let Some(entry_idx) = store.active_entry_instance
-                && let Some(inst) = store.instances.get(entry_idx)
-            {
-                let d = &inst.module.inner.so.desc;
-                if ret_pc >= d.code_start && ret_pc < d.code_end {
-                    return Some(entry_idx);
-                }
-            }
-            for (idx, inst) in store.instances.iter().enumerate().rev() {
-                let d = &inst.module.inner.so.desc;
-                if ret_pc >= d.code_start && ret_pc < d.code_end {
-                    return Some(idx);
-                }
-            }
-        }
-    }
-    store.active_entry_instance
 }
 
 // =========================================================================

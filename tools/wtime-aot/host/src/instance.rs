@@ -415,11 +415,29 @@ impl Func {
             return Err(Error::msg("Func::call argument/result arity mismatch"));
         }
 
-        // Pack flat u64 args buffer.
-        let mut args_buf = Vec::with_capacity(wparams.len() * 2);
-        for (val, &vt) in params.iter().zip(&wparams) {
-            append_flat_words(inner, val, vt, |word| args_buf.push(word))?;
+        // Pack flat u64 args buffer on the stack for typical arities.
+        let mut args_stack = [0u64; 24];
+        let mut args_heap: Vec<u64> = Vec::new();
+        let mut args_len = 0usize;
+        let use_heap_args = wparams.len() * 2 > args_stack.len();
+        if use_heap_args {
+            args_heap.reserve(wparams.len() * 2);
+            for (val, &vt) in params.iter().zip(&wparams) {
+                append_flat_words(inner, val, vt, |word| args_heap.push(word))?;
+            }
+        } else {
+            for (val, &vt) in params.iter().zip(&wparams) {
+                append_flat_words(inner, val, vt, |word| {
+                    args_stack[args_len] = word;
+                    args_len += 1;
+                })?;
+            }
         }
+        let args_slice = if use_heap_args {
+            args_heap.as_slice()
+        } else {
+            &args_stack[..args_len]
+        };
         let ret_words: usize = wresults
             .iter()
             .map(|&vt| {
@@ -430,9 +448,17 @@ impl Func {
                 }
             })
             .sum();
-        let mut rets_buf = vec![0u64; ret_words.max(1)];
+        let ret_len = ret_words.max(1);
+        let mut rets_stack = [0u64; 8];
+        let mut rets_heap: Vec<u64>;
+        let rets_slice: &mut [u64] = if ret_len <= rets_stack.len() {
+            &mut rets_stack[..ret_len]
+        } else {
+            rets_heap = vec![0u64; ret_len];
+            rets_heap.as_mut_slice()
+        };
 
-        invoke_store_func_raw(inner, fr, None, &args_buf, &mut rets_buf)?;
+        invoke_store_func_raw(inner, fr, None, args_slice, rets_slice)?;
 
         // Unpack flat u64 results buffer.
         let mut cursor = 0usize;
@@ -442,7 +468,7 @@ impl Func {
             } else {
                 1
             };
-            *slot = Val::from_abi_words(inner, vt, &rets_buf[cursor..cursor + n])?;
+            *slot = Val::from_abi_words(inner, vt, &rets_slice[cursor..cursor + n])?;
             cursor += n;
         }
         Ok(())
@@ -499,13 +525,34 @@ impl<Params: WasmParams, Results: WasmResults> TypedFunc<Params, Results> {
             return Err(Error::msg("TypedFunc::call called on wrong Store"));
         }
         let fr = unsafe { *self.func.func_ref_ptr };
-        let mut args_buf = [0u64; 24];
-        let mut rets_buf = [0u64; 24];
+        let mut args_small;
+        let mut args_large;
         let mut argc = 0usize;
-        params.write_flat(inner, &mut args_buf, &mut argc)?;
-        invoke_store_func_raw(inner, fr, self.tramp, &args_buf[..argc], &mut rets_buf)?;
+        let args_slice: &[u64] = if Params::MAX_WORDS == 0 {
+            &[]
+        } else if Params::MAX_WORDS <= 4 {
+            args_small = [0u64; 4];
+            params.write_flat(inner, &mut args_small, &mut argc)?;
+            &args_small[..argc]
+        } else {
+            args_large = [0u64; 24];
+            params.write_flat(inner, &mut args_large, &mut argc)?;
+            &args_large[..argc]
+        };
+        let mut rets_small;
+        let mut rets_large;
+        let rets_slice: &mut [u64] = if Results::MAX_WORDS == 0 {
+            &mut []
+        } else if Results::MAX_WORDS <= 2 {
+            rets_small = [0u64; 2];
+            &mut rets_small
+        } else {
+            rets_large = [0u64; 24];
+            &mut rets_large
+        };
+        invoke_store_func_raw(inner, fr, self.tramp, args_slice, rets_slice)?;
         let mut rc = 0usize;
-        Results::read_flat(inner, &rets_buf, &mut rc)
+        Results::read_flat(inner, rets_slice, &mut rc)
     }
 }
 
@@ -527,17 +574,17 @@ fn invoke_store_func_raw(
         // the heap-allocated `Arc` inner target stays pinned and alive even if the `Vec` grows.
         let cb_ptr = Arc::as_ptr(&entry.cb);
         let user_data = inner.user_data_ptr;
-        let prev_caller = inner.active_caller_instance;
-        inner.active_caller_instance = ActiveCaller::None;
+        let prev_caller = inner.active_caller;
+        inner.active_caller = ActiveCaller::None;
         let res = unsafe {
-            (*cb_ptr)(
+            (&*cb_ptr)(
                 inner as *mut StoreInner,
                 user_data,
                 args_buf.as_ptr(),
                 rets_buf.as_mut_ptr(),
             )
         };
-        inner.active_caller_instance = prev_caller;
+        inner.active_caller = prev_caller;
         return res;
     }
 
@@ -573,14 +620,14 @@ fn invoke_store_func_raw(
 
     let mut frame = ActiveWasmFrame {
         prev: std::ptr::null_mut(),
-        jmp_buf: crate::signal::SigJmpBuf::default(),
+        jmp_buf: MaybeUninit::uninit(),
         store_ptr: store_state_ptr,
         trap_code: 0,
     };
 
     let status: u32 = unsafe {
         push_active_frame(&mut frame);
-        let rc = if sigsetjmp(std::ptr::addr_of_mut!(frame.jmp_buf), 0) == 0 {
+        let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
             tramp(
                 fr.ctx_ptr,
                 fr.code_ptr,
@@ -1338,13 +1385,13 @@ impl Instance {
         let saved_init_len = inner.state.gc_init_roots_len;
         let mut frame = ActiveWasmFrame {
             prev: std::ptr::null_mut(),
-            jmp_buf: crate::signal::SigJmpBuf::default(),
+            jmp_buf: MaybeUninit::uninit(),
             store_ptr: store_state_ptr,
             trap_code: 0,
         };
         let status: u32 = unsafe {
             push_active_frame(&mut frame);
-            let rc = if sigsetjmp(std::ptr::addr_of_mut!(frame.jmp_buf), 0) == 0 {
+            let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
                 init_fn(ctx_ptr)
             } else {
                 inner.state.gc_walk_stop_rsp = saved_stop;
@@ -1914,7 +1961,7 @@ fn make_dynamic_host_callback<T: 'static>(
         inner.gc.push_root_scope();
         let res = (|| {
             let data = unsafe { &mut *(user_data as *mut T) };
-            let mut in_stack = [const { Val::I32(0) }; 8];
+            let mut in_stack = [const { Val::I32(0) }; 16];
             let mut in_heap;
             let in_vals = match in_stack.get_mut(..wparams.len()) {
                 Some(values) => values,
@@ -1976,13 +2023,13 @@ fn make_unchecked_host_callback<T: 'static>(
         const STACK_SLOTS: usize = 16;
         let inner = unsafe { &mut *store_ptr };
         let data = unsafe { &mut *(user_data as *mut T) };
-        let mut stack_buf = [MaybeUninit::<ValRaw>::uninit(); STACK_SLOTS];
+        let mut stack_buf = [const { MaybeUninit::<ValRaw>::uninit() }; STACK_SLOTS];
         let mut heap_buf: Vec<MaybeUninit<ValRaw>>;
         let raw_buf: &mut [MaybeUninit<ValRaw>] = if n_slots <= STACK_SLOTS {
             &mut stack_buf[..n_slots]
         } else {
             heap_buf = vec![MaybeUninit::uninit(); n_slots];
-            &mut heap_buf
+            heap_buf.as_mut_slice()
         };
         let mut cursor = 0usize;
         for (i, &vt) in wparams.iter().enumerate() {
@@ -2211,6 +2258,8 @@ unsafe fn read_val_from_cell(
 // =========================================================================
 
 pub trait WasmTy: Sized {
+    const MAX_WORDS: usize = 1;
+    const NEEDS_ROOT_SCOPE: bool = false;
     fn val_type() -> ValType;
     fn check_wasm_type(vt: wtime_types::ValType) -> Result<()>;
     fn write_word(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()>;
@@ -2350,6 +2399,7 @@ impl WasmTy for f64 {
 macro_rules! impl_wasm_ty_rooted {
     ($ref_ty:ty, $val_ty:expr, $non_null_val_ty:expr, $is_ext:expr, $is_exn:expr) => {
         impl WasmTy for Option<Rooted<$ref_ty>> {
+            const NEEDS_ROOT_SCOPE: bool = true;
             fn val_type() -> ValType {
                 $val_ty
             }
@@ -2385,6 +2435,7 @@ macro_rules! impl_wasm_ty_rooted {
         }
 
         impl WasmTy for Rooted<$ref_ty> {
+            const NEEDS_ROOT_SCOPE: bool = true;
             fn val_type() -> ValType {
                 $non_null_val_ty
             }
@@ -2524,6 +2575,7 @@ impl WasmTy for Option<Func> {
 }
 
 pub trait WasmParams: Sized {
+    const MAX_WORDS: usize;
     fn val_types() -> Vec<ValType>;
     fn check_types(tys: &[wtime_types::ValType]) -> Result<()>;
     fn write_flat(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()>;
@@ -2531,6 +2583,7 @@ pub trait WasmParams: Sized {
 }
 
 pub trait WasmResults: Sized {
+    const MAX_WORDS: usize;
     fn val_types() -> Vec<ValType>;
     fn check_types(tys: &[wtime_types::ValType]) -> Result<()>;
     fn write_flat(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()>;
@@ -2538,6 +2591,7 @@ pub trait WasmResults: Sized {
 }
 
 impl WasmParams for () {
+    const MAX_WORDS: usize = 0;
     fn val_types() -> Vec<ValType> {
         Vec::new()
     }
@@ -2557,6 +2611,7 @@ impl WasmParams for () {
 }
 
 impl WasmResults for () {
+    const MAX_WORDS: usize = 0;
     fn val_types() -> Vec<ValType> {
         Vec::new()
     }
@@ -2576,6 +2631,7 @@ impl WasmResults for () {
 }
 
 impl<T: WasmTy> WasmParams for T {
+    const MAX_WORDS: usize = T::MAX_WORDS;
     fn val_types() -> Vec<ValType> {
         vec![T::val_type()]
     }
@@ -2594,6 +2650,7 @@ impl<T: WasmTy> WasmParams for T {
 }
 
 impl<T: WasmTy> WasmResults for T {
+    const MAX_WORDS: usize = T::MAX_WORDS;
     fn val_types() -> Vec<ValType> {
         vec![T::val_type()]
     }
@@ -2614,6 +2671,7 @@ impl<T: WasmTy> WasmResults for T {
 macro_rules! impl_wasm_tuples {
     ($($t:ident : $idx:tt),+) => {
         impl<$($t: WasmTy),+> WasmParams for ($($t,)+) {
+            const MAX_WORDS: usize = 0 $(+ $t::MAX_WORDS)+;
             fn val_types() -> Vec<ValType> {
                 vec![$($t::val_type()),+]
             }
@@ -2635,6 +2693,7 @@ macro_rules! impl_wasm_tuples {
         }
 
         impl<$($t: WasmTy),+> WasmResults for ($($t,)+) {
+            const MAX_WORDS: usize = 0 $(+ $t::MAX_WORDS)+;
             fn val_types() -> Vec<ValType> {
                 vec![$($t::val_type()),+]
             }
@@ -2713,30 +2772,33 @@ macro_rules! impl_into_func {
                 let n_params = ft.params().len();
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, _user_data, args_ptr, rets_ptr| {
+                    let need_scope: bool = false $(|| $p::NEEDS_ROOT_SCOPE)*;
                     let inner = unsafe { &mut *store_ptr };
-                    inner.gc.push_root_scope();
-                    let args_slice = if n_params == 0 {
-                        &[]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(args_ptr, n_params) }
-                    };
-                    let mut ac = 0usize;
-                    $(let $p = $p::read_word(inner, args_slice, &mut ac)?;)*
-                    let res = (self)($($p),*).into_results();
-                    let inner = unsafe { &mut *store_ptr };
-                    let write_res = match res {
-                        Ok(ret_val) => {
-                            let rets_slice = if n_results == 0 {
-                                &mut []
-                            } else {
-                                unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_results) }
-                            };
-                            let mut rc = 0usize;
-                            ret_val.write_flat(inner, rets_slice, &mut rc)
-                        }
-                        Err(e) => Err(e),
-                    };
-                    inner.gc.pop_root_scope();
+                    if need_scope {
+                        inner.gc.push_root_scope();
+                    }
+                    let write_res = (|| {
+                        let args_slice = if n_params == 0 {
+                            &[]
+                        } else {
+                            unsafe { std::slice::from_raw_parts(args_ptr, n_params) }
+                        };
+                        let mut ac = 0usize;
+                        $(let $p = $p::read_word(inner, args_slice, &mut ac)?;)*
+                        let ret_val = (self)($($p),*).into_results()?;
+                        let inner = unsafe { &mut *store_ptr };
+                        let rets_slice = if n_results == 0 {
+                            &mut []
+                        } else {
+                            unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_results) }
+                        };
+                        let mut rc = 0usize;
+                        ret_val.write_flat(inner, rets_slice, &mut rc)
+                    })();
+                    if need_scope {
+                        let inner = unsafe { &mut *store_ptr };
+                        inner.gc.pop_root_scope();
+                    }
                     write_res
                 });
                 (ft, cb)
@@ -2762,30 +2824,28 @@ macro_rules! impl_into_func {
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
                     let inner = unsafe { &mut *store_ptr };
-                    let data = unsafe { &mut *(user_data as *mut T) };
                     inner.gc.push_root_scope();
-                    let args_slice = if n_params == 0 {
-                        &[]
-                    } else {
-                        unsafe { std::slice::from_raw_parts(args_ptr, n_params) }
-                    };
-                    let mut ac = 0usize;
-                    $(let $p = $p::read_word(inner, args_slice, &mut ac)?;)*
-                    let caller = Caller { inner, data };
-                    let res = (self)(caller, $($p),*).into_results();
+                    let write_res = (|| {
+                        let data = unsafe { &mut *(user_data as *mut T) };
+                        let args_slice = if n_params == 0 {
+                            &[]
+                        } else {
+                            unsafe { std::slice::from_raw_parts(args_ptr, n_params) }
+                        };
+                        let mut ac = 0usize;
+                        $(let $p = $p::read_word(inner, args_slice, &mut ac)?;)*
+                        let caller = Caller { inner, data };
+                        let ret_val = (self)(caller, $($p),*).into_results()?;
+                        let inner = unsafe { &mut *store_ptr };
+                        let rets_slice = if n_results == 0 {
+                            &mut []
+                        } else {
+                            unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_results) }
+                        };
+                        let mut rc = 0usize;
+                        ret_val.write_flat(inner, rets_slice, &mut rc)
+                    })();
                     let inner = unsafe { &mut *store_ptr };
-                    let write_res = match res {
-                        Ok(ret_val) => {
-                            let rets_slice = if n_results == 0 {
-                                &mut []
-                            } else {
-                                unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_results) }
-                            };
-                            let mut rc = 0usize;
-                            ret_val.write_flat(inner, rets_slice, &mut rc)
-                        }
-                        Err(e) => Err(e),
-                    };
                     inner.gc.pop_root_scope();
                     write_res
                 });
