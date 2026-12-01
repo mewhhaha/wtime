@@ -14897,12 +14897,9 @@ fn pick_hoisted_interrupt_ptr_reg(
             }
         }
     }
-    for cand in [Gp::R9, Gp::R8] {
-        if (used_mask & (1 << cand.id())) == 0 {
-            return Some(cand);
-        }
-    }
-    None
+    [Gp::R9, Gp::R8]
+        .into_iter()
+        .find(|&cand| (used_mask & (1 << cand.id())) == 0)
 }
 
 /// Returns `true` iff loop header `bid` is a provably terminating, call/atomic-free 1-block or

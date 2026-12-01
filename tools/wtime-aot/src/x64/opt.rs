@@ -3844,7 +3844,7 @@ fn inline_single_caller(
                 INLINE_MAX_CONST_DIV_CALLEE_VALS
             };
             // Reject obviously oversized or non-inlinable callees BEFORE computing `try_compute_in_loop_blocks`!
-            if !caller_can_inline_br_tables(&caller_ir, callee_ir)
+            if !caller_can_inline_br_tables(caller_ir, callee_ir)
                 || c_insts > hard_max_insts
                 || c_blocks > hard_max_blocks
                 || c_vals > hard_max_vals

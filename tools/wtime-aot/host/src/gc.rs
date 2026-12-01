@@ -1069,7 +1069,6 @@ impl<'a> Collector<'a> {
 /// Traces all Store strong roots (Wasm stack frames, reentrant chain, init roots, globals,
 /// passive elem ranges, standalone globals, dynamic tables, host roots, exception objects).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 unsafe fn trace_all_strong_roots(
     col: &mut Collector<'_>,
     state: &StoreState,
