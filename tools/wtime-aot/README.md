@@ -124,6 +124,13 @@ cd out && cargo build --release
 out/target/release/aot-module [--timing-json path] [-- program arguments]
 ```
 
+When linking C sources emitted by `--backend c --blot-cdylib` on Linux,
+`-DWT_LINEAR_MEMORY_NO_THP` gives each guest's linear memory its own mapping
+and requests base pages with `MADV_NOHUGEPAGE`. This can reduce peak RSS for
+guests that touch a small part of their reservation on hosts with transparent
+huge pages enabled. The advice is best effort. The Wasm memory limits and
+Blot ABI stay the same.
+
 ## Supported Features by Target
 
 - **Goose standalone (`--backend rust`)**:

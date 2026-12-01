@@ -4976,6 +4976,38 @@ fn emit_rt_exports_c(
     let mut s = String::with_capacity(64 * 1024);
     s.push_str("#define WT_NEED_LIBC 1\n#include \"types.h\"\n\n");
     s.push_str("#define WT_EXPORT __attribute__((visibility(\"default\")))\n\n");
+    s.push_str(
+        r#"#if defined(__linux__) && defined(WT_LINEAR_MEMORY_NO_THP)
+#include <sys/mman.h>
+#endif
+
+static inline size_t wt_linear_memory_size(uint64_t max_pages) {
+  return max_pages ? (size_t)(max_pages * WT_PAGE) : 1;
+}
+
+static inline uint8_t *wt_linear_memory_alloc(size_t size) {
+#if defined(__linux__) && defined(WT_LINEAR_MEMORY_NO_THP)
+  void *memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (memory == MAP_FAILED) return NULL;
+  // The dedicated mapping keeps page advice away from other host allocations.
+  (void)madvise(memory, size, MADV_NOHUGEPAGE);
+  return (uint8_t *)memory;
+#else
+  return (uint8_t *)calloc(size, 1);
+#endif
+}
+
+static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
+#if defined(__linux__) && defined(WT_LINEAR_MEMORY_NO_THP)
+  (void)munmap(memory, size);
+#else
+  (void)size;
+  free(memory);
+#endif
+}
+
+"#,
+    );
 
     let mut root_calls = BTreeSet::new();
     for targets in &module.ci_targets {
@@ -5400,11 +5432,11 @@ fn emit_rt_exports_c(
          \x20 if ({mem_min}ULL > max_p) {{ if (trap_out) *trap_out = TRAP_MEM_TOO_LARGE; return NULL; }}\n\
          \x20 BlotHandle *h = (BlotHandle *)calloc(1, sizeof(BlotHandle));\n\
          \x20 if (!h) {{ if (trap_out) *trap_out = TRAP_ALLOC_FAILED; return NULL; }}\n\
-         \x20 size_t alloc_sz = max_p ? (size_t)(max_p * WT_PAGE) : 1;\n\
-         \x20 h->mem = (uint8_t *)calloc(alloc_sz, 1);\n\
+         \x20 size_t alloc_sz = wt_linear_memory_size(max_p);\n\
+         \x20 h->mem = wt_linear_memory_alloc(alloc_sz);\n\
          \x20 if (!h->mem) {{ free(h); if (trap_out) *trap_out = TRAP_ALLOC_FAILED; return NULL; }}\n\
          \x20 h->ctx.stack_floor = wt_stack_floor();\n\
-         \x20 {{ uint8_t wt_sp; if (WT_UNLIKELY((uintptr_t)&wt_sp <= h->ctx.stack_floor)) {{ if (trap_out) *trap_out = TRAP_CALL_STACK; free(h->mem); free(h); return NULL; }} }}\n\
+         \x20 {{ uint8_t wt_sp; if (WT_UNLIKELY((uintptr_t)&wt_sp <= h->ctx.stack_floor)) {{ if (trap_out) *trap_out = TRAP_CALL_STACK; wt_linear_memory_free(h->mem, alloc_sz); free(h); return NULL; }} }}\n\
          \x20 h->ctx.mem.len = (size_t)({mem_min}ULL * WT_PAGE);\n\
          \x20 h->ctx.mem.max_pages = max_p;\n\
          \x20 h->ctx.host_user_ctx = user_ctx;\n\
@@ -5432,17 +5464,18 @@ fn emit_rt_exports_c(
          \x20   if (h->mem) wt_secure_zero(h->mem, h->ctx.mem.len);\n\
          \x20   wt_secure_zero(&h->ctx, sizeof(h->ctx));\n\
          #endif\n\
-         \x20   free(h->mem); free(h); return NULL;\n\
+         \x20   wt_linear_memory_free(h->mem, alloc_sz); free(h); return NULL;\n\
          \x20 }\n\
          \x20 return h;\n\
          }\n\n\
          WT_EXPORT void blot_aot_drop(BlotHandle *h) {\n\
          \x20 if (!h || h->ctx.in_call) return;\n\
+         \x20 size_t alloc_sz = wt_linear_memory_size(h->ctx.mem.max_pages);\n\
          #ifdef WT_SPECTRE_MITIGATIONS\n\
          \x20 if (h->mem) wt_secure_zero(h->mem, h->ctx.mem.len);\n\
          \x20 wt_secure_zero(&h->ctx, sizeof(h->ctx));\n\
          #endif\n\
-         \x20 free(h->mem);\n\
+         \x20 wt_linear_memory_free(h->mem, alloc_sz);\n\
          \x20 free(h);\n\
          }\n\n",
     );
@@ -7685,8 +7718,8 @@ mod tests {
         ));
         // Table 0: funcref min=8 max=8
         wasm.extend(section(4, &[1, 0x70, 0x01, 8, 8]));
-        // Memory 0: 1 fixed page (65536 bytes)
-        wasm.extend(section(5, &[1, 0x01, 1, 1]));
+        // Memory 0: one initial page with two more pages reserved for growth.
+        wasm.extend(section(5, &[1, 0x01, 1, 3]));
         // Global 0: mut i32 = 0
         wasm.extend(section(6, &[1, 0x7f, 1, 0x41, 0, 0x0b]));
         // Exports (including tricky control+hex and trigraph names to verify C99 octal escaping)
@@ -8013,6 +8046,11 @@ mod tests {
 #include <string.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#if defined(__linux__)
+#include <errno.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 typedef void *(*fn_new)(void *, void *, uint64_t, uint8_t *);
 typedef void (*fn_drop)(void *);
@@ -8184,7 +8222,22 @@ int main(int argc, char **argv) {
     pthread_attr_destroy(&attr);
     pthread_join(th, NULL);
     if (sarg.rc != 0) return sarg.rc;
+#if defined(__linux__)
+    uintptr_t base = (uintptr_t)mp;
+#endif
     blot_drop(h);
+#if defined(__linux__)
+    if (argc > 2) {
+        // Check that drop releases both the live memory and the growth reservation.
+        size_t page = (size_t)sysconf(_SC_PAGESIZE);
+        unsigned char resident;
+        if (mincore((void *)base, page, &resident) != -1 || errno != ENOMEM ||
+            mincore((void *)(base + 3 * ml - page), page, &resident) != -1 || errno != ENOMEM) {
+            fprintf(stderr, "linear memory mapping survived drop\n");
+            return 24;
+        }
+    }
+#endif
     dlclose(dl);
     return 0;
 }
@@ -8206,6 +8259,45 @@ int main(int argc, char **argv) {
             run.status,
             String::from_utf8_lossy(&run.stderr)
         );
+        #[cfg(target_os = "linux")]
+        {
+            let mut sources: Vec<_> = fs::read_dir(&src_dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "c"))
+                .collect();
+            sources.sort();
+            let mapped_so = root.join("mapped.so");
+            let build = Command::new(&cc_info.cc_path)
+                .args([
+                    "-O2",
+                    "-shared",
+                    "-fPIC",
+                    "-ffp-contract=off",
+                    "-DWT_LINEAR_MEMORY_NO_THP",
+                    "-o",
+                ])
+                .arg(&mapped_so)
+                .args(sources)
+                .args(["-lm", "-pthread"])
+                .output()
+                .unwrap();
+            assert!(
+                build.status.success(),
+                "mapped C build failed: {}",
+                String::from_utf8_lossy(&build.stderr)
+            );
+            let run = Command::new(&driver_bin)
+                .args([&mapped_so, Path::new("check-mapping")])
+                .output()
+                .unwrap();
+            assert!(
+                run.status.success(),
+                "mapped driver failed ({}): {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
         // Verify C fallback `.so` carries `GNU_PROPERTY_X86_FEATURE_1_SHSTK` when compiler supports `-fcf-protection=return`,
         // and verify `c-obj` cached shards were published immutable (`0o444`) with `.o.sha256` sidecars.
         let obj_dir = cache.join("c-obj");
