@@ -2,6 +2,85 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.1.18] - 2026-12-01
+
+Major Store ABI 3, WasmGC compiler, and `wtime-aot-host` runtime performance
+release: live callee-saved GC registers across calls, WasmGC bounds-check
+elimination / LICM / subtype narrowing / per-field alias epochs / non-escaping
+struct scalar replacement, Store tail-call transfers, compact safepoints and
+shared runtime stubs, cancellable native loops, live memory views, and
+accelerated snapshot restore and host dispatch. Core crates (`wtime-types`,
+`wtime-decode`, `wtime-validate`, `wtime-runtime`) and `wtime-cli` remain
+`#![forbid(unsafe_code)]` with zero external production dependencies, and
+`tools/wtime-aot` remains `#![forbid(unsafe_code)]` with zero external
+production dependencies.
+
+### Ahead-of-time compiler (`tools/wtime-aot`)
+- **Store ABI 3 & tail calls (`x64` & `aarch64`)**:
+  - Added direct local `return_call_ref` tail-jumps on both `x64` and `aarch64`,
+    cross-instance compatible tail transfers with suspended-caller restoration,
+    and growing-arity transient overflow tail-call argument buffers
+    (`docs/wtime-aot/x64-abi.md`).
+  - Added descriptor capability bits for compact safepoint maps (bit 31),
+    pre-shifted GC object header tables (`STORE_HEADER_TABLE_BIT`, bit 30), and
+    x64 callee-saved GC register safepoints (`STORE_CALLEE_SAFEPOINT_BIT`,
+    bit 29).
+- **Callee-saved GC registers & Store register allocation (`x64`)**:
+  - Kept traced GC and extern references live across calls in callee-saved GP
+    registers (`Rbx, Rbp, R12, R13, R14`) using zero-bloat V2 compact/wide
+    safepoint encodings and canonical `[Rbx, Rbp, R12, R13, R14]` saves in
+    `HELPER_GC_COLLECT`.
+  - Unlocked `R13`/`R14` across internal calls in memoryless `StoreCdylib`
+    functions (plus leaf `R14` reuse on `x64` & `aarch64`), added a
+    same-instance `call_ref` fast path (`callee_ctx == R15`), and preserved
+    `Xmm16..31` in Store C-ABI helpers on AVX-512 hosts.
+- **WasmGC & scalar/SIMD optimizer passes (`x64/opt.rs`, shared with `aarch64`)**:
+  - Added `checked: bool` to `Op::ArrayGet`/`Op::ArraySet` with inductive and
+    constant-length bounds-check elimination (BCE), `ArrayLen` and immutable
+    `StructGet` LICM, subtype-aware `GcExactType` narrowing and branch
+    refinement, per-`(root_canon, field)` `StructSet` alias epochs, non-escaping
+    `StructNew`/`StructNewDefault` scalar replacement (SRA), small constant
+    `ArrayNew`/`ArrayNewDefault` (`0..=8`) lowering to `ArrayNewFixed`, and
+    `FuncRef`/`ReturnCall` inlining + `StoreCdylib` PGO `call_ref`
+    devirtualization.
+  - Added intra-block `known_young` and null/`i31ref` write-barrier elision on
+    `x64`, Old→Old/null write-barrier filtering on `aarch64`, strict scalar F32
+    packing, narrow checked vector reads, adjacent F32 load combining, `f64x2`
+    root pairing, integer carry reuse, direct branches for small switches, and
+    preserving parser arguments in registers through calls.
+- **Code size, startup, & cancellation (`x64`, `aarch64`)**:
+  - Added compact Store safepoint tables, shared direct-import trampolines,
+    opt-in shared caller-context restoration, explicit native function layout,
+    shared x64 Store GC card-marking slow path (`HELPER_MARK_CARD`), 7-bit byte
+    `TEST` encodings, compile-time sorted export directories, and zero-sentinel
+    Store loop cancellation polls (dropping the per-iteration null check).
+  - Guarded serializing `ldmxcsr` in Store export/host trampolines and
+    interleaved exit `stmxcsr` before `Xmm8..13` restores in
+    `emit_store_host_trampoline`.
+  - Retried `openat2` on `EAGAIN` in standalone sandboxed file helpers.
+
+### Multi-module Store host runtime (`tools/wtime-aot/host`)
+- **Host-call dispatch, guest stack & memory views**:
+  - Added a stack `[MaybeUninit<ValRaw>; 16]` fast path in
+    `make_unchecked_host_callback`, zero-`Arc::clone` dispatch on append-only
+    `host_funcs`, lazy `ActiveCaller` resolution, and cached per-thread
+    `stamp_stack_floors()`.
+  - Added base-page (`MADV_NOHUGEPAGE`) native guest stacks, live private and
+    shared memory views, aggregate linear-memory budget accounting, and sparse
+    shared-backed page clearing on restore.
+  - Fixed `store_exn_alloc_cb` to store `global_tag_id` in the exception record
+    header so Wasm→Wasm `try_table (catch $tag)` dispatches accurately.
+- **GC collector & snapshot restore**:
+  - Added a packed 64-entry direct-mapped return-PC safepoint cache in stack
+    walking, skipped empty WeakMap/ephemeron loops in Minor GC, and added
+    L2-aware adaptive nursery growth (up to 4 MiB on `>= 32 MiB` old spaces).
+  - Accelerated snapshot wire checksums and module identity with
+    hardware-dispatched SHA-256, shared admitted module storage with lazy
+    `OnceLock` fingerprints, enabled direct prepared-module chain restoration
+    into fresh Stores, skipped redundant same-base relocation, validated
+    snapshot invariants once at capture/deserialization, and replaced
+    `HashMap` with flat `Vec<u32>` `cid_remap`.
+
 ## [0.1.17] - 2026-11-28
 
 Portable binary `StoreSnapshot` serialization (`WTSN0001`), deterministic

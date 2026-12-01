@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "wtime-aot"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "wtime-types",
  "wtime-validate",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "wtime-aot-host"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "libc",
  "sha2",
@@ -208,18 +208,18 @@ dependencies = [
 
 [[package]]
 name = "wtime-decode"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "wtime-types",
 ]
 
 [[package]]
 name = "wtime-types"
-version = "0.1.17"
+version = "0.1.18"
 
 [[package]]
 name = "wtime-validate"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "wtime-decode",
  "wtime-types",
