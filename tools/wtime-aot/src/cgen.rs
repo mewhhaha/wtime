@@ -7643,7 +7643,8 @@ mod tests {
         // f10: outlined_big (t1: mode -> result)
         // f11: recurse (t1: depth -> depth, tests real calling-thread stack exhaustion trap)
         // f12: big_frame (t0: 20,000 i64 locals = 160 KiB frame, tests pre-prologue stub on 128 KiB pthread)
-        wasm.extend(section(3, &[13, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 0]));
+        // f13: byte_signs (t1: address -> i8x16.bitmask)
+        wasm.extend(section(3, &[14, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 0, 1]));
         // Table 0: funcref min=8 max=8
         wasm.extend(section(4, &[1, 0x70, 0x01, 8, 8]));
         // Memory 0: 1 fixed page (65536 bytes)
@@ -7662,6 +7663,7 @@ mod tests {
             ("outlined_big", 10),
             ("recurse", 11),
             ("big_frame", 12),
+            ("byte_signs", 13),
         ];
         let mut exp = vec![exports.len() as u8];
         for (name, idx) in exports {
@@ -7803,6 +7805,14 @@ mod tests {
         leb_u32(&mut f12, 19_999);
         f12.extend_from_slice(&[0x7c, 0xa7, 0x0b]); // i32.wrap_i64(l0 + l19999) == 141
 
+        let f13 = vec![
+            0, // 0 extra locals
+            0x20, 0, // local.get address
+            0xfd, 0, 0, 0, // v128.load align=1 offset=0
+            0xfd, 0x64, // i8x16.bitmask
+            0x0b,
+        ];
+
         let bodies = [
             f0,
             f1,
@@ -7817,6 +7827,7 @@ mod tests {
             f10,
             f11,
             f12,
+            f13,
         ];
         let mut code = vec![bodies.len() as u8];
         for b in &bodies {
@@ -8038,6 +8049,20 @@ int main(int argc, char **argv) {
         fprintf(stderr, "vstore_load failed: res=%lld tr=%u\n", (long long)(int32_t)res, tr);
         return 8;
     }
+
+    // Every sign-bit pattern from an unaligned vector load. Low bits vary
+    // independently to check that only each lane's high bit contributes.
+    for (unsigned signs = 0; signs <= 0xffff; ++signs) {
+        for (unsigned lane = 0; lane < 16; ++lane) {
+            mp[1023 + lane] = (uint8_t)((((signs >> lane) & 1u) << 7) | ((lane * 41u) & 127));
+        }
+        if (call_i32(blot_call, h, "byte_signs", 1023, &res, &tr) != 0 || res != signs) {
+            fprintf(stderr, "byte_signs failed: signs=0x%x res=0x%llx tr=%u\n",
+                    signs, (unsigned long long)res, tr);
+            return 17;
+        }
+    }
+
     // 6. call_indirect static table (slot 3 -> f7 -> (10+3)+(10*3) = 43; slot 7 -> trap 4)
     if (call_i32(blot_call, h, "ci_sum", 3, &res, &tr) != 0 || (int32_t)res != 43) {
         fprintf(stderr, "ci_sum(3) failed: res=%lld tr=%u\n", (long long)(int32_t)res, tr);

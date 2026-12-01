@@ -78,7 +78,7 @@ static inline wt_v128 wt_simd_52(wt_v128 a, wt_v128 b, wt_v128 mask) {
 }
 static inline int32_t wt_simd_53(wt_v128 a) { return a != 0; }
 
-#define WT_INT_UNARY(abs_op, neg, all, mask, bits, lanes) \
+#define WT_INT_UNARY(abs_op, neg, all, bits) \
     WT_UNARY(abs_op) { \
         wt_u##bits x = wt_as_u##bits(a); \
         wt_u##bits sign = (wt_u##bits)(wt_as_i##bits(a) < 0); \
@@ -87,18 +87,36 @@ static inline int32_t wt_simd_53(wt_v128 a) { return a != 0; }
     WT_UNARY(neg) { return wt_from_u##bits(-wt_as_u##bits(a)); } \
     static inline int32_t wt_simd_##all(wt_v128 a) { \
         return wt_from_u##bits((wt_u##bits)(wt_as_u##bits(a) == 0)) == 0; \
-    } \
+    }
+
+#define WT_BITMASK(mask, bits, lanes) \
     static inline int32_t wt_simd_##mask(wt_v128 a) { \
         wt_u##bits x = wt_as_u##bits(a); \
         uint32_t r = 0; \
         for (unsigned i = 0; i < lanes; ++i) r |= (uint32_t)(x[i] >> (bits - 1)) << i; \
         return (int32_t)r; \
     }
-WT_INT_UNARY(60, 61, 63, 64, 8, 16)
-WT_INT_UNARY(80, 81, 83, 84, 16, 8)
-WT_INT_UNARY(a0, a1, a3, a4, 32, 4)
-WT_INT_UNARY(c0, c1, c3, c4, 64, 2)
+
+WT_INT_UNARY(60, 61, 63, 8)
+WT_INT_UNARY(80, 81, 83, 16)
+WT_INT_UNARY(a0, a1, a3, 32)
+WT_INT_UNARY(c0, c1, c3, 64)
 #undef WT_INT_UNARY
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+static inline int32_t wt_simd_64(wt_v128 a) {
+    __m128i bytes;
+    __builtin_memcpy(&bytes, &a, sizeof(bytes));
+    return _mm_movemask_epi8(bytes);
+}
+#else
+WT_BITMASK(64, 8, 16)
+#endif
+WT_BITMASK(84, 16, 8)
+WT_BITMASK(a4, 32, 4)
+WT_BITMASK(c4, 64, 2)
+#undef WT_BITMASK
 
 WT_UNARY(62) {
     wt_u8 x = wt_as_u8(a), r;
