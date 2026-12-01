@@ -10929,25 +10929,33 @@ impl<'a> Lower<'a> {
                 self.mark_known_nonnull(r);
                 self.mark_known_young(r);
             }
-            Op::ArrayGet { arr, idx, ty, kind } => {
+            Op::ArrayGet {
+                arr,
+                idx,
+                ty,
+                kind,
+                checked,
+            } => {
                 let r = res.unwrap();
-                let trap_oob = self.trap_oob_lbl();
                 let gt = self.module.gc_type(ty);
                 let elem_sz = match gt.composite {
                     GcCompositeInfo::Array { elem, .. } => elem.byte_size(),
                     _ => return Err("x64: ArrayGet on non-array type".into()),
                 };
                 let ar = self.gp_read(arr, SCRATCH_GP2);
-                if !self.is_known_nonnull(arr) {
+                if !checked && !self.is_known_nonnull(arr) {
                     let trap_ci = self.trap_ci_lbl();
                     self.asm.test_rr(true, ar, ar);
                     self.asm.jcc(Cond::E, trap_ci);
                     self.mark_known_nonnull(arr);
                 }
                 let ir = self.gp_read(idx, SCRATCH_GP1);
-                self.asm.cmp_rm(false, ir, Mem::base_disp(ar, 4));
-                self.asm.jcc(Cond::Ae, trap_oob);
-                self.emit_speculation_barrier();
+                if !checked {
+                    let trap_oob = self.trap_oob_lbl();
+                    self.asm.cmp_rm(false, ir, Mem::base_disp(ar, 4));
+                    self.asm.jcc(Cond::Ae, trap_oob);
+                    self.emit_speculation_barrier();
+                }
                 self.asm.mov_rr(false, SCRATCH_GP1, ir); // zero-ext u32 -> u64
                 let mem = if elem_sz == 16 {
                     self.asm.shl_imm(true, SCRATCH_GP1, 4);
@@ -11006,8 +11014,13 @@ impl<'a> Lower<'a> {
                     self.sgp2_val = Some((arr, self.asm.code.len()));
                 }
             }
-            Op::ArraySet { arr, idx, val, ty } => {
-                let trap_oob = self.trap_oob_lbl();
+            Op::ArraySet {
+                arr,
+                idx,
+                val,
+                ty,
+                checked,
+            } => {
                 let gt = self.module.gc_type(ty);
                 let elem = match gt.composite {
                     GcCompositeInfo::Array { elem, .. } => elem,
@@ -11015,16 +11028,19 @@ impl<'a> Lower<'a> {
                 };
                 let elem_sz = elem.byte_size();
                 let ar = self.gp_read(arr, SCRATCH_GP2);
-                if !self.is_known_nonnull(arr) {
+                if !checked && !self.is_known_nonnull(arr) {
                     let trap_ci = self.trap_ci_lbl();
                     self.asm.test_rr(true, ar, ar);
                     self.asm.jcc(Cond::E, trap_ci);
                     self.mark_known_nonnull(arr);
                 }
                 let ir = self.gp_read(idx, SCRATCH_GP1);
-                self.asm.cmp_rm(false, ir, Mem::base_disp(ar, 4));
-                self.asm.jcc(Cond::Ae, trap_oob);
-                self.emit_speculation_barrier();
+                if !checked {
+                    let trap_oob = self.trap_oob_lbl();
+                    self.asm.cmp_rm(false, ir, Mem::base_disp(ar, 4));
+                    self.asm.jcc(Cond::Ae, trap_oob);
+                    self.emit_speculation_barrier();
+                }
                 self.asm.mov_rr(false, SCRATCH_GP1, ir);
                 if elem_sz == 16 {
                     self.asm.shl_imm(true, SCRATCH_GP1, 4);

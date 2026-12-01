@@ -8040,22 +8040,32 @@ impl<'a> LowerA64<'a> {
                 );
                 self.gp_commit(r, d);
             }
-            Op::ArrayGet { arr, idx, ty, kind } => {
+            Op::ArrayGet {
+                arr,
+                idx,
+                ty,
+                kind,
+                checked,
+            } => {
                 let r = res.unwrap();
-                let trap_ci = self.trap_ci_lbl();
-                let trap_oob = self.trap_oob_lbl();
                 let gt = self.module.gc_type(ty);
                 let elem_sz = match gt.composite {
                     GcCompositeInfo::Array { elem, .. } => elem.byte_size(),
                     _ => return Err("aarch64: ArrayGet on non-array type".into()),
                 };
                 let ar = self.gp_read(arr, SGP2);
-                self.asm.cbz(true, ar, trap_ci);
+                if !checked {
+                    let trap_ci = self.trap_ci_lbl();
+                    self.asm.cbz(true, ar, trap_ci);
+                }
                 let ir = self.gp_read(idx, SGP1);
-                self.asm.ldr_uimm(false, SGP3, ar, 4);
-                self.asm.cmp_r(false, ir, SGP3);
-                self.asm.b_cond(Cond::Hs, trap_oob);
-                self.emit_speculation_barrier();
+                if !checked {
+                    let trap_oob = self.trap_oob_lbl();
+                    self.asm.ldr_uimm(false, SGP3, ar, 4);
+                    self.asm.cmp_r(false, ir, SGP3);
+                    self.asm.b_cond(Cond::Hs, trap_oob);
+                    self.emit_speculation_barrier();
+                }
                 self.asm.uxtw(SGP1, ir);
                 if elem_sz > 1 {
                     self.asm
@@ -8065,9 +8075,13 @@ impl<'a> LowerA64<'a> {
                 self.asm.add_r(true, SGP2, ar, SGP1);
                 self.emit_gc_field_load(r, SGP2, 0, kind);
             }
-            Op::ArraySet { arr, idx, val, ty } => {
-                let trap_ci = self.trap_ci_lbl();
-                let trap_oob = self.trap_oob_lbl();
+            Op::ArraySet {
+                arr,
+                idx,
+                val,
+                ty,
+                checked,
+            } => {
                 let gt = self.module.gc_type(ty);
                 let elem = match gt.composite {
                     GcCompositeInfo::Array { elem, .. } => elem,
@@ -8075,12 +8089,18 @@ impl<'a> LowerA64<'a> {
                 };
                 let elem_sz = elem.byte_size();
                 let ar = self.gp_read(arr, SGP2);
-                self.asm.cbz(true, ar, trap_ci);
+                if !checked {
+                    let trap_ci = self.trap_ci_lbl();
+                    self.asm.cbz(true, ar, trap_ci);
+                }
                 let ir = self.gp_read(idx, SGP1);
-                self.asm.ldr_uimm(false, SGP3, ar, 4);
-                self.asm.cmp_r(false, ir, SGP3);
-                self.asm.b_cond(Cond::Hs, trap_oob);
-                self.emit_speculation_barrier();
+                if !checked {
+                    let trap_oob = self.trap_oob_lbl();
+                    self.asm.ldr_uimm(false, SGP3, ar, 4);
+                    self.asm.cmp_r(false, ir, SGP3);
+                    self.asm.b_cond(Cond::Hs, trap_oob);
+                    self.emit_speculation_barrier();
+                }
                 self.asm.uxtw(SGP1, ir);
                 if elem_sz > 1 {
                     self.asm

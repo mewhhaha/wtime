@@ -1150,6 +1150,7 @@ pub enum Op {
         kind: GcFieldLoadKind,
         arr: Val,
         idx: Val,
+        checked: bool,
     },
     /// `array.set` (`0xfb0e`).
     ArraySet {
@@ -1157,6 +1158,7 @@ pub enum Op {
         arr: Val,
         idx: Val,
         val: Val,
+        checked: bool,
     },
     /// `array.len` (`0xfb0f`).
     ArrayLen(Val),
@@ -4573,7 +4575,16 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     (0xfb0d, GcStorageKind::I16) => GcFieldLoadKind::I16U,
                     _ => GcFieldLoadKind::Val(X64Module::storage_to_ty(sk)),
                 };
-                let r = b.emit(kind.ty(), Op::ArrayGet { ty, kind, arr, idx });
+                let r = b.emit(
+                    kind.ty(),
+                    Op::ArrayGet {
+                        ty,
+                        kind,
+                        arr,
+                        idx,
+                        checked: false,
+                    },
+                );
                 stack.push(r);
             }
             0xfb0e => {
@@ -4582,7 +4593,13 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let val = stack.pop().ok_or("array.set val")?;
                 let idx = stack.pop().ok_or("array.set idx")?;
                 let arr = stack.pop().ok_or("array.set arr")?;
-                b.emit_void(Op::ArraySet { ty, arr, idx, val });
+                b.emit_void(Op::ArraySet {
+                    ty,
+                    arr,
+                    idx,
+                    val,
+                    checked: false,
+                });
             }
             0xfb0f => {
                 // array.len

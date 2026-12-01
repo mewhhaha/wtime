@@ -2331,7 +2331,6 @@ pub fn try_collect_pre_inline_summary(
                 | Op::ExnClearActive
                 | Op::ExnGetTag(_)
                 | Op::TagId(_)
-                | Op::FuncRef(_)
                 | Op::ExnGetPayload { .. }
                 | Op::PgoFuncEnter(_)
                 | Op::PgoRecordCi { .. } => {
@@ -2342,7 +2341,6 @@ pub fn try_collect_pre_inline_summary(
         }
         match bb.term {
             Term::ReturnCall { func, .. } => {
-                has_disallowed = true;
                 let f = func as usize;
                 if f >= n_imports {
                     let c = f - n_imports;
@@ -2394,8 +2392,7 @@ fn callee_has_inlinable_ops(ir: &IrFunc) -> bool {
     !ir.blocks.iter().any(|bb| {
         matches!(
             bb.term,
-            Term::ReturnCall { .. }
-                | Term::ReturnCallIndirect { .. }
+            Term::ReturnCallIndirect { .. }
                 | Term::CallCatch { .. }
                 | Term::CallIndirectCatch { .. }
                 | Term::ThrowActive
@@ -2410,7 +2407,6 @@ fn callee_has_inlinable_ops(ir: &IrFunc) -> bool {
                     | Op::ExnClearActive
                     | Op::ExnGetTag(_)
                     | Op::TagId(_)
-                    | Op::FuncRef(_)
                     | Op::ExnGetPayload { .. }
                     | Op::PgoFuncEnter(_)
                     | Op::PgoRecordCi { .. }
@@ -2612,21 +2608,7 @@ fn clone_callee_into_caller(
 
     // Pre-check ALL caps (`val_tys`, `blocks`, `val_pool`) BEFORE mutating `caller` so any
     // rejected inline leaves `caller` 100% untouched.
-    if caller.val_tys.len().saturating_add(callee.val_tys.len()) > MAX_IR_VALS_PER_FN {
-        return Err("x64: inline val limit".into());
-    }
-    if caller
-        .blocks
-        .len()
-        .saturating_add(callee.blocks.len())
-        .saturating_add(1)
-        > MAX_BLOCKS_PER_FN
-    {
-        return Err("x64: inline block limit".into());
-    }
-    if !callee_has_inlinable_ops(callee) {
-        return Err("x64: cannot inline EH/PGO/Store-ref callee".into());
-    }
+    let mut extra_ret_vals = 0usize;
     let mut needed_pool = 0usize;
     for td in &callee.br_tables {
         for &(_, r) in &td.unique_edges {
@@ -2667,15 +2649,41 @@ fn clone_callee_into_caller(
                     .saturating_add(else_args.len as usize);
             }
             Term::Return { vals } => needed_pool = needed_pool.saturating_add(vals.len as usize),
-            Term::ReturnCall { .. }
-            | Term::ReturnCallIndirect { .. }
+            Term::ReturnCall { args, .. } => {
+                extra_ret_vals = extra_ret_vals.saturating_add(call_rets.len as usize);
+                needed_pool = needed_pool
+                    .saturating_add(args.len as usize)
+                    .saturating_add((call_rets.len as usize).saturating_mul(2));
+            }
+            Term::ReturnCallIndirect { .. }
             | Term::CallCatch { .. }
             | Term::CallIndirectCatch { .. }
             | Term::ThrowActive => {
-                return Err("x64: cannot inline tail-calling or EH callee".into());
+                return Err("x64: cannot inline indirect tail-calling or EH callee".into());
             }
             Term::BrTable { .. } | Term::Unreachable => {}
         }
+    }
+    if caller
+        .val_tys
+        .len()
+        .saturating_add(callee.val_tys.len())
+        .saturating_add(extra_ret_vals)
+        > MAX_IR_VALS_PER_FN
+    {
+        return Err("x64: inline val limit".into());
+    }
+    if caller
+        .blocks
+        .len()
+        .saturating_add(callee.blocks.len())
+        .saturating_add(1)
+        > MAX_BLOCKS_PER_FN
+    {
+        return Err("x64: inline block limit".into());
+    }
+    if !callee_has_inlinable_ops(callee) {
+        return Err("x64: cannot inline EH/PGO callee".into());
     }
     if caller.val_pool.len().saturating_add(needed_pool) > MAX_VAL_POOL_PER_FN {
         return Err("x64: inline val_pool limit".into());
@@ -3255,6 +3263,7 @@ fn clone_callee_into_caller(
                     args: map_range(&mut caller.val_pool, &callee.val_pool, args)?,
                     rets: map_range(&mut caller.val_pool, &callee.val_pool, rets)?,
                 },
+                Op::FuncRef(f) => Op::FuncRef(f),
                 Op::ExnAlloc { .. }
                 | Op::SlpWideChain { .. }
                 | Op::SimdOuterLoop { .. }
@@ -3263,7 +3272,6 @@ fn clone_callee_into_caller(
                 | Op::ExnClearActive
                 | Op::ExnGetTag(_)
                 | Op::TagId(_)
-                | Op::FuncRef(_)
                 | Op::ExnGetPayload { .. }
                 | Op::PgoFuncEnter(_)
                 | Op::PgoRecordCi { .. } => {
@@ -3331,17 +3339,31 @@ fn clone_callee_into_caller(
                     src: map_v(src),
                     len: map_v(len),
                 },
-                Op::ArrayGet { ty, kind, arr, idx } => Op::ArrayGet {
+                Op::ArrayGet {
+                    ty,
+                    kind,
+                    arr,
+                    idx,
+                    checked,
+                } => Op::ArrayGet {
                     ty,
                     kind,
                     arr: map_v(arr),
                     idx: map_v(idx),
+                    checked,
                 },
-                Op::ArraySet { ty, arr, idx, val } => Op::ArraySet {
+                Op::ArraySet {
+                    ty,
+                    arr,
+                    idx,
+                    val,
+                    checked,
+                } => Op::ArraySet {
                     ty,
                     arr: map_v(arr),
                     idx: map_v(idx),
                     val: map_v(val),
+                    checked,
                 },
                 Op::ArrayLen(a) => Op::ArrayLen(map_v(a)),
                 Op::ArrayFill {
@@ -3565,12 +3587,39 @@ fn clone_callee_into_caller(
                 target: cont_bb,
                 args: map_range(&mut caller.val_pool, &callee.val_pool, vals)?,
             },
-            Term::ReturnCall { .. }
-            | Term::ReturnCallIndirect { .. }
+            Term::ReturnCall { func, args } => {
+                let mapped_args = map_range(&mut caller.val_pool, &callee.val_pool, args)?;
+                let cont_params = caller.blocks[cont_bb.0 as usize].params.clone();
+                let mut fresh_rets = Vec::with_capacity(cont_params.len());
+                for orig_rv in cont_params {
+                    let ty = caller.val_tys[orig_rv.0 as usize];
+                    let nv = caller.push_val(ty);
+                    if caller.uses_gc {
+                        let rk = caller.val_ref_kind(orig_rv);
+                        caller.val_ref_kinds[nv.0 as usize] = rk;
+                    }
+                    fresh_rets.push(nv);
+                }
+                let call_rets_r = caller.push_pool(&fresh_rets)?;
+                let jump_args_r = caller.push_pool(&fresh_rets)?;
+                insts.push(Inst {
+                    res: None,
+                    op: Op::Call {
+                        func,
+                        args: mapped_args,
+                        rets: call_rets_r,
+                    },
+                });
+                Term::Jump {
+                    target: cont_bb,
+                    args: jump_args_r,
+                }
+            }
+            Term::ReturnCallIndirect { .. }
             | Term::CallCatch { .. }
             | Term::CallIndirectCatch { .. }
             | Term::ThrowActive => {
-                unreachable!("tail-calling or EH callee excluded above")
+                unreachable!("indirect tail-calling or EH callee excluded above")
             }
             Term::Unreachable => Term::Unreachable,
         };
@@ -4816,12 +4865,17 @@ pub fn devirtualize_hot_indirect_calls(
                 // - dynamic table or multi-slot static table: `Op::CiCheckTarget { ci_id, idx, expected_func }`
                 enum GuardKind {
                     CallRefEq(i64),
+                    StoreCallRef(u32),
                     UniqueSlot32(i32),
                     UniqueSlot64(i64),
                     TableCheck,
                 }
                 let guard_kind = if ci.is_call_ref {
-                    GuardKind::CallRefEq(i64::from(expected_func) + 1)
+                    if module.target == super::module::X64Target::StoreCdylib {
+                        GuardKind::StoreCallRef(expected_func)
+                    } else {
+                        GuardKind::CallRefEq(i64::from(expected_func) + 1)
+                    }
                 } else if !ci.is_dynamic {
                     let mut found_slot: Option<u32> = None;
                     let mut multi = false;
@@ -4884,6 +4938,19 @@ pub fn devirtualize_hot_indirect_calls(
                         ir.blocks[cur_bi].insts.push(Inst {
                             res: Some(c),
                             op: Op::I64Cmp(CmpOp::Eq, idx, cv),
+                        });
+                        c
+                    }
+                    GuardKind::StoreCallRef(func_idx) => {
+                        let fv = ir.push_val(Ty::I64);
+                        ir.blocks[cur_bi].insts.push(Inst {
+                            res: Some(fv),
+                            op: Op::FuncRef(func_idx),
+                        });
+                        let c = ir.push_val(Ty::I32);
+                        ir.blocks[cur_bi].insts.push(Inst {
+                            res: Some(c),
+                            op: Op::I64Cmp(CmpOp::Eq, idx, fv),
                         });
                         c
                     }
@@ -5873,6 +5940,56 @@ pub fn run_licm(
             }
         }
 
+        // Collect values provably non-null on entry to `pre` (for hoisting `ArrayLen` and
+        // immutable non-traced `StructGet` out of GC loops without introducing null traps).
+        let mut known_nonnull_at_pre: HashSet<Val> = fx_set();
+        if ir.uses_gc {
+            let mut cur = pre;
+            loop {
+                for ins in &ir.blocks[cur as usize].insts {
+                    if let Some(r) = ins.res {
+                        match ins.op {
+                            Op::StructNew { .. }
+                            | Op::StructNewDefault(_)
+                            | Op::ArrayNew { .. }
+                            | Op::ArrayNewDefault { .. }
+                            | Op::ArrayNewFixed { .. }
+                            | Op::ArrayNewData { .. }
+                            | Op::ArrayNewElem { .. }
+                            | Op::RefI31(_)
+                            | Op::GcConstI31(_)
+                            | Op::RefCast {
+                                nullable: false, ..
+                            } => {
+                                known_nonnull_at_pre.insert(r);
+                            }
+                            _ => {}
+                        }
+                    }
+                    match ins.op {
+                        Op::StructGet { obj, .. }
+                        | Op::StructSet { obj, .. }
+                        | Op::ArrayGet { arr: obj, .. }
+                        | Op::ArraySet { arr: obj, .. }
+                        | Op::ArrayLen(obj)
+                        | Op::RefCast {
+                            val: obj,
+                            nullable: false,
+                            ..
+                        } => {
+                            known_nonnull_at_pre.insert(obj);
+                        }
+                        _ => {}
+                    }
+                }
+                let p = dom.idom[cur as usize];
+                if p == u32::MAX || p == cur {
+                    break;
+                }
+                cur = p;
+            }
+        }
+
         // Iteratively hoist loop-invariant non-trapping instructions to `pre` (capped to protect reg pressure).
         let mut hoisted_count = 0usize;
         let mut progress = true;
@@ -5895,6 +6012,18 @@ pub fn run_licm(
                                 && !written
                         }
                         Op::MemSize => !loop_grows_mem,
+                        Op::ArrayLen(arr) => known_nonnull_at_pre.contains(&arr),
+                        Op::StructGet { ty, field, obj, .. } => {
+                            known_nonnull_at_pre.contains(&obj)
+                                && matches!(
+                                    &module.gc_type(ty).composite,
+                                    super::module::GcCompositeInfo::Struct { fields, .. }
+                                    if fields.get(field as usize).is_some_and(|sf| {
+                                        !sf.mutable
+                                            && !X64Module::storage_ref_kind(sf.storage).is_traced()
+                                    })
+                                )
+                        }
                         ref op => is_pure_licm_op(op),
                     };
                     if can_hoist && let Some(res) = inst.res {
@@ -6375,7 +6504,140 @@ enum GvnKey {
     I31GetU(Val),
     ArrayLen(Val),
     ImmStructGet(u32, u32, super::ir::GcFieldLoadKind, Val),
-    MutStructGet(u32, u32, super::ir::GcFieldLoadKind, Val, u32, u32),
+    MutStructGet(u32, u32, super::ir::GcFieldLoadKind, Val, u64, u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GcExactType {
+    Null,
+    I31,
+    Concrete(u32),
+}
+
+#[inline]
+fn gc_root_canon_id(module: &X64Module, ty: u32) -> u32 {
+    let gt = module.gc_type(ty);
+    if gt.display[0] != u32::MAX {
+        gt.display[0]
+    } else {
+        gt.canon_id
+    }
+}
+
+#[inline]
+fn gc_canon_is_subtype_of(module: &X64Module, sub_cid: u32, sup_cid: u32) -> bool {
+    if sub_cid == sup_cid {
+        return true;
+    }
+    let Some(sub) = module.gc_canon_types.get(sub_cid as usize) else {
+        return false;
+    };
+    let Some(sup) = module.gc_canon_types.get(sup_cid as usize) else {
+        return false;
+    };
+    let sup_depth = sup.depth as usize;
+    if sup_depth >= sub.depth as usize {
+        return false;
+    }
+    if sup_depth < sub.display.len() {
+        sub.display[sup_depth] == sup_cid
+    } else {
+        sub.supertypes_all.get(sup_depth).copied() == Some(sup_cid)
+    }
+}
+
+/// Returns `true` iff every non-null value matching `sub` also matches `sup`.
+fn gc_heap_implies(
+    module: &X64Module,
+    sub: super::ir::GcHeapTarget,
+    sup: super::ir::GcHeapTarget,
+) -> bool {
+    use super::ir::GcHeapTarget;
+    use super::module::GcCompositeInfo;
+    if sub == sup {
+        return true;
+    }
+    match (sub, sup) {
+        (
+            GcHeapTarget::None,
+            GcHeapTarget::Any
+            | GcHeapTarget::Eq
+            | GcHeapTarget::I31
+            | GcHeapTarget::Struct
+            | GcHeapTarget::Array,
+        ) => true,
+        (GcHeapTarget::None, GcHeapTarget::Concrete { is_func: false, .. }) => true,
+        (GcHeapTarget::NoFunc, GcHeapTarget::Func) => true,
+        (GcHeapTarget::NoFunc, GcHeapTarget::Concrete { is_func: true, .. }) => true,
+        (GcHeapTarget::NoExtern, GcHeapTarget::Extern) => true,
+        (GcHeapTarget::NoExn, GcHeapTarget::Exn) => true,
+        (
+            GcHeapTarget::Eq | GcHeapTarget::I31 | GcHeapTarget::Struct | GcHeapTarget::Array,
+            GcHeapTarget::Any | GcHeapTarget::Eq,
+        ) => true,
+        (GcHeapTarget::Concrete { is_func: false, .. }, GcHeapTarget::Any | GcHeapTarget::Eq) => {
+            true
+        }
+        (GcHeapTarget::Concrete { is_func: true, .. }, GcHeapTarget::Func) => true,
+        (GcHeapTarget::Concrete { canon_id, .. }, GcHeapTarget::Struct) => module
+            .gc_canon_types
+            .get(canon_id as usize)
+            .is_some_and(|gt| matches!(gt.composite, GcCompositeInfo::Struct { .. })),
+        (GcHeapTarget::Concrete { canon_id, .. }, GcHeapTarget::Array) => module
+            .gc_canon_types
+            .get(canon_id as usize)
+            .is_some_and(|gt| matches!(gt.composite, GcCompositeInfo::Array { .. })),
+        (
+            GcHeapTarget::Concrete { canon_id: tc, .. },
+            GcHeapTarget::Concrete { canon_id: uc, .. },
+        ) => gc_canon_is_subtype_of(module, tc, uc),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff NO non-null runtime value can simultaneously satisfy `a` and `b`.
+fn gc_heap_disjoint(
+    module: &X64Module,
+    a: super::ir::GcHeapTarget,
+    b: super::ir::GcHeapTarget,
+) -> bool {
+    use super::ir::GcHeapTarget;
+    use super::module::GcCompositeInfo;
+    match (a, b) {
+        (
+            GcHeapTarget::None | GcHeapTarget::NoFunc | GcHeapTarget::NoExtern | GcHeapTarget::NoExn,
+            _,
+        )
+        | (
+            _,
+            GcHeapTarget::None | GcHeapTarget::NoFunc | GcHeapTarget::NoExtern | GcHeapTarget::NoExn,
+        ) => true,
+        (
+            GcHeapTarget::I31,
+            GcHeapTarget::Struct | GcHeapTarget::Array | GcHeapTarget::Concrete { .. },
+        )
+        | (
+            GcHeapTarget::Struct | GcHeapTarget::Array | GcHeapTarget::Concrete { .. },
+            GcHeapTarget::I31,
+        ) => true,
+        (GcHeapTarget::Struct, GcHeapTarget::Array)
+        | (GcHeapTarget::Array, GcHeapTarget::Struct) => true,
+        (GcHeapTarget::Concrete { canon_id, .. }, GcHeapTarget::Struct)
+        | (GcHeapTarget::Struct, GcHeapTarget::Concrete { canon_id, .. }) => module
+            .gc_canon_types
+            .get(canon_id as usize)
+            .is_some_and(|gt| !matches!(gt.composite, GcCompositeInfo::Struct { .. })),
+        (GcHeapTarget::Concrete { canon_id, .. }, GcHeapTarget::Array)
+        | (GcHeapTarget::Array, GcHeapTarget::Concrete { canon_id, .. }) => module
+            .gc_canon_types
+            .get(canon_id as usize)
+            .is_some_and(|gt| !matches!(gt.composite, GcCompositeInfo::Array { .. })),
+        (
+            GcHeapTarget::Concrete { canon_id: tc, .. },
+            GcHeapTarget::Concrete { canon_id: uc, .. },
+        ) => !gc_canon_is_subtype_of(module, tc, uc) && !gc_canon_is_subtype_of(module, uc, tc),
+        _ => false,
+    }
 }
 
 fn canonical_gvn_key(op: Op) -> Option<GvnKey> {
@@ -6541,6 +6803,8 @@ enum UndoEntry {
     MemRemove(usize, MemFact),
     MemClear(Vec<MemFact>),
     RelPush,
+    GcTypePush,
+    GcFieldEpoch((u32, u32), Option<u32>),
 }
 
 const OP_FLAG_F64_LOAD: u8 = 1 << 0;
@@ -6569,6 +6833,9 @@ pub struct Stage2Scratch {
     tables: HashMap<(u32, Val), (u32, Val)>,
     mem_facts: Vec<MemFact>,
     rel_facts: Vec<(Val, Val, bool)>,
+    gc_exact_types: Vec<Option<GcExactType>>,
+    gc_type_facts: Vec<(Val, bool, super::ir::GcHeapTarget, bool)>,
+    gc_field_epochs: HashMap<(u32, u32), u32>,
     undo: Vec<UndoEntry>,
     fn_written_globals: Vec<u64>,
     out_insts: Vec<Inst>,
@@ -6602,6 +6869,9 @@ impl Default for Stage2Scratch {
             tables: fx_map(),
             mem_facts: Vec::new(),
             rel_facts: Vec::new(),
+            gc_exact_types: Vec::new(),
+            gc_type_facts: Vec::new(),
+            gc_field_epochs: fx_map(),
             undo: Vec::new(),
             fn_written_globals: Vec::new(),
             out_insts: Vec::new(),
@@ -6648,6 +6918,9 @@ struct GvnState<'a> {
     tables: HashMap<(u32, Val), (u32, Val)>,
     mem_facts: Vec<MemFact>,
     rel_facts: Vec<(Val, Val, bool)>,
+    gc_exact_types: Vec<Option<GcExactType>>,
+    gc_type_facts: Vec<(Val, bool, super::ir::GcHeapTarget, bool)>,
+    gc_field_epochs: HashMap<(u32, u32), u32>,
     undo: Vec<UndoEntry>,
     def_op: Vec<Option<Op>>,
 
@@ -6763,6 +7036,124 @@ impl<'a> GvnState<'a> {
         if self.record_undo {
             self.undo.push(UndoEntry::RelPush);
         }
+    }
+
+    #[inline]
+    fn push_gc_type_fact(
+        &mut self,
+        v: Val,
+        nullable: bool,
+        heap: super::ir::GcHeapTarget,
+        is_true: bool,
+    ) {
+        const MAX_GC_TYPE_FACTS: usize = 64;
+        if self.gc_type_facts.len() >= MAX_GC_TYPE_FACTS {
+            return;
+        }
+        if self
+            .gc_type_facts
+            .iter()
+            .any(|&(fv, fnl, fh, ft)| fv == v && fnl == nullable && fh == heap && ft == is_true)
+        {
+            return;
+        }
+        self.gc_type_facts.push((v, nullable, heap, is_true));
+        if self.record_undo {
+            self.undo.push(UndoEntry::GcTypePush);
+        }
+    }
+
+    #[inline]
+    fn bump_gc_field_epoch(&mut self, ty: u32, field: u32) {
+        let key = (gc_root_canon_id(self.module, ty), field);
+        let prev = self.gc_field_epochs.get(&key).copied();
+        let next = prev.unwrap_or(0).wrapping_add(1);
+        self.gc_field_epochs.insert(key, next);
+        if self.record_undo {
+            self.undo.push(UndoEntry::GcFieldEpoch(key, prev));
+        }
+    }
+
+    #[inline]
+    fn gc_struct_write_epoch(&self, ty: u32, field: u32) -> u64 {
+        let key = (gc_root_canon_id(self.module, ty), field);
+        let f_ep = self.gc_field_epochs.get(&key).copied().unwrap_or(0);
+        (u64::from(self.gc_write_epoch) << 32) | u64::from(f_ep)
+    }
+
+    fn eval_gc_ref_test(
+        &self,
+        val: Val,
+        req_null: bool,
+        req_heap: super::ir::GcHeapTarget,
+    ) -> Option<bool> {
+        use super::ir::GcHeapTarget;
+        use super::module::GcCompositeInfo;
+        let known_nn = self.non_zero[val.0 as usize];
+        if let Some(exact) = self.gc_exact_types[val.0 as usize] {
+            return Some(match exact {
+                GcExactType::Null => req_null,
+                GcExactType::I31 => {
+                    matches!(
+                        req_heap,
+                        GcHeapTarget::Any | GcHeapTarget::Eq | GcHeapTarget::I31
+                    )
+                }
+                GcExactType::Concrete(cid) => match req_heap {
+                    GcHeapTarget::Any | GcHeapTarget::Eq => true,
+                    GcHeapTarget::None | GcHeapTarget::I31 => false,
+                    GcHeapTarget::Struct => matches!(
+                        self.module.gc_canon_types[cid as usize].composite,
+                        GcCompositeInfo::Struct { .. }
+                    ),
+                    GcHeapTarget::Array => matches!(
+                        self.module.gc_canon_types[cid as usize].composite,
+                        GcCompositeInfo::Array { .. }
+                    ),
+                    GcHeapTarget::Concrete {
+                        canon_id: target_cid,
+                        ..
+                    } => gc_canon_is_subtype_of(self.module, cid, target_cid),
+                    _ => false,
+                },
+            });
+        }
+        if known_nn
+            && matches!(
+                req_heap,
+                GcHeapTarget::Any | GcHeapTarget::Func | GcHeapTarget::Extern | GcHeapTarget::Exn
+            )
+        {
+            return Some(true);
+        }
+        if known_nn
+            && matches!(
+                req_heap,
+                GcHeapTarget::None
+                    | GcHeapTarget::NoFunc
+                    | GcHeapTarget::NoExtern
+                    | GcHeapTarget::NoExn
+            )
+        {
+            return Some(false);
+        }
+        for &(fv, f_null, f_heap, f_true) in &self.gc_type_facts {
+            if fv != val {
+                continue;
+            }
+            let eff_f_null = f_null && !known_nn;
+            if f_true {
+                if (!eff_f_null || req_null) && gc_heap_implies(self.module, f_heap, req_heap) {
+                    return Some(true);
+                }
+                if (!eff_f_null || !req_null) && gc_heap_disjoint(self.module, f_heap, req_heap) {
+                    return Some(false);
+                }
+            } else if (!req_null || eff_f_null) && gc_heap_implies(self.module, req_heap, f_heap) {
+                return Some(false);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -7073,6 +7464,15 @@ impl<'a> GvnState<'a> {
                 }
                 UndoEntry::RelPush => {
                     self.rel_facts.pop();
+                }
+                UndoEntry::GcTypePush => {
+                    self.gc_type_facts.pop();
+                }
+                UndoEntry::GcFieldEpoch(k, Some(prev)) => {
+                    self.gc_field_epochs.insert(k, prev);
+                }
+                UndoEntry::GcFieldEpoch(k, None) => {
+                    self.gc_field_epochs.remove(&k);
                 }
             }
         }
@@ -7756,6 +8156,20 @@ fn run_dom_gvn_and_bce_with_scratch(
     mem_facts.clear();
     let mut rel_facts = std::mem::take(&mut scratch.rel_facts);
     rel_facts.clear();
+    let mut gc_exact_types = std::mem::take(&mut scratch.gc_exact_types);
+    gc_exact_types.clear();
+    if gc_exact_types.capacity() > 16_384 && n_vals <= 4096 {
+        gc_exact_types.shrink_to(4096);
+    }
+    gc_exact_types.resize(n_vals, None);
+    let mut gc_type_facts = std::mem::take(&mut scratch.gc_type_facts);
+    gc_type_facts.clear();
+    let mut gc_field_epochs = std::mem::take(&mut scratch.gc_field_epochs);
+    if gc_field_epochs.capacity() > 1024 && n_vals <= 512 {
+        gc_field_epochs = fx_map();
+    } else {
+        gc_field_epochs.clear();
+    }
     let mut undo = std::mem::take(&mut scratch.undo);
     undo.clear();
     if undo.capacity() > 16_384 && n_vals <= 4096 {
@@ -7796,6 +8210,9 @@ fn run_dom_gvn_and_bce_with_scratch(
         tables,
         mem_facts,
         rel_facts,
+        gc_exact_types,
+        gc_type_facts,
+        gc_field_epochs,
         undo,
         def_op,
         grow_epoch: 1,
@@ -7812,6 +8229,7 @@ fn run_dom_gvn_and_bce_with_scratch(
         LtU(Val, Val),
         LeU(Val, Val),
         NonZero(Val),
+        RefTest(Val, bool, super::ir::GcHeapTarget, bool),
     }
 
     // Iterative DFS over dominator tree: `(block_id, edge_fact)` / `Exit { mark, epochs }`.
@@ -7898,6 +8316,12 @@ fn run_dom_gvn_and_bce_with_scratch(
                         }
                     }
                     EdgeFact::NonZero(v) => st.mark_non_zero(v),
+                    EdgeFact::RefTest(v, nullable, heap, is_true) => {
+                        if is_true && !nullable {
+                            st.mark_non_zero(v);
+                        }
+                        st.push_gc_type_fact(v, nullable, heap, is_true);
+                    }
                 }
 
                 // For multi-predecessor joins / loop headers, prove inductive `u32` upper bounds
@@ -8364,6 +8788,9 @@ fn run_dom_gvn_and_bce_with_scratch(
                             if let Some(res) = inst.res {
                                 let ty_u = *ty;
                                 let fields_r = *fields;
+                                st.gc_exact_types[res.0 as usize] =
+                                    Some(GcExactType::Concrete(st.module.type_canon[ty_u as usize]));
+                                st.mark_non_zero(res);
                                 if let super::module::GcCompositeInfo::Struct {
                                     fields: ref sfields,
                                     ..
@@ -8402,8 +8829,11 @@ fn run_dom_gvn_and_bce_with_scratch(
                                             let key = if !sf.mutable && !is_traced {
                                                 GvnKey::ImmStructGet(ty_u, fi as u32, lk, res)
                                             } else {
-                                                let w_ep =
-                                                    if sf.mutable { st.gc_write_epoch } else { 0 };
+                                                let w_ep = if sf.mutable {
+                                                    st.gc_struct_write_epoch(ty_u, fi as u32)
+                                                } else {
+                                                    0
+                                                };
                                                 let a_ep =
                                                     if is_traced { st.gc_alloc_epoch } else { 0 };
                                                 GvnKey::MutStructGet(
@@ -8419,13 +8849,33 @@ fn run_dom_gvn_and_bce_with_scratch(
                             out_insts.push(inst);
                             continue;
                         }
-                        Op::StructNewDefault(_)
-                        | Op::ArrayNew { .. }
-                        | Op::ArrayNewDefault { .. }
-                        | Op::ArrayNewFixed { .. }
-                        | Op::ArrayNewData { .. }
-                        | Op::ArrayNewElem { .. }
-                        | Op::AnyConvertExtern(_) => {
+                        Op::StructNewDefault(ty) => {
+                            st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+                            if let Some(res) = inst.res {
+                                st.gc_exact_types[res.0 as usize] =
+                                    Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
+                                st.mark_non_zero(res);
+                                st.def_op[res.0 as usize] = Some(inst.op);
+                            }
+                            out_insts.push(inst);
+                            continue;
+                        }
+                        Op::ArrayNew { ty, .. }
+                        | Op::ArrayNewDefault { ty, .. }
+                        | Op::ArrayNewFixed { ty, .. }
+                        | Op::ArrayNewData { ty, .. }
+                        | Op::ArrayNewElem { ty, .. } => {
+                            st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+                            if let Some(res) = inst.res {
+                                st.gc_exact_types[res.0 as usize] =
+                                    Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
+                                st.mark_non_zero(res);
+                                st.def_op[res.0 as usize] = Some(inst.op);
+                            }
+                            out_insts.push(inst);
+                            continue;
+                        }
+                        Op::AnyConvertExtern(_) => {
                             st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
                             if let Some(res) = inst.res {
                                 st.def_op[res.0 as usize] = Some(inst.op);
@@ -8433,17 +8883,44 @@ fn run_dom_gvn_and_bce_with_scratch(
                             out_insts.push(inst);
                             continue;
                         }
+                        Op::GcNull => {
+                            if let Some(res) = inst.res {
+                                st.gc_exact_types[res.0 as usize] = Some(GcExactType::Null);
+                            }
+                        }
+                        Op::RefI31(_) | Op::GcConstI31(_) => {
+                            if let Some(res) = inst.res {
+                                st.gc_exact_types[res.0 as usize] = Some(GcExactType::I31);
+                                st.mark_non_zero(res);
+                            }
+                        }
+                        Op::I64Eqz(v) if ir.uses_gc => {
+                            let val_v = *v;
+                            if st.gc_exact_types[val_v.0 as usize] == Some(GcExactType::Null) {
+                                inst.op = Op::ConstI32(1);
+                                ir_mutated = true;
+                            } else if st.non_zero[val_v.0 as usize]
+                                || matches!(
+                                    st.gc_exact_types[val_v.0 as usize],
+                                    Some(GcExactType::I31 | GcExactType::Concrete(_))
+                                )
+                            {
+                                inst.op = Op::ConstI32(0);
+                                ir_mutated = true;
+                            }
+                        }
                         Op::StructSet {
                             ty,
                             field,
                             obj,
                             val,
                         } => {
-                            st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
                             let ty_u = *ty;
                             let field_u = *field;
                             let obj_v = *obj;
                             let val_v = *val;
+                            st.mark_non_zero(obj_v);
+                            st.bump_gc_field_epoch(ty_u, field_u);
                             if let super::module::GcCompositeInfo::Struct { ref fields, .. } =
                                 st.module.gc_type(ty_u).composite
                                 && let Some(sf) = fields.get(field_u as usize)
@@ -8474,14 +8951,10 @@ fn run_dom_gvn_and_bce_with_scratch(
                                     let is_traced =
                                         X64Module::storage_ref_kind(sf.storage).is_traced();
                                     let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
+                                    let w_ep = st.gc_struct_write_epoch(ty_u, field_u);
                                     st.insert_expr(
                                         GvnKey::MutStructGet(
-                                            ty_u,
-                                            field_u,
-                                            lk,
-                                            obj_v,
-                                            st.gc_write_epoch,
-                                            a_ep,
+                                            ty_u, field_u, lk, obj_v, w_ep, a_ep,
                                         ),
                                         val_v,
                                     );
@@ -8496,11 +8969,12 @@ fn run_dom_gvn_and_bce_with_scratch(
                             kind,
                             obj,
                         } => {
+                            let obj_v = *obj;
+                            st.mark_non_zero(obj_v);
                             if let Some(res) = inst.res {
                                 let ty_u = *ty;
                                 let field_u = *field;
                                 let kind_v = *kind;
-                                let obj_v = *obj;
                                 if let super::module::GcCompositeInfo::Struct { ref fields, .. } =
                                     st.module.gc_type(ty_u).composite
                                     && let Some(sf) = fields.get(field_u as usize)
@@ -8510,7 +8984,11 @@ fn run_dom_gvn_and_bce_with_scratch(
                                     let key = if !sf.mutable && !is_traced {
                                         GvnKey::ImmStructGet(ty_u, field_u, kind_v, obj_v)
                                     } else {
-                                        let w_ep = if sf.mutable { st.gc_write_epoch } else { 0 };
+                                        let w_ep = if sf.mutable {
+                                            st.gc_struct_write_epoch(ty_u, field_u)
+                                        } else {
+                                            0
+                                        };
                                         let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
                                         GvnKey::MutStructGet(
                                             ty_u, field_u, kind_v, obj_v, w_ep, a_ep,
@@ -8523,6 +9001,44 @@ fn run_dom_gvn_and_bce_with_scratch(
                                     }
                                     st.insert_expr(key, res);
                                 }
+                                st.def_op[res.0 as usize] = Some(inst.op);
+                            }
+                            out_insts.push(inst);
+                            continue;
+                        }
+                        Op::ArrayLen(arr) => {
+                            st.mark_non_zero(*arr);
+                        }
+                        Op::ArrayGet {
+                            arr, idx, checked, ..
+                        }
+                        | Op::ArraySet {
+                            arr, idx, checked, ..
+                        } => {
+                            let arr_v = *arr;
+                            let idx_v = *idx;
+                            if allow_bce && !*checked {
+                                let proven_in_bounds = st
+                                    .exprs
+                                    .get(&GvnKey::ArrayLen(arr_v))
+                                    .is_some_and(|&len_v| {
+                                        st.eval_rel_u(CmpOp::LtU, idx_v, len_v) == Some(true)
+                                    })
+                                    || matches!(
+                                        st.def_op[arr_v.0 as usize],
+                                        Some(Op::ArrayNewFixed { elems, .. })
+                                            if st.const32[idx_v.0 as usize]
+                                                .is_some_and(|c| (c as u32) < elems.len)
+                                                || st.non_wrap_bound[idx_v.0 as usize]
+                                                    .is_some_and(|b| b < u64::from(elems.len))
+                                    );
+                                if proven_in_bounds {
+                                    *checked = true;
+                                    ir_mutated = true;
+                                }
+                            }
+                            st.mark_non_zero(arr_v);
+                            if let Some(res) = inst.res {
                                 st.def_op[res.0 as usize] = Some(inst.op);
                             }
                             out_insts.push(inst);
@@ -8543,15 +9059,23 @@ fn run_dom_gvn_and_bce_with_scratch(
                                     || (null_b
                                         && st
                                             .exprs
-                                            .contains_key(&GvnKey::RefCast(val_v, true, heap_t)));
+                                            .contains_key(&GvnKey::RefCast(val_v, true, heap_t)))
+                                    || st.eval_gc_ref_test(val_v, null_b, heap_t) == Some(true);
                                 if redundant {
                                     st.set_subst(res, val_v);
                                     ir_mutated = true;
                                     continue;
                                 }
                                 st.insert_expr(GvnKey::RefCast(val_v, null_b, heap_t), val_v);
+                                st.push_gc_type_fact(val_v, null_b, heap_t, true);
+                                st.push_gc_type_fact(res, null_b, heap_t, true);
                                 if !null_b {
+                                    st.mark_non_zero(val_v);
+                                    st.mark_non_zero(res);
                                     st.insert_expr(GvnKey::RefCast(val_v, true, heap_t), val_v);
+                                }
+                                if let Some(ex) = st.gc_exact_types[val_v.0 as usize] {
+                                    st.gc_exact_types[res.0 as usize] = Some(ex);
                                 }
                                 st.def_op[res.0 as usize] = Some(inst.op);
                             }
@@ -8566,15 +9090,20 @@ fn run_dom_gvn_and_bce_with_scratch(
                             let val_v = *val;
                             let null_b = *nullable;
                             let heap_t = *heap;
-                            let proven_true = st
+                            let known = if st
                                 .exprs
                                 .contains_key(&GvnKey::RefCast(val_v, false, heap_t))
                                 || (null_b
                                     && st
                                         .exprs
-                                        .contains_key(&GvnKey::RefCast(val_v, true, heap_t)));
-                            if proven_true {
-                                inst.op = Op::ConstI32(1);
+                                        .contains_key(&GvnKey::RefCast(val_v, true, heap_t)))
+                            {
+                                Some(true)
+                            } else {
+                                st.eval_gc_ref_test(val_v, null_b, heap_t)
+                            };
+                            if let Some(b) = known {
+                                inst.op = Op::ConstI32(i32::from(b));
                                 ir_mutated = true;
                             }
                         }
@@ -10074,6 +10603,10 @@ fn run_dom_gvn_and_bce_with_scratch(
                         if st.effects.writes_all_tables[f] || st.effects.written_tables[f] != 0 {
                             st.tbl_epoch = st.tbl_epoch.wrapping_add(1);
                         }
+                        if ir.uses_gc {
+                            st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
+                            st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+                        }
                     }
                     Term::CallIndirectCatch { .. } => {
                         st.clear_mem_facts();
@@ -10082,6 +10615,10 @@ fn run_dom_gvn_and_bce_with_scratch(
                         }
                         st.glob_epoch = st.glob_epoch.wrapping_add(1);
                         st.tbl_epoch = st.tbl_epoch.wrapping_add(1);
+                        if ir.uses_gc {
+                            st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
+                            st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+                        }
                     }
                     _ => {}
                 }
@@ -10089,83 +10626,129 @@ fn run_dom_gvn_and_bce_with_scratch(
                 for &child in dom.dom_children(bid).iter().rev() {
                     let mut ef = EdgeFact::None;
                     let cpreds = dom.preds(child);
-                    if cpreds.len() == 1
-                        && cpreds[0] == bid
-                        && let Term::CmpBranch {
-                            kind,
-                            a,
-                            b,
-                            then_bb,
-                            else_bb,
-                            ..
-                        } = term_snap
-                        && then_bb != else_bb
-                    {
-                        let on_then = child == then_bb.0;
-                        let on_else = child == else_bb.0;
-                        if on_then || on_else {
-                            match kind {
-                                CmpBranchKind::I32Imm(cop, imm) => {
-                                    let eff = if on_then { cop } else { cop.invert_int() };
-                                    let ku = imm as u32;
-                                    match eff {
-                                        CmpOp::LtU if ku > 0 => {
-                                            ef = EdgeFact::Bound(a, u64::from(ku - 1));
+                    if cpreds.len() == 1 && cpreds[0] == bid {
+                        match term_snap {
+                            Term::CmpBranch {
+                                kind,
+                                a,
+                                b,
+                                then_bb,
+                                else_bb,
+                                ..
+                            } if then_bb != else_bb => {
+                                let on_then = child == then_bb.0;
+                                let on_else = child == else_bb.0;
+                                if on_then || on_else {
+                                    match kind {
+                                        CmpBranchKind::I32Imm(cop, imm) => {
+                                            let eff = if on_then { cop } else { cop.invert_int() };
+                                            let ku = imm as u32;
+                                            match eff {
+                                                CmpOp::LtU if ku > 0 => {
+                                                    ef = EdgeFact::Bound(a, u64::from(ku - 1));
+                                                }
+                                                CmpOp::LeU => {
+                                                    ef = EdgeFact::Bound(a, u64::from(ku));
+                                                }
+                                                CmpOp::Ne if imm == 0 => {
+                                                    ef = EdgeFact::NonZero(a);
+                                                }
+                                                CmpOp::GtU => {
+                                                    ef = EdgeFact::NonZero(a);
+                                                }
+                                                CmpOp::GeU if ku >= 1 => {
+                                                    ef = EdgeFact::NonZero(a);
+                                                }
+                                                CmpOp::GtS if imm >= 0 => {
+                                                    ef = EdgeFact::NonZero(a);
+                                                }
+                                                CmpOp::LtS if imm <= 0 => {
+                                                    ef = EdgeFact::NonZero(a);
+                                                }
+                                                _ => {}
+                                            }
                                         }
-                                        CmpOp::LeU => {
-                                            ef = EdgeFact::Bound(a, u64::from(ku));
+                                        CmpBranchKind::I32(cop) => {
+                                            let eff = if on_then { cop } else { cop.invert_int() };
+                                            let non_neg = |v: Val| {
+                                                st.non_wrap_bound[v.0 as usize]
+                                                    .is_some_and(|ub| ub <= i32::MAX as u64)
+                                            };
+                                            match eff {
+                                                CmpOp::LtU => ef = EdgeFact::LtU(a, b),
+                                                CmpOp::GtU => ef = EdgeFact::LtU(b, a),
+                                                CmpOp::LeU => ef = EdgeFact::LeU(a, b),
+                                                CmpOp::GeU => ef = EdgeFact::LeU(b, a),
+                                                CmpOp::LtS if non_neg(a) => {
+                                                    ef = EdgeFact::LtU(a, b);
+                                                }
+                                                CmpOp::GtS if non_neg(b) => {
+                                                    ef = EdgeFact::LtU(b, a);
+                                                }
+                                                CmpOp::LeS if non_neg(a) => {
+                                                    ef = EdgeFact::LeU(a, b);
+                                                }
+                                                CmpOp::GeS if non_neg(b) => {
+                                                    ef = EdgeFact::LeU(b, a);
+                                                }
+                                                _ => {}
+                                            }
                                         }
-                                        CmpOp::Ne if imm == 0 => {
-                                            ef = EdgeFact::NonZero(a);
+                                        CmpBranchKind::I64Imm(cop, imm) => {
+                                            let eff = if on_then { cop } else { cop.invert_int() };
+                                            match eff {
+                                                CmpOp::Ne if imm == 0 => ef = EdgeFact::NonZero(a),
+                                                CmpOp::GtU => ef = EdgeFact::NonZero(a),
+                                                CmpOp::GeU if imm != 0 => ef = EdgeFact::NonZero(a),
+                                                CmpOp::GtS if imm >= 0 => ef = EdgeFact::NonZero(a),
+                                                CmpOp::LtS if imm <= 0 => ef = EdgeFact::NonZero(a),
+                                                _ => {}
+                                            }
                                         }
-                                        CmpOp::GtU => {
-                                            ef = EdgeFact::NonZero(a);
-                                        }
-                                        CmpOp::GeU if ku >= 1 => {
-                                            ef = EdgeFact::NonZero(a);
-                                        }
-                                        CmpOp::GtS if imm >= 0 => {
-                                            ef = EdgeFact::NonZero(a);
-                                        }
-                                        CmpOp::LtS if imm <= 0 => {
-                                            ef = EdgeFact::NonZero(a);
+                                        CmpBranchKind::I64(cop) => {
+                                            let eff = if on_then { cop } else { cop.invert_int() };
+                                            match eff {
+                                                CmpOp::LtU => ef = EdgeFact::LtU(a, b),
+                                                CmpOp::GtU => ef = EdgeFact::LtU(b, a),
+                                                CmpOp::LeU => ef = EdgeFact::LeU(a, b),
+                                                CmpOp::GeU => ef = EdgeFact::LeU(b, a),
+                                                _ => {}
+                                            }
                                         }
                                         _ => {}
                                     }
                                 }
-                                CmpBranchKind::I32(cop) => {
-                                    let eff = if on_then { cop } else { cop.invert_int() };
-                                    match eff {
-                                        CmpOp::LtU => ef = EdgeFact::LtU(a, b),
-                                        CmpOp::GtU => ef = EdgeFact::LtU(b, a),
-                                        CmpOp::LeU => ef = EdgeFact::LeU(a, b),
-                                        CmpOp::GeU => ef = EdgeFact::LeU(b, a),
-                                        _ => {}
-                                    }
-                                }
-                                CmpBranchKind::I64Imm(cop, imm) => {
-                                    let eff = if on_then { cop } else { cop.invert_int() };
-                                    match eff {
-                                        CmpOp::Ne if imm == 0 => ef = EdgeFact::NonZero(a),
-                                        CmpOp::GtU => ef = EdgeFact::NonZero(a),
-                                        CmpOp::GeU if imm != 0 => ef = EdgeFact::NonZero(a),
-                                        CmpOp::GtS if imm >= 0 => ef = EdgeFact::NonZero(a),
-                                        CmpOp::LtS if imm <= 0 => ef = EdgeFact::NonZero(a),
-                                        _ => {}
-                                    }
-                                }
-                                CmpBranchKind::I64(cop) => {
-                                    let eff = if on_then { cop } else { cop.invert_int() };
-                                    match eff {
-                                        CmpOp::LtU => ef = EdgeFact::LtU(a, b),
-                                        CmpOp::GtU => ef = EdgeFact::LtU(b, a),
-                                        CmpOp::LeU => ef = EdgeFact::LeU(a, b),
-                                        CmpOp::GeU => ef = EdgeFact::LeU(b, a),
-                                        _ => {}
-                                    }
-                                }
-                                _ => {}
                             }
+                            Term::BranchIf {
+                                cond,
+                                then_bb,
+                                else_bb,
+                                ..
+                            } if ir.uses_gc && then_bb != else_bb => {
+                                let on_then = child == then_bb.0;
+                                let on_else = child == else_bb.0;
+                                if on_then || on_else {
+                                    let (eff_cond, inverted) = match st.def_op[cond.0 as usize] {
+                                        Some(Op::I32Eqz(inner)) => (inner, true),
+                                        _ => (cond, false),
+                                    };
+                                    let truth = on_then ^ inverted;
+                                    match st.def_op[eff_cond.0 as usize] {
+                                        Some(Op::RefTest {
+                                            val,
+                                            nullable,
+                                            heap,
+                                        }) => {
+                                            ef = EdgeFact::RefTest(val, nullable, heap, truth);
+                                        }
+                                        Some(Op::I64Eqz(val)) if !truth => {
+                                            ef = EdgeFact::NonZero(val);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     stack.push(DfsAction::Enter(child, ef));
@@ -10207,6 +10790,9 @@ fn run_dom_gvn_and_bce_with_scratch(
     scratch.tables = st.tables;
     scratch.mem_facts = st.mem_facts;
     scratch.rel_facts = st.rel_facts;
+    scratch.gc_exact_types = st.gc_exact_types;
+    scratch.gc_type_facts = st.gc_type_facts;
+    scratch.gc_field_epochs = st.gc_field_epochs;
     scratch.undo = st.undo;
     scratch.gvn_def_op = st.def_op;
     scratch.fn_written_globals = st.fn_written_globals;
@@ -10467,11 +11053,53 @@ fn refine_join_param_bounds(
             if arg == p {
                 continue;
             }
-            let Some(eb) = edge_bound_for(pred, arg, st) else {
-                all_bounded = false;
-                break;
-            };
-            joined = Some(joined.map_or(eb, |old| old.max(eb)));
+            if let Some(eb) = edge_bound_for(pred, arg, st) {
+                joined = Some(joined.map_or(eb, |old| old.max(eb)));
+                continue;
+            }
+            // Inductive non-negative signed counter (`p` enters `>= 0` and backedge passes
+            // `p + 1` along a path guarded by `p <s _`, so `0 <= p <= i32::MAX - 1` => `p + 1 <= i32::MAX`).
+            let is_p_plus_1 = ir.blocks[pred as usize]
+                .insts
+                .iter()
+                .any(|ins| ins.res == Some(arg) && matches!(ins.op, Op::I32BinImm(IntBinOp::Add, x, 1) if x == p));
+            let mut guarded_lt_s = false;
+            if is_p_plus_1 {
+                let mut child = bid;
+                let mut cur = pred;
+                for _hop in 0..4 {
+                    if let Some((CmpBranchKind::I32(cop), a, b, then_bb, else_bb)) =
+                        extract_term_i32_cmp(cur, ir, dom, &st.def_op)
+                    {
+                        let on_then = then_bb.0 == child;
+                        let on_else = else_bb.0 == child;
+                        if on_then ^ on_else {
+                            let eff = if on_then { cop } else { cop.invert_int() };
+                            if matches!(eff, CmpOp::LtS if a == p)
+                                || matches!(eff, CmpOp::GtS if b == p)
+                            {
+                                guarded_lt_s = true;
+                                break;
+                            }
+                        }
+                    }
+                    if cur == bid {
+                        break;
+                    }
+                    let cpreds = dom.preds(cur);
+                    if cpreds.len() != 1 || cpreds[0] == cur {
+                        break;
+                    }
+                    child = cur;
+                    cur = cpreds[0];
+                }
+            }
+            if guarded_lt_s {
+                joined = Some(joined.map_or(i32::MAX as u64, |old| old.max(i32::MAX as u64)));
+                continue;
+            }
+            all_bounded = false;
+            break;
         }
         if all_bounded
             && let Some(bound) = joined
@@ -16881,6 +17509,233 @@ fn lower_small_const_array_news(ir: &mut IrFunc, module: &X64Module) -> Res<bool
     Ok(changed)
 }
 
+/// Scalar Replacement of Aggregates (SRA) for strictly non-escaping `Op::StructNew` and
+/// `Op::StructNewDefault` allocations: replaces field reads with SSA values (preserving
+/// exact packed `i8`/`i16` truncation/sign-extension) and eliminates the dead heap allocation.
+fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> bool {
+    if !ir.uses_gc {
+        return false;
+    }
+    const MAX_SRA_CANDIDATES: usize = 256;
+    struct Cand {
+        def_bb: usize,
+        ty: u32,
+        init_fields: Option<ValRange>,
+        escaped: bool,
+        has_get: bool,
+        has_set: bool,
+        has_cross_block_use: bool,
+    }
+    let mut cands: HashMap<Val, Cand> = fx_map();
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if cands.len() >= MAX_SRA_CANDIDATES {
+                break;
+            }
+            let Some(r) = inst.res else { continue };
+            match inst.op {
+                Op::StructNew { ty, fields } => {
+                    cands.insert(
+                        r,
+                        Cand {
+                            def_bb: bi,
+                            ty,
+                            init_fields: Some(fields),
+                            escaped: false,
+                            has_get: false,
+                            has_set: false,
+                            has_cross_block_use: false,
+                        },
+                    );
+                }
+                Op::StructNewDefault(ty) => {
+                    cands.insert(
+                        r,
+                        Cand {
+                            def_bb: bi,
+                            ty,
+                            init_fields: None,
+                            escaped: false,
+                            has_get: false,
+                            has_set: false,
+                            has_cross_block_use: false,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            match inst.op {
+                Op::StructGet { obj, .. } => {
+                    if let Some(c) = cands.get_mut(&obj) {
+                        c.has_get = true;
+                        if bi != c.def_bb {
+                            c.has_cross_block_use = true;
+                        }
+                    }
+                }
+                Op::StructSet { obj, val, .. } => {
+                    if let Some(c) = cands.get_mut(&obj) {
+                        if bi != c.def_bb || val == obj {
+                            c.escaped = true;
+                        } else {
+                            c.has_set = true;
+                        }
+                    }
+                    if let Some(vc) = cands.get_mut(&val) {
+                        vc.escaped = true;
+                    }
+                }
+                Op::I64Eqz(_) => {}
+                _ => {
+                    inst.op.for_each_use(&ir.val_pool, |u| {
+                        if let Some(c) = cands.get_mut(&u) {
+                            c.escaped = true;
+                        }
+                    });
+                }
+            }
+        }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |u| {
+            if let Some(c) = cands.get_mut(&u) {
+                c.escaped = true;
+            }
+        });
+    }
+
+    cands.retain(|_, c| c.has_get && !c.escaped && !(c.has_set && c.has_cross_block_use));
+    if cands.is_empty() {
+        return false;
+    }
+
+    // Materialize initial field value vectors for each eligible candidate.
+    // For `StructNewDefault`, check val budget up front and lazily emit zero constants in `def_bb`.
+    let mut cur_fields: HashMap<Val, Vec<Val>> = fx_map_cap(cands.len());
+    for (&s, c) in &cands {
+        if let Some(r) = c.init_fields {
+            cur_fields.insert(s, ir.pool_slice(r).to_vec());
+        }
+    }
+
+    // Drop any `StructNewDefault` whose default constants would exceed MAX_IR_VALS_PER_FN.
+    let mut eligible_default_vals: HashMap<Val, Vec<(Val, Op, super::ir::ValRefKind)>> = fx_map();
+    for (&s, c) in &cands {
+        if c.init_fields.is_some() {
+            continue;
+        }
+        let super::module::GcCompositeInfo::Struct { ref fields, .. } =
+            module.gc_type(c.ty).composite
+        else {
+            continue;
+        };
+        if ir.val_tys.len().saturating_add(fields.len()) > MAX_IR_VALS_PER_FN {
+            continue;
+        }
+        let mut fvals = Vec::with_capacity(fields.len());
+        let mut defs = Vec::with_capacity(fields.len());
+        for sf in fields {
+            let (z_ty, z_op) = match sf.storage {
+                super::module::GcStorageKind::I8
+                | super::module::GcStorageKind::I16
+                | super::module::GcStorageKind::I32 => (Ty::I32, Op::ConstI32(0)),
+                super::module::GcStorageKind::I64 | super::module::GcStorageKind::OtherRef => {
+                    (Ty::I64, Op::ConstI64(0))
+                }
+                super::module::GcStorageKind::GcRef => (Ty::I64, Op::GcNull),
+                super::module::GcStorageKind::ExternRef => (Ty::I64, Op::ExternNull),
+                super::module::GcStorageKind::F32 => (Ty::F32, Op::ConstF32(0)),
+                super::module::GcStorageKind::F64 => (Ty::F64, Op::ConstF64(0)),
+                super::module::GcStorageKind::V128 => {
+                    let idx = intern_v128_const(ir, [0u8; 16]);
+                    (Ty::V128, Op::ConstV128(idx))
+                }
+            };
+            let zv = ir.push_val(z_ty);
+            let rk = X64Module::storage_ref_kind(sf.storage);
+            if ir.uses_gc {
+                ir.val_ref_kinds[zv.0 as usize] = rk;
+            }
+            fvals.push(zv);
+            defs.push((zv, z_op, rk));
+        }
+        cur_fields.insert(s, fvals);
+        eligible_default_vals.insert(s, defs);
+    }
+
+    if cur_fields.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for bi in 0..ir.blocks.len() {
+        let old_insts = std::mem::take(&mut ir.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for mut inst in old_insts {
+            if let Some(r) = inst.res
+                && cur_fields.contains_key(&r)
+                && matches!(inst.op, Op::StructNew { .. } | Op::StructNewDefault(_))
+            {
+                if let Some(defs) = eligible_default_vals.remove(&r) {
+                    for (zv, z_op, _) in defs {
+                        new_insts.push(Inst {
+                            res: Some(zv),
+                            op: z_op,
+                        });
+                    }
+                }
+                changed = true;
+                continue;
+            }
+            match inst.op {
+                Op::StructSet {
+                    field, obj, val, ..
+                } if cur_fields.contains_key(&obj) => {
+                    if let Some(fv) = cur_fields.get_mut(&obj).and_then(|v| v.get_mut(field as usize))
+                    {
+                        *fv = val;
+                    }
+                    changed = true;
+                    continue;
+                }
+                Op::StructGet {
+                    field, kind, obj, ..
+                } if cur_fields.contains_key(&obj) => {
+                    if let Some(&fv) = cur_fields.get(&obj).and_then(|v| v.get(field as usize)) {
+                        inst.op = match kind {
+                            super::ir::GcFieldLoadKind::Val(_) => Op::Copy(fv),
+                            super::ir::GcFieldLoadKind::I8S => Op::I32Extend8S(fv),
+                            super::ir::GcFieldLoadKind::I8U => {
+                                Op::I32BinImm(IntBinOp::And, fv, 0xff)
+                            }
+                            super::ir::GcFieldLoadKind::I16S => Op::I32Extend16S(fv),
+                            super::ir::GcFieldLoadKind::I16U => {
+                                Op::I32BinImm(IntBinOp::And, fv, 0xffff)
+                            }
+                        };
+                        changed = true;
+                    }
+                    new_insts.push(inst);
+                }
+                Op::I64Eqz(v) if cur_fields.contains_key(&v) => {
+                    inst.op = Op::ConstI32(0);
+                    changed = true;
+                    new_insts.push(inst);
+                }
+                _ => new_insts.push(inst),
+            }
+        }
+        ir.blocks[bi].insts = new_insts;
+    }
+    changed
+}
+
 pub fn optimize_func_stage2_with_options(
     ir: &mut IrFunc,
     module: &X64Module,
@@ -16911,8 +17766,10 @@ pub fn optimize_func_stage2_with_options(
                 ir, &dom, module, effects, allow_bce, budget, scratch,
             )?;
             let arr_fixed_changed = lower_small_const_array_news(ir, module)?;
+            let sra_changed = scalar_replace_non_escaping_structs(ir, module);
             let op_flags = scratch.op_flags;
-            if euclid_changed || gvn_changed || arr_fixed_changed || early_state != 2 {
+            if euclid_changed || gvn_changed || arr_fixed_changed || sra_changed || early_state != 2
+            {
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
             }
             if allow_bce {
@@ -16947,6 +17804,7 @@ pub fn optimize_func_stage2_with_options(
                     ir, &dom, module, effects, allow_bce, budget, scratch,
                 )?;
                 let _ = lower_small_const_array_news(ir, module)?;
+                let _ = scalar_replace_non_escaping_structs(ir, module);
                 let op_flags = scratch.op_flags;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 if allow_bce {
@@ -16980,10 +17838,11 @@ pub fn optimize_func_stage2_with_options(
             ir, &dom, module, effects, allow_bce, budget, scratch,
         )?;
         let arr_fixed_changed = lower_small_const_array_news(ir, module)?;
+        let sra_changed = scalar_replace_non_escaping_structs(ir, module);
         let mut op_flags = scratch.op_flags;
         let split_sc = split_short_circuit_branches(ir);
         let prev_blocks = ir.blocks.len();
-        if cfg_or_ir_mutated || gvn_mutated || arr_fixed_changed || split_sc {
+        if cfg_or_ir_mutated || gvn_mutated || arr_fixed_changed || sra_changed || split_sc {
             optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
         }
         let cfg_rebuilt = folded_branch

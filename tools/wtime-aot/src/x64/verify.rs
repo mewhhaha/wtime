@@ -2369,7 +2369,13 @@ fn verify_inst_types(
                 ));
             }
         }
-        Op::ArrayGet { ty, kind, arr, idx } => {
+        Op::ArrayGet {
+            ty,
+            kind,
+            arr,
+            idx,
+            checked: _,
+        } => {
             expect_res(ir, bi, res, kind.ty(), "ArrayGet")?;
             expect_ty(ir, bi, arr, Ty::I64, "ArrayGet.arr")?;
             expect_ty(ir, bi, idx, Ty::I32, "ArrayGet.idx")?;
@@ -2380,7 +2386,13 @@ fn verify_inst_types(
                 ));
             }
         }
-        Op::ArraySet { ty, arr, idx, val } => {
+        Op::ArraySet {
+            ty,
+            arr,
+            idx,
+            val,
+            checked: _,
+        } => {
             expect_no_res(ir, bi, res, "ArraySet")?;
             expect_ty(ir, bi, arr, Ty::I64, "ArraySet.arr")?;
             expect_ty(ir, bi, idx, Ty::I32, "ArraySet.idx")?;

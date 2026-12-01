@@ -11050,3 +11050,248 @@ fn x64_store_callee_saved_gc_regs_avoid_spills_and_verify() {
     .expect("StoreCdylib compile with callee-saved GC regs must succeed");
     assert!(!so.is_empty());
 }
+
+#[test]
+fn x64_wasm_gc_opt_bce_licm_subtype_sra_and_inlining() {
+    use super::ir::lower_wasm_to_ir;
+    use super::module::{X64Target, admit_x64_module_for_target};
+    use super::opt;
+    use super::verify::verify_ir;
+
+    // Types:
+    //   0: (array (mut i32))
+    //   1: (sub (struct (field (mut i32)) (field (mut i32))))
+    //   2: (sub final 1 (struct (field (mut i32)) (field (mut i32)) (field i8)))
+    //   3: (sub final 1 (struct (field (mut i32)) (field (mut i32))))
+    //   4: (func (param (ref null 0)) (result i32))           -- array sum loop (LICM + BCE)
+    //   5: (func (param anyref) (result i32))                 -- subtype branch narrowing
+    //   6: (func (param (ref null 1) i32 i32) (result i32))   -- per-field StructSet forwarding
+    //   7: (func (param i32) (result i32))                    -- SRA on StructNewDefault + i8 pack
+    //   8: (func (param i32) (result i32))                    -- return_call wrapper + caller
+    let mut ty_body = Vec::new();
+    leb_u32(&mut ty_body, 9);
+    // 0: (array (mut i32))
+    ty_body.extend_from_slice(&[0x5e, 0x7f, 0x01]);
+    // 1: (sub (struct (mut i32) (mut i32)))
+    ty_body.extend_from_slice(&[0x50, 0x00, 0x5f, 0x02, 0x7f, 0x01, 0x7f, 0x01]);
+    // 2: (sub final 1 (struct (mut i32) (mut i32) (i8)))
+    ty_body.extend_from_slice(&[
+        0x4f, 0x01, 0x01, 0x5f, 0x03, 0x7f, 0x01, 0x7f, 0x01, 0x78, 0x00,
+    ]);
+    // 3: (sub final 1 (struct (mut i32) (mut i32)))
+    ty_body.extend_from_slice(&[0x4f, 0x01, 0x01, 0x5f, 0x02, 0x7f, 0x01, 0x7f, 0x01]);
+    // 4: (func ((ref null 0)) -> (i32))
+    ty_body.extend_from_slice(&[0x60, 0x01, 0x63, 0x00, 0x01, 0x7f]);
+    // 5: (func (anyref) -> (i32))
+    ty_body.extend_from_slice(&[0x60, 0x01, 0x6e, 0x01, 0x7f]);
+    // 6: (func ((ref null 1), i32, i32) -> (i32))
+    ty_body.extend_from_slice(&[0x60, 0x03, 0x63, 0x01, 0x7f, 0x7f, 0x01, 0x7f]);
+    // 7: (func (i32) -> (i32))
+    ty_body.extend_from_slice(&[0x60, 0x01, 0x7f, 0x01, 0x7f]);
+    // 8: (func (i32) -> (i32))
+    ty_body.extend_from_slice(&[0x60, 0x01, 0x7f, 0x01, 0x7f]);
+
+    // f0: sum_arr(a: (ref null 0)) -> i32
+    // Pre-check `array.len(a)` (proves non-null before loop), then `for i = 0; i <s array.len(a); i++`
+    // sums `array.get 0 (a, i)`.
+    // Locals: 1=i(i32), 2=sum(i32)
+    let mut b0 = Vec::new();
+    // drop(array.len(a)) to establish non-null before loop, then loop calls array.len(a) inside!
+    b0.extend_from_slice(&[
+        0x20, 0, 0xfb, 0x0f, 0x1a, // drop(array.len(a))
+        0x02, 0x40, // block $exit
+        0x03, 0x40, // loop $lp
+        0x20, 1, 0x20, 0, 0xfb, 0x0f, 0x4e, // i >=s array.len(a)
+        0x0d, 1, // br_if $exit
+        0x20, 2, 0x20, 0, 0x20, 1, 0xfb, 0x0b, 0x00, // array.get 0 (a, i)
+        0x6a, 0x21, 2, // sum += elem
+        0x20, 1, 0x41, 1, 0x6a, 0x21, 1, // i += 1
+        0x0c, 0, // br $lp
+        0x0b, 0x0b, // end loop, end block
+        0x20, 2, // return sum
+    ]);
+
+    // f1: subtype_narrow(x: anyref) -> i32
+    // if ref.test (ref 2) x {
+    //   let b = ref.cast (ref 1) x;      // MUST fold away (2 <: 1)!
+    //   let bad = ref.test (ref 3) x;    // MUST fold to 0 (2 disjoint from 3)!
+    //   return struct.get 1 0 b + bad;
+    // } else {
+    //   return ref.test (ref 2) x;       // MUST fold to 0!
+    // }
+    let mut b1 = Vec::new();
+    b1.extend_from_slice(&[
+        0x20, 0, 0xfb, 0x14, 0x02, // ref.test (ref 2) x
+        0x04, 0x7f, // if (result i32)
+        0x20, 0, 0xfb, 0x16, 0x01, // ref.cast (ref 1) x
+        0xfb, 0x02, 0x01, 0x00, // struct.get 1 0
+        0x20, 0, 0xfb, 0x14, 0x03, // ref.test (ref 3) x
+        0x6a, // add
+        0x05, // else
+        0x20, 0, 0xfb, 0x14, 0x02, // ref.test (ref 2) x
+        0x0b, // end if
+    ]);
+
+    // f2: per_field_fwd(s: (ref null 1), a: i32, b: i32) -> i32
+    // s.f0 = a; s.f1 = b; return s.f0 + s.f1;  (both StructGets must forward!)
+    let mut b2 = Vec::new();
+    b2.extend_from_slice(&[
+        0x20, 0, 0x20, 1, 0xfb, 0x05, 0x01, 0x00, // struct.set 1 0 (s, a)
+        0x20, 0, 0x20, 2, 0xfb, 0x05, 0x01, 0x01, // struct.set 1 1 (s, b)
+        0x20, 0, 0xfb, 0x02, 0x01, 0x00, // struct.get 1 0 s
+        0x20, 0, 0xfb, 0x02, 0x01, 0x01, // struct.get 1 1 s
+        0x6a,
+    ]);
+
+    // f3: sra_struct(x: i32) -> i32
+    // let s = struct.new_default 2; s.f0 = x; return s.f0 + struct.get_s 2 2 s;
+    let mut b3 = Vec::new();
+    b3.extend_from_slice(&[
+        0xfb, 0x01, 0x02, 0x21, 1, // s = struct.new_default 2
+        0x20, 1, 0x20, 0, 0xfb, 0x05, 0x02, 0x00, // s.f0 = x
+        0x20, 1, 0xfb, 0x02, 0x02, 0x00, // s.f0
+        0x20, 1, 0xfb, 0x03, 0x02, 0x02, // struct.get_s 2 2 s
+        0x6a,
+    ]);
+
+    // f4: leaf_impl(x: i32) -> i32 = x + 7
+    let b4 = vec![0x20, 0, 0x41, 7, 0x6a];
+    // f5: tail_wrap(x: i32) -> i32 = return_call f4 (x + 1)
+    let b5 = vec![0x20, 0, 0x41, 1, 0x6a, 0x12, 4];
+    // f6: tail_caller(x: i32) -> i32 = call f5 (x)
+    let b6 = vec![0x20, 0, 0x10, 5];
+
+    let enc = |locals: &[(u32, &[u8])], body: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        leb_u32(&mut out, locals.len() as u32);
+        for &(cnt, ty) in locals {
+            leb_u32(&mut out, cnt);
+            out.extend_from_slice(ty);
+        }
+        out.extend_from_slice(body);
+        out.push(0x0b);
+        out
+    };
+    let bodies = [
+        enc(&[(2, &[0x7f])], &b0),
+        enc(&[], &b1),
+        enc(&[], &b2),
+        enc(&[(1, &[0x63, 0x02])], &b3),
+        enc(&[], &b4),
+        enc(&[], &b5),
+        enc(&[], &b6),
+    ];
+    let mut code_body = Vec::new();
+    leb_u32(&mut code_body, bodies.len() as u32);
+    for b in &bodies {
+        leb_u32(&mut code_body, b.len() as u32);
+        code_body.extend_from_slice(b);
+    }
+
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        func_sec(&[4, 5, 6, 7, 8, 8, 8]),
+        export_sec(&[
+            ("sum_arr", 0, 0),
+            ("subtype_narrow", 0, 1),
+            ("per_field_fwd", 0, 2),
+            ("sra_struct", 0, 3),
+            ("tail_caller", 0, 6),
+        ]),
+        section(10, &code_body),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let dec = val.decoded();
+    let module = admit_x64_module_for_target(dec, X64Target::StoreCdylib, None).unwrap();
+    let mut irs: Vec<IrFunc> = (0..dec.code.len())
+        .map(|bi| {
+            let mut ir = lower_wasm_to_ir(dec, &module, bi).unwrap();
+            opt::prune_early_block_params(&mut ir, None).unwrap();
+            ir
+        })
+        .collect();
+    opt::inline_small_helpers(&mut irs, &module, None).unwrap();
+    let eff = opt::compute_module_effects(&irs, &module, None).unwrap();
+    for ir in &mut irs {
+        opt::optimize_func_stage2(ir, &module, &eff, None).unwrap();
+        verify_ir(ir, &module).unwrap();
+    }
+
+    // 1. f0: ArrayGet inside the counted loop must be marked `checked: true`!
+    let has_checked_array_get = irs[0].blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i.op, Op::ArrayGet { checked: true, .. }))
+    });
+    assert!(
+        has_checked_array_get,
+        "expected GC ArrayGet inside counted loop to be BCE-checked"
+    );
+
+    // 2. f1: inner RefCast (2 <: 1) and disjoint/negated RefTests must all fold away!
+    let f1_ref_casts = irs[1]
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|i| matches!(i.op, Op::RefCast { .. }))
+        .count();
+    let f1_ref_tests = irs[1]
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|i| matches!(i.op, Op::RefTest { .. }))
+        .count();
+    assert_eq!(f1_ref_casts, 0, "redundant subtype RefCast must fold away");
+    assert_eq!(
+        f1_ref_tests, 1,
+        "only the outer RefTest should remain; inner disjoint and else RefTests must fold"
+    );
+
+    // 3. f2: per-field StructSet epochs must forward BOTH s.f0 and s.f1 (0 StructGets left)!
+    let f2_gets = irs[2]
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|i| matches!(i.op, Op::StructGet { .. }))
+        .count();
+    assert_eq!(
+        f2_gets, 0,
+        "writing s.f1 must not invalidate forwarded s.f0"
+    );
+
+    // 4. f3: non-escaping StructNewDefault + StructSet + StructGet must be scalar-replaced!
+    let f3_allocs = irs[3]
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|i| matches!(i.op, Op::StructNew { .. } | Op::StructNewDefault(_)))
+        .count();
+    assert_eq!(f3_allocs, 0, "non-escaping StructNewDefault must be SRA-eliminated");
+
+    // 5. f6: calling tail_wrap (which uses return_call f4) must inline cleanly (0 Op::Call left)!
+    let f6_calls = irs[6]
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|i| matches!(i.op, Op::Call { .. }))
+        .count();
+    assert_eq!(
+        f6_calls, 0,
+        "inlining return_call wrapper + leaf must leave zero Call instructions"
+    );
+
+    // Full StoreCdylib compilation with verify=true must pass!
+    let so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("StoreCdylib compile with all Step 7a GC optimizations must succeed");
+    assert!(!so.is_empty());
+}
