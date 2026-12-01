@@ -457,6 +457,10 @@ impl A64Vm {
                     self.munmap_log.push((self.x[0], self.x[1]));
                     self.x[0] = 0;
                 }
+                233 => {
+                    // madvise(addr, len, advice) -> ok (0)
+                    self.x[0] = 0;
+                }
                 63 => {
                     // read(fd, buf, len)
                     let fd = self.x[0];
@@ -4469,7 +4473,11 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     verify_disasm_aarch64("a64_blot_abi8_full", &img.elf);
 
     let exp: BTreeMap<String, u64> = img.export_vaddrs.iter().cloned().collect();
-    assert_eq!(exp.len(), 18, "all 18 Blot ABI 8 exports must be present");
+    assert_eq!(
+        exp.len(),
+        crate::x64::runtime::EXPORT_NAMES.len(),
+        "all Blot ABI 8 exports must be present"
+    );
 
     let mut vm = A64Vm::new(&img);
     let page = vm.alloc_seg(4096);

@@ -74,11 +74,16 @@ pub(super) fn stack_effect(op: u16) -> Option<(usize, usize)> {
     })
 }
 
-pub(super) fn emit(e: &mut CEmitter, ml: &str, insn: &Instruction) -> Res<()> {
+pub(super) fn emit(
+    module: &Module,
+    e: &mut CEmitter,
+    ml: &str,
+    insn: &Instruction,
+) -> Res<()> {
     use ValType::{F32, F64, I32, I64, V128};
     let op = insn.opcode;
     match op {
-        0xfd00..=0xfd0b | 0xfd54..=0xfd5d => emit_memory(e, ml, insn),
+        0xfd00..=0xfd0b | 0xfd54..=0xfd5d => emit_memory(module, e, ml, insn),
         0xfd0c => {
             let Immediate::Bytes(ref bytes) = insn.immediate else {
                 return Err("v128.const requires bytes".into());
@@ -183,20 +188,27 @@ fn scalar_bits(x: &str, ty: ValType) -> String {
     }
 }
 
-fn emit_memory(e: &mut CEmitter, ml: &str, insn: &Instruction) -> Res<()> {
+fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) -> Res<()> {
     let op = insn.opcode;
-    let (offset, lane) = match insn.immediate {
-        Immediate::MemArg {
-            memory: 0, offset, ..
-        } => (offset, None),
+    let (memory, offset, lane) = match &insn.immediate {
+        Immediate::MemArg { memory, offset, .. } => (*memory, *offset, None),
         Immediate::MemLane {
-            memory: 0,
+            memory,
             offset,
             lane,
             ..
-        } => (offset, Some(lane)),
+        } => (*memory, *offset, Some(*lane)),
+        Immediate::Bytes(bs) if bs.len() == 17 => (
+            u32::from_le_bytes(bs[12..16].try_into().unwrap()),
+            u64::from_le_bytes(bs[4..12].try_into().unwrap()),
+            Some(bs[16]),
+        ),
         _ => return Err("SIMD access on another memory or missing memory immediate".into()),
     };
+    let is_store = matches!(op, 0xfd0b | 0xfd58..=0xfd5b);
+    if memory != 0 && (is_store || !module.host_ro_mems.contains(&memory)) {
+        return Err("SIMD access on another memory or missing memory immediate".into());
+    }
     let vector = if matches!(op, 0xfd0b | 0xfd54..=0xfd5b) {
         Some(e.pop()?.0)
     } else {
@@ -224,8 +236,17 @@ fn emit_memory(e: &mut CEmitter, ml: &str, insn: &Instruction) -> Res<()> {
         8 => ("wt_u64u", "uint64_t", "tm64"),
         _ => ("wt_u128u", "wt_v128", "tm128"),
     };
-    let args = format!("{bytes}ULL, {unaligned_ty}, mb, {ml}, (uint32_t)({addr}), {offset}u");
-    if matches!(op, 0xfd0b | 0xfd58..=0xfd5b) {
+    let (mem_base, mem_len, load_macro) = if memory == 0 {
+        ("mb".to_string(), ml.to_string(), "WT_L")
+    } else {
+        (
+            format!("ctx->ro_ptr_{memory}"),
+            format!("ctx->ro_len_{memory}"),
+            "WT_L_RO",
+        )
+    };
+    let args = format!("{bytes}ULL, {unaligned_ty}, {mem_base}, {mem_len}, (uint32_t)({addr}), {offset}u");
+    if is_store {
         let v = vector.unwrap();
         let value = if let Some(lane) = lane {
             format!("({raw_ty})(({v}) >> {})", 8 * bytes * usize::from(lane))
@@ -236,7 +257,7 @@ fn emit_memory(e: &mut CEmitter, ml: &str, insn: &Instruction) -> Res<()> {
         return Ok(());
     }
     e.declare(raw, raw_ty);
-    e.line(&format!("WT_L({args}, {raw});"));
+    e.line(&format!("{load_macro}({args}, {raw});"));
     let result = match op {
         0xfd01..=0xfd06 => {
             let extend = ["87", "89", "a7", "a9", "c7", "c9"][(op - 0xfd01) as usize];

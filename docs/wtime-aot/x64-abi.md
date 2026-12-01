@@ -228,8 +228,8 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
     out-of-bounds exit-1 landing pad and re-raises any fault outside that window
     with `SIG_DFL`.
 
-### Blot ABI 8 Exports (18 Symbols)
-All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the same 18 C-ABI symbols:
+### Blot ABI 8 Exports (20 Symbols)
+All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 2 additive zero-copy read-only host view bindings:
 - Metadata: `blot_aot_abi_version` (returns `1`), `blot_aot_trap_message`,
   `blot_aot_import_count`, `blot_aot_import_name` (exact byte lengths, preserving
   embedded NULs).
@@ -242,7 +242,13 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the same 18 C-ABI 
   while `in_call != 0`), `blot_aot_mem_grow` (returns `-1` on `NULL` handle,
   `in_call != 0`, or limit failure), `blot_aot_get_global` (returns `1` on
   `NULL` handle or while `in_call != 0`), `blot_aot_set_global` (returns `1` on
-  `NULL` handle or while `in_call != 0`).
+  `NULL` handle or while `in_call != 0`), `blot_aot_bind_ro_memory(h, mem_index, ptr, byte_len)`
+  / `blot_aot_unbind_ro_memory(h, mem_index)` (bind/clear a host `*const u8` slice
+  directly into a statically verified read-only extra memory exported as
+  `"squid:host_ro"` or `"squid:host_ro_*"` with `min_pages == 0`, enforcing exact
+  byte-length bounds and never `munmap`-ing or scrubbing host memory; returns `0`
+  on success, `1` fail-closed on invalid handle, `in_call != 0`, non-RO memory,
+  or `NULL` pointer with non-zero length).
 - **Handle lifetime & serialization**: a `BlotHandle` is single-threaded and
   must not be called concurrently from multiple host threads. During a
   synchronous `host_fn` callback, the handle is marked `in_call != 0`; all

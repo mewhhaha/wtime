@@ -39,6 +39,8 @@ const SYS_GETTID: u64 = 178;
 const SYS_MUNMAP: u64 = 215;
 const SYS_MMAP: u64 = 222;
 const SYS_MPROTECT: u64 = 226;
+const SYS_MADVISE: u64 = 233;
+const MADV_NOHUGEPAGE: u32 = 15;
 const SIGSEGV: u32 = 11;
 /// `SA_SIGINFO (0x4) | SA_ONSTACK (0x0800_0000) | SA_NODEFER (0x4000_0000)`.
 const SA_FLAGS_CDYLIB: u64 = 0x4800_0004;
@@ -2290,6 +2292,12 @@ pub fn emit_a64_exports(
         a.mov_imm64(Reg::X4, (-4095i64) as u64);
         a.cmp_r(true, Reg::X0, Reg::X4);
         a.b_cond(Cond::Hs, fail_alloc_cleanup);
+        // Best-effort base-page advice so the first stack write avoids faulting a 2 MiB THP page.
+        a.mov_imm64(Reg::X1, GUEST_STACK_GUARD_BYTES as u64);
+        a.add_r(true, Reg::X0, Reg::X24, Reg::X1);
+        a.mov_imm64(Reg::X1, GUEST_STACK_USABLE_BYTES as u64);
+        a.mov_imm32(Reg::X2, MADV_NOHUGEPAGE);
+        emit_syscall(&mut a, SYS_MADVISE);
         a.mov_imm64(Reg::X4, GUEST_STACK_TOTAL_BYTES as u64);
         a.add_r(true, Reg::X4, Reg::X24, Reg::X4);
         emit_store_off(
@@ -2381,6 +2389,10 @@ pub fn emit_a64_exports(
 
         // Additional linear memories `1..N` (`multi-memory`).
         for (mi, em) in module.extra_memories.iter().enumerate() {
+            if em.host_ro {
+                // Host-bound read-only view memory (`squid:host_ro*`): never mmap'd or unmapped by guest.
+                continue;
+            }
             let desc_off = layout.extra_mem_offs[mi];
             let hard_cap = if em.memory64 { 1u64 << 28 } else { 65_536 };
             if em.min_pages > hard_cap {
@@ -3444,6 +3456,110 @@ pub fn emit_a64_exports(
         a.ret();
         a.finish()?;
         out.push(("blot_aot_active_get_global", a));
+    }
+
+    // 19. blot_aot_bind_ro_memory(h, mem_index: u32, ptr: *const u8, byte_len: usize) -> i32
+    {
+        let mut a = A64Asm::new();
+        if !layout.extra_mem_host_ro.iter().any(|&v| v) {
+            a.mov_imm32(Reg::X0, 1);
+            a.ret();
+        } else {
+            let fail = a.new_label();
+            let ptr_ok = a.new_label();
+            a.cbz(true, Reg::X0, fail);
+            a.ldrb_uimm(Reg::X9, Reg::X0, OFF_IN_CALL as u32);
+            a.cbnz(false, Reg::X9, fail);
+            a.cbz(true, Reg::X3, ptr_ok);
+            a.cbz(true, Reg::X2, fail);
+            a.bind(ptr_ok);
+            for (mi, &is_ro) in layout.extra_mem_host_ro.iter().enumerate() {
+                if !is_ro {
+                    continue;
+                }
+                let next = a.new_label();
+                a.mov_imm32(Reg::X9, (mi + 1) as u32);
+                a.cmp_r(false, Reg::X1, Reg::X9);
+                a.b_cond(Cond::Ne, next);
+                let max_bytes = if layout.extra_mem_is64[mi] {
+                    1u64 << 48
+                } else {
+                    1u64 << 32
+                };
+                a.mov_imm64(Reg::X9, max_bytes);
+                a.cmp_r(true, Reg::X3, Reg::X9);
+                a.b_cond(Cond::Hi, fail);
+                let desc_off = layout.extra_mem_offs[mi];
+                emit_store_off(&mut a, Ty::I64, Some(Reg::X2), None, Reg::X0, desc_off, SGP3);
+                emit_store_off(
+                    &mut a,
+                    Ty::I64,
+                    Some(Reg::X3),
+                    None,
+                    Reg::X0,
+                    desc_off + 8,
+                    SGP3,
+                );
+                a.movz(false, Reg::X0, 0, 0);
+                a.ret();
+                a.bind(next);
+            }
+            a.bind(fail);
+            a.mov_imm32(Reg::X0, 1);
+            a.ret();
+        }
+        a.finish()?;
+        out.push(("blot_aot_bind_ro_memory", a));
+    }
+
+    // 20. blot_aot_unbind_ro_memory(h, mem_index: u32) -> i32
+    {
+        let mut a = A64Asm::new();
+        if !layout.extra_mem_host_ro.iter().any(|&v| v) {
+            a.mov_imm32(Reg::X0, 1);
+            a.ret();
+        } else {
+            let fail = a.new_label();
+            a.cbz(true, Reg::X0, fail);
+            a.ldrb_uimm(Reg::X9, Reg::X0, OFF_IN_CALL as u32);
+            a.cbnz(false, Reg::X9, fail);
+            for (mi, &is_ro) in layout.extra_mem_host_ro.iter().enumerate() {
+                if !is_ro {
+                    continue;
+                }
+                let next = a.new_label();
+                a.mov_imm32(Reg::X9, (mi + 1) as u32);
+                a.cmp_r(false, Reg::X1, Reg::X9);
+                a.b_cond(Cond::Ne, next);
+                let desc_off = layout.extra_mem_offs[mi];
+                emit_store_off(
+                    &mut a,
+                    Ty::I64,
+                    Some(Reg::XZR),
+                    None,
+                    Reg::X0,
+                    desc_off,
+                    SGP3,
+                );
+                emit_store_off(
+                    &mut a,
+                    Ty::I64,
+                    Some(Reg::XZR),
+                    None,
+                    Reg::X0,
+                    desc_off + 8,
+                    SGP3,
+                );
+                a.movz(false, Reg::X0, 0, 0);
+                a.ret();
+                a.bind(next);
+            }
+            a.bind(fail);
+            a.mov_imm32(Reg::X0, 1);
+            a.ret();
+        }
+        a.finish()?;
+        out.push(("blot_aot_unbind_ro_memory", a));
     }
 
     // Reorder strictly to match `EXPORT_NAMES` order expected by `A64ElfSoLayout::plan`.

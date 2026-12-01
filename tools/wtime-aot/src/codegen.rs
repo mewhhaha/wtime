@@ -182,6 +182,12 @@ pub fn generate_target_with_deadline(
     check_dl("rust codegen validate")?;
     let m = validated.decoded();
     let module = Module::new(m, flat64, target)?;
+    if !module.host_ro_mems.is_empty() {
+        return Err(
+            "Rust backend does not support multi-memory host_ro views; use --backend x64 or --backend c"
+                .into(),
+        );
+    }
     check_dl("rust codegen analyze")?;
     let write = |path: &Path, text: &str| {
         if let Some(dir) = path.parent() {
@@ -2021,6 +2027,8 @@ pub(crate) struct Module {
     pub(crate) fixed32: Option<u64>,
     /// The bytes of a flat 64-bit memory whose minimum and maximum are equal.
     pub(crate) fixed64: Option<u64>,
+    /// Extra memory indices (`>= 1`) exported as statically read-only host view memories (`squid:host_ro*`).
+    pub(crate) host_ro_mems: Vec<u32>,
 }
 
 impl Module {
@@ -2050,8 +2058,77 @@ impl Module {
                 rust_type(*v)?;
             }
         }
+        let mut host_ro_mems: Vec<u32> = Vec::new();
         if m.memories.len() > 1 {
-            return Err("more than one memory is not supported".into());
+            if target != Target::BlotCdylib {
+                return Err("more than one memory is not supported".into());
+            }
+            for (mi, mt) in m.memories.iter().enumerate().skip(1) {
+                let is_ro = m.exports.iter().any(|e| {
+                    e.kind == ExternalKind::Memory
+                        && e.index as usize == mi
+                        && crate::x64::module::is_host_ro_export_name(&e.name)
+                });
+                if !is_ro {
+                    return Err("more than one memory is not supported".into());
+                }
+                if mt.index_type == wtime_types::IndexType::I64
+                    || mt.page_size_log2 != 16
+                    || mt.shared
+                    || mt.limits.min != 0
+                {
+                    return Err(format!(
+                        "read-only host memory {mi} must be 32-bit, non-shared, 64 KiB page, min_pages == 0"
+                    ));
+                }
+                host_ro_mems.push(mi as u32);
+            }
+            for seg in &m.data {
+                if let SegmentMode::Active { index, .. } = &seg.mode
+                    && host_ro_mems.contains(index)
+                {
+                    return Err(format!(
+                        "active data segment cannot initialize read-only host memory {index}"
+                    ));
+                }
+            }
+            for body in &m.code {
+                for insn in &body.instructions {
+                    let written_mem: Option<u32> = match insn.opcode {
+                        0x36..=0x3e | 0xfd0b | 0xfe00..=0xfe02 | 0xfe10..=0xfe4e => {
+                            match insn.immediate {
+                                Immediate::MemArg { memory, .. } => Some(memory),
+                                _ => None,
+                            }
+                        }
+                        0xfd58..=0xfd5b => match &insn.immediate {
+                            Immediate::MemLane { memory, .. } => Some(*memory),
+                            Immediate::Bytes(bs) if bs.len() == 17 => {
+                                Some(u32::from_le_bytes(bs[12..16].try_into().unwrap()))
+                            }
+                            _ => None,
+                        },
+                        0x40 | 0xfc0b => match insn.immediate {
+                            Immediate::Index(mem) => Some(mem),
+                            _ => None,
+                        },
+                        0xfc08 => match insn.immediate {
+                            Immediate::Pair(_, dst_mem) => Some(dst_mem),
+                            _ => None,
+                        },
+                        0xfc0a => match insn.immediate {
+                            Immediate::Pair(dst_mem, _) => Some(dst_mem),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(mem) = written_mem
+                        && host_ro_mems.contains(&mem)
+                    {
+                        return Err(format!("read-only host memory {mem} cannot be mutated"));
+                    }
+                }
+            }
         }
         let memory64 = m
             .memories
@@ -2705,6 +2782,7 @@ impl Module {
             flat64,
             fixed32,
             fixed64,
+            host_ro_mems,
         })
     }
 
@@ -4092,6 +4170,14 @@ impl Module {
                  if handle.is_null() || unsafe { handle_in_call(handle) } { return -1; }\n\
                  let ctx: &mut Ctx = unsafe { &mut **(*std::ptr::addr_of!((*handle).ctx)).get() };\n\
                  ctx.mem.grow(delta_pages)\n\
+             }\n\n\
+             #[unsafe(no_mangle)]\n\
+             pub extern \"C\" fn blot_aot_bind_ro_memory(_handle: *mut BlotHandle, _mem_index: u32, _ptr: *const u8, _byte_len: usize) -> i32 {\n\
+                 1\n\
+             }\n\n\
+             #[unsafe(no_mangle)]\n\
+             pub extern \"C\" fn blot_aot_unbind_ro_memory(_handle: *mut BlotHandle, _mem_index: u32) -> i32 {\n\
+                 1\n\
              }\n\n",
         );
 

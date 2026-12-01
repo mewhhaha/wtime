@@ -30,7 +30,7 @@ use super::opt::{FnElideInput, FnOwnEffects, ModuleEffects};
 use super::{CtxLayout, NUM_HELPERS, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 34;
+const FORMAT_VERSION: u32 = 35;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 1;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -296,7 +296,11 @@ pub fn compute_abi_hash(
     for em in &module.extra_memories {
         hash_u64(&mut h, em.min_pages);
         hash_u64(&mut h, em.max_pages);
-        h.update(&[u8::from(em.memory64), u8::from(em.shared)]);
+        h.update(&[
+            u8::from(em.memory64),
+            u8::from(em.shared),
+            u8::from(em.host_ro),
+        ]);
     }
     h.update(&[
         u8::from(module.memory_shared),
@@ -1799,7 +1803,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
 // ============================================================================
 
 const VIDX_MAGIC: &[u8; 8] = b"WTX64VID";
-const VIDX_VERSION: u32 = 7;
+const VIDX_VERSION: u32 = 8;
 const MAX_VIDX_FILE_BYTES: usize = 32 << 20;
 
 /// Per-body cached validation and `x64` admission summary for incremental validation skip.
@@ -1815,6 +1819,7 @@ pub struct ValBodyEntry {
     pub uses_bulk_elem: bool,
     pub uses_gc: bool,
     pub uses_threads: bool,
+    pub written_extra_mems: u64,
     pub dyn_table_ops: Vec<u32>,
     pub sig_arity: u32,
     pub br_table_entries: u32,
@@ -2038,6 +2043,7 @@ pub fn load_val_index(
         let uses_bulk_elem = r.read_u8()? != 0;
         let uses_gc = r.read_u8()? != 0;
         let uses_threads = r.read_u8()? != 0;
+        let written_extra_mems = r.read_u64()?;
         let n_dyn = r.read_u32()? as usize;
         if n_dyn > 65_536 {
             return None;
@@ -2075,6 +2081,7 @@ pub fn load_val_index(
             uses_bulk_elem,
             uses_gc,
             uses_threads,
+            written_extra_mems,
             dyn_table_ops,
             sig_arity,
             br_table_entries,
@@ -2141,6 +2148,7 @@ pub fn save_val_index(cache_dir: &Path, data: &ValIndexData) {
         out.push(u8::from(b.uses_bulk_elem));
         out.push(u8::from(b.uses_gc));
         out.push(u8::from(b.uses_threads));
+        out.extend_from_slice(&b.written_extra_mems.to_le_bytes());
         out.extend_from_slice(&(b.dyn_table_ops.len() as u32).to_le_bytes());
         for &t in &b.dyn_table_ops {
             out.extend_from_slice(&t.to_le_bytes());

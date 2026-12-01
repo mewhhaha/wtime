@@ -74,8 +74,9 @@ pub const TRAP_MESSAGES: [&str; 22] = [
     "Unsupported CPU ISA",
 ];
 
-/// Exact ordered list of all 18 exported Library Protocol v1 (Blot Guest ABI 8) symbols.
-pub const EXPORT_NAMES: [&str; 18] = [
+/// Exact ordered list of exported Library Protocol v1 (Blot Guest ABI 8) symbols,
+/// including additive zero-copy read-only host view bindings (`bind_ro_memory` / `unbind_ro_memory`).
+pub const EXPORT_NAMES: [&str; 20] = [
     "blot_aot_abi_version",
     "blot_aot_trap_message",
     "blot_aot_import_count",
@@ -94,6 +95,8 @@ pub const EXPORT_NAMES: [&str; 18] = [
     "blot_aot_active_allocate",
     "blot_aot_active_reset",
     "blot_aot_active_get_global",
+    "blot_aot_bind_ro_memory",
+    "blot_aot_unbind_ro_memory",
 ];
 
 /// Fault-injection hooks for CPUID verification in tests.
@@ -1982,6 +1985,10 @@ fn emit_export_new(
 
     // ---- Step C3b: Additional linear memories `1..N` (`multi-memory`) ----
     for (mi, em) in module.extra_memories.iter().enumerate() {
+        if em.host_ro {
+            // Host-bound read-only view memory (`squid:host_ro*`): never mmap'd or unmapped by guest.
+            continue;
+        }
         let desc_off = layout.extra_mem_offs[mi];
         let hard_cap = if em.memory64 { 1u64 << 28 } else { 65_536 };
         if em.min_pages > hard_cap {
@@ -3573,7 +3580,94 @@ fn emit_export_active_get_global() -> Result<Asm, String> {
     Ok(a)
 }
 
-/// Emits all 18 exported Library Protocol v1 functions in `EXPORT_NAMES` order.
+/// `int32_t blot_aot_bind_ro_memory(BlotHandle *h, uint32_t mem_index, const uint8_t *ptr, size_t byte_len)`
+fn emit_export_bind_ro_memory(layout: &CtxLayout) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(96);
+    if !layout.extra_mem_host_ro.iter().any(|&v| v) {
+        a.mov_ri32(Gp::Rax, 1);
+        a.ret();
+        a.finish_labels()?;
+        return Ok(a);
+    }
+    let lbl_fail = a.new_label();
+    let lbl_ptr_ok = a.new_label();
+    a.test_rr(true, Gp::Rdi, Gp::Rdi);
+    a.jcc(Cond::E, lbl_fail);
+    a.movzx_rm8(false, Gp::Rax, Mem::base_disp(Gp::Rdi, OFF_IN_CALL));
+    a.test_rr(false, Gp::Rax, Gp::Rax);
+    a.jcc(Cond::Ne, lbl_fail);
+    // Reject `ptr == NULL` when `byte_len != 0`.
+    a.test_rr(true, Gp::Rcx, Gp::Rcx);
+    a.jcc(Cond::E, lbl_ptr_ok);
+    a.test_rr(true, Gp::Rdx, Gp::Rdx);
+    a.jcc(Cond::E, lbl_fail);
+    a.bind(lbl_ptr_ok);
+    for (mi, &is_ro) in layout.extra_mem_host_ro.iter().enumerate() {
+        if !is_ro {
+            continue;
+        }
+        let lbl_next = a.new_label();
+        a.cmp_ri(false, Gp::Rsi, (mi + 1) as i32);
+        a.jcc(Cond::Ne, lbl_next);
+        let max_bytes = if layout.extra_mem_is64[mi] {
+            1u64 << 48
+        } else {
+            1u64 << 32
+        };
+        a.mov_ri64(Gp::R8, max_bytes);
+        a.cmp_rr(true, Gp::Rcx, Gp::R8);
+        a.jcc(Cond::A, lbl_fail);
+        let desc_off = layout.extra_mem_offs[mi];
+        a.mov_mr(true, Mem::base_disp(Gp::Rdi, desc_off), Gp::Rdx);
+        a.mov_mr(true, Mem::base_disp(Gp::Rdi, desc_off + 8), Gp::Rcx);
+        a.xor_rr(false, Gp::Rax, Gp::Rax);
+        a.ret();
+        a.bind(lbl_next);
+    }
+    a.bind(lbl_fail);
+    a.mov_ri32(Gp::Rax, 1);
+    a.ret();
+    a.finish_labels()?;
+    Ok(a)
+}
+
+/// `int32_t blot_aot_unbind_ro_memory(BlotHandle *h, uint32_t mem_index)`
+fn emit_export_unbind_ro_memory(layout: &CtxLayout) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(64);
+    if !layout.extra_mem_host_ro.iter().any(|&v| v) {
+        a.mov_ri32(Gp::Rax, 1);
+        a.ret();
+        a.finish_labels()?;
+        return Ok(a);
+    }
+    let lbl_fail = a.new_label();
+    a.test_rr(true, Gp::Rdi, Gp::Rdi);
+    a.jcc(Cond::E, lbl_fail);
+    a.movzx_rm8(false, Gp::Rax, Mem::base_disp(Gp::Rdi, OFF_IN_CALL));
+    a.test_rr(false, Gp::Rax, Gp::Rax);
+    a.jcc(Cond::Ne, lbl_fail);
+    for (mi, &is_ro) in layout.extra_mem_host_ro.iter().enumerate() {
+        if !is_ro {
+            continue;
+        }
+        let lbl_next = a.new_label();
+        a.cmp_ri(false, Gp::Rsi, (mi + 1) as i32);
+        a.jcc(Cond::Ne, lbl_next);
+        let desc_off = layout.extra_mem_offs[mi];
+        a.xor_rr(false, Gp::Rax, Gp::Rax);
+        a.mov_mr(true, Mem::base_disp(Gp::Rdi, desc_off), Gp::Rax);
+        a.mov_mr(true, Mem::base_disp(Gp::Rdi, desc_off + 8), Gp::Rax);
+        a.ret();
+        a.bind(lbl_next);
+    }
+    a.bind(lbl_fail);
+    a.mov_ri32(Gp::Rax, 1);
+    a.ret();
+    a.finish_labels()?;
+    Ok(a)
+}
+
+/// Emits all exported Library Protocol v1 functions in `EXPORT_NAMES` order.
 pub fn emit_all_exports(
     module: &X64Module,
     layout: &CtxLayout,
@@ -3609,6 +3703,8 @@ pub fn emit_all_exports(
         emit_export_active_fixed(module, layout, ro, "blot:allocate", isa)?,
         emit_export_active_fixed(module, layout, ro, "blot:reset", isa)?,
         emit_export_active_get_global()?,
+        emit_export_bind_ro_memory(layout)?,
+        emit_export_unbind_ro_memory(layout)?,
     ])
 }
 

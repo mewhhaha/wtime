@@ -310,6 +310,8 @@ pub struct CtxLayout {
     pub extra_mem_is64: Vec<bool>,
     /// Minimum guaranteed byte length (`min_pages * 65_536`) for each extra linear memory `1..N`.
     pub extra_mem_min_bytes: Vec<u64>,
+    /// `true` iff extra linear memory `1..N` is a host-bound read-only view (`squid:host_ro*`).
+    pub extra_mem_host_ro: Vec<bool>,
     /// `Some(off)` when module uses Wasm `exception_handling` (`+0: active_exn, +8: slab_ptr, +16: slab_cursor, +24: slab_cap`).
     pub exn_state_off: Option<i32>,
     /// Per-tag payload field `(Ty, offset)` list and 16B-aligned total record size (empty for non-EH modules).
@@ -480,6 +482,7 @@ impl CtxLayout {
         let mut extra_mem_offs = Vec::with_capacity(module.extra_memories.len());
         let mut extra_mem_is64 = Vec::with_capacity(module.extra_memories.len());
         let mut extra_mem_min_bytes = Vec::with_capacity(module.extra_memories.len());
+        let mut extra_mem_host_ro = Vec::with_capacity(module.extra_memories.len());
         for (emi, em) in module.extra_memories.iter().enumerate() {
             if is_store {
                 // In `StoreCdylib`, `StoreMemDesc*` lives in `OFF_STORE_MEM_DESCS[mem_idx]`.
@@ -498,6 +501,7 @@ impl CtxLayout {
             }
             extra_mem_is64.push(em.memory64);
             extra_mem_min_bytes.push(em.min_pages.saturating_mul(65_536));
+            extra_mem_host_ro.push(em.host_ro);
         }
         let exn_state_off = if module.uses_exceptions {
             if is_store {
@@ -626,6 +630,7 @@ impl CtxLayout {
             extra_mem_offs,
             extra_mem_is64,
             extra_mem_min_bytes,
+            extra_mem_host_ro,
             exn_state_off,
             tag_layouts,
             ci_tables,
@@ -1796,6 +1801,7 @@ fn val_body_entry_from_summary(
         uses_bulk_elem: admit.uses_bulk_elem,
         uses_gc: admit.uses_gc,
         uses_threads: admit.uses_threads,
+        written_extra_mems: admit.written_extra_mems,
         dyn_table_ops: admit.dyn_table_ops,
         sig_arity: admit.sig_arity as u32,
         br_table_entries: admit.br_table_entries as u32,
@@ -2537,6 +2543,7 @@ fn compile_wasm_to_x64_so_inner(
                                 uses_bulk_elem: false,
                                 uses_gc: false,
                                 uses_threads: false,
+                                written_extra_mems: 0,
                                 dyn_table_ops: Vec::new(),
                                 sig_arity: 0,
                                 br_table_entries: 0,

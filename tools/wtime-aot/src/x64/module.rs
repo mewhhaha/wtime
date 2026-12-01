@@ -507,6 +507,16 @@ pub struct ExtraMemMeta {
     pub max_pages: u64,
     pub memory64: bool,
     pub shared: bool,
+    /// `true` iff exported as `"squid:host_ro"` / `"squid:host_ro_*"` (statically verified
+    /// read-only extra memory bound zero-copy by the host via `blot_aot_bind_ro_memory`).
+    pub host_ro: bool,
+}
+
+/// Returns `true` iff `name` marks an extra linear memory (`mem_index >= 1`) as a
+/// host-bound read-only view memory (`blot_aot_bind_ro_memory` / `blot_aot_unbind_ro_memory`).
+#[inline]
+pub fn is_host_ro_export_name(name: &str) -> bool {
+    name == "squid:host_ro" || name.starts_with("squid:host_ro_")
 }
 
 /// Imported memory metadata `(module, name, min_pages, eff_max_pages, declared_max_pages, is64, shared)`.
@@ -1537,6 +1547,8 @@ pub struct BodyAdmitSummary {
     pub uses_bulk_elem: bool,
     pub uses_gc: bool,
     pub uses_threads: bool,
+    /// Bitmask of extra memories `1..=64` (bit `mem - 1`) mutated by any instruction in this body.
+    pub written_extra_mems: u64,
     pub dyn_table_ops: Vec<u32>,
     pub sig_arity: usize,
     pub br_table_entries: usize,
@@ -1880,6 +1892,7 @@ pub fn admit_x64_module_for_target_with_summaries(
             max_pages,
             memory64: m64,
             shared: is_shared,
+            host_ro: false,
         });
     }
 
@@ -2508,6 +2521,22 @@ pub fn admit_x64_module_for_target_with_summaries(
                         exp.name, exp.index
                     ));
                 }
+                if !is_store && is_host_ro_export_name(&exp.name) {
+                    if exp.index == 0 {
+                        return Err(format!(
+                            "x64: read-only host view export {:?} must target extra memory >= 1",
+                            exp.name
+                        ));
+                    }
+                    let em = &mut extra_memories[(exp.index as usize) - 1];
+                    if em.min_pages != 0 || em.shared {
+                        return Err(format!(
+                            "x64: read-only host memory {} ({:?}) must be non-shared with min_pages == 0",
+                            exp.index, exp.name
+                        ));
+                    }
+                    em.host_ro = true;
+                }
                 if is_store {
                     exported_mems.push((exp.name.clone(), exp.index));
                 }
@@ -2716,6 +2745,11 @@ pub fn admit_x64_module_for_target_with_summaries(
                         "x64: active data segment on out-of-range memory {index}"
                     ));
                 }
+                if m_idx >= 1 && extra_memories[m_idx - 1].host_ro {
+                    return Err(format!(
+                        "x64: active data segment cannot initialize read-only host memory {index}"
+                    ));
+                }
                 let is_m64 = if m_idx == 0 {
                     memory64
                 } else {
@@ -2763,6 +2797,7 @@ pub fn admit_x64_module_for_target_with_summaries(
         uses_bulk_elem: bool,
         uses_gc: bool,
         uses_threads: bool,
+        written_extra_mems: u64,
         dyn_table_ops: Vec<u32>,
         global_reads: Vec<usize>,
         global_writes: Vec<usize>,
@@ -2784,6 +2819,7 @@ pub fn admit_x64_module_for_target_with_summaries(
         let mut chunk_uses_bulk_elem = false;
         let mut chunk_uses_gc = false;
         let mut chunk_uses_threads = false;
+        let mut chunk_written_extra_mems = 0u64;
         let mut chunk_dyn_seen: HashSet<u32> = HashSet::new();
         let mut chunk_dyn_tables: Vec<u32> = Vec::new();
         let mut g_reads = vec![0usize; n_globals];
@@ -2825,6 +2861,7 @@ pub fn admit_x64_module_for_target_with_summaries(
                 chunk_uses_bulk_elem |= pre.uses_bulk_elem;
                 chunk_uses_gc |= pre.uses_gc;
                 chunk_uses_threads |= pre.uses_threads;
+                chunk_written_extra_mems |= pre.written_extra_mems;
                 for &t in &pre.dyn_table_ops {
                     if chunk_dyn_seen.insert(t) {
                         chunk_dyn_tables.push(t);
@@ -2868,6 +2905,12 @@ pub fn admit_x64_module_for_target_with_summaries(
             let mut b_uses_bulk_elem = false;
             let mut b_uses_gc = false;
             let mut b_uses_threads = false;
+            let mut b_written_extra_mems = 0u64;
+            let mut mark_extra_mem_write = |mem: u32| {
+                if mem >= 1 && (mem as usize) <= MAX_EXTRA_MEMORIES {
+                    b_written_extra_mems |= 1u64 << (mem - 1);
+                }
+            };
             let mut mark_dyn_table = |t: u32| -> Res<()> {
                 if (t as usize) >= raw_table_is_funcref.len() {
                     return Err(format!("x64: table index {t} out of range"));
@@ -2990,6 +3033,34 @@ pub fn admit_x64_module_for_target_with_summaries(
                     }
                     0xfc08 | 0xfc09 | 0xfb09 | 0xfb12 => {
                         b_uses_bulk_data = true;
+                        if insn.opcode == 0xfc08
+                            && let Immediate::Pair(_, dst_mem) = insn.immediate
+                        {
+                            mark_extra_mem_write(dst_mem);
+                        }
+                    }
+                    0x36..=0x3e | 0xfd0b | 0xfe00..=0xfe02 | 0xfe10..=0xfe4e => {
+                        if let Immediate::MemArg { memory, .. } = insn.immediate {
+                            mark_extra_mem_write(memory);
+                        }
+                    }
+                    0xfd58..=0xfd5b => match &insn.immediate {
+                        Immediate::MemLane { memory, .. } => mark_extra_mem_write(*memory),
+                        Immediate::Bytes(bs) if bs.len() == 17 => {
+                            let mem = u32::from_le_bytes(bs[12..16].try_into().unwrap());
+                            mark_extra_mem_write(mem);
+                        }
+                        _ => {}
+                    },
+                    0x40 | 0xfc0b => {
+                        if let Immediate::Index(mem) = insn.immediate {
+                            mark_extra_mem_write(mem);
+                        }
+                    }
+                    0xfc0a => {
+                        if let Immediate::Pair(dst_mem, _) = insn.immediate {
+                            mark_extra_mem_write(dst_mem);
+                        }
                     }
                     0xfb0a | 0xfb13 => {
                         b_uses_bulk_elem = true;
@@ -3044,6 +3115,7 @@ pub fn admit_x64_module_for_target_with_summaries(
             chunk_uses_bulk_elem |= b_uses_bulk_elem;
             chunk_uses_gc |= b_uses_gc;
             chunk_uses_threads |= b_uses_threads;
+            chunk_written_extra_mems |= b_written_extra_mems;
             if collect_summaries {
                 let mut gr = Vec::with_capacity(touched_reads.len());
                 for g in touched_reads.drain(..) {
@@ -3067,6 +3139,7 @@ pub fn admit_x64_module_for_target_with_summaries(
                     uses_bulk_elem: b_uses_bulk_elem,
                     uses_gc: b_uses_gc,
                     uses_threads: b_uses_threads,
+                    written_extra_mems: b_written_extra_mems,
                     dyn_table_ops: b_dyn_tables,
                     sig_arity: sig_arity - b_sig_before,
                     br_table_entries: br_table_entries - b_br_before,
@@ -3084,6 +3157,7 @@ pub fn admit_x64_module_for_target_with_summaries(
             uses_bulk_elem: chunk_uses_bulk_elem,
             uses_gc: chunk_uses_gc,
             uses_threads: chunk_uses_threads,
+            written_extra_mems: chunk_written_extra_mems,
             dyn_table_ops: chunk_dyn_tables,
             global_reads: g_reads,
             global_writes: g_writes,
@@ -3159,6 +3233,7 @@ pub fn admit_x64_module_for_target_with_summaries(
     let mut uses_exceptions = !tags.is_empty();
     let mut uses_bulk_data = false;
     let mut uses_bulk_elem = false;
+    let mut written_extra_mems = 0u64;
     let mut dyn_table_touched: HashSet<u32> = HashSet::new();
     let mut global_reads = vec![0usize; n_globals];
     let mut global_writes = vec![0usize; n_globals];
@@ -3177,6 +3252,7 @@ pub fn admit_x64_module_for_target_with_summaries(
         uses_bulk_elem |= chunk.uses_bulk_elem;
         uses_gc |= chunk.uses_gc;
         uses_threads |= chunk.uses_threads;
+        written_extra_mems |= chunk.written_extra_mems;
         for t in chunk.dyn_table_ops {
             dyn_table_touched.insert(t);
         }
@@ -3205,6 +3281,15 @@ pub fn admit_x64_module_for_target_with_summaries(
             if merged_ci_seen.insert(pair) {
                 merged_ci_pairs.push(pair);
             }
+        }
+    }
+
+    for (mi, em) in extra_memories.iter().enumerate() {
+        if em.host_ro && (written_extra_mems & (1u64 << mi)) != 0 {
+            return Err(format!(
+                "x64: read-only host memory {} cannot be mutated",
+                mi + 1
+            ));
         }
     }
 

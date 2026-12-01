@@ -3134,3 +3134,270 @@ int main(int argc, char **argv) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+
+    // Build a valid multi-memory module:
+    //   mem 0: (memory 1 2) exported as "memory"
+    //   mem 1: (memory 0) exported as "squid:host_ro" (read-only host view)
+    //   import 0: env.cb(i32) -> i32 (tests in_call bind/unbind fail-closed)
+    //   export "read_u8"(off: i32) -> i32: i32.load8_u (mem=1)
+    //   export "read_simd_lane15"(off: i32) -> i32: i8x16.extract_lane_u 15 (v128.load mem=1)
+    //   export "copy_to_m0"(len: i32) -> i32: memory.copy dst=0 src=1 (0, 0, len); returns byte 0
+    //   export "call_cb"(x: i32) -> i32: call import 0
+    let push_sec = |out: &mut Vec<u8>, id: u8, body: &[u8]| {
+        out.extend_from_slice(&section(id, body));
+    };
+    let mut wasm = Vec::from(&b"\0asm\x01\0\0\0"[..]);
+    // Type section (1): 1 type `(i32) -> (i32)`
+    push_sec(&mut wasm, 1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
+    // Import section (2): env.cb -> func type 0
+    push_sec(
+        &mut wasm,
+        2,
+        &[1, 3, b'e', b'n', b'v', 2, b'c', b'b', 0x00, 0],
+    );
+    // Function section (3): 4 defined functions of type 0
+    push_sec(&mut wasm, 3, &[4, 0, 0, 0, 0]);
+    // Memory section (5): mem 0 = (min=1, max=2), mem 1 = (min=0)
+    push_sec(&mut wasm, 5, &[2, 0x01, 1, 2, 0x00, 0]);
+    // Export section (7): memory(0), squid:host_ro(1), and 4 funcs (1..=4)
+    {
+        let mut s = vec![6];
+        let push_exp = |buf: &mut Vec<u8>, name: &str, kind: u8, idx: u32| {
+            buf.push(name.len() as u8);
+            buf.extend_from_slice(name.as_bytes());
+            buf.push(kind);
+            buf.push(idx as u8);
+        };
+        push_exp(&mut s, "memory", 2, 0);
+        push_exp(&mut s, "squid:host_ro", 2, 1);
+        push_exp(&mut s, "read_u8", 0, 1);
+        push_exp(&mut s, "read_simd_lane15", 0, 2);
+        push_exp(&mut s, "copy_to_m0", 0, 3);
+        push_exp(&mut s, "call_cb", 0, 4);
+        push_sec(&mut wasm, 7, &s);
+    }
+    // Code section (10):
+    {
+        // f1: read_u8(off) -> i32.load8_u (align=0 | 0x40, mem=1, off=0)
+        let b1 = vec![0, 0x20, 0, 0x2d, 0x40, 1, 0, 0x0b];
+        // f2: read_simd_lane15(off) -> v128.load(mem=1) + i8x16.extract_lane_u 15
+        let b2 = vec![0, 0x20, 0, 0xfd, 0x00, 0x40, 1, 0, 0xfd, 0x16, 15, 0x0b];
+        // f3: copy_to_m0(len) -> memory.copy dst=0 src=1 (0, 0, len); return mem0[0]
+        let b3 = vec![
+            0, 0x41, 0, 0x41, 0, 0x20, 0, 0xfc, 0x0a, 0, 1, 0x41, 0, 0x2d, 0, 0, 0x0b,
+        ];
+        // f4: call_cb(x) -> call 0
+        let b4 = vec![0, 0x20, 0, 0x10, 0, 0x0b];
+        let mut s = vec![4];
+        for b in [b1, b2, b3, b4] {
+            s.push(b.len() as u8);
+            s.extend_from_slice(&b);
+        }
+        push_sec(&mut wasm, 10, &s);
+    }
+
+    // Also build a mutating module targeting `squid:host_ro` (mem 1) and verify BOTH x64 and C reject it!
+    let mut bad_store_wasm = Vec::from(&b"\0asm\x01\0\0\0"[..]);
+    push_sec(&mut bad_store_wasm, 1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
+    push_sec(&mut bad_store_wasm, 3, &[1, 0]);
+    push_sec(&mut bad_store_wasm, 5, &[2, 0x01, 1, 2, 0x00, 0]);
+    {
+        let mut s = vec![2];
+        s.push(13);
+        s.extend_from_slice(b"squid:host_ro");
+        s.push(2);
+        s.push(1);
+        s.push(1);
+        s.push(b'w');
+        s.push(0);
+        s.push(0);
+        push_sec(&mut bad_store_wasm, 7, &s);
+    }
+    // i32.store8 (mem=1)
+    let bad_body = vec![0, 0x20, 0, 0x41, 7, 0x3a, 0x40, 1, 0, 0x41, 0, 0x0b];
+    let mut bad_code = vec![1, bad_body.len() as u8];
+    bad_code.extend_from_slice(&bad_body);
+    push_sec(&mut bad_store_wasm, 10, &bad_code);
+
+    let err_x64 = compile_wasm_to_x64_so(&bad_store_wasm, &X64CompileOptions::default())
+        .expect_err("x64 must reject stores into squid:host_ro memory");
+    assert!(
+        err_x64.to_string().contains("cannot be mutated"),
+        "unexpected x64 error: {err_x64}"
+    );
+    let root = crate::build::create_fresh_test_root("wtime-aot-host-ro");
+    let bad_c_so = root.0.join("bad_c.so");
+    let err_c = crate::cgen::build_c_blot_cdylib(
+        &bad_store_wasm,
+        &root.0.join("bad_c_cache"),
+        "native",
+        Some(1),
+        crate::cgen::COpt::O1,
+        Some(Duration::from_secs(60)),
+        &bad_c_so,
+    )
+    .expect_err("cgen must reject stores into squid:host_ro memory");
+    assert!(
+        err_c.contains("cannot be mutated"),
+        "unexpected cgen error: {err_c}"
+    );
+
+    // Compile valid host_ro module with BOTH x64 and C backends!
+    let x64_so = root.0.join("host_ro_x64.so");
+    let x64_elf = compile_wasm_to_x64_so(&wasm, &X64CompileOptions::default()).unwrap();
+    fs::write(&x64_so, &x64_elf).unwrap();
+
+    let c_so = root.0.join("host_ro_c.so");
+    crate::cgen::build_c_blot_cdylib(
+        &wasm,
+        &root.0.join("c_cache"),
+        "native",
+        Some(1),
+        crate::cgen::COpt::O1,
+        Some(Duration::from_secs(60)),
+        &c_so,
+    )
+    .unwrap();
+
+    const DRIVER_C: &str = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int32_t (*HostFn)(void *, void *, uint32_t, uint64_t, uint64_t, uint64_t *);
+typedef void *(*NewFn)(void *, HostFn, uint64_t, uint8_t *);
+typedef void (*DropFn)(void *);
+typedef int32_t (*CallFn)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+typedef int32_t (*BindRoFn)(void *, uint32_t, const uint8_t *, size_t);
+typedef int32_t (*UnbindRoFn)(void *, uint32_t);
+typedef void (*MemDataFn)(void *, uint8_t **, size_t *);
+
+typedef struct {
+    void *handle;
+    BindRoFn bind_ro;
+    UnbindRoFn unbind_ro;
+    int in_call_bind_rc;
+    int in_call_unbind_rc;
+} CbState;
+
+static int32_t test_cb(void *u, void *ac, uint32_t idx, uint64_t tok, uint64_t arg, uint64_t *r) {
+    (void)ac; (void)idx; (void)tok;
+    CbState *st = (CbState *)u;
+    static const uint8_t dummy[4] = {1, 2, 3, 4};
+    st->in_call_bind_rc = st->bind_ro(st->handle, 1, dummy, 4);
+    st->in_call_unbind_rc = st->unbind_ro(st->handle, 1);
+    if (r) *r = arg + 1;
+    return 0;
+}
+
+static int run_one(const char *so_path, const char *label) {
+    void *dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) { fprintf(stderr, "[%s] dlopen: %s\n", label, dlerror()); return 1; }
+    NewFn f_new = (NewFn)dlsym(dl, "blot_aot_new");
+    DropFn f_drop = (DropFn)dlsym(dl, "blot_aot_drop");
+    CallFn f_call = (CallFn)dlsym(dl, "blot_aot_call_export");
+    BindRoFn f_bind = (BindRoFn)dlsym(dl, "blot_aot_bind_ro_memory");
+    UnbindRoFn f_unbind = (UnbindRoFn)dlsym(dl, "blot_aot_unbind_ro_memory");
+    MemDataFn f_mem = (MemDataFn)dlsym(dl, "blot_aot_mem_data");
+    if (!f_new || !f_drop || !f_call || !f_bind || !f_unbind || !f_mem) {
+        fprintf(stderr, "[%s] missing export symbol\n", label);
+        return 2;
+    }
+
+    CbState st = {0};
+    st.bind_ro = f_bind;
+    st.unbind_ro = f_unbind;
+    uint8_t tr = 0;
+    void *h = f_new(&st, test_cb, 0, &tr);
+    if (!h || tr != 0) { fprintf(stderr, "[%s] new failed tr=%u\n", label, tr); return 3; }
+    st.handle = h;
+
+    // 1. Fail-closed validation checks:
+    const uint8_t buf[19] = {
+        10, 11, 12, 13, 14, 15, 16, 17,
+        18, 19, 20, 21, 22, 23, 24, 25,
+        26, 27, 28
+    };
+    if (f_bind(NULL, 1, buf, 19) != 1) return 4;
+    if (f_unbind(NULL, 1) != 1) return 5;
+    if (f_bind(h, 0, buf, 19) != 1) return 6;
+    if (f_bind(h, 2, buf, 19) != 1) return 7;
+    if (f_bind(h, 1, NULL, 19) != 1) return 8;
+    // Empty NULL slice (len=0) is valid and every load traps OOB:
+    if (f_bind(h, 1, NULL, 0) != 0) return 9;
+    uint64_t res = 0;
+    tr = 0;
+    if (f_call(h, (const uint8_t *)"read_u8", 7, 0, &res, &tr) != 1 || tr != 2) return 10;
+
+    // 2. Bind non-page-aligned 19-byte host buffer zero-copy!
+    if (f_bind(h, 1, buf, 19) != 0) return 11;
+    // Scalar reads at first and last valid byte:
+    if (f_call(h, (const uint8_t *)"read_u8", 7, 0, &res, &tr) != 0 || res != 10) return 12;
+    if (f_call(h, (const uint8_t *)"read_u8", 7, 18, &res, &tr) != 0 || res != 28) return 13;
+    // Exact byte 19 MUST trap TRAP_OOB (2):
+    tr = 0;
+    if (f_call(h, (const uint8_t *)"read_u8", 7, 19, &res, &tr) != 1 || tr != 2) return 14;
+
+    // SIMD v128.load at off=3 (3+16 == 19 -> valid, lane 15 == buf[18] == 28):
+    if (f_call(h, (const uint8_t *)"read_simd_lane15", 16, 3, &res, &tr) != 0 || res != 28) {
+        fprintf(stderr, "[%s] simd off=3 failed res=%llu tr=%u\n", label, (unsigned long long)res, tr);
+        return 15;
+    }
+    // SIMD v128.load at off=4 (4+16 == 20 > 19 -> TRAP_OOB):
+    tr = 0;
+    if (f_call(h, (const uint8_t *)"read_simd_lane15", 16, 4, &res, &tr) != 1 || tr != 2) return 16;
+
+    // Cross-memory memory.copy dst=0 src=1:
+    if (f_call(h, (const uint8_t *)"copy_to_m0", 10, 19, &res, &tr) != 0 || res != 10) return 17;
+    uint8_t *m0 = NULL; size_t m0_len = 0;
+    f_mem(h, &m0, &m0_len);
+    if (!m0 || m0_len < 19 || memcmp(m0, buf, 19) != 0) return 18;
+    // memory.copy of 20 bytes (> 19) MUST trap TRAP_OOB:
+    tr = 0;
+    if (f_call(h, (const uint8_t *)"copy_to_m0", 10, 20, &res, &tr) != 1 || tr != 2) return 19;
+
+    // 3. In-call bind/unbind MUST fail closed (1):
+    if (f_call(h, (const uint8_t *)"call_cb", 7, 41, &res, &tr) != 0 || res != 42) return 20;
+    if (st.in_call_bind_rc != 1 || st.in_call_unbind_rc != 1) return 21;
+
+    // 4. Unbind clears base+len -> subsequent read MUST trap TRAP_OOB:
+    if (f_unbind(h, 1) != 0) return 22;
+    tr = 0;
+    if (f_call(h, (const uint8_t *)"read_u8", 7, 0, &res, &tr) != 1 || tr != 2) return 23;
+
+    f_drop(h);
+    dlclose(dl);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 99;
+    int rc = run_one(argv[1], "x64");
+    if (rc != 0) return rc;
+    rc = run_one(argv[2], "c");
+    if (rc != 0) return 100 + rc;
+    return 0;
+}
+"#;
+    let Some(driver) = compile_c_test_bin(&root.0, "host_ro_driver", DRIVER_C, &["-ldl"]) else {
+        return;
+    };
+    let out = Command::new(&driver)
+        .args([x64_so.to_str().unwrap(), c_so.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "host_ro native driver failed ({:?}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

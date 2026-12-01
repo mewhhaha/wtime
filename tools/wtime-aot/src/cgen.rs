@@ -547,11 +547,13 @@ typedef wt_v128  wt_u128u __attribute__((aligned(1), may_alias));
 #define wt_s32_u(p, v) (*(wt_u32u *)(p) = (uint32_t)(v))
 #define wt_l32_u(p)    (*(const wt_u32u *)(p))
 #define WT_L(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); (dst) = *(const uty *)((mb) + _at); } while (0)
+#define WT_L_RO(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); (dst) = *(const uty *)((mb) + _at); } while (0)
 #define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); *(uty *)((mb) + _at) = (v); } while (0)
 #else
 static inline void wt_s32_u(uint8_t *restrict p, uint32_t v) { memcpy(p, &v, 4); }
 static inline uint32_t wt_l32_u(const uint8_t *restrict p) { uint32_t v; memcpy(&v, p, 4); return v; }
 #define WT_L(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
+#define WT_L_RO(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
 #define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
 #endif
 
@@ -3861,13 +3863,24 @@ fn emit_c_insn(
             let (v, _, dv) = e.pop_dep()?;
             e.push_pure(ValType::I32, &format!("(int32_t)(({v}) == 0ULL)"), dv)?;
         }
-        0x28..=0x35 => emit_c_load(e, ml, i)?,
+        0x28..=0x35 => emit_c_load(module, e, ml, i)?,
         0x36..=0x3e => emit_c_store(e, ml, i)?,
         0x3f => {
-            if let Some(bytes) = module.fixed32 {
-                e.push_plain(ValType::I32, c_i32_lit((bytes >> 16) as i32));
+            let mem = match i.immediate {
+                Immediate::Index(m) => m,
+                Immediate::None => 0,
+                _ => return Err("memory.size immediate".into()),
+            };
+            if mem == 0 {
+                if let Some(bytes) = module.fixed32 {
+                    e.push_plain(ValType::I32, c_i32_lit((bytes >> 16) as i32));
+                } else {
+                    e.push(ValType::I32, "(int32_t)(ml >> 16)")?;
+                }
+            } else if module.host_ro_mems.contains(&mem) {
+                e.push(ValType::I32, &format!("(int32_t)(ctx->ro_len_{mem} >> 16)"))?;
             } else {
-                e.push(ValType::I32, "(int32_t)(ml >> 16)")?;
+                return Err(format!("memory.size on unsupported memory {mem}"));
             }
         }
         0x40 => {
@@ -3910,24 +3923,49 @@ fn emit_c_insn(
             e.push_plain(ValType::F64, format!("wt_f64_bits({v:#x}ULL)"));
         }
         0xfc0a => {
+            let (dst_mem, src_mem) = match i.immediate {
+                Immediate::Pair(d, s) => (d, s),
+                Immediate::None => (0, 0),
+                _ => return Err("memory.copy immediate".into()),
+            };
             let (n, _) = e.pop()?;
             let (src, _) = e.pop()?;
             let (dst, _) = e.pop()?;
             let go = e.trap_oob_goto();
-            let trimmed = n.trim_matches(['(', ')']);
-            if let Ok(k) = trimmed.parse::<usize>()
-                && (1..=COPY_INLINE).contains(&k)
-            {
+            if dst_mem == 0 && src_mem == 0 {
+                let trimmed = n.trim_matches(['(', ')']);
+                if let Ok(k) = trimmed.parse::<usize>()
+                    && (1..=COPY_INLINE).contains(&k)
+                {
+                    e.declare("tu0", "uint32_t");
+                    e.declare("tu1", "uint32_t");
+                    e.line(&format!(
+                        "tu0 = (uint32_t)({dst}); tu1 = (uint32_t)({src});"
+                    ));
+                    e.line(&format!("if (WT_UNLIKELY((uint64_t)tu0 + {k}ULL > (uint64_t)({ml}) || (uint64_t)tu1 + {k}ULL > (uint64_t)({ml}))) {go}"));
+                    e.line("WT_SPEC_BARRIER();");
+                    e.line(&format!("memmove(mb + tu0, mb + tu1, {k}u);"));
+                } else {
+                    e.line(&format!("if (WT_UNLIKELY(wt_mcopy(mb, {ml}, (uint32_t)({dst}), (uint32_t)({src}), (uint32_t)({n})))) {go}"));
+                }
+            } else if dst_mem == 0 && module.host_ro_mems.contains(&src_mem) {
                 e.declare("tu0", "uint32_t");
                 e.declare("tu1", "uint32_t");
+                e.declare("tu2", "uint32_t");
                 e.line(&format!(
-                    "tu0 = (uint32_t)({dst}); tu1 = (uint32_t)({src});"
+                    "tu0 = (uint32_t)({dst}); tu1 = (uint32_t)({src}); tu2 = (uint32_t)({n});"
                 ));
-                e.line(&format!("if (WT_UNLIKELY((uint64_t)tu0 + {k}ULL > (uint64_t)({ml}) || (uint64_t)tu1 + {k}ULL > (uint64_t)({ml}))) {go}"));
+                e.line(&format!(
+                    "if (WT_UNLIKELY((uint64_t)tu0 + (uint64_t)tu2 > (uint64_t)({ml}) || (uint64_t)tu1 + (uint64_t)tu2 > (uint64_t)ctx->ro_len_{src_mem})) {go}"
+                ));
                 e.line("WT_SPEC_BARRIER();");
-                e.line(&format!("memmove(mb + tu0, mb + tu1, {k}u);"));
+                e.line(&format!(
+                    "if (tu2 != 0u) memcpy(mb + tu0, ctx->ro_ptr_{src_mem} + tu1, (size_t)tu2);"
+                ));
             } else {
-                e.line(&format!("if (WT_UNLIKELY(wt_mcopy(mb, {ml}, (uint32_t)({dst}), (uint32_t)({src}), (uint32_t)({n})))) {go}"));
+                return Err(format!(
+                    "memory.copy between unsupported memories ({dst_mem}, {src_mem})"
+                ));
             }
         }
         0xfc0b => {
@@ -3950,7 +3988,7 @@ fn emit_c_insn(
                 e.line(&format!("if (WT_UNLIKELY(wt_mfill(mb, {ml}, (uint32_t)({dst}), (uint8_t)({val}), (uint32_t)({n})))) {go}"));
             }
         }
-        0xfd00..=0xfdff => simd::emit(e, ml, i)?,
+        0xfd00..=0xfdff => simd::emit(module, e, ml, i)?,
         _ => emit_c_numeric(e, op)?,
     }
     Ok(())
@@ -4001,13 +4039,13 @@ fn emit_c_call_results(e: &mut CEmitter, results: &[ValType], abi: &CRetAbi, raw
     Ok(())
 }
 
-fn emit_c_load(e: &mut CEmitter, ml: &str, i: &Instruction) -> Res<()> {
-    let Immediate::MemArg {
-        memory: 0, offset, ..
-    } = i.immediate
-    else {
-        return Err("memory load on another memory".into());
+fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instruction) -> Res<()> {
+    let Immediate::MemArg { memory, offset, .. } = i.immediate else {
+        return Err("memory load missing memarg".into());
     };
+    if memory != 0 && !module.host_ro_mems.contains(&memory) {
+        return Err("memory load on another memory".into());
+    }
     let (a, _) = e.pop()?;
     let go = e.trap_oob_goto();
     if offset > u32::MAX as u64 {
@@ -4132,9 +4170,15 @@ fn emit_c_load(e: &mut CEmitter, ml: &str, i: &Instruction) -> Res<()> {
             op => return Err(format!("load {op:#x}")),
         };
     e.declare(raw_var, raw_ty);
-    e.line(&format!(
-        "WT_L({bytes}ULL, {uty}, mb, {ml}, (uint32_t)({a}), {offset}u, {raw_var});"
-    ));
+    if memory == 0 {
+        e.line(&format!(
+            "WT_L({bytes}ULL, {uty}, mb, {ml}, (uint32_t)({a}), {offset}u, {raw_var});"
+        ));
+    } else {
+        e.line(&format!(
+            "WT_L_RO({bytes}ULL, {uty}, ctx->ro_ptr_{memory}, ctx->ro_len_{memory}, (uint32_t)({a}), {offset}u, {raw_var});"
+        ));
+    }
     e.push(res_ty, &conv.replace("{}", raw_var))
 }
 
@@ -4512,6 +4556,10 @@ fn generate_c_sources(
         writeln!(types_h, "uint8_t trap; }} R_m{id};").unwrap();
     }
     types_h.push_str("\ntypedef struct Ctx {\n  uintptr_t stack_floor;\n  Mem32Meta mem;\n");
+    for &ro_m in &module.host_ro_mems {
+        writeln!(types_h, "  const uint8_t *ro_ptr_{ro_m};").unwrap();
+        writeln!(types_h, "  size_t ro_len_{ro_m};").unwrap();
+    }
     for (k, (t, _)) in module.globals.iter().enumerate() {
         if module.global_consts[k].is_none() {
             writeln!(types_h, "  {} g{k};", c_type(*t)?).unwrap();
@@ -5665,6 +5713,36 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          WT_EXPORT int64_t blot_aot_mem_grow(BlotHandle *h, uint64_t delta) {\n\
          \x20 if (!h || h->ctx.in_call) return -1;\n\
          \x20 return wt_mem_grow(&h->ctx.mem, delta);\n\
+         }\n\n",
+    );
+    s.push_str(
+        "WT_EXPORT int32_t blot_aot_bind_ro_memory(BlotHandle *h, uint32_t mem_index, const uint8_t *ptr, size_t byte_len) {\n\
+         \x20 if (!h || h->ctx.in_call || (byte_len != 0 && !ptr) || (uint64_t)byte_len > (1ULL << 32)) return 1;\n",
+    );
+    for &ro_m in &module.host_ro_mems {
+        writeln!(
+            s,
+            "  if (mem_index == {ro_m}u) {{ h->ctx.ro_ptr_{ro_m} = ptr; h->ctx.ro_len_{ro_m} = byte_len; return 0; }}"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        "  (void)mem_index; (void)ptr; (void)byte_len;\n\
+         \x20 return 1;\n\
+         }\n\
+         WT_EXPORT int32_t blot_aot_unbind_ro_memory(BlotHandle *h, uint32_t mem_index) {\n\
+         \x20 if (!h || h->ctx.in_call) return 1;\n",
+    );
+    for &ro_m in &module.host_ro_mems {
+        writeln!(
+            s,
+            "  if (mem_index == {ro_m}u) {{ h->ctx.ro_ptr_{ro_m} = NULL; h->ctx.ro_len_{ro_m} = 0; return 0; }}"
+        )
+        .unwrap();
+    }
+    s.push_str(
+        "  (void)mem_index;\n\
+         \x20 return 1;\n\
          }\n\n\
          static int32_t wt_read_global(const Ctx *ctx, const uint8_t *name_ptr, size_t name_len, uint64_t *val_out, uint8_t *kind_out) {\n",
     );
