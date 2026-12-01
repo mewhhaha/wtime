@@ -245,8 +245,8 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
         }
     } else {
         (
-            format!("ctx->ro_ptr_{memory}"),
-            format!("ctx->ro_len_{memory}"),
+            format!("wt_ro_ptr_{memory}"),
+            format!("wt_ro_len_{memory}"),
             "WT_L_RO",
             "WT_S",
         )

@@ -228,8 +228,8 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
     out-of-bounds exit-1 landing pad and re-raises any fault outside that window
     with `SIG_DFL`.
 
-### Blot ABI 8 Exports (20 Symbols)
-All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 2 additive zero-copy read-only host view bindings:
+### Blot ABI 8 Exports (21 Symbols)
+All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 3 additive symbols (zero-copy read-only host view bindings and thread-safe pure parallel worker dispatch):
 - Metadata: `blot_aot_abi_version` (returns `1`), `blot_aot_trap_message`,
   `blot_aot_import_count`, `blot_aot_import_name` (exact byte lengths, preserving
   embedded NULs).
@@ -249,6 +249,13 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   byte-length bounds and never `munmap`-ing or scrubbing host memory; returns `0`
   on success, `1` fail-closed on invalid handle, `in_call != 0`, non-RO memory,
   or `NULL` pointer with non-zero length).
+- **Parallel pure worker dispatch**: `blot_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
+  invokes a static `table 0` defined function matching `(i32×4) -> i32` or `(i64×4) -> i64`
+  on any host worker thread while the parent thread is synchronously inside a `host_fn`
+  callback (`ac->ctx->in_call != 0`). Each call copies `ac->ctx` onto the worker thread's
+  own stack, clamps `stack_floor` to the worker stack, disables `host_fn` (`TRAP_HOST`) and
+  `memory.grow` (`-1`), and shares read/write `ac->mem` and bound `squid:host_ro*` views
+  zero-copy across concurrent threads with independent per-thread guard-page trap recovery.
 - **Handle lifetime & serialization**: a `BlotHandle` is single-threaded and
   must not be called concurrently from multiple host threads. During a
   synchronous `host_fn` callback, the handle is marked `in_call != 0`; all

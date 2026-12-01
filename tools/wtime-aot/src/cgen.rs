@@ -1948,6 +1948,13 @@ fn emit_c_function(
     if uses_ml {
         writeln!(out, "  size_t ml = ctx->mem.len;").unwrap();
     }
+    for &ro_m in &module.host_ro_mems {
+        writeln!(
+            out,
+            "  const uint8_t *const wt_ro_ptr_{ro_m} = ctx->ro_ptr_{ro_m}; const size_t wt_ro_len_{ro_m} = ctx->ro_len_{ro_m}; (void)wt_ro_ptr_{ro_m}; (void)wt_ro_len_{ro_m};"
+        )
+        .unwrap();
+    }
     for (i, t) in locals.iter().enumerate().skip(n_params) {
         writeln!(out, "  {} l{i} = {};", c_type(*t)?, c_zero(*t)?).unwrap();
     }
@@ -3142,6 +3149,13 @@ fn try_outline_c_function(
         if uses_ml {
             writeln!(csrc, "  size_t ml = ctx->mem.len;").unwrap();
         }
+        for &ro_m in &module.host_ro_mems {
+            writeln!(
+                csrc,
+                "  const uint8_t *const wt_ro_ptr_{ro_m} = ctx->ro_ptr_{ro_m}; const size_t wt_ro_len_{ro_m} = ctx->ro_len_{ro_m}; (void)wt_ro_ptr_{ro_m}; (void)wt_ro_len_{ro_m};"
+            )
+            .unwrap();
+        }
         for &g in &written_regs_vec {
             let rt = c_type(module.globals[g as usize].0)?;
             writeln!(csrc, "  {rt} gv{g} = st->gv{g};").unwrap();
@@ -3394,6 +3408,13 @@ fn try_outline_c_function(
     .unwrap();
     if uses_ml {
         writeln!(out, "  size_t ml = ctx->mem.len;").unwrap();
+    }
+    for &ro_m in &module.host_ro_mems {
+        writeln!(
+            out,
+            "  const uint8_t *const wt_ro_ptr_{ro_m} = ctx->ro_ptr_{ro_m}; const size_t wt_ro_len_{ro_m} = ctx->ro_len_{ro_m}; (void)wt_ro_ptr_{ro_m}; (void)wt_ro_len_{ro_m};"
+        )
+        .unwrap();
     }
     writeln!(out, "  F{index}State st = {{0}};").unwrap();
     for &x in &parent_decl_locals {
@@ -3924,7 +3945,7 @@ fn emit_c_insn(
                     e.push(ValType::I32, "(int32_t)(ml >> 16)")?;
                 }
             } else if module.host_ro_mems.contains(&mem) {
-                e.push(ValType::I32, &format!("(int32_t)(ctx->ro_len_{mem} >> 16)"))?;
+                e.push(ValType::I32, &format!("(int32_t)(wt_ro_len_{mem} >> 16)"))?;
             } else {
                 return Err(format!("memory.size on unsupported memory {mem}"));
             }
@@ -4013,11 +4034,11 @@ fn emit_c_insn(
                         "tu64_0 = (uint64_t)({dst}); tu1 = (uint32_t)({src}); tu2 = (uint32_t)({n});"
                     ));
                     e.line(&format!(
-                        "if (WT_UNLIKELY(tu64_0 > (uint64_t)({ml}) || (uint64_t)tu2 > (uint64_t)({ml}) - tu64_0 || (uint64_t)tu1 + (uint64_t)tu2 > (uint64_t)ctx->ro_len_{src_mem})) {go}"
+                        "if (WT_UNLIKELY(tu64_0 > (uint64_t)({ml}) || (uint64_t)tu2 > (uint64_t)({ml}) - tu64_0 || (uint64_t)tu1 + (uint64_t)tu2 > (uint64_t)wt_ro_len_{src_mem})) {go}"
                     ));
                     e.line("WT_SPEC_BARRIER();");
                     e.line(&format!(
-                        "if (tu2 != 0u) memcpy(mb + tu64_0, ctx->ro_ptr_{src_mem} + tu1, (size_t)tu2);"
+                        "if (tu2 != 0u) memcpy(mb + tu64_0, wt_ro_ptr_{src_mem} + tu1, (size_t)tu2);"
                     ));
                 } else {
                     e.declare("tu0", "uint32_t");
@@ -4027,11 +4048,11 @@ fn emit_c_insn(
                         "tu0 = (uint32_t)({dst}); tu1 = (uint32_t)({src}); tu2 = (uint32_t)({n});"
                     ));
                     e.line(&format!(
-                        "if (WT_UNLIKELY((uint64_t)tu0 + (uint64_t)tu2 > (uint64_t)({ml}) || (uint64_t)tu1 + (uint64_t)tu2 > (uint64_t)ctx->ro_len_{src_mem})) {go}"
+                        "if (WT_UNLIKELY((uint64_t)tu0 + (uint64_t)tu2 > (uint64_t)({ml}) || (uint64_t)tu1 + (uint64_t)tu2 > (uint64_t)wt_ro_len_{src_mem})) {go}"
                     ));
                     e.line("WT_SPEC_BARRIER();");
                     e.line(&format!(
-                        "if (tu2 != 0u) memcpy(mb + tu0, ctx->ro_ptr_{src_mem} + tu1, (size_t)tu2);"
+                        "if (tu2 != 0u) memcpy(mb + tu0, wt_ro_ptr_{src_mem} + tu1, (size_t)tu2);"
                     ));
                 }
             } else {
@@ -4259,7 +4280,7 @@ fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instruction) -> 
         }
     } else {
         e.line(&format!(
-            "WT_L_RO({bytes}ULL, {uty}, ctx->ro_ptr_{memory}, ctx->ro_len_{memory}, (uint32_t)({a}), {offset}u, {raw_var});"
+            "WT_L_RO({bytes}ULL, {uty}, wt_ro_ptr_{memory}, wt_ro_len_{memory}, (uint32_t)({a}), {offset}u, {raw_var});"
         ));
     }
     e.push(res_ty, &conv.replace("{}", raw_var))
@@ -5195,6 +5216,9 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
             }
         }
     }
+    for &(_, f, _) in &module.pure_workers {
+        root_calls.insert(f);
+    }
     let mut extern_fns = BTreeSet::new();
     let mut helper_cis = BTreeSet::new();
     let inl_order = collect_inline_closure(
@@ -5263,10 +5287,12 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
             [] => ("0ULL".to_string(), "0ULL".to_string()),
             [ValType::Ref(_)] => ("p0".to_string(), "0ULL".to_string()),
             [ValType::I32] => ("0ULL".to_string(), "(uint64_t)(uint32_t)p0".to_string()),
+            [ValType::I64] => ("0ULL".to_string(), "(uint64_t)p0".to_string()),
             [ValType::F32] => (
                 "0ULL".to_string(),
                 "(uint64_t)wt_f32_to_bits(p0)".to_string(),
             ),
+            [ValType::F64] => ("0ULL".to_string(), "wt_f64_to_bits(p0)".to_string()),
             [ValType::Ref(_), ValType::I32] => {
                 ("p0".to_string(), "(uint64_t)(uint32_t)p1".to_string())
             }
@@ -5888,7 +5914,82 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
         "  (void)mem_index;\n\
          \x20 return 1;\n\
          }\n\n\
-         static int32_t wt_read_global(const Ctx *ctx, const uint8_t *name_ptr, size_t name_len, uint64_t *val_out, uint8_t *kind_out) {\n",
+         WT_EXPORT int32_t blot_aot_call_pure_worker(const ActiveCall *ac, uint32_t table_slot, const uint64_t *args4, uint64_t *res_out, uint8_t *trap_out) {\n\
+         \x20 if (!ac || !ac->ctx || !ac->ctx->in_call || !args4) { if (trap_out) *trap_out = TRAP_HOST; return 2; }\n",
+    );
+    if module.pure_workers.is_empty() {
+        writeln!(
+            s,
+            "  (void)args4; (void)res_out;\n\
+             \x20 if (trap_out) *trap_out = (table_slot >= {}u) ? TRAP_TABLE_OOB : TRAP_INDIRECT_CALL;\n\
+             \x20 return 1;\n\
+             }}\n",
+            module.pure_worker_table_len
+        )
+        .unwrap();
+    } else {
+        s.push_str(
+            "  Ctx worker_ctx = *ac->ctx;\n\
+             \x20 worker_ctx.stack_floor = wt_stack_floor();\n\
+             \x20 worker_ctx.host_user_ctx = NULL;\n\
+             \x20 worker_ctx.host_fn = NULL;\n\
+             \x20 worker_ctx.mem.max_pages = (uint64_t)worker_ctx.mem.len / WT_PAGE;\n\
+             \x20 Ctx *ctx = &worker_ctx;\n\
+             \x20 uint8_t *mb = ac->mem;\n\
+             \x20 { uint8_t wt_sp; if (WT_UNLIKELY((uintptr_t)&wt_sp <= ctx->stack_floor)) { if (trap_out) *trap_out = TRAP_CALL_STACK; return 1; } }\n\
+             \x20 wt_fp_mode saved_fp_mode = wt_get_fp_mode();\n\
+             \x20 wt_set_fp_mode(WT_WASM_FP_MODE);\n\
+             \x20 switch (table_slot) {\n",
+        );
+        for &(slot, f, is64) in &module.pure_workers {
+            let extra = if is64 {
+                vec![
+                    "(int64_t)args4[0]".to_string(),
+                    "(int64_t)args4[1]".to_string(),
+                    "(int64_t)args4[2]".to_string(),
+                    "(int64_t)args4[3]".to_string(),
+                ]
+            } else {
+                vec![
+                    "(int32_t)(uint32_t)args4[0]".to_string(),
+                    "(int32_t)(uint32_t)args4[1]".to_string(),
+                    "(int32_t)(uint32_t)args4[2]".to_string(),
+                    "(int32_t)(uint32_t)args4[3]".to_string(),
+                ]
+            };
+            let call = top_c_call(module, f, &extra);
+            let rty = if is64 { "R_i64" } else { "R_i32" };
+            let ret_conv = if is64 {
+                "(uint64_t)r.v"
+            } else {
+                "(uint64_t)(uint32_t)r.v"
+            };
+            writeln!(
+                s,
+                "    case {slot}u: {{\n\
+                 \x20     {rty} r = {call};\n\
+                 \x20     wt_set_fp_mode(saved_fp_mode);\n\
+                 \x20     if (WT_UNLIKELY(r.trap)) {{ if (trap_out) *trap_out = (uint8_t)r.trap; return r.trap == TRAP_HOST ? 2 : 1; }}\n\
+                 \x20     if (res_out) *res_out = {ret_conv};\n\
+                 \x20     return 0;\n\
+                 \x20   }}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            s,
+            "    default:\n\
+             \x20     wt_set_fp_mode(saved_fp_mode);\n\
+             \x20     if (trap_out) *trap_out = (table_slot >= {}u) ? TRAP_TABLE_OOB : TRAP_INDIRECT_CALL;\n\
+             \x20     return 1;\n\
+             \x20 }}\n\
+             }}\n",
+            module.pure_worker_table_len
+        )
+        .unwrap();
+    }
+    s.push_str(
+        "static int32_t wt_read_global(const Ctx *ctx, const uint8_t *name_ptr, size_t name_len, uint64_t *val_out, uint8_t *kind_out) {\n",
     );
     for (name, gi, vt, _) in &module.exported_globals {
         let (kind, expr) = match (vt, module.global_consts[*gi]) {

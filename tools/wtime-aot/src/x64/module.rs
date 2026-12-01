@@ -1400,7 +1400,9 @@ fn check_blot_import_sig(mod_name: &str, name: &str, ty: &FuncType) -> Res<()> {
         ty.params.as_slice(),
         [] | [ValType::Ref(_)]
             | [ValType::I32]
+            | [ValType::I64]
             | [ValType::F32]
+            | [ValType::F64]
             | [ValType::Ref(_), ValType::I32]
             | [ValType::Ref(_), ValType::I64]
             | [ValType::Ref(_), ValType::F32]

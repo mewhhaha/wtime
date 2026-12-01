@@ -2037,6 +2037,10 @@ pub(crate) struct Module {
     pub(crate) host_ro_mems: Vec<u32>,
     /// Per-defined-function cold hint mask from the optional `"squid:cold"` v1 custom section.
     pub(crate) squid_cold_funcs: Vec<bool>,
+    /// Static `table 0` length and `(slot, func_idx, is64)` entries eligible for
+    /// `blot_aot_call_pure_worker` (`(i32×4)->i32` or `(i64×4)->i64`, defined functions only).
+    pub(crate) pure_worker_table_len: u32,
+    pub(crate) pure_workers: Vec<(u32, usize, bool)>,
 }
 
 impl Module {
@@ -2330,7 +2334,12 @@ impl Module {
             let ti_u32 = ti as u32;
             let used_by_ci = ci_set.iter().any(|&(t, _)| t == ti_u32);
             let used_by_rw = read_tables.contains(&ti_u32) || mutated_tables.contains(&ti_u32);
-            if !used_by_ci && !used_by_rw {
+            let keep_for_pure_workers = target == Target::BlotCdylib
+                && ti_u32 == 0
+                && !used_by_rw
+                && tbl.index_type == wtime_types::IndexType::I32
+                && tbl.element.heap == HeapType::Func;
+            if !used_by_ci && !used_by_rw && !keep_for_pure_workers {
                 continue;
             }
             if tbl.index_type != wtime_types::IndexType::I32 {
@@ -2388,6 +2397,31 @@ impl Module {
                                 "element segment for table {index} has unsupported item"
                             ));
                         }
+                    }
+                }
+            }
+        }
+        let mut pure_worker_table_len = 0u32;
+        let mut pure_workers: Vec<(u32, usize, bool)> = Vec::new();
+        if let Some(slots) = static_func_slots.get(&0) {
+            pure_worker_table_len = u32::try_from(slots.len()).unwrap_or(u32::MAX);
+            for (slot, func) in slots.iter().enumerate() {
+                if let Some(f) = *func {
+                    let fi = f as usize;
+                    if fi < n_imports {
+                        continue;
+                    }
+                    let Some(ft) = types.get(fi) else {
+                        continue;
+                    };
+                    if ft.params.as_slice() == [ValType::I32; 4]
+                        && ft.results.as_slice() == [ValType::I32]
+                    {
+                        pure_workers.push((slot as u32, fi, false));
+                    } else if ft.params.as_slice() == [ValType::I64; 4]
+                        && ft.results.as_slice() == [ValType::I64]
+                    {
+                        pure_workers.push((slot as u32, fi, true));
                     }
                 }
             }
@@ -2801,6 +2835,8 @@ impl Module {
             fixed64,
             host_ro_mems,
             squid_cold_funcs,
+            pure_worker_table_len,
+            pure_workers,
         })
     }
 
@@ -4195,6 +4231,11 @@ impl Module {
              }\n\n\
              #[unsafe(no_mangle)]\n\
              pub extern \"C\" fn blot_aot_unbind_ro_memory(_handle: *mut BlotHandle, _mem_index: u32) -> i32 {\n\
+                 1\n\
+             }\n\n\
+             #[unsafe(no_mangle)]\n\
+             pub extern \"C\" fn blot_aot_call_pure_worker(_ac: *const ActiveCall, _table_slot: u32, _args4: *const u64, _res_out: *mut u64, trap_out: *mut u8) -> i32 {\n\
+                 if !trap_out.is_null() { unsafe { *trap_out = 5; } }\n\
                  1\n\
              }\n\n",
         );

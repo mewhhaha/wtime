@@ -13,7 +13,7 @@ use super::lower::{
 use super::standalone_rt::A64_GUARD_RESERVE_BYTES;
 use crate::x64::ir::Ty;
 use crate::x64::module::{X64ConstVal, X64Module};
-use crate::x64::runtime::{EXPORT_NAMES, RuntimeTables};
+use crate::x64::runtime::{EXPORT_NAMES, RuntimeTables, collect_pure_worker_targets};
 use crate::x64::{
     CtxLayout, EXN_SLAB_BYTES, GUEST_STACK_FLOOR_HEADROOM, GUEST_STACK_GUARD_BYTES,
     GUEST_STACK_TOTAL_BYTES, GUEST_STACK_USABLE_BYTES, HELPER_EXTRA_MEM_COPY,
@@ -24,8 +24,8 @@ use crate::x64::{
     OFF_GUARD_RESUME_PC, OFF_GUARD_RESUME_SP, OFF_GUEST_STACK_BASE, OFF_GUEST_STACK_TOP,
     OFF_HANDLE_ALLOC_BYTES, OFF_HOST_FN, OFF_HOST_RSP, OFF_HOST_USER_CTX, OFF_IN_CALL,
     OFF_MEM_BASE, OFF_MEM_LEN, OFF_MEM_MAX_PAGES, OFF_MEM_RESERVE_BYTES, OFF_STACK_FLOOR,
-    TRAP_ALLOC_FAILED, TRAP_CALL_STACK, TRAP_HOST, TRAP_MEM_LIMIT, TRAP_MEM_TOO_LARGE, TRAP_OOB,
-    TRAP_TABLE_OOB, TRAP_UNREACHABLE,
+    TRAP_ALLOC_FAILED, TRAP_CALL_STACK, TRAP_HOST, TRAP_INDIRECT_CALL, TRAP_MEM_LIMIT,
+    TRAP_MEM_TOO_LARGE, TRAP_OOB, TRAP_TABLE_OOB, TRAP_UNREACHABLE,
 };
 use wtime_types::ValType;
 
@@ -3560,6 +3560,217 @@ pub fn emit_a64_exports(
         }
         a.finish()?;
         out.push(("blot_aot_unbind_ro_memory", a));
+    }
+
+    // 21. blot_aot_call_pure_worker(ac, table_slot: u32, args4: *const u64, res_out: *mut u64, trap_out: *mut u8) -> i32
+    {
+        let (tlen, workers) = collect_pure_worker_targets(module);
+        let ctx_sz = (layout.total_bytes + 15) & !15;
+        let mut a = A64Asm::new();
+        let fail_host = a.new_label();
+        let fail_host_rc = a.new_label();
+        a.cbz(true, Reg::X0, fail_host);
+        a.cbz(true, Reg::X2, fail_host);
+        a.ldr_uimm(true, Reg::X9, Reg::X0, 0); // ac->ctx
+        a.cbz(true, Reg::X9, fail_host);
+        a.ldrb_uimm(Reg::X10, Reg::X9, OFF_IN_CALL as u32);
+        a.cbz(false, Reg::X10, fail_host);
+
+        if workers.is_empty() || ctx_sz > 65_536 {
+            if ctx_sz > 65_536 {
+                a.b(fail_host);
+            } else {
+                let write_tr = a.new_label();
+                let ret1 = a.new_label();
+                a.mov_imm32(Reg::X10, u32::from(TRAP_INDIRECT_CALL));
+                if tlen > 0 {
+                    a.mov_imm32(Reg::X11, tlen);
+                    a.cmp_r(false, Reg::X1, Reg::X11);
+                    a.b_cond(Cond::Lo, write_tr);
+                }
+                a.mov_imm32(Reg::X10, u32::from(TRAP_TABLE_OOB));
+                a.bind(write_tr);
+                a.cbz(true, Reg::X4, ret1);
+                a.strb_uimm(Reg::X10, Reg::X4, 0);
+                a.bind(ret1);
+                a.mov_imm32(Reg::X0, 1);
+                a.ret();
+            }
+            a.bind(fail_host);
+            a.cbz(true, Reg::X4, fail_host_rc);
+            a.mov_imm32(Reg::X10, u32::from(TRAP_HOST));
+            a.strb_uimm(Reg::X10, Reg::X4, 0);
+            a.bind(fail_host_rc);
+            a.mov_imm32(Reg::X0, 2);
+            a.ret();
+        } else {
+            let lbl_after = a.new_label();
+            let lbl_guard_oob = a.new_label();
+            let lbl_trapped = a.new_label();
+            let lbl_trap_rc = a.new_label();
+            let lbl_ret_ok = a.new_label();
+            let lbl_ret = a.new_label();
+
+            // Save callee-saved regs (X19..X28, FP, LR = 96 bytes) + local header (32 bytes, plus
+            // 128 bytes for V8..V15 when guard pages are enabled) + ctx_sz (16-byte aligned).
+            //   [SP + 8]     = res_out (X3)
+            //   [SP + 16]    = trap_out (X4)
+            //   [SP + 32..]  = V8..V15 (128 B if use_guard_pages)
+            //   [SP + hdr..] = thread-local Ctx copy (`ctx_sz` bytes, 16-byte aligned)
+            let hdr_sz: usize = if layout.use_guard_pages { 160 } else { 32 };
+            let locals_sz = hdr_sz + ctx_sz;
+            a.stp_x_pre(Reg::FP, Reg::LR, Reg::SP, -96);
+            a.mov_r(true, Reg::FP, Reg::SP);
+            a.stp_x(Reg::X19, Reg::X20, Reg::SP, 16);
+            a.stp_x(Reg::X21, Reg::X22, Reg::SP, 32);
+            a.stp_x(Reg::X23, Reg::X24, Reg::SP, 48);
+            a.stp_x(Reg::X25, Reg::X26, Reg::SP, 64);
+            a.stp_x(Reg::X27, Reg::X28, Reg::SP, 80);
+            a.mov_imm64(Reg::X10, locals_sz as u64);
+            a.sub_r(true, Reg::SP, Reg::SP, Reg::X10);
+
+            if layout.use_guard_pages {
+                a.stp_q(VReg::V8, VReg::V9, Reg::SP, 32);
+                a.stp_q(VReg::V10, VReg::V11, Reg::SP, 64);
+                a.stp_q(VReg::V12, VReg::V13, Reg::SP, 96);
+                a.stp_q(VReg::V14, VReg::V15, Reg::SP, 128);
+            }
+            a.str_uimm(true, Reg::X3, Reg::SP, 8);
+            a.str_uimm(true, Reg::X4, Reg::SP, 16);
+
+            // Preserve inputs needed only prior to the call: X19 = table_slot, X20 = args4.
+            a.mov_r(false, Reg::X19, Reg::X1);
+            a.mov_r(true, Reg::X20, Reg::X2);
+
+            // Copy `parent_ctx` (X9) -> `worker_ctx` (CTX_REG = SP + hdr_sz) in 8-byte words.
+            a.add_imm(true, CTX_REG, Reg::SP, hdr_sz as u16);
+            a.movz(true, Reg::X10, 0, 0);
+            a.mov_imm64(Reg::X11, ctx_sz as u64);
+            let lbl_copy = a.new_label();
+            a.bind(lbl_copy);
+            a.ldr_reg(true, Reg::X12, Reg::X9, Reg::X10, false);
+            a.str_reg(true, Reg::X12, CTX_REG, Reg::X10, false);
+            a.add_imm(true, Reg::X10, Reg::X10, 8);
+            a.cmp_r(true, Reg::X10, Reg::X11);
+            a.b_cond(Cond::Lo, lbl_copy);
+
+            // Load shared mem_base from ac->mem ([X0 + 8]) and mem_len from worker_ctx.
+            a.ldr_uimm(true, MEM_BASE_REG, Reg::X0, 8);
+            a.str_uimm(true, MEM_BASE_REG, CTX_REG, OFF_MEM_BASE as u32);
+            a.ldr_uimm(true, MEM_LEN_REG, CTX_REG, OFF_MEM_LEN as u32);
+
+            // Isolate worker_ctx: disable host_fn, freeze mem.max_pages = mem_len >> 16, set stack_floor.
+            a.str_uimm(true, Reg::XZR, CTX_REG, OFF_HOST_USER_CTX as u32);
+            a.str_uimm(true, Reg::XZR, CTX_REG, OFF_HOST_FN as u32);
+            a.lsr_imm(true, Reg::X10, MEM_LEN_REG, 16);
+            a.str_uimm(true, Reg::X10, CTX_REG, OFF_MEM_MAX_PAGES as u32);
+            a.mov_r(true, Reg::X10, Reg::SP);
+            a.mov_imm64(Reg::X11, 512 << 10);
+            a.subs_r(true, Reg::X10, Reg::X10, Reg::X11);
+            a.csel(true, Reg::X10, Reg::X10, Reg::XZR, Cond::Hs);
+            a.str_uimm(true, Reg::X10, CTX_REG, OFF_STACK_FLOOR as u32);
+
+            if layout.use_guard_pages {
+                a.adr(Reg::X10, lbl_guard_oob);
+                emit_store_off(&mut a, Ty::I64, Some(Reg::X10), None, CTX_REG, OFF_GUARD_RESUME_PC, SGP3);
+                a.mov_r(true, Reg::X10, Reg::SP);
+                emit_store_off(&mut a, Ty::I64, Some(Reg::X10), None, CTX_REG, OFF_GUARD_RESUME_SP, SGP3);
+            }
+            emit_a64_pinned_load(&mut a, module, layout);
+
+            a.ldr_uimm(true, Reg::X0, Reg::X20, 0);
+            a.ldr_uimm(true, Reg::X1, Reg::X20, 8);
+            a.ldr_uimm(true, Reg::X2, Reg::X20, 16);
+            a.ldr_uimm(true, Reg::X3, Reg::X20, 24);
+
+            for &(slot, fidx, is64) in &workers {
+                let next = a.new_label();
+                a.mov_imm32(Reg::X9, slot);
+                a.cmp_r(false, Reg::X19, Reg::X9);
+                a.b_cond(Cond::Ne, next);
+                if !is64 {
+                    a.uxtw(Reg::X0, Reg::X0);
+                    a.uxtw(Reg::X1, Reg::X1);
+                    a.uxtw(Reg::X2, Reg::X2);
+                    a.uxtw(Reg::X3, Reg::X3);
+                }
+                a.bl_reloc(A64RelocTarget::Func(fidx));
+                if !is64 {
+                    a.uxtw(Reg::X0, Reg::X0);
+                }
+                a.b(lbl_after);
+                a.bind(next);
+            }
+
+            a.mov_imm32(SGP1, u32::from(TRAP_INDIRECT_CALL));
+            a.mov_imm32(Reg::X9, tlen);
+            a.cmp_r(false, Reg::X19, Reg::X9);
+            a.mov_imm32(Reg::X10, u32::from(TRAP_TABLE_OOB));
+            a.csel(false, SGP1, Reg::X10, SGP1, Cond::Hs);
+            if layout.use_guard_pages {
+                emit_store_off(&mut a, Ty::I64, Some(Reg::XZR), None, CTX_REG, OFF_GUARD_RESUME_PC, SGP3);
+            }
+            a.b(lbl_trapped);
+
+            a.bind(lbl_after);
+            if layout.use_guard_pages {
+                emit_store_off(&mut a, Ty::I64, Some(Reg::XZR), None, CTX_REG, OFF_GUARD_RESUME_PC, SGP3);
+            }
+            a.cbnz(false, SGP1, lbl_trapped);
+            a.ldr_uimm(true, Reg::X9, Reg::SP, 8);
+            a.cbz(true, Reg::X9, lbl_ret_ok);
+            a.str_uimm(true, Reg::X0, Reg::X9, 0);
+            a.bind(lbl_ret_ok);
+            a.movz(false, Reg::X0, 0, 0);
+            a.b(lbl_ret);
+
+            if layout.use_guard_pages {
+                a.bind(lbl_guard_oob);
+                emit_store_off(&mut a, Ty::I64, Some(Reg::XZR), None, CTX_REG, OFF_GUARD_RESUME_PC, SGP3);
+            }
+
+            a.bind(lbl_trapped);
+            a.mov_imm32(Reg::X9, u32::from(INTERNAL_EXN_SIGNAL));
+            a.cmp_r(false, SGP1, Reg::X9);
+            a.mov_imm32(Reg::X10, u32::from(TRAP_UNREACHABLE));
+            a.csel(false, SGP1, Reg::X10, SGP1, Cond::Eq);
+            a.ldr_uimm(true, Reg::X11, Reg::SP, 16);
+            a.cbz(true, Reg::X11, lbl_trap_rc);
+            a.strb_uimm(SGP1, Reg::X11, 0);
+            a.bind(lbl_trap_rc);
+            a.mov_imm32(Reg::X9, u32::from(TRAP_HOST));
+            a.cmp_r(false, SGP1, Reg::X9);
+            a.mov_imm32(Reg::X10, 2);
+            a.mov_imm32(Reg::X0, 1);
+            a.csel(false, Reg::X0, Reg::X10, Reg::X0, Cond::Eq);
+
+            a.bind(lbl_ret);
+            if layout.use_guard_pages {
+                a.ldp_q(VReg::V8, VReg::V9, Reg::SP, 32);
+                a.ldp_q(VReg::V10, VReg::V11, Reg::SP, 64);
+                a.ldp_q(VReg::V12, VReg::V13, Reg::SP, 96);
+                a.ldp_q(VReg::V14, VReg::V15, Reg::SP, 128);
+            }
+            a.mov_imm64(Reg::X10, locals_sz as u64);
+            a.add_r(true, Reg::SP, Reg::SP, Reg::X10);
+            a.ldp_x(Reg::X19, Reg::X20, Reg::SP, 16);
+            a.ldp_x(Reg::X21, Reg::X22, Reg::SP, 32);
+            a.ldp_x(Reg::X23, Reg::X24, Reg::SP, 48);
+            a.ldp_x(Reg::X25, Reg::X26, Reg::SP, 64);
+            a.ldp_x(Reg::X27, Reg::X28, Reg::SP, 80);
+            a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 96);
+            a.ret();
+
+            a.bind(fail_host);
+            a.cbz(true, Reg::X4, fail_host_rc);
+            a.mov_imm32(Reg::X10, u32::from(TRAP_HOST));
+            a.strb_uimm(Reg::X10, Reg::X4, 0);
+            a.bind(fail_host_rc);
+            a.mov_imm32(Reg::X0, 2);
+            a.ret();
+        }
+        a.finish()?;
+        out.push(("blot_aot_call_pure_worker", a));
     }
 
     // Reorder strictly to match `EXPORT_NAMES` order expected by `A64ElfSoLayout::plan`.

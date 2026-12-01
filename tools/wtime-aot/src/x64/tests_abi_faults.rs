@@ -3593,3 +3593,380 @@ int main(int argc, char **argv) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn blot_call_pure_worker_multithreaded_x64_and_c_parity() {
+    let root = crate::build::create_fresh_test_root("wtime-aot-pure-worker");
+    let x64_so = root.0.join("pure_worker_x64.so");
+    let c_so = root.0.join("pure_worker_c.so");
+
+    // Imports:
+    //   0: "squid:par"."dispatch" (i32) -> i32        (type 0)
+    //   1: "env"."forbidden"      (i32) -> i32        (type 0)
+    let mut imp_p = vec![2];
+    enc_str(&mut imp_p, "squid:par");
+    enc_str(&mut imp_p, "dispatch");
+    imp_p.push(0x00);
+    imp_p.push(0);
+    enc_str(&mut imp_p, "env");
+    enc_str(&mut imp_p, "forbidden");
+    imp_p.push(0x00);
+    imp_p.push(0);
+
+    // Memory 0 (min=1, max=4) + Memory 1 ("squid:host_ro", min=0, max=65535).
+    let mut mem_p = vec![2, 0x01, 1, 4, 0x01, 0];
+    leb_u32(&mut mem_p, 65535);
+
+    // Table 0: funcref min=4 max=4, active elem seg at offset 0 -> [f2, f3, f4, f5].
+    let table_p = vec![1, 0x70, 0x01, 4, 4];
+    let elem_p = vec![1, 0x00, 0x41, 0, 0x0b, 4, 2, 3, 4, 5];
+
+    // f2 (slot 0): worker_sum(start: i32, end: i32, out_off: i32, scale: i32) -> i32
+    //   locals: 4=i (i32), 5=acc (i32)
+    let mut b_sum = Vec::new();
+    // i = start; acc = 0
+    b_sum.extend_from_slice(&[0x20, 0, 0x21, 4, 0x41, 0, 0x21, 5]);
+    // block { loop { br_if 1 (i >=u end); acc += mem1.load8_u(i) * scale; i += 1; br 0 } }
+    b_sum.extend_from_slice(&[
+        0x02, 0x40, 0x03, 0x40, 0x20, 4, 0x20, 1, 0x4f, 0x0d, 1, // br_if 1 (i >=u end)
+        0x20, 5, 0x20, 4, 0x2d, 0x40, 1, 0, // mem1.load8_u align=0 memidx=1 off=0
+        0x20, 3, 0x6c, 0x6a, 0x21, 5, // acc += byte * scale
+        0x20, 4, 0x41, 1, 0x6a, 0x21, 4, // i += 1
+        0x0c, 0, 0x0b, 0x0b,
+    ]);
+    // mem0.store32(out_off, acc); return acc
+    b_sum.extend_from_slice(&[0x20, 2, 0x20, 5, 0x36, 2, 0, 0x20, 5]);
+
+    // f3 (slot 1): worker_grow(_, _, _, _) -> memory.grow(1)
+    let b_grow = vec![0x41, 1, 0x40, 0];
+
+    // f4 (slot 2): worker_host(a, _, _, _) -> call env::forbidden(a)
+    let b_host = vec![0x20, 0, 0x10, 1];
+
+    // f5 (slot 3): worker_oob(addr, _, _, _) -> mem0.load32(addr)
+    let b_oob = vec![0x20, 0, 0x28, 2, 0];
+
+    // f6 (export "run"): (mode: i64) -> i64 => extend_u(call dispatch(wrap(mode)))
+    let b_run = vec![0x20, 0, 0xa7, 0x10, 0, 0xad];
+
+    let wasm = wasm_module(&[
+        type_sec(&[
+            (&[0x7f], &[0x7f]),                   // type 0: single-arg Blot import
+            (&[0x7f, 0x7f, 0x7f, 0x7f], &[0x7f]), // type 1: pure worker
+            (&[0x7e], &[0x7e]),                   // type 2: run
+        ]),
+        section(2, &imp_p),
+        func_sec(&[1, 1, 1, 1, 2]),
+        section(4, &table_p),
+        section(5, &mem_p),
+        export_sec(&[
+            ("memory", 2, 0),
+            ("squid:host_ro", 2, 1),
+            ("run", 0, 6),
+        ]),
+        section(9, &elem_p),
+        code_sec(&[
+            enc_body(&[(2, 0x7f)], &b_sum),
+            enc_body(&[], &b_grow),
+            enc_body(&[], &b_host),
+            enc_body(&[], &b_oob),
+            enc_body(&[], &b_run),
+        ]),
+    ]);
+
+    let x64_bytes = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            target: super::X64Target::BlotCdylib,
+            guard_pages: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("x64 pure worker BlotCdylib compile failed");
+    std::fs::write(&x64_so, &x64_bytes).unwrap();
+
+    crate::cgen::build_c_blot_cdylib(
+        &wasm,
+        &root.0.join("c_cache"),
+        "native",
+        Some(1),
+        crate::cgen::COpt::O2,
+        Some(Duration::from_secs(60)),
+        &c_so,
+    )
+    .expect("c backend pure worker BlotCdylib compile failed");
+
+    const DRIVER_C: &str = r#"
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef struct { void *ctx; uint8_t *mem; } ActiveCall;
+typedef int32_t (*HostFn)(void *user_ctx, ActiveCall *ac, uint32_t imp_idx,
+                          uint64_t tok, uint64_t arg_bits, uint64_t *ret_out);
+typedef void *(*FnNew)(void *, HostFn, uint64_t, uint8_t *);
+typedef void (*FnDrop)(void *);
+typedef int32_t (*FnCall)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+typedef int32_t (*FnBindRo)(void *, uint32_t, const uint8_t *, size_t);
+typedef int32_t (*FnUnbindRo)(void *, uint32_t);
+typedef int32_t (*FnCallPureWorker)(const ActiveCall *, uint32_t, const uint64_t *, uint64_t *, uint8_t *);
+typedef void (*FnMemData)(void *, uint8_t **, size_t *);
+
+typedef struct {
+    FnCallPureWorker call_worker;
+    uint32_t expected_sum;
+    const char *label;
+    int fail_code;
+} DriverState;
+
+typedef struct {
+    FnCallPureWorker fn;
+    const ActiveCall *ac;
+    uint32_t slot;
+    uint64_t args[4];
+    uint64_t res;
+    uint8_t trap;
+    int32_t rc;
+} ThreadJob;
+
+static void *worker_entry(void *p) {
+    ThreadJob *j = (ThreadJob *)p;
+    j->res = 0xdeadbeefULL;
+    j->trap = 0;
+    j->rc = j->fn(j->ac, j->slot, j->args, &j->res, &j->trap);
+    return NULL;
+}
+
+static int32_t host_cb(void *user_ctx, ActiveCall *ac, uint32_t imp_idx,
+                       uint64_t tok, uint64_t arg_bits, uint64_t *ret_out) {
+    (void)tok;
+    DriverState *st = (DriverState *)user_ctx;
+    if (imp_idx != 0) {
+        st->fail_code = 50;
+        return 1;
+    }
+    uint32_t mode = (uint32_t)arg_bits;
+
+    if (mode == 0) {
+        // 4 concurrent pthreads summing disjoint 1024-byte slices of memory 1 and storing to memory 0[tid*4].
+        pthread_t th[4];
+        ThreadJob jobs[4];
+        for (uint32_t t = 0; t < 4; t++) {
+            jobs[t].fn = st->call_worker;
+            jobs[t].ac = ac;
+            jobs[t].slot = 0;
+            jobs[t].args[0] = (uint64_t)(t * 1024);
+            jobs[t].args[1] = (uint64_t)((t + 1) * 1024);
+            jobs[t].args[2] = (uint64_t)(t * 4);
+            jobs[t].args[3] = 3ULL;
+            if (pthread_create(&th[t], NULL, worker_entry, &jobs[t]) != 0) {
+                st->fail_code = 52;
+                return 1;
+            }
+        }
+        uint32_t total = 0;
+        for (uint32_t t = 0; t < 4; t++) {
+            pthread_join(th[t], NULL);
+            if (jobs[t].rc != 0 || jobs[t].trap != 0) {
+                fprintf(stderr, "[%s] mode0 t=%u rc=%d trap=%u\n", st->label, t, jobs[t].rc, jobs[t].trap);
+                st->fail_code = 53;
+                return 1;
+            }
+            uint32_t stored = 0;
+            memcpy(&stored, ac->mem + t * 4, 4);
+            if (stored != (uint32_t)jobs[t].res) {
+                fprintf(stderr, "[%s] mode0 t=%u stored=%u res=%llu\n", st->label, t, stored, (unsigned long long)jobs[t].res);
+                st->fail_code = 54;
+                return 1;
+            }
+            total += stored;
+        }
+        *ret_out = total;
+        return 0;
+    } else if (mode == 1) {
+        // memory.grow(1) inside pure worker must return -1 (0xffffffff).
+        pthread_t th[2];
+        ThreadJob jobs[2];
+        for (uint32_t t = 0; t < 2; t++) {
+            memset(&jobs[t], 0, sizeof(jobs[t]));
+            jobs[t].fn = st->call_worker;
+            jobs[t].ac = ac;
+            jobs[t].slot = 1;
+            pthread_create(&th[t], NULL, worker_entry, &jobs[t]);
+        }
+        for (uint32_t t = 0; t < 2; t++) {
+            pthread_join(th[t], NULL);
+            if (jobs[t].rc != 0 || (uint32_t)jobs[t].res != 0xffffffffU) {
+                fprintf(stderr, "[%s] mode1 t=%u rc=%d res=0x%llx\n", st->label, t, jobs[t].rc, (unsigned long long)jobs[t].res);
+                st->fail_code = 55;
+                return 1;
+            }
+        }
+        *ret_out = 1;
+        return 0;
+    } else if (mode == 2) {
+        // Calling a host import from a pure worker must fail closed with rc=2, trap=TRAP_HOST (19).
+        pthread_t th[2];
+        ThreadJob jobs[2];
+        for (uint32_t t = 0; t < 2; t++) {
+            memset(&jobs[t], 0, sizeof(jobs[t]));
+            jobs[t].fn = st->call_worker;
+            jobs[t].ac = ac;
+            jobs[t].slot = 2;
+            jobs[t].args[0] = 77;
+            pthread_create(&th[t], NULL, worker_entry, &jobs[t]);
+        }
+        for (uint32_t t = 0; t < 2; t++) {
+            pthread_join(th[t], NULL);
+            if (jobs[t].rc != 2 || jobs[t].trap != 19) {
+                fprintf(stderr, "[%s] mode2 t=%u rc=%d trap=%u\n", st->label, t, jobs[t].rc, jobs[t].trap);
+                st->fail_code = 56;
+                return 1;
+            }
+        }
+        *ret_out = 2;
+        return 0;
+    } else if (mode == 3) {
+        // Concurrent valid + OOB loads across 4 threads (tests per-thread guard-page SIGSEGV recovery!).
+        uint32_t magic = 0x12345678U;
+        memcpy(ac->mem + 64, &magic, 4);
+        pthread_t th[4];
+        ThreadJob jobs[4];
+        for (uint32_t t = 0; t < 4; t++) {
+            memset(&jobs[t], 0, sizeof(jobs[t]));
+            jobs[t].fn = st->call_worker;
+            jobs[t].ac = ac;
+            jobs[t].slot = 3;
+            jobs[t].args[0] = (t % 2 == 0) ? 64ULL : 0x20000ULL;
+            pthread_create(&th[t], NULL, worker_entry, &jobs[t]);
+        }
+        for (uint32_t t = 0; t < 4; t++) {
+            pthread_join(th[t], NULL);
+            if (t % 2 == 0) {
+                if (jobs[t].rc != 0 || (uint32_t)jobs[t].res != magic) {
+                    fprintf(stderr, "[%s] mode3 ok t=%u rc=%d res=0x%llx trap=%u\n",
+                            st->label, t, jobs[t].rc, (unsigned long long)jobs[t].res, jobs[t].trap);
+                    st->fail_code = 57;
+                    return 1;
+                }
+            } else {
+                if (jobs[t].rc != 1 || jobs[t].trap != 2) {
+                    fprintf(stderr, "[%s] mode3 oob t=%u rc=%d trap=%u\n",
+                            st->label, t, jobs[t].rc, jobs[t].trap);
+                    st->fail_code = 58;
+                    return 1;
+                }
+            }
+        }
+        *ret_out = 3;
+        return 0;
+    } else if (mode == 4) {
+        // Out-of-bounds table slot => rc=1, trap=TRAP_TABLE_OOB (3).
+        uint64_t a[4] = {0, 0, 0, 0};
+        uint64_t res = 0;
+        uint8_t tr = 0;
+        int32_t rc = st->call_worker(ac, 99, a, &res, &tr);
+        if (rc != 1 || tr != 3) {
+            fprintf(stderr, "[%s] mode4 rc=%d trap=%u\n", st->label, rc, tr);
+            st->fail_code = 59;
+            return 1;
+        }
+        *ret_out = 4;
+        return 0;
+    }
+    st->fail_code = 60;
+    return 1;
+}
+
+static int run_one(const char *path, const char *label) {
+    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) { fprintf(stderr, "[%s] dlopen: %s\n", label, dlerror()); return 1; }
+    FnNew f_new = (FnNew)dlsym(dl, "blot_aot_new");
+    FnDrop f_drop = (FnDrop)dlsym(dl, "blot_aot_drop");
+    FnCall f_call = (FnCall)dlsym(dl, "blot_aot_call_export");
+    FnBindRo f_bind = (FnBindRo)dlsym(dl, "blot_aot_bind_ro_memory");
+    FnUnbindRo f_unbind = (FnUnbindRo)dlsym(dl, "blot_aot_unbind_ro_memory");
+    FnCallPureWorker f_pw = (FnCallPureWorker)dlsym(dl, "blot_aot_call_pure_worker");
+    FnMemData f_mem = (FnMemData)dlsym(dl, "blot_aot_mem_data");
+    if (!f_new || !f_drop || !f_call || !f_bind || !f_unbind || !f_pw || !f_mem) {
+        fprintf(stderr, "[%s] missing blot export symbol\n", label);
+        return 2;
+    }
+
+    uint8_t host_buf[4096];
+    uint32_t expected = 0;
+    for (uint32_t i = 0; i < 4096; i++) {
+        host_buf[i] = (uint8_t)((i * 7U + 3U) & 0xffU);
+        expected += (uint32_t)host_buf[i] * 3U;
+    }
+
+    DriverState st = { f_pw, expected, label, 0 };
+    uint8_t tr = 0;
+    void *h = f_new(&st, host_cb, 0, &tr);
+    if (!h || tr != 0) { fprintf(stderr, "[%s] new failed tr=%u\n", label, tr); return 3; }
+
+    // Calling blot_aot_call_pure_worker OUTSIDE an active host call must reject with rc=2, TRAP_HOST (19).
+    uint8_t *mp = NULL; size_t ml = 0;
+    f_mem(h, &mp, &ml);
+    ActiveCall fake_ac = { h, mp };
+    uint64_t zargs[4] = {0, 0, 0, 0};
+    uint64_t zres = 0;
+    uint8_t ztr = 0;
+    if (f_pw(&fake_ac, 0, zargs, &zres, &ztr) != 2 || ztr != 19) {
+        fprintf(stderr, "[%s] inactive call was not rejected tr=%u\n", label, ztr);
+        return 4;
+    }
+
+    if (f_bind(h, 1, host_buf, sizeof(host_buf)) != 0) {
+        fprintf(stderr, "[%s] bind_ro failed\n", label);
+        return 5;
+    }
+
+    uint64_t res = 0;
+    if (f_call(h, (const uint8_t *)"run", 3, 0, &res, &tr) != 0 || res != expected || st.fail_code != 0) {
+        fprintf(stderr, "[%s] mode 0 failed res=%llu expected=%u tr=%u fail=%d\n",
+                label, (unsigned long long)res, expected, tr, st.fail_code);
+        return 6;
+    }
+    for (uint64_t mode = 1; mode <= 4; mode++) {
+        res = 0; tr = 0;
+        if (f_call(h, (const uint8_t *)"run", 3, mode, &res, &tr) != 0 || res != mode || st.fail_code != 0) {
+            fprintf(stderr, "[%s] mode %llu failed res=%llu tr=%u fail=%d\n",
+                    label, (unsigned long long)mode, (unsigned long long)res, tr, st.fail_code);
+            return 6 + (int)mode;
+        }
+    }
+
+    if (f_unbind(h, 1) != 0) return 12;
+    f_drop(h);
+    dlclose(dl);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 99;
+    int rc = run_one(argv[1], "x64");
+    if (rc != 0) return rc;
+    rc = run_one(argv[2], "c");
+    if (rc != 0) return 100 + rc;
+    return 0;
+}
+"#;
+    let Some(driver) = compile_c_test_bin(&root.0, "pure_worker_driver", DRIVER_C, &["-ldl", "-lpthread"]) else {
+        return;
+    };
+    let out = Command::new(&driver)
+        .args([x64_so.to_str().unwrap(), c_so.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "blot_call_pure_worker driver failed ({:?}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -6689,3 +6689,54 @@ fn aarch64_byte_mask32_neon_parity_and_squid_cold_tail() {
     ];
     assert_aarch64_image_matches_oracle("aarch64 bytemask32 + cold", &wasm, &calls, 16, &img);
 }
+
+#[test]
+fn aarch64_pure_worker_export_disasm_and_symbols() {
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, section, type_sec, wasm_module,
+    };
+    let table_p = vec![1, 0x70, 0x01, 2, 2];
+    let elem_p = vec![1, 0x00, 0x41, 0, 0x0b, 2, 0, 1];
+    // f0: (i32×4)->i32 => a + b + c + d
+    let f0 = vec![0x20, 0, 0x20, 1, 0x6a, 0x20, 2, 0x6a, 0x20, 3, 0x6a];
+    // f1: (i64×4)->i64 => a + b + c + d
+    let f1 = vec![0x20, 0, 0x20, 1, 0x7c, 0x20, 2, 0x7c, 0x20, 3, 0x7c];
+    let wasm = wasm_module(&[
+        type_sec(&[
+            (&[0x7f, 0x7f, 0x7f, 0x7f], &[0x7f]),
+            (&[0x7e, 0x7e, 0x7e, 0x7e], &[0x7e]),
+        ]),
+        func_sec(&[0, 1]),
+        section(4, &table_p),
+        section(5, &[1, 1, 1, 2]),
+        export_sec(&[("memory", 2, 0)]),
+        section(9, &elem_p),
+        code_sec(&[enc_body(&[], &f0), enc_body(&[], &f1)]),
+    ]);
+    for guard_pages in [false, true] {
+        let img = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target: X64Target::BlotCdylib,
+                optimize: true,
+                guard_pages,
+                ..Default::default()
+            },
+        )
+        .expect("aarch64 pure worker cdylib compile failed");
+        assert!(
+            img.export_vaddrs
+                .iter()
+                .any(|(name, _)| name == "blot_aot_call_pure_worker"),
+            "missing blot_aot_call_pure_worker export (guard_pages={guard_pages})"
+        );
+        verify_disasm_aarch64(
+            if guard_pages {
+                "a64_pure_worker_guard"
+            } else {
+                "a64_pure_worker_noguard"
+            },
+            &img.elf,
+        );
+    }
+}
