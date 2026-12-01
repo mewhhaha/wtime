@@ -1,0 +1,2756 @@
+//! Control-flow graphs, dominators, and branch simplification.
+
+use super::{HashMap, HashSet, Res, fx_map, fx_set};
+use crate::x64::ir::{
+    Block, BlockId, BrTableData, ByteMaskCombine, CmpBranchKind, Inst, IntBinOp, IrFunc, Op,
+    StoreKind, Term, Val, ValRange,
+};
+use crate::x64::module::{
+    CompileBudget, MAX_BLOCKS_PER_FN, MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN,
+};
+
+// ============================================================================
+// 1. CFG Rebuild, Single-Pred Block Merging, Dominators (CHK), & Natural Loops
+// ============================================================================
+
+/// Reusable worker-local scratch buffers for `CfgDom::compute_into` and `rebuild_cfg_and_prune_into`,
+/// eliminating per-function `Vec<Vec<u32>>` and temporary allocation churn.
+#[derive(Default)]
+pub struct CfgScratch {
+    succ_seen: Vec<u32>,
+    visited: Vec<bool>,
+    dfs: Vec<(u32, usize)>,
+    pred_counts: Vec<u32>,
+    dom_child_counts: Vec<u32>,
+    edge_in: Vec<u32>,
+    reachable: Vec<bool>,
+    stack: Vec<u32>,
+    merged_away: Vec<bool>,
+    subst: Vec<Val>,
+    remap: Vec<u32>,
+    bt_remap: Vec<u32>,
+    loop_hdrs: Vec<bool>,
+    rpo_tmp: Vec<u32>,
+}
+
+/// Compact flat-CSR CFG + exact Cooper–Harvey–Kennedy dominator tree (zero per-block `Vec`s).
+#[derive(Default)]
+pub struct CfgDom {
+    pub rpo: Vec<u32>,
+    pub rpo_pos: Vec<u32>,
+    pred_offs: Vec<u32>,
+    pred_data: Vec<u32>,
+    succ_offs: Vec<u32>,
+    succ_data: Vec<u32>,
+    pub idom: Vec<u32>,
+    dom_child_offs: Vec<u32>,
+    dom_child_data: Vec<u32>,
+}
+
+impl CfgDom {
+    #[inline]
+    pub fn preds(&self, b: u32) -> &[u32] {
+        let bi = b as usize;
+        let s = self.pred_offs[bi] as usize;
+        let e = self.pred_offs[bi + 1] as usize;
+        &self.pred_data[s..e]
+    }
+
+    #[inline]
+    pub fn succs(&self, b: u32) -> &[u32] {
+        let bi = b as usize;
+        let s = self.succ_offs[bi] as usize;
+        let e = self.succ_offs[bi + 1] as usize;
+        &self.succ_data[s..e]
+    }
+
+    #[inline]
+    pub fn dom_children(&self, b: u32) -> &[u32] {
+        let bi = b as usize;
+        let s = self.dom_child_offs[bi] as usize;
+        let e = self.dom_child_offs[bi + 1] as usize;
+        &self.dom_child_data[s..e]
+    }
+
+    #[allow(dead_code)]
+    pub fn compute_with_budget(ir: &IrFunc, budget: Option<&CompileBudget>) -> Res<Self> {
+        let mut dom = CfgDom::default();
+        let mut scratch = CfgScratch::default();
+        dom.compute_into(ir, budget, &mut scratch)?;
+        Ok(dom)
+    }
+
+    pub fn compute_into(
+        &mut self,
+        ir: &IrFunc,
+        budget: Option<&CompileBudget>,
+        sc: &mut CfgScratch,
+    ) -> Res<()> {
+        if let Some(bg) = budget {
+            bg.check_deadline()?;
+        }
+        let n = ir.blocks.len();
+        self.rpo.clear();
+        self.rpo_pos.clear();
+        self.pred_offs.clear();
+        self.pred_data.clear();
+        self.succ_offs.clear();
+        self.succ_data.clear();
+        self.idom.clear();
+        self.dom_child_offs.clear();
+        self.dom_child_data.clear();
+
+        if n == 0 {
+            self.pred_offs.push(0);
+            self.succ_offs.push(0);
+            self.dom_child_offs.push(0);
+            return Ok(());
+        }
+        if n == 1 {
+            let mut has_self = false;
+            ir.blocks[0].term.for_each_succ(&ir.br_tables, |s| {
+                if s.0 == 0 {
+                    has_self = true;
+                }
+            });
+            self.rpo.push(0);
+            self.rpo_pos.push(0);
+            self.idom.push(0);
+            self.succ_offs.extend_from_slice(&[0, u32::from(has_self)]);
+            self.pred_offs.extend_from_slice(&[0, u32::from(has_self)]);
+            if has_self {
+                self.succ_data.push(0);
+                self.pred_data.push(0);
+            }
+            self.dom_child_offs.extend_from_slice(&[0, 0]);
+            return Ok(());
+        }
+
+        // 1. Build flat CSR deduplicated successor list in a single pass.
+        sc.succ_seen.clear();
+        sc.succ_seen.resize(n, u32::MAX);
+        self.succ_offs.reserve(n + 1);
+        self.succ_offs.push(0);
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            if let Some(bg) = budget
+                && (bi & 4095) == 4095
+            {
+                bg.check_deadline()?;
+            }
+            let stamp = bi as u32;
+            bb.term.for_each_succ(&ir.br_tables, |s| {
+                let sid = s.0 as usize;
+                if sid < n && sc.succ_seen[sid] != stamp {
+                    sc.succ_seen[sid] = stamp;
+                    self.succ_data.push(s.0);
+                }
+            });
+            self.succ_offs.push(self.succ_data.len() as u32);
+        }
+
+        // 2. Iterative DFS postorder -> reverse = RPO.
+        sc.visited.clear();
+        sc.visited.resize(n, false);
+        sc.visited[0] = true;
+        sc.dfs.clear();
+        sc.dfs.push((0, 0));
+        let mut dfs_steps = 0usize;
+        while let Some((b, si)) = sc.dfs.last_mut() {
+            dfs_steps += 1;
+            if let Some(bg) = budget
+                && (dfs_steps & 4095) == 0
+            {
+                bg.check_deadline()?;
+            }
+            let cur = *b as usize;
+            let s_start = self.succ_offs[cur] as usize;
+            let s_end = self.succ_offs[cur + 1] as usize;
+            if *si < s_end - s_start {
+                let nxt = self.succ_data[s_start + *si];
+                *si += 1;
+                if !sc.visited[nxt as usize] {
+                    sc.visited[nxt as usize] = true;
+                    sc.dfs.push((nxt, 0));
+                }
+            } else {
+                self.rpo.push(*b);
+                sc.dfs.pop();
+            }
+        }
+        self.rpo.reverse();
+        self.rpo_pos.resize(n, u32::MAX);
+        for (oi, &b) in self.rpo.iter().enumerate() {
+            self.rpo_pos[b as usize] = oi as u32;
+        }
+
+        // 3. Build flat CSR predecessor list over reachable blocks + detect backedges.
+        sc.pred_counts.clear();
+        sc.pred_counts.resize(n, 0);
+        let mut total_preds = 0usize;
+        let mut has_backedge = false;
+        for &b in &self.rpo {
+            let bp = self.rpo_pos[b as usize];
+            let s_start = self.succ_offs[b as usize] as usize;
+            let s_end = self.succ_offs[b as usize + 1] as usize;
+            for &s in &self.succ_data[s_start..s_end] {
+                let sp = self.rpo_pos[s as usize];
+                if sp != u32::MAX {
+                    sc.pred_counts[s as usize] += 1;
+                    total_preds += 1;
+                    if sp <= bp {
+                        has_backedge = true;
+                    }
+                }
+            }
+        }
+        self.pred_offs.reserve(n + 1);
+        let mut cur_off = 0u32;
+        for bi in 0..n {
+            self.pred_offs.push(cur_off);
+            cur_off += sc.pred_counts[bi];
+            sc.pred_counts[bi] = self.pred_offs[bi];
+        }
+        self.pred_offs.push(cur_off);
+        self.pred_data.resize(total_preds, 0);
+        for &b in &self.rpo {
+            let s_start = self.succ_offs[b as usize] as usize;
+            let s_end = self.succ_offs[b as usize + 1] as usize;
+            for &s in &self.succ_data[s_start..s_end] {
+                if self.rpo_pos[s as usize] != u32::MAX {
+                    let pos = sc.pred_counts[s as usize] as usize;
+                    sc.pred_counts[s as usize] = (pos + 1) as u32;
+                    self.pred_data[pos] = b;
+                }
+            }
+        }
+
+        // 4. Cooper–Harvey–Kennedy exact iterative dominator algorithm (1 pass on DAGs!).
+        self.idom.resize(n, u32::MAX);
+        self.idom[0] = 0;
+        let intersect = |idom: &[u32], rpo_pos: &[u32], mut b1: u32, mut b2: u32| -> u32 {
+            while b1 != b2 {
+                while rpo_pos[b1 as usize] > rpo_pos[b2 as usize] {
+                    b1 = idom[b1 as usize];
+                }
+                while rpo_pos[b2 as usize] > rpo_pos[b1 as usize] {
+                    b2 = idom[b2 as usize];
+                }
+            }
+            b1
+        };
+        let mut changed = true;
+        let mut dom_steps = 0usize;
+        while changed {
+            changed = false;
+            for &b in self.rpo.iter().skip(1) {
+                dom_steps += 1;
+                if let Some(bg) = budget
+                    && (dom_steps & 4095) == 0
+                {
+                    bg.check_deadline()?;
+                }
+                let p_start = self.pred_offs[b as usize] as usize;
+                let p_end = self.pred_offs[b as usize + 1] as usize;
+                let mut new_idom = u32::MAX;
+                for &p in &self.pred_data[p_start..p_end] {
+                    if self.idom[p as usize] != u32::MAX {
+                        new_idom = if new_idom == u32::MAX {
+                            p
+                        } else {
+                            intersect(&self.idom, &self.rpo_pos, p, new_idom)
+                        };
+                    }
+                }
+                if new_idom != u32::MAX && self.idom[b as usize] != new_idom {
+                    self.idom[b as usize] = new_idom;
+                    changed = true;
+                }
+            }
+            if !has_backedge {
+                break;
+            }
+        }
+
+        // 5. Build flat CSR dominator children in RPO order.
+        sc.dom_child_counts.clear();
+        sc.dom_child_counts.resize(n, 0);
+        let mut total_children = 0usize;
+        for &b in self.rpo.iter().skip(1) {
+            let p = self.idom[b as usize];
+            if p != u32::MAX && p != b {
+                sc.dom_child_counts[p as usize] += 1;
+                total_children += 1;
+            }
+        }
+        self.dom_child_offs.reserve(n + 1);
+        let mut cur_ch = 0u32;
+        for bi in 0..n {
+            self.dom_child_offs.push(cur_ch);
+            cur_ch += sc.dom_child_counts[bi];
+            sc.dom_child_counts[bi] = self.dom_child_offs[bi];
+        }
+        self.dom_child_offs.push(cur_ch);
+        self.dom_child_data.resize(total_children, 0);
+        for &b in self.rpo.iter().skip(1) {
+            let p = self.idom[b as usize];
+            if p != u32::MAX && p != b {
+                let pos = sc.dom_child_counts[p as usize] as usize;
+                sc.dom_child_counts[p as usize] = (pos + 1) as u32;
+                self.dom_child_data[pos] = b;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn dominates(&self, a: u32, mut b: u32) -> bool {
+        if (a as usize) >= self.rpo_pos.len() || (b as usize) >= self.rpo_pos.len() {
+            return false;
+        }
+        if self.rpo_pos[a as usize] == u32::MAX || self.rpo_pos[b as usize] == u32::MAX {
+            return false;
+        }
+        if a == b {
+            return true;
+        }
+        while b != 0 && self.rpo_pos[b as usize] > self.rpo_pos[a as usize] {
+            b = self.idom[b as usize];
+        }
+        b == a
+    }
+}
+
+fn resolve_subst(subst: &[Val], mut v: Val) -> Val {
+    let limit = subst.len();
+    let mut hops = 0usize;
+    while (v.0 as usize) < limit && subst[v.0 as usize] != v && hops < limit {
+        v = subst[v.0 as usize];
+        hops += 1;
+    }
+    v
+}
+
+/// Compresses every substitution chain to its root in O(N) amortized so arbitrary-length
+/// reverse-order merge chains resolve in 1 hop without any fixed depth cap.
+pub(super) fn flatten_subst(subst: &mut [Val]) {
+    let n = subst.len();
+    for i in 0..n {
+        let mut cur = Val(i as u32);
+        let mut steps = 0usize;
+        while (cur.0 as usize) < n && subst[cur.0 as usize] != cur && steps < n {
+            cur = subst[cur.0 as usize];
+            steps += 1;
+        }
+        let root = cur;
+        let mut walk = Val(i as u32);
+        let mut csteps = 0usize;
+        while (walk.0 as usize) < n && subst[walk.0 as usize] != root && csteps < n {
+            let nxt = subst[walk.0 as usize];
+            subst[walk.0 as usize] = root;
+            walk = nxt;
+            csteps += 1;
+        }
+    }
+}
+
+pub(super) fn rewrite_op_uses(op: &mut Op, pool: &mut [Val], subst: &[Val]) {
+    rewrite_op_uses_with(op, pool, |v| {
+        *v = resolve_subst(subst, *v);
+    });
+}
+
+pub(super) fn rewrite_op_uses_with<F: Fn(&mut Val)>(op: &mut Op, pool: &mut [Val], r: F) {
+    match op {
+        Op::ConstI32(_)
+        | Op::ConstI64(_)
+        | Op::ConstF32(_)
+        | Op::ConstF64(_)
+        | Op::ConstV128(_)
+        | Op::GlobalGet(_)
+        | Op::MemSize
+        | Op::MemSizeIdx(_)
+        | Op::DataDrop(_)
+        | Op::ElemDrop(_)
+        | Op::TableSize(_)
+        | Op::ExnGetActive
+        | Op::ExnClearActive
+        | Op::TagId(_)
+        | Op::FuncRef(_)
+        | Op::PgoFuncEnter(_)
+        | Op::GcNull
+        | Op::ExternNull
+        | Op::GcConstI31(_)
+        | Op::ExternConstI31(_)
+        | Op::StructNewDefault(_)
+        | Op::Trap(_) => {}
+        Op::Copy(a)
+        | Op::PgoRecordCi { idx: a, .. }
+        | Op::CiCheckTarget { idx: a, .. }
+        | Op::I32Eqz(a)
+        | Op::I64Eqz(a)
+        | Op::I32Clz(a)
+        | Op::I32Ctz(a)
+        | Op::I32Popcnt(a)
+        | Op::I64Clz(a)
+        | Op::I64Ctz(a)
+        | Op::I64Popcnt(a)
+        | Op::I32WrapI64(a)
+        | Op::I64ExtendI32S(a)
+        | Op::I64ExtendI32U(a)
+        | Op::I32Extend8S(a)
+        | Op::I32Extend16S(a)
+        | Op::I64Extend8S(a)
+        | Op::I64Extend16S(a)
+        | Op::I64Extend32S(a)
+        | Op::I32BinImm(_, a, _)
+        | Op::I64BinImm(_, a, _)
+        | Op::I32CmpImm(_, a, _)
+        | Op::I64CmpImm(_, a, _)
+        | Op::F32Un(_, a)
+        | Op::F64Un(_, a)
+        | Op::F32DemoteF64(a)
+        | Op::F64PromoteF32(a)
+        | Op::F32ConvertI32S(a)
+        | Op::F32ConvertI32U(a)
+        | Op::F32ConvertI64S(a)
+        | Op::F32ConvertI64U(a)
+        | Op::F64ConvertI32S(a)
+        | Op::F64ConvertI32U(a)
+        | Op::F64ConvertI64S(a)
+        | Op::F64ConvertI64U(a)
+        | Op::I32ReinterpretF32(a)
+        | Op::I64ReinterpretF64(a)
+        | Op::F32ReinterpretI32(a)
+        | Op::F64ReinterpretI64(a)
+        | Op::Trunc(_, a)
+        | Op::GlobalSet(_, a)
+        | Op::TableGet { idx: a, .. }
+        | Op::BoundsCheck { addr: a, .. }
+        | Op::Load { addr: a, .. }
+        | Op::LoadScaled { addr: a, .. }
+        | Op::LoadMem { addr: a, .. }
+        | Op::MemGrow(a)
+        | Op::MemGrowIdx { delta: a, .. }
+        | Op::V128Splat { val: a, .. }
+        | Op::V128ExtractLane { v: a, .. }
+        | Op::V128Un { a, .. }
+        | Op::V128ToI32 { a, .. }
+        | Op::ExnSetActive(a)
+        | Op::ExnGetTag(a)
+        | Op::ExnGetPayload { handle: a, .. }
+        | Op::RefI31(a)
+        | Op::I31GetS(a)
+        | Op::I31GetU(a)
+        | Op::AnyConvertExtern(a)
+        | Op::ExternConvertAny(a)
+        | Op::StructGet { obj: a, .. }
+        | Op::ArrayNewDefault { len: a, .. }
+        | Op::ArrayLen(a)
+        | Op::RefTest { val: a, .. }
+        | Op::RefCast { val: a, .. } => r(a),
+        Op::I32Bin(_, a, b)
+        | Op::I64Bin(_, a, b)
+        | Op::AddScaled {
+            base: a, idx: b, ..
+        }
+        | Op::I32Cmp(_, a, b)
+        | Op::I64Cmp(_, a, b)
+        | Op::F32Cmp(_, a, b)
+        | Op::F64Cmp(_, a, b)
+        | Op::F32Bin(_, a, b)
+        | Op::F64Bin(_, a, b)
+        | Op::TableSet { idx: a, val: b, .. }
+        | Op::TableGrow {
+            init: a, delta: b, ..
+        }
+        | Op::Store {
+            addr: a, val: b, ..
+        }
+        | Op::StoreScaled {
+            addr: a, val: b, ..
+        }
+        | Op::StoreMem {
+            addr: a, val: b, ..
+        }
+        | Op::V128LoadLane {
+            addr: a, vec: b, ..
+        }
+        | Op::V128LoadLaneMem {
+            addr: a, vec: b, ..
+        }
+        | Op::V128StoreLane {
+            addr: a, vec: b, ..
+        }
+        | Op::V128StoreLaneMem {
+            addr: a, vec: b, ..
+        }
+        | Op::V128ReplaceLane { v: a, x: b, .. }
+        | Op::V128Shuffle { a, b, .. }
+        | Op::V128Bin { a, b, .. }
+        | Op::V128Shift { v: a, shift: b, .. }
+        | Op::MemCopyConst { dst: a, src: b, .. }
+        | Op::MemFillConst { dst: a, val: b, .. }
+        | Op::MemByteSum {
+            base: a, count: b, ..
+        }
+        | Op::MemByteBlur3Div {
+            base: a, count: b, ..
+        }
+        | Op::RefEq(a, b)
+        | Op::StructSet { obj: a, val: b, .. }
+        | Op::ArrayNew {
+            init: a, len: b, ..
+        }
+        | Op::ArrayNewData { src: a, len: b, .. }
+        | Op::ArrayNewElem { src: a, len: b, .. }
+        | Op::ArrayGet { arr: a, idx: b, .. } => {
+            r(a);
+            r(b);
+        }
+        Op::ArraySet { arr, idx, val, .. } => {
+            r(arr);
+            r(idx);
+            r(val);
+        }
+        Op::ArrayFill {
+            arr, dst, val, len, ..
+        } => {
+            r(arr);
+            r(dst);
+            r(val);
+            r(len);
+        }
+        Op::ArrayInitData {
+            arr, dst, src, len, ..
+        }
+        | Op::ArrayInitElem {
+            arr, dst, src, len, ..
+        } => {
+            r(arr);
+            r(dst);
+            r(src);
+            r(len);
+        }
+        Op::ArrayCopy {
+            dst,
+            dst_off,
+            src,
+            src_off,
+            len,
+            ..
+        } => {
+            r(dst);
+            r(dst_off);
+            r(src);
+            r(src_off);
+            r(len);
+        }
+        Op::AtomicFence => {}
+        Op::AtomicLoad { addr, .. } => r(addr),
+        Op::AtomicStore { addr, val, .. } | Op::AtomicRmw { addr, val, .. } => {
+            r(addr);
+            r(val);
+        }
+        Op::AtomicCmpxchg {
+            addr,
+            expected,
+            replacement,
+            ..
+        } => {
+            r(addr);
+            r(expected);
+            r(replacement);
+        }
+        Op::AtomicWait {
+            addr,
+            expected,
+            timeout,
+            ..
+        } => {
+            r(addr);
+            r(expected);
+            r(timeout);
+        }
+        Op::AtomicNotify { addr, count, .. } => {
+            r(addr);
+            r(count);
+        }
+        Op::F64x4BinMem { dst, lhs, rhs, .. } => {
+            r(dst);
+            r(lhs);
+            r(rhs);
+        }
+        Op::Avx2ByteMask32 {
+            combine,
+            addr_a,
+            vec_a,
+            addr_b,
+            vec_b,
+            ..
+        } => {
+            r(addr_a);
+            r(vec_a);
+            if *combine != ByteMaskCombine::None {
+                r(addr_b);
+                r(vec_b);
+            }
+        }
+        Op::F64AxpyLoop {
+            dst,
+            src,
+            count,
+            scale,
+            ..
+        } => {
+            r(dst);
+            r(src);
+            r(count);
+            r(scale);
+        }
+        Op::VecElemLoop {
+            dst,
+            src_a,
+            src_b,
+            count,
+            ..
+        } => {
+            r(dst);
+            r(src_a);
+            r(src_b);
+            r(count);
+        }
+        Op::VecReduceLoop {
+            src_a,
+            src_b,
+            count,
+            ..
+        } => {
+            r(src_a);
+            r(src_b);
+            r(count);
+        }
+        Op::V128Ternary { a, b, c, .. } => {
+            r(a);
+            r(b);
+            r(c);
+        }
+        Op::Select { cond, a, b } => {
+            r(cond);
+            r(a);
+            r(b);
+        }
+        Op::CmpSelect { kind, a, b, tv, fv } => {
+            r(a);
+            if !matches!(kind, CmpBranchKind::I32Imm(..) | CmpBranchKind::I64Imm(..)) {
+                r(b);
+            } else {
+                *b = *a;
+            }
+            r(tv);
+            r(fv);
+        }
+        Op::MemCopy { dst, src, len }
+        | Op::MemCopyIdx { dst, src, len, .. }
+        | Op::MemInit { dst, src, len, .. }
+        | Op::TableInit { dst, src, len, .. }
+        | Op::TableCopy { dst, src, len, .. } => {
+            r(dst);
+            r(src);
+            r(len);
+        }
+        Op::MemFill { dst, val, len }
+        | Op::MemFillIdx { dst, val, len, .. }
+        | Op::TableFill { dst, val, len, .. } => {
+            r(dst);
+            r(val);
+            r(len);
+        }
+        Op::Call { args, .. }
+        | Op::ExnAlloc { args, .. }
+        | Op::SlpWideChain { args, .. }
+        | Op::SimdOuterLoop { args, .. }
+        | Op::StructNew { fields: args, .. }
+        | Op::ArrayNewFixed { elems: args, .. } => {
+            for v in &mut pool[args.start as usize..args.start as usize + args.len as usize] {
+                r(v);
+            }
+        }
+        Op::CallIndirect { idx, args, .. } => {
+            for v in &mut pool[args.start as usize..args.start as usize + args.len as usize] {
+                r(v);
+            }
+            r(idx);
+        }
+    }
+}
+
+pub(super) fn remap_op_uses_map(op: &mut Op, val_map: &HashMap<Val, Val>) {
+    let r = |v: &mut Val| {
+        if let Some(&nv) = val_map.get(v) {
+            *v = nv;
+        }
+    };
+    match op {
+        Op::ConstI32(_)
+        | Op::ConstI64(_)
+        | Op::ConstF32(_)
+        | Op::ConstF64(_)
+        | Op::ConstV128(_)
+        | Op::GlobalGet(_)
+        | Op::MemSize
+        | Op::MemSizeIdx(_)
+        | Op::DataDrop(_)
+        | Op::ElemDrop(_)
+        | Op::TableSize(_)
+        | Op::ExnGetActive
+        | Op::ExnClearActive
+        | Op::TagId(_)
+        | Op::FuncRef(_)
+        | Op::PgoFuncEnter(_)
+        | Op::GcNull
+        | Op::ExternNull
+        | Op::GcConstI31(_)
+        | Op::ExternConstI31(_)
+        | Op::StructNewDefault(_)
+        | Op::Trap(_) => {}
+        Op::Copy(a)
+        | Op::PgoRecordCi { idx: a, .. }
+        | Op::CiCheckTarget { idx: a, .. }
+        | Op::I32Eqz(a)
+        | Op::I64Eqz(a)
+        | Op::I32Clz(a)
+        | Op::I32Ctz(a)
+        | Op::I32Popcnt(a)
+        | Op::I64Clz(a)
+        | Op::I64Ctz(a)
+        | Op::I64Popcnt(a)
+        | Op::I32WrapI64(a)
+        | Op::I64ExtendI32S(a)
+        | Op::I64ExtendI32U(a)
+        | Op::I32Extend8S(a)
+        | Op::I32Extend16S(a)
+        | Op::I64Extend8S(a)
+        | Op::I64Extend16S(a)
+        | Op::I64Extend32S(a)
+        | Op::I32BinImm(_, a, _)
+        | Op::I64BinImm(_, a, _)
+        | Op::I32CmpImm(_, a, _)
+        | Op::I64CmpImm(_, a, _)
+        | Op::F32Un(_, a)
+        | Op::F64Un(_, a)
+        | Op::F32DemoteF64(a)
+        | Op::F64PromoteF32(a)
+        | Op::F32ConvertI32S(a)
+        | Op::F32ConvertI32U(a)
+        | Op::F32ConvertI64S(a)
+        | Op::F32ConvertI64U(a)
+        | Op::F64ConvertI32S(a)
+        | Op::F64ConvertI32U(a)
+        | Op::F64ConvertI64S(a)
+        | Op::F64ConvertI64U(a)
+        | Op::I32ReinterpretF32(a)
+        | Op::I64ReinterpretF64(a)
+        | Op::F32ReinterpretI32(a)
+        | Op::F64ReinterpretI64(a)
+        | Op::Trunc(_, a)
+        | Op::GlobalSet(_, a)
+        | Op::TableGet { idx: a, .. }
+        | Op::BoundsCheck { addr: a, .. }
+        | Op::Load { addr: a, .. }
+        | Op::LoadScaled { addr: a, .. }
+        | Op::LoadMem { addr: a, .. }
+        | Op::MemGrow(a)
+        | Op::MemGrowIdx { delta: a, .. }
+        | Op::V128Splat { val: a, .. }
+        | Op::V128ExtractLane { v: a, .. }
+        | Op::V128Un { a, .. }
+        | Op::V128ToI32 { a, .. }
+        | Op::ExnSetActive(a)
+        | Op::ExnGetTag(a)
+        | Op::ExnGetPayload { handle: a, .. }
+        | Op::RefI31(a)
+        | Op::I31GetS(a)
+        | Op::I31GetU(a)
+        | Op::AnyConvertExtern(a)
+        | Op::ExternConvertAny(a)
+        | Op::StructGet { obj: a, .. }
+        | Op::ArrayNewDefault { len: a, .. }
+        | Op::ArrayLen(a)
+        | Op::RefTest { val: a, .. }
+        | Op::RefCast { val: a, .. } => r(a),
+        Op::I32Bin(_, a, b)
+        | Op::I64Bin(_, a, b)
+        | Op::AddScaled {
+            base: a, idx: b, ..
+        }
+        | Op::I32Cmp(_, a, b)
+        | Op::I64Cmp(_, a, b)
+        | Op::F32Cmp(_, a, b)
+        | Op::F64Cmp(_, a, b)
+        | Op::F32Bin(_, a, b)
+        | Op::F64Bin(_, a, b)
+        | Op::TableSet { idx: a, val: b, .. }
+        | Op::TableGrow {
+            init: a, delta: b, ..
+        }
+        | Op::Store {
+            addr: a, val: b, ..
+        }
+        | Op::StoreScaled {
+            addr: a, val: b, ..
+        }
+        | Op::StoreMem {
+            addr: a, val: b, ..
+        }
+        | Op::V128LoadLane {
+            addr: a, vec: b, ..
+        }
+        | Op::V128LoadLaneMem {
+            addr: a, vec: b, ..
+        }
+        | Op::V128StoreLane {
+            addr: a, vec: b, ..
+        }
+        | Op::V128StoreLaneMem {
+            addr: a, vec: b, ..
+        }
+        | Op::V128ReplaceLane { v: a, x: b, .. }
+        | Op::V128Shuffle { a, b, .. }
+        | Op::V128Bin { a, b, .. }
+        | Op::V128Shift { v: a, shift: b, .. }
+        | Op::MemCopyConst { dst: a, src: b, .. }
+        | Op::MemFillConst { dst: a, val: b, .. }
+        | Op::MemByteSum {
+            base: a, count: b, ..
+        }
+        | Op::MemByteBlur3Div {
+            base: a, count: b, ..
+        }
+        | Op::RefEq(a, b)
+        | Op::StructSet { obj: a, val: b, .. }
+        | Op::ArrayNew {
+            init: a, len: b, ..
+        }
+        | Op::ArrayNewData { src: a, len: b, .. }
+        | Op::ArrayNewElem { src: a, len: b, .. }
+        | Op::ArrayGet { arr: a, idx: b, .. } => {
+            r(a);
+            r(b);
+        }
+        Op::ArraySet { arr, idx, val, .. } => {
+            r(arr);
+            r(idx);
+            r(val);
+        }
+        Op::ArrayFill {
+            arr, dst, val, len, ..
+        } => {
+            r(arr);
+            r(dst);
+            r(val);
+            r(len);
+        }
+        Op::ArrayInitData {
+            arr, dst, src, len, ..
+        }
+        | Op::ArrayInitElem {
+            arr, dst, src, len, ..
+        } => {
+            r(arr);
+            r(dst);
+            r(src);
+            r(len);
+        }
+        Op::ArrayCopy {
+            dst,
+            dst_off,
+            src,
+            src_off,
+            len,
+            ..
+        } => {
+            r(dst);
+            r(dst_off);
+            r(src);
+            r(src_off);
+            r(len);
+        }
+        Op::AtomicFence => {}
+        Op::AtomicLoad { addr, .. } => r(addr),
+        Op::AtomicStore { addr, val, .. } | Op::AtomicRmw { addr, val, .. } => {
+            r(addr);
+            r(val);
+        }
+        Op::AtomicCmpxchg {
+            addr,
+            expected,
+            replacement,
+            ..
+        } => {
+            r(addr);
+            r(expected);
+            r(replacement);
+        }
+        Op::AtomicWait {
+            addr,
+            expected,
+            timeout,
+            ..
+        } => {
+            r(addr);
+            r(expected);
+            r(timeout);
+        }
+        Op::AtomicNotify { addr, count, .. } => {
+            r(addr);
+            r(count);
+        }
+        Op::F64x4BinMem { dst, lhs, rhs, .. } => {
+            r(dst);
+            r(lhs);
+            r(rhs);
+        }
+        Op::Avx2ByteMask32 {
+            combine,
+            addr_a,
+            vec_a,
+            addr_b,
+            vec_b,
+            ..
+        } => {
+            r(addr_a);
+            r(vec_a);
+            if *combine != ByteMaskCombine::None {
+                r(addr_b);
+                r(vec_b);
+            }
+        }
+        Op::F64AxpyLoop {
+            dst,
+            src,
+            count,
+            scale,
+            ..
+        } => {
+            r(dst);
+            r(src);
+            r(count);
+            r(scale);
+        }
+        Op::VecElemLoop {
+            dst,
+            src_a,
+            src_b,
+            count,
+            ..
+        } => {
+            r(dst);
+            r(src_a);
+            r(src_b);
+            r(count);
+        }
+        Op::VecReduceLoop {
+            src_a,
+            src_b,
+            count,
+            ..
+        } => {
+            r(src_a);
+            r(src_b);
+            r(count);
+        }
+        Op::V128Ternary { a, b, c, .. } => {
+            r(a);
+            r(b);
+            r(c);
+        }
+        Op::Select { cond, a, b } => {
+            r(cond);
+            r(a);
+            r(b);
+        }
+        Op::CmpSelect { kind, a, b, tv, fv } => {
+            r(a);
+            if !matches!(kind, CmpBranchKind::I32Imm(..) | CmpBranchKind::I64Imm(..)) {
+                r(b);
+            } else {
+                *b = *a;
+            }
+            r(tv);
+            r(fv);
+        }
+        Op::MemCopy { dst, src, len }
+        | Op::MemCopyIdx { dst, src, len, .. }
+        | Op::MemInit { dst, src, len, .. }
+        | Op::TableInit { dst, src, len, .. }
+        | Op::TableCopy { dst, src, len, .. } => {
+            r(dst);
+            r(src);
+            r(len);
+        }
+        Op::MemFill { dst, val, len }
+        | Op::MemFillIdx { dst, val, len, .. }
+        | Op::TableFill { dst, val, len, .. } => {
+            r(dst);
+            r(val);
+            r(len);
+        }
+        Op::SlpWideChain { .. }
+        | Op::SimdOuterLoop { .. }
+        | Op::StructNew { .. }
+        | Op::ArrayNewFixed { .. } => {
+            // `args: ValRange` remapped by callers (e.g. `split_live_ranges_for_regalloc`).
+        }
+        Op::Call { .. } | Op::CallIndirect { .. } | Op::ExnAlloc { .. } => {
+            debug_assert!(
+                false,
+                "version_checked_counted_loops excludes Call/CallIndirect/Exn"
+            );
+        }
+    }
+}
+
+pub(super) fn rewrite_term_uses(
+    term: &mut Term,
+    pool: &mut [Val],
+    tables: &[BrTableData],
+    subst: &[Val],
+) {
+    rewrite_term_uses_with(term, pool, tables, |v| {
+        *v = resolve_subst(subst, *v);
+    });
+}
+
+pub(super) fn rewrite_term_uses_with<F: Fn(&mut Val)>(
+    term: &mut Term,
+    pool: &mut [Val],
+    tables: &[BrTableData],
+    r: F,
+) {
+    let rw_range = |pool: &mut [Val], range: ValRange| {
+        for v in &mut pool[range.start as usize..range.start as usize + range.len as usize] {
+            r(v);
+        }
+    };
+    match *term {
+        Term::Jump { args, .. } => rw_range(pool, args),
+        Term::BranchIf {
+            ref mut cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            r(cond);
+            rw_range(pool, then_args);
+            rw_range(pool, else_args);
+        }
+        Term::CmpBranch {
+            kind,
+            ref mut a,
+            ref mut b,
+            then_args,
+            else_args,
+            ..
+        } => {
+            r(a);
+            if !matches!(kind, CmpBranchKind::I32Imm(..) | CmpBranchKind::I64Imm(..)) {
+                r(b);
+            } else {
+                *b = *a;
+            }
+            rw_range(pool, then_args);
+            rw_range(pool, else_args);
+        }
+        Term::BrTable {
+            ref mut idx,
+            table_idx,
+        } => {
+            r(idx);
+            for &(_, a) in &tables[table_idx as usize].unique_edges {
+                rw_range(pool, a);
+            }
+        }
+        Term::Return { vals } => rw_range(pool, vals),
+        Term::ReturnCall { args, .. } => rw_range(pool, args),
+        Term::ReturnCallIndirect {
+            ref mut idx, args, ..
+        } => {
+            r(idx);
+            rw_range(pool, args);
+        }
+        Term::CallCatch {
+            args, catch_args, ..
+        } => {
+            rw_range(pool, args);
+            rw_range(pool, catch_args);
+        }
+        Term::CallIndirectCatch {
+            ref mut idx,
+            args,
+            catch_args,
+            ..
+        } => {
+            r(idx);
+            rw_range(pool, args);
+            rw_range(pool, catch_args);
+        }
+        Term::ThrowActive | Term::Unreachable => {}
+    }
+}
+
+fn apply_subst_to_func(ir: &mut IrFunc, subst: &[Val]) {
+    let mut pool = std::mem::take(&mut ir.val_pool);
+    for bb in &mut ir.blocks {
+        for inst in &mut bb.insts {
+            rewrite_op_uses(&mut inst.op, &mut pool, subst);
+        }
+        rewrite_term_uses(&mut bb.term, &mut pool, &ir.br_tables, subst);
+    }
+    ir.val_pool = pool;
+}
+
+/// Removes unreachable blocks, merges trivial single-predecessor `Jump` chains (`A -> B` with
+/// `preds[B] == 1` and `B != 0`), compacts block IDs and `br_tables`, recomputes exact `bb.preds`
+/// and `is_loop_header`, and returns the exact `CfgDom` for the compacted CFG.
+pub fn rebuild_cfg_and_prune(ir: &mut IrFunc, budget: Option<&CompileBudget>) -> Res<CfgDom> {
+    let mut dom = CfgDom::default();
+    let mut sc = CfgScratch::default();
+    rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut sc)?;
+    Ok(dom)
+}
+
+/// Same as `rebuild_cfg_and_prune`, reusing `dom` and `sc` and computing lightweight RPO before
+/// dead-block compaction so full dominators are computed only ONCE.
+pub fn rebuild_cfg_and_prune_into(
+    ir: &mut IrFunc,
+    dom: &mut CfgDom,
+    budget: Option<&CompileBudget>,
+    sc: &mut CfgScratch,
+) -> Res<()> {
+    if let Some(bg) = budget {
+        bg.check_deadline()?;
+    }
+    let n = ir.blocks.len();
+    if n == 1 {
+        let mut self_edges = 0u32;
+        ir.blocks[0].term.for_each_succ(&ir.br_tables, |s| {
+            if s.0 == 0 {
+                self_edges = self_edges.saturating_add(1);
+            }
+        });
+        ir.blocks[0].preds = self_edges;
+        ir.blocks[0].is_loop_header = self_edges > 0;
+        dom.compute_into(ir, budget, sc)?;
+        return Ok(());
+    }
+    if n > 1 {
+        // Step 1: Count exact incoming edge occurrences and merge linear `A -> Jump(B)` chains.
+        sc.edge_in.clear();
+        sc.edge_in.resize(n, 0);
+        sc.reachable.clear();
+        sc.reachable.resize(n, false);
+        sc.stack.clear();
+        sc.stack.push(0);
+        sc.reachable[0] = true;
+        let mut walk_steps = 0usize;
+        while let Some(b) = sc.stack.pop() {
+            walk_steps += 1;
+            if let Some(bg) = budget
+                && (walk_steps & 4095) == 0
+            {
+                bg.check_deadline()?;
+            }
+            let bb = &ir.blocks[b as usize];
+            match bb.term {
+                Term::Jump { target, .. } => {
+                    sc.edge_in[target.0 as usize] = sc.edge_in[target.0 as usize].saturating_add(1);
+                    if !sc.reachable[target.0 as usize] {
+                        sc.reachable[target.0 as usize] = true;
+                        sc.stack.push(target.0);
+                    }
+                }
+                Term::BranchIf {
+                    then_bb, else_bb, ..
+                }
+                | Term::CmpBranch {
+                    then_bb, else_bb, ..
+                } => {
+                    for t in [then_bb, else_bb] {
+                        sc.edge_in[t.0 as usize] = sc.edge_in[t.0 as usize].saturating_add(1);
+                        if !sc.reachable[t.0 as usize] {
+                            sc.reachable[t.0 as usize] = true;
+                            sc.stack.push(t.0);
+                        }
+                    }
+                }
+                Term::BrTable { table_idx, .. } => {
+                    let td = &ir.br_tables[table_idx as usize];
+                    for &(t, _) in &td.unique_edges {
+                        sc.edge_in[t.0 as usize] = sc.edge_in[t.0 as usize].saturating_add(1);
+                        if !sc.reachable[t.0 as usize] {
+                            sc.reachable[t.0 as usize] = true;
+                            sc.stack.push(t.0);
+                        }
+                    }
+                }
+                Term::CallCatch {
+                    ok_bb, catch_bb, ..
+                }
+                | Term::CallIndirectCatch {
+                    ok_bb, catch_bb, ..
+                } => {
+                    for t in [ok_bb, catch_bb] {
+                        sc.edge_in[t.0 as usize] = sc.edge_in[t.0 as usize].saturating_add(1);
+                        if !sc.reachable[t.0 as usize] {
+                            sc.reachable[t.0 as usize] = true;
+                            sc.stack.push(t.0);
+                        }
+                    }
+                }
+                Term::Return { .. }
+                | Term::ReturnCall { .. }
+                | Term::ReturnCallIndirect { .. }
+                | Term::ThrowActive
+                | Term::Unreachable => {}
+            }
+        }
+
+        sc.subst.clear();
+        let mut any_subst = false;
+        let mut any_merged = false;
+        sc.merged_away.clear();
+        sc.merged_away.resize(n, false);
+        for bi in 0..n {
+            if let Some(bg) = budget
+                && (bi & 4095) == 4095
+            {
+                bg.check_deadline()?;
+            }
+            if !sc.reachable[bi] || sc.merged_away[bi] {
+                continue;
+            }
+            while let Term::Jump { target, args } = ir.blocks[bi].term {
+                let ti = target.0 as usize;
+                if ti == 0 || ti == bi || sc.merged_away[ti] || sc.edge_in[ti] != 1 {
+                    break;
+                }
+                let t_params = std::mem::take(&mut ir.blocks[ti].params);
+                let t_insts = std::mem::take(&mut ir.blocks[ti].insts);
+                let t_term = std::mem::replace(&mut ir.blocks[ti].term, Term::Unreachable);
+                if !t_params.is_empty() {
+                    if sc.subst.is_empty() {
+                        sc.subst.extend((0..ir.val_tys.len() as u32).map(Val));
+                    }
+                    for (&p, &a) in t_params.iter().zip(ir.pool_slice(args)) {
+                        let resolved = resolve_subst(&sc.subst, a);
+                        sc.subst[p.0 as usize] = resolved;
+                        any_subst = true;
+                    }
+                }
+                ir.blocks[bi].insts.extend(t_insts);
+                ir.blocks[bi].term = t_term;
+                sc.merged_away[ti] = true;
+                sc.edge_in[ti] = 0;
+                any_merged = true;
+            }
+        }
+        if any_subst {
+            flatten_subst(&mut sc.subst);
+            apply_subst_to_func(ir, &sc.subst);
+        }
+
+        // Step 2: Check if any block is unreachable or merged away; if so, compute lightweight RPO
+        // ONCE and compact dead blocks BEFORE computing full dominators (avoiding double CHK!).
+        let need_compact = any_merged || sc.reachable.iter().any(|&r| !r);
+        if need_compact {
+            // Lightweight deduplicated successor + DFS RPO matching `CfgDom` order identically.
+            dom.succ_offs.clear();
+            dom.succ_data.clear();
+            sc.succ_seen.clear();
+            sc.succ_seen.resize(n, u32::MAX);
+            dom.succ_offs.push(0);
+            for (bi, bb) in ir.blocks.iter().enumerate() {
+                let stamp = bi as u32;
+                bb.term.for_each_succ(&ir.br_tables, |s| {
+                    let sid = s.0 as usize;
+                    if sid < n && sc.succ_seen[sid] != stamp {
+                        sc.succ_seen[sid] = stamp;
+                        dom.succ_data.push(s.0);
+                    }
+                });
+                dom.succ_offs.push(dom.succ_data.len() as u32);
+            }
+            sc.visited.clear();
+            sc.visited.resize(n, false);
+            sc.visited[0] = true;
+            sc.dfs.clear();
+            sc.dfs.push((0, 0));
+            sc.rpo_tmp.clear();
+            while let Some((b, si)) = sc.dfs.last_mut() {
+                let cur = *b as usize;
+                let s_start = dom.succ_offs[cur] as usize;
+                let s_end = dom.succ_offs[cur + 1] as usize;
+                if *si < s_end - s_start {
+                    let nxt = dom.succ_data[s_start + *si];
+                    *si += 1;
+                    if !sc.visited[nxt as usize] {
+                        sc.visited[nxt as usize] = true;
+                        sc.dfs.push((nxt, 0));
+                    }
+                } else {
+                    sc.rpo_tmp.push(*b);
+                    sc.dfs.pop();
+                }
+            }
+            sc.rpo_tmp.reverse();
+            if sc.rpo_tmp.len() < n {
+                sc.remap.clear();
+                sc.remap.resize(n, u32::MAX);
+                let mut new_blocks = Vec::with_capacity(sc.rpo_tmp.len());
+                let old_blocks = std::mem::take(&mut ir.blocks);
+                let mut old_opt: Vec<Option<Block>> = old_blocks.into_iter().map(Some).collect();
+                for (new_id, &old_id) in sc.rpo_tmp.iter().enumerate() {
+                    sc.remap[old_id as usize] = new_id as u32;
+                    new_blocks.push(old_opt[old_id as usize].take().unwrap());
+                }
+                let remap_ref = &sc.remap;
+                let map_b = |b: BlockId| BlockId(remap_ref[b.0 as usize]);
+                if !ir.br_tables.is_empty() {
+                    let old_br_tables = std::mem::take(&mut ir.br_tables);
+                    let mut old_bt_opt: Vec<Option<BrTableData>> =
+                        old_br_tables.into_iter().map(Some).collect();
+                    let mut new_br_tables: Vec<BrTableData> = Vec::new();
+                    sc.bt_remap.clear();
+                    sc.bt_remap.resize(old_bt_opt.len(), u32::MAX);
+                    for bb in &mut new_blocks {
+                        match &mut bb.term {
+                            Term::Jump { target, .. } => *target = map_b(*target),
+                            Term::BranchIf {
+                                then_bb, else_bb, ..
+                            }
+                            | Term::CmpBranch {
+                                then_bb, else_bb, ..
+                            } => {
+                                *then_bb = map_b(*then_bb);
+                                *else_bb = map_b(*else_bb);
+                            }
+                            Term::BrTable { table_idx, .. } => {
+                                let old_ti = *table_idx as usize;
+                                let new_ti = if sc.bt_remap[old_ti] != u32::MAX {
+                                    sc.bt_remap[old_ti]
+                                } else {
+                                    let mut td = old_bt_opt[old_ti]
+                                        .take()
+                                        .expect("br_table entry referenced once");
+                                    td.default.0 = map_b(td.default.0);
+                                    for (t, _) in &mut td.targets {
+                                        *t = map_b(*t);
+                                    }
+                                    for (t, _) in &mut td.unique_edges {
+                                        *t = map_b(*t);
+                                    }
+                                    let idx = new_br_tables.len() as u32;
+                                    new_br_tables.push(td);
+                                    sc.bt_remap[old_ti] = idx;
+                                    idx
+                                };
+                                *table_idx = new_ti;
+                            }
+                            Term::CallCatch {
+                                ok_bb, catch_bb, ..
+                            }
+                            | Term::CallIndirectCatch {
+                                ok_bb, catch_bb, ..
+                            } => {
+                                *ok_bb = map_b(*ok_bb);
+                                *catch_bb = map_b(*catch_bb);
+                            }
+                            Term::Return { .. }
+                            | Term::ReturnCall { .. }
+                            | Term::ReturnCallIndirect { .. }
+                            | Term::ThrowActive
+                            | Term::Unreachable => {}
+                        }
+                    }
+                    ir.br_tables = new_br_tables;
+                } else {
+                    for bb in &mut new_blocks {
+                        match &mut bb.term {
+                            Term::Jump { target, .. } => *target = map_b(*target),
+                            Term::BranchIf {
+                                then_bb, else_bb, ..
+                            }
+                            | Term::CmpBranch {
+                                then_bb, else_bb, ..
+                            } => {
+                                *then_bb = map_b(*then_bb);
+                                *else_bb = map_b(*else_bb);
+                            }
+                            Term::CallCatch {
+                                ok_bb, catch_bb, ..
+                            }
+                            | Term::CallIndirectCatch {
+                                ok_bb, catch_bb, ..
+                            } => {
+                                *ok_bb = map_b(*ok_bb);
+                                *catch_bb = map_b(*catch_bb);
+                            }
+                            Term::BrTable { .. }
+                            | Term::Return { .. }
+                            | Term::ReturnCall { .. }
+                            | Term::ReturnCallIndirect { .. }
+                            | Term::ThrowActive
+                            | Term::Unreachable => {}
+                        }
+                    }
+                }
+                ir.blocks = new_blocks;
+            }
+        }
+    }
+
+    // Step 3: Compute full exact `CfgDom` ONCE on the compacted CFG and update `bb.preds`/`is_loop_header`.
+    dom.compute_into(ir, budget, sc)?;
+    let nb = ir.blocks.len();
+    sc.pred_counts.clear();
+    sc.pred_counts.resize(nb, 0);
+    sc.loop_hdrs.clear();
+    sc.loop_hdrs.resize(nb, false);
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        let b = bi as u32;
+        bb.term.for_each_succ(&ir.br_tables, |s| {
+            sc.pred_counts[s.0 as usize] = sc.pred_counts[s.0 as usize].saturating_add(1);
+            if dom.dominates(s.0, b) {
+                sc.loop_hdrs[s.0 as usize] = true;
+            }
+        });
+    }
+    for (bi, bb) in ir.blocks.iter_mut().enumerate() {
+        bb.preds = sc.pred_counts[bi];
+        bb.is_loop_header = sc.loop_hdrs[bi];
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum PruneDefSite {
+    None,
+    Inst(u32, u32),
+    BlockParam(u32, u32),
+}
+
+/// Reusable worker-local scratch buffers for `prune_block_params_with_scratch` (flat CSR edges, zero per-block `Vec`s).
+#[derive(Default)]
+pub struct PruneScratch {
+    def_block: Vec<u32>,
+    in_edge_counts: Vec<u32>,
+    in_edge_offs: Vec<u32>,
+    in_edge_data: Vec<ValRange>,
+    subst: Vec<Val>,
+    def_site: Vec<PruneDefSite>,
+    live_val: Vec<bool>,
+    inst_base: Vec<usize>,
+    live_inst: Vec<bool>,
+    worklist: Vec<Val>,
+    keep_param_offs: Vec<u32>,
+    keep_param_data: Vec<bool>,
+}
+
+/// Eliminates redundant block parameters (`phi(x, x) -> x`, `phi(init, self) -> init`) and runs
+/// exact global mark-sweep dead-code + dead-block-parameter elimination (breaking dead loop-carried
+/// phi cycles in O(V + E) so unmodified or loop-local Wasm locals never generate edge-copy storms
+/// or starve registers).
+#[allow(dead_code)]
+pub fn prune_block_params(
+    ir: &mut IrFunc,
+    dom: &CfgDom,
+    budget: Option<&CompileBudget>,
+) -> Res<bool> {
+    let mut sc = PruneScratch::default();
+    prune_block_params_with_scratch(ir, dom, budget, &mut sc)
+}
+
+/// Same as `prune_block_params`, reusing worker-local flat CSR `PruneScratch` buffers.
+pub fn prune_block_params_with_scratch(
+    ir: &mut IrFunc,
+    dom: &CfgDom,
+    budget: Option<&CompileBudget>,
+    sc: &mut PruneScratch,
+) -> Res<bool> {
+    if ir.blocks.len() <= 1 {
+        return Ok(false);
+    }
+    let mut changed_any = false;
+
+    for _round in 0..3 {
+        if let Some(bg) = budget {
+            bg.check_deadline()?;
+        }
+        let n_blocks = ir.blocks.len();
+        let n_vals = ir.val_tys.len();
+        let has_non_entry_params = ir.blocks.iter().skip(1).any(|b| !b.params.is_empty());
+
+        // Build flat CSR incoming edge arg ranges (only needed when non-entry block params exist!).
+        if has_non_entry_params {
+            sc.in_edge_counts.clear();
+            sc.in_edge_counts.resize(n_blocks, 0);
+            let mut total_edges = 0usize;
+            for bb in &ir.blocks {
+                match bb.term {
+                    Term::Jump { target, .. } => {
+                        sc.in_edge_counts[target.0 as usize] += 1;
+                        total_edges += 1;
+                    }
+                    Term::BranchIf {
+                        then_bb, else_bb, ..
+                    }
+                    | Term::CmpBranch {
+                        then_bb, else_bb, ..
+                    } => {
+                        sc.in_edge_counts[then_bb.0 as usize] += 1;
+                        sc.in_edge_counts[else_bb.0 as usize] += 1;
+                        total_edges += 2;
+                    }
+                    Term::BrTable { table_idx, .. } => {
+                        let td = &ir.br_tables[table_idx as usize];
+                        for &(t, _) in &td.unique_edges {
+                            sc.in_edge_counts[t.0 as usize] += 1;
+                            total_edges += 1;
+                        }
+                    }
+                    Term::CallCatch { catch_bb, .. } | Term::CallIndirectCatch { catch_bb, .. } => {
+                        sc.in_edge_counts[catch_bb.0 as usize] += 1;
+                        total_edges += 1;
+                    }
+                    Term::Return { .. }
+                    | Term::ReturnCall { .. }
+                    | Term::ReturnCallIndirect { .. }
+                    | Term::ThrowActive
+                    | Term::Unreachable => {}
+                }
+            }
+            sc.in_edge_offs.clear();
+            sc.in_edge_offs.reserve(n_blocks + 1);
+            let mut cur = 0u32;
+            for bi in 0..n_blocks {
+                sc.in_edge_offs.push(cur);
+                cur += sc.in_edge_counts[bi];
+                sc.in_edge_counts[bi] = sc.in_edge_offs[bi];
+            }
+            sc.in_edge_offs.push(cur);
+            sc.in_edge_data.clear();
+            sc.in_edge_data.resize(total_edges, ValRange::EMPTY);
+            for bb in &ir.blocks {
+                match bb.term {
+                    Term::Jump { target, args } => {
+                        let pos = sc.in_edge_counts[target.0 as usize] as usize;
+                        sc.in_edge_counts[target.0 as usize] = (pos + 1) as u32;
+                        sc.in_edge_data[pos] = args;
+                    }
+                    Term::BranchIf {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    }
+                    | Term::CmpBranch {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        let pt = sc.in_edge_counts[then_bb.0 as usize] as usize;
+                        sc.in_edge_counts[then_bb.0 as usize] = (pt + 1) as u32;
+                        sc.in_edge_data[pt] = then_args;
+                        let pe = sc.in_edge_counts[else_bb.0 as usize] as usize;
+                        sc.in_edge_counts[else_bb.0 as usize] = (pe + 1) as u32;
+                        sc.in_edge_data[pe] = else_args;
+                    }
+                    Term::BrTable { table_idx, .. } => {
+                        let td = &ir.br_tables[table_idx as usize];
+                        for &(t, a) in &td.unique_edges {
+                            let pos = sc.in_edge_counts[t.0 as usize] as usize;
+                            sc.in_edge_counts[t.0 as usize] = (pos + 1) as u32;
+                            sc.in_edge_data[pos] = a;
+                        }
+                    }
+                    Term::CallCatch {
+                        catch_bb,
+                        catch_args,
+                        ..
+                    }
+                    | Term::CallIndirectCatch {
+                        catch_bb,
+                        catch_args,
+                        ..
+                    } => {
+                        let pos = sc.in_edge_counts[catch_bb.0 as usize] as usize;
+                        sc.in_edge_counts[catch_bb.0 as usize] = (pos + 1) as u32;
+                        sc.in_edge_data[pos] = catch_args;
+                    }
+                    Term::Return { .. }
+                    | Term::ReturnCall { .. }
+                    | Term::ReturnCallIndirect { .. }
+                    | Term::ThrowActive
+                    | Term::Unreachable => {}
+                }
+            }
+        }
+
+        // Part A: Redundant block-param elimination (`bi > 0` only; never touch entry ABI `bb0.params`).
+        let mut any_subst = false;
+        if has_non_entry_params {
+            sc.def_block.clear();
+            sc.def_block.resize(n_vals, u32::MAX);
+            for (bi, bb) in ir.blocks.iter().enumerate() {
+                let b = bi as u32;
+                for &p in &bb.params {
+                    sc.def_block[p.0 as usize] = b;
+                }
+                for inst in &bb.insts {
+                    if let Some(r) = inst.res {
+                        sc.def_block[r.0 as usize] = b;
+                    }
+                    match inst.op {
+                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
+                            for &rv in ir.pool_slice(rets) {
+                                sc.def_block[rv.0 as usize] = b;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            sc.subst.clear();
+            sc.subst.extend((0..n_vals as u32).map(Val));
+            let mut steps = 0usize;
+            for _sweep in 0..4 {
+                let mut sweep_changed = false;
+                for bi in 1..n_blocks {
+                    let params = &ir.blocks[bi].params;
+                    let es = sc.in_edge_offs[bi] as usize;
+                    let ee = sc.in_edge_offs[bi + 1] as usize;
+                    if params.is_empty() || es == ee {
+                        continue;
+                    }
+                    let edges = &sc.in_edge_data[es..ee];
+                    for (k, &p) in params.iter().enumerate() {
+                        steps += 1;
+                        if let Some(bg) = budget
+                            && (steps & 4095) == 0
+                        {
+                            bg.check_deadline()?;
+                        }
+                        if sc.subst[p.0 as usize] != p {
+                            continue;
+                        }
+                        let mut unique: Option<Val> = None;
+                        let mut conflict = false;
+                        for &r in edges {
+                            let raw = ir.val_pool[r.start as usize + k];
+                            let a = resolve_subst(&sc.subst, raw);
+                            if a == p {
+                                continue;
+                            }
+                            match unique {
+                                None => unique = Some(a),
+                                Some(u) if u == a => {}
+                                Some(_) => {
+                                    conflict = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !conflict
+                            && let Some(u) = unique
+                            && u != p
+                            && sc.def_block[u.0 as usize] != u32::MAX
+                            && dom.dominates(sc.def_block[u.0 as usize], bi as u32)
+                        {
+                            sc.subst[p.0 as usize] = u;
+                            any_subst = true;
+                            sweep_changed = true;
+                        }
+                    }
+                }
+                if !sweep_changed {
+                    break;
+                }
+            }
+            if any_subst {
+                flatten_subst(&mut sc.subst);
+                apply_subst_to_func(ir, &sc.subst);
+                changed_any = true;
+            }
+        }
+
+        // Part B: Exact O(V + E) global mark-sweep liveness over instructions + block params
+        // (breaks arbitrary dead loop-carried phi cycles!).
+        sc.def_site.clear();
+        sc.def_site.resize(n_vals, PruneDefSite::None);
+        sc.inst_base.clear();
+        let mut total_insts = 0usize;
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            sc.inst_base.push(total_insts);
+            total_insts += bb.insts.len();
+            if bi > 0 {
+                for (k, &p) in bb.params.iter().enumerate() {
+                    sc.def_site[p.0 as usize] = PruneDefSite::BlockParam(bi as u32, k as u32);
+                }
+            }
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let Some(r) = inst.res {
+                    sc.def_site[r.0 as usize] = PruneDefSite::Inst(bi as u32, ii as u32);
+                }
+            }
+        }
+
+        sc.live_val.clear();
+        sc.live_val.resize(n_vals, false);
+        sc.live_inst.clear();
+        sc.live_inst.resize(total_insts, false);
+        sc.worklist.clear();
+        let mark = |v: Val, live_val: &mut [bool], worklist: &mut Vec<Val>| {
+            let vi = v.0 as usize;
+            if !live_val[vi] {
+                live_val[vi] = true;
+                worklist.push(v);
+            }
+        };
+
+        // Entry ABI params stay live.
+        for &p in &ir.blocks[0].params {
+            sc.live_val[p.0 as usize] = true;
+        }
+        // Seed side-effecting instructions and terminator control/return operands (NOT edge args).
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            let base = sc.inst_base[bi];
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if inst.op.has_side_effect() {
+                    sc.live_inst[base + ii] = true;
+                    inst.op.for_each_use(&ir.val_pool, |v| {
+                        mark(v, &mut sc.live_val, &mut sc.worklist)
+                    });
+                }
+            }
+            match bb.term {
+                Term::Jump { .. } | Term::ThrowActive | Term::Unreachable => {}
+                Term::BranchIf { cond, .. } => mark(cond, &mut sc.live_val, &mut sc.worklist),
+                Term::CmpBranch { kind, a, b, .. } => {
+                    mark(a, &mut sc.live_val, &mut sc.worklist);
+                    if !matches!(
+                        kind,
+                        CmpBranchKind::I32Imm(_, _) | CmpBranchKind::I64Imm(_, _)
+                    ) {
+                        mark(b, &mut sc.live_val, &mut sc.worklist);
+                    }
+                }
+                Term::BrTable { idx, .. } => mark(idx, &mut sc.live_val, &mut sc.worklist),
+                Term::Return { vals } => {
+                    for &rv in ir.pool_slice(vals) {
+                        mark(rv, &mut sc.live_val, &mut sc.worklist);
+                    }
+                }
+                Term::ReturnCall { args, .. } => {
+                    for &av in ir.pool_slice(args) {
+                        mark(av, &mut sc.live_val, &mut sc.worklist);
+                    }
+                }
+                Term::ReturnCallIndirect { idx, args, .. } => {
+                    mark(idx, &mut sc.live_val, &mut sc.worklist);
+                    for &av in ir.pool_slice(args) {
+                        mark(av, &mut sc.live_val, &mut sc.worklist);
+                    }
+                }
+                Term::CallCatch { args, ok_bb, .. } => {
+                    for &av in ir.pool_slice(args) {
+                        mark(av, &mut sc.live_val, &mut sc.worklist);
+                    }
+                    for &p in &ir.blocks[ok_bb.0 as usize].params {
+                        sc.live_val[p.0 as usize] = true;
+                    }
+                }
+                Term::CallIndirectCatch {
+                    idx, args, ok_bb, ..
+                } => {
+                    mark(idx, &mut sc.live_val, &mut sc.worklist);
+                    for &av in ir.pool_slice(args) {
+                        mark(av, &mut sc.live_val, &mut sc.worklist);
+                    }
+                    for &p in &ir.blocks[ok_bb.0 as usize].params {
+                        sc.live_val[p.0 as usize] = true;
+                    }
+                }
+            }
+        }
+
+        let mut wl_steps = 0usize;
+        while let Some(v) = sc.worklist.pop() {
+            wl_steps += 1;
+            if let Some(bg) = budget
+                && (wl_steps & 4095) == 0
+            {
+                bg.check_deadline()?;
+            }
+            match sc.def_site[v.0 as usize] {
+                PruneDefSite::None => {}
+                PruneDefSite::Inst(bi, ii) => {
+                    let (bu, iu) = (bi as usize, ii as usize);
+                    let flat = sc.inst_base[bu] + iu;
+                    if !sc.live_inst[flat] {
+                        sc.live_inst[flat] = true;
+                        ir.blocks[bu].insts[iu].op.for_each_use(&ir.val_pool, |u| {
+                            mark(u, &mut sc.live_val, &mut sc.worklist)
+                        });
+                    }
+                }
+                PruneDefSite::BlockParam(bi, k) => {
+                    let bu = bi as usize;
+                    let ku = k as usize;
+                    let es = sc.in_edge_offs[bu] as usize;
+                    let ee = sc.in_edge_offs[bu + 1] as usize;
+                    for &r in &sc.in_edge_data[es..ee] {
+                        let arg_v = ir.val_pool[r.start as usize + ku];
+                        mark(arg_v, &mut sc.live_val, &mut sc.worklist);
+                    }
+                }
+            }
+        }
+
+        let mut drop_any_inst = false;
+        let mut drop_any_param = false;
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            let base = sc.inst_base[bi];
+            if !drop_any_inst
+                && sc.live_inst[base..base + bb.insts.len()]
+                    .iter()
+                    .any(|&k| !k)
+            {
+                drop_any_inst = true;
+            }
+            if !drop_any_param && bi > 0 && bb.params.iter().any(|p| !sc.live_val[p.0 as usize]) {
+                drop_any_param = true;
+            }
+        }
+
+        if drop_any_inst {
+            for (bi, bb) in ir.blocks.iter_mut().enumerate() {
+                let base = sc.inst_base[bi];
+                let slice = &sc.live_inst[base..base + bb.insts.len()];
+                if slice.iter().any(|&k| !k) {
+                    let mut idx = 0usize;
+                    bb.insts.retain(|_| {
+                        let keep = slice[idx];
+                        idx += 1;
+                        keep
+                    });
+                }
+            }
+            changed_any = true;
+        }
+
+        if drop_any_param {
+            sc.keep_param_offs.clear();
+            sc.keep_param_data.clear();
+            sc.keep_param_offs.reserve(n_blocks + 1);
+            for (bi, bb) in ir.blocks.iter_mut().enumerate() {
+                let start = sc.keep_param_data.len() as u32;
+                sc.keep_param_offs.push(start);
+                if bi == 0 {
+                    sc.keep_param_data
+                        .resize(start as usize + bb.params.len(), true);
+                } else {
+                    for &p in &bb.params {
+                        sc.keep_param_data.push(sc.live_val[p.0 as usize]);
+                    }
+                    let kp = &sc.keep_param_data[start as usize..];
+                    let mut idx = 0usize;
+                    bb.params.retain(|_| {
+                        let k = kp[idx];
+                        idx += 1;
+                        k
+                    });
+                }
+            }
+            sc.keep_param_offs.push(sc.keep_param_data.len() as u32);
+
+            // Compact `val_pool`, filtering edge argument ranges to kept destination params.
+            let old_pool = std::mem::take(&mut ir.val_pool);
+            let mut new_pool: Vec<Val> = Vec::with_capacity(old_pool.len());
+            let push_verbatim = |new_pool: &mut Vec<Val>, r: ValRange| -> ValRange {
+                if r.len == 0 {
+                    return ValRange::EMPTY;
+                }
+                let start = new_pool.len() as u32;
+                new_pool.extend_from_slice(
+                    &old_pool[r.start as usize..r.start as usize + r.len as usize],
+                );
+                ValRange { start, len: r.len }
+            };
+            let kp_offs = &sc.keep_param_offs;
+            let kp_data = &sc.keep_param_data;
+            let push_filtered =
+                |new_pool: &mut Vec<Val>, target: BlockId, r: ValRange| -> ValRange {
+                    if r.len == 0 {
+                        return ValRange::EMPTY;
+                    }
+                    let ti = target.0 as usize;
+                    let kp = &kp_data[kp_offs[ti] as usize..kp_offs[ti + 1] as usize];
+                    let start = new_pool.len() as u32;
+                    let slice = &old_pool[r.start as usize..r.start as usize + r.len as usize];
+                    for (&v, &keep) in slice.iter().zip(kp.iter()) {
+                        if keep {
+                            new_pool.push(v);
+                        }
+                    }
+                    let new_len = (new_pool.len() as u32) - start;
+                    if new_len == 0 {
+                        ValRange::EMPTY
+                    } else {
+                        ValRange {
+                            start,
+                            len: new_len,
+                        }
+                    }
+                };
+
+            for bb in &mut ir.blocks {
+                for inst in &mut bb.insts {
+                    match &mut inst.op {
+                        Op::Call { args, rets, .. } | Op::CallIndirect { args, rets, .. } => {
+                            *args = push_verbatim(&mut new_pool, *args);
+                            *rets = push_verbatim(&mut new_pool, *rets);
+                        }
+                        Op::ExnAlloc { args, .. }
+                        | Op::StructNew { fields: args, .. }
+                        | Op::ArrayNewFixed { elems: args, .. } => {
+                            *args = push_verbatim(&mut new_pool, *args);
+                        }
+                        _ => {}
+                    }
+                }
+                match &mut bb.term {
+                    Term::Jump { target, args } => {
+                        *args = push_filtered(&mut new_pool, *target, *args);
+                    }
+                    Term::BranchIf {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    }
+                    | Term::CmpBranch {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        *then_args = push_filtered(&mut new_pool, *then_bb, *then_args);
+                        *else_args = push_filtered(&mut new_pool, *else_bb, *else_args);
+                    }
+                    Term::Return { vals } => {
+                        *vals = push_verbatim(&mut new_pool, *vals);
+                    }
+                    Term::ReturnCall { args, .. } | Term::ReturnCallIndirect { args, .. } => {
+                        *args = push_verbatim(&mut new_pool, *args);
+                    }
+                    Term::CallCatch {
+                        args,
+                        catch_bb,
+                        catch_args,
+                        ..
+                    }
+                    | Term::CallIndirectCatch {
+                        args,
+                        catch_bb,
+                        catch_args,
+                        ..
+                    } => {
+                        *args = push_verbatim(&mut new_pool, *args);
+                        *catch_args = push_filtered(&mut new_pool, *catch_bb, *catch_args);
+                    }
+                    Term::BrTable { .. } | Term::ThrowActive | Term::Unreachable => {}
+                }
+            }
+            for td in &mut ir.br_tables {
+                let mut edge_map: HashMap<(BlockId, u32, u32), ValRange> = fx_map();
+                let mut seen_new: HashSet<(BlockId, u32, u32)> = fx_set();
+                let mut new_unique: Vec<(BlockId, ValRange)> =
+                    Vec::with_capacity(td.unique_edges.len());
+                let mut map_edge = |e: (BlockId, ValRange)| -> (BlockId, ValRange) {
+                    let key = (e.0, e.1.start, e.1.len);
+                    if let Some(&nr) = edge_map.get(&key) {
+                        return (e.0, nr);
+                    }
+                    let nr = push_filtered(&mut new_pool, e.0, e.1);
+                    edge_map.insert(key, nr);
+                    if seen_new.insert((e.0, nr.start, nr.len)) {
+                        new_unique.push((e.0, nr));
+                    }
+                    (e.0, nr)
+                };
+                for e in &mut td.targets {
+                    *e = map_edge(*e);
+                }
+                td.default = map_edge(td.default);
+                td.unique_edges = new_unique;
+            }
+            ir.val_pool = new_pool;
+            changed_any = true;
+        }
+
+        if !any_subst && !drop_any_param {
+            break;
+        }
+    }
+    Ok(changed_any)
+}
+
+/// Early per-function CFG compaction + dead/redundant block-param pruning before inlining so
+/// small helpers drop dead loop/if local params and inline cleanly without bloating `val_pool`.
+pub fn prune_early_block_params(ir: &mut IrFunc, budget: Option<&CompileBudget>) -> Res<()> {
+    let mut dom = CfgDom::default();
+    let mut cfg_sc = CfgScratch::default();
+    let mut prune_sc = PruneScratch::default();
+    prune_early_block_params_with_scratch(ir, budget, &mut dom, &mut cfg_sc, &mut prune_sc)
+}
+
+/// Same as `prune_early_block_params`, reusing worker-local `CfgDom`/`CfgScratch`/`PruneScratch`.
+pub fn prune_early_block_params_with_scratch(
+    ir: &mut IrFunc,
+    budget: Option<&CompileBudget>,
+    dom: &mut CfgDom,
+    cfg_sc: &mut CfgScratch,
+    prune_sc: &mut PruneScratch,
+) -> Res<()> {
+    if ir.blocks.len() <= 1 {
+        let mut self_edges = 0u32;
+        if let Some(b0) = ir.blocks.first_mut() {
+            b0.term.for_each_succ(&ir.br_tables, |s| {
+                if s.0 == 0 {
+                    self_edges = self_edges.saturating_add(1);
+                }
+            });
+            b0.preds = self_edges;
+            b0.is_loop_header = self_edges > 0;
+        }
+        ir.early_pruned = 2;
+        return Ok(());
+    }
+    let blocks_before = ir.blocks.len();
+    rebuild_cfg_and_prune_into(ir, dom, budget, cfg_sc)?;
+    let pruned = prune_block_params_with_scratch(ir, dom, budget, prune_sc)?;
+    ir.early_pruned = if ir.blocks.len() != blocks_before || pruned {
+        1
+    } else {
+        2
+    };
+    Ok(())
+}
+
+/// Converts trivial single-predecessor `if/else` diamonds with <= 2 strictly pure non-trapping
+/// GP instructions per arm (plus optional identical-address GP `Op::Store` in both arms) into
+/// branchless `Op::CmpSelect` / `Op::Select` + `Term::Jump(merge)`.
+/// Returns `true` if any diamond was converted (so caller can compact merged blocks).
+pub(super) fn if_convert_trivial_diamonds(ir: &mut IrFunc) -> bool {
+    let n = ir.blocks.len();
+    if n < 3 {
+        return false;
+    }
+    let is_trivial_pure = |op: &Op| -> bool {
+        matches!(
+            *op,
+            Op::ConstI32(_)
+                | Op::ConstI64(_)
+                | Op::I32Eqz(_)
+                | Op::I64Eqz(_)
+                | Op::I32WrapI64(_)
+                | Op::I64ExtendI32S(_)
+                | Op::I64ExtendI32U(_)
+                | Op::I32Extend8S(_)
+                | Op::I32Extend16S(_)
+                | Op::I64Extend8S(_)
+                | Op::I64Extend16S(_)
+                | Op::I64Extend32S(_)
+                | Op::I32BinImm(
+                    IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::Shl
+                        | IntBinOp::ShrS
+                        | IntBinOp::ShrU,
+                    _,
+                    _
+                )
+                | Op::I64BinImm(
+                    IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::Shl
+                        | IntBinOp::ShrS
+                        | IntBinOp::ShrU,
+                    _,
+                    _
+                )
+                | Op::I32Bin(
+                    IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::Shl
+                        | IntBinOp::ShrS
+                        | IntBinOp::ShrU,
+                    _,
+                    _
+                )
+                | Op::I64Bin(
+                    IntBinOp::Add
+                        | IntBinOp::Sub
+                        | IntBinOp::And
+                        | IntBinOp::Or
+                        | IntBinOp::Xor
+                        | IntBinOp::Shl
+                        | IntBinOp::ShrS
+                        | IntBinOp::ShrU,
+                    _,
+                    _
+                )
+        )
+    };
+
+    // Exact incoming edge counts so we never speculatively hoist a shared block.
+    let mut edge_in = vec![0u32; n];
+    for bb in &ir.blocks {
+        match bb.term {
+            Term::Jump { target, .. } => {
+                edge_in[target.0 as usize] = edge_in[target.0 as usize].saturating_add(1);
+            }
+            Term::BranchIf {
+                then_bb, else_bb, ..
+            }
+            | Term::CmpBranch {
+                then_bb, else_bb, ..
+            } => {
+                edge_in[then_bb.0 as usize] = edge_in[then_bb.0 as usize].saturating_add(1);
+                edge_in[else_bb.0 as usize] = edge_in[else_bb.0 as usize].saturating_add(1);
+            }
+            Term::BrTable { table_idx, .. } => {
+                let td = &ir.br_tables[table_idx as usize];
+                for &(t, _) in &td.unique_edges {
+                    edge_in[t.0 as usize] = edge_in[t.0 as usize].saturating_add(1);
+                }
+            }
+            Term::CallCatch {
+                ok_bb, catch_bb, ..
+            }
+            | Term::CallIndirectCatch {
+                ok_bb, catch_bb, ..
+            } => {
+                edge_in[ok_bb.0 as usize] = edge_in[ok_bb.0 as usize].saturating_add(1);
+                edge_in[catch_bb.0 as usize] = edge_in[catch_bb.0 as usize].saturating_add(1);
+            }
+            Term::Return { .. }
+            | Term::ReturnCall { .. }
+            | Term::ReturnCallIndirect { .. }
+            | Term::ThrowActive
+            | Term::Unreachable => {}
+        }
+    }
+
+    let mut converted_any = false;
+    let mut dead_arm = vec![false; n];
+    for bi in 0..n {
+        if dead_arm[bi] {
+            continue;
+        }
+        let (cmp_info, then_bb, then_args, else_bb, else_args) = match ir.blocks[bi].term {
+            Term::BranchIf {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => (Err(cond), then_bb, then_args, else_bb, else_args),
+            Term::CmpBranch {
+                kind,
+                a,
+                b,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => (Ok((kind, a, b)), then_bb, then_args, else_bb, else_args),
+            _ => continue,
+        };
+        let ti = then_bb.0 as usize;
+        let ei = else_bb.0 as usize;
+        if ti == ei || ti == bi || ei == bi || dead_arm[ti] || dead_arm[ei] {
+            continue;
+        }
+        let is_trivial_arm = |idx: usize| -> bool {
+            idx != 0
+                && !dead_arm[idx]
+                && edge_in[idx] == 1
+                && ir.blocks[idx].params.is_empty()
+                && ir.blocks[idx].insts.len() <= 2
+                && ir.blocks[idx]
+                    .insts
+                    .iter()
+                    .all(|ins| is_trivial_pure(&ins.op))
+        };
+
+        // Also support 2-arm diamonds where BOTH arms execute an identical-address GP `Op::Store`
+        // (plus <= 2 strictly pure GP instructions) before jumping to the same `merge_bb`:
+        // `if cond { store(addr, vt); ... } else { store(addr, ve); ... }` ->
+        // `vs = select(cond, vt, ve); store(addr, vs); ...`.
+        let extract_arm_store = |idx: usize| -> Option<(usize, StoreKind, Val, u64, Val, bool)> {
+            if idx == 0 || dead_arm[idx] || edge_in[idx] != 1 || !ir.blocks[idx].params.is_empty() {
+                return None;
+            }
+            let insts = &ir.blocks[idx].insts;
+            if insts.len() > 3 {
+                return None;
+            }
+            let mut found: Option<(usize, StoreKind, Val, u64, Val, bool)> = None;
+            for (pos, ins) in insts.iter().enumerate() {
+                match ins.op {
+                    Op::Store {
+                        kind:
+                            kind @ (StoreKind::I8 | StoreKind::I16 | StoreKind::I32 | StoreKind::I64),
+                        addr,
+                        offset,
+                        val,
+                        checked,
+                    } if found.is_none() => {
+                        found = Some((pos, kind, addr, offset, val, checked));
+                    }
+                    ref op if is_trivial_pure(op) => {}
+                    _ => return None,
+                }
+            }
+            found
+        };
+
+        #[derive(Clone, Copy)]
+        struct PairedStore {
+            t_pos: usize,
+            e_pos: usize,
+            kind: StoreKind,
+            addr: Val,
+            offset: u64,
+            t_val: Val,
+            e_val: Val,
+            checked: bool,
+        }
+
+        // Case 1: Classic 2-arm diamond (`bi -> ti -> merge`, `bi -> ei -> merge`), pure or paired-store.
+        // Case 2: Single-arm triangle (`bi -> ti -> merge`, `bi -> merge` directly via `else_bb`).
+        // Case 3: Single-arm triangle (`bi -> merge` directly via `then_bb`, `bi -> ei -> merge`).
+        let mut paired_store: Option<PairedStore> = None;
+        let (merge_bb, ta, ea, kill_t, kill_e) = if then_args.len == 0
+            && else_args.len == 0
+            && is_trivial_arm(ti)
+            && is_trivial_arm(ei)
+            && let (
+                Term::Jump {
+                    target: tm,
+                    args: ta,
+                },
+                Term::Jump {
+                    target: em,
+                    args: ea,
+                },
+            ) = (ir.blocks[ti].term, ir.blocks[ei].term)
+            && tm == em
+            && ta.len == ea.len
+            && tm.0 as usize != ti
+            && tm.0 as usize != ei
+        {
+            (tm, ta, ea, true, true)
+        } else if then_args.len == 0
+            && else_args.len == 0
+            && let Some((t_pos, t_kind, t_addr, t_off, t_val, t_chk)) = extract_arm_store(ti)
+            && let Some((e_pos, e_kind, e_addr, e_off, e_val, e_chk)) = extract_arm_store(ei)
+            && t_kind == e_kind
+            && t_addr == e_addr
+            && t_off == e_off
+            && t_chk == e_chk
+            && ir.val_tys[t_val.0 as usize].is_gp()
+            && ir.val_tys[t_val.0 as usize] == ir.val_tys[e_val.0 as usize]
+            && !ir.blocks[ti]
+                .insts
+                .iter()
+                .any(|ins| ins.res == Some(t_addr))
+            && !ir.blocks[ei]
+                .insts
+                .iter()
+                .any(|ins| ins.res == Some(e_addr))
+            && let (
+                Term::Jump {
+                    target: tm,
+                    args: ta,
+                },
+                Term::Jump {
+                    target: em,
+                    args: ea,
+                },
+            ) = (ir.blocks[ti].term, ir.blocks[ei].term)
+            && tm == em
+            && ta.len == ea.len
+            && tm.0 as usize != ti
+            && tm.0 as usize != ei
+        {
+            paired_store = Some(PairedStore {
+                t_pos,
+                e_pos,
+                kind: t_kind,
+                addr: t_addr,
+                offset: t_off,
+                t_val,
+                e_val,
+                checked: t_chk,
+            });
+            (tm, ta, ea, true, true)
+        } else if then_args.len == 0
+            && is_trivial_arm(ti)
+            && let Term::Jump {
+                target: tm,
+                args: ta,
+            } = ir.blocks[ti].term
+            && tm == else_bb
+            && ta.len == else_args.len
+            && tm.0 as usize != ti
+        {
+            (tm, ta, else_args, true, false)
+        } else if else_args.len == 0
+            && is_trivial_arm(ei)
+            && let Term::Jump {
+                target: em,
+                args: ea,
+            } = ir.blocks[ei].term
+            && em == then_bb
+            && ea.len == then_args.len
+            && em.0 as usize != ei
+        {
+            (em, then_args, ea, false, true)
+        } else {
+            continue;
+        };
+
+        // Check differing positions: allow up to 2 GP values (lowered to branchless `cmovcc`).
+        let t_slice = ir.pool_slice(ta);
+        let e_slice = ir.pool_slice(ea);
+        let mut diffs = 0usize;
+        let mut all_gp = true;
+        for (&tv, &ev) in t_slice.iter().zip(e_slice.iter()) {
+            if tv != ev {
+                diffs += 1;
+                if !ir.val_tys[tv.0 as usize].is_gp()
+                    || ir.val_tys[tv.0 as usize] != ir.val_tys[ev.0 as usize]
+                {
+                    all_gp = false;
+                    break;
+                }
+            }
+        }
+        let store_sel_extra = usize::from(paired_store.is_some_and(|p| p.t_val != p.e_val));
+        if !all_gp || diffs > 2 {
+            continue;
+        }
+        if ir.val_tys.len() + diffs + store_sel_extra > MAX_IR_VALS_PER_FN
+            || ir.val_pool.len() + (ta.len as usize) > MAX_VAL_POOL_PER_FN
+        {
+            continue;
+        }
+
+        // Speculatively hoist trivial arm(s) into `bi` and emit `CmpSelect`/`Select` per diff.
+        // Push merged edge args into `val_pool` BEFORE mutating any blocks so an error leaves CFG intact.
+        let t_vals: Vec<Val> = t_slice.to_vec();
+        let e_vals: Vec<Val> = e_slice.to_vec();
+        let mut sel_insts = Vec::with_capacity(diffs + 2);
+        let mut deferred_store: Option<Inst> = None;
+        if let Some(ps) = paired_store {
+            let store_val = if ps.t_val == ps.e_val {
+                ps.t_val
+            } else {
+                let sv = ir.push_val(ir.val_tys[ps.t_val.0 as usize]);
+                let sel_op = match cmp_info {
+                    Ok((kind, a, b)) => Op::CmpSelect {
+                        kind,
+                        a,
+                        b,
+                        tv: ps.t_val,
+                        fv: ps.e_val,
+                    },
+                    Err(cond) => Op::Select {
+                        cond,
+                        a: ps.t_val,
+                        b: ps.e_val,
+                    },
+                };
+                sel_insts.push(Inst {
+                    res: Some(sv),
+                    op: sel_op,
+                });
+                sv
+            };
+            deferred_store = Some(Inst {
+                res: None,
+                op: Op::Store {
+                    kind: ps.kind,
+                    addr: ps.addr,
+                    offset: ps.offset,
+                    val: store_val,
+                    checked: ps.checked,
+                },
+            });
+        }
+        let mut merged_args = Vec::with_capacity(t_vals.len());
+        for (tv, ev) in t_vals.into_iter().zip(e_vals) {
+            if tv == ev {
+                merged_args.push(tv);
+            } else {
+                let ty = ir.val_tys[tv.0 as usize];
+                let sel_v = ir.push_val(ty);
+                let sel_op = match cmp_info {
+                    Ok((kind, a, b)) => Op::CmpSelect {
+                        kind,
+                        a,
+                        b,
+                        tv,
+                        fv: ev,
+                    },
+                    Err(cond) => Op::Select { cond, a: tv, b: ev },
+                };
+                sel_insts.push(Inst {
+                    res: Some(sel_v),
+                    op: sel_op,
+                });
+                merged_args.push(sel_v);
+            }
+        }
+        // Emit the single merged `Op::Store` AFTER all `CmpSelect` instructions so all
+        // `CmpSelect`s stay immediately adjacent and share a single `cmp` via `live_flags`.
+        if let Some(st_ins) = deferred_store {
+            sel_insts.push(st_ins);
+        }
+        let Ok(range) = ir.push_pool(&merged_args) else {
+            continue;
+        };
+        if kill_t {
+            let mut t_insts = std::mem::take(&mut ir.blocks[ti].insts);
+            if let Some(ps) = paired_store {
+                t_insts.remove(ps.t_pos);
+            }
+            ir.blocks[ti].term = Term::Unreachable;
+            dead_arm[ti] = true;
+            ir.blocks[bi].insts.extend(t_insts);
+        }
+        if kill_e {
+            let mut e_insts = std::mem::take(&mut ir.blocks[ei].insts);
+            if let Some(ps) = paired_store {
+                e_insts.remove(ps.e_pos);
+            }
+            ir.blocks[ei].term = Term::Unreachable;
+            dead_arm[ei] = true;
+            ir.blocks[bi].insts.extend(e_insts);
+        }
+        ir.blocks[bi].insts.extend(sel_insts);
+        ir.blocks[bi].term = Term::Jump {
+            target: merge_bb,
+            args: range,
+        };
+        converted_any = true;
+    }
+    converted_any
+}
+
+/// Splits `BranchIf(Or(c1, c2), then, else)` and `BranchIf(And(c1, c2), then, else)` where `c1`
+/// and `c2` are pure boolean-producing (`0`/`1`) comparison ops into two short-circuiting
+/// conditional branches so `optimize_ir_with_budget` fuses both directly into `CmpBranch`
+/// (eliminating `setcc + movzx + or/and + test` in hot inner loops).
+pub(super) fn split_short_circuit_branches(ir: &mut IrFunc) -> bool {
+    let has_cand = ir.blocks.iter().any(|b| {
+        let Term::BranchIf {
+            cond,
+            then_bb,
+            else_bb,
+            ..
+        } = b.term
+        else {
+            return false;
+        };
+        then_bb != else_bb
+            && b.insts.iter().rev().any(|ins| {
+                ins.res == Some(cond)
+                    && matches!(
+                        ins.op,
+                        Op::I32Bin(IntBinOp::Or | IntBinOp::And, l, r) if l != r
+                    )
+            })
+    });
+    if !has_cand {
+        return false;
+    }
+    let n_vals = ir.val_tys.len();
+    let mut use_count = vec![0u32; n_vals];
+    let mut is_bool_cmp = vec![false; n_vals];
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let Some(res) = inst.res
+                && matches!(
+                    inst.op,
+                    Op::I32Cmp(..)
+                        | Op::I32CmpImm(..)
+                        | Op::I64Cmp(..)
+                        | Op::I64CmpImm(..)
+                        | Op::F32Cmp(..)
+                        | Op::F64Cmp(..)
+                        | Op::I32Eqz(_)
+                        | Op::I64Eqz(_)
+                )
+            {
+                is_bool_cmp[res.0 as usize] = true;
+            }
+            inst.op.for_each_use(&ir.val_pool, |v| {
+                use_count[v.0 as usize] = use_count[v.0 as usize].saturating_add(1);
+            });
+        }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
+            use_count[v.0 as usize] = use_count[v.0 as usize].saturating_add(1);
+        });
+    }
+
+    let orig_blocks = ir.blocks.len();
+    let mut split_any = false;
+    for bi in 0..orig_blocks {
+        if ir.blocks.len() >= MAX_BLOCKS_PER_FN {
+            break;
+        }
+        let Term::BranchIf {
+            cond,
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+        } = ir.blocks[bi].term
+        else {
+            continue;
+        };
+        if then_bb == else_bb || use_count[cond.0 as usize] != 1 {
+            continue;
+        }
+        let Some((cond_idx, is_or, lhs, rhs)) = ir.blocks[bi]
+            .insts
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, ins)| {
+                if ins.res != Some(cond) {
+                    return None;
+                }
+                match ins.op {
+                    Op::I32Bin(IntBinOp::Or, l, r) if l != r => Some((i, true, l, r)),
+                    Op::I32Bin(IntBinOp::And, l, r) if l != r => Some((i, false, l, r)),
+                    _ => None,
+                }
+            })
+        else {
+            continue;
+        };
+        if !is_bool_cmp[lhs.0 as usize] || !is_bool_cmp[rhs.0 as usize] {
+            continue;
+        }
+        let lhs_in_bi = ir.blocks[bi].insts[..cond_idx]
+            .iter()
+            .any(|ins| ins.res == Some(lhs));
+        let rhs_idx_in_bi = ir.blocks[bi].insts[..cond_idx]
+            .iter()
+            .rposition(|ins| ins.res == Some(rhs));
+        if !lhs_in_bi && rhs_idx_in_bi.is_none() {
+            continue;
+        }
+
+        // Duplicate the shared target's edge arguments before mutating the CFG.
+        let shared_args = if is_or { then_args } else { else_args };
+        let dup_args = if shared_args.len == 0 {
+            ValRange::EMPTY
+        } else {
+            let copy: Vec<Val> = ir.pool_slice(shared_args).to_vec();
+            let Ok(r) = ir.push_pool(&copy) else {
+                continue;
+            };
+            r
+        };
+
+        // Remove `cond` (guaranteed `cond_idx > rhs_idx` in SSA), and move `rhs` into `mid_bb`
+        // if `rhs` is defined in `bi` with `cond` as its sole use.
+        ir.blocks[bi].insts.remove(cond_idx);
+        let mut mid_insts = Vec::new();
+        if let Some(ri) = rhs_idx_in_bi
+            && use_count[rhs.0 as usize] == 1
+        {
+            let rhs_inst = ir.blocks[bi].insts.remove(ri);
+            mid_insts.push(rhs_inst);
+        }
+
+        let mid_bb = BlockId(ir.blocks.len() as u32);
+        if is_or {
+            ir.blocks[then_bb.0 as usize].preds =
+                ir.blocks[then_bb.0 as usize].preds.saturating_add(1);
+            ir.blocks[bi].term = Term::BranchIf {
+                cond: lhs,
+                then_bb,
+                then_args,
+                else_bb: mid_bb,
+                else_args: ValRange::EMPTY,
+            };
+            ir.blocks.push(Block {
+                params: Vec::new(),
+                insts: mid_insts,
+                term: Term::BranchIf {
+                    cond: rhs,
+                    then_bb,
+                    then_args: dup_args,
+                    else_bb,
+                    else_args,
+                },
+                is_loop_header: false,
+                preds: 1,
+            });
+        } else {
+            ir.blocks[else_bb.0 as usize].preds =
+                ir.blocks[else_bb.0 as usize].preds.saturating_add(1);
+            ir.blocks[bi].term = Term::BranchIf {
+                cond: lhs,
+                then_bb: mid_bb,
+                then_args: ValRange::EMPTY,
+                else_bb,
+                else_args,
+            };
+            ir.blocks.push(Block {
+                params: Vec::new(),
+                insts: mid_insts,
+                term: Term::BranchIf {
+                    cond: rhs,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args: dup_args,
+                },
+                is_loop_header: false,
+                preds: 1,
+            });
+        }
+        split_any = true;
+    }
+    split_any
+}
+
+/// Late CFG cleanup: threads single-predecessor empty jump trampolines off `BranchIf`/`CmpBranch`
+/// edges (`cur -> tramp(empty) -> m(m_args)` -> `cur -> m(m_args)` when `m != other`), exposing
+/// true triangle `if` shapes to `regalloc` without perturbing earlier loop pattern matchers.
+pub(super) fn thread_empty_branch_trampolines(ir: &mut IrFunc) -> bool {
+    let n = ir.blocks.len();
+    if n <= 2 {
+        return false;
+    }
+    let mut edge_in = vec![0u32; n];
+    for bb in &ir.blocks {
+        bb.term.for_each_succ(&ir.br_tables, |s| {
+            if (s.0 as usize) < n {
+                edge_in[s.0 as usize] = edge_in[s.0 as usize].saturating_add(1);
+            }
+        });
+    }
+    let mut dead = vec![false; n];
+    let mut changed = false;
+    for bi in 0..n {
+        if dead[bi] {
+            continue;
+        }
+        let (mut then_bb, mut then_args, mut else_bb, mut else_args) = match ir.blocks[bi].term {
+            Term::BranchIf {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            }
+            | Term::CmpBranch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => (then_bb, then_args, else_bb, else_args),
+            _ => continue,
+        };
+        let mut updated = false;
+        for is_then in [true, false] {
+            let (tgt, t_args, other) = if is_then {
+                (&mut then_bb, &mut then_args, else_bb)
+            } else {
+                (&mut else_bb, &mut else_args, then_bb)
+            };
+            let ti = tgt.0 as usize;
+            if t_args.len == 0
+                && ti != 0
+                && ti != bi
+                && !dead[ti]
+                && edge_in[ti] == 1
+                && ir.blocks[ti].params.is_empty()
+                && ir.blocks[ti].insts.is_empty()
+                && let Term::Jump {
+                    target: real_t,
+                    args: real_args,
+                } = ir.blocks[ti].term
+                && real_t.0 as usize != ti
+                && real_t != other
+            {
+                *tgt = real_t;
+                *t_args = real_args;
+                ir.blocks[ti].term = Term::Unreachable;
+                dead[ti] = true;
+                edge_in[ti] = 0;
+                edge_in[real_t.0 as usize] = edge_in[real_t.0 as usize].saturating_add(1);
+                updated = true;
+                changed = true;
+            }
+        }
+        if updated {
+            match &mut ir.blocks[bi].term {
+                Term::BranchIf {
+                    then_bb: tb,
+                    then_args: ta,
+                    else_bb: eb,
+                    else_args: ea,
+                    ..
+                }
+                | Term::CmpBranch {
+                    then_bb: tb,
+                    then_args: ta,
+                    else_bb: eb,
+                    else_args: ea,
+                    ..
+                } => {
+                    *tb = then_bb;
+                    *ta = then_args;
+                    *eb = else_bb;
+                    *ea = else_args;
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    changed
+}
