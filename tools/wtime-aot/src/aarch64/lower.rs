@@ -9,6 +9,7 @@
 //!   - `V30`, `V31`: FP/V128 scratch registers
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut, Range};
 
 use super::asm::{A64Asm, A64RelocTarget, Cond, Label, Reg, VReg};
 use super::regalloc::{
@@ -39,12 +40,12 @@ use crate::x64::{
     HELPER_GC_ARRAY_FILL_RAW, HELPER_GC_ARRAY_INIT_DATA, HELPER_GC_ARRAY_INIT_ELEM,
     HELPER_GC_COLLECT, HELPER_MEM_COPY, HELPER_MEM_FILL, HELPER_MEM_GROW, HELPER_MEM_INIT,
     HELPER_STORE_EXN_ALLOC, HELPER_TABLE_COPY, HELPER_TABLE_FILL, HELPER_TABLE_GROW,
-    HELPER_TABLE_INIT, OFF_MEM_BASE, OFF_MEM_LEN, OFF_MEM_RESERVE_BYTES, OFF_RET_SPILL_PTR,
-    OFF_SCRATCH_TMP, OFF_SCRATCH_V128, OFF_STACK_FLOOR, OFF_STORE_CANON_MAP, OFF_STORE_FUNC_REFS,
-    OFF_STORE_MEM_DESCS, OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, OFF_STORE_TAG_IDS,
-    STORE_OFF_EXN_ACTIVE, STORE_OFF_RET_SPILL_PTR, STORE_OFF_TYPE_DESCS_PTR, TRAP_ALLOC_FAILED,
-    TRAP_CALL_STACK, TRAP_DIV_ZERO, TRAP_INDIRECT_CALL, TRAP_INT_OVERFLOW, TRAP_INVALID_CONV,
-    TRAP_OOB, TRAP_TABLE_OOB, TRAP_UNALIGNED_ATOMIC, TRAP_UNREACHABLE,
+    HELPER_TABLE_INIT, NativeStartupFunction, OFF_MEM_BASE, OFF_MEM_LEN, OFF_MEM_RESERVE_BYTES,
+    OFF_RET_SPILL_PTR, OFF_SCRATCH_TMP, OFF_SCRATCH_V128, OFF_STACK_FLOOR, OFF_STORE_CANON_MAP,
+    OFF_STORE_FUNC_REFS, OFF_STORE_MEM_DESCS, OFF_STORE_PTR, OFF_STORE_TABLE_DESCS,
+    OFF_STORE_TAG_IDS, STORE_OFF_EXN_ACTIVE, STORE_OFF_RET_SPILL_PTR, STORE_OFF_TYPE_DESCS_PTR,
+    TRAP_ALLOC_FAILED, TRAP_CALL_STACK, TRAP_DIV_ZERO, TRAP_INDIRECT_CALL, TRAP_INT_OVERFLOW,
+    TRAP_INVALID_CONV, TRAP_OOB, TRAP_TABLE_OOB, TRAP_UNALIGNED_ATOMIC, TRAP_UNREACHABLE,
 };
 
 pub const CTX_REG: Reg = Reg::X28;
@@ -315,12 +316,251 @@ enum A64LiveFlags {
     IntRI { is64: bool, a: Val, imm: i32 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Fragment {
+    Entry,
+    Cold,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FragmentOffset {
+    pub fragment: Fragment,
+    pub offset: usize,
+}
+
+#[derive(Default)]
+pub(super) struct StartupCode {
+    pub blocks: Vec<(Fragment, Range<usize>)>,
+    pub cold: Option<ColdCode>,
+}
+
+pub(super) struct ColdCode {
+    pub asm: A64Asm,
+    pub branches: Vec<(FragmentOffset, FragmentOffset)>,
+    pub jump_tables: Vec<(FragmentOffset, Vec<FragmentOffset>)>,
+}
+
+#[derive(Clone, Copy)]
+struct FragmentLabel {
+    fragment: Fragment,
+    local: Label,
+    nonlocal: bool,
+    offset: Option<usize>,
+}
+
+#[derive(Default)]
+struct SplitAssembly {
+    inactive: A64Asm,
+    labels: Vec<FragmentLabel>,
+    branches: Vec<(FragmentOffset, Label)>,
+    jump_tables: Vec<(FragmentOffset, Vec<Label>)>,
+}
+
+/// Keep each fragment's own assembler so ordinary local fixups and loop
+/// alignment are independent of the final distance between the fragments.
+struct FunctionAssembly {
+    active: A64Asm,
+    fragment: Fragment,
+    split: Option<SplitAssembly>,
+}
+
+impl Deref for FunctionAssembly {
+    type Target = A64Asm;
+
+    fn deref(&self) -> &A64Asm {
+        &self.active
+    }
+}
+
+impl DerefMut for FunctionAssembly {
+    fn deref_mut(&mut self) -> &mut A64Asm {
+        &mut self.active
+    }
+}
+
+impl FunctionAssembly {
+    fn asm_mut(&mut self, fragment: Fragment) -> &mut A64Asm {
+        if fragment == self.fragment {
+            &mut self.active
+        } else {
+            &mut self.split.as_mut().unwrap().inactive
+        }
+    }
+
+    fn start_cold(&mut self) {
+        let split = self.split.as_mut().expect("function has cold code");
+        std::mem::swap(&mut self.active, &mut split.inactive);
+        self.fragment = Fragment::Cold;
+    }
+
+    fn new_label(&mut self) -> Label {
+        self.make_label(self.fragment, false)
+    }
+
+    fn label_in(&mut self, fragment: Fragment) -> Label {
+        self.make_label(fragment, true)
+    }
+
+    fn make_label(&mut self, fragment: Fragment, nonlocal: bool) -> Label {
+        if self.split.is_none() {
+            return self.active.new_label();
+        }
+        let local = self.asm_mut(fragment).new_label();
+        let labels = &mut self.split.as_mut().unwrap().labels;
+        let label = Label(labels.len());
+        labels.push(FragmentLabel {
+            fragment,
+            local,
+            nonlocal,
+            offset: None,
+        });
+        label
+    }
+
+    fn bind(&mut self, label: Label) {
+        let offset = self.pos();
+        let local = if let Some(split) = &mut self.split {
+            let placed = &mut split.labels[label.0];
+            assert!(placed.fragment == self.fragment);
+            placed.offset = Some(offset);
+            placed.local
+        } else {
+            label
+        };
+        self.deref_mut().bind(local);
+    }
+
+    fn b(&mut self, label: Label) {
+        if let Some(split) = &self.split {
+            let target = split.labels[label.0];
+            if target.fragment != self.fragment {
+                let from = FragmentOffset {
+                    fragment: self.fragment,
+                    offset: self.pos(),
+                };
+                self.split.as_mut().unwrap().branches.push((from, label));
+                // Reserve ADRP + ADD + BR for destinations beyond the B range.
+                // Cross-fragment targets are block entries or shared stubs,
+                // where X24 is scratch and carries no live value.
+                self.emit(0x9000_0000 | u32::from(SGP3.id()));
+                self.add_imm(true, SGP3, SGP3, 0);
+                self.br(SGP3);
+                return;
+            }
+            self.deref_mut().b(target.local);
+        } else {
+            self.active.b(label);
+        }
+    }
+
+    fn branch_if(&mut self, label: Label, emit: impl FnOnce(&mut A64Asm, Label, bool)) {
+        if let Some(split) = &self.split {
+            let target = split.labels[label.0];
+            if target.nonlocal {
+                // A short inverse branch skips over the full-range transfer.
+                let skip = self.deref_mut().new_label();
+                emit(self, skip, true);
+                self.b(label);
+                self.deref_mut().bind(skip);
+            } else {
+                debug_assert!(target.fragment == self.fragment);
+                emit(self, target.local, false);
+            }
+        } else {
+            emit(&mut self.active, label, false);
+        }
+    }
+
+    fn b_cond(&mut self, cond: Cond, label: Label) {
+        self.branch_if(label, |asm, target, invert| {
+            asm.b_cond(if invert { cond.invert() } else { cond }, target);
+        });
+    }
+
+    fn cbz(&mut self, is64: bool, reg: Reg, label: Label) {
+        self.branch_if(label, |asm, target, invert| {
+            if invert {
+                asm.cbnz(is64, reg, target);
+            } else {
+                asm.cbz(is64, reg, target);
+            }
+        });
+    }
+
+    fn cbnz(&mut self, is64: bool, reg: Reg, label: Label) {
+        self.branch_if(label, |asm, target, invert| {
+            if invert {
+                asm.cbz(is64, reg, target);
+            } else {
+                asm.cbnz(is64, reg, target);
+            }
+        });
+    }
+
+    fn add_jump_table(&mut self, targets: Vec<Label>) -> u32 {
+        if self.split.is_none() {
+            return self.active.add_jump_table(targets);
+        }
+        let offset = self.add_local_rodata(4, &vec![0; targets.len() * 4]);
+        let table = FragmentOffset {
+            fragment: self.fragment,
+            offset: offset as usize,
+        };
+        self.split
+            .as_mut()
+            .unwrap()
+            .jump_tables
+            .push((table, targets));
+        offset
+    }
+
+    fn finish(mut self) -> Result<(A64Asm, Option<ColdCode>), String> {
+        self.active.finish()?;
+        if let Some(mut split) = self.split {
+            debug_assert!(self.fragment == Fragment::Cold);
+            split.inactive.finish()?;
+            let resolve = |label: Label| {
+                let bound = split.labels[label.0];
+                Ok::<_, String>(FragmentOffset {
+                    fragment: bound.fragment,
+                    offset: bound
+                        .offset
+                        .ok_or_else(|| format!("aarch64: unbound startup label {}", label.0))?,
+                })
+            };
+            let branches = split
+                .branches
+                .into_iter()
+                .map(|(from, to)| Ok((from, resolve(to)?)))
+                .collect::<Result<_, String>>()?;
+            let jump_tables = split
+                .jump_tables
+                .into_iter()
+                .map(|(table, targets)| {
+                    let targets = targets.into_iter().map(resolve).collect::<Result<_, _>>()?;
+                    Ok((table, targets))
+                })
+                .collect::<Result<_, String>>()?;
+            Ok((
+                split.inactive,
+                Some(ColdCode {
+                    asm: self.active,
+                    branches,
+                    jump_tables,
+                }),
+            ))
+        } else {
+            Ok((self.active, None))
+        }
+    }
+}
+
 struct LowerA64<'a> {
     ir: &'a IrFunc,
     alloc: &'a A64AllocResult,
     layout: &'a CtxLayout,
     module: &'a X64Module,
-    asm: A64Asm,
+    asm: FunctionAssembly,
     bb_labels: Vec<Label>,
     trap_block_codes: &'a [Option<u8>],
     trap_stubs: Vec<(u8, Label)>,
@@ -829,18 +1069,26 @@ impl<'a> LowerA64<'a> {
         if let Some(&(_, label)) = self.trap_stubs.iter().find(|&&(c, _)| c == code) {
             return label;
         }
-        let label = self.asm.new_label();
+        let label = self.asm.label_in(Fragment::Cold);
         self.trap_stubs.push((code, label));
         label
     }
 
     fn trap_prop_lbl(&mut self) -> Label {
-        *self.trap_prop.get_or_insert_with(|| self.asm.new_label())
+        *self
+            .trap_prop
+            .get_or_insert_with(|| self.asm.label_in(Fragment::Cold))
     }
+    fn epilogue_ok_lbl(&mut self) -> Label {
+        *self
+            .epilogue_ok
+            .get_or_insert_with(|| self.asm.label_in(Fragment::Entry))
+    }
+
     fn epilogue_trap_lbl(&mut self) -> Label {
         *self
             .epilogue_trap
-            .get_or_insert_with(|| self.asm.new_label())
+            .get_or_insert_with(|| self.asm.label_in(Fragment::Cold))
     }
 
     #[inline]
@@ -863,8 +1111,9 @@ impl<'a> LowerA64<'a> {
                     self.ir.func_index, self.cur_bb
                 )
             })?;
+        let frame_caller_ret_off = self.frame_caller_ret_off();
         self.asm.record_safepoint(
-            self.frame_caller_ret_off(),
+            frame_caller_ret_off,
             plan.gc_slots.clone(),
             plan.ext_slots.clone(),
         );
@@ -2468,7 +2717,7 @@ impl<'a> LowerA64<'a> {
             if let Some(&lbl) = self.edge_tramp_cache.get(&key) {
                 return lbl;
             }
-            let lbl = self.asm.new_label();
+            let lbl = self.asm.label_in(Fragment::Cold);
             self.edge_tramps.push((lbl, target_bb, args));
             self.edge_tramp_cache.insert(key, lbl);
             lbl
@@ -3210,7 +3459,7 @@ impl<'a> LowerA64<'a> {
             self.emit_store_restore_ctx();
         }
         // Return values & W16 trap status are already in exact ABI registers.
-        let ep = *self.epilogue_ok.get_or_insert_with(|| self.asm.new_label());
+        let ep = self.epilogue_ok_lbl();
         self.asm.b(ep);
         Ok(())
     }
@@ -8845,7 +9094,7 @@ impl<'a> LowerA64<'a> {
                 }
                 emit_parallel_moves(&mut self.asm, &reg_moves);
                 self.asm.movz(false, SGP1, 0, 0); // trap = 0
-                let ep = *self.epilogue_ok.get_or_insert_with(|| self.asm.new_label());
+                let ep = self.epilogue_ok_lbl();
                 self.asm.b(ep);
             }
             Term::ReturnCall { func, args } => {
@@ -9086,19 +9335,42 @@ pub(super) fn lower_ir_to_aarch64_with_budget(
     module: &X64Module,
     budget: Option<&CompileBudget>,
 ) -> Result<A64Asm, String> {
-    lower_ir_to_aarch64_with_block_ranges(ir, alloc, layout, module, budget, None)
+    lower_ir_to_aarch64_with_startup(ir, alloc, layout, module, budget, None)
 }
 
-pub(super) fn lower_ir_to_aarch64_with_block_ranges(
+pub(super) fn lower_ir_to_aarch64_with_startup(
     ir: &IrFunc,
     alloc: &A64AllocResult,
     layout: &CtxLayout,
     module: &X64Module,
     budget: Option<&CompileBudget>,
-    block_ranges: Option<&mut Vec<std::ops::Range<usize>>>,
+    startup: Option<(Option<&NativeStartupFunction>, &mut StartupCode)>,
 ) -> Result<A64Asm, String> {
-    let mut asm = A64Asm::new();
-    let bb_labels: Vec<Label> = (0..ir.blocks.len()).map(|_| asm.new_label()).collect();
+    let packed_order = startup
+        .as_ref()
+        .and_then(|(placement, _)| *placement)
+        .map(|placement| placement.order(&alloc.block_order))
+        .transpose()?;
+    let (entry_blocks, cold_blocks) = packed_order
+        .as_ref()
+        .map_or((alloc.block_order.as_slice(), &[][..]), |(order, hot)| {
+            order.split_at(*hot)
+        });
+    let split = !cold_blocks.is_empty();
+    let mut asm = FunctionAssembly {
+        active: A64Asm::new(),
+        fragment: Fragment::Entry,
+        split: split.then(SplitAssembly::default),
+    };
+    let mut bb_labels = vec![Label(0); ir.blocks.len()];
+    for (fragment, blocks) in [
+        (Fragment::Entry, entry_blocks),
+        (Fragment::Cold, cold_blocks),
+    ] {
+        for &bid in blocks {
+            bb_labels[bid as usize] = asm.label_in(fragment);
+        }
+    }
     // A pure trap block can use the stub as its label. Keep the entry and any
     // Store loop interrupt poll in the normal block stream.
     let trap_block_codes: Vec<Option<u8>> = ir
@@ -9145,7 +9417,7 @@ pub(super) fn lower_ir_to_aarch64_with_block_ranges(
     // 1. Prologue: wrap-proof prospective stack overflow floor check (elided for zero-frame leaf
     //    functions that make no calls and never adjust SP) + allocate frame + save FP/LR + callee-saved regs.
     if l.alloc.has_calls || l.alloc.frame_size > 0 {
-        let stack_lbl = l.asm.new_label();
+        let stack_lbl = l.asm.label_in(Fragment::Cold);
         l.stack_check_trap = Some(stack_lbl);
         emit_load_off(
             &mut l.asm,
@@ -9333,16 +9605,38 @@ pub(super) fn lower_ir_to_aarch64_with_block_ranges(
         });
     }
 
-    // Only emitted blocks participate in fallthrough decisions.
-    let mut ranges_by_id = block_ranges.as_ref().map(|_| vec![0..0; ir.blocks.len()]);
-    let mut block_order = alloc
-        .block_order
+    let mut ranges_by_id = startup
+        .as_ref()
+        .map(|_| vec![(Fragment::Entry, 0..0); ir.blocks.len()]);
+    let order = entry_blocks
         .iter()
-        .copied()
-        .filter(|&bid| trap_block_codes[bid as usize].is_none())
+        .map(|&bid| (Fragment::Entry, bid))
+        .chain(cold_blocks.iter().map(|&bid| (Fragment::Cold, bid)));
+    let mut emitted = order
+        .clone()
+        .filter(|&(_, bid)| trap_block_codes[bid as usize].is_none())
         .peekable();
-    while let Some(bid) = block_order.next() {
-        let next_bb = block_order.peek().copied();
+    for (fragment, bid) in order {
+        if fragment != l.asm.fragment {
+            let ep = l.epilogue_ok_lbl();
+            l.asm.bind(ep);
+            l.emit_epilogue_body();
+            l.asm.start_cold();
+        }
+        if trap_block_codes[bid as usize].is_some() {
+            if let Some(ranges) = &mut ranges_by_id {
+                let at = l.asm.pos();
+                ranges[bid as usize] = (fragment, at..at);
+            }
+            continue;
+        }
+        let emitted_block = emitted.next();
+        debug_assert!(emitted_block.is_some_and(|block| block == (fragment, bid)));
+        // A successor in the other fragment always needs an explicit branch.
+        let next_bb = emitted
+            .peek()
+            .filter(|&&(next, _)| next == fragment)
+            .map(|&(_, next)| next);
         if bid != 0 && l.ir.blocks[bid as usize].is_loop_header {
             while (l.asm.pos() & 15) != 0 {
                 l.asm.nop();
@@ -9453,19 +9747,8 @@ pub(super) fn lower_ir_to_aarch64_with_block_ranges(
             l.emit_term(bb.term, next_bb)?;
         }
         if let Some(ranges) = &mut ranges_by_id {
-            ranges[bid as usize] = block_start..l.asm.pos();
+            ranges[bid as usize] = (fragment, block_start..l.asm.pos());
         }
-    }
-    if let (Some(out), Some(ranges)) = (block_ranges, ranges_by_id) {
-        let mut end = 0;
-        out.extend(alloc.block_order.iter().map(|&bid| {
-            if trap_block_codes[bid as usize].is_some() {
-                return end..end;
-            }
-            let range = ranges[bid as usize].clone();
-            end = range.end;
-            range
-        }));
     }
 
     // 3. Emit deferred cold edge-copy trampolines.
@@ -9477,7 +9760,7 @@ pub(super) fn lower_ir_to_aarch64_with_block_ranges(
     }
 
     // 4. Emit epilogues & cold trap stubs.
-    if let Some(ep) = l.epilogue_ok {
+    if !split && let Some(ep) = l.epilogue_ok {
         l.asm.bind(ep);
         l.emit_epilogue_body();
     }
@@ -9502,6 +9785,14 @@ pub(super) fn lower_ir_to_aarch64_with_block_ranges(
         l.asm.ret();
     }
 
-    l.asm.finish()?;
-    Ok(l.asm)
+    let (asm, cold) = l.asm.finish()?;
+    if let (Some((_, output)), Some(ranges)) = (startup, ranges_by_id) {
+        output.blocks = alloc
+            .block_order
+            .iter()
+            .map(|&bid| ranges[bid as usize].clone())
+            .collect();
+        output.cold = cold;
+    }
+    Ok(asm)
 }

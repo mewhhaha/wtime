@@ -305,10 +305,9 @@ impl Module {
     /// Compile and return exact linked file ranges for profiling. An absent
     /// plan records ranges using normal layout. Store the receipt with the
     /// matching native image when profiling later in another process.
-    /// On Linux x86-64, selected entry fragments precede unselected definitions
-    /// in the supplied function order, with cold fragments at the end. This
-    /// build bypasses cached function bodies because they lack block labels.
-    /// On Linux AArch64, pass `None` for `startup` to capture the normal layout.
+    /// On Linux x86-64 and AArch64, selected entry fragments precede unselected
+    /// definitions in the supplied function order, with cold fragments at the end.
+    /// This build bypasses cached function bodies because they lack block labels.
     /// Include the startup plan in any final image cache key.
     pub fn new_with_store_startup_layout(
         engine: &Engine,

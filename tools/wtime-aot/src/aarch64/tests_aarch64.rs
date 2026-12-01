@@ -6509,6 +6509,362 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
 }
 
 #[test]
+fn aarch64_store_startup_split_relocates_jump_tables_and_gc_return_pcs() {
+    use crate::x64::gc_rt::{GC_OFF_ALLOC_LIMIT, GC_OFF_ALLOC_PTR};
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_u32, section, wasm_module,
+    };
+    use crate::x64::{
+        NativeStartupFunction, NativeStartupPlan, OFF_STORE_CANON_MAP, OFF_STORE_PTR,
+        STORE_OFF_GC_COLLECT_FN,
+    };
+
+    let mut body = vec![
+        1, 1, 0x63, 0, // a local of type (ref null 0)
+        0x20, 0, 0xfb, 0, 0, 0x21, 1, // save struct.new 0 of the key
+        0x20, 0, 0x41, 63, 0x46, 0x04, 0x40, 0x00, 0x0b, // trap for key == 63
+        0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x20, 0, 0x0e, 2, 0, 1,
+        2, // br_table [0, 1] default=2
+    ];
+    for marker in [10, 20, 30] {
+        body.extend_from_slice(&[
+            0x0b, 0x41, marker, 0xfb, 0, 0, 0xfb, 2, 0,
+            0, // struct.get 0 0 from a fresh struct.new 0
+            0x20, 1, 0xfb, 2, 0, 0, // read the original struct across the allocation
+            0x6a, 0x0f, // return their sum
+        ]);
+    }
+    body.push(0x0b);
+    let mut switch = Vec::new();
+    leb_u32(&mut switch, body.len() as u32);
+    switch.extend_from_slice(&body);
+    let wasm = wasm_module(&[
+        section(1, &[2, 0x5f, 1, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]),
+        func_sec(&[1, 1, 1]),
+        export_sec(&[("run", 0, 0), ("other", 0, 1), ("again", 0, 2)]),
+        code_sec(&[switch.clone(), enc_body(&[], &[0x20, 0]), switch]),
+    ]);
+    let opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: false,
+        jobs: 2,
+        ..Default::default()
+    };
+    let order = [1, 2, 0];
+    let compile = |startup| {
+        super::compile_wasm_to_aarch64_so_with_startup_layout(&wasm, &opts, &order, startup)
+    };
+    let (base_elf, base) = compile(None).unwrap();
+    let target_at = |elf: &[u8], table: usize, index: usize| {
+        let at = table + 4 * index;
+        let delta = i32::from_le_bytes(elf[at..at + 4].try_into().unwrap());
+        table.wrapping_add_signed(delta as isize)
+    };
+    let dispatch_block = |elf: &[u8], blocks: &[std::ops::Range<usize>]| {
+        blocks
+            .iter()
+            .position(|range| {
+                elf[range.clone()].as_chunks::<4>().0.iter().any(|word| {
+                    // ldrsw x24, [x17, wN, uxtw #2]
+                    u32::from_le_bytes(*word) & 0xffe0_ffff == 0xb8a0_5a38
+                })
+            })
+            .unwrap()
+    };
+    let selections: Vec<_> = [0, 2]
+        .into_iter()
+        .map(|di| {
+            let function = &base.functions[di];
+            let table = function.local_rodata.as_ref().unwrap();
+            assert_eq!(table.len(), 8);
+            let first_arm = target_at(&base_elf, table.start, 0);
+            let hot_arm = function
+                .blocks
+                .iter()
+                .position(|block| block.contains(&first_arm))
+                .unwrap();
+            let switch = dispatch_block(&base_elf, &function.blocks);
+            assert!(switch != 0 && switch != hot_arm && hot_arm != 0);
+            let mut hot_blocks = vec![0, hot_arm as u32];
+            if di == 0 {
+                hot_blocks.push(switch as u32);
+            }
+            hot_blocks.sort_unstable();
+            NativeStartupFunction {
+                defined_ordinal: di as u32,
+                block_count: function.blocks.len() as u32,
+                hot_blocks,
+            }
+        })
+        .collect();
+    let sha = crate::sha256::digest(&wasm);
+    let wrong_wasm = NativeStartupPlan::new([0; 32], selections.clone(), false).unwrap();
+    assert!(
+        compile(Some(&wrong_wasm))
+            .unwrap_err()
+            .to_string()
+            .contains("different Wasm")
+    );
+    let wrong_definition = NativeStartupPlan::new(
+        sha,
+        vec![NativeStartupFunction {
+            defined_ordinal: 3,
+            ..selections[0].clone()
+        }],
+        false,
+    )
+    .unwrap();
+    assert!(
+        compile(Some(&wrong_definition))
+            .unwrap_err()
+            .to_string()
+            .contains("missing definition")
+    );
+    let wrong_count = NativeStartupPlan::new(
+        sha,
+        vec![NativeStartupFunction {
+            block_count: selections[0].block_count + 1,
+            ..selections[0].clone()
+        }],
+        false,
+    )
+    .unwrap();
+    assert!(
+        compile(Some(&wrong_count))
+            .unwrap_err()
+            .to_string()
+            .contains("block count mismatch")
+    );
+
+    let plan = NativeStartupPlan::new(sha, selections.clone(), true).unwrap();
+    let (elf, map) = compile(Some(&plan)).unwrap();
+    let text = elf_section_range(&elf, b".text");
+    let rodata = elf_section_range(&elf, b".rodata");
+    let dynsym = elf_section_range(&elf, b".dynsym");
+    let symbol_value = dynsym.start + 24 + 8;
+    let descriptor = u64::from_le_bytes(elf[symbol_value..symbol_value + 8].try_into().unwrap());
+    assert_eq!(
+        &elf[map.store_metadata.clone()],
+        &base_elf[base.store_metadata]
+    );
+    assert_eq!(map.store_metadata.end, rodata.end);
+    let img = A64CompiledImage {
+        text_vaddr: text.start as u64,
+        rodata_vaddr: rodata.start as u64,
+        text: elf[text.clone()].to_vec(),
+        rodata: elf[rodata.clone()].to_vec(),
+        elf,
+        export_vaddrs: vec![("wt_store_get_desc".into(), descriptor)],
+        entry_vaddr: None,
+        inc_reused_funcs: 0,
+    };
+    let (_, _, code_start, code_end, sp_header, _) =
+        verify_store_elf_and_desc("aarch64_store_startup_split", &img);
+
+    let mut vm = A64Vm::new(&img);
+    let desc = vm.alloc_seg(96);
+    vm.x[0] = desc;
+    vm.run_until_ret(descriptor, 100).unwrap();
+    assert_eq!(
+        vm.read_u64(desc + 48).unwrap() as usize,
+        map.store_metadata.start
+    );
+    assert_eq!(
+        vm.read_u64(desc + 56).unwrap() as usize,
+        map.store_metadata.len()
+    );
+    let defs = vm.read_u64(desc + 72).unwrap();
+    let entries: [usize; 3] = std::array::from_fn(|di| {
+        let rel = vm.read_u32(defs + (di * 4) as u64).unwrap() as i32;
+        defs.wrapping_add_signed(i64::from(rel)) as usize
+    });
+    let count = vm.read_u32(sp_header).unwrap() as usize;
+    let sp_entries = sp_header + u64::from(vm.read_u32(sp_header + 8).unwrap());
+    let safepoints: Vec<_> = (0..count)
+        .map(|i| {
+            let at = sp_entries + (i * 16) as u64;
+            let pc = code_start + u64::from(vm.read_u32(at).unwrap());
+            let slots = vm.read_u32(at + 12).unwrap();
+            assert_eq!(vm.read_u32(pc - 4).unwrap() & 0xfc00_0000, 0x9400_0000);
+            (pc as usize, slots)
+        })
+        .collect();
+    assert_eq!(safepoints.len(), 8);
+    assert!(safepoints.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    let fragments = [
+        &map.functions[2].entry,
+        &map.functions[0].entry,
+        &map.functions[1].entry,
+        map.functions[2].cold.as_ref().unwrap(),
+        map.functions[0].cold.as_ref().unwrap(),
+    ];
+    assert!(map.functions[1].cold.is_none());
+    assert_eq!(fragments[0].start, code_start as usize);
+    assert_eq!(fragments[4].end, code_end as usize);
+    assert_eq!(fragments[4].end, text.end);
+    for pair in fragments.windows(2) {
+        let padding = &img.elf[pair[0].end..pair[1].start];
+        let (words, tail) = padding.as_chunks::<4>();
+        assert!(words.len() < 4 && tail.is_empty());
+        assert!(
+            words
+                .iter()
+                .all(|word| *word == 0xd503_201fu32.to_le_bytes())
+        );
+    }
+    for (di, function) in map.functions.iter().enumerate() {
+        assert_eq!(function.defined_ordinal as usize, di);
+        assert_eq!(function.entry.start, entries[di]);
+    }
+    for selection in &selections {
+        let function = &map.functions[selection.defined_ordinal as usize];
+        let cold = function.cold.as_ref().unwrap();
+        assert_eq!(function.blocks.len(), selection.block_count as usize);
+        let mut last_end = [function.entry.start, cold.start];
+        for (i, range) in function.blocks.iter().enumerate() {
+            let hot = selection.hot_blocks.contains(&(i as u32));
+            let fragment = if hot { &function.entry } else { cold };
+            assert!(fragment.start <= range.start && range.end <= fragment.end);
+            assert!(last_end[usize::from(!hot)] <= range.start);
+            last_end[usize::from(!hot)] = range.end;
+        }
+        let table = function.local_rodata.as_ref().unwrap();
+        assert!(rodata.start <= table.start && table.end <= map.store_metadata.start);
+        assert_eq!(table.len(), 8);
+        let switch = function.blocks[dispatch_block(&img.elf, &function.blocks)].start;
+        if selection.defined_ordinal == 0 {
+            assert!(function.entry.contains(&switch));
+        } else {
+            assert!(cold.contains(&switch));
+        }
+        let hot_target = target_at(&img.elf, table.start, 0);
+        assert!(function.entry.contains(&hot_target));
+        assert!(
+            function
+                .blocks
+                .iter()
+                .any(|block| block.start == hot_target && !block.is_empty())
+        );
+        assert!(cold.contains(&target_at(&img.elf, table.start, 1)));
+        for fragment in [&function.entry, cold] {
+            let points: Vec<_> = safepoints
+                .iter()
+                .filter(|(pc, _)| fragment.contains(&(pc - 4)))
+                .collect();
+            assert_eq!(points.len(), 2);
+            assert!(points.iter().any(|&&(_, slots)| slots > 0));
+        }
+    }
+
+    let engine = Engine::new(Config {
+        features: x64_validate_features(),
+        limits: x64_validate_limits(),
+    })
+    .unwrap();
+    let mut store = Store::new(&engine);
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &engine.compile(&wasm).unwrap())
+        .unwrap();
+    let ctx = vm.alloc_seg(4096);
+    let store_state = vm.alloc_seg(4096);
+    let heap = vm.alloc_seg(4096);
+    let canon_map = vm.alloc_seg(16);
+    let collect = vm.alloc_seg(4);
+    let limit = store_state + GC_OFF_ALLOC_LIMIT as u64;
+    let alloc = store_state + GC_OFF_ALLOC_PTR as u64;
+    for (addr, value) in [
+        (ctx + OFF_STORE_CANON_MAP as u64, canon_map),
+        (ctx + OFF_STORE_PTR as u64, store_state),
+        (alloc, heap),
+        (limit, heap),
+        (store_state + STORE_OFF_GC_COLLECT_FN as u64, collect),
+    ] {
+        vm.write_bytes(addr, &value.to_le_bytes()).unwrap();
+    }
+    vm.x[28] = ctx;
+    let mut observed = std::collections::BTreeSet::new();
+    for (di, name) in [(0, "run"), (2, "again")] {
+        let External::Func(func) = inst.export(&store, name).unwrap() else {
+            panic!("expected function")
+        };
+        for key in [0, 1, 2, -1, 63] {
+            let outcome = store.invoke(func, &[Value::I32(key)]);
+            vm.x[0] = key as u32 as u64;
+            vm.x[30] = RET_SENTINEL;
+            vm.pc = entries[di] as u64;
+            let mut collects = 0;
+            for _ in 0..2000 {
+                if vm.pc == RET_SENTINEL {
+                    break;
+                }
+                if vm.pc == collect {
+                    // The native helper passes the actual guest return PC in
+                    // the stack slot at X2. Force the slow path on every allocation.
+                    let guest_pc = vm.read_u64(vm.x[2]).unwrap() as usize;
+                    assert!(
+                        safepoints
+                            .binary_search_by_key(&guest_pc, |&(pc, _)| pc)
+                            .is_ok()
+                    );
+                    observed.insert(guest_pc);
+                    let next_limit = vm.read_u64(alloc).unwrap() + vm.x[1];
+                    vm.write_bytes(limit, &next_limit.to_le_bytes()).unwrap();
+                    vm.x[0] = 0;
+                    vm.pc = vm.x[30];
+                    collects += 1;
+                } else {
+                    vm.step().unwrap();
+                }
+            }
+            assert_eq!(vm.pc, RET_SENTINEL);
+            if key == 63 {
+                assert!(outcome.is_err());
+                assert_eq!(collects, 1);
+                assert_eq!(vm.x[16], u64::from(crate::x64::TRAP_UNREACHABLE));
+            } else {
+                let RunOutcome::Returned(values) = outcome.unwrap() else {
+                    panic!("expected interpreter return");
+                };
+                assert_eq!(collects, 2);
+                assert_eq!(vm.x[16], 0);
+                assert_eq!(values, [Value::I32(vm.x[0] as i32)]);
+            }
+        }
+    }
+    assert_eq!(observed.len(), safepoints.len());
+}
+
+#[test]
+fn aarch64_startup_fragment_transfer_reaches_beyond_direct_branch_range() {
+    use super::asm::A64Asm;
+    use super::lower::SGP3;
+
+    let near = 0x0200_4124;
+    let far = 0x1c00_ff28;
+    for (pc, target) in [(near, far), (far, near)] {
+        let mut asm = A64Asm::new();
+        asm.nop();
+        asm.nop();
+        asm.br(SGP3);
+        super::patch_fragment_branch(&mut asm.code, pc, target);
+        let img = A64CompiledImage {
+            elf: Vec::new(),
+            rodata_vaddr: 0,
+            text_vaddr: pc,
+            rodata: Vec::new(),
+            text: asm.code,
+            export_vaddrs: Vec::new(),
+            entry_vaddr: None,
+            inc_reused_funcs: 0,
+        };
+        let mut vm = A64Vm::new(&img);
+        vm.segs
+            .push((target, 4, 0xd65f_03c0u32.to_le_bytes().to_vec())); // ret
+        assert_eq!(vm.run_until_ret(pc, 8).unwrap(), 4);
+    }
+}
+
+#[test]
 fn aarch64_store_cdylib_gc_structs_arrays_casts_safepoints() {
     use crate::x64::tests_unit::{export_sec, func_sec, leb_u32, section, wasm_module};
 

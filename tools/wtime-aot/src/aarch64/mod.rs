@@ -21,7 +21,6 @@ pub mod store_rt;
 #[cfg(test)]
 mod tests_aarch64;
 
-use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -33,7 +32,10 @@ use inc_cache::{
     A64IncCacheData, CachedA64Fn, compute_a64_abi_hash, load_a64_inc_cache, save_a64_inc_cache,
     try_build_cached_a64_fn,
 };
-use lower::{lower_ir_to_aarch64_with_block_ranges, lower_ir_to_aarch64_with_budget};
+use lower::{
+    Fragment, FragmentOffset, SGP3, StartupCode, lower_ir_to_aarch64_with_budget,
+    lower_ir_to_aarch64_with_startup,
+};
 use regalloc::{A64AllocConfig, A64AllocResult, allocate_with_config};
 use runtime::{
     emit_a64_blot_import_trampoline, emit_a64_exports, emit_a64_helper_host_call,
@@ -186,7 +188,9 @@ pub fn compile_wasm_to_aarch64_so_with_layout(
 }
 
 /// Compiles an AArch64 Store image and captures exact ELF file ranges for startup profiling.
-/// Pass `None` for `startup` to capture the normal layout.
+/// A plan places selected entry fragments before unselected definitions and
+/// appends the cold fragments to the end of guest code. An absent plan
+/// captures the normal layout.
 pub fn compile_wasm_to_aarch64_so_with_startup_layout(
     wasm: &[u8],
     opts: &A64CompileOptions,
@@ -198,14 +202,52 @@ pub fn compile_wasm_to_aarch64_so_with_startup_layout(
             "startup layout requires StoreCdylib".into(),
         ));
     }
-    if startup.is_some() {
-        return Err(X64CompileError::Failed(
-            "aarch64: native startup block placement is unsupported".into(),
-        ));
+    if let Some(plan) = startup {
+        plan.check_input(wasm).map_err(X64CompileError::Failed)?;
     }
     let mut ranges = NativeStartupLayout::default();
-    let output = compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, Some(&mut ranges))?;
+    let output =
+        compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, Some((startup, &mut ranges)))?;
     Ok((output.elf, ranges))
+}
+
+type StartupBuild<'a> = (Option<&'a NativeStartupPlan>, &'a mut NativeStartupLayout);
+
+#[derive(Default)]
+struct ColdPlacement {
+    text: usize,
+    rodata: u32,
+    first_safepoint: usize,
+}
+
+fn fragment_offset(offset: FragmentOffset, entry: usize, cold: usize) -> usize {
+    offset.offset
+        + match offset.fragment {
+            Fragment::Entry => entry,
+            Fragment::Cold => cold,
+        }
+}
+
+/// Relax a reserved cross-fragment transfer to a direct B where possible.
+/// The ADRP + ADD + BR form covers the full permitted .text size.
+fn patch_fragment_branch(branch: &mut [u8], pc: u64, target: u64) {
+    let displacement = (target as i64 - pc as i64) >> 2;
+    let (first, second) = if (-(1 << 25)..(1 << 25)).contains(&displacement) {
+        branch[8..12].copy_from_slice(&0xd503_201fu32.to_le_bytes());
+        (
+            0x1400_0000 | (displacement as u32 & 0x03ff_ffff),
+            0xd503_201f,
+        )
+    } else {
+        let pages = ((target >> 12) as i64 - (pc >> 12) as i64) as u32;
+        let reg = u32::from(SGP3.id());
+        (
+            0x9000_0000 | ((pages & 3) << 29) | (((pages >> 2) & 0x7_ffff) << 5) | reg,
+            0x9100_0000 | (((target as u32) & 0xfff) << 10) | (reg << 5) | reg,
+        )
+    };
+    branch[..4].copy_from_slice(&first.to_le_bytes());
+    branch[4..8].copy_from_slice(&second.to_le_bytes());
 }
 
 struct A64BuildOutput {
@@ -750,7 +792,7 @@ fn compile_wasm_to_aarch64_detailed(
     wasm: &[u8],
     opts: &A64CompileOptions,
     defined_order: &[u32],
-    startup_map: Option<&mut NativeStartupLayout>,
+    startup: Option<StartupBuild<'_>>,
 ) -> Result<A64BuildOutput, X64CompileError> {
     if wasm.len() > MAX_WASM_BYTES_X64 {
         return Err(X64CompileError::AdmissionRejected(format!(
@@ -1291,6 +1333,11 @@ fn compile_wasm_to_aarch64_detailed(
 
     // 2. Try incremental compilation against `a64-inc`, falling back cleanly to full parallel cold compile.
     let n_defs = validated.decoded().code.len();
+    let plan = startup.as_ref().and_then(|(plan, _)| *plan);
+    if let Some(plan) = plan {
+        plan.check_definitions(n_defs)
+            .map_err(X64CompileError::Failed)?;
+    }
     let mut placed = vec![false; n_defs];
     for &ordinal in defined_order {
         let Some(slot) = placed.get_mut(ordinal as usize) else {
@@ -1411,7 +1458,7 @@ fn compile_wasm_to_aarch64_detailed(
         pending_cache_save = Some((cache_dir.to_path_buf(), updated_cache, vidx_opt));
     }
 
-    let startup_blocks: Option<Vec<OnceLock<Vec<Range<usize>>>>> = startup_map
+    let startup_code: Option<Vec<OnceLock<StartupCode>>> = startup
         .as_ref()
         .map(|_| (0..n_defs).map(|_| OnceLock::new()).collect());
     let mut fn_asms: Vec<A64Asm> = if let Some(asms) = fn_asms_opt {
@@ -1642,21 +1689,16 @@ fn compile_wasm_to_aarch64_detailed(
             n_imports,
         };
         let lower_function = |ir: &IrFunc, alloc: &A64AllocResult| {
-            let block_slot = startup_blocks
+            let di = ir.func_index - n_imports;
+            let mut receipt = StartupCode::default();
+            let build = startup_code
                 .as_ref()
-                .map(|slots| &slots[ir.func_index - n_imports]);
-            let mut blocks = Vec::new();
-            let asm = lower_ir_to_aarch64_with_block_ranges(
-                ir,
-                alloc,
-                &layout,
-                &module,
-                Some(&budget),
-                block_slot.map(|_| &mut blocks),
-            )
-            .map_err(X64CompileError::AdmissionRejected)?;
-            if let Some(slot) = block_slot {
-                slot.set(blocks).expect("definition lowered twice");
+                .map(|_| (plan.and_then(|plan| plan.function(di)), &mut receipt));
+            let asm =
+                lower_ir_to_aarch64_with_startup(ir, alloc, &layout, &module, Some(&budget), build)
+                    .map_err(X64CompileError::AdmissionRejected)?;
+            if let Some(slots) = &startup_code {
+                assert!(slots[di].set(receipt).is_ok(), "definition lowered twice");
             }
             Ok(asm)
         };
@@ -1847,12 +1889,32 @@ fn compile_wasm_to_aarch64_detailed(
         compiled_asms
     };
 
+    let mut startup_code: Vec<_> = startup_code
+        .into_iter()
+        .flatten()
+        .map(|code| code.into_inner().expect("definition missing startup code"))
+        .collect();
+    let mut cold_placement: Vec<_> = (0..startup_code.len())
+        .map(|_| ColdPlacement::default())
+        .collect();
+
     // 3. Emit helpers, import/host/export trampolines, and target entry points (`StoreCdylib`, `BlotCdylib`, `_start`).
-    let store_ro_info = if opts.target == X64Target::StoreCdylib {
+    let mut store_ro_info = if opts.target == X64Target::StoreCdylib {
         Some(
             x64_store_rt::build_store_rodata(&mut rodata, &module, &layout, n_defs)
                 .map_err(X64CompileError::Failed)?,
         )
+    } else {
+        None
+    };
+
+    let late_metadata = if plan.is_some_and(|plan| plan.metadata_adjacent) {
+        let meta = store_ro_info.as_ref().expect("Store startup layout");
+        debug_assert_eq!(
+            rodata.len() - meta.meta_ro_off as usize,
+            meta.meta_len as usize
+        );
+        Some(rodata.split_off(meta.meta_ro_off as usize))
     } else {
         None
     };
@@ -1975,7 +2037,7 @@ fn compile_wasm_to_aarch64_detailed(
         }
     }
 
-    let (export_asms, standalone_asm) = match opts.target {
+    let (mut export_asms, standalone_asm) = match opts.target {
         X64Target::BlotCdylib => (
             emit_a64_exports(&module, &layout, &tables).map_err(X64CompileError::Failed)?,
             None,
@@ -1987,18 +2049,7 @@ fn compile_wasm_to_aarch64_detailed(
                     .map_err(X64CompileError::Failed)?,
             ),
         ),
-        X64Target::StoreCdylib => (
-            vec![(
-                x64_store_rt::STORE_EXPORT_NAMES[0],
-                store_rt::emit_a64_store_get_desc(
-                    &module,
-                    &layout,
-                    store_ro_info.as_ref().unwrap(),
-                )
-                .map_err(X64CompileError::Failed)?,
-            )],
-            None,
-        ),
+        X64Target::StoreCdylib => (Vec::new(), None),
     };
 
     // 4. Append all per-function / import / helper / export / store-trampoline local `.rodata`
@@ -2063,6 +2114,18 @@ fn compile_wasm_to_aarch64_detailed(
         if !local.is_empty() {
             fn_lro[di] = append_rodata(&mut rodata, 16, local).map_err(X64CompileError::Failed)?;
         }
+        if let Some(cold) = startup_code.get_mut(di).and_then(|code| code.cold.as_mut()) {
+            let placement = &mut cold_placement[di];
+            if !cold.asm.local_rodata.is_empty() {
+                placement.rodata = append_rodata(&mut rodata, 16, &cold.asm.local_rodata)
+                    .map_err(X64CompileError::Failed)?;
+            }
+            // Reserve the GC table once for both fragments. Keep the ordinal
+            // of the first cold return PC so linking can rebase exactly those entries.
+            let points = &mut fn_asms[di].safepoints;
+            placement.first_safepoint = points.len();
+            points.append(&mut cold.asm.safepoints);
+        }
     }
     let gc_safepoint_ro_off: Option<u32> = if module.uses_gc {
         let sp_bytes = store_rt::planned_a64_safepoint_table_bytes(&fn_asms)
@@ -2073,6 +2136,19 @@ fn compile_wasm_to_aarch64_detailed(
     } else {
         None
     };
+
+    if let Some(meta) = &mut store_ro_info {
+        if let Some(bytes) = late_metadata {
+            meta.meta_ro_off =
+                append_rodata(&mut rodata, 8, &bytes).map_err(X64CompileError::Failed)?;
+        }
+        // Emit the Store descriptor once the metadata offset is final.
+        let descriptor = store_rt::emit_a64_store_get_desc(&module, &layout, meta)
+            .map_err(X64CompileError::Failed)?;
+        debug_assert!(descriptor.local_rodata.is_empty());
+        export_asms.push((x64_store_rt::STORE_EXPORT_NAMES[0], descriptor));
+        export_lro.push(0);
+    }
 
     // 5. Plan ELF layout (`rodata_vaddr`, `text_vaddr`).
     enum PlannedElf {
@@ -2154,7 +2230,7 @@ fn compile_wasm_to_aarch64_detailed(
         store_export_tramp_offs.push(off);
         text.extend_from_slice(&a.code);
     }
-    let a64_text_order = if !defined_order.is_empty() {
+    let mut a64_text_order = if !defined_order.is_empty() {
         data_order
     } else if let Some(p) = opts.pgo_use.as_ref() {
         p.text_layout_order()
@@ -2166,8 +2242,11 @@ fn compile_wasm_to_aarch64_detailed(
     } else {
         data_order
     };
+    if let Some(plan) = plan {
+        a64_text_order.sort_by_key(|&di| plan.function(di).is_none());
+    }
     let mut defs_start_off = text.len();
-    for (pos, di) in a64_text_order.into_iter().enumerate() {
+    for (pos, &di) in a64_text_order.iter().enumerate() {
         pad_text(&mut text);
         let off = text.len();
         if pos == 0 {
@@ -2176,8 +2255,19 @@ fn compile_wasm_to_aarch64_detailed(
         func_offs[n_imports + di] = off;
         text.extend_from_slice(&fn_asms[di].code);
     }
-    if n_defs == 0 {
-        defs_start_off = text.len();
+    for &di in &a64_text_order {
+        if let Some(cold) = startup_code.get(di).and_then(|code| code.cold.as_ref()) {
+            pad_text(&mut text);
+            let placement = &mut cold_placement[di];
+            placement.text = text.len();
+            text.extend_from_slice(&cold.asm.code);
+            let advance = placement.text - func_offs[n_imports + di];
+            for sp in &mut fn_asms[di].safepoints[placement.first_safepoint..] {
+                sp.code_off = u32::try_from(advance + sp.code_off as usize).map_err(|_| {
+                    X64CompileError::Failed("aarch64: cold safepoint offset overflow".into())
+                })?;
+            }
+        }
     }
     if text.len() > MAX_TOTAL_CODE_BYTES {
         return Err(X64CompileError::AdmissionRejected(
@@ -2194,6 +2284,28 @@ fn compile_wasm_to_aarch64_detailed(
                 .map_err(X64CompileError::Failed)?;
             let start = fn_lro[di] as usize;
             rodata[start..start + a.local_rodata.len()].copy_from_slice(&a.local_rodata);
+        }
+    }
+    for (di, code) in startup_code.iter().enumerate() {
+        if let Some(cold) = &code.cold {
+            let placement = &cold_placement[di];
+            for (table, targets) in &cold.jump_tables {
+                let table_off =
+                    fragment_offset(*table, fn_lro[di] as usize, placement.rodata as usize);
+                let table_va = rodata_vaddr as i64 + table_off as i64;
+                for (i, &target) in targets.iter().enumerate() {
+                    let target_off =
+                        fragment_offset(target, func_offs[n_imports + di], placement.text);
+                    let displacement = text_vaddr as i64 + target_off as i64 - table_va;
+                    let rel = i32::try_from(displacement).map_err(|_| {
+                        X64CompileError::Failed(
+                            "aarch64: jump table target exceeds i32 range".into(),
+                        )
+                    })?;
+                    let at = table_off + i * 4;
+                    rodata[at..at + 4].copy_from_slice(&rel.to_le_bytes());
+                }
+            }
         }
     }
     if let Some(sp_off) = gc_safepoint_ro_off {
@@ -2357,29 +2469,69 @@ fn compile_wasm_to_aarch64_detailed(
         .map_err(X64CompileError::Failed)?;
     }
 
-    if let Some((map, startup_blocks)) = startup_map.zip(startup_blocks) {
+    for (di, code) in startup_code.iter().enumerate() {
+        if let Some(cold) = &code.cold {
+            let placement = &cold_placement[di];
+            let entry = func_offs[n_imports + di];
+            for &(from, to) in &cold.branches {
+                let from = fragment_offset(from, entry, placement.text);
+                let to = fragment_offset(to, entry, placement.text);
+                patch_fragment_branch(
+                    &mut text[from..from + 12],
+                    text_vaddr + from as u64,
+                    text_vaddr + to as u64,
+                );
+            }
+            patch_a64_relocs(
+                &mut text,
+                text_vaddr,
+                placement.text,
+                &cold.asm.relocs,
+                |t| resolve_reloc(t, placement.rodata),
+            )
+            .map_err(X64CompileError::Failed)?;
+        }
+    }
+
+    if let Some((_, map)) = startup {
         let meta = store_ro_info.as_ref().expect("Store startup layout");
         // The shared image maps .rodata and .text at their ELF file offsets.
         let metadata_start = rodata_vaddr as usize + meta.meta_ro_off as usize;
         map.store_metadata = metadata_start..metadata_start + meta.meta_len as usize;
         map.functions = fn_asms
             .iter()
-            .zip(startup_blocks)
+            .zip(startup_code)
             .enumerate()
-            .map(|(di, (asm, blocks))| {
+            .map(|(di, (asm, code))| {
                 let entry = text_vaddr as usize + func_offs[n_imports + di];
+                let placement = &cold_placement[di];
+                let cold_start = text_vaddr as usize + placement.text;
                 let local = rodata_vaddr as usize + fn_lro[di] as usize;
+                let mut local_rodata =
+                    (!asm.local_rodata.is_empty()).then_some(local..local + asm.local_rodata.len());
+                let cold = code.cold.map(|cold| {
+                    if !cold.asm.local_rodata.is_empty() {
+                        let local = rodata_vaddr as usize + placement.rodata as usize;
+                        let start = local_rodata.as_ref().map_or(local, |r| r.start);
+                        local_rodata = Some(start..local + cold.asm.local_rodata.len());
+                    }
+                    cold_start..cold_start + cold.asm.code.len()
+                });
                 NativeStartupFunctionRange {
                     defined_ordinal: di as u32,
                     entry: entry..entry + asm.code.len(),
-                    cold: None,
-                    local_rodata: (!asm.local_rodata.is_empty())
-                        .then_some(local..local + asm.local_rodata.len()),
-                    blocks: blocks
-                        .into_inner()
-                        .expect("definition missing block ranges")
+                    cold,
+                    local_rodata,
+                    blocks: code
+                        .blocks
                         .into_iter()
-                        .map(|range| entry + range.start..entry + range.end)
+                        .map(|(fragment, range)| {
+                            let base = match fragment {
+                                Fragment::Entry => entry,
+                                Fragment::Cold => cold_start,
+                            };
+                            base + range.start..base + range.end
+                        })
                         .collect(),
                 }
             })

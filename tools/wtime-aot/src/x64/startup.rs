@@ -15,7 +15,7 @@ pub struct NativeStartupFunction {
 pub struct NativeStartupPlan {
     wasm_sha256: [u8; 32],
     functions: Vec<NativeStartupFunction>,
-    pub(super) metadata_adjacent: bool,
+    pub(crate) metadata_adjacent: bool,
 }
 
 impl NativeStartupPlan {
@@ -52,14 +52,14 @@ impl NativeStartupPlan {
         })
     }
 
-    pub(super) fn check_input(&self, wasm: &[u8]) -> Result<(), String> {
+    pub(crate) fn check_input(&self, wasm: &[u8]) -> Result<(), String> {
         if crate::sha256::digest(wasm) != self.wasm_sha256 {
             return Err("startup layout profile identifies a different Wasm module".into());
         }
         Ok(())
     }
 
-    pub(super) fn check_definitions(&self, count: usize) -> Result<(), String> {
+    pub(crate) fn check_definitions(&self, count: usize) -> Result<(), String> {
         if self
             .functions
             .last()
@@ -70,7 +70,7 @@ impl NativeStartupPlan {
         Ok(())
     }
 
-    pub(super) fn function(&self, id: usize) -> Option<&NativeStartupFunction> {
+    pub(crate) fn function(&self, id: usize) -> Option<&NativeStartupFunction> {
         self.functions
             .binary_search_by_key(&id, |f| f.defined_ordinal as usize)
             .ok()
@@ -99,7 +99,7 @@ pub struct NativeStartupFunctionRange {
 }
 
 impl NativeStartupFunction {
-    pub(super) fn order(&self, original: &[u32]) -> Result<(Vec<u32>, usize), String> {
+    pub(crate) fn order(&self, original: &[u32]) -> Result<(Vec<u32>, usize), String> {
         if original.len() != self.block_count as usize {
             return Err(format!(
                 "startup layout block count mismatch for definition {}",
