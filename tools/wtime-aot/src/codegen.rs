@@ -2029,9 +2029,21 @@ pub(crate) struct Module {
     pub(crate) fixed64: Option<u64>,
     /// Extra memory indices (`>= 1`) exported as statically read-only host view memories (`squid:host_ro*`).
     pub(crate) host_ro_mems: Vec<u32>,
+    /// Per-defined-function cold hint mask from the optional `"squid:cold"` v1 custom section.
+    pub(crate) squid_cold_funcs: Vec<bool>,
 }
 
 impl Module {
+    #[inline]
+    pub(crate) fn is_squid_cold(&self, f: usize) -> bool {
+        f >= self.imports.len()
+            && self
+                .squid_cold_funcs
+                .get(f - self.imports.len())
+                .copied()
+                .unwrap_or(false)
+    }
+
     pub(crate) fn new(m: &DecodedModule, flat64_req: bool, target: Target) -> Res<Module> {
         let module_types = m.types.clone();
         let mut types = Vec::new();
@@ -2731,6 +2743,8 @@ impl Module {
                 .collect();
         }
 
+        let squid_cold_funcs = crate::x64::module::parse_squid_cold_funcs(m, n_imports);
+
         Ok(Module {
             target,
             module_types,
@@ -2783,6 +2797,7 @@ impl Module {
             fixed32,
             fixed64,
             host_ro_mems,
+            squid_cold_funcs,
         })
     }
 

@@ -2076,10 +2076,16 @@ fn compile_wasm_to_aarch64_detailed(
         store_export_tramp_offs.push(off);
         text.extend_from_slice(&a.code);
     }
-    let a64_text_order: Vec<usize> = opts
-        .pgo_use
-        .as_ref()
-        .map_or_else(|| (0..n_defs).collect(), |p| p.text_layout_order());
+    let a64_text_order: Vec<usize> = if let Some(p) = opts.pgo_use.as_ref() {
+        p.text_layout_order()
+    } else if !module.squid_cold_funcs.is_empty() {
+        (0..n_defs)
+            .filter(|&bi| !module.is_squid_cold(bi))
+            .chain((0..n_defs).filter(|&bi| module.is_squid_cold(bi)))
+            .collect()
+    } else {
+        (0..n_defs).collect()
+    };
     let mut defs_start_off = text.len();
     for (pos, di) in a64_text_order.into_iter().enumerate() {
         pad_text(&mut text);

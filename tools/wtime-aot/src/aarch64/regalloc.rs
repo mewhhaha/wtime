@@ -1333,7 +1333,11 @@ pub fn allocate_with_config(
         val_clob_fp[vi] = cfp;
         let ty = ir.val_tys[vi];
         let len = u64::from((e - s).max(1));
-        let score = (u64::from(val_weight[vi].max(1)) << 16) / len;
+        let depth_tier = u64::from(max_use_loop_depth[vi].min(7));
+        let dampened_len = len.isqrt().saturating_add(16);
+        let density = ((u64::from(val_weight[vi].max(1)) << 12) / dampened_len)
+            .clamp(2, (1u64 << 52) - 1);
+        let score = (depth_tier << 52) | density;
         let remat = val_remat[vi];
         let def_ld = if def_block[vi] != u32::MAX {
             loop_depth[def_block[vi] as usize]

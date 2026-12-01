@@ -6593,3 +6593,99 @@ fn aarch64_wave_b_mul_wide_and_widen_reduce_neon_parity() {
     ];
     assert_aarch64_image_matches_oracle("aarch64 wave b", &wasm, &calls, 16, &img);
 }
+
+#[test]
+fn aarch64_byte_mask32_neon_parity_and_squid_cold_tail() {
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_u32, section, type_sec, wasm_module,
+    };
+    let push_simd = |out: &mut Vec<u8>, op: u32| {
+        out.push(0xfd);
+        leb_u32(out, op);
+    };
+    let push_v128_load = |out: &mut Vec<u8>, off: u32| {
+        out.push(0xfd);
+        out.push(0x00);
+        out.push(0x00);
+        leb_u32(out, off);
+    };
+    // f0 (marked cold): x + 99
+    let f0 = [0x20, 0, 0x41, 0xe3, 0x00, 0x6a];
+    // f1 (hot 2-stream Avx2ByteMask32 lowered to NEON):
+    //   param p: i32 -> scans [p..p+32] == b'A' min_u [p+3..p+35] == b'Z'
+    let mut f1 = Vec::new();
+    f1.extend_from_slice(&[0x41, b'A']);
+    push_simd(&mut f1, 0x0f);
+    f1.extend_from_slice(&[0x21, 1]);
+    f1.extend_from_slice(&[0x41, b'Z']);
+    push_simd(&mut f1, 0x0f);
+    f1.extend_from_slice(&[0x21, 2]);
+    // lo
+    f1.extend_from_slice(&[0x20, 0]);
+    push_v128_load(&mut f1, 0);
+    f1.extend_from_slice(&[0x20, 1]);
+    push_simd(&mut f1, 0x23);
+    f1.extend_from_slice(&[0x20, 0]);
+    push_v128_load(&mut f1, 3);
+    f1.extend_from_slice(&[0x20, 2]);
+    push_simd(&mut f1, 0x23);
+    push_simd(&mut f1, 0x77);
+    push_simd(&mut f1, 0x64);
+    // hi
+    f1.extend_from_slice(&[0x20, 0]);
+    push_v128_load(&mut f1, 16);
+    f1.extend_from_slice(&[0x20, 1]);
+    push_simd(&mut f1, 0x23);
+    f1.extend_from_slice(&[0x20, 0]);
+    push_v128_load(&mut f1, 19);
+    f1.extend_from_slice(&[0x20, 2]);
+    push_simd(&mut f1, 0x23);
+    push_simd(&mut f1, 0x77);
+    push_simd(&mut f1, 0x64);
+    f1.extend_from_slice(&[0x41, 16, 0x74, 0x72]);
+
+    let mut mem_init = vec![b'x'; 80];
+    for &i in &[0usize, 5, 15, 16, 22, 31, 33] {
+        mem_init[i] = b'A';
+    }
+    for &i in &[3usize, 8, 18, 19, 25, 34, 36] {
+        mem_init[i] = b'Z';
+    }
+    let mut data_payload = vec![1, 0, 0x41, 0, 0x0b];
+    leb_u32(&mut data_payload, mem_init.len() as u32);
+    data_payload.extend_from_slice(&mem_init);
+    let mut cold_payload = Vec::new();
+    let cname = b"squid:cold";
+    leb_u32(&mut cold_payload, cname.len() as u32);
+    cold_payload.extend_from_slice(cname);
+    cold_payload.extend_from_slice(&[1, 1, 0]); // v1, 1 func: f0
+
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0]),
+        section(5, &[1, 1, 1, 2]),
+        export_sec(&[("cold_fn", 0, 0), ("scan2", 0, 1), ("memory", 2, 0)]),
+        code_sec(&[enc_body(&[], &f0), enc_body(&[(2, 0x7b)], &f1)]),
+        section(11, &data_payload),
+        section(0, &cold_payload),
+    ]);
+
+    let img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            optimize: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_disasm_aarch64("aarch64_bytemask32_cold", &img.elf);
+    let calls = [
+        ("cold_fn", Value::I32(10)),
+        ("scan2", Value::I32(0)),
+        ("scan2", Value::I32(1)),
+        ("scan2", Value::I32(2)),
+        ("scan2", Value::I32(65501)), // exact boundary: 65501 + 3 + 32 == 65536
+        ("scan2", Value::I32(65502)), // OOB trap: 65502 + 3 + 32 == 65537
+    ];
+    assert_aarch64_image_matches_oracle("aarch64 bytemask32 + cold", &wasm, &calls, 16, &img);
+}

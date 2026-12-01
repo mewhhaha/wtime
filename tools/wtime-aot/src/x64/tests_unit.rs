@@ -820,6 +820,7 @@ fn ctx_layout_enforces_16_mib_cap() {
         exported_tags: Vec::new(),
         raw_type_groups: Vec::new(),
         start: None,
+        squid_cold_funcs: Vec::new(),
         target: super::module::X64Target::BlotCdylib,
         standalone_start: None,
         standalone_goose_reserve: None,
@@ -987,6 +988,7 @@ fn verifiers_catch_invalid_ir_and_alloc() {
         exported_tags: Vec::new(),
         raw_type_groups: Vec::new(),
         start: None,
+        squid_cold_funcs: Vec::new(),
         target: super::module::X64Target::BlotCdylib,
         standalone_start: None,
         standalone_goose_reserve: None,
@@ -11680,4 +11682,592 @@ fn x64_store_memoryless_transitive_import_call_preserves_r13_r14() {
         pure_cfg.allow_r13 && pure_cfg.allow_r14,
         "pure local caller in memoryless Store module should still borrow R13 and R14"
     );
+}
+
+#[test]
+fn squid_cold_section_blocks_inlining_orders_text_and_annotates_c() {
+    let custom_sec = |name: &str, data: &[u8]| -> Vec<u8> {
+        let mut p = Vec::new();
+        leb_u32(&mut p, name.len() as u32);
+        p.extend_from_slice(name.as_bytes());
+        p.extend_from_slice(data);
+        section(0, &p)
+    };
+    let build_mod = |extra: Option<Vec<u8>>| -> Vec<u8> {
+        let ty_body = vec![1u8, 0x60, 1, 0x7f, 1, 0x7f]; // (i32) -> i32
+        // f0 (cold helper): x + 111
+        let f0 = [0x20, 0, 0x41, 0xef, 0x00, 0x6a];
+        // f1 (hot caller): call f0(x) + call f2(x)
+        let f1 = [0x20, 0, 0x10, 0, 0x20, 0, 0x10, 2, 0x6a];
+        // f2 (hot helper): x + 7
+        let f2 = [0x20, 0, 0x41, 7, 0x6a];
+        let mut code = vec![3u8];
+        code.extend_from_slice(&enc_body(&[], &f0));
+        code.extend_from_slice(&enc_body(&[], &f1));
+        code.extend_from_slice(&enc_body(&[], &f2));
+        let mut secs = vec![
+            section(1, &ty_body),
+            func_sec(&[0, 0, 0]),
+            export_sec(&[("hot", 0, 1)]),
+            section(10, &code),
+        ];
+        if let Some(c) = extra {
+            secs.push(c);
+        }
+        wasm_module(&secs)
+    };
+
+    // 1. Valid "squid:cold" v1 marking f0 cold.
+    let wasm_cold = build_mod(Some(custom_sec("squid:cold", &[1, 1, 0])));
+    let val =
+        wtime_validate::validate(&wasm_cold, &x64_validate_features(), &x64_validate_limits())
+            .unwrap();
+    let dec = val.decoded();
+    let module = admit_x64_module(dec).unwrap();
+    assert_eq!(module.squid_cold_funcs, vec![true, false, false]);
+
+    let mut irs: Vec<Option<IrFunc>> = (0..dec.code.len())
+        .map(|bi| Some(lower_wasm_to_ir(dec, &module, bi).unwrap()))
+        .collect();
+    let in_cycle = vec![false; 3];
+    let topo = vec![0, 2, 1];
+    let call_counts = vec![1u32, 0, 1];
+    let _ = super::opt::inline_small_helpers_subset_parallel_with_pre_and_pgo(
+        &mut irs,
+        &in_cycle,
+        &topo,
+        &call_counts,
+        &module,
+        0,
+        super::opt::InlineMode::ColdNoCache,
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let hot_ir = irs[1].as_ref().unwrap();
+    let calls_f0 = hot_ir.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i.op, Op::Call { func: 0, .. }))
+    });
+    let calls_f2 = hot_ir.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i.op, Op::Call { func: 2, .. }))
+    });
+    assert!(calls_f0, "squid:cold callee f0 must NOT be inlined into hot caller");
+    assert!(!calls_f2, "non-cold tiny helper f2 SHOULD be inlined into hot caller");
+
+    // 2. Compiled x64 `.so` differs from unannotated build (cold tail + kept call) and matches
+    //    incremental cache bit-for-bit.
+    let wasm_plain = build_mod(None);
+    let so_plain = compile_wasm_to_x64_so(&wasm_plain, &X64CompileOptions::default()).unwrap();
+    let so_cold = compile_wasm_to_x64_so(&wasm_cold, &X64CompileOptions::default()).unwrap();
+    assert_ne!(
+        so_plain, so_cold,
+        "squid:cold metadata must affect x64 inlining and .text placement"
+    );
+
+    // 3. C backend: cold f0 must NOT become an inline helper and MUST carry WT_COLD.
+    let root = crate::build::create_fresh_test_root("wtime-aot-squid-cold-c");
+    crate::cgen::generate_c(&wasm_cold, &root.0, crate::cgen::COpt::O2).unwrap();
+    let mut all_c = String::new();
+    for ent in std::fs::read_dir(&root.0).unwrap() {
+        let p = ent.unwrap().path();
+        if p.extension().is_some_and(|e| e == "c" || e == "h") {
+            all_c.push_str(&std::fs::read_to_string(&p).unwrap());
+        }
+    }
+    assert!(
+        all_c.contains("WT_COLD ") && all_c.contains("f0("),
+        "C backend must annotate squid:cold function f0 with WT_COLD"
+    );
+    assert!(
+        !all_c.contains("f0_inl("),
+        "C backend must NOT emit squid:cold function f0 as static inline helper"
+    );
+
+    // 4. Unknown version or truncated squid:cold section is safely ignored.
+    for bad in [vec![2, 1, 0], vec![1, 5, 0], vec![]] {
+        let wasm_bad = build_mod(Some(custom_sec("squid:cold", &bad)));
+        let v =
+            wtime_validate::validate(&wasm_bad, &x64_validate_features(), &x64_validate_limits())
+                .unwrap();
+        let m = admit_x64_module(v.decoded()).unwrap();
+        assert!(
+            m.squid_cold_funcs.is_empty(),
+            "malformed/unknown squid:cold payload {bad:?} must be ignored"
+        );
+    }
+}
+
+#[test]
+fn regalloc_loop_depth_tier_and_isqrt_protects_loop_accumulators() {
+    use super::regalloc::{AllocConfig, Loc, allocate_with_config};
+    // Build a function with 6 loop-carried depth-1 accumulators spanning a long (~140-inst)
+    // loop body, plus a depth-0 preamble with 12 overlapping short 2-inst temporaries that
+    // cross into the loop header or compete for GP registers. Depth-1 multi-use accumulators
+    // MUST stay in GP registers (zero spills) rather than getting evicted by short temps!
+    let mut body: Vec<u8> = Vec::new();
+    // Params: l0..l5 = 6 loop accumulators + l6 = count. Locals: l7..l18 = 12 temps.
+    // Long loop (l6 iterations):
+    //   for each iter: do 16 short temp ops mixing l7..l18, and update all 6 accumulators.
+    body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block; loop
+    body.extend_from_slice(&[0x20, 6, 0x45, 0x0d, 1]); // if count == 0 br 1
+    // 40-inst chain of short 1-use temps inside the loop to inflate loop span (~120 ticks)
+    for k in 0..20u8 {
+        let a = k % 6;
+        let b = (k + 1) % 6;
+        body.extend_from_slice(&[0x20, a, 0x20, b, 0x73, 0x41, (k + 3) & 63, 0x6a, 0x21, 7]);
+        body.extend_from_slice(&[0x20, 7, 0x20, (k + 2) % 6, 0x6a, 0x21, a]);
+    }
+    // count -= 1; br 0
+    body.extend_from_slice(&[0x20, 6, 0x41, 1, 0x6b, 0x21, 6, 0x0c, 0, 0x0b, 0x0b]);
+    // Sum all 6 accumulators and return.
+    body.extend_from_slice(&[
+        0x20, 0, 0x20, 1, 0x6a, 0x20, 2, 0x6a, 0x20, 3, 0x6a, 0x20, 4, 0x6a, 0x20, 5, 0x6a,
+    ]);
+
+    let ty_body = vec![1u8, 0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
+    let mut code = vec![1u8];
+    code.extend_from_slice(&enc_body(&[(12, 0x7f)], &body));
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        func_sec(&[0]),
+        export_sec(&[("run", 0, 0)]),
+        section(10, &code),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let mut ir = lower_wasm_to_ir(val.decoded(), &module, 0).unwrap();
+    let effects =
+        super::opt::compute_module_effects(std::slice::from_ref(&ir), &module, None).unwrap();
+    super::opt::optimize_func_stage2(&mut ir, &module, &effects, None).unwrap();
+    verify_ir(&ir, &module).unwrap();
+
+    let cfg = AllocConfig {
+        allow_r12: true,
+        allow_r13: true,
+        allow_r14: true,
+        has_bmi2: true,
+        allow_xmm16_31: false,
+        is_store: false,
+        n_imports: 0,
+        coalesce_joins: false,
+    };
+    let alloc = allocate_with_config(&ir, cfg, None).unwrap();
+    let loop_bb = ir
+        .blocks
+        .iter()
+        .find(|b| b.is_loop_header)
+        .expect("expected natural loop header");
+    assert!(
+        loop_bb.params.len() >= 6,
+        "expected >= 6 loop-carried params, got {}",
+        loop_bb.params.len()
+    );
+    let spilled_params = loop_bb
+        .params
+        .iter()
+        .filter(|&&p| matches!(alloc.locs[p.0 as usize], Loc::Spill(_)))
+        .count();
+    assert_eq!(
+        spilled_params, 0,
+        "loop-depth-tiered isqrt regalloc must keep all {} loop-carried params in GP registers",
+        loop_bb.params.len()
+    );
+}
+
+#[test]
+fn avx2_byte_mask32_fusion_disasm_vzeroupper_and_native_parity() {
+    // Helper to encode a SIMD prefix opcode `0xfd <uleb>`
+    let push_simd = |out: &mut Vec<u8>, op: u32| {
+        out.push(0xfd);
+        leb_u32(out, op);
+    };
+    // Helper: v128.load align=0 offset=off mem=mem_idx
+    let push_v128_load = |out: &mut Vec<u8>, mem: u32, off: u32| {
+        out.push(0xfd);
+        out.push(0x00);
+        if mem == 0 {
+            out.push(0x00);
+        } else {
+            out.push(0x40);
+            leb_u32(out, mem);
+        }
+        leb_u32(out, off);
+    };
+    // Build a 1-stream 32B scan body using immediate memarg offset +16:
+    // (param base: i32, needle: i32) -> i32
+    let mut b_scan1 = Vec::new();
+    // l2 = i8x16.splat(needle)
+    b_scan1.extend_from_slice(&[0x20, 1]);
+    push_simd(&mut b_scan1, 0x0f);
+    b_scan1.extend_from_slice(&[0x21, 2]);
+    // lo = i8x16.bitmask(i8x16.eq(v128.load(base, 0), l2))
+    b_scan1.extend_from_slice(&[0x20, 0]);
+    push_v128_load(&mut b_scan1, 0, 0);
+    b_scan1.extend_from_slice(&[0x20, 2]);
+    push_simd(&mut b_scan1, 0x23);
+    push_simd(&mut b_scan1, 0x64);
+    // hi = i8x16.bitmask(i8x16.eq(v128.load(base, 16), l2)) << 16
+    b_scan1.extend_from_slice(&[0x20, 0]);
+    push_v128_load(&mut b_scan1, 0, 16);
+    b_scan1.extend_from_slice(&[0x20, 2]);
+    push_simd(&mut b_scan1, 0x23);
+    push_simd(&mut b_scan1, 0x64);
+    b_scan1.extend_from_slice(&[0x41, 16, 0x74, 0x72]); // shl 16; i32.or
+
+    // Build a 2-stream 32B scan body matching exact `ripgrep/scan.sq` address form:
+    // (param ptr: i32, at: i32, off: i32, c0: i32, c1: i32) -> i32
+    let build_scan2 = |comb_op: u32, use_add16_form: bool| -> Vec<u8> {
+        let mut b = Vec::new();
+        // l5 = splat(c0), l6 = splat(c1)
+        b.extend_from_slice(&[0x20, 3]);
+        push_simd(&mut b, 0x0f);
+        b.extend_from_slice(&[0x21, 5]);
+        b.extend_from_slice(&[0x20, 4]);
+        push_simd(&mut b, 0x0f);
+        b.extend_from_slice(&[0x21, 6]);
+        // Low 16B:
+        // a_lo = v128.load(ptr + at, 0)
+        b.extend_from_slice(&[0x20, 0, 0x20, 1, 0x6a]);
+        push_v128_load(&mut b, 0, 0);
+        b.extend_from_slice(&[0x20, 5]);
+        push_simd(&mut b, 0x23);
+        // b_lo = v128.load(ptr + (at + off), 0)
+        b.extend_from_slice(&[0x20, 0, 0x20, 1, 0x20, 2, 0x6a, 0x6a]);
+        push_v128_load(&mut b, 0, 0);
+        b.extend_from_slice(&[0x20, 6]);
+        push_simd(&mut b, 0x23);
+        push_simd(&mut b, comb_op);
+        push_simd(&mut b, 0x64);
+        // High 16B:
+        if use_add16_form {
+            // a_hi = v128.load(ptr + (at + 16), 0)
+            b.extend_from_slice(&[0x20, 0, 0x20, 1, 0x41, 16, 0x6a, 0x6a]);
+            push_v128_load(&mut b, 0, 0);
+        } else {
+            b.extend_from_slice(&[0x20, 0, 0x20, 1, 0x6a]);
+            push_v128_load(&mut b, 0, 16);
+        }
+        b.extend_from_slice(&[0x20, 5]);
+        push_simd(&mut b, 0x23);
+        if use_add16_form {
+            // b_hi = v128.load(ptr + ((at + off) + 16), 0)
+            b.extend_from_slice(&[0x20, 0, 0x20, 1, 0x20, 2, 0x6a, 0x41, 16, 0x6a, 0x6a]);
+            push_v128_load(&mut b, 0, 0);
+        } else {
+            b.extend_from_slice(&[0x20, 0, 0x20, 1, 0x20, 2, 0x6a, 0x6a]);
+            push_v128_load(&mut b, 0, 16);
+        }
+        b.extend_from_slice(&[0x20, 6]);
+        push_simd(&mut b, 0x23);
+        push_simd(&mut b, comb_op);
+        push_simd(&mut b, 0x64);
+        b.extend_from_slice(&[0x41, 16, 0x74, 0x72]); // (hi << 16) | lo
+        b
+    };
+
+    // f0: scan1_off, f1: scan2_minu (add16), f2: scan2_and, f3: scan2_or, f4: scan2_xor, f5: scan2_maxu
+    // f6: dispatch(case_id: i32) -> i32 for oracle/native parity testing!
+    let b_minu = build_scan2(0x77, true);
+    let b_and = build_scan2(0x4e, true);
+    let b_or = build_scan2(0x50, false);
+    let b_xor = build_scan2(0x51, false);
+    let b_maxu = build_scan2(0x79, true);
+
+    // Dispatcher `run(case_id: i32) -> i32` calling f0..f5 on deterministic active-data bytes.
+    // Active data at offset 0..80:
+    //   byte[i] = b'a' if i in {0, 7, 15, 16, 23, 31, 32, 33} else b'x'
+    //   offset 40..80 has overlapping pattern for stream B.
+    let mut mem_init = vec![b'x'; 96];
+    for &i in &[0usize, 5, 15, 16, 22, 31, 32, 35, 45, 50, 62] {
+        mem_init[i] = b'A';
+    }
+    for &i in &[3usize, 8, 18, 19, 25, 34, 38, 48, 65] {
+        mem_init[i] = b'Z';
+    }
+    let mut b_run = Vec::new();
+    let cases: &[(u32, &[i32])] = &[
+        (0, &[0, b'A' as i32]),            // 0: 1-stream aligned, hits bits 0,5,15,16,22,31
+        (0, &[3, b'A' as i32]),            // 1: 1-stream unaligned (+3), hits across 16B boundary
+        (0, &[0, b'Q' as i32]),            // 2: 1-stream zero matches
+        (1, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 3: 2-stream min_u (ripgrep pattern!)
+        (1, &[2, 1, 3, b'A' as i32, b'Z' as i32]), // 4: 2-stream min_u unaligned
+        (2, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 5: 2-stream and
+        (3, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 6: 2-stream or
+        (4, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 7: 2-stream xor
+        (5, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 8: 2-stream max_u
+        (0, &[65505, b'A' as i32]),        // 9: OOB trap (65505 + 32 == 65537 > 65536)
+        (0, &[65504, b'A' as i32]),        // 10: exact last valid 32B window (65504..65536)
+    ];
+    for (ci, &(fidx, args)) in cases.iter().enumerate() {
+        b_run.extend_from_slice(&[0x20, 0, 0x41]);
+        leb_i32(&mut b_run, ci as i32);
+        b_run.extend_from_slice(&[0x46, 0x04, 0x40]); // i32.eq; if
+        for &a in args {
+            b_run.push(0x41);
+            leb_i32(&mut b_run, a);
+        }
+        b_run.push(0x10);
+        leb_u32(&mut b_run, fidx);
+        b_run.extend_from_slice(&[0x0f, 0x0b]); // return; end
+    }
+    b_run.extend_from_slice(&[0x41, 0]);
+
+    let ty_body = vec![
+        3u8,
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f,                         // type 0: (i32, i32) -> i32
+        0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,       // type 1: (5×i32) -> i32
+        0x60, 1, 0x7f, 1, 0x7f,                               // type 2: (i32) -> i32
+    ];
+    let mut code = vec![7u8];
+    code.extend_from_slice(&enc_body(&[(1, 0x7b)], &b_scan1));
+    code.extend_from_slice(&enc_body(&[(2, 0x7b)], &b_minu));
+    code.extend_from_slice(&enc_body(&[(2, 0x7b)], &b_and));
+    code.extend_from_slice(&enc_body(&[(2, 0x7b)], &b_or));
+    code.extend_from_slice(&enc_body(&[(2, 0x7b)], &b_xor));
+    code.extend_from_slice(&enc_body(&[(2, 0x7b)], &b_maxu));
+    code.extend_from_slice(&enc_body(&[], &b_run));
+    let mut data_payload = vec![1u8, 0, 0x41, 0, 0x0b];
+    leb_u32(&mut data_payload, mem_init.len() as u32);
+    data_payload.extend_from_slice(&mem_init);
+    // Memory with explicit max=2 (< 65536 so add16 wrap-free proof applies!)
+    let mem_sec = section(5, &[1, 1, 1, 2]);
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        func_sec(&[0, 1, 1, 1, 1, 1, 2]),
+        mem_sec,
+        export_sec(&[
+            ("scan1", 0, 0),
+            ("scan2_minu", 0, 1),
+            ("scan2_and", 0, 2),
+            ("scan2_or", 0, 3),
+            ("scan2_xor", 0, 4),
+            ("scan2_maxu", 0, 5),
+            ("run", 0, 6),
+        ]),
+        section(10, &code),
+        section(11, &data_payload),
+    ]);
+
+    // 1. Verify Stage 2 emits `Op::Avx2ByteMask32` on ALL 6 scan functions!
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let dec = val.decoded();
+    let module = admit_x64_module(dec).unwrap();
+    let irs_raw: Vec<IrFunc> = (0..6)
+        .map(|bi| lower_wasm_to_ir(dec, &module, bi).unwrap())
+        .collect();
+    let effects = super::opt::compute_module_effects(&irs_raw, &module, None).unwrap();
+    for (bi, raw) in irs_raw.iter().enumerate() {
+        let mut ir = raw.clone();
+        super::opt::optimize_func_stage2(&mut ir, &module, &effects, None).unwrap();
+        verify_ir(&ir, &module).unwrap();
+        assert!(
+            ir.blocks.iter().any(|bb| bb
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, Op::Avx2ByteMask32 { .. }))),
+            "expected func {bi} to emit Op::Avx2ByteMask32"
+        );
+    }
+
+    // 2. Wrap-guard negative test: memory with max=65536 (no explicit max) must NOT fuse
+    //    `addr + 16` (wrap risk at 0xffff_fff0), while immediate memarg `offset=16` STILL fuses!
+    let wasm_4gib = wasm_module(&[
+        section(1, &ty_body),
+        func_sec(&[0, 1]),
+        section(5, &[1, 0, 1]), // min=1, no max -> eff_max = 65536
+        export_sec(&[("scan1", 0, 0), ("scan2_minu", 0, 1)]),
+        section(
+            10,
+            &{
+                let mut c = vec![2u8];
+                c.extend_from_slice(&enc_body(&[(1, 0x7b)], &b_scan1));
+                c.extend_from_slice(&enc_body(&[(2, 0x7b)], &b_minu));
+                c
+            },
+        ),
+    ]);
+    let val4 =
+        wtime_validate::validate(&wasm_4gib, &x64_validate_features(), &x64_validate_limits())
+            .unwrap();
+    let mod4 = admit_x64_module(val4.decoded()).unwrap();
+    let ir4: Vec<IrFunc> = (0..2)
+        .map(|bi| lower_wasm_to_ir(val4.decoded(), &mod4, bi).unwrap())
+        .collect();
+    let eff4 = super::opt::compute_module_effects(&ir4, &mod4, None).unwrap();
+    let mut ir4_0 = ir4[0].clone();
+    super::opt::optimize_func_stage2(&mut ir4_0, &mod4, &eff4, None).unwrap();
+    assert!(
+        ir4_0.blocks.iter().any(|bb| bb
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, Op::Avx2ByteMask32 { .. }))),
+        "memarg offset+16 must still fuse when max_pages == 65536"
+    );
+    let mut ir4_1 = ir4[1].clone();
+    super::opt::optimize_func_stage2(&mut ir4_1, &mod4, &eff4, None).unwrap();
+    assert!(
+        !ir4_1.blocks.iter().any(|bb| bb
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, Op::Avx2ByteMask32 { .. }))),
+        "wrapping addr+16 must NOT fuse when max_pages == 65536"
+    );
+
+    // 3. Compile x64-v2 (SSE2 fallback) and x64-v3 (AVX2) and inspect AVX2 disassembly!
+    let isa_v2 = TargetIsa::default();
+    let isa_v3 = TargetIsa {
+        has_abm_bmi1: true,
+        has_bmi2: true,
+        has_avx2: true,
+        has_avx512: false,
+    };
+    let so_v2 = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            verify: true,
+            isa: isa_v2,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let so_v3 = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            verify: true,
+            isa: isa_v3,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Verify `objdump` decodes valid AVX2 instructions including `vinserti128`, `vpcmpeqb`,
+    // `vpminub`, `vpmovmskb`, and `vzeroupper`!
+    let root = crate::build::create_fresh_test_root("wtime-aot-avx2-bytemask32");
+    let v3_path = root.0.join("v3.so");
+    std::fs::write(&v3_path, &so_v3).unwrap();
+    if let Ok(od) = std::process::Command::new("objdump")
+        .args(["-d", v3_path.to_str().unwrap()])
+        .output()
+        && od.status.success()
+    {
+        let dis = String::from_utf8_lossy(&od.stdout);
+        for mnem in [
+            "vinserti128",
+            "vpcmpeqb",
+            "vpminub",
+            "vpand",
+            "vpor",
+            "vpxor",
+            "vpmaxub",
+            "vpmovmskb",
+            "vzeroupper",
+        ] {
+            assert!(
+                dis.contains(mnem),
+                "expected AVX2 disassembly to contain `{mnem}`"
+            );
+        }
+    }
+
+    // 4. Verify live native execution parity against `wtime-runtime` on BOTH x64-v2 & x64-v3!
+    let cfg = wtime_runtime::Config {
+        features: x64_validate_features(),
+        limits: x64_validate_limits(),
+    };
+    let engine = wtime_runtime::Engine::new(cfg).unwrap();
+    let rt_mod = engine.compile(&wasm).unwrap();
+    let mut store = wtime_runtime::Store::new(&engine);
+    let linker = wtime_runtime::Linker::new(&engine);
+    let inst = linker.instantiate(&mut store, &rt_mod).unwrap();
+    let wtime_runtime::External::Func(run_fn) = inst.export(&store, "run").unwrap() else {
+        panic!("export `run` is not a func");
+    };
+    let mut expected: Vec<Result<u32, u8>> = Vec::with_capacity(cases.len());
+    for ci in 0..cases.len() {
+        match store.invoke(run_fn, &[wtime_runtime::Value::I32(ci as i32)]) {
+            Ok(wtime_runtime::RunOutcome::Returned(vals)) => match vals[0] {
+                wtime_runtime::Value::I32(x) => expected.push(Ok(x as u32)),
+                other => panic!("unexpected return: {other:?}"),
+            },
+            Err(e) if e.trap_code == Some(wtime_types::TrapCode::MemoryOutOfBounds) => {
+                expected.push(Err(2));
+            }
+            other => panic!("unexpected oracle outcome on case {ci}: {other:?}"),
+        }
+    }
+    assert_eq!(expected[9], Err(2), "case 9 must trap OOB");
+    assert!(
+        expected[0].unwrap() != 0 && expected[3].unwrap() != 0,
+        "cases 0 and 3 must produce non-zero 32-bit match masks"
+    );
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = super::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let mut script = String::new();
+        for ci in 0..cases.len() {
+            script.push_str(&format!("call run {ci:x}\n"));
+        }
+        for (name, bytes, req_avx2) in [("v2.so", &so_v2, false), ("v3.so", &so_v3, true)] {
+            if req_avx2 && !std::arch::is_x86_feature_detected!("avx2") {
+                continue;
+            }
+            let so_path = root.0.join(name);
+            std::fs::write(&so_path, bytes).unwrap();
+            let mut child = Command::new(driver)
+                .arg(&so_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "{name} oracle driver failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = std::str::from_utf8(&out.stdout).unwrap();
+            let mut lines = stdout.lines();
+            assert_eq!(lines.next(), Some("NEW_OK"), "{name}: {stdout}");
+            for (ci, &exp) in expected.iter().enumerate() {
+                let line = lines.next().expect("missing CALL line");
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                assert_eq!(parts[0], "CALL", "{name} case {ci}: {line}");
+                let rc: i32 = parts[1].parse().unwrap();
+                let res = u64::from_str_radix(parts[2], 16).unwrap();
+                let trap: u8 = parts[3].parse().unwrap();
+                match exp {
+                    Ok(v) => assert_eq!(
+                        (rc, trap, res),
+                        (0, 0, u64::from(v)),
+                        "{name} case {ci} mismatch"
+                    ),
+                    Err(tr) => {
+                        assert_ne!(rc, 0, "{name} case {ci} should trap");
+                        assert_eq!(trap, tr, "{name} case {ci} trap mismatch");
+                    }
+                }
+            }
+        }
+    }
 }

@@ -1644,6 +1644,53 @@ fn verify_inst_types(
             }
             expect_no_res(ir, bi, res, "F64x4BinMem")?;
         }
+        Op::Avx2ByteMask32 {
+            combine,
+            mem_a,
+            addr_a,
+            off_a,
+            vec_a,
+            mem_b,
+            addr_b,
+            off_b,
+            vec_b,
+            ..
+        } => {
+            let mem_ty = |m: u32| -> Result<Ty, String> {
+                if m == 0 {
+                    Ok(addr_ty)
+                } else {
+                    let Some(em) = module.extra_memories.get((m - 1) as usize) else {
+                        return Err(format!(
+                            "verify_ir fn {} bb{bi}: Avx2ByteMask32 extra memory {m} out of range",
+                            ir.func_index
+                        ));
+                    };
+                    Ok(if em.memory64 { Ty::I64 } else { Ty::I32 })
+                }
+            };
+            if u64::from(off_a) > u64::from(u32::MAX) - 32 {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: Avx2ByteMask32 off_a {off_a} out of range",
+                    ir.func_index
+                ));
+            }
+            let aty_a = mem_ty(mem_a)?;
+            expect_ty(ir, bi, addr_a, aty_a, "Avx2ByteMask32.addr_a")?;
+            expect_ty(ir, bi, vec_a, Ty::V128, "Avx2ByteMask32.vec_a")?;
+            if combine != super::ir::ByteMaskCombine::None {
+                if u64::from(off_b) > u64::from(u32::MAX) - 32 {
+                    return Err(format!(
+                        "verify_ir fn {} bb{bi}: Avx2ByteMask32 off_b {off_b} out of range",
+                        ir.func_index
+                    ));
+                }
+                let aty_b = mem_ty(mem_b)?;
+                expect_ty(ir, bi, addr_b, aty_b, "Avx2ByteMask32.addr_b")?;
+                expect_ty(ir, bi, vec_b, Ty::V128, "Avx2ByteMask32.vec_b")?;
+            }
+            expect_res(ir, bi, res, Ty::I32, "Avx2ByteMask32")?;
+        }
         Op::SlpWideChain { desc_idx, args } => {
             let Some(desc) = ir.wide_chains.get(desc_idx as usize) else {
                 return Err(format!(

@@ -3862,6 +3862,18 @@ impl Asm {
         self.modrm_reg(reg_gp.lo(), rm.lo());
     }
 
+    /// Emits a 3-byte VEX 256-bit (`L=1`) instruction with `reg = Gp`, `rm = Ymm` (e.g. `vpmovmskb r32, ymm`).
+    fn vex3_gp_ymm(&mut self, map: u8, pp: u8, w: bool, reg_gp: Gp, rm: Xmm, op: u8) {
+        assert!(rm.id() < 16, "VEX 256-bit gp_ymm cannot encode Xmm16..31");
+        let r_inv = u8::from(reg_gp.hi() == 0);
+        let b_inv = u8::from(rm.hi() == 0);
+        self.emit_u8(0xc4);
+        self.emit_u8((r_inv << 7) | (1 << 6) | (b_inv << 5) | (map & 0x1f));
+        self.emit_u8((u8::from(w) << 7) | (0x0f << 3) | (1 << 2) | (pp & 0x03));
+        self.emit_u8(op);
+        self.modrm_reg(reg_gp.lo(), rm.lo());
+    }
+
     /// Emits a 3-byte VEX 128-bit immediate shift (`VEX.128.66.0F.WIG op /reg_ext ib`).
     fn vex3_xmm_shift_imm(&mut self, op: u8, reg_ext: u8, dst: Xmm, src: Xmm, imm: u8) {
         assert!(
@@ -4838,6 +4850,27 @@ impl Asm {
     }
     pub fn vpor_yyy(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
         self.vex3_ymm_rr(1, 1, false, dst, Some(a), b, 0xeb);
+    }
+    /// `vinserti128 ymm, ymm, xmm, imm8` (`VEX.256.66.0F3A.W0 38 /r ib`).
+    pub fn vinserti128_yyx(&mut self, dst: Xmm, src_lo: Xmm, src_hi: Xmm, imm: u8) {
+        self.vex3_ymm_rr(3, 1, false, dst, Some(src_lo), src_hi, 0x38);
+        self.emit_u8(imm & 1);
+    }
+    /// `vpcmpeqb ymm, ymm, m256` (`VEX.256.66.0F.WIG 74 /r`).
+    pub fn vpcmpeqb_yym(&mut self, dst: Xmm, a: Xmm, mem: Mem) {
+        self.vex3_ymm_mem(1, 1, false, dst, Some(a), mem, 0x74);
+    }
+    /// `vpminub ymm, ymm, ymm` (`VEX.256.66.0F.WIG DA /r`).
+    pub fn vpminub_yyy(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
+        self.vex3_ymm_rr(1, 1, false, dst, Some(a), b, 0xda);
+    }
+    /// `vpmaxub ymm, ymm, ymm` (`VEX.256.66.0F.WIG DE /r`).
+    pub fn vpmaxub_yyy(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
+        self.vex3_ymm_rr(1, 1, false, dst, Some(a), b, 0xde);
+    }
+    /// `vpmovmskb r32, ymm` (`VEX.256.66.0F.WIG D7 /r`).
+    pub fn vpmovmskb_ymm(&mut self, dst: Gp, src: Xmm) {
+        self.vex3_gp_ymm(1, 1, false, dst, src, 0xd7);
     }
     pub fn vpsubq_yyy(&mut self, dst: Xmm, a: Xmm, b: Xmm) {
         self.vex3_ymm_rr(1, 1, false, dst, Some(a), b, 0xfb);

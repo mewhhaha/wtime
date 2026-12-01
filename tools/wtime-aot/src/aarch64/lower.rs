@@ -23,9 +23,9 @@ use crate::x64::gc_rt::{
     GC_OFF_TO_CAP,
 };
 use crate::x64::ir::{
-    AtomicRmwOp, AtomicWidth, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp, GcFieldLoadKind,
-    GcHeapTarget, IntBinOp, IrFunc, LoadKind, Op, SimdLaneKind, SimdSplatKind, StoreKind, Term,
-    TruncOp, Ty, Val, ValRange, VecElemKind, VecReduceKind,
+    AtomicRmwOp, AtomicWidth, ByteMaskCombine, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp,
+    GcFieldLoadKind, GcHeapTarget, IntBinOp, IrFunc, LoadKind, Op, SimdLaneKind, SimdSplatKind,
+    StoreKind, Term, TruncOp, Ty, Val, ValRange, VecElemKind, VecReduceKind,
 };
 use crate::x64::module::{
     GC_DISPLAY_LEN, GC_EXT_I31_TAG_HI, GC_HDR_KIND_ARRAY, GC_HDR_KIND_INTERNAL_EXTERN,
@@ -388,7 +388,8 @@ impl<'a> LowerA64<'a> {
                                 ..
                             }
                             | Op::SimdOuterLoop { .. }
-                            | Op::V128ToI32 { .. } => true,
+                            | Op::V128ToI32 { .. }
+                            | Op::Avx2ByteMask32 { .. } => true,
                             Op::ConstI64(c) => (c as u64) <= u32::MAX as u64,
                             Op::I64BinImm(IntBinOp::ShrU, _, imm) => (imm & 63) >= 32,
                             Op::I64BinImm(IntBinOp::And, _, imm) => imm >= 0,
@@ -6373,6 +6374,117 @@ impl<'a> LowerA64<'a> {
             }
             Op::SimdOuterLoop { desc_idx, args } => {
                 self.emit_simd_outer_loop(desc_idx, args, res.unwrap());
+            }
+            Op::Avx2ByteMask32 {
+                combine,
+                mem_a,
+                addr_a,
+                off_a,
+                checked_a,
+                vec_a,
+                mem_b,
+                addr_b,
+                off_b,
+                checked_b,
+                vec_b,
+            } => {
+                let r = res.unwrap();
+                let emit_stream_ptr = |this: &mut Self,
+                                       mem: u32,
+                                       addr: Val,
+                                       off64: u64,
+                                       access_bytes: u64,
+                                       checked: bool| {
+                    if mem == 0 {
+                        let ar = this.gp_read(addr, SGP1);
+                        let guard_ok = this.layout.use_guard_pages
+                            && !this.layout.memory64
+                            && off64 <= u32::MAX as u64 - access_bytes;
+                        let (eff_ar, eff_off) = if this.layout.spectre_mitigations
+                            || (!checked && !guard_ok)
+                        {
+                            this.emit_bounds_check_for_access(ar, off64, access_bytes)
+                        } else {
+                            (ar, off64)
+                        };
+                        if this.layout.memory64 || eff_off != off64 {
+                            if eff_ar != SGP2 {
+                                this.asm.mov_r(true, SGP2, eff_ar);
+                            }
+                        } else {
+                            this.asm.uxtw(SGP2, eff_ar);
+                        }
+                        this.asm.add_r(true, SGP2, MEM_BASE_REG, SGP2);
+                        if eff_off != 0 {
+                            this.asm.mov_imm64(SGP3, eff_off);
+                            this.asm.add_r(true, SGP2, SGP2, SGP3);
+                        }
+                    } else {
+                        this.emit_extra_mem_ptr(mem, addr, off64, access_bytes);
+                    }
+                };
+                for half_off in [0u64, 16u64] {
+                    let acc_bytes = if half_off == 0 { 32 } else { 16 };
+                    let chk_a = if half_off == 0 {
+                        checked_a
+                    } else {
+                        !self.layout.spectre_mitigations
+                    };
+                    emit_stream_ptr(
+                        self,
+                        mem_a,
+                        addr_a,
+                        u64::from(off_a) + half_off,
+                        acc_bytes,
+                        chk_a,
+                    );
+                    self.asm.ldr_q_uimm(SFP1, SGP2, 0);
+                    let va = self.fp_read(vec_a, SFP2);
+                    emit_a64_v128_bin(&mut self.asm, 0xfd23, SFP1, SFP1, va)?;
+                    if combine != ByteMaskCombine::None {
+                        self.asm
+                            .str_q_uimm(SFP1, CTX_REG, OFF_SCRATCH_V128 as u32);
+                        let chk_b = if half_off == 0 {
+                            checked_b
+                        } else {
+                            !self.layout.spectre_mitigations
+                        };
+                        emit_stream_ptr(
+                            self,
+                            mem_b,
+                            addr_b,
+                            u64::from(off_b) + half_off,
+                            acc_bytes,
+                            chk_b,
+                        );
+                        self.asm.ldr_q_uimm(SFP1, SGP2, 0);
+                        let vb = self.fp_read(vec_b, SFP2);
+                        emit_a64_v128_bin(&mut self.asm, 0xfd23, SFP1, SFP1, vb)?;
+                        self.asm
+                            .ldr_q_uimm(SFP2, CTX_REG, OFF_SCRATCH_V128 as u32);
+                        let comb_op = match combine {
+                            ByteMaskCombine::None => unreachable!(),
+                            ByteMaskCombine::And => 0xfd4e,
+                            ByteMaskCombine::Or => 0xfd50,
+                            ByteMaskCombine::Xor => 0xfd51,
+                            ByteMaskCombine::MinU => 0xfd77,
+                            ByteMaskCombine::MaxU => 0xfd79,
+                        };
+                        emit_a64_v128_bin(&mut self.asm, comb_op, SFP1, SFP2, SFP1)?;
+                    }
+                    emit_a64_v128_to_i32(&mut self.asm, 0xfd64, SGP1, SFP1)?;
+                    if half_off == 0 {
+                        self.asm
+                            .str_uimm(false, SGP1, CTX_REG, OFF_SCRATCH_TMP as u32);
+                    } else {
+                        self.asm.lsl_imm(false, SGP1, SGP1, 16);
+                        self.asm
+                            .ldr_uimm(false, SGP2, CTX_REG, OFF_SCRATCH_TMP as u32);
+                        let d = self.gp_write_reg(r);
+                        self.asm.orr_r(false, d, SGP2, SGP1);
+                        self.gp_commit(r, d);
+                    }
+                }
             }
             Op::SlpWideChain { desc_idx, args } => {
                 use crate::x64::ir::{WideStep, WideStepOp};

@@ -933,6 +933,27 @@ pub enum Op {
         desc_idx: u32,
         args: ValRange,
     },
+    /// Widened 32-byte (`2 × 16 B`) byte equality bitmask producing `i32`:
+    /// - `combine == ByteMaskCombine::None`:
+    ///   `bitmask(eq(mem_a[addr_a + off_a..+16], vec_a)) | (bitmask(eq(mem_a[addr_a + off_a + 16..+32], vec_a)) << 16)`
+    /// - `combine != ByteMaskCombine::None`:
+    ///   same with `combine(eq(stream_a, vec_a), eq(stream_b, vec_b))` per 16B half.
+    ///
+    /// Lowered to 256-bit AVX2 (`vinserti128` + `vpcmpeqb ymm, [mem]` + `vpmovmskb r32, ymm`)
+    /// when `isa.has_avx2`, or exact 2×128-bit SSE2 / NEON otherwise.
+    Avx2ByteMask32 {
+        combine: ByteMaskCombine,
+        mem_a: u32,
+        addr_a: Val,
+        off_a: u32,
+        checked_a: bool,
+        vec_a: Val,
+        mem_b: u32,
+        addr_b: Val,
+        off_b: u32,
+        checked_b: bool,
+        vec_b: Val,
+    },
     /// Bounds-checked-by-caller, non-overlapping (or exact-same-base) `f64` AXPY loop over
     /// `k in 0..count` (`count: I32` elements):
     /// `mem[dst + k*8] = mem[dst + k*8] (+/-) (mem[src + k*8] * scale)` (strictly bit-exact
@@ -1407,6 +1428,7 @@ impl Op {
             | Op::MemByteBlur3Div { .. }
             | Op::F64x4BinMem { .. }
             | Op::SlpWideChain { .. }
+            | Op::Avx2ByteMask32 { .. }
             | Op::SimdOuterLoop { .. }
             | Op::F64AxpyLoop { .. }
             | Op::VecElemLoop { .. }
@@ -1686,6 +1708,21 @@ impl Op {
                 f(dst);
                 f(lhs);
                 f(rhs);
+            }
+            Op::Avx2ByteMask32 {
+                combine,
+                addr_a,
+                vec_a,
+                addr_b,
+                vec_b,
+                ..
+            } => {
+                f(addr_a);
+                f(vec_a);
+                if combine != ByteMaskCombine::None {
+                    f(addr_b);
+                    f(vec_b);
+                }
             }
             Op::SlpWideChain { args, .. } | Op::SimdOuterLoop { args, .. } => {
                 for &v in &pool[args.start as usize..args.start as usize + args.len as usize] {
@@ -1981,6 +2018,17 @@ impl Block {
             preds: 0,
         }
     }
+}
+
+/// Bitwise/unsigned-byte combine applied between two `i8x16.eq` results inside `Op::Avx2ByteMask32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ByteMaskCombine {
+    None,
+    And,
+    Or,
+    Xor,
+    MinU,
+    MaxU,
 }
 
 /// Elementwise operation inside a widened 256-bit/512-bit `Op::SlpWideChain`.

@@ -17,9 +17,9 @@ use std::collections::HashMap;
 use super::asm::{Asm, Cond, Gp, Label, Mem, RelocTarget, Xmm};
 use super::gc_rt;
 use super::ir::{
-    AtomicRmwOp, AtomicWidth, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp, GcFieldLoadKind,
-    GcHeapTarget, IntBinOp, IrFunc, LoadKind, Op, StoreKind, Term, Ty, Val, ValRange, VecElemKind,
-    VecReduceKind,
+    AtomicRmwOp, AtomicWidth, ByteMaskCombine, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp,
+    GcFieldLoadKind, GcHeapTarget, IntBinOp, IrFunc, LoadKind, Op, StoreKind, Term, Ty, Val,
+    ValRange, VecElemKind, VecReduceKind,
 };
 use super::module::{
     CompileBudget, GC_DISPLAY_LEN, GC_EXT_I31_TAG_HI, GC_HDR_KIND_ARRAY,
@@ -803,6 +803,7 @@ impl<'a> Lower<'a> {
                             }
                             | Op::SimdOuterLoop { .. }
                             | Op::V128ToI32 { .. }
+                            | Op::Avx2ByteMask32 { .. }
                             | Op::ArrayLen(_)
                             | Op::I31GetS(_)
                             | Op::I31GetU(_)
@@ -8808,6 +8809,154 @@ impl<'a> Lower<'a> {
             Op::SimdOuterLoop { desc_idx, args } => {
                 self.emit_simd_outer_loop(desc_idx, args, res.unwrap());
             }
+            Op::Avx2ByteMask32 {
+                combine,
+                mem_a,
+                addr_a,
+                off_a,
+                checked_a,
+                vec_a,
+                mem_b,
+                addr_b,
+                off_b,
+                checked_b,
+                vec_b,
+            } => {
+                let r = res.unwrap();
+                let emit_stream_mem =
+                    |this: &mut Self, mem: u32, addr: Val, off64: u64, access_bytes: u64, checked: bool| -> Mem {
+                        if mem == 0 {
+                            let ar = this.gp_read(addr, SCRATCH_GP2);
+                            let guard_ok = this.layout.use_guard_pages
+                                && !this.layout.memory64
+                                && off64 <= u32::MAX as u64 - access_bytes;
+                            let (eff_ar, eff_off) = if this.layout.spectre_mitigations
+                                || (!checked && !guard_ok)
+                            {
+                                this.emit_bounds_check_for_access(ar, off64, access_bytes)
+                            } else {
+                                (ar, off64)
+                            };
+                            this.mem_addr(eff_ar, eff_off)
+                        } else {
+                            this.emit_extra_mem_ptr(mem, addr, off64, access_bytes);
+                            Mem::base(SCRATCH_GP1)
+                        }
+                    };
+                if self.isa.has_avx2 {
+                    let mem_op_a = emit_stream_mem(self, mem_a, addr_a, u64::from(off_a), 32, checked_a);
+                    let va = self.fp_read_low16(vec_a, SCRATCH_FP1);
+                    self.asm.vinserti128_yyx(SCRATCH_FP1, va, va, 1);
+                    self.asm.vpcmpeqb_yym(SCRATCH_FP1, SCRATCH_FP1, mem_op_a);
+                    if combine != ByteMaskCombine::None {
+                        let mem_op_b =
+                            emit_stream_mem(self, mem_b, addr_b, u64::from(off_b), 32, checked_b);
+                        let vb = self.fp_read_low16(vec_b, SCRATCH_FP2);
+                        self.asm.vinserti128_yyx(SCRATCH_FP2, vb, vb, 1);
+                        self.asm.vpcmpeqb_yym(SCRATCH_FP2, SCRATCH_FP2, mem_op_b);
+                        match combine {
+                            ByteMaskCombine::None => unreachable!(),
+                            ByteMaskCombine::And => {
+                                self.asm.vpand_yyy(SCRATCH_FP1, SCRATCH_FP1, SCRATCH_FP2);
+                            }
+                            ByteMaskCombine::Or => {
+                                self.asm.vpor_yyy(SCRATCH_FP1, SCRATCH_FP1, SCRATCH_FP2);
+                            }
+                            ByteMaskCombine::Xor => {
+                                self.asm.vpxor_yyy(SCRATCH_FP1, SCRATCH_FP1, SCRATCH_FP2);
+                            }
+                            ByteMaskCombine::MinU => {
+                                self.asm.vpminub_yyy(SCRATCH_FP1, SCRATCH_FP1, SCRATCH_FP2);
+                            }
+                            ByteMaskCombine::MaxU => {
+                                self.asm.vpmaxub_yyy(SCRATCH_FP1, SCRATCH_FP1, SCRATCH_FP2);
+                            }
+                        }
+                    }
+                    let d = self.gp_write_reg(r);
+                    self.asm.vpmovmskb_ymm(d, SCRATCH_FP1);
+                    self.gp_commit(r, d);
+                } else {
+                    // Exact 2×128-bit SSE2 fallback (`x64-v2`).
+                    for half_off in [0u64, 16u64] {
+                        let acc_bytes = if half_off == 0 { 32 } else { 16 };
+                        let chk_a = if half_off == 0 {
+                            checked_a
+                        } else {
+                            !self.layout.spectre_mitigations
+                        };
+                        let mem_op_a = emit_stream_mem(
+                            self,
+                            mem_a,
+                            addr_a,
+                            u64::from(off_a) + half_off,
+                            acc_bytes,
+                            chk_a,
+                        );
+                        self.asm.movdqu_xm(SCRATCH_FP1, mem_op_a);
+                        let va = self.fp_read_low16(vec_a, SCRATCH_FP2);
+                        self.asm.pcmpeqb(SCRATCH_FP1, va);
+                        if combine != ByteMaskCombine::None {
+                            self.asm.movdqu_mx(
+                                Mem::base_disp(Gp::R15, super::OFF_SCRATCH_V128),
+                                SCRATCH_FP1,
+                            );
+                            let chk_b = if half_off == 0 {
+                                checked_b
+                            } else {
+                                !self.layout.spectre_mitigations
+                            };
+                            let mem_op_b = emit_stream_mem(
+                                self,
+                                mem_b,
+                                addr_b,
+                                u64::from(off_b) + half_off,
+                                acc_bytes,
+                                chk_b,
+                            );
+                            self.asm.movdqu_xm(SCRATCH_FP1, mem_op_b);
+                            let vb = self.fp_read_low16(vec_b, SCRATCH_FP2);
+                            self.asm.pcmpeqb(SCRATCH_FP1, vb);
+                            self.asm.movdqu_xm(
+                                SCRATCH_FP2,
+                                Mem::base_disp(Gp::R15, super::OFF_SCRATCH_V128),
+                            );
+                            match combine {
+                                ByteMaskCombine::None => unreachable!(),
+                                ByteMaskCombine::And => self.asm.pand(SCRATCH_FP1, SCRATCH_FP2),
+                                ByteMaskCombine::Or => self.asm.por(SCRATCH_FP1, SCRATCH_FP2),
+                                ByteMaskCombine::Xor => self.asm.pxor(SCRATCH_FP1, SCRATCH_FP2),
+                                ByteMaskCombine::MinU => {
+                                    self.asm.pminub(SCRATCH_FP1, SCRATCH_FP2);
+                                }
+                                ByteMaskCombine::MaxU => {
+                                    self.asm.pmaxub(SCRATCH_FP1, SCRATCH_FP2);
+                                }
+                            }
+                        }
+                        self.asm.pmovmskb(SCRATCH_GP1, SCRATCH_FP1);
+                        if half_off == 0 {
+                            self.asm.mov_mr(
+                                false,
+                                Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP),
+                                SCRATCH_GP1,
+                            );
+                        } else {
+                            self.asm.shl_imm(false, SCRATCH_GP1, 16);
+                            self.asm.or_rm(
+                                false,
+                                SCRATCH_GP1,
+                                Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP),
+                            );
+                            let d = self.gp_write_reg(r);
+                            if d != SCRATCH_GP1 {
+                                self.asm.mov_rr(false, d, SCRATCH_GP1);
+                            }
+                            self.gp_commit(r, d);
+                        }
+                    }
+                }
+            }
             Op::SlpWideChain { desc_idx, args } => {
                 use super::ir::{WideStep, WideStepOp};
                 let desc = self.ir.wide_chains[desc_idx as usize].clone();
@@ -13371,7 +13520,10 @@ pub(super) fn lower_ir_to_x64_with_outline(
                 || bb.insts.iter().any(|ins| {
                     matches!(
                         ins.op,
-                        Op::SlpWideChain { .. } | Op::SimdOuterLoop { .. } | Op::F64x4BinMem { .. }
+                        Op::SlpWideChain { .. }
+                            | Op::SimdOuterLoop { .. }
+                            | Op::F64x4BinMem { .. }
+                            | Op::Avx2ByteMask32 { .. }
                     )
                 })
         });
@@ -14553,6 +14705,27 @@ pub(crate) fn bounds_check_covered_by_subsequent_mem_op(
                     && rhs_off <= u32::MAX as u64
                     && rhs_off.saturating_add(32) >= end_off;
                 return lhs_ok || rhs_ok;
+            }
+            Op::Avx2ByteMask32 {
+                combine,
+                mem_a,
+                addr_a,
+                off_a,
+                mem_b,
+                addr_b,
+                off_b,
+                ..
+            } => {
+                let a_ok = mem_a == 0
+                    && addr_a == addr
+                    && u64::from(off_a).saturating_add(32) >= end_off;
+                let b_ok = combine != ByteMaskCombine::None
+                    && mem_b == 0
+                    && addr_b == addr
+                    && u64::from(off_b).saturating_add(32) >= end_off;
+                if a_ok || b_ok {
+                    return true;
+                }
             }
             ref other if other.has_side_effect() => return false,
             _ => {}

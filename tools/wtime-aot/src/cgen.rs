@@ -143,6 +143,11 @@ typedef __UINTPTR_TYPE__ uintptr_t;
 
 #define WT_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define WT_LIKELY(x)   __builtin_expect(!!(x), 1)
+#if defined(__clang__) || defined(__GNUC__)
+#define WT_COLD __attribute__((cold, noinline))
+#else
+#define WT_COLD
+#endif
 #define WT_PAGE 65536ULL
 #define WT_MEMORY_LIMIT_PAGES (1ULL << 20)
 
@@ -1419,6 +1424,7 @@ impl CEmitter {
 
 fn fn_is_inline_helper(module: &Module, f: usize) -> bool {
     if f < module.imports.len()
+        || module.is_squid_cold(f)
         || module.fn_direct_callers[f] == 0
         || module.fn_in_cycle[f]
         || module.start == Some(f as u32)
@@ -1892,21 +1898,31 @@ fn emit_c_function(
     let frame_slots = locals.len().saturating_add(e.scratch_decls.len());
     let need_large_stub = frame_slots > 64;
     let frame_est = (frame_slots as u64).saturating_mul(24).saturating_add(8192);
+    let cold_attr = if module.is_squid_cold(index) {
+        "WT_COLD "
+    } else {
+        ""
+    };
     if need_large_stub {
         let body_name = if is_inline_leaf {
             format!("f{index}_inl_body")
         } else {
             format!("f{index}_body")
         };
+        let body_attr = if module.is_squid_cold(index) {
+            "WT_COLD"
+        } else {
+            "__attribute__((noinline))"
+        };
         writeln!(
             out,
-            "static __attribute__((noinline)) {ret_ty} {body_name}({params}) {{"
+            "static {body_attr} {ret_ty} {body_name}({params}) {{"
         )
         .unwrap();
     } else if is_inline_leaf {
         writeln!(out, "static inline {ret_ty} f{index}_inl({params}) {{").unwrap();
     } else {
-        writeln!(out, "{ret_ty} f{index}({params}) {{").unwrap();
+        writeln!(out, "{cold_attr}{ret_ty} f{index}({params}) {{").unwrap();
     }
     if !need_large_stub && !module.fn_no_stack_check[index] {
         let st = c_ret_trap(&fn_abi, "TRAP_CALL_STACK");
@@ -1953,7 +1969,7 @@ fn emit_c_function(
         } else {
             writeln!(
                 out,
-                "{ret_ty} f{index}({params}) {{\n  uint8_t sp_probe;\n  uintptr_t sp = (uintptr_t)&sp_probe;\n  if (WT_UNLIKELY(sp <= ctx->stack_floor || sp - ctx->stack_floor < {frame_est}ULL)) return {st};\n  return f{index}_body({call_args});\n}}\n"
+                "{cold_attr}{ret_ty} f{index}({params}) {{\n  uint8_t sp_probe;\n  uintptr_t sp = (uintptr_t)&sp_probe;\n  if (WT_UNLIKELY(sp <= ctx->stack_floor || sp - ctx->stack_floor < {frame_est}ULL)) return {st};\n  return f{index}_body({call_args});\n}}\n"
             )
             .unwrap();
         }
@@ -3343,9 +3359,19 @@ fn try_outline_c_function(
         .saturating_add(e.scratch_decls.len()) as u64)
         .saturating_mul(16)
         .saturating_add(4096);
+    let cold_attr = if module.is_squid_cold(index) {
+        "WT_COLD "
+    } else {
+        ""
+    };
+    let body_attr = if module.is_squid_cold(index) {
+        "WT_COLD"
+    } else {
+        "__attribute__((noinline))"
+    };
     writeln!(
         out,
-        "static __attribute__((noinline)) {ret_ty} f{index}_body({params}) {{"
+        "static {body_attr} {ret_ty} f{index}_body({params}) {{"
     )
     .unwrap();
     if uses_ml {
@@ -3381,7 +3407,7 @@ fn try_outline_c_function(
     let call_args = c_fn_call_args(module, index);
     writeln!(
         out,
-        "{ret_ty} f{index}({params}) {{\n  uint8_t sp_probe;\n  uintptr_t sp = (uintptr_t)&sp_probe;\n  uintptr_t need = (uintptr_t)sizeof(F{index}State) + {extra_est}ULL;\n  if (WT_UNLIKELY(sp <= ctx->stack_floor || sp - ctx->stack_floor < need)) return {st_tr};\n  return f{index}_body({call_args});\n}}\n"
+        "{cold_attr}{ret_ty} f{index}({params}) {{\n  uint8_t sp_probe;\n  uintptr_t sp = (uintptr_t)&sp_probe;\n  uintptr_t need = (uintptr_t)sizeof(F{index}State) + {extra_est}ULL;\n  if (WT_UNLIKELY(sp <= ctx->stack_floor || sp - ctx->stack_floor < need)) return {st_tr};\n  return f{index}_body({call_args});\n}}\n"
     )
     .unwrap();
 
@@ -4637,6 +4663,8 @@ fn generate_c_sources(
             || (ef.n_locals > DEBUG_INIT_MIN_LOCALS && !ef.has_loops && ef.n_labels <= 16)
         {
             big_fns.push(ef);
+        } else if module.is_squid_cold(ef.index) {
+            cold_normal_fns.push(ef);
         } else if ef.has_loops || ef.insns >= 600 || module.fn_direct_callers[ef.index] >= 20 {
             hot_normal_fns.push(ef);
         } else {
@@ -4905,7 +4933,13 @@ fn assemble_chunk_group_shard(
             .unwrap();
         } else {
             let ret = c_ret_type(&multi.lookup(&module.types[f].results));
-            writeln!(s, "extern {ret} f{f}({});", c_fn_params(module, f, false)?).unwrap();
+            let cold = if module.is_squid_cold(f) { "WT_COLD " } else { "" };
+            writeln!(
+                s,
+                "extern {cold}{ret} f{f}({});",
+                c_fn_params(module, f, false)?
+            )
+            .unwrap();
         }
     }
     for ci_id in needed_cis {
@@ -4979,7 +5013,13 @@ fn assemble_shard(
             .unwrap();
         } else if !defined.contains(&f) {
             let ret = c_ret_type(&multi.lookup(&module.types[f].results));
-            writeln!(s, "extern {ret} f{f}({});", c_fn_params(module, f, false)?).unwrap();
+            let cold = if module.is_squid_cold(f) { "WT_COLD " } else { "" };
+            writeln!(
+                s,
+                "extern {cold}{ret} f{f}({});",
+                c_fn_params(module, f, false)?
+            )
+            .unwrap();
         }
     }
     for ci_id in needed_cis {
@@ -4997,9 +5037,14 @@ fn assemble_shard(
     }
     for f in fns {
         let ret = c_ret_type(&multi.lookup(&module.types[f.index].results));
+        let cold = if module.is_squid_cold(f.index) {
+            "WT_COLD "
+        } else {
+            ""
+        };
         writeln!(
             s,
-            "{ret} f{}({});",
+            "{cold}{ret} f{}({});",
             f.index,
             c_fn_params(module, f.index, false)?
         )
@@ -5113,7 +5158,13 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
     for f in extern_fns {
         if f >= module.imports.len() {
             let ret = c_ret_type(&multi.lookup(&module.types[f].results));
-            writeln!(s, "extern {ret} f{f}({});", c_fn_params(module, f, false)?).unwrap();
+            let cold = if module.is_squid_cold(f) { "WT_COLD " } else { "" };
+            writeln!(
+                s,
+                "extern {cold}{ret} f{f}({});",
+                c_fn_params(module, f, false)?
+            )
+            .unwrap();
         }
     }
     s.push('\n');

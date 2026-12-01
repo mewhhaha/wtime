@@ -99,10 +99,10 @@ fn fx_set<K>() -> HashSet<K> {
 }
 
 use super::ir::{
-    Block, BlockId, BrTableData, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp, Inst, IntBinOp,
-    IrFunc, LoadKind, Op, OptIrScratch, SimdLaneKind, SimdSplatKind, StoreKind, Term, TruncOp, Ty,
-    Val, ValRange, VecElemKind, VecReduceKind, WideChainDesc, WideStep, WideStepOp,
-    optimize_ir_with_budget_and_scratch,
+    Block, BlockId, BrTableData, ByteMaskCombine, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp,
+    Inst, IntBinOp, IrFunc, LoadKind, Op, OptIrScratch, SimdLaneKind, SimdSplatKind, StoreKind,
+    Term, TruncOp, Ty, Val, ValRange, VecElemKind, VecReduceKind, WideChainDesc, WideStep,
+    WideStepOp, optimize_ir_with_budget_and_scratch,
 };
 use super::module::{
     CompileBudget, MAX_BLOCKS_PER_FN, MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64Module,
@@ -706,6 +706,21 @@ fn rewrite_op_uses_with<F: Fn(&mut Val)>(op: &mut Op, pool: &mut [Val], r: F) {
             r(dst);
             r(lhs);
             r(rhs);
+        }
+        Op::Avx2ByteMask32 {
+            combine,
+            addr_a,
+            vec_a,
+            addr_b,
+            vec_b,
+            ..
+        } => {
+            r(addr_a);
+            r(vec_a);
+            if *combine != ByteMaskCombine::None {
+                r(addr_b);
+                r(vec_b);
+            }
         }
         Op::F64AxpyLoop {
             dst,
@@ -2325,6 +2340,7 @@ pub fn try_collect_pre_inline_summary(
                 }
                 Op::ExnAlloc { .. }
                 | Op::SlpWideChain { .. }
+                | Op::Avx2ByteMask32 { .. }
                 | Op::SimdOuterLoop { .. }
                 | Op::ExnSetActive(_)
                 | Op::ExnGetActive
@@ -3243,6 +3259,39 @@ fn clone_callee_into_caller(
                     rhs_off,
                     rhs_is_splat,
                 },
+                Op::Avx2ByteMask32 {
+                    combine,
+                    mem_a,
+                    addr_a,
+                    off_a,
+                    checked_a,
+                    vec_a,
+                    mem_b,
+                    addr_b,
+                    off_b,
+                    checked_b,
+                    vec_b,
+                } => Op::Avx2ByteMask32 {
+                    combine,
+                    mem_a,
+                    addr_a: map_v(addr_a),
+                    off_a,
+                    checked_a,
+                    vec_a: map_v(vec_a),
+                    mem_b,
+                    addr_b: if combine != ByteMaskCombine::None {
+                        map_v(addr_b)
+                    } else {
+                        map_v(addr_a)
+                    },
+                    off_b,
+                    checked_b,
+                    vec_b: if combine != ByteMaskCombine::None {
+                        map_v(vec_b)
+                    } else {
+                        map_v(vec_a)
+                    },
+                },
                 Op::V128Splat { kind, val } => Op::V128Splat {
                     kind,
                     val: map_v(val),
@@ -3762,10 +3811,12 @@ fn inline_single_caller(
     mut track_ok: bool,
     warm: bool,
     pgo: Option<&crate::pgo::PgoProfile>,
+    squid_cold: &[bool],
     budget: Option<&CompileBudget>,
 ) -> Res<Option<CallerInlineOutcome>> {
     let caller_is_hot = pgo.is_some_and(|p| p.is_hot_func(caller_bi));
-    let caller_is_cold = pgo.is_some_and(|p| p.is_cold_func(caller_bi));
+    let caller_is_cold = pgo.is_some_and(|p| p.is_cold_func(caller_bi))
+        || squid_cold.get(caller_bi).copied().unwrap_or(false);
     let mut caller_insts = caller_init_insts;
     let mut caller_in_loop: Option<Vec<bool>> = None;
     let mut caller_const_nz: Option<Vec<bool>> = None;
@@ -3812,7 +3863,11 @@ fn inline_single_caller(
                 continue;
             }
             let callee_bi = f - n_imports;
-            if callee_bi == caller_bi || callee_bi >= n_defs || in_cycle[callee_bi] {
+            if callee_bi == caller_bi
+                || callee_bi >= n_defs
+                || in_cycle[callee_bi]
+                || squid_cold.get(callee_bi).copied().unwrap_or(false)
+            {
                 ii += 1;
                 continue;
             }
@@ -4231,7 +4286,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
     if track_ok && pre_was_inlinable.is_none_or(|p| p.len() != n_defs) {
         for (bi, o) in irs.iter().enumerate() {
             if let Some(ir) = o {
-                was_inlinable[bi] = is_inlinable_ir(ir);
+                was_inlinable[bi] = !module.is_squid_cold(bi) && is_inlinable_ir(ir);
             }
         }
     }
@@ -4267,10 +4322,11 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
         has_div_reach.try_reserve_exact(n_defs).ok()?;
         has_div_reach.resize(n_defs, false);
         let may_inline_callee = |c: usize, has_div: &[bool]| -> bool {
-            inst_counts[c] <= INLINE_MAX_SINGLE_CALLEE_INSTS
-                || (inst_counts[c] <= INLINE_MAX_CONST_DIV_CALLEE_INSTS && has_div[c])
-                || (inst_counts[c] <= PGO_HOT_INLINE_CALLEE_INSTS
-                    && pgo.is_some_and(|p| p.is_hot_func(c)))
+            !module.is_squid_cold(c)
+                && (inst_counts[c] <= INLINE_MAX_SINGLE_CALLEE_INSTS
+                    || (inst_counts[c] <= INLINE_MAX_CONST_DIV_CALLEE_INSTS && has_div[c])
+                    || (inst_counts[c] <= PGO_HOT_INLINE_CALLEE_INSTS
+                        && pgo.is_some_and(|p| p.is_hot_func(c))))
         };
         if let Some(pc) = pre_callees
             && pc.len() == n_defs
@@ -4390,8 +4446,11 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
                     } else if track_ok && was_inlinable.len() == n_defs {
                         v.extend_from_slice(&was_inlinable);
                     } else {
-                        for o in irs.iter() {
-                            v.push(o.as_ref().is_some_and(is_inlinable_ir));
+                        for (bi, o) in irs.iter().enumerate() {
+                            v.push(
+                                !module.is_squid_cold(bi)
+                                    && o.as_ref().is_some_and(is_inlinable_ir),
+                            );
                         }
                     }
                     Some(v)
@@ -4498,6 +4557,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
                                     track_ok,
                                     warm,
                                     pgo,
+                                    &module.squid_cold_funcs,
                                     budget,
                                 ) {
                                     Ok(Some(outcome)) => {
@@ -4587,6 +4647,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
                         track_ok,
                         warm,
                         pgo,
+                        &module.squid_cold_funcs,
                         budget,
                     )?;
                     irs[bi] = Some(caller_ir);
@@ -4668,6 +4729,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
             track_ok,
             warm,
             pgo,
+            &module.squid_cold_funcs,
             budget,
         )?;
         irs[caller_bi] = Some(caller_ir);
@@ -7987,6 +8049,12 @@ fn run_dom_gvn_and_bce_with_scratch(
                         LoadKind::I32Load8U => op_flags |= OP_FLAG_BYTE_LOAD,
                         _ => {}
                     }
+                }
+                Op::LoadMem {
+                    kind: LoadKind::V128,
+                    ..
+                } => {
+                    op_flags |= OP_FLAG_V128_MEM;
                 }
                 Op::Store { kind, checked, .. } => {
                     fn_writes_mem = true;
@@ -13111,6 +13179,21 @@ fn remap_op_uses_map(op: &mut Op, val_map: &HashMap<Val, Val>) {
             r(lhs);
             r(rhs);
         }
+        Op::Avx2ByteMask32 {
+            combine,
+            addr_a,
+            vec_a,
+            addr_b,
+            vec_b,
+            ..
+        } => {
+            r(addr_a);
+            r(vec_a);
+            if *combine != ByteMaskCombine::None {
+                r(addr_b);
+                r(vec_b);
+            }
+        }
         Op::F64AxpyLoop {
             dst,
             src,
@@ -18134,10 +18217,14 @@ pub fn optimize_func_stage2_with_options(
                     optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 }
                 if (packed || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
-                    && (slp_fuse_f64x4(ir) | slp_fuse_v128_wide(ir))
+                    && (slp_fuse_f64x4(ir)
+                        | slp_fuse_v128_wide(ir)
+                        | slp_fuse_byte_mask32(ir, module))
                 {
                     optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 }
+            } else if (op_flags & OP_FLAG_V128_MEM) != 0 && slp_fuse_byte_mask32(ir, module) {
+                optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
             }
             if fold_add_scaled(ir, scratch) {
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
@@ -18170,10 +18257,14 @@ pub fn optimize_func_stage2_with_options(
                         optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                     }
                     if (packed || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
-                        && (slp_fuse_f64x4(ir) | slp_fuse_v128_wide(ir))
+                        && (slp_fuse_f64x4(ir)
+                            | slp_fuse_v128_wide(ir)
+                            | slp_fuse_byte_mask32(ir, module))
                     {
                         optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                     }
+                } else if (op_flags & OP_FLAG_V128_MEM) != 0 && slp_fuse_byte_mask32(ir, module) {
+                    optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 }
                 return Ok(());
             }
@@ -18478,11 +18569,16 @@ pub fn optimize_func_stage2_with_options(
                 }
             }
             if (packed || (op_flags & (OP_FLAG_V128_MEM | OP_FLAG_F64_LOAD)) != 0)
-                && (slp_fuse_f64x4(ir) | slp_fuse_v128_wide(ir))
+                && (slp_fuse_f64x4(ir)
+                    | slp_fuse_v128_wide(ir)
+                    | slp_fuse_byte_mask32(ir, module))
             {
                 post_rot_changed = true;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
             }
+        } else if (op_flags & OP_FLAG_V128_MEM) != 0 && slp_fuse_byte_mask32(ir, module) {
+            post_rot_changed = true;
+            optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
         }
         let scaled_folded =
             allow_bce && !module.memory64 && fold_scaled_mem_addrs(ir, &non_wrap_scaled);
@@ -27928,6 +28024,7 @@ fn op_touches_linear_mem(op: &Op) -> bool {
             | Op::MemByteBlur3Div { .. }
             | Op::F64x4BinMem { .. }
             | Op::SlpWideChain { .. }
+            | Op::Avx2ByteMask32 { .. }
             | Op::SimdOuterLoop { .. }
             | Op::F64AxpyLoop { .. }
             | Op::VecElemLoop { .. }
@@ -29567,6 +29664,7 @@ fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<bool> {
                 | Op::PgoFuncEnter(_)
                 | Op::PgoRecordCi { .. }
                 | Op::SlpWideChain { .. }
+                | Op::Avx2ByteMask32 { .. }
                 | Op::SimdOuterLoop { .. }
                 | Op::F64x4BinMem { .. }
                 | Op::F64AxpyLoop { .. }
@@ -31583,12 +31681,422 @@ fn slp_fuse_v128_wide(ir: &mut IrFunc) -> bool {
     changed_any
 }
 
+/// Fuses paired 2×16-byte `v128.load` + `i8x16.eq` (+ optional bitwise/min_u/max_u combine) +
+/// `i8x16.bitmask` + `(hi << 16) | lo` search idioms into a single `Op::Avx2ByteMask32`
+/// (lowered to 256-bit AVX2 `vinserti128` + `vpcmpeqb ymm, [mem]` + `vpmovmskb r32, ymm` on
+/// `x64-v3`, or exact 2×128-bit SSE2 / NEON otherwise).
+fn slp_fuse_byte_mask32(ir: &mut IrFunc, module: &X64Module) -> bool {
+    let mut candidate_blocks: Vec<usize> = Vec::new();
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        let mut bitmasks = 0usize;
+        let mut has_or = false;
+        for inst in &bb.insts {
+            match inst.op {
+                Op::V128ToI32 { op: 0xfd64, .. } => bitmasks += 1,
+                Op::I32Bin(IntBinOp::Or, _, _) => has_or = true,
+                _ => {}
+            }
+        }
+        if bitmasks >= 2 && has_or {
+            candidate_blocks.push(bi);
+        }
+    }
+    if candidate_blocks.is_empty() {
+        return false;
+    }
+
+    let n_vals = ir.val_tys.len();
+    let mut use_count: Vec<u32> = vec![0u32; n_vals];
+    let mut def_loc: Vec<Option<(usize, usize)>> = vec![None; n_vals];
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(r) = inst.res {
+                def_loc[r.0 as usize] = Some((bi, ii));
+            }
+            inst.op.for_each_use(&ir.val_pool, |v| {
+                let idx = v.0 as usize;
+                if idx < use_count.len() {
+                    use_count[idx] = use_count[idx].saturating_add(1);
+                }
+            });
+        }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
+            let idx = v.0 as usize;
+            if idx < use_count.len() {
+                use_count[idx] = use_count[idx].saturating_add(1);
+            }
+        });
+    }
+
+    let map_combine = |op: u16| -> Option<ByteMaskCombine> {
+        match op {
+            0xfd4e => Some(ByteMaskCombine::And),
+            0xfd50 => Some(ByteMaskCombine::Or),
+            0xfd51 => Some(ByteMaskCombine::Xor),
+            0xfd77 => Some(ByteMaskCombine::MinU),
+            0xfd79 => Some(ByteMaskCombine::MaxU),
+            _ => None,
+        }
+    };
+
+    let mem_no_wrap_32 = |mem: u32| -> bool {
+        if mem == 0 {
+            !module.memory64 && module.memory.is_some_and(|(_, max_p)| max_p < 65_536)
+        } else {
+            module
+                .extra_memories
+                .get((mem - 1) as usize)
+                .is_some_and(|em| !em.memory64 && em.max_pages < 65_536)
+        }
+    };
+
+    fn is_i32_plus_16(
+        ir: &IrFunc,
+        def_loc: &[Option<(usize, usize)>],
+        lo: Val,
+        hi: Val,
+        depth: u8,
+    ) -> bool {
+        if depth > 2 {
+            return false;
+        }
+        let Some((hbi, hii)) = def_loc.get(hi.0 as usize).copied().flatten() else {
+            return false;
+        };
+        let hi_op = ir.blocks[hbi].insts[hii].op;
+        if let Op::I32BinImm(IntBinOp::Add, base, 16) = hi_op
+            && base == lo
+        {
+            return true;
+        }
+        let Some((lbi, lii)) = def_loc.get(lo.0 as usize).copied().flatten() else {
+            return false;
+        };
+        let lo_op = ir.blocks[lbi].insts[lii].op;
+        match (lo_op, hi_op) {
+            (Op::I32BinImm(IntBinOp::Add, b0, k0), Op::I32BinImm(IntBinOp::Add, b1, k1))
+                if b0 == b1 && k0.wrapping_add(16) == k1 =>
+            {
+                true
+            }
+            (Op::I32Bin(IntBinOp::Add, a0, a1), Op::I32Bin(IntBinOp::Add, b0, b1)) => {
+                (a0 == b0 && is_i32_plus_16(ir, def_loc, a1, b1, depth + 1))
+                    || (a0 == b1 && is_i32_plus_16(ir, def_loc, a1, b0, depth + 1))
+                    || (a1 == b0 && is_i32_plus_16(ir, def_loc, a0, b1, depth + 1))
+                    || (a1 == b1 && is_i32_plus_16(ir, def_loc, a0, b0, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct StreamMatch {
+        mem: u32,
+        addr: Val,
+        off: u32,
+        checked: bool,
+        vec: Val,
+        lo_load_ii: usize,
+        hi_load_ii: usize,
+        lo_eq_ii: usize,
+        hi_eq_ii: usize,
+    }
+
+    let match_stream = |ir: &IrFunc,
+                        bi: usize,
+                        eq_lo_val: Val,
+                        eq_hi_val: Val|
+     -> Option<StreamMatch> {
+        if use_count[eq_lo_val.0 as usize] != 1 || use_count[eq_hi_val.0 as usize] != 1 {
+            return None;
+        }
+        let (lbi, lo_eq_ii) = def_loc[eq_lo_val.0 as usize]?;
+        let (hbi, hi_eq_ii) = def_loc[eq_hi_val.0 as usize]?;
+        if lbi != bi || hbi != bi {
+            return None;
+        }
+        let Op::V128Bin {
+            op: 0xfd23,
+            a: la0,
+            b: la1,
+        } = ir.blocks[bi].insts[lo_eq_ii].op
+        else {
+            return None;
+        };
+        let Op::V128Bin {
+            op: 0xfd23,
+            a: ha0,
+            b: ha1,
+        } = ir.blocks[bi].insts[hi_eq_ii].op
+        else {
+            return None;
+        };
+        let extract_load = |v: Val| -> Option<(usize, u32, Val, u64, bool)> {
+            if use_count[v.0 as usize] != 1 {
+                return None;
+            }
+            let (vbi, vii) = def_loc[v.0 as usize]?;
+            if vbi != bi {
+                return None;
+            }
+            match ir.blocks[bi].insts[vii].op {
+                Op::Load {
+                    kind: LoadKind::V128,
+                    addr,
+                    offset,
+                    checked,
+                } => Some((vii, 0, addr, offset, checked)),
+                Op::LoadMem {
+                    mem,
+                    kind: LoadKind::V128,
+                    addr,
+                    offset,
+                } => Some((vii, mem, addr, offset, false)),
+                _ => None,
+            }
+        };
+        for &(lo_ld_v, lo_vec) in &[(la0, la1), (la1, la0)] {
+            let Some((lo_load_ii, mem_lo, addr_lo, off_lo, chk_lo)) = extract_load(lo_ld_v) else {
+                continue;
+            };
+            for &(hi_ld_v, hi_vec) in &[(ha0, ha1), (ha1, ha0)] {
+                if lo_vec != hi_vec {
+                    continue;
+                }
+                let Some((hi_load_ii, mem_hi, addr_hi, off_hi, chk_hi)) = extract_load(hi_ld_v)
+                else {
+                    continue;
+                };
+                if mem_lo != mem_hi || off_lo > u64::from(u32::MAX) - 32 {
+                    continue;
+                }
+                let contiguous = (addr_lo == addr_hi && off_hi == off_lo.saturating_add(16))
+                    || (off_lo == off_hi
+                        && mem_no_wrap_32(mem_lo)
+                        && is_i32_plus_16(ir, &def_loc, addr_lo, addr_hi, 0));
+                if !contiguous {
+                    continue;
+                }
+                return Some(StreamMatch {
+                    mem: mem_lo,
+                    addr: addr_lo,
+                    off: off_lo as u32,
+                    checked: chk_lo && chk_hi,
+                    vec: lo_vec,
+                    lo_load_ii,
+                    hi_load_ii,
+                    lo_eq_ii,
+                    hi_eq_ii,
+                });
+            }
+        }
+        None
+    };
+
+    let mut changed_any = false;
+    for bi in candidate_blocks {
+        let mut del_s: HashSet<usize> = fx_set();
+        let mut rep_s: HashMap<usize, Inst> = fx_map();
+        let insts = &ir.blocks[bi].insts;
+        for (i_or, inst) in insts.iter().enumerate() {
+            let Op::I32Bin(IntBinOp::Or, x, y) = inst.op else {
+                continue;
+            };
+            let Some(r_or) = inst.res else {
+                continue;
+            };
+            let Some((lo_v, sh_v, sh_ii, hi_v)) = [(x, y), (y, x)].into_iter().find_map(|(a, b)| {
+                if use_count[a.0 as usize] != 1 || use_count[b.0 as usize] != 1 {
+                    return None;
+                }
+                let (sbi, sii) = def_loc[b.0 as usize]?;
+                if sbi != bi {
+                    return None;
+                }
+                let Op::I32BinImm(IntBinOp::Shl, hi_v, 16) = insts[sii].op else {
+                    return None;
+                };
+                if use_count[hi_v.0 as usize] != 1 {
+                    return None;
+                }
+                Some((a, b, sii, hi_v))
+            }) else {
+                continue;
+            };
+            let Some((lo_bm_bi, lo_bm_ii)) = def_loc[lo_v.0 as usize] else {
+                continue;
+            };
+            let Some((hi_bm_bi, hi_bm_ii)) = def_loc[hi_v.0 as usize] else {
+                continue;
+            };
+            if lo_bm_bi != bi || hi_bm_bi != bi {
+                continue;
+            }
+            let Op::V128ToI32 {
+                op: 0xfd64,
+                a: v_lo,
+            } = insts[lo_bm_ii].op
+            else {
+                continue;
+            };
+            let Op::V128ToI32 {
+                op: 0xfd64,
+                a: v_hi,
+            } = insts[hi_bm_ii].op
+            else {
+                continue;
+            };
+            let _ = sh_v;
+            if use_count[v_lo.0 as usize] != 1 || use_count[v_hi.0 as usize] != 1 {
+                continue;
+            }
+            let Some((vl_bi, vl_ii)) = def_loc[v_lo.0 as usize] else {
+                continue;
+            };
+            let Some((vh_bi, vh_ii)) = def_loc[v_hi.0 as usize] else {
+                continue;
+            };
+            if vl_bi != bi || vh_bi != bi {
+                continue;
+            }
+
+            let mut fused_idxs: Vec<usize> = vec![lo_bm_ii, hi_bm_ii, sh_ii, i_or];
+            let matched: Option<(ByteMaskCombine, StreamMatch, Option<StreamMatch>)> =
+                if let Some(sa) = match_stream(ir, bi, v_lo, v_hi) {
+                    fused_idxs.extend_from_slice(&[
+                        sa.lo_load_ii,
+                        sa.hi_load_ii,
+                        sa.lo_eq_ii,
+                        sa.hi_eq_ii,
+                    ]);
+                    Some((ByteMaskCombine::None, sa, None))
+                } else if let (
+                    Op::V128Bin {
+                        op: op_lo,
+                        a: la,
+                        b: lb,
+                    },
+                    Op::V128Bin {
+                        op: op_hi,
+                        a: ha,
+                        b: hb,
+                    },
+                ) = (insts[vl_ii].op, insts[vh_ii].op)
+                    && op_lo == op_hi
+                    && let Some(comb) = map_combine(op_lo)
+                {
+                    let pair = match_stream(ir, bi, la, ha)
+                        .and_then(|sa| match_stream(ir, bi, lb, hb).map(|sb| (sa, sb)))
+                        .or_else(|| {
+                            match_stream(ir, bi, la, hb)
+                                .and_then(|sa| match_stream(ir, bi, lb, ha).map(|sb| (sa, sb)))
+                        });
+                    pair.map(|(sa, sb)| {
+                        fused_idxs.extend_from_slice(&[
+                            vl_ii,
+                            vh_ii,
+                            sa.lo_load_ii,
+                            sa.hi_load_ii,
+                            sa.lo_eq_ii,
+                            sa.hi_eq_ii,
+                            sb.lo_load_ii,
+                            sb.hi_load_ii,
+                            sb.lo_eq_ii,
+                            sb.hi_eq_ii,
+                        ]);
+                        (comb, sa, Some(sb))
+                    })
+                } else {
+                    None
+                };
+
+            let Some((combine, sa, sb_opt)) = matched else {
+                continue;
+            };
+            if fused_idxs.iter().any(|idx| del_s.contains(idx) || rep_s.contains_key(idx)) {
+                continue;
+            }
+            let min_load_ii = sb_opt.map_or(sa.lo_load_ii.min(sa.hi_load_ii), |sb| {
+                sa.lo_load_ii
+                    .min(sa.hi_load_ii)
+                    .min(sb.lo_load_ii)
+                    .min(sb.hi_load_ii)
+            });
+            // Ensure no side-effecting instruction intervenes between the earliest fused load and `i_or`.
+            let safe_to_sink = ((min_load_ii + 1)..i_or)
+                .all(|k| fused_idxs.contains(&k) || !insts[k].op.has_side_effect());
+            if !safe_to_sink {
+                continue;
+            }
+            // Preserve Wasm trap ordering: if stream B's first load preceded stream A's first load,
+            // swap A and B (all supported `ByteMaskCombine` ops are commutative!).
+            let (sa, sb_opt) = match sb_opt {
+                Some(sb) if sb.lo_load_ii.min(sb.hi_load_ii) < sa.lo_load_ii.min(sa.hi_load_ii) => {
+                    (sb, Some(sa))
+                }
+                other => (sa, other),
+            };
+            let (mem_b, addr_b, off_b, checked_b, vec_b) = match sb_opt {
+                Some(sb) => (sb.mem, sb.addr, sb.off, sb.checked, sb.vec),
+                None => (sa.mem, sa.addr, sa.off, sa.checked, sa.vec),
+            };
+            for &idx in &fused_idxs {
+                if idx != i_or {
+                    del_s.insert(idx);
+                }
+            }
+            rep_s.insert(
+                i_or,
+                Inst {
+                    res: Some(r_or),
+                    op: Op::Avx2ByteMask32 {
+                        combine,
+                        mem_a: sa.mem,
+                        addr_a: sa.addr,
+                        off_a: sa.off,
+                        checked_a: sa.checked,
+                        vec_a: sa.vec,
+                        mem_b,
+                        addr_b,
+                        off_b,
+                        checked_b,
+                        vec_b,
+                    },
+                },
+            );
+        }
+        if !rep_s.is_empty() {
+            let old = std::mem::take(&mut ir.blocks[bi].insts);
+            let mut rebuilt = Vec::with_capacity(old.len());
+            for (idx, inst) in old.into_iter().enumerate() {
+                if del_s.contains(&idx) {
+                    continue;
+                }
+                if let Some(fused) = rep_s.remove(&idx) {
+                    rebuilt.push(fused);
+                } else {
+                    rebuilt.push(inst);
+                }
+            }
+            ir.blocks[bi].insts = rebuilt;
+            changed_any = true;
+        }
+    }
+    changed_any
+}
+
 // ============================================================================
 // 6. Strictly Coupled 2-Phase Stack-Check Elision (8a) -> Direct-Call Trap-Check Elision (8b)
 // ============================================================================
 
 fn op_may_trap_locally(op: &Op) -> bool {
     match *op {
+        Op::Avx2ByteMask32 {
+            combine,
+            checked_a,
+            checked_b,
+            ..
+        } => !checked_a || (combine != ByteMaskCombine::None && !checked_b),
         Op::I32Bin(bop, _, _) | Op::I64Bin(bop, _, _) => {
             matches!(
                 bop,

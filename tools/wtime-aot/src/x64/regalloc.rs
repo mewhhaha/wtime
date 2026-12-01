@@ -2588,7 +2588,7 @@ pub fn allocate_with_config_and_scratch(
                 let vu = v.0 as usize;
                 val_uses[vu] = val_uses[vu].saturating_add(1);
                 val_weight[vu] = val_weight[vu].saturating_add(w);
-                if cur_ld > max_use_loop_depth[vu] {
+                if !is_cold_trap && cur_ld > max_use_loop_depth[vu] {
                     max_use_loop_depth[vu] = cur_ld;
                 }
                 if !is_cold_trap {
@@ -2693,7 +2693,7 @@ pub fn allocate_with_config_and_scratch(
             let vu = v.0 as usize;
             val_uses[vu] = val_uses[vu].saturating_add(1);
             val_weight[vu] = val_weight[vu].saturating_add(w);
-            if cur_ld > max_use_loop_depth[vu] {
+            if !is_cold_trap && cur_ld > max_use_loop_depth[vu] {
                 max_use_loop_depth[vu] = cur_ld;
             }
             if !is_cold_trap {
@@ -3015,7 +3015,15 @@ pub fn allocate_with_config_and_scratch(
             // Cold trap-only values never evict hot normal or loop-carried values!
             1
         } else {
-            ((u64::from(val_weight[vi].max(1)) << 12) / active_len).max(2)
+            // Tier strictly by deepest non-trap loop depth so short outer-loop or straight-line
+            // temporaries can never evict inner-loop-carried accumulators or hoisted pointers,
+            // and dampen interval length by `isqrt(active_len) + 16` within each tier so multi-use
+            // loop variables are not evicted by single-use 2-instruction temporaries.
+            let depth_tier = u64::from(max_use_loop_depth[vi].min(7));
+            let dampened_len = active_len.isqrt().saturating_add(16);
+            let density = ((u64::from(val_weight[vi].max(1)) << 12) / dampened_len)
+                .clamp(2, (1u64 << 52) - 1);
+            (depth_tier << 52) | density
         };
         let iv = Interval {
             val: vi as u32,

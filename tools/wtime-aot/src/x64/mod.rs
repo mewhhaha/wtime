@@ -3583,7 +3583,31 @@ fn compile_wasm_to_x64_so_inner(
             .as_ref()
             .filter(|_| link_cache.is_none() && defined_order.is_empty())
             .map(|profile| profile.text_layout_order());
-        let text_order = pgo_order.as_deref().unwrap_or(&data_order);
+        let cold_tail_order: Option<Vec<usize>> = if pgo_order.is_none()
+            && defined_order.is_empty()
+            && !module.squid_cold_funcs.is_empty()
+        {
+            let mut ord = Vec::with_capacity(data_order.len());
+            ord.extend(
+                data_order
+                    .iter()
+                    .copied()
+                    .filter(|&bi| !module.is_squid_cold(bi)),
+            );
+            ord.extend(
+                data_order
+                    .iter()
+                    .copied()
+                    .filter(|&bi| module.is_squid_cold(bi)),
+            );
+            Some(ord)
+        } else {
+            None
+        };
+        let text_order = pgo_order
+            .as_deref()
+            .or(cold_tail_order.as_deref())
+            .unwrap_or(&data_order);
         let split_layout =
             plan.is_some() && def_asms.iter().any(|asm| asm.fragment_split().is_some());
         let promote = plan.is_some_and(|_| def_asms.iter().any(|asm| asm.layout_profiled));

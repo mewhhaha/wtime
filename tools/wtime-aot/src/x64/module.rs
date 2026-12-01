@@ -519,6 +519,75 @@ pub fn is_host_ro_export_name(name: &str) -> bool {
     name == "squid:host_ro" || name.starts_with("squid:host_ro_")
 }
 
+/// Parses optional `"squid:cold"` v1 custom section(s) (`[1u8, uleb(count), uleb(fn_idx)...]`)
+/// into a per-defined-function boolean mask (`len == n_defs`, or empty if no cold functions).
+/// Unknown versions or malformed payloads are safely ignored because custom sections are hints.
+pub fn parse_squid_cold_funcs(decoded: &DecodedModule, n_imports: usize) -> Vec<bool> {
+    let n_defs = decoded.code.len();
+    let bytes: &[u8] = &decoded.bytes;
+    let mut mask: Vec<bool> = Vec::new();
+    let mut any = false;
+    for cs in &decoded.customs {
+        if cs.name != "squid:cold" {
+            continue;
+        }
+        let Some(data) = bytes.get(cs.data.start..cs.data.end) else {
+            continue;
+        };
+        if data.first().copied() != Some(1) {
+            continue;
+        }
+        let mut pos = 1usize;
+        let read_uleb = |pos: &mut usize| -> Option<u64> {
+            let mut val = 0u64;
+            let mut shift = 0u32;
+            loop {
+                let b = *data.get(*pos)?;
+                *pos += 1;
+                if shift >= 64 || (shift == 63 && (b & 0x7f) > 1) {
+                    return None;
+                }
+                val |= u64::from(b & 0x7f) << shift;
+                if (b & 0x80) == 0 {
+                    return Some(val);
+                }
+                shift += 7;
+            }
+        };
+        let Some(count) = read_uleb(&mut pos) else {
+            continue;
+        };
+        if count > data.len().saturating_sub(pos) as u64 {
+            continue;
+        }
+        let mut parsed = Vec::with_capacity((count as usize).min(256));
+        let mut ok = true;
+        for _ in 0..count {
+            let Some(fn_idx) = read_uleb(&mut pos) else {
+                ok = false;
+                break;
+            };
+            if let Ok(fi) = usize::try_from(fn_idx)
+                && fi >= n_imports
+                && fi - n_imports < n_defs
+            {
+                parsed.push(fi - n_imports);
+            }
+        }
+        if !ok || parsed.is_empty() {
+            continue;
+        }
+        if mask.is_empty() {
+            mask.resize(n_defs, false);
+        }
+        for bi in parsed {
+            mask[bi] = true;
+            any = true;
+        }
+    }
+    if any { mask } else { Vec::new() }
+}
+
 /// Imported memory metadata `(module, name, min_pages, eff_max_pages, declared_max_pages, is64, shared)`.
 pub type ImportedMemMeta = (String, String, u64, u64, Option<u64>, bool, bool);
 
@@ -632,9 +701,18 @@ pub struct X64Module {
     pub raw_type_groups: Vec<wtime_types::TypeGroup>,
     /// Optional start function index.
     pub start: Option<u32>,
+    /// Per-defined-function cold hint mask from the optional `"squid:cold"` v1 custom section
+    /// (`len == n_defs` when non-empty; empty if no defined functions are marked cold).
+    pub squid_cold_funcs: Vec<bool>,
 }
 
 impl X64Module {
+    /// Returns `true` iff defined function `bi` (`0..n_defs`) is marked cold by `"squid:cold"`.
+    #[inline]
+    pub fn is_squid_cold(&self, bi: usize) -> bool {
+        self.squid_cold_funcs.get(bi).copied().unwrap_or(false)
+    }
+
     /// Returns `true` iff linear memory `mem` is declared `shared` (Wasm Threads).
     #[inline]
     pub fn mem_is_shared(&self, mem: u32) -> bool {
@@ -3637,6 +3715,8 @@ pub fn admit_x64_module_for_target_with_summaries(
         None
     };
 
+    let squid_cold_funcs = parse_squid_cold_funcs(decoded, imports.len());
+
     Ok((
         X64Module {
             imports,
@@ -3710,6 +3790,7 @@ pub fn admit_x64_module_for_target_with_summaries(
                 Vec::new()
             },
             start,
+            squid_cold_funcs,
         },
         all_body_summaries,
     ))

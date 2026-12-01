@@ -30,7 +30,7 @@ use super::opt::{FnElideInput, FnOwnEffects, ModuleEffects};
 use super::{CtxLayout, NUM_HELPERS, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 35;
+const FORMAT_VERSION: u32 = 36;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 1;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -301,6 +301,10 @@ pub fn compute_abi_hash(
             u8::from(em.shared),
             u8::from(em.host_ro),
         ]);
+    }
+    hash_u32(&mut h, module.squid_cold_funcs.len() as u32);
+    for &is_cold in &module.squid_cold_funcs {
+        h.update(&[u8::from(is_cold)]);
     }
     h.update(&[
         u8::from(module.memory_shared),
