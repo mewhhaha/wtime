@@ -18,11 +18,13 @@ fn split_br_table_preserves_return_pcs_and_store_metadata() {
               (local $base i32)
               (local.set $keep (struct.new $box (local.get $key)))
               (block $done
-                (block $default (block $two (block $one (block $zero
-                  (br_table $zero $one $two $default (local.get $key)))
+                (block $default (block $four (block $three (block $two (block $one (block $zero
+                  (br_table $zero $one $two $three $four $default (local.get $key)))
                   (local.set $base (call $collect (i32.const 11))) (br $done))
                   (local.set $base (call $collect (i32.const 17))) (br $done))
                   (local.set $base (call $collect (i32.const 29))) (br $done))
+                  (local.set $base (call $collect (i32.const 31))) (br $done))
+                  (local.set $base (call $collect (i32.const 37))) (br $done))
                   (local.set $base (call $collect (i32.const 43))))
               (i32.add (struct.get $box 0 (local.get $keep)) (local.get $base)))
             (func (export "other") (result i32) (i32.const 51)))"#,
@@ -99,7 +101,15 @@ fn split_br_table_preserves_return_pcs_and_store_metadata() {
     let mut store = Store::new(&engine, ());
     let inst = linker.instantiate(&mut store, &loaded).unwrap();
     let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
-    for (key, value) in [(0, 11), (1, 18), (2, 31), (3, 46), (100, 143)] {
+    for (key, value) in [
+        (0, 11),
+        (1, 18),
+        (2, 31),
+        (3, 34),
+        (4, 41),
+        (5, 48),
+        (100, 143),
+    ] {
         assert_eq!(run.call(&mut store, key).unwrap(), value);
     }
 

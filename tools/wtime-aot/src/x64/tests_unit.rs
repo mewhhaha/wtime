@@ -11012,6 +11012,7 @@ fn x64_store_callee_saved_gc_regs_avoid_spills_and_verify() {
         allow_xmm16_31: false,
         is_store: true,
         n_imports: 1,
+        coalesce_joins: false,
     }
     .for_function(&ir);
     let alloc = allocate_with_config(&ir, cfg, None).unwrap();
@@ -11482,6 +11483,7 @@ fn x64_edge_opt_br_table_inline_array_sra_alloc_fold_and_stub_dedup() {
         allow_xmm16_31: false,
         is_store: true,
         n_imports: 0,
+        coalesce_joins: false,
     };
     let cfg3 = base_cfg.for_function(&irs[3]);
     let alloc3 = allocate_with_config(&irs[3], cfg3, None).unwrap();
