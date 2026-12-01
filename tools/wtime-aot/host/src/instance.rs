@@ -27,8 +27,9 @@ use crate::memory::{PrivateMemoryData, SharedMemory, WASM_PAGE_BYTES};
 use crate::module::Module;
 use crate::signal::{ActiveWasmFrame, pop_active_frame, push_active_frame, sigsetjmp};
 use crate::store::{
-    AsContext, AsContextMut, DynamicTableData, ErasedHostCallback, HostFuncEntry, InstanceData,
-    MemRef, StandaloneGlobalData, StoreContext, StoreContextMut, StoreInner, ThrownExnSignal,
+    ActiveCaller, AsContext, AsContextMut, DynamicTableData, ErasedHostCallback, HostFuncEntry,
+    InstanceData, MemRef, StandaloneGlobalData, StoreContext, StoreContextMut, StoreInner,
+    ThrownExnSignal,
 };
 use crate::types::{
     CanonComposite, ExportKind, FuncType, GlobalType, MemoryType, ModuleExport, Mutability,
@@ -522,16 +523,20 @@ fn invoke_store_func_raw(
             .host_funcs
             .get(fr.host_func_id as usize)
             .ok_or_else(|| Error::msg("invalid host_func_id"))?;
-        let cb = Arc::clone(&entry.cb);
+        // SAFETY: `inner.host_funcs` is strictly append-only for the lifetime of `StoreInner`;
+        // the heap-allocated `Arc` inner target stays pinned and alive even if the `Vec` grows.
+        let cb_ptr = Arc::as_ptr(&entry.cb);
         let user_data = inner.user_data_ptr;
         let prev_caller = inner.active_caller_instance;
-        inner.active_caller_instance = None;
-        let res = cb(
-            inner as *mut StoreInner,
-            user_data,
-            args_buf.as_ptr(),
-            rets_buf.as_mut_ptr(),
-        );
+        inner.active_caller_instance = ActiveCaller::None;
+        let res = unsafe {
+            (*cb_ptr)(
+                inner as *mut StoreInner,
+                user_data,
+                args_buf.as_ptr(),
+                rets_buf.as_mut_ptr(),
+            )
+        };
         inner.active_caller_instance = prev_caller;
         return res;
     }
@@ -759,7 +764,7 @@ impl<T> Caller<'_, T> {
     }
 
     pub fn get_export(&mut self, name: &str) -> Option<Extern> {
-        let inst_idx = self.inner.active_caller_instance?;
+        let inst_idx = self.inner.resolve_active_caller()?;
         let inst = Instance {
             store_id: self.inner.id,
             index: inst_idx,
@@ -768,7 +773,7 @@ impl<T> Caller<'_, T> {
     }
 
     pub fn get_module_export(&mut self, export: &ModuleExport) -> Option<Extern> {
-        let inst_idx = self.inner.active_caller_instance?;
+        let inst_idx = self.inner.resolve_active_caller()?;
         let inst = Instance {
             store_id: self.inner.id,
             index: inst_idx,
@@ -1955,9 +1960,17 @@ fn make_unchecked_host_callback<T: 'static>(
     let (wparams, wresults) = ty.wasm_params_results();
     let n_slots = wparams.len().max(wresults.len());
     Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
+        const STACK_SLOTS: usize = 16;
         let inner = unsafe { &mut *store_ptr };
         let data = unsafe { &mut *(user_data as *mut T) };
-        let mut raw_buf: Vec<MaybeUninit<ValRaw>> = vec![MaybeUninit::uninit(); n_slots];
+        let mut stack_buf = [MaybeUninit::<ValRaw>::uninit(); STACK_SLOTS];
+        let mut heap_buf: Vec<MaybeUninit<ValRaw>>;
+        let raw_buf: &mut [MaybeUninit<ValRaw>] = if n_slots <= STACK_SLOTS {
+            &mut stack_buf[..n_slots]
+        } else {
+            heap_buf = vec![MaybeUninit::uninit(); n_slots];
+            &mut heap_buf
+        };
         let mut cursor = 0usize;
         for (i, &vt) in wparams.iter().enumerate() {
             let val_raw = match vt {
@@ -1996,7 +2009,7 @@ fn make_unchecked_host_callback<T: 'static>(
             raw_buf[i].write(val_raw);
         }
         let caller = Caller { inner, data };
-        func(caller, &mut raw_buf)?;
+        func(caller, raw_buf)?;
 
         let inner = unsafe { &mut *store_ptr };
         let mut rcur = 0usize;

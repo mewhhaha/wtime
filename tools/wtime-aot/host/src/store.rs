@@ -242,6 +242,15 @@ pub(crate) enum MemRef {
     Shared(SharedMemory),
 }
 
+/// Tracks the calling Wasm instance during a Wasm -> Host callback, resolved lazily only if
+/// the host callback actually calls `Caller::get_export` / `Caller::get_module_export`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActiveCaller {
+    None,
+    Unresolved,
+    Resolved(Option<usize>),
+}
+
 /// Core non-generic Store runtime state.
 ///
 /// `#[repr(C)]` with `state: StoreState` at offset `0` so C callbacks receiving `*mut StoreState`
@@ -276,7 +285,9 @@ pub struct StoreInner {
     pub(crate) pending_exn_ptr: Option<u64>,
     pub(crate) fuel: Option<u64>,
     pub(crate) active_entry_instance: Option<usize>,
-    pub(crate) active_caller_instance: Option<usize>,
+    pub(crate) active_caller_instance: ActiveCaller,
+    pub(crate) last_stamped_stack_floor: u64,
+    pub(crate) last_stamped_instance_count: usize,
     pub(crate) types_snapshot: Arc<[CanonTypeInfo]>,
     pub(crate) synced_types_version: u64,
     pub(crate) code_ranges_snapshot: Arc<[RegisteredCodeRange]>,
@@ -383,7 +394,9 @@ impl StoreInner {
             pending_exn_ptr: None,
             fuel: if cfg.consume_fuel { Some(0) } else { None },
             active_entry_instance: None,
-            active_caller_instance: None,
+            active_caller_instance: ActiveCaller::None,
+            last_stamped_stack_floor: 0,
+            last_stamped_instance_count: 0,
             types_snapshot,
             synced_types_version,
             code_ranges_snapshot,
@@ -478,6 +491,11 @@ impl StoreInner {
     /// Stamps `OFF_STACK_FLOOR` on every instantiated module `Ctx` for the current OS thread/fiber.
     pub(crate) fn stamp_stack_floors(&mut self) {
         let floor = current_thread_stack_floor(self.engine.config().max_wasm_stack);
+        if floor == self.last_stamped_stack_floor
+            && self.instances.len() == self.last_stamped_instance_count
+        {
+            return;
+        }
         for inst in &mut self.instances {
             let ptr = unsafe {
                 inst.ctx_buf
@@ -486,6 +504,20 @@ impl StoreInner {
                     .cast::<u64>()
             };
             unsafe { *ptr = floor };
+        }
+        self.last_stamped_stack_floor = floor;
+        self.last_stamped_instance_count = self.instances.len();
+    }
+
+    pub(crate) fn resolve_active_caller(&mut self) -> Option<usize> {
+        match self.active_caller_instance {
+            ActiveCaller::None => None,
+            ActiveCaller::Resolved(idx) => idx,
+            ActiveCaller::Unresolved => {
+                let resolved = resolve_caller_instance(self);
+                self.active_caller_instance = ActiveCaller::Resolved(resolved);
+                resolved
+            }
         }
     }
 
@@ -818,16 +850,17 @@ extern "C" fn store_host_call_cb(
         store.state.last_trap_code = TRAP_HOST_STORED_ERROR;
         return TRAP_HOST_STORED_ERROR;
     };
-    let cb = Arc::clone(&entry.cb);
+    // SAFETY: `store.host_funcs` is strictly append-only for the lifetime of `StoreInner`;
+    // the heap-allocated `Arc` inner target stays pinned and alive even if the `Vec` grows.
+    let cb_ptr = Arc::as_ptr(&entry.cb);
     let user_data = store.user_data_ptr;
 
-    // Identify the calling Wasm instance from the saved return PC in `GcStackChainNode`.
-    let caller_inst = resolve_caller_instance(store);
+    // Resolve the calling Wasm instance lazily only if `Caller::get_export` is invoked.
     let prev_caller = store.active_caller_instance;
-    store.active_caller_instance = caller_inst;
+    store.active_caller_instance = ActiveCaller::Unresolved;
 
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cb(store as *mut StoreInner, user_data, args_ptr, rets_ptr)
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        (*cb_ptr)(store as *mut StoreInner, user_data, args_ptr, rets_ptr)
     }));
 
     let store = unsafe { &mut *(store_ptr as *mut StoreInner) };

@@ -2815,8 +2815,15 @@ pub fn emit_store_host_trampoline(param_tys: &[Ty], result_tys: &[Ty]) -> Result
     }
 
     a.bind(lbl_trapped);
-    // Restore Wasm MXCSR and callee-saved `Xmm8..Xmm13` on BOTH normal return and trap/exn paths!
+    // Restore Wasm MXCSR (only executing serializing `ldmxcsr` when host mutated MXCSR)
+    // and callee-saved `Xmm8..Xmm13` on BOTH normal return and trap/exn paths!
+    let lbl_mxcsr_ok = a.new_label();
+    a.stmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_save_off + 4));
+    a.mov_rm(false, Gp::R10, Mem::base_disp(Gp::Rsp, mxcsr_save_off + 4));
+    a.cmp_rm(false, Gp::R10, Mem::base_disp(Gp::Rsp, mxcsr_save_off));
+    a.jcc(Cond::E, lbl_mxcsr_ok);
     a.ldmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_save_off));
+    a.bind(lbl_mxcsr_ok);
     for (i, xmm) in [
         Xmm::Xmm8,
         Xmm::Xmm9,
@@ -2882,9 +2889,15 @@ pub fn emit_store_export_entry(
     a.push(Gp::R15);
     a.sub_ri(true, Gp::Rsp, frame_sz);
 
-    // Save host MXCSR and load Wasm default MXCSR.
+    // Save host MXCSR and load Wasm default MXCSR only if control/mask bits differ from 0x1f80.
+    let lbl_mxcsr_entry_ok = a.new_label();
     a.stmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_off));
+    a.mov_rm(false, Gp::Rax, Mem::base_disp(Gp::Rsp, mxcsr_off));
+    a.and_ri(false, Gp::Rax, 0xffc0_u32 as i32);
+    a.cmp_ri(false, Gp::Rax, 0x1f80);
+    a.jcc(Cond::E, lbl_mxcsr_entry_ok);
     a.ldmxcsr_rip(RelocTarget::Rodata(ro.mxcsr_wasm));
+    a.bind(lbl_mxcsr_entry_ok);
 
     // Preserve `rets_ptr` in `Rbx`, `store_ptr` in `Rbp`, `fn_code` in `R12`, `args_ptr` in `R10`.
     a.mov_rr(true, Gp::R15, Gp::Rdi); // ctx
@@ -2958,10 +2971,17 @@ pub fn emit_store_export_entry(
 
     a.call_reg(Gp::R12);
 
-    // Restore `gc_walk_stop_rsp` and host MXCSR (preserving `R11d` and all Wasm return regs!).
+    // Restore `gc_walk_stop_rsp` and host MXCSR (skipping serializing `ldmxcsr` when unchanged,
+    // while preserving `R11d` and all Wasm return regs!).
     a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::Rsp, prev_stop_off));
     a.mov_mr(true, Mem::base_disp(Gp::Rbp, GC_OFF_WALK_STOP_RSP), Gp::R10);
+    let lbl_mxcsr_exit_ok = a.new_label();
+    a.stmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_off + 4));
+    a.mov_rm(false, Gp::R10, Mem::base_disp(Gp::Rsp, mxcsr_off + 4));
+    a.cmp_rm(false, Gp::R10, Mem::base_disp(Gp::Rsp, mxcsr_off));
+    a.jcc(Cond::E, lbl_mxcsr_exit_ok);
     a.ldmxcsr(Mem::base_disp(Gp::Rsp, mxcsr_off));
+    a.bind(lbl_mxcsr_exit_ok);
 
     a.test_rr(false, Gp::R11, Gp::R11);
     a.jcc(Cond::Ne, lbl_done);

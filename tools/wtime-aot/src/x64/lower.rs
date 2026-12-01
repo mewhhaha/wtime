@@ -599,6 +599,7 @@ struct Lower<'a> {
     trap_unreach: Option<Label>,
     trap_alloc: Option<Label>,
     trap_unaligned: Option<Label>,
+    trap_interrupt: Option<Label>,
     trap_prop: Option<Label>,
     restore_ctx: Option<Label>,
     epilogue_ok: Option<Label>,
@@ -2043,6 +2044,12 @@ impl<'a> Lower<'a> {
     fn trap_unaligned_lbl(&mut self) -> Label {
         *self
             .trap_unaligned
+            .get_or_insert_with(|| self.asm.new_label())
+    }
+
+    fn trap_interrupt_lbl(&mut self) -> Label {
+        *self
+            .trap_interrupt
             .get_or_insert_with(|| self.asm.new_label())
     }
 
@@ -13171,6 +13178,7 @@ pub fn lower_ir_to_x64_with_budget(
         trap_unreach: None,
         trap_alloc: None,
         trap_unaligned: None,
+        trap_interrupt: None,
         trap_prop: None,
         restore_ctx: None,
         epilogue_ok: None,
@@ -13426,19 +13434,14 @@ pub fn lower_ir_to_x64_with_budget(
         }
         l.asm.bind(l.bb_labels[bid as usize]);
         if layout.is_store && bb.is_loop_header {
-            let resume = l.asm.new_label();
-            let trap = l.epilogue_trap_lbl();
+            let trap_int = l.trap_interrupt_lbl();
             l.asm.mov_rm(
                 true,
                 SCRATCH_GP1,
                 Mem::base_disp(Gp::R15, super::OFF_STORE_INTERRUPT_WORD),
             );
-            l.asm.test_rr(true, SCRATCH_GP1, SCRATCH_GP1);
-            l.asm.jcc(Cond::E, resume);
-            l.asm.mov_rm(false, SCRATCH_GP1, Mem::base(SCRATCH_GP1));
-            l.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
-            l.asm.jcc(Cond::Ne, trap);
-            l.asm.bind(resume);
+            l.asm.cmp_mi8(false, Mem::base(SCRATCH_GP1), 0);
+            l.asm.jcc(Cond::Ne, trap_int);
         }
         l.cur_bb = bid;
         l.live_flags = None;
@@ -13813,6 +13816,7 @@ pub fn lower_ir_to_x64_with_budget(
         || l.trap_unreach.is_some()
         || l.trap_alloc.is_some()
         || l.trap_unaligned.is_some()
+        || l.trap_interrupt.is_some()
         || l.trap_prop.is_some()
         || l.epilogue_trap.is_some();
 
@@ -13835,9 +13839,13 @@ pub fn lower_ir_to_x64_with_budget(
         for (idx, (lbl, code)) in active_stubs.iter().copied().enumerate() {
             l.asm.bind(lbl);
             l.asm.mov_ri32(SCRATCH_GP1, u32::from(code));
-            if idx + 1 < active_stubs.len() {
+            if idx + 1 < active_stubs.len() || l.trap_interrupt.is_some() {
                 l.asm.jmp(ep_trap);
             }
+        }
+        if let Some(int_lbl) = l.trap_interrupt {
+            l.asm.bind(int_lbl);
+            l.asm.mov_rm(false, SCRATCH_GP1, Mem::base(SCRATCH_GP1));
         }
         if let Some(prop) = l.trap_prop {
             l.asm.bind(prop);

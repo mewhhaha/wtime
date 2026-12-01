@@ -9031,7 +9031,6 @@ pub fn lower_ir_to_aarch64(
                 CTX_REG,
                 crate::x64::OFF_STORE_INTERRUPT_WORD as u32,
             );
-            l.asm.cbz(true, SGP1, resume);
             l.asm.ldr_uimm(false, SGP1, SGP1, 0);
             l.asm.cbz(false, SGP1, resume);
             l.asm.b(trap);

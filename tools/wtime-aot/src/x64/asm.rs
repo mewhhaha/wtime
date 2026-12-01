@@ -1727,6 +1727,14 @@ impl Asm {
         self.alu_ri(7, is64, a, imm);
     }
 
+    /// `cmp dword/qword [mem], imm8` (`[REX.W] 83 /7 ib`).
+    pub fn cmp_mi8(&mut self, is64: bool, mem: Mem, imm: i8) {
+        self.rex_mem(is64, 0, mem, false);
+        self.emit_u8(0x83);
+        self.modrm_mem(7, mem);
+        self.emit_u8(imm as u8);
+    }
+
     fn alu_rm(&mut self, op: u8, is64: bool, dst: Gp, mem: Mem) {
         self.rex_mem(is64, dst.hi(), mem, false);
         self.emit_u8(op);
