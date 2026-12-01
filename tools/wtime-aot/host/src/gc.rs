@@ -814,18 +814,27 @@ pub(crate) unsafe fn collect_store_gc(
 
     let can_minor = !reclaim_old
         && nursery_used > 0
-        && req_usize <= store.gc.nursery_cap.max(store.gc.nursery_init_cap)
+        && req_usize <= store.gc.nursery_cap
         && old_used.saturating_add(nursery_used) <= store.gc.old_cap
         && old_used
             .saturating_add(nursery_used)
             .saturating_add(req_usize)
             <= store.gc.heap_cap;
 
-    if can_minor {
-        unsafe { collect_minor_gc(store, gc_call_ret_rsp) };
-        return Ok(());
+    let res = if can_minor {
+        unsafe { collect_minor_gc(store, req_usize, gc_call_ret_rsp) };
+        Ok(())
+    } else {
+        unsafe { collect_major_gc(store, req_bytes, gc_call_ret_rsp, reclaim_old) }
+    };
+    if res.is_ok() {
+        assert!(
+            store.state.gc_alloc_ptr.saturating_add(req_bytes) <= store.state.gc_alloc_limit
+                && store.gc.nursery_commit >= SPACE_START_PAD + store.gc.nursery_cap,
+            "collect_store_gc returned Ok without committed nursery headroom for req_bytes={req_bytes}"
+        );
     }
-    unsafe { collect_major_gc(store, req_bytes, gc_call_ret_rsp, reclaim_old) }
+    res
 }
 
 struct Collector<'a> {
@@ -1213,7 +1222,7 @@ unsafe fn trace_all_strong_roots(
 /// Fast Young-Nursery Minor GC: evacuates only live Young Nursery objects into active Old Space,
 /// scanning only dirty 512-byte Old Space cards (zero `mprotect`/`madvise` syscalls, zero copying
 /// of Old Space objects, and NO `extern_arena` sweep).
-unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
+unsafe fn collect_minor_gc(store: &mut StoreInner, req_usize: usize, gc_call_ret_rsp: u64) {
     store.sync_type_descs();
     let types_snap = Arc::clone(&store.types_snapshot);
     let code_ranges = store.sync_code_ranges();
@@ -1528,6 +1537,8 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
         } else {
             store.gc.nursery_init_cap
         };
+    let min_needed_cap =
+        ((req_usize.max(store.gc.nursery_init_cap) + 4095) & !4095).min(store.gc.nursery_cap);
     if adaptive_max > store.gc.nursery_cap
         && nursery_used >= store.gc.nursery_cap / 2
         && promoted_bytes.saturating_mul(4) <= nursery_used
@@ -1540,14 +1551,13 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
         {
             store.gc.nursery_cap = grown;
         }
-    } else if store.gc.nursery_cap > store.gc.nursery_init_cap
+    } else if store.gc.nursery_cap > min_needed_cap
         && (store.gc.nursery_cap > adaptive_max
             || promoted_bytes.saturating_mul(2) > nursery_used
             || old_used_after.saturating_add(store.gc.nursery_cap) > store.gc.old_cap)
     {
-        let cap = store.gc.nursery_init_cap;
-        store.gc.shrink_nursery(cap);
-        store.gc.nursery_cap = cap;
+        store.gc.shrink_nursery(min_needed_cap);
+        store.gc.nursery_cap = min_needed_cap;
     }
     store.state.gc_alloc_ptr = nursery_base;
     store.state.gc_alloc_limit = nursery_base + store.gc.nursery_cap as u64;

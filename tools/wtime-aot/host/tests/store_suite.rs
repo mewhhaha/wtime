@@ -3482,3 +3482,56 @@ fn store_memoryless_transitive_cross_module_call_preserves_r13_r14_gc_and_scalar
         .expect("capture_snapshot after transitive cross-module GC");
     assert!(snap.heap_bytes_len() > 0);
 }
+
+/// Regression test for Minor GC shrinking `nursery_cap` below `req_bytes` when a prior large
+/// allocation had grown `nursery_cap` above `adaptive_max` and a subsequent large dynamic
+/// `array.new` satisfied `can_minor` (previously caused `mprotect(PROT_NONE)` + SIGSEGV while
+/// initializing the newly allocated array).
+#[test]
+fn minor_gc_preserves_nursery_headroom_for_large_array_alloc() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .gc_heap_initial_size(256 * 1024);
+    let engine = Engine::new(&cfg).expect("engine");
+
+    let wat = r#"(module
+        (type $u16arr (array (mut i16)))
+        (global $g1 (mut (ref null $u16arr)) (ref.null $u16arr))
+        (global $g2 (mut (ref null $u16arr)) (ref.null $u16arr))
+        (global $g3 (mut (ref null $u16arr)) (ref.null $u16arr))
+
+        (func (export "alloc_three_large") (param $len i32) (result i32)
+            (local $a1 (ref $u16arr))
+            (local $a2 (ref $u16arr))
+            (local $a3 (ref $u16arr))
+            ;; 1st large alloc (> nursery_init_cap): triggers Major GC, grows nursery_cap to ~4 MiB.
+            (local.set $a1 (array.new $u16arr (i32.const 11) (local.get $len)))
+            (global.set $g1 (local.get $a1))
+            ;; 2nd large alloc: triggers Major GC, promotes $a1 to Old Space (growing old_cap >= 8 MiB)
+            ;; while keeping nursery_cap at ~4 MiB and placing $a2 in the nursery.
+            (local.set $a2 (array.new $u16arr (i32.const 22) (local.get $len)))
+            (global.set $g2 (local.get $a2))
+            ;; 3rd large alloc: hits `can_minor` (old_used + nursery_used <= old_cap, req <= nursery_cap).
+            ;; Minor GC MUST NOT shrink nursery_cap below `req_usize` before returning Ok(()).
+            (local.set $a3 (array.new $u16arr (i32.const 33) (local.get $len)))
+            (global.set $g3 (local.get $a3))
+            (i32.add
+                (array.get_u $u16arr (local.get $a1) (i32.sub (local.get $len) (i32.const 1)))
+                (i32.add
+                    (array.get_u $u16arr (local.get $a2) (i32.sub (local.get $len) (i32.const 1)))
+                    (array.get_u $u16arr (local.get $a3) (i32.sub (local.get $len) (i32.const 1))))))
+    )"#;
+
+    let module = Module::new(&engine, parse_wat(wat)).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).expect("instantiate");
+    let alloc_three_large = inst
+        .get_typed_func::<i32, i32>(&mut store, "alloc_three_large")
+        .unwrap();
+    // 2,000,000 u16 elements (~3.81 MiB): well above 1 MiB nursery_init_cap, while two live
+    // arrays (~7.63 MiB) fit inside the 8 MiB Old Space grown by the 2nd allocation so the
+    // 3rd allocation deterministically takes `can_minor` -> `collect_minor_gc`.
+    let got = alloc_three_large.call(&mut store, 2_000_000).unwrap();
+    assert_eq!(got, 11 + 22 + 33);
+}
