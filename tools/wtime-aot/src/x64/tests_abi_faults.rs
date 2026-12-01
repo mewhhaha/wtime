@@ -3401,3 +3401,195 @@ int main(int argc, char **argv) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn blot_memory64_x64_and_c_parity() {
+    use super::tests_unit::{enc_body, export_sec, func_sec, leb_u32, section, wasm_module};
+    use std::process::Command;
+
+    // Memory64 BlotCdylib module:
+    //   memory 0: i64 min=1 max=4 (flags=0x05: has_max | memory64)
+    //   active data segment at i64.const 16: [0x11, 0x22, 0x33, 0x44]
+    //   f0 "read_u32"(addr: i64) -> i64: i64.extend_i32_u(i32.load offset=0 (addr))
+    //   f1 "grow_and_write"(delta: i64) -> i64:
+    //      old = memory.grow(delta); if old < 0 return -1;
+    //      store u64 0xdead_beef_cafe_babe at (old << 16) + 8;
+    //      memory.fill at (old << 16) + 32, val=0x5a, len=16;
+    //      memory.copy dst=(old << 16) + 64, src=(old << 16) + 32, len=16;
+    //      return v128.load((old << 16) + 64) lane0 + memory.size
+    let ty_body = vec![1u8, 0x60, 1, 0x7e, 1, 0x7e]; // (i64) -> i64
+    let f0 = [
+        0x20, 0, // local.get 0 (i64 addr)
+        0x28, 2, 0, // i32.load align=4 offset=0
+        0xad, // i64.extend_i32_u
+    ];
+    let mut f1 = Vec::new();
+    // l1 = memory.grow(l0)
+    f1.extend_from_slice(&[0x20, 0, 0x40, 0x00, 0x22, 1]);
+    // if l1 < 0 return -1
+    f1.extend_from_slice(&[0x42, 0, 0x53, 0x04, 0x40, 0x42, 0x7f, 0x0f, 0x0b]);
+    // l2 = l1 << 16 (base of newly grown page)
+    f1.extend_from_slice(&[0x20, 1, 0x42, 16, 0x86, 0x21, 2]);
+    // i64.store offset=8 (l2, 0x1234_5678_9abc_def0)
+    f1.extend_from_slice(&[0x20, 2, 0x42]);
+    // signed LEB128 for 0x1234_5678
+    {
+        let mut v: i64 = 0x1234_5678;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+            if !done {
+                b |= 0x80;
+            }
+            f1.push(b);
+            if done {
+                break;
+            }
+        }
+    }
+    f1.extend_from_slice(&[0x37, 3, 8]); // i64.store align=8 offset=8
+    // memory.fill(l2 + 32, 0x5a, 16)
+    f1.extend_from_slice(&[
+        0x20, 2, 0x42, 32, 0x7c, // dst: i64
+        0x41, 0xda, 0x00, // val: i32 (0x5a in signed LEB128)
+        0x42, 16, // n: i64
+        0xfc, 0x0b, 0x00, // memory.fill 0
+    ]);
+    // memory.copy(l2 + 64, l2 + 32, 16)
+    f1.extend_from_slice(&[
+        0x20, 2, 0x42, 0xc0, 0x00, 0x7c, // dst: i64 (64 in signed LEB128)
+        0x20, 2, 0x42, 32, 0x7c, // src: i64
+        0x42, 16, // n: i64
+        0xfc, 0x0a, 0x00, 0x00, // memory.copy 0 0
+    ]);
+    // return (i64.load offset=8 (l2)) + (i64x2.extract_lane 0 (v128.load offset=64 (l2)) & 0xff) + memory.size(0)
+    f1.extend_from_slice(&[0x20, 2, 0x29, 3, 8]); // i64.load offset=8
+    f1.extend_from_slice(&[0x20, 2, 0xfd, 0x00, 0x00, 64]); // v128.load align=0 offset=64
+    f1.extend_from_slice(&[0xfd, 0x1d, 0x00]); // i64x2.extract_lane 0
+    f1.extend_from_slice(&[0x42, 0xff, 0x01, 0x83, 0x7c]); // & 0xff; i64.add
+    f1.extend_from_slice(&[0x3f, 0x00, 0x7c]); // memory.size 0; i64.add
+
+    let mut code = vec![2u8];
+    code.extend_from_slice(&enc_body(&[], &f0));
+    code.extend_from_slice(&enc_body(&[(2, 0x7e)], &f1));
+    // Active data segment at i64.const 16: [0x11, 0x22, 0x33, 0x44]
+    let mut data = vec![1u8, 0, 0x42, 16, 0x0b];
+    leb_u32(&mut data, 4);
+    data.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        func_sec(&[0, 0]),
+        section(5, &[1, 0x05, 1, 4]), // memory64 min=1 max=4
+        export_sec(&[
+            ("read_u32", 0, 0),
+            ("grow_and_write", 0, 1),
+            ("memory", 2, 0),
+        ]),
+        section(10, &code),
+        section(11, &data),
+    ]);
+
+    let root = crate::build::create_fresh_test_root("wtime-aot-blot-mem64");
+    let x64_so = root.0.join("x64_m64.so");
+    let c_so = root.0.join("c_m64.so");
+    let x64_bytes = super::compile_wasm_to_x64_so(
+        &wasm,
+        &super::X64CompileOptions {
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("x64 memory64 BlotCdylib compile");
+    std::fs::write(&x64_so, &x64_bytes).unwrap();
+
+    crate::cgen::build_c_blot_cdylib(
+        &wasm,
+        &root.0.join("c_cache"),
+        "native",
+        Some(1),
+        crate::cgen::COpt::O2,
+        Some(Duration::from_secs(60)),
+        &c_so,
+    )
+    .expect("c backend memory64 BlotCdylib compile failed");
+
+    const DRIVER_C: &str = r#"
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef void *(*FnNew)(void *, void *, uint64_t, uint8_t *);
+typedef void (*FnDrop)(void *);
+typedef int32_t (*FnCall)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+
+static int run_one(const char *path, const char *label) {
+    void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!dl) { fprintf(stderr, "[%s] dlopen: %s\n", label, dlerror()); return 1; }
+    FnNew f_new = (FnNew)dlsym(dl, "blot_aot_new");
+    FnDrop f_drop = (FnDrop)dlsym(dl, "blot_aot_drop");
+    FnCall f_call = (FnCall)dlsym(dl, "blot_aot_call_export");
+    if (!f_new || !f_drop || !f_call) return 2;
+
+    uint8_t tr = 0;
+    void *h = f_new(NULL, NULL, 0, &tr);
+    if (!h || tr != 0) { fprintf(stderr, "[%s] new failed tr=%u\n", label, tr); return 3; }
+
+    uint64_t res = 0;
+    // Active data at i64 16 = 0x44332211
+    if (f_call(h, (const uint8_t *)"read_u32", 8, 16, &res, &tr) != 0 || res != 0x44332211ULL) {
+        fprintf(stderr, "[%s] read_u32(16) failed res=0x%llx tr=%u\n", label, (unsigned long long)res, tr);
+        return 4;
+    }
+    // 64-bit wrap-around addr = UINT64_MAX must trap TRAP_OOB (2)!
+    tr = 0;
+    if (f_call(h, (const uint8_t *)"read_u32", 8, UINT64_MAX, &res, &tr) != 1 || tr != 2) {
+        fprintf(stderr, "[%s] read_u32(UINT64_MAX) did not trap OOB tr=%u\n", label, tr);
+        return 5;
+    }
+    // High 64-bit addr (1ULL << 33) must trap TRAP_OOB (2)!
+    tr = 0;
+    if (f_call(h, (const uint8_t *)"read_u32", 8, 1ULL << 33, &res, &tr) != 1 || tr != 2) {
+        fprintf(stderr, "[%s] read_u32(8GiB) did not trap OOB tr=%u\n", label, tr);
+        return 6;
+    }
+    // Grow by 2 pages (1 -> 3 pages): expected = 0x12345678 + 0x5a + 3
+    if (f_call(h, (const uint8_t *)"grow_and_write", 14, 2, &res, &tr) != 0 || res != (0x12345678ULL + 0x5aULL + 3ULL)) {
+        fprintf(stderr, "[%s] grow_and_write(2) failed res=0x%llx tr=%u\n", label, (unsigned long long)res, tr);
+        return 7;
+    }
+    // Growing by 2 more pages (3 + 2 = 5 > max 4) returns -1!
+    if (f_call(h, (const uint8_t *)"grow_and_write", 14, 2, &res, &tr) != 0 || res != UINT64_MAX) {
+        fprintf(stderr, "[%s] grow_and_write overflow expected -1, got 0x%llx\n", label, (unsigned long long)res);
+        return 8;
+    }
+    f_drop(h);
+    dlclose(dl);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 99;
+    int rc = run_one(argv[1], "x64");
+    if (rc != 0) return rc;
+    rc = run_one(argv[2], "c");
+    if (rc != 0) return 100 + rc;
+    return 0;
+}
+"#;
+    let Some(driver) = compile_c_test_bin(&root.0, "mem64_driver", DRIVER_C, &["-ldl"]) else {
+        return;
+    };
+    let out = Command::new(&driver)
+        .args([x64_so.to_str().unwrap(), c_so.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "blot_memory64 driver failed ({:?}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -216,7 +216,8 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
     };
     let (addr, _) = e.pop()?;
     let trap = e.trap_oob_goto();
-    if offset > u32::MAX as u64 {
+    let is64 = memory == 0 && module.memory64;
+    if !is64 && offset > u32::MAX as u64 {
         e.line(trap);
         e.set_unreachable();
         return Ok(());
@@ -236,16 +237,25 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
         8 => ("wt_u64u", "uint64_t", "tm64"),
         _ => ("wt_u128u", "wt_v128", "tm128"),
     };
-    let (mem_base, mem_len, load_macro) = if memory == 0 {
-        ("mb".to_string(), ml.to_string(), "WT_L")
+    let (mem_base, mem_len, load_macro, store_macro) = if memory == 0 {
+        if is64 {
+            ("mb".to_string(), ml.to_string(), "WT_L64", "WT_S64")
+        } else {
+            ("mb".to_string(), ml.to_string(), "WT_L", "WT_S")
+        }
     } else {
         (
             format!("ctx->ro_ptr_{memory}"),
             format!("ctx->ro_len_{memory}"),
             "WT_L_RO",
+            "WT_S",
         )
     };
-    let args = format!("{bytes}ULL, {unaligned_ty}, {mem_base}, {mem_len}, (uint32_t)({addr}), {offset}u");
+    let args = if is64 {
+        format!("{bytes}ULL, {unaligned_ty}, {mem_base}, {mem_len}, (uint64_t)({addr}), {offset}ULL")
+    } else {
+        format!("{bytes}ULL, {unaligned_ty}, {mem_base}, {mem_len}, (uint32_t)({addr}), {offset}u")
+    };
     if is_store {
         let v = vector.unwrap();
         let value = if let Some(lane) = lane {
@@ -253,7 +263,7 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
         } else {
             v
         };
-        e.line(&format!("WT_S({args}, {value});"));
+        e.line(&format!("{store_macro}({args}, {value});"));
         return Ok(());
     }
     e.declare(raw, raw_ty);

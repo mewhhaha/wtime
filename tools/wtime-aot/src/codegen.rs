@@ -182,6 +182,12 @@ pub fn generate_target_with_deadline(
     check_dl("rust codegen validate")?;
     let m = validated.decoded();
     let module = Module::new(m, flat64, target)?;
+    if target == Target::BlotCdylib && module.memory64 {
+        return Err(
+            "Rust backend does not support memory64 Blot cdylibs; use --backend x64 or --backend c"
+                .into(),
+        );
+    }
     if !module.host_ro_mems.is_empty() {
         return Err(
             "Rust backend does not support multi-memory host_ro views; use --backend x64 or --backend c"
@@ -2146,9 +2152,6 @@ impl Module {
             .memories
             .first()
             .is_some_and(|mt| mt.index_type == wtime_types::IndexType::I64);
-        if target == Target::BlotCdylib && memory64 {
-            return Err("Blot cdylib target does not support memory64".into());
-        }
         if m.memories
             .first()
             .is_some_and(|mt| mt.page_size_log2 != 16 || mt.shared)
