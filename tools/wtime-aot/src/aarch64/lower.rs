@@ -24,13 +24,15 @@ use crate::x64::gc_rt::{
 };
 use crate::x64::ir::{
     AtomicRmwOp, AtomicWidth, ByteMaskCombine, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp,
-    GcFieldLoadKind, GcHeapTarget, IntBinOp, IrFunc, LoadKind, Op, SimdLaneKind, SimdSplatKind,
-    StoreKind, Term, TruncOp, Ty, Val, ValRange, VecElemKind, VecReduceKind,
+    GcFieldLoadKind, GcHeapTarget, Inst, IntBinOp, IrFunc, LoadKind, Op, SimdLaneKind,
+    SimdSplatKind, StoreKind, Term, TruncOp, Ty, Val, ValRange, VecElemKind, VecReduceKind,
 };
 use crate::x64::module::{
-    GC_DISPLAY_LEN, GC_EXT_I31_TAG_HI, GC_HDR_KIND_ARRAY, GC_HDR_KIND_INTERNAL_EXTERN,
-    GC_HDR_KIND_STRUCT, GcCanonType, GcCompositeInfo, GcStorageKind, X64Module,
+    CompileBudget, GC_DISPLAY_LEN, GC_EXT_I31_TAG_HI, GC_HDR_KIND_ARRAY,
+    GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT, GcCanonType, GcCompositeInfo, GcStorageKind,
+    X64Module,
 };
+use crate::x64::opt::CfgDom;
 use crate::x64::{
     CtxLayout, HELPER_ATOMIC_NOTIFY, HELPER_ATOMIC_WAIT, HELPER_EXTRA_MEM_COPY,
     HELPER_EXTRA_MEM_FILL, HELPER_EXTRA_MEM_GROW, HELPER_GC_ARRAY_COPY, HELPER_GC_ARRAY_FILL,
@@ -320,16 +322,9 @@ struct LowerA64<'a> {
     module: &'a X64Module,
     asm: A64Asm,
     bb_labels: Vec<Label>,
-    trap_oob: Option<Label>,
-    trap_table_oob: Option<Label>,
-    trap_ci: Option<Label>,
-    trap_div0: Option<Label>,
-    trap_int_ovf: Option<Label>,
-    trap_inv_conv: Option<Label>,
-    trap_unreach: Option<Label>,
-    trap_stack: Option<Label>,
-    trap_alloc: Option<Label>,
-    trap_unaligned: Option<Label>,
+    trap_block_codes: &'a [Option<u8>],
+    trap_stubs: Vec<(u8, Label)>,
+    stack_check_trap: Option<Label>,
     trap_prop: Option<Label>,
     epilogue_ok: Option<Label>,
     epilogue_trap: Option<Label>,
@@ -337,6 +332,7 @@ struct LowerA64<'a> {
     edge_tramp_cache: HashMap<(u32, u32, u32), Label>,
     cur_bb: u32,
     cur_inst: u32,
+    elided_gc_null_checks: Vec<Vec<u32>>,
     /// Lazily populated map of SSA `Val`s whose AArch64 defining write guarantees bits `32..63 == 0`,
     /// allowing redundant `uxtw` on `I32WrapI64`/`I64ExtendI32U` to be elided.
     val_upper32_zero: Option<Vec<bool>>,
@@ -815,46 +811,29 @@ impl<'a> LowerA64<'a> {
         }
     }
 
-    fn trap_oob_lbl(&mut self) -> Label {
-        *self.trap_oob.get_or_insert_with(|| self.asm.new_label())
+    fn needs_gc_null_check(&self) -> bool {
+        !self
+            .elided_gc_null_checks
+            .get(self.cur_bb as usize)
+            .is_some_and(|insts| insts.binary_search(&self.cur_inst).is_ok())
     }
-    fn trap_table_oob_lbl(&mut self) -> Label {
-        *self
-            .trap_table_oob
-            .get_or_insert_with(|| self.asm.new_label())
+
+    fn emit_gc_null_check(&mut self, r: Reg) {
+        if self.needs_gc_null_check() {
+            let trap = self.trap_label(TRAP_INDIRECT_CALL);
+            self.asm.cbz(true, r, trap);
+        }
     }
-    fn trap_ci_lbl(&mut self) -> Label {
-        *self.trap_ci.get_or_insert_with(|| self.asm.new_label())
+
+    fn trap_label(&mut self, code: u8) -> Label {
+        if let Some(&(_, label)) = self.trap_stubs.iter().find(|&&(c, _)| c == code) {
+            return label;
+        }
+        let label = self.asm.new_label();
+        self.trap_stubs.push((code, label));
+        label
     }
-    fn trap_div0_lbl(&mut self) -> Label {
-        *self.trap_div0.get_or_insert_with(|| self.asm.new_label())
-    }
-    fn trap_int_ovf_lbl(&mut self) -> Label {
-        *self
-            .trap_int_ovf
-            .get_or_insert_with(|| self.asm.new_label())
-    }
-    fn trap_inv_conv_lbl(&mut self) -> Label {
-        *self
-            .trap_inv_conv
-            .get_or_insert_with(|| self.asm.new_label())
-    }
-    fn trap_unreach_lbl(&mut self) -> Label {
-        *self
-            .trap_unreach
-            .get_or_insert_with(|| self.asm.new_label())
-    }
-    fn trap_stack_lbl(&mut self) -> Label {
-        *self.trap_stack.get_or_insert_with(|| self.asm.new_label())
-    }
-    fn trap_alloc_lbl(&mut self) -> Label {
-        *self.trap_alloc.get_or_insert_with(|| self.asm.new_label())
-    }
-    fn trap_unaligned_lbl(&mut self) -> Label {
-        *self
-            .trap_unaligned
-            .get_or_insert_with(|| self.asm.new_label())
-    }
+
     fn trap_prop_lbl(&mut self) -> Label {
         *self.trap_prop.get_or_insert_with(|| self.asm.new_label())
     }
@@ -1128,7 +1107,7 @@ impl<'a> LowerA64<'a> {
             self.emit_bounds_check(addr, offset.saturating_add(access_bytes));
             return (addr, offset);
         }
-        let oob = self.trap_oob_lbl();
+        let oob = self.trap_label(TRAP_OOB);
         let Some(end_off) = offset.checked_add(access_bytes) else {
             self.asm.b(oob);
             return (addr, offset);
@@ -1217,7 +1196,7 @@ impl<'a> LowerA64<'a> {
         } else {
             self.asm.uxtw(SGP1, ar);
         }
-        let oob = self.trap_oob_lbl();
+        let oob = self.trap_label(TRAP_OOB);
         if self.layout.is_store {
             if offset != 0 {
                 if offset < 4096 && !is64 {
@@ -1363,7 +1342,7 @@ impl<'a> LowerA64<'a> {
     }
 
     fn emit_bounds_check_maybe_barrier(&mut self, addr: Reg, end_off: u64, with_barrier: bool) {
-        let oob = self.trap_oob_lbl();
+        let oob = self.trap_label(TRAP_OOB);
         if !self.layout.memory64 {
             // Zero-extend 32-bit guest address into 64-bit SGP2.
             self.asm.uxtw(SGP2, addr);
@@ -1474,7 +1453,7 @@ impl<'a> LowerA64<'a> {
     /// (`TRAP_OOB`). Leaves the host pointer in `SGP1 (X16)`.
     fn emit_atomic_ea(&mut self, mem: u32, addr: Val, offset: u64, width: u32) {
         let is64 = self.module.mem_is_64(mem);
-        let trap_oob = self.trap_oob_lbl();
+        let trap_oob = self.trap_label(TRAP_OOB);
         let ar = self.gp_read(addr, SGP1);
         if is64 {
             if ar != SGP1 {
@@ -1496,7 +1475,7 @@ impl<'a> LowerA64<'a> {
             }
         }
         if width > 1 {
-            let trap_unaligned = self.trap_unaligned_lbl();
+            let trap_unaligned = self.trap_label(TRAP_UNALIGNED_ATOMIC);
             let k = width.trailing_zeros() as u8;
             self.asm.tst_imm_low_bits(false, SGP1, k);
             self.asm.b_cond(Cond::Ne, trap_unaligned);
@@ -1649,7 +1628,7 @@ impl<'a> LowerA64<'a> {
             .ok_or("aarch64: GC alloc without GcCtxLayout")?
             .gc_state_off;
         let lbl_have = self.asm.new_label();
-        let trap_alloc = self.trap_alloc_lbl();
+        let trap_alloc = self.trap_label(TRAP_ALLOC_FAILED);
         let sz_i32 =
             i32::try_from(size_bytes).map_err(|_| "aarch64: fixed GC alloc size exceeds i32")?;
         if self.layout.is_store {
@@ -1747,7 +1726,7 @@ impl<'a> LowerA64<'a> {
             .ok_or("aarch64: GC array alloc without GcCtxLayout")?
             .gc_state_off;
         let lbl_have = self.asm.new_label();
-        let trap_alloc = self.trap_alloc_lbl();
+        let trap_alloc = self.trap_label(TRAP_ALLOC_FAILED);
         let lr = self.gp_read(len_val, SGP1);
         self.asm.uxtw(SGP2, lr);
         if elem_sz > 1 {
@@ -2455,7 +2434,7 @@ impl<'a> LowerA64<'a> {
     fn emit_edge_moves(&mut self, target_bb: u32, args: ValRange) {
         let params = &self.ir.blocks[target_bb as usize].params;
         let arg_vals = self.ir.pool_slice(args);
-        if params.is_empty() {
+        if params.is_empty() || self.trap_block_codes[target_bb as usize].is_some() {
             return;
         }
         let mut moves = Vec::with_capacity(params.len());
@@ -2470,7 +2449,7 @@ impl<'a> LowerA64<'a> {
     }
 
     fn edge_has_moves(&self, target_bb: u32, args: ValRange) -> bool {
-        if args.len == 0 {
+        if args.len == 0 || self.trap_block_codes[target_bb as usize].is_some() {
             return false;
         }
         let params = &self.ir.blocks[target_bb as usize].params;
@@ -2522,8 +2501,8 @@ impl<'a> LowerA64<'a> {
     }
 
     fn emit_trunc(&mut self, op: TruncOp, dst: Reg, src: VReg) {
-        let inv = self.trap_inv_conv_lbl();
-        let ovf = self.trap_int_ovf_lbl();
+        let inv = self.trap_label(TRAP_INVALID_CONV);
+        let ovf = self.trap_label(TRAP_INT_OVERFLOW);
         match op {
             // ARMv8-A `fcvtzs` / `fcvtzu` natively implements Wasm saturating trunc semantics in 1 instruction!
             TruncOp::I32F32SatS => self.asm.fcvtzs(false, false, dst, src),
@@ -2634,8 +2613,8 @@ impl<'a> LowerA64<'a> {
     /// Returns `false` if a statically empty table branched unconditionally to `TRAP_INDIRECT_CALL`.
     fn emit_ci_dispatch(&mut self, ci_id: u32, is_tail_jump: bool) -> bool {
         let ci = self.layout.ci_tables[ci_id as usize];
-        let toob = self.trap_table_oob_lbl();
-        let bad = self.trap_ci_lbl();
+        let toob = self.trap_label(TRAP_TABLE_OOB);
+        let bad = self.trap_label(TRAP_INDIRECT_CALL);
         if self.layout.is_store {
             if ci.is_call_ref {
                 emit_load_off(
@@ -3083,7 +3062,7 @@ impl<'a> LowerA64<'a> {
         self.asm.b(prop);
         self.asm.bind(lbl_ok);
 
-        if !ret_vals.is_empty() {
+        if !ret_vals.is_empty() && self.trap_block_codes[ok_bb.0 as usize].is_none() {
             let mut moves = Vec::with_capacity(ret_vals.len());
             for ((&rv, &ty), slot) in ret_vals.iter().zip(&ret_tys).zip(ret_layout.slots) {
                 let src = match slot {
@@ -3265,7 +3244,7 @@ impl<'a> LowerA64<'a> {
                 self.asm.rorv(is64, d, ar, SGP3);
             }
             IntBinOp::DivU => {
-                let div0 = self.trap_div0_lbl();
+                let div0 = self.trap_label(TRAP_DIV_ZERO);
                 self.asm.cbz(is64, br, div0);
                 self.asm.udiv(is64, d, ar, br);
             }
@@ -3273,7 +3252,7 @@ impl<'a> LowerA64<'a> {
                 self.asm.udiv(is64, d, ar, br);
             }
             IntBinOp::RemU => {
-                let div0 = self.trap_div0_lbl();
+                let div0 = self.trap_label(TRAP_DIV_ZERO);
                 self.asm.cbz(is64, br, div0);
                 self.asm.udiv(is64, SGP3, ar, br);
                 self.asm.msub(is64, d, SGP3, br, ar);
@@ -3283,8 +3262,8 @@ impl<'a> LowerA64<'a> {
                 self.asm.msub(is64, d, SGP3, br, ar);
             }
             IntBinOp::DivS => {
-                let div0 = self.trap_div0_lbl();
-                let ovf = self.trap_int_ovf_lbl();
+                let div0 = self.trap_label(TRAP_DIV_ZERO);
+                let ovf = self.trap_label(TRAP_INT_OVERFLOW);
                 let ok = self.asm.new_label();
                 self.asm.cbz(is64, br, div0);
                 if is64 {
@@ -3307,7 +3286,7 @@ impl<'a> LowerA64<'a> {
             IntBinOp::RemS => {
                 // Note: ARMv8 `sdiv(MIN, -1)` returns `MIN`, and `msub(MIN, -1, MIN) == 0`!
                 // Zero overflow trap needed on `RemS`, ONLY div-by-zero check!
-                let div0 = self.trap_div0_lbl();
+                let div0 = self.trap_label(TRAP_DIV_ZERO);
                 self.asm.cbz(is64, br, div0);
                 self.asm.sdiv(is64, SGP3, ar, br);
                 self.asm.msub(is64, d, SGP3, br, ar);
@@ -3448,7 +3427,7 @@ impl<'a> LowerA64<'a> {
             IntBinOp::Xor => self.asm.eor_r(is64, d, ar, SGP2),
             IntBinOp::DivU | IntBinOp::DivUNz => {
                 if imm == 0 {
-                    let div0 = self.trap_div0_lbl();
+                    let div0 = self.trap_label(TRAP_DIV_ZERO);
                     self.asm.b(div0);
                 } else {
                     self.asm.udiv(is64, d, ar, SGP2);
@@ -3456,7 +3435,7 @@ impl<'a> LowerA64<'a> {
             }
             IntBinOp::RemU | IntBinOp::RemUNz => {
                 if imm == 0 {
-                    let div0 = self.trap_div0_lbl();
+                    let div0 = self.trap_label(TRAP_DIV_ZERO);
                     self.asm.b(div0);
                 } else {
                     self.asm.udiv(is64, SGP3, ar, SGP2);
@@ -3465,11 +3444,11 @@ impl<'a> LowerA64<'a> {
             }
             IntBinOp::DivS => {
                 if imm == 0 {
-                    let div0 = self.trap_div0_lbl();
+                    let div0 = self.trap_label(TRAP_DIV_ZERO);
                     self.asm.b(div0);
                 } else {
                     if imm == -1 {
-                        let ovf = self.trap_int_ovf_lbl();
+                        let ovf = self.trap_label(TRAP_INT_OVERFLOW);
                         if is64 {
                             self.asm.mov_imm64(SGP3, i64::MIN as u64);
                         } else {
@@ -3483,7 +3462,7 @@ impl<'a> LowerA64<'a> {
             }
             IntBinOp::RemS => {
                 if imm == 0 {
-                    let div0 = self.trap_div0_lbl();
+                    let div0 = self.trap_label(TRAP_DIV_ZERO);
                     self.asm.b(div0);
                 } else {
                     self.asm.sdiv(is64, SGP3, ar, SGP2);
@@ -4010,7 +3989,7 @@ impl<'a> LowerA64<'a> {
                 let r = res.unwrap();
                 let t64 = self.layout.table_is_64(table);
                 let ir = self.gp_read(idx, SGP1);
-                let toob = self.trap_table_oob_lbl();
+                let toob = self.trap_label(TRAP_TABLE_OOB);
                 if self.layout.is_store {
                     emit_load_off(
                         &mut self.asm,
@@ -4095,7 +4074,7 @@ impl<'a> LowerA64<'a> {
             Op::TableSet { table, idx, val } => {
                 let t64 = self.layout.table_is_64(table);
                 let ir = self.gp_read(idx, SGP1);
-                let toob = self.trap_table_oob_lbl();
+                let toob = self.trap_label(TRAP_TABLE_OOB);
                 if self.layout.is_store {
                     emit_load_off(
                         &mut self.asm,
@@ -7623,18 +7602,16 @@ impl<'a> LowerA64<'a> {
             }
             Op::I31GetS(v) => {
                 let r = res.unwrap();
-                let trap = self.trap_ci_lbl();
                 let vr = self.gp_read(v, SGP1);
-                self.asm.cbz(true, vr, trap);
+                self.emit_gc_null_check(vr);
                 let d = self.gp_write_reg(r);
                 self.asm.asr_imm(false, d, vr, 1);
                 self.gp_commit(r, d);
             }
             Op::I31GetU(v) => {
                 let r = res.unwrap();
-                let trap = self.trap_ci_lbl();
                 let vr = self.gp_read(v, SGP1);
-                self.asm.cbz(true, vr, trap);
+                self.emit_gc_null_check(vr);
                 let d = self.gp_write_reg(r);
                 self.asm.lsr_imm(false, d, vr, 1);
                 self.gp_commit(r, d);
@@ -7820,14 +7797,13 @@ impl<'a> LowerA64<'a> {
                 kind,
             } => {
                 let r = res.unwrap();
-                let trap = self.trap_ci_lbl();
                 let gt = self.module.gc_type(ty);
                 let foff = match &gt.composite {
                     GcCompositeInfo::Struct { fields, .. } => fields[field as usize].offset as i32,
                     _ => return Err("aarch64: StructGet on non-struct type".into()),
                 };
                 let or = self.gp_read(obj, SGP2);
-                self.asm.cbz(true, or, trap);
+                self.emit_gc_null_check(or);
                 self.emit_gc_field_load(r, or, foff, kind);
             }
             Op::StructSet {
@@ -7836,14 +7812,13 @@ impl<'a> LowerA64<'a> {
                 field,
                 val,
             } => {
-                let trap = self.trap_ci_lbl();
                 let gt = self.module.gc_type(ty);
                 let fd = match &gt.composite {
                     GcCompositeInfo::Struct { fields, .. } => fields[field as usize],
                     _ => return Err("aarch64: StructSet on non-struct type".into()),
                 };
                 let or = self.gp_read(obj, SGP2);
-                self.asm.cbz(true, or, trap);
+                self.emit_gc_null_check(or);
                 self.emit_gc_storage_store(or, fd.offset as i32, fd.storage, val);
                 if matches!(fd.storage, GcStorageKind::GcRef | GcStorageKind::ExternRef)
                     && !matches!(
@@ -7997,7 +7972,7 @@ impl<'a> LowerA64<'a> {
                     .layout
                     .data_dropped_off
                     .ok_or("aarch64: ArrayNewData missing data_dropped_off")?;
-                let trap_oob = self.trap_oob_lbl();
+                let trap_oob = self.trap_label(TRAP_OOB);
                 let lr = self.gp_read(len, SGP1);
                 self.asm.uxtw(SGP2, lr);
                 if elem_sz > 1 {
@@ -8087,7 +8062,7 @@ impl<'a> LowerA64<'a> {
                     .layout
                     .elem_dropped_off
                     .ok_or("aarch64: ArrayNewElem missing elem_dropped_off")?;
-                let trap_oob = self.trap_oob_lbl();
+                let trap_oob = self.trap_label(TRAP_OOB);
                 let lr = self.gp_read(len, SGP1);
                 self.asm.uxtw(SGP2, lr);
                 let sr = self.gp_read(src, SGP1);
@@ -8167,12 +8142,11 @@ impl<'a> LowerA64<'a> {
                 };
                 let ar = self.gp_read(arr, SGP2);
                 if !checked {
-                    let trap_ci = self.trap_ci_lbl();
-                    self.asm.cbz(true, ar, trap_ci);
+                    self.emit_gc_null_check(ar);
                 }
                 let ir = self.gp_read(idx, SGP1);
                 if !checked {
-                    let trap_oob = self.trap_oob_lbl();
+                    let trap_oob = self.trap_label(TRAP_OOB);
                     self.asm.ldr_uimm(false, SGP3, ar, 4);
                     self.asm.cmp_r(false, ir, SGP3);
                     self.asm.b_cond(Cond::Hs, trap_oob);
@@ -8202,12 +8176,11 @@ impl<'a> LowerA64<'a> {
                 let elem_sz = elem.byte_size();
                 let ar = self.gp_read(arr, SGP2);
                 if !checked {
-                    let trap_ci = self.trap_ci_lbl();
-                    self.asm.cbz(true, ar, trap_ci);
+                    self.emit_gc_null_check(ar);
                 }
                 let ir = self.gp_read(idx, SGP1);
                 if !checked {
-                    let trap_oob = self.trap_oob_lbl();
+                    let trap_oob = self.trap_label(TRAP_OOB);
                     self.asm.ldr_uimm(false, SGP3, ar, 4);
                     self.asm.cmp_r(false, ir, SGP3);
                     self.asm.b_cond(Cond::Hs, trap_oob);
@@ -8238,9 +8211,8 @@ impl<'a> LowerA64<'a> {
             }
             Op::ArrayLen(arr) => {
                 let r = res.unwrap();
-                let trap = self.trap_ci_lbl();
                 let ar = self.gp_read(arr, SGP2);
-                self.asm.cbz(true, ar, trap);
+                self.emit_gc_null_check(ar);
                 let d = self.gp_write_reg(r);
                 self.asm.ldr_uimm(false, d, ar, 4);
                 self.gp_commit(r, d);
@@ -8409,8 +8381,10 @@ impl<'a> LowerA64<'a> {
                 let lbl_false = self.asm.new_label();
                 let lbl_done = self.asm.new_label();
                 let vr = self.gp_read(val, SGP2);
-                self.asm
-                    .cbz(true, vr, if nullable { lbl_true } else { lbl_false });
+                if self.needs_gc_null_check() {
+                    self.asm
+                        .cbz(true, vr, if nullable { lbl_true } else { lbl_false });
+                }
                 self.emit_gc_nonnull_matches_target(vr, heap, lbl_false)?;
                 self.asm.bind(lbl_true);
                 let d = self.gp_write_reg(r);
@@ -8427,11 +8401,15 @@ impl<'a> LowerA64<'a> {
                 nullable,
             } => {
                 let r = res.unwrap();
-                let trap = self.trap_ci_lbl();
+                let trap = self.trap_label(TRAP_INDIRECT_CALL);
                 let lbl_ok = self.asm.new_label();
+                let needs_null_check = self.needs_gc_null_check();
+                let null_target = if nullable { lbl_ok } else { trap };
                 match (self.loc(val), self.loc(r)) {
                     (A64Loc::Gp(g), _) => {
-                        self.asm.cbz(true, g, if nullable { lbl_ok } else { trap });
+                        if needs_null_check {
+                            self.asm.cbz(true, g, null_target);
+                        }
                         self.emit_gc_nonnull_matches_target(g, heap, trap)?;
                         self.asm.bind(lbl_ok);
                         let d = self.gp_write_reg(r);
@@ -8445,14 +8423,18 @@ impl<'a> LowerA64<'a> {
                         if vr != dg {
                             self.asm.mov_r(true, dg, vr);
                         }
-                        self.asm.cbz(true, dg, if nullable { lbl_ok } else { trap });
+                        if needs_null_check {
+                            self.asm.cbz(true, dg, null_target);
+                        }
                         self.emit_gc_nonnull_matches_target(dg, heap, trap)?;
                         self.asm.bind(lbl_ok);
                         self.gp_commit(r, dg);
                     }
                     _ => {
                         let vr = self.gp_read(val, SGP2);
-                        self.asm.cbz(true, vr, if nullable { lbl_ok } else { trap });
+                        if needs_null_check {
+                            self.asm.cbz(true, vr, null_target);
+                        }
                         self.emit_gc_nonnull_matches_target(vr, heap, trap)?;
                         self.asm.bind(lbl_ok);
                         if self.loc(val) != self.loc(r) {
@@ -8634,7 +8616,7 @@ impl<'a> LowerA64<'a> {
             } => {
                 let r = res.unwrap();
                 if !self.module.mem_is_shared(mem) {
-                    let lbl = self.trap_unreach_lbl();
+                    let lbl = self.trap_label(TRAP_UNREACHABLE);
                     self.asm.b(lbl);
                 } else {
                     self.emit_atomic_ea(mem, addr, offset, if is_64 { 8 } else { 4 });
@@ -8723,17 +8705,7 @@ impl<'a> LowerA64<'a> {
                 }
             }
             Op::Trap(code) => {
-                let lbl = match code {
-                    TRAP_UNREACHABLE => self.trap_unreach_lbl(),
-                    TRAP_OOB => self.trap_oob_lbl(),
-                    TRAP_TABLE_OOB => self.trap_table_oob_lbl(),
-                    _ => {
-                        self.asm.mov_imm32(SGP1, u32::from(code));
-                        let ep = self.epilogue_trap_lbl();
-                        self.asm.b(ep);
-                        return Ok(());
-                    }
-                };
+                let lbl = self.trap_label(code);
                 self.asm.b(lbl);
             }
             other => {
@@ -8927,12 +8899,177 @@ impl<'a> LowerA64<'a> {
                 self.asm.b(ep);
             }
             Term::Unreachable => {
-                let lbl = self.trap_unreach_lbl();
+                let lbl = self.trap_label(TRAP_UNREACHABLE);
                 self.asm.b(lbl);
             }
         }
         Ok(())
     }
+}
+
+/// Returns the checked operand and whether continuing proves it non-null.
+fn gc_null_check_input(op: Op) -> Option<(Val, bool)> {
+    Some(match op {
+        Op::StructGet { obj, .. } | Op::StructSet { obj, .. } => (obj, true),
+        Op::ArrayGet { arr, .. } | Op::ArraySet { arr, .. } | Op::ArrayLen(arr) => (arr, true),
+        Op::I31GetS(v) | Op::I31GetU(v) => (v, true),
+        Op::RefCast { val, nullable, .. } => (val, !nullable),
+        Op::RefTest { val, .. } => (val, false),
+        _ => return None,
+    })
+}
+
+/// Records the GC null checks that can be skipped, by block and instruction index.
+fn elided_gc_null_checks(
+    ir: &IrFunc,
+    budget: Option<&CompileBudget>,
+) -> Result<Vec<Vec<u32>>, String> {
+    if !ir.uses_gc {
+        return Ok(Vec::new());
+    }
+
+    let bit = |v: Val| (v.0 as usize / 64, 1u64 << (v.0 % 64));
+    let is_known = |known: &[u64], v| {
+        let (word, mask) = bit(v);
+        known[word] & mask != 0
+    };
+    let mut always_nonnull = vec![0u64; ir.val_tys.len().div_ceil(64)];
+    let mut has_null_checks = false;
+    for inst in ir.blocks.iter().flat_map(|bb| &bb.insts) {
+        has_null_checks |= gc_null_check_input(inst.op).is_some();
+        if let Some(res) = inst.res
+            && matches!(
+                inst.op,
+                Op::FuncRef(_)
+                    | Op::GcConstI31(_)
+                    | Op::ExternConstI31(_)
+                    | Op::RefI31(_)
+                    | Op::StructNew { .. }
+                    | Op::StructNewDefault(_)
+                    | Op::ArrayNew { .. }
+                    | Op::ArrayNewDefault { .. }
+                    | Op::ArrayNewFixed { .. }
+                    | Op::ArrayNewData { .. }
+                    | Op::ArrayNewElem { .. }
+                    | Op::RefCast {
+                        nullable: false,
+                        ..
+                    }
+            )
+        {
+            let (word, mask) = bit(res);
+            always_nonnull[word] |= mask;
+        }
+    }
+
+    if !has_null_checks {
+        return Ok(Vec::new());
+    }
+
+    let dom = CfgDom::compute_with_budget(ir, budget)?;
+    enum Visit {
+        Enter(u32),
+        Exit(usize),
+    }
+    // SSA definitions dominate their uses. Additional facts from successful checks
+    // are scoped to the current block and its dominator subtree.
+    let mut known = always_nonnull;
+    let mut trail = Vec::new();
+    let mark = |known: &mut [u64], trail: &mut Vec<Val>, v| {
+        let (word, mask) = bit(v);
+        if known[word] & mask == 0 {
+            known[word] |= mask;
+            trail.push(v);
+        }
+    };
+    let mut elided = vec![Vec::new(); ir.blocks.len()];
+    let mut work = vec![Visit::Enter(0)];
+    while let Some(visit) = work.pop() {
+        let bid = match visit {
+            Visit::Enter(bid) => bid,
+            Visit::Exit(checkpoint) => {
+                for v in trail.drain(checkpoint..) {
+                    let (word, mask) = bit(v);
+                    known[word] &= !mask;
+                }
+                continue;
+            }
+        };
+        let bb = &ir.blocks[bid as usize];
+        work.push(Visit::Exit(trail.len()));
+
+        if bid != 0
+            && let [pred] = dom.preds(bid)
+        {
+            let args = match ir.blocks[*pred as usize].term {
+                Term::Jump { args, .. } => args,
+                Term::CmpBranch {
+                    kind,
+                    a,
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } if then_bb != else_bb => {
+                    // `ref.as_non_null` lowers to an I64 comparison with zero.
+                    let taken = then_bb.0 == bid;
+                    if matches!(kind, CmpBranchKind::I64Imm(CmpOp::Ne, 0)) && taken
+                        || matches!(kind, CmpBranchKind::I64Imm(CmpOp::Eq, 0)) && !taken
+                    {
+                        mark(&mut known, &mut trail, a);
+                    }
+                    if taken { then_args } else { else_args }
+                }
+                Term::BranchIf {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } if then_bb != else_bb => {
+                    if then_bb.0 == bid {
+                        then_args
+                    } else {
+                        else_args
+                    }
+                }
+                _ => ValRange::EMPTY,
+            };
+            for (&param, &arg) in bb.params.iter().zip(ir.pool_slice(args)) {
+                if is_known(&known, arg) {
+                    mark(&mut known, &mut trail, param);
+                }
+            }
+        }
+
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let Some((v, proves_nonnull)) = gc_null_check_input(inst.op) else {
+                match inst.op {
+                    Op::Copy(v) => {
+                        if let Some(res) = inst.res
+                            && is_known(&known, v)
+                        {
+                            mark(&mut known, &mut trail, res);
+                        }
+                    }
+                    Op::Trap(_) => break,
+                    _ => {}
+                }
+                continue;
+            };
+            if is_known(&known, v) {
+                elided[bid as usize].push(ii as u32);
+                if matches!(inst.op, Op::RefCast { nullable: true, .. }) {
+                    mark(&mut known, &mut trail, inst.res.unwrap());
+                }
+            } else if proves_nonnull {
+                mark(&mut known, &mut trail, v);
+            }
+        }
+        work.extend(dom.dom_children(bid).iter().copied().map(Visit::Enter));
+    }
+    Ok(elided)
 }
 
 /// Lowers a single verified `IrFunc` + `A64AllocResult` into AArch64 machine code.
@@ -8942,8 +9079,33 @@ pub fn lower_ir_to_aarch64(
     layout: &CtxLayout,
     module: &X64Module,
 ) -> Result<A64Asm, String> {
+    lower_ir_to_aarch64_with_budget(ir, alloc, layout, module, None)
+}
+
+pub(super) fn lower_ir_to_aarch64_with_budget(
+    ir: &IrFunc,
+    alloc: &A64AllocResult,
+    layout: &CtxLayout,
+    module: &X64Module,
+    budget: Option<&CompileBudget>,
+) -> Result<A64Asm, String> {
     let mut asm = A64Asm::new();
     let bb_labels: Vec<Label> = (0..ir.blocks.len()).map(|_| asm.new_label()).collect();
+    // A pure trap block can use the stub as its label. Keep the entry and any
+    // Store loop interrupt poll in the normal block stream.
+    let trap_block_codes: Vec<Option<u8>> = ir
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bid, bb)| match bb.insts.as_slice() {
+            [
+                Inst {
+                    op: Op::Trap(code), ..
+                },
+            ] if bid != 0 && !(layout.is_store && bb.is_loop_header) => Some(*code),
+            _ => None,
+        })
+        .collect();
     let mut l = LowerA64 {
         ir,
         alloc,
@@ -8951,16 +9113,9 @@ pub fn lower_ir_to_aarch64(
         module,
         asm,
         bb_labels,
-        trap_oob: None,
-        trap_table_oob: None,
-        trap_ci: None,
-        trap_div0: None,
-        trap_int_ovf: None,
-        trap_inv_conv: None,
-        trap_unreach: None,
-        trap_stack: None,
-        trap_alloc: None,
-        trap_unaligned: None,
+        trap_block_codes: &trap_block_codes,
+        trap_stubs: Vec::new(),
+        stack_check_trap: None,
         trap_prop: None,
         epilogue_ok: None,
         epilogue_trap: None,
@@ -8968,14 +9123,22 @@ pub fn lower_ir_to_aarch64(
         edge_tramp_cache: HashMap::new(),
         cur_bb: 0,
         cur_inst: 0,
+        elided_gc_null_checks: elided_gc_null_checks(ir, budget)?,
         val_upper32_zero: None,
         live_flags: None,
     };
 
+    for &bid in &alloc.block_order {
+        if let Some(code) = trap_block_codes[bid as usize] {
+            l.bb_labels[bid as usize] = l.trap_label(code);
+        }
+    }
+
     // 1. Prologue: wrap-proof prospective stack overflow floor check (elided for zero-frame leaf
     //    functions that make no calls and never adjust SP) + allocate frame + save FP/LR + callee-saved regs.
     if l.alloc.has_calls || l.alloc.frame_size > 0 {
-        let stack_lbl = l.trap_stack_lbl();
+        let stack_lbl = l.asm.new_label();
+        l.stack_check_trap = Some(stack_lbl);
         emit_load_off(
             &mut l.asm,
             Ty::I64,
@@ -9162,12 +9325,16 @@ pub fn lower_ir_to_aarch64(
         });
     }
 
-    // 2. Emit basic blocks in RPO order (with 16-byte loop-header alignment and `madd`/`msub` fusion).
-    let n_ord = l.alloc.block_order.len();
-    for oi in 0..n_ord {
-        let bid = l.alloc.block_order[oi];
-        let next_bb = l.alloc.block_order.get(oi + 1).copied();
-        if oi > 0 && l.ir.blocks[bid as usize].is_loop_header {
+    // Only emitted blocks participate in fallthrough decisions.
+    let mut block_order = alloc
+        .block_order
+        .iter()
+        .copied()
+        .filter(|&bid| trap_block_codes[bid as usize].is_none())
+        .peekable();
+    'blocks: while let Some(bid) = block_order.next() {
+        let next_bb = block_order.peek().copied();
+        if bid != 0 && l.ir.blocks[bid as usize].is_loop_header {
             while (l.asm.pos() & 15) != 0 {
                 l.asm.nop();
             }
@@ -9266,6 +9433,9 @@ pub fn lower_ir_to_aarch64(
                 _ => false,
             };
             l.emit_inst(inst.res, inst.op, bc_guard_covered)?;
+            if matches!(inst.op, Op::Trap(_)) {
+                continue 'blocks;
+            }
             ii += 1;
         }
         l.cur_inst = u32::MAX;
@@ -9285,28 +9455,12 @@ pub fn lower_ir_to_aarch64(
         l.asm.bind(ep);
         l.emit_epilogue_body();
     }
-    let trap_stubs = [
-        (l.trap_oob, TRAP_OOB),
-        (l.trap_table_oob, TRAP_TABLE_OOB),
-        (l.trap_ci, TRAP_INDIRECT_CALL),
-        (l.trap_div0, TRAP_DIV_ZERO),
-        (l.trap_int_ovf, TRAP_INT_OVERFLOW),
-        (l.trap_inv_conv, TRAP_INVALID_CONV),
-        (l.trap_unreach, TRAP_UNREACHABLE),
-        (l.trap_alloc, TRAP_ALLOC_FAILED),
-        (l.trap_unaligned, TRAP_UNALIGNED_ATOMIC),
-    ];
-    let need_ep_trap = l.epilogue_trap.is_some()
-        || l.trap_prop.is_some()
-        || trap_stubs.iter().any(|(o, _)| o.is_some());
-    if need_ep_trap {
+    if l.epilogue_trap.is_some() || l.trap_prop.is_some() || !l.trap_stubs.is_empty() {
         let ep_trap = l.epilogue_trap_lbl();
-        for (lbl_opt, code) in trap_stubs {
-            if let Some(lbl) = lbl_opt {
-                l.asm.bind(lbl);
-                l.asm.mov_imm32(SGP1, u32::from(code));
-                l.asm.b(ep_trap);
-            }
+        for (code, lbl) in l.trap_stubs.iter().copied() {
+            l.asm.bind(lbl);
+            l.asm.mov_imm32(SGP1, u32::from(code));
+            l.asm.b(ep_trap);
         }
         if let Some(lbl) = l.trap_prop {
             l.asm.bind(lbl);
@@ -9314,7 +9468,9 @@ pub fn lower_ir_to_aarch64(
         l.asm.bind(ep_trap);
         l.emit_epilogue_body();
     }
-    if let Some(lbl) = l.trap_stack {
+    // The prologue trap runs before the frame exists; explicit Trap(CALL_STACK)
+    // instructions still need the regular framed trap epilogue.
+    if let Some(lbl) = l.stack_check_trap {
         l.asm.bind(lbl);
         l.asm.mov_imm32(SGP1, u32::from(TRAP_CALL_STACK));
         l.asm.ret();

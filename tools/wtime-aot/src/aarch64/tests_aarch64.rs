@@ -5985,6 +5985,421 @@ fn verify_store_elf_and_desc(
 }
 
 #[test]
+fn aarch64_trap_blocks_share_direct_branch_targets() {
+    use crate::x64::ir::{
+        Block, BlockId, BrTableData, CmpBranchKind, CmpOp, Inst, Op, Term, Val, ValRange,
+        lower_wasm_to_ir_unopt,
+    };
+    use crate::x64::tests_unit::{code_sec, enc_body, func_sec, type_sec, wasm_module};
+    use crate::x64::{
+        CtxLayout, TRAP_DIV_ZERO, TRAP_INDIRECT_CALL, TRAP_OOB, TRAP_UNSUPPORTED_ISA,
+    };
+
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f, 0x7f], &[])]),
+        func_sec(&[0]),
+        code_sec(&[enc_body(&[], &[])]),
+    ]);
+    let validated =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = crate::x64::module::admit_x64_module(validated.decoded()).unwrap();
+    let layout = CtxLayout::compute(&module, Vec::new()).unwrap();
+    let mut ir = lower_wasm_to_ir_unopt(validated.decoded(), &module, 0).unwrap();
+    let empty = ValRange::EMPTY;
+    let edge = |target| (BlockId(target), empty);
+    let block = |insts, term, preds| Block {
+        params: Vec::new(),
+        insts,
+        term,
+        is_loop_header: false,
+        preds,
+    };
+    let traps = [
+        TRAP_INDIRECT_CALL,
+        TRAP_DIV_ZERO,
+        TRAP_OOB,
+        TRAP_INDIRECT_CALL,
+        TRAP_DIV_ZERO,
+        TRAP_OOB,
+        TRAP_UNSUPPORTED_ISA,
+    ];
+    ir.blocks = vec![
+        block(
+            vec![],
+            Term::CmpBranch {
+                kind: CmpBranchKind::I32Imm(CmpOp::Eq, 7),
+                a: Val(0),
+                b: Val(0),
+                then_bb: BlockId(4),
+                then_args: empty,
+                else_bb: BlockId(1),
+                else_args: empty,
+            },
+            0,
+        ),
+        block(
+            vec![],
+            Term::BranchIf {
+                cond: Val(1),
+                then_bb: BlockId(3),
+                then_args: empty,
+                else_bb: BlockId(2),
+                else_args: empty,
+            },
+            1,
+        ),
+        block(
+            vec![],
+            Term::Jump {
+                target: BlockId(5),
+                args: empty,
+            },
+            1,
+        ),
+        block(
+            vec![],
+            Term::BrTable {
+                idx: Val(0),
+                table_idx: 0,
+            },
+            1,
+        ),
+    ];
+    ir.blocks[0].params.clone_from(&ir.params);
+    ir.blocks.extend(traps.iter().enumerate().map(|(i, &code)| {
+        block(
+            vec![Inst {
+                res: None,
+                op: Op::Trap(code),
+            }],
+            Term::Unreachable,
+            if i < 2 { 2 } else { 1 },
+        )
+    }));
+    ir.br_tables = vec![BrTableData {
+        targets: (4..10).map(edge).collect(),
+        default: edge(10),
+        unique_edges: (4..=10).map(edge).collect(),
+    }];
+    crate::x64::verify::verify_ir(&ir, &module).unwrap();
+    let alloc = super::regalloc::allocate(&ir, None).unwrap();
+    let mut asm = super::lower::lower_ir_to_aarch64(&ir, &alloc, &layout, &module).unwrap();
+
+    let mov_trap = |code| 0x5280_0010 | (u32::from(code) << 5); // mov w16, #code
+    eprintln!("trap fixture function .text: {} bytes", asm.code.len());
+    for code in [
+        TRAP_INDIRECT_CALL,
+        TRAP_DIV_ZERO,
+        TRAP_OOB,
+        TRAP_UNSUPPORTED_ISA,
+    ] {
+        assert_eq!(
+            asm.code
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|&&w| u32::from_le_bytes(w) == mov_trap(code))
+                .count(),
+            1,
+            "expected one stub for trap {code}",
+        );
+    }
+
+    assert!(asm.code.len() <= 84, "trap dispatch grew beyond 84 bytes");
+
+    let text_vaddr = 0x10000;
+    let rodata_vaddr = 0x20000;
+    asm.patch_jump_tables(text_vaddr, rodata_vaddr).unwrap();
+    let jt_off = asm.jump_tables[0].rodata_off;
+    let jt_vaddr = rodata_vaddr + u64::from(jt_off);
+    for (i, &code) in traps[..6].iter().enumerate() {
+        let off = jt_off as usize + i * 4;
+        let rel = i32::from_le_bytes(asm.local_rodata[off..off + 4].try_into().unwrap());
+        let target = (jt_vaddr.wrapping_add_signed(i64::from(rel)) - text_vaddr) as usize;
+        assert_eq!(
+            u32::from_le_bytes(asm.code[target..target + 4].try_into().unwrap()),
+            mov_trap(code)
+        );
+    }
+    super::asm::patch_a64_relocs(
+        &mut asm.code,
+        text_vaddr,
+        0,
+        &asm.relocs,
+        |target| match target {
+            super::asm::A64RelocTarget::LocalRodata(off) => Ok(rodata_vaddr + u64::from(off)),
+            _ => panic!("unexpected relocation {target:?}"),
+        },
+    )
+    .unwrap();
+    let mut vm = A64Vm::new(&A64CompiledImage {
+        elf: Vec::new(),
+        text_vaddr,
+        text: asm.code,
+        rodata_vaddr,
+        rodata: asm.local_rodata,
+        export_vaddrs: Vec::new(),
+        entry_vaddr: None,
+        inc_reused_funcs: 0,
+    });
+    let cases = traps
+        .iter()
+        .enumerate()
+        .map(|(i, &code)| (i as u64, 1, code));
+    for (index, use_table, code) in cases.chain([(7, 1, TRAP_INDIRECT_CALL), (0, 0, TRAP_DIV_ZERO)])
+    {
+        vm.x[0] = index;
+        vm.x[1] = use_table;
+        vm.run_until_ret(text_vaddr, 100).unwrap();
+        assert_eq!(vm.x[16], u64::from(code), "inputs ({index}, {use_table})");
+    }
+
+    // A pure trap at entry still needs executable code at the function start.
+    ir.blocks.truncate(1);
+    ir.blocks[0].insts = vec![Inst {
+        res: None,
+        op: Op::Trap(TRAP_DIV_ZERO),
+    }];
+    ir.blocks[0].term = Term::Unreachable;
+    ir.br_tables.clear();
+    let alloc = super::regalloc::allocate(&ir, None).unwrap();
+    let entry = super::lower::lower_ir_to_aarch64(&ir, &alloc, &layout, &module).unwrap();
+    vm.write_bytes(text_vaddr, &entry.code).unwrap();
+    vm.run_until_ret(text_vaddr, 100).unwrap();
+    assert_eq!(vm.x[16], u64::from(TRAP_DIV_ZERO));
+}
+
+/// Counts 64-bit CBZs that branch to the shared null-reference trap in guest code.
+fn a64_null_trap_checks(code: &[u8]) -> usize {
+    let words = code.as_chunks::<4>().0;
+    words
+        .iter()
+        .enumerate()
+        .filter(|&(i, &w)| {
+            let w = u32::from_le_bytes(w);
+            if w & 0xff00_0000 != 0xb400_0000 {
+                // cbz xN, target
+                return false;
+            }
+            let delta = ((w << 8) as i32) >> 13; // sign-extend imm19 in instruction units
+            let target = i.wrapping_add_signed(delta as isize);
+            let mov_trap = 0x5280_0010 | (u32::from(crate::x64::TRAP_INDIRECT_CALL) << 5);
+            words
+                .get(target)
+                .is_some_and(|&w| u32::from_le_bytes(w) == mov_trap)
+        })
+        .count()
+}
+
+#[test]
+fn aarch64_gc_nonnull_allocations_across_blocks() {
+    use crate::x64::tests_unit::{code_sec, enc_body, func_sec, section, wasm_module};
+
+    let wasm = wasm_module(&[
+        section(
+            1,
+            &[
+                3, 0x5e, 0x7f, 0, // type 0: array i32
+                0x5f, 1, 0x7f, 0, // type 1: struct with one i32 field
+                0x60, 3, 0x7f, 0x63, 0, 0x63, 1, 1,
+                0x7f, // (i32, (ref null 0), (ref null 1)) -> i32
+            ],
+        ),
+        func_sec(&[2]),
+        code_sec(&[enc_body(
+            &[],
+            &[
+                0x41, 5, 0x41, 2, 0xfb, 6, 0, // array.new 0 (5, 2)
+                0x41, 7, 0xfb, 0, 1, // struct.new 1 (7)
+                0x20, 0, 0x04, 0x40, // if the input is nonzero
+                0x20, 1, 0xfb, 0x0f, // array.len of nullable param 1
+                0x20, 2, 0xfb, 2, 1, 0, // struct.get 1 0 of nullable param 2
+                0x6a, 0x0f, // add and return
+                0x0b, // end if
+                0xfb, 2, 1, 0,    // struct.get 1 0 of freshly allocated struct
+                0x1a, // drop
+                0xfb, 0x0f, // array.len of freshly allocated array
+            ],
+        )]),
+    ]);
+    let img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, _, start, end, _, _) = verify_store_elf_and_desc("a64_gc_nonnull", &img);
+    let code = &img.text[(start - img.text_vaddr) as usize..(end - img.text_vaddr) as usize];
+    let checks = a64_null_trap_checks(code);
+    eprintln!(
+        "GC fixture function .text: {} bytes, {checks} null trap CBZs",
+        code.len()
+    );
+    assert_eq!(checks, 2, "only the two nullable parameters need CBZs");
+}
+
+#[test]
+fn aarch64_gc_nonnull_facts_respect_cfg_paths() {
+    use crate::x64::tests_unit::{code_sec, enc_body, func_sec, section, wasm_module};
+
+    let wasm = wasm_module(&[
+        section(
+            1,
+            &[
+                2, 0x5e, 0x7f, 0, // array i32
+                0x60, 4, 0x7f, 0x63, 0, 0x63, 0, 0x6f, 1, 0x7f,
+            ],
+        ),
+        func_sec(&[1]),
+        code_sec(&[enc_body(
+            &[],
+            &[
+                0x20, 0, 0x04, 0x40, // if the input is nonzero
+                0x20, 1, 0xfb, 0x0f, 0x1a, // checked array.len, then drop
+                0x20, 2, 0xd4, 0xfb, 0x0f, 0x1a, // array.len after ref.as_non_null, then drop
+                0x0b, // end if
+                0x20, 1, 0xfb, 0x0f, // array.len still needs a check after the merge
+                0x20, 3, 0xfb, 0x1a, // any.convert_extern, which preserves null
+                0xfb, 0x17, 0, 0xfb,
+                0x0f, // nullable ref.cast to array, then checked array.len
+                0x6a,
+            ],
+        )]),
+    ]);
+    let img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, _, start, end, _, _) = verify_store_elf_and_desc("a64_gc_nonnull_paths", &img);
+    let code = &img.text[(start - img.text_vaddr) as usize..(end - img.text_vaddr) as usize];
+    assert_eq!(a64_null_trap_checks(code), 3);
+}
+
+#[test]
+fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
+    use crate::x64::tests_unit::{code_sec, enc_body, enc_str, func_sec, section, wasm_module};
+
+    let bodies: Vec<_> = (10..13)
+        .map(|result| {
+            enc_body(
+                &[],
+                &[
+                    0x02, 0x40, 0x02, 0x40, 0x20, 0, 0x0e, 1, 0,
+                    1, // br_table: idx 0 falls through to the return
+                    0x0b, 0x41, result, 0x0f, // distinct return value for each definition
+                    0x0b, 0x41, 5, 0x41, 2, 0xfb, 6, 0, 0xfb,
+                    0x0f, // array.len(array.new 0), with a safepoint
+                ],
+            )
+        })
+        .collect();
+    let mut cold = Vec::new();
+    enc_str(&mut cold, "squid:cold");
+    cold.extend_from_slice(&[1, 1, 0]); // v1, one cold function (definition 0)
+    let wasm = wasm_module(&[
+        section(1, &[2, 0x5e, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]),
+        func_sec(&[1, 1, 1]),
+        code_sec(&bodies),
+        section(0, &cold),
+    ]);
+    let opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: false,
+        ..Default::default()
+    };
+
+    let compile = |order| super::compile_wasm_to_aarch64_so_with_layout(&wasm, &opts, order);
+    assert!(
+        compile(&[0, 0])
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate layout ordinal 0")
+    );
+    assert!(
+        compile(&[3])
+            .unwrap_err()
+            .to_string()
+            .contains("layout ordinal 3 exceeds")
+    );
+
+    for (order, expected_text_order) in [(&[][..], [1, 2, 0]), (&[0, 2][..], [0, 2, 1])] {
+        let img: A64CompiledImage = super::compile_wasm_to_aarch64_detailed(&wasm, &opts, order)
+            .unwrap()
+            .into();
+        assert_eq!(compile(order).unwrap(), img.elf);
+        let mut vm = A64Vm::new(&img);
+        let desc = vm.alloc_seg(96);
+        vm.x[0] = desc;
+        vm.run_until_ret(img.export_vaddrs[0].1, 100).unwrap();
+        let code_start = vm.read_u64(desc + 16).unwrap();
+        let code_end = vm.read_u64(desc + 24).unwrap();
+        let sp_header = vm.read_u64(desc + 32).unwrap();
+        let def_table = vm.read_u64(desc + 72).unwrap();
+        let defs: [u64; 3] = std::array::from_fn(|i| {
+            let rel = vm.read_u32(def_table + (i as u64) * 4).unwrap() as i32;
+            def_table.wrapping_add_signed(i64::from(rel))
+        });
+        let ordered_defs = expected_text_order.map(|i| defs[i]);
+        assert_eq!(ordered_defs[0], code_start);
+        assert!(ordered_defs.is_sorted());
+        assert_eq!(vm.read_u32(sp_header).unwrap(), 3);
+        let entries = sp_header + u64::from(vm.read_u32(sp_header + 8).unwrap());
+        for (i, (&start, end)) in ordered_defs
+            .iter()
+            .zip(ordered_defs[1..].iter().copied().chain([code_end]))
+            .enumerate()
+        {
+            let pc = code_start + u64::from(vm.read_u32(entries + (i as u64) * 16).unwrap());
+            assert!(
+                (start..end).contains(&pc),
+                "safepoint must follow physical function order"
+            );
+        }
+
+        // Execute the local jump table in each function and record its address
+        // just before the table lookup loads the displacement.
+        vm.x[28] = vm.alloc_seg(4096);
+        let mut tables = [0; 3];
+        for (i, &entry) in defs.iter().enumerate() {
+            vm.x[0] = 0;
+            vm.x[30] = RET_SENTINEL;
+            vm.pc = entry;
+            for _ in 0..100 {
+                if vm.pc == RET_SENTINEL {
+                    break;
+                }
+                if vm.read_u32(vm.pc).unwrap() & 0xffe0_ffff == 0xb8a0_5a38 {
+                    // ldrsw x24, [x17, wN, uxtw #2]
+                    tables[i] = vm.x[17];
+                }
+                vm.step().unwrap();
+            }
+            assert_eq!(vm.pc, RET_SENTINEL);
+            assert_eq!(vm.x[16], 0);
+            assert_eq!(vm.x[0], 10 + i as u64);
+            assert!(
+                (img.rodata_vaddr..img.rodata_vaddr + img.rodata.len() as u64).contains(&tables[i])
+            );
+        }
+        let data_order = if order.is_empty() {
+            [0, 1, 2]
+        } else {
+            expected_text_order
+        };
+        let [first, second, third] = data_order.map(|i| tables[i]);
+        assert!(first < second && second < third);
+    }
+}
+
+#[test]
 fn aarch64_store_cdylib_gc_structs_arrays_casts_safepoints() {
     use crate::x64::tests_unit::{export_sec, func_sec, leb_u32, section, wasm_module};
 

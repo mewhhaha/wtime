@@ -32,7 +32,7 @@ use inc_cache::{
     A64IncCacheData, CachedA64Fn, compute_a64_abi_hash, load_a64_inc_cache, save_a64_inc_cache,
     try_build_cached_a64_fn,
 };
-use lower::lower_ir_to_aarch64;
+use lower::lower_ir_to_aarch64_with_budget;
 use regalloc::{A64AllocConfig, allocate_with_config};
 use runtime::{
     emit_a64_blot_import_trampoline, emit_a64_exports, emit_a64_helper_host_call,
@@ -161,7 +161,7 @@ pub fn compile_wasm_to_aarch64(
     wasm: &[u8],
     opts: &A64CompileOptions,
 ) -> Result<Vec<u8>, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts).map(|d| d.elf)
+    compile_wasm_to_aarch64_detailed(wasm, opts, &[]).map(|d| d.elf)
 }
 
 /// Compiles a WebAssembly module directly to a Linux AArch64 ELF64 `.so` (`BlotCdylib` or
@@ -171,6 +171,17 @@ pub fn compile_wasm_to_aarch64_so(
     opts: &A64CompileOptions,
 ) -> Result<Vec<u8>, X64CompileError> {
     compile_wasm_to_aarch64(wasm, opts)
+}
+
+/// Places the listed zero-based defined function ordinals first in `.text` and
+/// function-local `.rodata`, followed by the remaining definitions in ordinal order.
+/// This takes precedence over PGO and `squid:cold` text placement.
+pub fn compile_wasm_to_aarch64_so_with_layout(
+    wasm: &[u8],
+    opts: &A64CompileOptions,
+    defined_order: &[u32],
+) -> Result<Vec<u8>, X64CompileError> {
+    compile_wasm_to_aarch64_detailed(wasm, opts, defined_order).map(|d| d.elf)
 }
 
 struct A64BuildOutput {
@@ -196,17 +207,23 @@ pub fn compile_wasm_to_aarch64_for_test(
     wasm: &[u8],
     opts: &A64CompileOptions,
 ) -> Result<A64CompiledImage, X64CompileError> {
-    let d = compile_wasm_to_aarch64_detailed(wasm, opts)?;
-    Ok(A64CompiledImage {
-        elf: d.elf,
-        rodata_vaddr: d.rodata_vaddr,
-        text_vaddr: d.text_vaddr,
-        rodata: d.rodata,
-        text: d.text,
-        export_vaddrs: d.export_vaddrs,
-        entry_vaddr: d.entry_vaddr,
-        inc_reused_funcs: d.inc_reused_funcs,
-    })
+    compile_wasm_to_aarch64_detailed(wasm, opts, &[]).map(Into::into)
+}
+
+#[cfg(test)]
+impl From<A64BuildOutput> for A64CompiledImage {
+    fn from(d: A64BuildOutput) -> Self {
+        Self {
+            elf: d.elf,
+            rodata_vaddr: d.rodata_vaddr,
+            text_vaddr: d.text_vaddr,
+            rodata: d.rodata,
+            text: d.text,
+            export_vaddrs: d.export_vaddrs,
+            entry_vaddr: d.entry_vaddr,
+            inc_reused_funcs: d.inc_reused_funcs,
+        }
+    }
 }
 
 enum A64Validated {
@@ -569,7 +586,7 @@ fn try_compile_a64_incremental(
                 };
                 let alloc = allocate_with_config(&ir, alloc_cfg, Some(budget))
                     .map_err(X64CompileError::AdmissionRejected)?;
-                let fa = lower_ir_to_aarch64(&ir, &alloc, layout, module)
+                let fa = lower_ir_to_aarch64_with_budget(&ir, &alloc, layout, module, Some(budget))
                     .map_err(X64CompileError::AdmissionRejected)?;
                 dirty_asms[bi] = Some(fa);
             }
@@ -614,7 +631,7 @@ fn try_compile_a64_incremental(
                         verify_ir(&ir, module).map_err(X64CompileError::Failed)?;
                         let alloc = allocate_with_config(&ir, alloc_cfg, Some(budget))
                             .map_err(X64CompileError::AdmissionRejected)?;
-                        lower_ir_to_aarch64(&ir, &alloc, layout, module)
+                        lower_ir_to_aarch64_with_budget(&ir, &alloc, layout, module, Some(budget))
                             .map_err(X64CompileError::AdmissionRejected)
                     })();
                     match res {
@@ -708,6 +725,7 @@ fn try_compile_a64_incremental(
 fn compile_wasm_to_aarch64_detailed(
     wasm: &[u8],
     opts: &A64CompileOptions,
+    defined_order: &[u32],
 ) -> Result<A64BuildOutput, X64CompileError> {
     if wasm.len() > MAX_WASM_BYTES_X64 {
         return Err(X64CompileError::AdmissionRejected(format!(
@@ -1248,6 +1266,24 @@ fn compile_wasm_to_aarch64_detailed(
 
     // 2. Try incremental compilation against `a64-inc`, falling back cleanly to full parallel cold compile.
     let n_defs = validated.decoded().code.len();
+    let mut placed = vec![false; n_defs];
+    for &ordinal in defined_order {
+        let Some(slot) = placed.get_mut(ordinal as usize) else {
+            return Err(X64CompileError::Failed(format!(
+                "layout ordinal {ordinal} exceeds defined function count {n_defs}"
+            )));
+        };
+        if std::mem::replace(slot, true) {
+            return Err(X64CompileError::Failed(format!(
+                "duplicate layout ordinal {ordinal}"
+            )));
+        }
+    }
+    let data_order: Vec<usize> = defined_order
+        .iter()
+        .map(|&id| id as usize)
+        .chain((0..n_defs).filter(|&id| !placed[id]))
+        .collect();
     let n_imports = module.imports.len();
     let n_total = n_imports + n_defs;
     let n_workers = resolve_a64_jobs(opts.jobs).min(n_defs.max(1));
@@ -1595,8 +1631,9 @@ fn compile_wasm_to_aarch64_detailed(
                 verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
                 let alloc = allocate_with_config(&ir, alloc_cfg, Some(&budget))
                     .map_err(X64CompileError::AdmissionRejected)?;
-                let fa = lower_ir_to_aarch64(&ir, &alloc, &layout, &module)
-                    .map_err(X64CompileError::AdmissionRejected)?;
+                let fa =
+                    lower_ir_to_aarch64_with_budget(&ir, &alloc, &layout, &module, Some(&budget))
+                        .map_err(X64CompileError::AdmissionRejected)?;
                 out.push(fa);
             }
             out
@@ -1640,8 +1677,14 @@ fn compile_wasm_to_aarch64_detailed(
                         verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
                         let alloc = allocate_with_config(&ir, alloc_cfg, Some(&budget))
                             .map_err(X64CompileError::AdmissionRejected)?;
-                        lower_ir_to_aarch64(&ir, &alloc, &layout, &module)
-                            .map_err(X64CompileError::AdmissionRejected)
+                        lower_ir_to_aarch64_with_budget(
+                            &ir,
+                            &alloc,
+                            &layout,
+                            &module,
+                            Some(&budget),
+                        )
+                        .map_err(X64CompileError::AdmissionRejected)
                     })();
                     match res {
                         Ok(fa) => {
@@ -1977,14 +2020,12 @@ fn compile_wasm_to_aarch64_detailed(
         };
         store_export_lro.push(off);
     }
-    let mut fn_lro: Vec<u32> = Vec::with_capacity(n_defs);
-    for a in &fn_asms {
-        let off = if a.local_rodata.is_empty() {
-            0
-        } else {
-            append_rodata(&mut rodata, 16, &a.local_rodata).map_err(X64CompileError::Failed)?
-        };
-        fn_lro.push(off);
+    let mut fn_lro = vec![0u32; n_defs];
+    for &di in &data_order {
+        let local = &fn_asms[di].local_rodata;
+        if !local.is_empty() {
+            fn_lro[di] = append_rodata(&mut rodata, 16, local).map_err(X64CompileError::Failed)?;
+        }
     }
     let gc_safepoint_ro_off: Option<u32> = if module.uses_gc {
         let sp_bytes = store_rt::planned_a64_safepoint_table_bytes(&fn_asms)
@@ -2076,7 +2117,9 @@ fn compile_wasm_to_aarch64_detailed(
         store_export_tramp_offs.push(off);
         text.extend_from_slice(&a.code);
     }
-    let a64_text_order: Vec<usize> = if let Some(p) = opts.pgo_use.as_ref() {
+    let a64_text_order = if !defined_order.is_empty() {
+        data_order
+    } else if let Some(p) = opts.pgo_use.as_ref() {
         p.text_layout_order()
     } else if !module.squid_cold_funcs.is_empty() {
         (0..n_defs)
@@ -2084,7 +2127,7 @@ fn compile_wasm_to_aarch64_detailed(
             .chain((0..n_defs).filter(|&bi| module.is_squid_cold(bi)))
             .collect()
     } else {
-        (0..n_defs).collect()
+        data_order
     };
     let mut defs_start_off = text.len();
     for (pos, di) in a64_text_order.into_iter().enumerate() {
