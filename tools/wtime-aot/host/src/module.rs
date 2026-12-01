@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(target_arch = "aarch64")]
-use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so};
+use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so_with_layout};
 #[cfg(target_arch = "x86_64")]
 use wtime_aot::x64::X64CompileOptions;
 #[cfg(target_arch = "x86_64")]
@@ -308,6 +308,7 @@ impl Module {
     /// On Linux x86-64, selected entry fragments precede unselected definitions
     /// in the supplied function order, with cold fragments at the end. This
     /// build bypasses cached function bodies because they lack block labels.
+    /// On Linux AArch64, pass `None` for `startup` to capture the normal layout.
     /// Include the startup plan in any final image cache key.
     pub fn new_with_store_startup_layout(
         engine: &Engine,
@@ -335,10 +336,32 @@ impl Module {
             .map_err(|e| Error::msg(format!("wtime-aot x64 layout failed: {e}")))?;
             Ok((Self::from_so_bytes(engine, bytes)?, ranges))
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let _ = policy;
+            if !outline.is_empty() {
+                return Err(Error::msg("native outlining requires Linux x86-64"));
+            }
+            let opts = aarch64_store_options(engine);
+            let (bytes, ranges) =
+                wtime_aot::aarch64::compile_wasm_to_aarch64_so_with_startup_layout(
+                    wasm,
+                    &opts,
+                    defined_order,
+                    startup,
+                )
+                .map_err(|e| Error::msg(format!("wtime-aot aarch64 layout failed: {e}")))?;
+            Ok((Self::from_so_bytes(engine, bytes)?, ranges))
+        }
+        #[cfg(not(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
         {
             let _ = (wasm, policy, defined_order, outline, startup);
-            Err(Error::msg("native startup layout requires Linux x86-64"))
+            Err(Error::msg(
+                "native startup layout requires Linux x86-64 or AArch64",
+            ))
         }
     }
 
@@ -940,6 +963,22 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn aarch64_store_options(engine: &Engine) -> A64CompileOptions {
+    let cfg = engine.config();
+    let max_gc_bytes = cfg
+        .gc_heap_reservation
+        .min(crate::gc::SEMI_SPACE_RESERVE_BYTES as u64);
+    A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: cfg.opt_level != OptLevel::None,
+        jobs: if cfg.parallel_compilation { 0 } else { 1 },
+        gc_initial_heap_bytes: cfg.gc_heap_initial_size,
+        gc_max_heap_bytes: max_gc_bytes,
+        ..A64CompileOptions::default()
+    }
+}
+
 pub(crate) fn compile_wasm_so(
     engine: &Engine,
     wasm_bytes: &[u8],
@@ -949,13 +988,6 @@ pub(crate) fn compile_wasm_so(
 ) -> Result<Vec<u8>> {
     if !cfg!(all(target_arch = "x86_64", target_os = "linux")) && !outline.is_empty() {
         return Err(Error::msg("native outlining requires Linux x86-64"));
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = policy;
-        if !defined_order.is_empty() {
-            return Err(Error::msg("explicit function placement requires x86-64"));
-        }
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -970,24 +1002,17 @@ pub(crate) fn compile_wasm_so(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let cfg = engine.config();
-        let max_gc_bytes = cfg
-            .gc_heap_reservation
-            .min(crate::gc::SEMI_SPACE_RESERVE_BYTES as u64);
-        let opts = A64CompileOptions {
-            target: X64Target::StoreCdylib,
-            optimize: cfg.opt_level != OptLevel::None,
-            jobs: if cfg.parallel_compilation { 0 } else { 1 },
-            gc_initial_heap_bytes: cfg.gc_heap_initial_size,
-            gc_max_heap_bytes: max_gc_bytes,
-            ..A64CompileOptions::default()
-        };
-        compile_wasm_to_aarch64_so(wasm_bytes, &opts)
-            .map_err(|e| Error::msg(format!("wtime-aot aarch64 compile failed: {e}")))
+        let _ = policy;
+        compile_wasm_to_aarch64_so_with_layout(
+            wasm_bytes,
+            &aarch64_store_options(engine),
+            defined_order,
+        )
+        .map_err(|e| Error::msg(format!("wtime-aot aarch64 compile failed: {e}")))
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        let _ = wasm_bytes;
+        let _ = (engine, wasm_bytes, policy, defined_order);
         Err(Error::msg(format!(
             "wtime-aot-host: unsupported target architecture `{}`",
             std::env::consts::ARCH

@@ -6379,13 +6379,12 @@ impl<'a> LowerA64<'a> {
                         let guard_ok = this.layout.use_guard_pages
                             && !this.layout.memory64
                             && off64 <= u32::MAX as u64 - access_bytes;
-                        let (eff_ar, eff_off) = if this.layout.spectre_mitigations
-                            || (!checked && !guard_ok)
-                        {
-                            this.emit_bounds_check_for_access(ar, off64, access_bytes)
-                        } else {
-                            (ar, off64)
-                        };
+                        let (eff_ar, eff_off) =
+                            if this.layout.spectre_mitigations || (!checked && !guard_ok) {
+                                this.emit_bounds_check_for_access(ar, off64, access_bytes)
+                            } else {
+                                (ar, off64)
+                            };
                         if this.layout.memory64 || eff_off != off64 {
                             if eff_ar != SGP2 {
                                 this.asm.mov_r(true, SGP2, eff_ar);
@@ -6421,8 +6420,7 @@ impl<'a> LowerA64<'a> {
                     let va = self.fp_read(vec_a, SFP2);
                     emit_a64_v128_bin(&mut self.asm, 0xfd23, SFP1, SFP1, va)?;
                     if combine != ByteMaskCombine::None {
-                        self.asm
-                            .str_q_uimm(SFP1, CTX_REG, OFF_SCRATCH_V128 as u32);
+                        self.asm.str_q_uimm(SFP1, CTX_REG, OFF_SCRATCH_V128 as u32);
                         let chk_b = if half_off == 0 {
                             checked_b
                         } else {
@@ -6439,8 +6437,7 @@ impl<'a> LowerA64<'a> {
                         self.asm.ldr_q_uimm(SFP1, SGP2, 0);
                         let vb = self.fp_read(vec_b, SFP2);
                         emit_a64_v128_bin(&mut self.asm, 0xfd23, SFP1, SFP1, vb)?;
-                        self.asm
-                            .ldr_q_uimm(SFP2, CTX_REG, OFF_SCRATCH_V128 as u32);
+                        self.asm.ldr_q_uimm(SFP2, CTX_REG, OFF_SCRATCH_V128 as u32);
                         let comb_op = match combine {
                             ByteMaskCombine::None => unreachable!(),
                             ByteMaskCombine::And => 0xfd4e,
@@ -9089,6 +9086,17 @@ pub(super) fn lower_ir_to_aarch64_with_budget(
     module: &X64Module,
     budget: Option<&CompileBudget>,
 ) -> Result<A64Asm, String> {
+    lower_ir_to_aarch64_with_block_ranges(ir, alloc, layout, module, budget, None)
+}
+
+pub(super) fn lower_ir_to_aarch64_with_block_ranges(
+    ir: &IrFunc,
+    alloc: &A64AllocResult,
+    layout: &CtxLayout,
+    module: &X64Module,
+    budget: Option<&CompileBudget>,
+    block_ranges: Option<&mut Vec<std::ops::Range<usize>>>,
+) -> Result<A64Asm, String> {
     let mut asm = A64Asm::new();
     let bb_labels: Vec<Label> = (0..ir.blocks.len()).map(|_| asm.new_label()).collect();
     // A pure trap block can use the stub as its label. Keep the entry and any
@@ -9326,19 +9334,21 @@ pub(super) fn lower_ir_to_aarch64_with_budget(
     }
 
     // Only emitted blocks participate in fallthrough decisions.
+    let mut ranges_by_id = block_ranges.as_ref().map(|_| vec![0..0; ir.blocks.len()]);
     let mut block_order = alloc
         .block_order
         .iter()
         .copied()
         .filter(|&bid| trap_block_codes[bid as usize].is_none())
         .peekable();
-    'blocks: while let Some(bid) = block_order.next() {
+    while let Some(bid) = block_order.next() {
         let next_bb = block_order.peek().copied();
         if bid != 0 && l.ir.blocks[bid as usize].is_loop_header {
             while (l.asm.pos() & 15) != 0 {
                 l.asm.nop();
             }
         }
+        let block_start = l.asm.pos();
         l.asm.bind(l.bb_labels[bid as usize]);
         if l.layout.is_store && l.ir.blocks[bid as usize].is_loop_header {
             let resume = l.asm.new_label();
@@ -9434,12 +9444,28 @@ pub(super) fn lower_ir_to_aarch64_with_budget(
             };
             l.emit_inst(inst.res, inst.op, bc_guard_covered)?;
             if matches!(inst.op, Op::Trap(_)) {
-                continue 'blocks;
+                break;
             }
             ii += 1;
         }
-        l.cur_inst = u32::MAX;
-        l.emit_term(bb.term, next_bb)?;
+        if ii == bb.insts.len() {
+            l.cur_inst = u32::MAX;
+            l.emit_term(bb.term, next_bb)?;
+        }
+        if let Some(ranges) = &mut ranges_by_id {
+            ranges[bid as usize] = block_start..l.asm.pos();
+        }
+    }
+    if let (Some(out), Some(ranges)) = (block_ranges, ranges_by_id) {
+        let mut end = 0;
+        out.extend(alloc.block_order.iter().map(|&bid| {
+            if trap_block_codes[bid as usize].is_some() {
+                return end..end;
+            }
+            let range = ranges[bid as usize].clone();
+            end = range.end;
+            range
+        }));
     }
 
     // 3. Emit deferred cold edge-copy trampolines.

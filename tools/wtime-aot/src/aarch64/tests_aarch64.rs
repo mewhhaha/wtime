@@ -6283,9 +6283,31 @@ fn aarch64_gc_nonnull_facts_respect_cfg_paths() {
     assert_eq!(a64_null_trap_checks(code), 3);
 }
 
+fn elf_section_range(elf: &[u8], name: &[u8]) -> std::ops::Range<usize> {
+    let u16_at = |at| u16::from_le_bytes(elf[at..at + 2].try_into().unwrap()) as usize;
+    let u32_at = |at| u32::from_le_bytes(elf[at..at + 4].try_into().unwrap()) as usize;
+    let u64_at = |at| u64::from_le_bytes(elf[at..at + 8].try_into().unwrap()) as usize;
+    let header = |i| u64_at(40) + i * u16_at(58);
+    let strings = u64_at(header(u16_at(62)) + 24);
+    let section = (0..u16_at(60))
+        .map(header)
+        .find(|&at| {
+            elf[strings + u32_at(at)..]
+                .strip_prefix(name)
+                .is_some_and(|s| s.first() == Some(&0))
+        })
+        .unwrap();
+    let start = u64_at(section + 24);
+    start..start + u64_at(section + 32)
+}
+
 #[test]
 fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
-    use crate::x64::tests_unit::{code_sec, enc_body, enc_str, func_sec, section, wasm_module};
+    use crate::x64::gc_rt::{GC_OFF_ALLOC_LIMIT, GC_OFF_ALLOC_PTR};
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, enc_str, export_sec, func_sec, section, wasm_module,
+    };
+    use crate::x64::{OFF_STORE_CANON_MAP, OFF_STORE_PTR};
 
     let bodies: Vec<_> = (10..13)
         .map(|result| {
@@ -6295,8 +6317,8 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
                     0x02, 0x40, 0x02, 0x40, 0x20, 0, 0x0e, 1, 0,
                     1, // br_table: idx 0 falls through to the return
                     0x0b, 0x41, result, 0x0f, // distinct return value for each definition
-                    0x0b, 0x41, 5, 0x41, 2, 0xfb, 6, 0, 0xfb,
-                    0x0f, // array.len(array.new 0), with a safepoint
+                    0x0b, 0x41, 5, 0xfb, 0, 0, 0xfb, 2, 0,
+                    0, // struct.get 0 0 after struct.new 0, with a safepoint
                 ],
             )
         })
@@ -6305,8 +6327,9 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
     enc_str(&mut cold, "squid:cold");
     cold.extend_from_slice(&[1, 1, 0]); // v1, one cold function (definition 0)
     let wasm = wasm_module(&[
-        section(1, &[2, 0x5e, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]),
+        section(1, &[2, 0x5f, 1, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]),
         func_sec(&[1, 1, 1]),
+        export_sec(&[("f0", 0, 0), ("f1", 0, 1), ("f2", 0, 2)]),
         code_sec(&bodies),
         section(0, &cold),
     ]);
@@ -6330,11 +6353,38 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
             .contains("layout ordinal 3 exceeds")
     );
 
+    let engine = Engine::new(Config {
+        features: x64_validate_features(),
+        limits: x64_validate_limits(),
+    })
+    .unwrap();
+    let mut store = Store::new(&engine);
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &engine.compile(&wasm).unwrap())
+        .unwrap();
+    let exports = ["f0", "f1", "f2"].map(|name| {
+        let External::Func(func) = inst.export(&store, name).unwrap() else {
+            panic!("expected a function export");
+        };
+        func
+    });
+
     for (order, expected_text_order) in [(&[][..], [1, 2, 0]), (&[0, 2][..], [0, 2, 1])] {
-        let img: A64CompiledImage = super::compile_wasm_to_aarch64_detailed(&wasm, &opts, order)
-            .unwrap()
-            .into();
-        assert_eq!(compile(order).unwrap(), img.elf);
+        let img: A64CompiledImage =
+            super::compile_wasm_to_aarch64_detailed(&wasm, &opts, order, None)
+                .unwrap()
+                .into();
+        let (elf, map) =
+            super::compile_wasm_to_aarch64_so_with_startup_layout(&wasm, &opts, order, None)
+                .unwrap();
+        assert_eq!(compile(order).unwrap(), elf);
+        assert_eq!(img.elf, elf);
+        verify_disasm_aarch64("aarch64_store_defined_order_receipt", &elf);
+        let text = elf_section_range(&elf, b".text");
+        let rodata = elf_section_range(&elf, b".rodata");
+        assert_eq!(&elf[text.clone()], img.text);
+        assert_eq!(&elf[rodata.clone()], img.rodata);
+
         let mut vm = A64Vm::new(&img);
         let desc = vm.alloc_seg(96);
         vm.x[0] = desc;
@@ -6342,12 +6392,33 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
         let code_start = vm.read_u64(desc + 16).unwrap();
         let code_end = vm.read_u64(desc + 24).unwrap();
         let sp_header = vm.read_u64(desc + 32).unwrap();
+        let meta = vm.read_u64(desc + 48).unwrap() as usize;
+        let meta_len = vm.read_u64(desc + 56).unwrap() as usize;
+        assert_eq!(map.store_metadata, meta..meta + meta_len);
+        assert!(rodata.start <= meta && meta + meta_len <= rodata.end);
         let def_table = vm.read_u64(desc + 72).unwrap();
         let defs: [u64; 3] = std::array::from_fn(|i| {
             let rel = vm.read_u32(def_table + (i as u64) * 4).unwrap() as i32;
             def_table.wrapping_add_signed(i64::from(rel))
         });
         let ordered_defs = expected_text_order.map(|i| defs[i]);
+        assert_eq!(map.functions.len(), defs.len());
+        for (di, function) in map.functions.iter().enumerate() {
+            assert_eq!(function.defined_ordinal as usize, di);
+            assert_eq!(function.entry.start, defs[di] as usize);
+            assert!(text.start <= function.entry.start && function.entry.end <= text.end);
+            assert!(function.cold.is_none());
+            assert!(function.blocks.len() >= 3);
+            assert!(
+                function
+                    .blocks
+                    .windows(2)
+                    .all(|pair| pair[0].end <= pair[1].start)
+            );
+            for block in &function.blocks {
+                assert!(function.entry.start <= block.start && block.end <= function.entry.end);
+            }
+        }
         assert_eq!(ordered_defs[0], code_start);
         assert!(ordered_defs.is_sorted());
         assert_eq!(vm.read_u32(sp_header).unwrap(), 3);
@@ -6362,11 +6433,39 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
                 (start..end).contains(&pc),
                 "safepoint must follow physical function order"
             );
+            let call = vm.read_u32(pc - 4).unwrap();
+            assert_eq!(call & 0xfc00_0000, 0x9400_0000);
+            let function = &map.functions[expected_text_order[i]];
+            let padding = &elf[function.entry.end..end as usize];
+            let (words, tail) = padding.as_chunks::<4>();
+            assert!(words.len() < 4 && tail.is_empty());
+            assert!(
+                words
+                    .iter()
+                    .all(|word| *word == 0xd503_201fu32.to_le_bytes())
+            );
+            assert!(
+                function.blocks.iter().any(|block| {
+                    block.contains(&(pc as usize - 4)) && pc as usize <= block.end
+                })
+            );
         }
 
         // Execute the local jump table in each function and record its address
         // just before the table lookup loads the displacement.
-        vm.x[28] = vm.alloc_seg(4096);
+        let ctx = vm.alloc_seg(4096);
+        let store_state = vm.alloc_seg(4096);
+        let heap = vm.alloc_seg(4096);
+        let canon_map = vm.alloc_seg(16);
+        for (addr, value) in [
+            (ctx + OFF_STORE_CANON_MAP as u64, canon_map),
+            (ctx + OFF_STORE_PTR as u64, store_state),
+            (store_state + GC_OFF_ALLOC_PTR as u64, heap),
+            (store_state + GC_OFF_ALLOC_LIMIT as u64, heap + 4096),
+        ] {
+            vm.write_bytes(addr, &value.to_le_bytes()).unwrap();
+        }
+        vm.x[28] = ctx;
         let mut tables = [0; 3];
         for (i, &entry) in defs.iter().enumerate() {
             vm.x[0] = 0;
@@ -6384,10 +6483,20 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
             }
             assert_eq!(vm.pc, RET_SENTINEL);
             assert_eq!(vm.x[16], 0);
-            assert_eq!(vm.x[0], 10 + i as u64);
-            assert!(
-                (img.rodata_vaddr..img.rodata_vaddr + img.rodata.len() as u64).contains(&tables[i])
-            );
+            let table = map.functions[i].local_rodata.clone().unwrap();
+            assert!(rodata.start <= table.start && table.end <= rodata.end);
+            assert_eq!(table, tables[i] as usize..tables[i] as usize + 4);
+            for key in [0, 1, -1] {
+                let RunOutcome::Returned(values) =
+                    store.invoke(exports[i], &[Value::I32(key)]).unwrap()
+                else {
+                    panic!("expected the interpreter call to return");
+                };
+                vm.x[0] = key as u32 as u64;
+                vm.run_until_ret(entry, 500).unwrap();
+                assert_eq!(vm.x[16], 0);
+                assert_eq!(values, [Value::I32(vm.x[0] as i32)]);
+            }
         }
         let data_order = if order.is_empty() {
             [0, 1, 2]

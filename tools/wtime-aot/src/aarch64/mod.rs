@@ -21,9 +21,10 @@ pub mod store_rt;
 #[cfg(test)]
 mod tests_aarch64;
 
+use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use asm::{A64Asm, A64RelocTarget, patch_a64_relocs};
@@ -32,8 +33,8 @@ use inc_cache::{
     A64IncCacheData, CachedA64Fn, compute_a64_abi_hash, load_a64_inc_cache, save_a64_inc_cache,
     try_build_cached_a64_fn,
 };
-use lower::lower_ir_to_aarch64_with_budget;
-use regalloc::{A64AllocConfig, allocate_with_config};
+use lower::{lower_ir_to_aarch64_with_block_ranges, lower_ir_to_aarch64_with_budget};
+use regalloc::{A64AllocConfig, A64AllocResult, allocate_with_config};
 use runtime::{
     emit_a64_blot_import_trampoline, emit_a64_exports, emit_a64_helper_host_call,
     emit_a64_helper_read_global, emit_a64_helpers,
@@ -67,7 +68,7 @@ use crate::x64::verify::verify_ir;
 use crate::x64::{
     CiTableLayout, CtxLayout, HELPER_GOOSE_FMT_FLOAT, HELPER_HOST_CALL, HELPER_READ_GLOBAL,
     HELPER_STANDALONE_FS, HELPER_STANDALONE_RESERVE_COPY, MAX_WASM_BYTES_X64, NUM_HELPERS,
-    X64CompileError,
+    NativeStartupFunctionRange, NativeStartupLayout, NativeStartupPlan, X64CompileError,
 };
 
 /// Compilation options for `--backend aarch64`.
@@ -161,7 +162,7 @@ pub fn compile_wasm_to_aarch64(
     wasm: &[u8],
     opts: &A64CompileOptions,
 ) -> Result<Vec<u8>, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, &[]).map(|d| d.elf)
+    compile_wasm_to_aarch64_detailed(wasm, opts, &[], None).map(|d| d.elf)
 }
 
 /// Compiles a WebAssembly module directly to a Linux AArch64 ELF64 `.so` (`BlotCdylib` or
@@ -181,7 +182,30 @@ pub fn compile_wasm_to_aarch64_so_with_layout(
     opts: &A64CompileOptions,
     defined_order: &[u32],
 ) -> Result<Vec<u8>, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, defined_order).map(|d| d.elf)
+    compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, None).map(|d| d.elf)
+}
+
+/// Compiles an AArch64 Store image and captures exact ELF file ranges for startup profiling.
+/// Pass `None` for `startup` to capture the normal layout.
+pub fn compile_wasm_to_aarch64_so_with_startup_layout(
+    wasm: &[u8],
+    opts: &A64CompileOptions,
+    defined_order: &[u32],
+    startup: Option<&NativeStartupPlan>,
+) -> Result<(Vec<u8>, NativeStartupLayout), X64CompileError> {
+    if opts.target != X64Target::StoreCdylib {
+        return Err(X64CompileError::Failed(
+            "startup layout requires StoreCdylib".into(),
+        ));
+    }
+    if startup.is_some() {
+        return Err(X64CompileError::Failed(
+            "aarch64: native startup block placement is unsupported".into(),
+        ));
+    }
+    let mut ranges = NativeStartupLayout::default();
+    let output = compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, Some(&mut ranges))?;
+    Ok((output.elf, ranges))
 }
 
 struct A64BuildOutput {
@@ -207,7 +231,7 @@ pub fn compile_wasm_to_aarch64_for_test(
     wasm: &[u8],
     opts: &A64CompileOptions,
 ) -> Result<A64CompiledImage, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, &[]).map(Into::into)
+    compile_wasm_to_aarch64_detailed(wasm, opts, &[], None).map(Into::into)
 }
 
 #[cfg(test)]
@@ -726,6 +750,7 @@ fn compile_wasm_to_aarch64_detailed(
     wasm: &[u8],
     opts: &A64CompileOptions,
     defined_order: &[u32],
+    startup_map: Option<&mut NativeStartupLayout>,
 ) -> Result<A64BuildOutput, X64CompileError> {
     if wasm.len() > MAX_WASM_BYTES_X64 {
         return Err(X64CompileError::AdmissionRejected(format!(
@@ -1386,6 +1411,9 @@ fn compile_wasm_to_aarch64_detailed(
         pending_cache_save = Some((cache_dir.to_path_buf(), updated_cache, vidx_opt));
     }
 
+    let startup_blocks: Option<Vec<OnceLock<Vec<Range<usize>>>>> = startup_map
+        .as_ref()
+        .map(|_| (0..n_defs).map(|_| OnceLock::new()).collect());
     let mut fn_asms: Vec<A64Asm> = if let Some(asms) = fn_asms_opt {
         asms
     } else {
@@ -1613,6 +1641,25 @@ fn compile_wasm_to_aarch64_detailed(
             is_store: layout.is_store,
             n_imports,
         };
+        let lower_function = |ir: &IrFunc, alloc: &A64AllocResult| {
+            let block_slot = startup_blocks
+                .as_ref()
+                .map(|slots| &slots[ir.func_index - n_imports]);
+            let mut blocks = Vec::new();
+            let asm = lower_ir_to_aarch64_with_block_ranges(
+                ir,
+                alloc,
+                &layout,
+                &module,
+                Some(&budget),
+                block_slot.map(|_| &mut blocks),
+            )
+            .map_err(X64CompileError::AdmissionRejected)?;
+            if let Some(slot) = block_slot {
+                slot.set(blocks).expect("definition lowered twice");
+            }
+            Ok(asm)
+        };
         let compiled_asms: Vec<A64Asm> = if n_workers <= 1 || n_defs <= 1 {
             let mut out = Vec::with_capacity(n_defs);
             let mut scratch = Stage2Scratch::default();
@@ -1631,10 +1678,7 @@ fn compile_wasm_to_aarch64_detailed(
                 verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
                 let alloc = allocate_with_config(&ir, alloc_cfg, Some(&budget))
                     .map_err(X64CompileError::AdmissionRejected)?;
-                let fa =
-                    lower_ir_to_aarch64_with_budget(&ir, &alloc, &layout, &module, Some(&budget))
-                        .map_err(X64CompileError::AdmissionRejected)?;
-                out.push(fa);
+                out.push(lower_function(&ir, &alloc)?);
             }
             out
         } else {
@@ -1677,14 +1721,7 @@ fn compile_wasm_to_aarch64_detailed(
                         verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
                         let alloc = allocate_with_config(&ir, alloc_cfg, Some(&budget))
                             .map_err(X64CompileError::AdmissionRejected)?;
-                        lower_ir_to_aarch64_with_budget(
-                            &ir,
-                            &alloc,
-                            &layout,
-                            &module,
-                            Some(&budget),
-                        )
-                        .map_err(X64CompileError::AdmissionRejected)
+                        lower_function(&ir, &alloc)
                     })();
                     match res {
                         Ok(fa) => {
@@ -2318,6 +2355,35 @@ fn compile_wasm_to_aarch64_detailed(
             |t| resolve_reloc(t, lro),
         )
         .map_err(X64CompileError::Failed)?;
+    }
+
+    if let Some((map, startup_blocks)) = startup_map.zip(startup_blocks) {
+        let meta = store_ro_info.as_ref().expect("Store startup layout");
+        // The shared image maps .rodata and .text at their ELF file offsets.
+        let metadata_start = rodata_vaddr as usize + meta.meta_ro_off as usize;
+        map.store_metadata = metadata_start..metadata_start + meta.meta_len as usize;
+        map.functions = fn_asms
+            .iter()
+            .zip(startup_blocks)
+            .enumerate()
+            .map(|(di, (asm, blocks))| {
+                let entry = text_vaddr as usize + func_offs[n_imports + di];
+                let local = rodata_vaddr as usize + fn_lro[di] as usize;
+                NativeStartupFunctionRange {
+                    defined_ordinal: di as u32,
+                    entry: entry..entry + asm.code.len(),
+                    cold: None,
+                    local_rodata: (!asm.local_rodata.is_empty())
+                        .then_some(local..local + asm.local_rodata.len()),
+                    blocks: blocks
+                        .into_inner()
+                        .expect("definition missing block ranges")
+                        .into_iter()
+                        .map(|range| entry + range.start..entry + range.end)
+                        .collect(),
+                }
+            })
+            .collect();
     }
 
     // 9. Emit final ELF64 image and persist incremental cache (`a64-inc` + `.vidx`).
