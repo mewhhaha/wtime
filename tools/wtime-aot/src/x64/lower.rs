@@ -599,6 +599,8 @@ struct Lower<'a> {
     trap_unreach: Option<Label>,
     trap_alloc: Option<Label>,
     trap_unaligned: Option<Label>,
+    extra_traps: Vec<(Label, u8)>,
+    aliased_trap: Vec<bool>,
     trap_interrupt: Option<Label>,
     trap_prop: Option<Label>,
     restore_ctx: Option<Label>,
@@ -1400,6 +1402,27 @@ impl<'a> Lower<'a> {
             .trap_unreach
             .get_or_insert_with(|| self.asm.new_label())
     }
+    fn trap_label(&mut self, code: u8) -> Label {
+        match code {
+            TRAP_OOB => self.trap_oob_lbl(),
+            TRAP_TABLE_OOB => self.trap_table_oob_lbl(),
+            TRAP_INDIRECT_CALL => self.trap_ci_lbl(),
+            TRAP_DIV_ZERO => self.trap_div0_lbl(),
+            TRAP_INT_OVERFLOW => self.trap_int_ovf_lbl(),
+            TRAP_UNREACHABLE => self.trap_unreach_lbl(),
+            TRAP_ALLOC_FAILED => self.trap_alloc_lbl(),
+            TRAP_UNALIGNED_ATOMIC => self.trap_unaligned_lbl(),
+            _ => {
+                if let Some(&(label, _)) = self.extra_traps.iter().find(|&&(_, c)| c == code) {
+                    return label;
+                }
+                let label = self.asm.new_label();
+                self.extra_traps.push((label, code));
+                label
+            }
+        }
+    }
+
     fn trap_prop_lbl(&mut self) -> Label {
         *self.trap_prop.get_or_insert_with(|| self.asm.new_label())
     }
@@ -1961,6 +1984,9 @@ impl<'a> Lower<'a> {
 
     fn emit_edge_moves(&mut self, target_bb: u32, args: ValRange) {
         self.spill_cache.clear();
+        if self.aliased_trap[target_bb as usize] {
+            return;
+        }
         let params = &self.ir.blocks[target_bb as usize].params;
         let arg_vals = self.ir.pool_slice(args);
         debug_assert_eq!(params.len(), arg_vals.len());
@@ -1979,7 +2005,7 @@ impl<'a> Lower<'a> {
     }
 
     fn edge_has_moves(&self, target_bb: u32, args: ValRange) -> bool {
-        if args.len == 0 {
+        if args.len == 0 || self.aliased_trap[target_bb as usize] {
             return false;
         }
         let params = &self.ir.blocks[target_bb as usize].params;
@@ -2466,9 +2492,9 @@ impl<'a> Lower<'a> {
     }
 
     /// Inline bump-pointer allocation of a dynamic-length GC array (`align8(8 + len * elem_sz)`)
-    /// with a cold out-of-line preserve-all `HELPER_GC_COLLECT` safepoint, using ONLY `SCRATCH_GP1`/`SCRATCH_GP2`
-    /// so ALL allocatable operand registers remain untouched.
-    /// Stores the freshly allocated `new_obj` pointer into `[R15 + OFF_SCRATCH_TMP]`.
+    /// with a cold preserve-all collection safepoint. Returns the old bump pointer
+    /// in reserved Xmm14 after collection. This keeps it out of the GP argument
+    /// shuffle (including cycles) and leaves all allocatable registers intact.
     fn emit_gc_alloc_array_dyn(&mut self, len_val: Val, elem_sz: u32) -> Result<(), String> {
         self.clear_known_young();
         let gc_off = self
@@ -2497,16 +2523,9 @@ impl<'a> Lower<'a> {
 
         if self.layout.is_store {
             self.asm
-                .mov_mr(true, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP), SCRATCH_GP2);
-            self.asm
                 .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
-            self.asm.mov_rm(
-                true,
-                SCRATCH_GP2,
-                Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
-            );
-            self.asm
-                .add_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+            let cursor = Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR);
+            self.asm.add_rm(true, SCRATCH_GP2, cursor);
             self.asm.jcc(Cond::B, trap_alloc);
             self.asm.cmp_rm(
                 true,
@@ -2515,15 +2534,8 @@ impl<'a> Lower<'a> {
             );
             self.asm.jcc(Cond::A, slow_lbl);
             self.asm.bind(ret_lbl);
-            self.asm.mov_mr(
-                true,
-                Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
-                SCRATCH_GP2,
-            );
-            self.asm
-                .sub_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
-            self.asm
-                .mov_mr(true, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP), SCRATCH_GP2);
+            self.asm.movsd_xm(SCRATCH_FP2, cursor);
+            self.asm.mov_mr(true, cursor, SCRATCH_GP2);
             self.gc_alloc_stubs.push(ColdGcAllocStub {
                 slow_lbl,
                 ret_lbl,
@@ -2555,14 +2567,9 @@ impl<'a> Lower<'a> {
             inst: self.cur_inst,
             kind: ColdGcAllocKind::DynStandalone,
         });
-        self.asm.mov_mr(
-            true,
-            Mem::base_disp(Gp::R15, gc_off + gc_rt::GC_OFF_ALLOC_PTR),
-            SCRATCH_GP1,
-        );
-        self.asm.sub_rr(true, SCRATCH_GP1, SCRATCH_GP2); // new_obj = new_alloc_ptr - req_bytes
-        self.asm
-            .mov_mr(true, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP), SCRATCH_GP1);
+        let cursor = Mem::base_disp(Gp::R15, gc_off + gc_rt::GC_OFF_ALLOC_PTR);
+        self.asm.movsd_xm(SCRATCH_FP2, cursor);
+        self.asm.mov_mr(true, cursor, SCRATCH_GP1);
         Ok(())
     }
 
@@ -10884,8 +10891,7 @@ impl<'a> Lower<'a> {
                         emit_parallel_moves(&mut self.asm, &moves);
                     }
                 }
-                self.asm
-                    .mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                self.asm.movq_rx(Gp::Rdi, SCRATCH_FP2);
                 self.emit_write_gc_header(Gp::Rdi, gt, false);
                 self.asm.mov_mr(false, Mem::base_disp(Gp::Rdi, 4), Gp::Rsi);
                 self.asm.mov_ri32(Gp::Rcx, elem_sz);
@@ -10910,8 +10916,7 @@ impl<'a> Lower<'a> {
                 self.emit_gc_alloc_array_dyn(len, elem_sz)?;
                 let len_ml = MoveLoc::from(self.loc(len));
                 emit_parallel_moves(&mut self.asm, &[(MoveLoc::Gp(Gp::Rsi), len_ml, Ty::I32)]);
-                self.asm
-                    .mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                self.asm.movq_rx(Gp::Rdi, SCRATCH_FP2);
                 self.emit_write_gc_header(Gp::Rdi, gt, false);
                 self.asm.mov_mr(false, Mem::base_disp(Gp::Rdi, 4), Gp::Rsi);
                 if elem_sz == 16 {
@@ -11060,8 +11065,7 @@ impl<'a> Lower<'a> {
                     (MoveLoc::Gp(Gp::Rcx), MoveLoc::from(self.loc(len)), Ty::I32),
                 ];
                 emit_parallel_moves(&mut self.asm, &moves);
-                self.asm
-                    .mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                self.asm.movq_rx(Gp::Rdi, SCRATCH_FP2);
                 self.emit_write_gc_header(Gp::Rdi, gt, false);
                 self.asm.mov_mr(false, Mem::base_disp(Gp::Rdi, 4), Gp::Rcx);
                 self.asm.xor_rr(false, Gp::Rsi, Gp::Rsi); // dst_elem_off = 0
@@ -11073,8 +11077,8 @@ impl<'a> Lower<'a> {
                 self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
                 self.asm.jcc(Cond::Ne, prop);
                 let d = self.gp_write_reg(r);
-                self.asm
-                    .mov_rm(true, d, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                // The segment initializer is an integer-only leaf without a safepoint.
+                self.asm.movq_rx(d, SCRATCH_FP2);
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
                 self.mark_known_young(r);
@@ -11133,8 +11137,7 @@ impl<'a> Lower<'a> {
                     (MoveLoc::Gp(Gp::Rcx), MoveLoc::from(self.loc(len)), Ty::I32),
                 ];
                 emit_parallel_moves(&mut self.asm, &moves);
-                self.asm
-                    .mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                self.asm.movq_rx(Gp::Rdi, SCRATCH_FP2);
                 self.emit_write_gc_header(Gp::Rdi, gt, false);
                 self.asm.mov_mr(false, Mem::base_disp(Gp::Rdi, 4), Gp::Rcx);
                 self.asm.xor_rr(false, Gp::Rsi, Gp::Rsi);
@@ -11145,8 +11148,8 @@ impl<'a> Lower<'a> {
                 self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
                 self.asm.jcc(Cond::Ne, prop);
                 let d = self.gp_write_reg(r);
-                self.asm
-                    .mov_rm(true, d, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                // The segment initializer is an integer-only leaf without a safepoint.
+                self.asm.movq_rx(d, SCRATCH_FP2);
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
                 self.mark_known_young(r);
@@ -11863,17 +11866,7 @@ impl<'a> Lower<'a> {
                 }
             }
             Op::Trap(code) => {
-                let lbl = match code {
-                    TRAP_UNREACHABLE => self.trap_unreach_lbl(),
-                    TRAP_OOB => self.trap_oob_lbl(),
-                    TRAP_TABLE_OOB => self.trap_table_oob_lbl(),
-                    _ => {
-                        self.asm.mov_ri32(SCRATCH_GP1, u32::from(code));
-                        let ep = self.epilogue_trap_lbl();
-                        self.asm.jmp(ep);
-                        return Ok(());
-                    }
-                };
+                let lbl = self.trap_label(code);
                 self.asm.jmp(lbl);
             }
         }
@@ -13014,6 +13007,26 @@ impl<'a> Lower<'a> {
         charged_rodata: &mut usize,
     ) -> Result<(), String> {
         let prev_flags = self.live_flags.take();
+        // ref.as_non_null is represented as a comparison and a trap edge.
+        let term = match term {
+            Term::CmpBranch {
+                kind: CmpBranchKind::I64Imm(op @ (CmpOp::Eq | CmpOp::Ne), 0),
+                a,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } if self.is_known_nonnull(a) => {
+                let (target, args) = if op == CmpOp::Ne {
+                    (then_bb, then_args)
+                } else {
+                    (else_bb, else_args)
+                };
+                Term::Jump { target, args }
+            }
+            other => other,
+        };
         match term {
             Term::Jump { target, args } => {
                 self.emit_edge_moves(target.0, args);
@@ -13547,6 +13560,8 @@ pub(super) fn lower_ir_to_x64_with_outline(
         trap_unreach: None,
         trap_alloc: None,
         trap_unaligned: None,
+        extra_traps: Vec::new(),
+        aliased_trap: vec![false; ir.blocks.len()],
         trap_interrupt: None,
         trap_prop: None,
         restore_ctx: None,
@@ -13865,13 +13880,38 @@ pub(super) fn lower_ir_to_x64_with_outline(
         .as_ref()
         .map_or(alloc.block_order.as_slice(), |(order, _)| order.as_slice());
     let hot_helpers = split.is_some();
+    // A terminal block has no live-out values. Pure computations and edge
+    // copies into its params can disappear along with the block. Loop headers
+    // retain their poll and entry retains the prologue fallthrough.
+    for &bid in emission_order {
+        let bb = &ir.blocks[bid as usize];
+        if bid == 0 || bb.is_loop_header || !matches!(bb.term, Term::Unreachable) {
+            continue;
+        }
+        let (prefix, code) = if let Some((last, prefix)) = bb.insts.split_last()
+            && let Op::Trap(code) = last.op
+        {
+            (prefix, code)
+        } else {
+            (bb.insts.as_slice(), TRAP_UNREACHABLE)
+        };
+        if prefix.iter().all(|i| !i.op.has_side_effect()) {
+            l.bb_labels[bid as usize] = l.trap_label(code);
+            l.aliased_trap[bid as usize] = true;
+        }
+    }
     let mut end_for_block = Vec::new();
     if capture_blocks {
         end_for_block.resize(ir.blocks.len(), None);
         for &bid in &alloc.block_order {
             let end = l.asm.new_label();
             end_for_block[bid as usize] = Some(end);
-            l.asm.block_labels.push((l.bb_labels[bid as usize], end));
+            let start = if l.aliased_trap[bid as usize] {
+                end
+            } else {
+                l.bb_labels[bid as usize]
+            };
+            l.asm.block_labels.push((start, end));
         }
     }
     for (oi, &bid) in emission_order.iter().enumerate() {
@@ -13891,6 +13931,12 @@ pub(super) fn lower_ir_to_x64_with_outline(
             && (oi & 63) == 0
         {
             b.check_deadline()?;
+        }
+        if l.aliased_trap[bid as usize] {
+            if let Some(Some(end)) = end_for_block.get(bid as usize) {
+                l.asm.bind(*end);
+            }
+            continue;
         }
         let bb = &ir.blocks[bid as usize];
         if bb.is_loop_header && oi > 0 {
@@ -13927,16 +13973,14 @@ pub(super) fn lower_ir_to_x64_with_outline(
                 l.mark_known_nonnull(Val(vid));
             }
         }
-        let epilogue_follows = if hot_helpers {
-            split == Some(oi + 1)
-        } else {
-            oi + 1 == emission_order.len()
-        };
-        let next_bb = if split == Some(oi + 1) {
-            None
-        } else {
-            emission_order.get(oi + 1).copied()
-        };
+        let fragment_end = split
+            .filter(|&cut| oi < cut)
+            .unwrap_or(emission_order.len());
+        let next_bb = emission_order[oi + 1..fragment_end]
+            .iter()
+            .copied()
+            .find(|&next| !l.aliased_trap[next as usize]);
+        let epilogue_follows = next_bb.is_none() && (!hot_helpers || split == Some(fragment_end));
         let mut term_fused = false;
         let mut ii = 0usize;
         while ii < bb.insts.len() {
@@ -14090,7 +14134,7 @@ pub(super) fn lower_ir_to_x64_with_outline(
             }
             ii += 1;
         }
-        if !term_fused {
+        if !term_fused && !bb.insts.last().is_some_and(|i| matches!(i.op, Op::Trap(_))) {
             let term_keeps_scratch = matches!(
                 bb.term,
                 Term::BranchIf { .. }
@@ -14273,10 +14317,17 @@ pub(super) fn lower_ir_to_x64_with_outline(
                             l.asm.jmp(stub.ret_lbl);
                         }
                         ColdGcAllocKind::DynStore => {
-                            l.asm.mov_rm(
+                            // The shared fixed/dynamic helper returns the new
+                            // nursery cursor in R10. Save the size only on a miss.
+                            l.asm.sub_rm(
                                 true,
                                 SCRATCH_GP2,
+                                Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
+                            );
+                            l.asm.mov_mr(
+                                true,
                                 Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP),
+                                SCRATCH_GP2,
                             );
                             l.asm.call_label(helper_lbl);
                             l.asm.add_rm(
@@ -14338,8 +14389,11 @@ pub(super) fn lower_ir_to_x64_with_outline(
                         }
                     }
                     ColdGcAllocKind::DynStore => {
-                        l.asm
-                            .mov_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                        l.asm.sub_rm(
+                            true,
+                            SCRATCH_GP2,
+                            Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
+                        );
                     }
                     ColdGcAllocKind::FixedStandalone(_) | ColdGcAllocKind::DynStandalone => {
                         unreachable!("standalone GC stub in StoreCdylib")
@@ -14369,22 +14423,13 @@ pub(super) fn lower_ir_to_x64_with_outline(
                 l.asm.jcc(Cond::Ne, trap_alloc);
                 l.asm
                     .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
-                l.asm.mov_rm(
-                    true,
-                    SCRATCH_GP2,
-                    Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
-                );
-                match stub.kind {
-                    ColdGcAllocKind::FixedStore(sz_i32) => {
-                        l.asm.add_ri(true, SCRATCH_GP2, sz_i32);
-                    }
-                    ColdGcAllocKind::DynStore => {
-                        l.asm
-                            .add_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
-                    }
-                    ColdGcAllocKind::FixedStandalone(_) | ColdGcAllocKind::DynStandalone => {
-                        unreachable!()
-                    }
+                let cursor = Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR);
+                if let ColdGcAllocKind::FixedStore(size) = stub.kind {
+                    l.asm.mov_rm(true, SCRATCH_GP2, cursor);
+                    l.asm.add_ri(true, SCRATCH_GP2, size);
+                } else {
+                    // HELPER_GC_COLLECT preserves the requested size in R10.
+                    l.asm.add_rm(true, SCRATCH_GP2, cursor);
                 }
                 l.asm.jmp(stub.ret_lbl);
                 check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
@@ -14565,6 +14610,7 @@ pub(super) fn lower_ir_to_x64_with_outline(
         || l.trap_alloc.is_some()
         || l.trap_unaligned.is_some()
         || l.trap_interrupt.is_some()
+        || !l.extra_traps.is_empty()
         || l.trap_prop.is_some()
         || l.epilogue_trap.is_some();
 
@@ -14583,6 +14629,7 @@ pub(super) fn lower_ir_to_x64_with_outline(
         let active_stubs: Vec<(Label, u8)> = stubs
             .into_iter()
             .filter_map(|(o, c)| o.map(|lbl| (lbl, c)))
+            .chain(l.extra_traps.iter().copied())
             .collect();
         for (idx, (lbl, code)) in active_stubs.iter().copied().enumerate() {
             l.asm.bind(lbl);
@@ -14788,7 +14835,8 @@ fn compute_gc_nonnull_info(
                 continue;
             };
             let nn = match inst.op {
-                Op::GcConstI31(_)
+                Op::FuncRef(_)
+                | Op::GcConstI31(_)
                 | Op::ExternConstI31(_)
                 | Op::RefI31(_)
                 | Op::StructNew { .. }
@@ -14804,6 +14852,8 @@ fn compute_gc_nonnull_info(
                 // Late live-range splitting and select fusion preserve a proven
                 // non-null reference when every possible source is non-null.
                 Op::Copy(v)
+                | Op::AnyConvertExtern(v)
+                | Op::ExternConvertAny(v)
                 | Op::RefCast {
                     val: v,
                     nullable: true,

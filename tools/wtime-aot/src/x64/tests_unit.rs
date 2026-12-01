@@ -12271,3 +12271,159 @@ fn avx2_byte_mask32_fusion_disasm_vzeroupper_and_native_parity() {
         }
     }
 }
+
+#[test]
+fn x64_jump_table_targets_shared_trap_bodies() {
+    use super::{TRAP_DIV_ZERO, TRAP_INDIRECT_CALL, TRAP_INVALID_CONV, TRAP_OOB};
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[])]),
+        func_sec(&[0]),
+        export_sec(&[("run", 0, 0)]),
+        code_sec(&[enc_body(&[], &[])]),
+    ]);
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let layout = CtxLayout::compute(&module, Vec::new()).unwrap();
+    let mut ir = lower_wasm_to_ir_unopt(val.decoded(), &module, 0).unwrap();
+    ir.blocks.truncate(1);
+    let codes = [
+        TRAP_DIV_ZERO,
+        TRAP_INDIRECT_CALL,
+        TRAP_OOB,
+        TRAP_INVALID_CONV,
+    ]
+    .repeat(2);
+    let targets: Vec<_> = codes
+        .iter()
+        .map(|&code| {
+            let bid = BlockId(ir.blocks.len() as u32);
+            ir.blocks.push(Block {
+                params: vec![],
+                insts: vec![Inst {
+                    res: None,
+                    op: Op::Trap(code),
+                }],
+                term: Term::Unreachable,
+                is_loop_header: false,
+                preds: 1,
+            });
+            (bid, ValRange::EMPTY)
+        })
+        .collect();
+    ir.blocks[0].term = Term::BrTable {
+        idx: ir.params[0],
+        table_idx: 0,
+    };
+    ir.br_tables.push(super::ir::BrTableData {
+        default: targets[0],
+        unique_edges: targets.clone(),
+        targets,
+    });
+    let alloc = allocate(&ir).unwrap();
+    let asm = super::lower::lower_ir_to_x64_with_outline(
+        &ir,
+        &alloc,
+        &module,
+        &layout,
+        &super::RodataConsts::default(),
+        TargetIsa::default(),
+        None,
+        None,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    let ranges = asm.block_range_offsets().unwrap();
+    let entries = asm.try_export_jt_entries().unwrap();
+    assert_eq!(entries.len(), codes.len());
+    for (&code, &(_, _, offset)) in codes.iter().zip(&entries) {
+        let mut stub = Asm::new();
+        stub.mov_ri32(Gp::R11, u32::from(code));
+        assert!(asm.code[offset as usize..].starts_with(&stub.code));
+        assert_eq!(
+            asm.code
+                .windows(stub.code.len())
+                .filter(|w| *w == stub.code)
+                .count(),
+            1
+        );
+    }
+    assert!(ranges[1..].iter().all(|r| r.is_empty()));
+}
+
+#[test]
+fn x64_dominated_gc_guards_and_dynamic_array_scratch() {
+    use super::module::{X64Target, admit_x64_module_for_target};
+    let wasm = wasm_module(&[
+        section(
+            1,
+            &[3, 0x5e, 0x7f, 0, 0x5f, 1, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f],
+        ),
+        func_sec(&[2, 2]),
+        export_sec(&[("array", 0, 0), ("struct", 0, 1)]),
+        code_sec(&[
+            // array.new followed by two ref.as_non_null guards and array.len
+            enc_body(&[], &[0x41, 9, 0x20, 0, 0xfb, 6, 0, 0xd4, 0xd4, 0xfb, 15]),
+            // struct.new followed by two ref.as_non_null guards and struct.get
+            enc_body(&[], &[0x20, 0, 0xfb, 0, 1, 0xd4, 0xd4, 0xfb, 2, 1, 0]),
+        ]),
+    ]);
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None).unwrap();
+    let layout = CtxLayout::compute(&module, Vec::new()).unwrap();
+    for func in 0..2 {
+        let ir = lower_wasm_to_ir_unopt(val.decoded(), &module, func).unwrap();
+        let config = super::regalloc::AllocConfig {
+            is_store: true,
+            ..Default::default()
+        }
+        .for_function(&ir);
+        let alloc = super::regalloc::allocate_with_config(&ir, config, None).unwrap();
+        let asm = super::lower::lower_ir_to_x64_with_outline(
+            &ir,
+            &alloc,
+            &module,
+            &layout,
+            &super::RodataConsts::default(),
+            TargetIsa::default(),
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let ranges = asm.block_range_offsets().unwrap();
+        // R15-relative disp8 memory operands in the array allocation used to read
+        // or write offset 0x40 on both sides of the collection safepoint.
+        let accesses = asm
+            .code
+            .windows(4)
+            .filter(|w| {
+                (w[0] & 0xf9) == 0x49
+                    && matches!(w[1], 0x89 | 0x8b | 0x03 | 0x2b)
+                    && w[2] & 0xc7 == 0x47
+                    && w[3] == super::OFF_SCRATCH_TMP as u8
+            })
+            .count();
+        if func == 0 {
+            assert_eq!(accesses, 0);
+        }
+        let mut dominated_guards = 0;
+        for (&bid, range) in alloc.block_order.iter().zip(ranges) {
+            let bb = &ir.blocks[bid as usize];
+            if bid != 0 && bb.insts.is_empty() && matches!(bb.term, Term::CmpBranch { .. }) {
+                dominated_guards += 1;
+                let code = &asm.code[range.start as usize..range.end as usize];
+                assert!(
+                    code.is_empty() || matches!(code, [0xeb, _] | [0xe9, _, _, _, _]),
+                    "redundant null guard: {code:02x?}"
+                );
+            }
+        }
+        assert_eq!(dominated_guards, 1);
+    }
+}

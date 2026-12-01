@@ -3636,7 +3636,7 @@ fn minor_gc_preserves_nursery_headroom_for_large_array_alloc() {
         (global $g2 (mut (ref null $u16arr)) (ref.null $u16arr))
         (global $g3 (mut (ref null $u16arr)) (ref.null $u16arr))
 
-        (func (export "alloc_three_large") (param $len i32) (result i32)
+        (func (export "alloc_three_large") (param $len i32) (result i32 i32 i32)
             (local $a1 (ref $u16arr))
             (local $a2 (ref $u16arr))
             (local $a3 (ref $u16arr))
@@ -3651,24 +3651,22 @@ fn minor_gc_preserves_nursery_headroom_for_large_array_alloc() {
             ;; Minor GC MUST NOT shrink nursery_cap below `req_usize` before returning Ok(()).
             (local.set $a3 (array.new $u16arr (i32.const 33) (local.get $len)))
             (global.set $g3 (local.get $a3))
-            (i32.add
-                (array.get_u $u16arr (local.get $a1) (i32.sub (local.get $len) (i32.const 1)))
-                (i32.add
-                    (array.get_u $u16arr (local.get $a2) (i32.sub (local.get $len) (i32.const 1)))
-                    (array.get_u $u16arr (local.get $a3) (i32.sub (local.get $len) (i32.const 1))))))
+            (array.get_u $u16arr (local.get $a1) (i32.sub (local.get $len) (i32.const 1)))
+            (array.get_u $u16arr (local.get $a2) (i32.sub (local.get $len) (i32.const 1)))
+            (array.get_u $u16arr (local.get $a3) (i32.sub (local.get $len) (i32.const 1))))
     )"#;
 
     let module = Module::new(&engine, parse_wat(wat)).expect("compile");
     let mut store = Store::new(&engine, ());
     let inst = Instance::new(&mut store, &module, &[]).expect("instantiate");
     let alloc_three_large = inst
-        .get_typed_func::<i32, i32>(&mut store, "alloc_three_large")
+        .get_typed_func::<i32, (i32, i32, i32)>(&mut store, "alloc_three_large")
         .unwrap();
     // 2,000,000 u16 elements (~3.81 MiB): well above 1 MiB nursery_init_cap, while two live
     // arrays (~7.63 MiB) fit inside the 8 MiB Old Space grown by the 2nd allocation so the
     // 3rd allocation deterministically takes `can_minor` -> `collect_minor_gc`.
     let got = alloc_three_large.call(&mut store, 2_000_000).unwrap();
-    assert_eq!(got, 11 + 22 + 33);
+    assert_eq!(got, (11, 22, 33));
 }
 
 #[test]
@@ -3741,4 +3739,69 @@ fn wide_dynamic_callbacks_keep_simd_words_and_recover_after_a_trap() {
             assert!(matches!(result, Val::V128(bits) if bits == expected));
         }
     }
+}
+
+#[test]
+fn dynamic_array_traps_and_nullable_join_recover() {
+    let mut config = Config::new();
+    config.collector(Collector::Copying).wasm_gc(true);
+    let engine = Engine::new(&config).unwrap();
+    let module = Module::new(
+        &engine,
+        parse_wat(
+            r#"(module
+        (type $array (array i32))
+        (func (export "read") (param $len i32) (param $mode i32) (result i32)
+          (local $a (ref null $array))
+          (if (local.get $mode)
+            (then (local.set $a (array.new $array (i32.const 77) (local.get $len)))))
+          (if (i32.eq (local.get $mode) (i32.const 2))
+            (then (return (i32.div_s (i32.const 1) (local.get $len)))))
+          (array.get $array (ref.as_non_null (local.get $a)) (i32.const 0))))"#,
+        ),
+    )
+    .unwrap();
+    let mut store = Store::new(
+        &engine,
+        StoreLimitsBuilder::new().memory_size(1 << 20).build(),
+    );
+    store.limiter(|limits| limits);
+    let inst = Instance::new(&mut store, &module, &[]).unwrap();
+    let read = inst
+        .get_typed_func::<(i32, i32), i32>(&mut store, "read")
+        .unwrap();
+    for (args, trap) in [
+        ((7, 0), Trap::BadSignature),
+        ((0, 1), Trap::MemoryOutOfBounds),
+        ((0, 2), Trap::IntegerDivisionByZero),
+        ((-1, 1), Trap::AllocationTooLarge),
+    ] {
+        let err = read.call(&mut store, args).unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&trap), "{args:?}: {err}");
+        assert_eq!(read.call(&mut store, (7, 1)).unwrap(), 77);
+    }
+}
+
+#[test]
+fn dynamic_array_segment_initializers_return_the_array_base() {
+    let engine = default_engine();
+    let module = Module::new(&engine, parse_wat(r#"(module
+        (type $bytes (array i8))
+        (type $refs (array funcref))
+        (type $sig (func (result i32)))
+        (func $f (type $sig) (i32.const 83))
+        (data $d "\01\fe\80")
+        (elem $e func $f)
+        (func (export "byte") (param $src i32) (result i32)
+          (array.get_u $bytes
+            (array.new_data $bytes $d (local.get $src) (i32.const 1)) (i32.const 0)))
+        (func (export "ref") (param $n i32) (result i32)
+          (call_ref $sig (ref.cast (ref $sig)
+            (array.get $refs (array.new_elem $refs $e (i32.const 0) (local.get $n)) (i32.const 0))))))"#)).unwrap();
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).unwrap();
+    let byte = inst.get_typed_func::<i32, i32>(&mut store, "byte").unwrap();
+    let reference = inst.get_typed_func::<i32, i32>(&mut store, "ref").unwrap();
+    assert_eq!(byte.call(&mut store, 1).unwrap(), 254);
+    assert_eq!(reference.call(&mut store, 1).unwrap(), 83);
 }
