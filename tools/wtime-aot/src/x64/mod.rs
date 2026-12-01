@@ -2085,8 +2085,10 @@ fn compile_wasm_to_x64_so_inner(
         ],
     };
     let helper_asms = match opts.target {
-        X64Target::StoreCdylib => store_rt::emit_store_helpers(&module, &layout, &ro, &tables)
-            .map_err(X64CompileError::Failed)?,
+        X64Target::StoreCdylib => {
+            store_rt::emit_store_helpers(&module, &layout, &ro, &tables, opts.isa.has_avx512)
+                .map_err(X64CompileError::Failed)?
+        }
         X64Target::BlotCdylib | X64Target::StandaloneExec => {
             emit_all_helpers(&module, &layout, &ro, &tables, opts.hooks)
                 .map_err(X64CompileError::Failed)?
@@ -2187,7 +2189,7 @@ fn compile_wasm_to_x64_so_inner(
         allow_r13: layout.fixed_mem_bytes.is_some() && layout.pinned_global_2.is_none(),
         allow_r14: opts.opt && module.memory.is_none(),
         has_bmi2: opts.isa.has_bmi2,
-        allow_xmm16_31: opts.isa.has_avx512 && !layout.is_store,
+        allow_xmm16_31: opts.isa.has_avx512,
         is_store: layout.is_store,
         n_imports,
     };

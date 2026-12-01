@@ -16760,6 +16760,127 @@ pub fn optimize_func_stage2_with_scratch(
 /// through an explicit bounds check + branchless index clamp, while all Spectre-safe SSA
 /// optimizations (inlining, CFG cleanup, diamond `CmpSelect`, LICM, pure/global GVN, constant-trip
 /// unrolling, magic-constant division, and `AddScaled`) remain active.
+/// Rewrites small constant-length `Op::ArrayNew` / `Op::ArrayNewDefault` (`0..=8` elements)
+/// into `Op::ArrayNewFixed`, replacing dynamic size math + `HELPER_GC_ARRAY_FILL_RAW` calls
+/// (and their caller-saved register clobbers) with inline fixed bump-pointer allocation.
+fn lower_small_const_array_news(ir: &mut IrFunc, module: &X64Module) -> Res<bool> {
+    if !ir.uses_gc {
+        return Ok(false);
+    }
+    const MAX_INLINE_ARRAY_LEN: usize = 8;
+    let mut const_i32 = vec![None::<i32>; ir.val_tys.len()];
+    let mut has_candidate = false;
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let (Some(r), Op::ConstI32(c)) = (inst.res, inst.op) {
+                const_i32[r.0 as usize] = Some(c);
+            } else if matches!(
+                inst.op,
+                Op::ArrayNew { .. } | Op::ArrayNewDefault { .. }
+            ) {
+                has_candidate = true;
+            }
+        }
+    }
+    if !has_candidate {
+        return Ok(false);
+    }
+    let mut changed = false;
+    for bi in 0..ir.blocks.len() {
+        let mut any_in_bb = false;
+        for inst in &ir.blocks[bi].insts {
+            let len_v = match inst.op {
+                Op::ArrayNew { len, .. } | Op::ArrayNewDefault { len, .. } => len,
+                _ => continue,
+            };
+            if let Some(n) = const_i32.get(len_v.0 as usize).copied().flatten()
+                && n >= 0
+                && (n as usize) <= MAX_INLINE_ARRAY_LEN
+            {
+                any_in_bb = true;
+                break;
+            }
+        }
+        if !any_in_bb {
+            continue;
+        }
+        let old_insts = std::mem::take(&mut ir.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 4);
+        for mut inst in old_insts {
+            match inst.op {
+                Op::ArrayNew { ty, init, len } => {
+                    if let Some(n) = const_i32.get(len.0 as usize).copied().flatten()
+                        && n >= 0
+                        && (n as usize) <= MAX_INLINE_ARRAY_LEN
+                        && ir.val_pool.len().saturating_add(n as usize) <= MAX_VAL_POOL_PER_FN
+                    {
+                        let count = n as usize;
+                        let elems = if count == 0 {
+                            ValRange::EMPTY
+                        } else {
+                            let buf = [init; MAX_INLINE_ARRAY_LEN];
+                            ir.push_pool(&buf[..count])?
+                        };
+                        inst.op = Op::ArrayNewFixed { ty, elems };
+                        changed = true;
+                    }
+                    new_insts.push(inst);
+                }
+                Op::ArrayNewDefault { ty, len } => {
+                    if let Some(n) = const_i32.get(len.0 as usize).copied().flatten()
+                        && n >= 0
+                        && (n as usize) <= MAX_INLINE_ARRAY_LEN
+                        && ir.val_pool.len().saturating_add(n as usize) <= MAX_VAL_POOL_PER_FN
+                        && ir.val_tys.len() < MAX_IR_VALS_PER_FN
+                        && let super::module::GcCompositeInfo::Array { elem, .. } =
+                            module.gc_type(ty).composite
+                    {
+                        let count = n as usize;
+                        if count == 0 {
+                            inst.op = Op::ArrayNewFixed {
+                                ty,
+                                elems: ValRange::EMPTY,
+                            };
+                            changed = true;
+                        } else {
+                            let (z_ty, z_op) = match elem {
+                                super::module::GcStorageKind::I8
+                                | super::module::GcStorageKind::I16
+                                | super::module::GcStorageKind::I32 => (Ty::I32, Op::ConstI32(0)),
+                                super::module::GcStorageKind::I64
+                                | super::module::GcStorageKind::GcRef
+                                | super::module::GcStorageKind::ExternRef
+                                | super::module::GcStorageKind::OtherRef => {
+                                    (Ty::I64, Op::ConstI64(0))
+                                }
+                                super::module::GcStorageKind::F32 => (Ty::F32, Op::ConstF32(0)),
+                                super::module::GcStorageKind::F64 => (Ty::F64, Op::ConstF64(0)),
+                                super::module::GcStorageKind::V128 => {
+                                    let idx = intern_v128_const(ir, [0u8; 16]);
+                                    (Ty::V128, Op::ConstV128(idx))
+                                }
+                            };
+                            let zv = ir.push_val(z_ty);
+                            new_insts.push(Inst {
+                                res: Some(zv),
+                                op: z_op,
+                            });
+                            let buf = [zv; MAX_INLINE_ARRAY_LEN];
+                            let elems = ir.push_pool(&buf[..count])?;
+                            inst.op = Op::ArrayNewFixed { ty, elems };
+                            changed = true;
+                        }
+                    }
+                    new_insts.push(inst);
+                }
+                _ => new_insts.push(inst),
+            }
+        }
+        ir.blocks[bi].insts = new_insts;
+    }
+    Ok(changed)
+}
+
 pub fn optimize_func_stage2_with_options(
     ir: &mut IrFunc,
     module: &X64Module,
@@ -16789,8 +16910,9 @@ pub fn optimize_func_stage2_with_options(
             let (_, gvn_changed) = run_dom_gvn_and_bce_with_scratch(
                 ir, &dom, module, effects, allow_bce, budget, scratch,
             )?;
+            let arr_fixed_changed = lower_small_const_array_news(ir, module)?;
             let op_flags = scratch.op_flags;
-            if euclid_changed || gvn_changed || early_state != 2 {
+            if euclid_changed || gvn_changed || arr_fixed_changed || early_state != 2 {
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
             }
             if allow_bce {
@@ -16824,6 +16946,7 @@ pub fn optimize_func_stage2_with_options(
                 let _ = run_dom_gvn_and_bce_with_scratch(
                     ir, &dom, module, effects, allow_bce, budget, scratch,
                 )?;
+                let _ = lower_small_const_array_news(ir, module)?;
                 let op_flags = scratch.op_flags;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 if allow_bce {
@@ -16856,10 +16979,11 @@ pub fn optimize_func_stage2_with_options(
         let (folded_branch, gvn_mutated) = run_dom_gvn_and_bce_with_scratch(
             ir, &dom, module, effects, allow_bce, budget, scratch,
         )?;
+        let arr_fixed_changed = lower_small_const_array_news(ir, module)?;
         let mut op_flags = scratch.op_flags;
         let split_sc = split_short_circuit_branches(ir);
         let prev_blocks = ir.blocks.len();
-        if cfg_or_ir_mutated || gvn_mutated || split_sc {
+        if cfg_or_ir_mutated || gvn_mutated || arr_fixed_changed || split_sc {
             optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
         }
         let cfg_rebuilt = folded_branch

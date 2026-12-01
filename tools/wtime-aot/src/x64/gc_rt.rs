@@ -1995,19 +1995,9 @@ impl<'a> InitExprCtx<'a> {
         is_struct_64: bool,
     ) {
         if self.layout.is_store {
-            let kind_bits = match gt.composite {
-                GcCompositeInfo::Struct { .. } => super::module::GC_HDR_KIND_STRUCT,
-                GcCompositeInfo::Array { .. } => super::module::GC_HDR_KIND_ARRAY,
-                GcCompositeInfo::Func => unreachable!(),
-            };
+            let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32) * 4;
             a.mov_rm(true, Gp::R11, Mem::base_disp(Gp::R15, OFF_STORE_CANON_MAP));
-            a.mov_rm(
-                false,
-                Gp::Rcx,
-                Mem::base_disp(Gp::R11, (gt.canon_id as i32) * 4),
-            );
-            a.shl_imm(false, Gp::Rcx, 3);
-            a.or_ri(false, Gp::Rcx, kind_bits as i32);
+            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::R11, hdr_off));
             a.mov_mr(is_struct_64, Mem::base_disp(obj_reg, 0), Gp::Rcx);
         } else if is_struct_64 {
             a.mov_ri64(Gp::Rcx, u64::from(gt.header_word()));

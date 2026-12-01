@@ -18,8 +18,8 @@ use crate::x64::gc_rt::{
 };
 use crate::x64::ir::Ty;
 use crate::x64::module::{
-    GC_EXT_I31_TAG_HI, GC_HDR_KIND_ARRAY, GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT,
-    GcCanonType, GcCompositeInfo, GcConstExpr, GcStorageKind, X64ConstVal, X64Module,
+    GC_EXT_I31_TAG_HI, GC_HDR_KIND_INTERNAL_EXTERN, GcCanonType, GcCompositeInfo, GcConstExpr,
+    GcStorageKind, X64ConstVal, X64Module,
 };
 use crate::x64::runtime::RuntimeTables;
 use crate::x64::store_rt::{STORE_ABI_VERSION, StoreRodataInfo};
@@ -273,7 +273,12 @@ pub fn emit_a64_store_get_desc(
         } else {
             0
         };
-    a.mov_imm32(Reg::X1, STORE_ABI_VERSION);
+    let desc_version = if module.uses_gc {
+        STORE_ABI_VERSION | crate::x64::store_rt::STORE_HEADER_TABLE_BIT
+    } else {
+        STORE_ABI_VERSION
+    };
+    a.mov_imm32(Reg::X1, desc_version);
     a.str_uimm(false, Reg::X1, Reg::X0, 0);
     a.mov_imm32(Reg::X1, flags);
     a.str_uimm(false, Reg::X1, Reg::X0, 4);
@@ -1560,11 +1565,7 @@ impl<'a> InitExprCtxA64<'a> {
         gt: &GcCanonType,
         is_struct_64: bool,
     ) {
-        let kind_bits = match gt.composite {
-            GcCompositeInfo::Struct { .. } => GC_HDR_KIND_STRUCT,
-            GcCompositeInfo::Array { .. } => GC_HDR_KIND_ARRAY,
-            GcCompositeInfo::Func => unreachable!(),
-        };
+        let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32) * 4;
         a.ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_CANON_MAP as u32);
         emit_load_off(
             a,
@@ -1572,13 +1573,9 @@ impl<'a> InitExprCtxA64<'a> {
             Some(SGP2),
             None,
             SGP1,
-            (gt.canon_id as i32) * 4,
+            hdr_off,
             SGP3,
         );
-        a.lsl_imm(false, SGP2, SGP2, 3);
-        if kind_bits != 0 {
-            a.orr_imm_2_w(SGP2, SGP2);
-        }
         a.str_uimm(is_struct_64, SGP2, obj_reg, 0);
     }
 

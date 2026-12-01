@@ -1608,11 +1608,7 @@ impl<'a> LowerA64<'a> {
     /// Clobbers ONLY `SGP1 (X16)` and `SGP3 (X24)`.
     fn emit_write_gc_header(&mut self, obj_reg: Reg, gt: &GcCanonType, is_struct_64: bool) {
         if self.layout.is_store {
-            let kind_bits = match gt.composite {
-                GcCompositeInfo::Struct { .. } => GC_HDR_KIND_STRUCT,
-                GcCompositeInfo::Array { .. } => GC_HDR_KIND_ARRAY,
-                GcCompositeInfo::Func => unreachable!(),
-            };
+            let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32) * 4;
             emit_load_off(
                 &mut self.asm,
                 Ty::I64,
@@ -1628,16 +1624,9 @@ impl<'a> LowerA64<'a> {
                 Some(SGP1),
                 None,
                 SGP1,
-                (gt.canon_id as i32) * 4,
+                hdr_off,
                 SGP3,
             );
-            self.asm.lsl_imm(false, SGP1, SGP1, 3);
-            if kind_bits == GC_HDR_KIND_ARRAY {
-                self.asm.orr_imm_2_w(SGP1, SGP1);
-            } else if kind_bits != 0 {
-                self.asm.mov_imm32(SGP3, kind_bits);
-                self.asm.orr_r(false, SGP1, SGP1, SGP3);
-            }
             self.asm.str_uimm(is_struct_64, SGP1, obj_reg, 0);
         } else if is_struct_64 {
             self.asm.mov_imm64(SGP1, u64::from(gt.header_word()));
@@ -2146,6 +2135,9 @@ impl<'a> LowerA64<'a> {
                     self.asm.ldr_uimm(false, SGP2, val_reg, 0);
                     if gt.is_final {
                         if self.layout.is_store {
+                            let hdr_off =
+                                ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32)
+                                    * 4;
                             emit_load_off(
                                 &mut self.asm,
                                 Ty::I64,
@@ -2161,16 +2153,9 @@ impl<'a> LowerA64<'a> {
                                 Some(SGP1),
                                 None,
                                 SGP1,
-                                (gt.canon_id as i32) * 4,
+                                hdr_off,
                                 SGP3,
                             );
-                            self.asm.lsl_imm(false, SGP1, SGP1, 3);
-                            if expected_kind == GC_HDR_KIND_ARRAY {
-                                self.asm.orr_imm_2_w(SGP1, SGP1);
-                            } else if expected_kind != 0 {
-                                self.asm.mov_imm32(SGP3, expected_kind);
-                                self.asm.orr_r(false, SGP1, SGP1, SGP3);
-                            }
                             self.asm.cmp_r(false, SGP2, SGP1);
                             self.asm.b_cond(Cond::Ne, lbl_false);
                         } else {
@@ -2197,8 +2182,13 @@ impl<'a> LowerA64<'a> {
     }
 
     /// Emits the generational GC card-marking write barrier for `StoreCdylib` on AArch64.
-    /// Uses only `SGP1` and `SGP3` (never clobbers `obj_reg` or `SGP2`).
-    fn emit_store_gc_write_barrier(&mut self, obj_reg: Reg, check_null: bool) {
+    /// Uses only `SGP1` and `SGP3` (never clobbers `obj_reg`, `val_reg`, or `SGP2`).
+    fn emit_store_gc_write_barrier(
+        &mut self,
+        obj_reg: Reg,
+        val_reg: Option<Reg>,
+        check_null: bool,
+    ) {
         if !self.layout.is_store {
             return;
         }
@@ -2212,6 +2202,13 @@ impl<'a> LowerA64<'a> {
         self.asm.ldr_uimm(true, SGP3, SGP1, GC_OFF_TO_CAP as u32);
         self.asm.cmp_r(true, obj_reg, SGP3);
         self.asm.b_cond(Cond::Hs, lbl_done);
+        if let Some(vr) = val_reg
+            && vr != SGP1
+            && vr != SGP3
+        {
+            self.asm.cmp_r(true, vr, SGP3);
+            self.asm.b_cond(Cond::Lo, lbl_done);
+        }
         self.asm.ldr_uimm(true, SGP3, SGP1, GC_OFF_FROM_BASE as u32);
         self.asm.sub_r(true, SGP3, obj_reg, SGP3);
         self.asm.lsr_imm(true, SGP3, SGP3, 9);
@@ -7736,8 +7733,17 @@ impl<'a> LowerA64<'a> {
                 let or = self.gp_read(obj, SGP2);
                 self.asm.cbz(true, or, trap);
                 self.emit_gc_storage_store(or, fd.offset as i32, fd.storage, val);
-                if matches!(fd.storage, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
-                    self.emit_store_gc_write_barrier(or, false);
+                if matches!(fd.storage, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                    && !matches!(
+                        self.loc(val),
+                        A64Loc::Remat(A64RematConst::I32(0) | A64RematConst::I64(0))
+                    )
+                {
+                    let vr = match self.loc(val) {
+                        A64Loc::Gp(g) => Some(g),
+                        _ => None,
+                    };
+                    self.emit_store_gc_write_barrier(or, vr, false);
                 }
             }
             Op::ArrayNew { ty, init, len } => {
@@ -8085,9 +8091,17 @@ impl<'a> LowerA64<'a> {
                 self.emit_gc_storage_store(SGP2, 0, elem, val);
                 if self.layout.is_store
                     && matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                    && !matches!(
+                        self.loc(val),
+                        A64Loc::Remat(A64RematConst::I32(0) | A64RematConst::I64(0))
+                    )
                 {
                     let ar_wb = self.gp_read(arr, SGP2);
-                    self.emit_store_gc_write_barrier(ar_wb, false);
+                    let vr = match self.loc(val) {
+                        A64Loc::Gp(g) => Some(g),
+                        _ => None,
+                    };
+                    self.emit_store_gc_write_barrier(ar_wb, vr, false);
                 }
             }
             Op::ArrayLen(arr) => {
@@ -8142,8 +8156,13 @@ impl<'a> LowerA64<'a> {
                         emit_parallel_moves(&mut self.asm, &moves);
                     }
                 }
-                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
-                    self.emit_store_gc_write_barrier(Reg::X0, true);
+                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                    && !matches!(
+                        self.loc(val),
+                        A64Loc::Remat(A64RematConst::I32(0) | A64RematConst::I64(0))
+                    )
+                {
+                    self.emit_store_gc_write_barrier(Reg::X0, Some(Reg::X2), true);
                 }
                 self.asm.mov_imm32(Reg::X4, elem_sz);
                 self.asm
@@ -8182,7 +8201,7 @@ impl<'a> LowerA64<'a> {
                 ];
                 emit_parallel_moves(&mut self.asm, &moves);
                 if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
-                    self.emit_store_gc_write_barrier(Reg::X0, true);
+                    self.emit_store_gc_write_barrier(Reg::X0, None, true);
                 }
                 self.asm.mov_imm32(Reg::X5, elem_sz);
                 self.asm
@@ -8240,7 +8259,7 @@ impl<'a> LowerA64<'a> {
                     elem_storage,
                     GcStorageKind::GcRef | GcStorageKind::ExternRef
                 ) {
-                    self.emit_store_gc_write_barrier(Reg::X0, true);
+                    self.emit_store_gc_write_barrier(Reg::X0, None, true);
                 }
                 self.asm.mov_imm32(Reg::X4, elem);
                 self.asm

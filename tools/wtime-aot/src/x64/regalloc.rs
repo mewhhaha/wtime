@@ -86,21 +86,50 @@ pub struct AllocConfig {
 
 impl AllocConfig {
     /// Calls can switch memory contexts, including when the caller has no memory.
-    /// Only borrow the incoming base across code that cannot make a Wasm call.
+    /// In `StoreCdylib`, memoryless functions that never call imports, indirect callees,
+    /// or context-switching local callees can safely borrow both `R13` and `R14` as
+    /// callee-saved GP registers across internal calls.
     pub fn for_function(mut self, ir: &IrFunc) -> Self {
-        self.allow_r14 = self.allow_r14
-            && !ir.blocks.iter().any(|bb| {
-                matches!(
-                    bb.term,
-                    Term::ReturnCall { .. }
-                        | Term::ReturnCallIndirect { .. }
-                        | Term::CallCatch { .. }
-                        | Term::CallIndirectCatch { .. }
-                ) || bb
-                    .insts
-                    .iter()
-                    .any(|inst| matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }))
-            });
+        if self.allow_r14 {
+            if self.is_store {
+                let may_switch_mem_ctx = ir.blocks.iter().any(|bb| {
+                    let term_switches = match bb.term {
+                        Term::ReturnCall { func, .. } | Term::CallCatch { func, .. } => {
+                            (func as usize) < self.n_imports || ir.callee_may_switch_context(func)
+                        }
+                        Term::ReturnCallIndirect { .. } | Term::CallIndirectCatch { .. } => true,
+                        _ => false,
+                    };
+                    term_switches
+                        || bb.insts.iter().any(|inst| match inst.op {
+                            Op::Call { func, .. } => {
+                                (func as usize) < self.n_imports
+                                    || ir.callee_may_switch_context(func)
+                            }
+                            Op::CallIndirect { .. } => true,
+                            _ => false,
+                        })
+                });
+                if may_switch_mem_ctx {
+                    self.allow_r14 = false;
+                } else {
+                    self.allow_r13 = true;
+                }
+            } else {
+                self.allow_r14 = !ir.blocks.iter().any(|bb| {
+                    matches!(
+                        bb.term,
+                        Term::ReturnCall { .. }
+                            | Term::ReturnCallIndirect { .. }
+                            | Term::CallCatch { .. }
+                            | Term::CallIndirectCatch { .. }
+                    ) || bb
+                        .insts
+                        .iter()
+                        .any(|inst| matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }))
+                });
+            }
+        }
         self
     }
 

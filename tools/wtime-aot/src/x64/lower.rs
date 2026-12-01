@@ -621,6 +621,13 @@ struct Lower<'a> {
     known_nonnull: Vec<bool>,
     /// Trail of indices set in `known_nonnull` for O(1)-amortized block-entry reset.
     nonnull_trail: Vec<u32>,
+    /// Intra-block tracking of GC objects allocated since the last GC safepoint
+    /// (provably still in the Young Nursery, allowing write barriers to be elided).
+    known_young: Vec<bool>,
+    /// Trail of indices set in `known_young` for O(1)-amortized reset.
+    young_trail: Vec<u32>,
+    /// SSA `Val`s statically known to be `i31ref` (tagged non-pointer, never needs a write barrier).
+    val_is_i31: Vec<bool>,
     /// Intra-block zero-gap cache of the spilled 64-bit GC pointer currently held in `SCRATCH_GP2`.
     sgp2_val: Option<(Val, usize)>,
     /// Lazily populated map of `Val`s defined by non-zero, non-NaN `ConstF32`/`ConstF64` ops
@@ -896,6 +903,39 @@ impl<'a> Lower<'a> {
         for idx in self.nonnull_trail.drain(..) {
             self.known_nonnull[idx as usize] = false;
         }
+    }
+
+    #[inline]
+    fn is_known_young(&self, v: Val) -> bool {
+        self.known_young.get(v.0 as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn mark_known_young(&mut self, v: Val) {
+        if let Some(slot) = self.known_young.get_mut(v.0 as usize)
+            && !*slot
+        {
+            *slot = true;
+            self.young_trail.push(v.0);
+        }
+    }
+
+    #[inline]
+    fn clear_known_young(&mut self) {
+        for idx in self.young_trail.drain(..) {
+            self.known_young[idx as usize] = false;
+        }
+    }
+
+    #[inline]
+    fn val_needs_write_barrier(&self, v: Val) -> bool {
+        if matches!(
+            self.loc(v),
+            Loc::Remat(RematConst::I32(0) | RematConst::I64(0))
+        ) {
+            return false;
+        }
+        !self.val_is_i31.get(v.0 as usize).copied().unwrap_or(false)
     }
 
     fn gp_read(&mut self, v: Val, scratch: Gp) -> Gp {
@@ -2224,25 +2264,14 @@ impl<'a> Lower<'a> {
         is_struct_64: bool,
     ) {
         if self.layout.is_store {
-            let kind_bits = match gt.composite {
-                GcCompositeInfo::Struct { .. } => GC_HDR_KIND_STRUCT,
-                GcCompositeInfo::Array { .. } => GC_HDR_KIND_ARRAY,
-                GcCompositeInfo::Func => unreachable!(),
-            };
+            let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32) * 4;
             self.asm.mov_rm(
                 true,
                 SCRATCH_GP1,
                 Mem::base_disp(Gp::R15, OFF_STORE_CANON_MAP),
             );
-            self.asm.mov_rm(
-                false,
-                SCRATCH_GP1,
-                Mem::base_disp(SCRATCH_GP1, (gt.canon_id as i32) * 4),
-            );
-            self.asm.shl_imm(false, SCRATCH_GP1, 3);
-            if kind_bits != 0 {
-                self.asm.or_ri(false, SCRATCH_GP1, kind_bits as i32);
-            }
+            self.asm
+                .mov_rm(false, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP1, hdr_off));
             self.asm
                 .mov_mr(is_struct_64, Mem::base_disp(obj_reg, 0), SCRATCH_GP1);
         } else if is_struct_64 {
@@ -2259,6 +2288,7 @@ impl<'a> Lower<'a> {
     /// with a cold out-of-line preserve-all `HELPER_GC_COLLECT` safepoint.
     /// Returns the new object pointer in `SCRATCH_GP2 (R10)` while preserving all allocatable GP/XMM regs.
     fn emit_gc_alloc_fixed(&mut self, size_bytes: u32) -> Result<(), String> {
+        self.clear_known_young();
         let gc_off = self
             .layout
             .gc
@@ -2340,6 +2370,7 @@ impl<'a> Lower<'a> {
     /// so ALL allocatable operand registers remain untouched.
     /// Stores the freshly allocated `new_obj` pointer into `[R15 + OFF_SCRATCH_TMP]`.
     fn emit_gc_alloc_array_dyn(&mut self, len_val: Val, elem_sz: u32) -> Result<(), String> {
+        self.clear_known_young();
         let gc_off = self
             .layout
             .gc
@@ -2557,21 +2588,19 @@ impl<'a> Lower<'a> {
                     self.asm.mov_rm(false, SCRATCH_GP2, Mem::base(val_reg));
                     if gt.is_final {
                         if self.layout.is_store {
+                            let hdr_off =
+                                ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32)
+                                    * 4;
                             self.asm.mov_rm(
                                 true,
                                 SCRATCH_GP1,
                                 Mem::base_disp(Gp::R15, OFF_STORE_CANON_MAP),
                             );
-                            self.asm.mov_rm(
+                            self.asm.cmp_rm(
                                 false,
-                                SCRATCH_GP1,
-                                Mem::base_disp(SCRATCH_GP1, (gt.canon_id as i32) * 4),
+                                SCRATCH_GP2,
+                                Mem::base_disp(SCRATCH_GP1, hdr_off),
                             );
-                            self.asm.shl_imm(false, SCRATCH_GP1, 3);
-                            if expected_kind != 0 {
-                                self.asm.or_ri(false, SCRATCH_GP1, expected_kind as i32);
-                            }
-                            self.asm.cmp_rr(false, SCRATCH_GP2, SCRATCH_GP1);
                             self.asm.jcc(Cond::Ne, lbl_false);
                         } else {
                             self.asm.cmp_ri(false, SCRATCH_GP2, gt.header_word() as i32);
@@ -2753,13 +2782,18 @@ impl<'a> Lower<'a> {
     }
 
     /// Dispatch the resolved StoreFuncRef in R10, preserving Wasm argument registers.
+    /// Fast path skips reloading `R15`/`R14`/`R13` when targeting the current instance.
     fn emit_store_funcref_call(&mut self, tail: bool) {
         if !tail {
             self.emit_store_save_ctx();
         }
         self.asm.mov_rm(true, Gp::Rax, Mem::base(SCRATCH_GP2));
+        let lbl_same = self.asm.new_label();
         self.asm
-            .mov_rm(true, Gp::R15, Mem::base_disp(SCRATCH_GP2, 8));
+            .mov_rm(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP2, 8));
+        self.asm.cmp_rr(true, SCRATCH_GP1, Gp::R15);
+        self.asm.jcc(Cond::E, lbl_same);
+        self.asm.mov_rr(true, Gp::R15, SCRATCH_GP1);
         self.asm
             .mov_rm(true, Gp::R14, Mem::base_disp(Gp::R15, OFF_MEM_BASE));
         self.asm.mov_rm(
@@ -2769,6 +2803,7 @@ impl<'a> Lower<'a> {
         );
         self.asm
             .mov_rm(true, Gp::R13, Mem::base_disp(SCRATCH_GP2, 8));
+        self.asm.bind(lbl_same);
         if !tail {
             self.asm.call_reg(Gp::Rax);
         }
@@ -2804,15 +2839,17 @@ impl<'a> Lower<'a> {
     fn emit_store_restore_ctx_from_slot(&mut self, slot: i32) {
         self.asm
             .mov_rm(true, Gp::R15, Mem::base_disp(Gp::Rsp, slot));
-        self.asm
-            .mov_rm(true, Gp::R14, Mem::base_disp(Gp::R15, OFF_MEM_BASE));
-        self.asm.mov_rm(
-            true,
-            SCRATCH_GP2,
-            Mem::base_disp(Gp::R15, OFF_MEM_RESERVE_BYTES),
-        );
-        self.asm
-            .mov_rm(true, Gp::R13, Mem::base_disp(SCRATCH_GP2, 8));
+        if self.module.memory.is_some() {
+            self.asm
+                .mov_rm(true, Gp::R14, Mem::base_disp(Gp::R15, OFF_MEM_BASE));
+            self.asm.mov_rm(
+                true,
+                SCRATCH_GP2,
+                Mem::base_disp(Gp::R15, OFF_MEM_RESERVE_BYTES),
+            );
+            self.asm
+                .mov_rm(true, Gp::R13, Mem::base_disp(SCRATCH_GP2, 8));
+        }
     }
 
     /// Resolves and dispatches `call_indirect` (static `.rodata`, dynamic `Ctx` table, 32-bit or
@@ -3096,6 +3133,7 @@ impl<'a> Lower<'a> {
         ci_idx: Option<(u32, Val)>,
         direct_func: Option<u32>,
     ) -> Result<(), String> {
+        self.clear_known_young();
         // For indirect call / call_ref, stash `idx` in `[r15 + OFF_SCRATCH_TMP]` so `emit_parallel_moves` can freely use R10 & R11.
         if let Some((ci_id, idx_val)) = ci_idx {
             let ci = self.layout.ci_tables[ci_id as usize];
@@ -10366,6 +10404,7 @@ impl<'a> Lower<'a> {
                 }
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
+                self.mark_known_young(r);
                 if matches!(self.loc(r), Loc::Spill(_)) {
                     self.sgp2_val = Some((r, self.asm.code.len()));
                 }
@@ -10396,6 +10435,7 @@ impl<'a> Lower<'a> {
                 }
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
+                self.mark_known_young(r);
                 if matches!(self.loc(r), Loc::Spill(_)) {
                     self.sgp2_val = Some((r, self.asm.code.len()));
                 }
@@ -10509,7 +10549,10 @@ impl<'a> Lower<'a> {
                     | GcStorageKind::OtherRef => {
                         let vr = self.gp_read(val, SCRATCH_GP1);
                         self.asm.mov_mr(true, mem, vr);
-                        if matches!(fd.storage, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
+                        if matches!(fd.storage, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                            && !self.is_known_young(obj)
+                            && self.val_needs_write_barrier(val)
+                        {
                             self.emit_store_gc_write_barrier(or, Some(vr), false);
                         }
                     }
@@ -10592,6 +10635,7 @@ impl<'a> Lower<'a> {
                 }
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
+                self.mark_known_young(r);
             }
             Op::ArrayNewDefault { ty, len } => {
                 let r = res.unwrap();
@@ -10622,6 +10666,7 @@ impl<'a> Lower<'a> {
                 }
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
+                self.mark_known_young(r);
             }
             Op::ArrayNewFixed { ty, elems } => {
                 let r = res.unwrap();
@@ -10692,6 +10737,7 @@ impl<'a> Lower<'a> {
                 }
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
+                self.mark_known_young(r);
                 if matches!(self.loc(r), Loc::Spill(_)) {
                     self.sgp2_val = Some((r, self.asm.code.len()));
                 }
@@ -10769,6 +10815,7 @@ impl<'a> Lower<'a> {
                     .mov_rm(true, d, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
+                self.mark_known_young(r);
             }
             Op::ArrayNewElem { ty, elem, src, len } => {
                 let r = res.unwrap();
@@ -10840,6 +10887,7 @@ impl<'a> Lower<'a> {
                     .mov_rm(true, d, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
                 self.gp_commit(r, d);
                 self.mark_known_nonnull(r);
+                self.mark_known_young(r);
             }
             Op::ArrayGet { arr, idx, ty, kind } => {
                 let r = res.unwrap();
@@ -10971,6 +11019,8 @@ impl<'a> Lower<'a> {
                         self.asm.mov_mr(true, dst, vr);
                         if self.layout.is_store
                             && matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                            && !self.is_known_young(arr)
+                            && self.val_needs_write_barrier(val)
                         {
                             let ar_wb = self.gp_read(arr, SCRATCH_GP2);
                             self.emit_store_gc_write_barrier(ar_wb, Some(vr), false);
@@ -11053,7 +11103,10 @@ impl<'a> Lower<'a> {
                         emit_parallel_moves(&mut self.asm, &moves);
                     }
                 }
-                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
+                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                    && !self.is_known_young(arr)
+                    && self.val_needs_write_barrier(val)
+                {
                     self.emit_store_gc_write_barrier(Gp::Rdi, Some(Gp::Rdx), true);
                 }
                 self.asm.mov_ri32(Gp::R8, elem_sz);
@@ -11093,7 +11146,9 @@ impl<'a> Lower<'a> {
                     (MoveLoc::Gp(Gp::R8), MoveLoc::from(self.loc(len)), Ty::I32),
                 ];
                 emit_parallel_moves(&mut self.asm, &moves);
-                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
+                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                    && !self.is_known_young(dst)
+                {
                     self.emit_store_gc_write_barrier(Gp::Rdi, None, true);
                 }
                 self.asm.mov_ri32(Gp::R9, elem_sz);
@@ -11153,7 +11208,8 @@ impl<'a> Lower<'a> {
                 if matches!(
                     elem_storage,
                     GcStorageKind::GcRef | GcStorageKind::ExternRef
-                ) {
+                ) && !self.is_known_young(arr)
+                {
                     self.emit_store_gc_write_barrier(Gp::Rdi, None, true);
                 }
                 self.asm.mov_ri32(Gp::R8, elem);
@@ -11239,6 +11295,9 @@ impl<'a> Lower<'a> {
                 if !nullable || was_nonnull {
                     self.mark_known_nonnull(val);
                     self.mark_known_nonnull(r);
+                }
+                if self.is_known_young(val) {
+                    self.mark_known_young(r);
                 }
             }
             // ---- Wasm Threads / Atomics (`0xfe00..=0xfe4e`) ----
@@ -13196,6 +13255,29 @@ pub fn lower_ir_to_x64_with_budget(
             Vec::new()
         },
         nonnull_trail: Vec::new(),
+        known_young: if ir.uses_gc && layout.is_store {
+            vec![false; ir.val_tys.len()]
+        } else {
+            Vec::new()
+        },
+        young_trail: Vec::new(),
+        val_is_i31: if ir.uses_gc && layout.is_store {
+            let mut flags = vec![false; ir.val_tys.len()];
+            for bb in &ir.blocks {
+                for inst in &bb.insts {
+                    if let Some(r) = inst.res {
+                        match inst.op {
+                            Op::RefI31(_) => flags[r.0 as usize] = true,
+                            Op::Copy(src) if flags[src.0 as usize] => flags[r.0 as usize] = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            flags
+        } else {
+            Vec::new()
+        },
         sgp2_val: None,
         fp_nz_consts: None,
         val_upper32_zero: None,
@@ -13448,6 +13530,7 @@ pub fn lower_ir_to_x64_with_budget(
         l.spill_cache.clear();
         l.sgp2_val = None;
         l.clear_known_nonnull();
+        l.clear_known_young();
         if let Some(in_nn) = bb_nonnull_in.get(bid as usize) {
             for &vid in in_nn {
                 l.mark_known_nonnull(Val(vid));

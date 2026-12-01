@@ -1263,7 +1263,7 @@ impl Instance {
                 .cast::<*mut crate::abi::StoreState>()) = store_state_ptr;
             *(ctx_ptr
                 .offset(OFF_STORE_CANON_MAP as isize)
-                .cast::<*const u32>()) = module.inner.local_canon_to_global.as_ptr();
+                .cast::<*const u32>()) = module.inner.local_canon_table.as_ptr();
             *(ctx_ptr
                 .offset(OFF_STORE_FUNC_REFS as isize)
                 .cast::<*const *const StoreFuncRef>()) = func_ref_ptrs.as_ptr();

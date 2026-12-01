@@ -5929,7 +5929,12 @@ fn verify_store_elf_and_desc(
     let host_tramp_tbl = vm.read_u64(desc_ptr + 80).unwrap();
     let export_tramp_tbl = vm.read_u64(desc_ptr + 88).unwrap();
 
-    assert_eq!(abi_version, crate::x64::store_rt::STORE_ABI_VERSION);
+    let expected_abi = if (flags & 1) != 0 {
+        crate::x64::store_rt::STORE_ABI_VERSION | crate::x64::store_rt::STORE_HEADER_TABLE_BIT
+    } else {
+        crate::x64::store_rt::STORE_ABI_VERSION
+    };
+    assert_eq!(abi_version, expected_abi);
     assert_eq!(rodata_base, img.rodata_vaddr);
     assert!(code_start >= img.text_vaddr && code_start <= code_end);
     assert_eq!(code_end, img.text_vaddr + img.text.len() as u64);

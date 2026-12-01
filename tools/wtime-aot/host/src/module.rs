@@ -20,11 +20,18 @@ use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so};
 use wtime_aot::x64::X64CompileOptions;
 #[cfg(target_arch = "x86_64")]
 use wtime_aot::x64::lower::TargetIsa;
-use wtime_aot::x64::module::X64Target;
+use wtime_aot::x64::module::{GC_HDR_KIND_ARRAY, GC_HDR_KIND_STRUCT, X64Target};
 use wtime_aot::x64::store_rt::{
-    STORE_ABI_VERSION, STORE_COMPACT_MAP_DESC, StoreModuleMeta, decode_store_metadata, ty_to_code,
-    val_type_to_machine_ty,
+    STORE_ABI_VERSION, STORE_COMPACT_MAP_DESC, STORE_HEADER_TABLE_BIT, StoreModuleMeta,
+    decode_store_metadata, ty_to_code, val_type_to_machine_ty,
 };
+
+#[inline]
+fn is_supported_store_abi(desc_version: u32) -> bool {
+    const ALLOWED_CAPS: u32 =
+        (STORE_COMPACT_MAP_DESC ^ STORE_ABI_VERSION) | STORE_HEADER_TABLE_BIT;
+    (desc_version & !ALLOWED_CAPS) == STORE_ABI_VERSION
+}
 
 use crate::abi::{StoreModuleDesc, WtStoreExportTrampFn, WtStoreGetDescFn, WtStoreInitInstanceFn};
 use crate::config::{Engine, OptLevel, RegisteredCodeRange};
@@ -141,8 +148,11 @@ pub(crate) struct ModuleInner {
     /// Maps module-local `type_idx` -> global `Engine` canonical type ID.
     pub(crate) local_type_to_global_canon: Box<[u32]>,
     /// Maps module-local `canon_id` (`0..meta.n_local_canon`) -> global `Engine` canonical type ID.
-    /// Pointed to directly by `Ctx + OFF_STORE_CANON_MAP`.
     pub(crate) local_canon_to_global: Box<[u32]>,
+    /// Pointed to directly by `Ctx + OFF_STORE_CANON_MAP` (length `2 * n_local_canon`):
+    /// - `[0 .. n_local_canon]`: global canonical type IDs
+    /// - `[n_local_canon .. 2 * n_local_canon]`: pre-shifted GC header words `(global_cid << 3) | kind_bits`
+    pub(crate) local_canon_table: Box<[u32]>,
     /// Maps `(param_ty_codes, result_ty_codes)` -> index into `desc.host_tramp_table`.
     pub(crate) host_tramp_by_sig: HashMap<(Vec<u8>, Vec<u8>), usize>,
     /// Maps `(param_ty_codes, result_ty_codes)` -> index into `desc.export_tramp_table`.
@@ -305,13 +315,32 @@ impl Module {
             out
         };
 
-        let mut local_canon_to_global = vec![0u32; meta.n_local_canon as usize];
+        let n_local = meta.n_local_canon as usize;
+        let mut local_canon_to_global = vec![0u32; n_local];
         for (ti, &local_cid) in meta.type_canon.iter().enumerate() {
             if (local_cid as usize) < local_canon_to_global.len() {
                 local_canon_to_global[local_cid as usize] = local_type_to_global_canon[ti];
             }
         }
+        let mut local_canon_table = vec![0u32; n_local * 2];
+        local_canon_table[..n_local].copy_from_slice(&local_canon_to_global);
+        {
+            let types_snap = engine
+                .inner
+                .types_snapshot
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            for (local_cid, &global_cid) in local_canon_to_global.iter().enumerate() {
+                let kind_bits = match types_snap.get(global_cid as usize).map(|info| &info.composite) {
+                    Some(crate::types::CanonComposite::Struct { .. }) => GC_HDR_KIND_STRUCT,
+                    Some(crate::types::CanonComposite::Array { .. }) => GC_HDR_KIND_ARRAY,
+                    _ => 0,
+                };
+                local_canon_table[n_local + local_cid] = (global_cid << 3) | kind_bits;
+            }
+        }
         let local_canon_to_global = local_canon_to_global.into_boxed_slice();
+        let local_canon_table = local_canon_table.into_boxed_slice();
 
         let mut host_tramp_by_sig = HashMap::with_capacity(meta.host_tramp_sigs.len());
         for (i, sig) in meta.host_tramp_sigs.iter().enumerate() {
@@ -397,6 +426,7 @@ impl Module {
             meta,
             local_type_to_global_canon,
             local_canon_to_global,
+            local_canon_table,
             host_tramp_by_sig,
             export_tramp_by_sig,
             imports_cache,
@@ -1458,7 +1488,7 @@ fn load_so_mmap_file(
     unsafe {
         get_desc(&mut desc);
     }
-    if !matches!(desc.abi_version, STORE_ABI_VERSION | STORE_COMPACT_MAP_DESC) {
+    if !is_supported_store_abi(desc.abi_version) {
         return Err(Error::msg(format!(
             "StoreCdylib descriptor ABI mismatch: got {}, expected {STORE_ABI_VERSION}",
             desc.abi_version
@@ -1546,7 +1576,7 @@ fn load_so_mmap_slice(
     unsafe {
         get_desc(&mut desc);
     }
-    if !matches!(desc.abi_version, STORE_ABI_VERSION | STORE_COMPACT_MAP_DESC) {
+    if !is_supported_store_abi(desc.abi_version) {
         return Err(Error::msg(format!(
             "StoreCdylib descriptor ABI mismatch: got {}, expected {STORE_ABI_VERSION}",
             desc.abi_version
@@ -1668,7 +1698,7 @@ fn load_so_dlopen(
     unsafe {
         get_desc(&mut desc);
     }
-    if !matches!(desc.abi_version, STORE_ABI_VERSION | STORE_COMPACT_MAP_DESC) {
+    if !is_supported_store_abi(desc.abi_version) {
         unsafe {
             let _ = libc::dlclose(dl_handle);
         }

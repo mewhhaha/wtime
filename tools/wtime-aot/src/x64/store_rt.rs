@@ -41,6 +41,10 @@ pub const STORE_FLAG_SKIP_START: u32 = 1 << 3;
 /// equality and reject the image before publishing its safepoint table.
 pub const STORE_COMPACT_MAP_DESC: u32 = STORE_ABI_VERSION | (1 << 31);
 
+/// Required descriptor capability for modules whose `OFF_STORE_CANON_MAP`
+/// table appends pre-shifted GC object header words at `[n_local_canon .. 2*n_local_canon)`.
+pub const STORE_HEADER_TABLE_BIT: u32 = 1 << 30;
+
 /// Single exported ELF symbol for every `X64Target::StoreCdylib` `.so` image.
 pub const STORE_EXPORT_NAMES: [&str; 1] = ["wt_store_get_desc"];
 
@@ -1230,7 +1234,7 @@ pub fn emit_store_get_desc(
             0
         };
     let desc_version = if module.uses_gc {
-        STORE_COMPACT_MAP_DESC
+        STORE_COMPACT_MAP_DESC | STORE_HEADER_TABLE_BIT
     } else {
         STORE_ABI_VERSION
     };
@@ -1271,21 +1275,37 @@ pub fn emit_store_get_desc(
     Ok(a)
 }
 
-fn emit_save_xmm0_15(a: &mut Asm, base_off: i32) {
+fn emit_save_xmm_all(a: &mut Asm, base_off: i32, has_avx512: bool) {
     for i in 0u8..16 {
         a.movdqu_mx(
             Mem::base_disp(Gp::Rsp, base_off + i32::from(i) * 16),
             Xmm::from_id(i),
         );
     }
+    if has_avx512 {
+        for i in 16u8..32 {
+            a.vmovdqu_mx(
+                Mem::base_disp(Gp::Rsp, base_off + i32::from(i) * 16),
+                Xmm::from_id(i),
+            );
+        }
+    }
 }
 
-fn emit_restore_xmm0_15(a: &mut Asm, base_off: i32) {
+fn emit_restore_xmm_all(a: &mut Asm, base_off: i32, has_avx512: bool) {
     for i in 0u8..16 {
         a.movdqu_xm(
             Xmm::from_id(i),
             Mem::base_disp(Gp::Rsp, base_off + i32::from(i) * 16),
         );
+    }
+    if has_avx512 {
+        for i in 16u8..32 {
+            a.vmovdqu_xm(
+                Xmm::from_id(i),
+                Mem::base_disp(Gp::Rsp, base_off + i32::from(i) * 16),
+            );
+        }
     }
 }
 
@@ -1345,6 +1365,7 @@ pub fn emit_store_helpers(
     layout: &CtxLayout,
     ro: &RodataConsts,
     tables: &RuntimeTables,
+    has_avx512: bool,
 ) -> Result<Vec<Asm>, String> {
     let trunc_ops = [
         TruncOp::I32F32S,
@@ -1372,7 +1393,7 @@ pub fn emit_store_helpers(
 
     // 16: HELPER_MEM_GROW
     debug_assert_eq!(helpers.len(), HELPER_MEM_GROW as usize);
-    helpers.push(emit_store_mem_grow(module.memory64)?);
+    helpers.push(emit_store_mem_grow(module.memory64, has_avx512)?);
     // 17: HELPER_MEM_COPY
     debug_assert_eq!(helpers.len(), HELPER_MEM_COPY as usize);
     helpers.push(emit_store_mem_copy(module.memory64)?);
@@ -1396,7 +1417,7 @@ pub fn emit_store_helpers(
     helpers.push(emit_ud2_stub());
     // 24: HELPER_EXTRA_MEM_GROW
     debug_assert_eq!(helpers.len(), HELPER_EXTRA_MEM_GROW as usize);
-    helpers.push(emit_store_extra_mem_grow()?);
+    helpers.push(emit_store_extra_mem_grow(has_avx512)?);
     // 25: HELPER_EXTRA_MEM_COPY
     debug_assert_eq!(helpers.len(), HELPER_EXTRA_MEM_COPY as usize);
     helpers.push(emit_store_extra_mem_copy()?);
@@ -1423,14 +1444,14 @@ pub fn emit_store_helpers(
     debug_assert_eq!(helpers.len(), HELPER_TABLE_COPY as usize);
     helpers.push(emit_store_table_copy()?);
     debug_assert_eq!(helpers.len(), HELPER_TABLE_GROW as usize);
-    helpers.push(emit_store_table_grow()?);
+    helpers.push(emit_store_table_grow(has_avx512)?);
     debug_assert_eq!(helpers.len(), HELPER_TABLE_FILL as usize);
     helpers.push(emit_store_table_fill()?);
 
     // 34..=39: GC helpers
     debug_assert_eq!(helpers.len(), HELPER_GC_COLLECT as usize);
     if module.uses_gc {
-        helpers.push(emit_store_gc_collect_stub()?);
+        helpers.push(emit_store_gc_collect_stub(has_avx512)?);
         debug_assert_eq!(helpers.len(), HELPER_GC_ARRAY_FILL_RAW as usize);
         helpers.push(gc_rt::emit_helper_gc_array_fill_raw()?);
         debug_assert_eq!(helpers.len(), HELPER_GC_ARRAY_FILL as usize);
@@ -1457,9 +1478,9 @@ pub fn emit_store_helpers(
     // 40..=41: Atomic wait/notify
     debug_assert_eq!(helpers.len(), HELPER_ATOMIC_WAIT as usize);
     if module.uses_threads {
-        helpers.push(emit_store_atomic_wait()?);
+        helpers.push(emit_store_atomic_wait(has_avx512)?);
         debug_assert_eq!(helpers.len(), HELPER_ATOMIC_NOTIFY as usize);
-        helpers.push(emit_store_atomic_notify()?);
+        helpers.push(emit_store_atomic_notify(has_avx512)?);
     } else {
         helpers.push(emit_ud2_stub());
         helpers.push(emit_ud2_stub());
@@ -1468,7 +1489,7 @@ pub fn emit_store_helpers(
     // 42: HELPER_STORE_EXN_ALLOC
     debug_assert_eq!(helpers.len(), HELPER_STORE_EXN_ALLOC as usize);
     if module.uses_exceptions {
-        helpers.push(emit_store_exn_alloc_stub()?);
+        helpers.push(emit_store_exn_alloc_stub(has_avx512)?);
     } else {
         helpers.push(emit_ud2_stub());
     }
@@ -1481,8 +1502,9 @@ pub fn emit_store_helpers(
 /// Entry: `R10 = req_bytes`, `R15 = Ctx*`, `[rsp]` = caller Wasm return address.
 /// Calls `store->gc_collect_fn(store_ptr, req_bytes, gc_call_ret_rsp) -> u32`.
 /// Returns trap code in `R11d`; preserves ALL GP regs (`Rax..R15` except `R11`) and `Xmm0..15`.
-fn emit_store_gc_collect_stub() -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(256);
+fn emit_store_gc_collect_stub(has_avx512: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(if has_avx512 { 448 } else { 256 });
+    let xmm_bytes = if has_avx512 { 512 } else { 256 };
     // Entry `rsp % 16 == 8`. Push 9 GPs (72B) => `rsp % 16 == 0`; `gc_call_ret_rsp = rsp + 72`.
     let saved_gps = [
         Gp::Rax,
@@ -1505,8 +1527,8 @@ fn emit_store_gc_collect_stub() -> Result<Asm, String> {
     );
     a.mov_rr(true, Gp::Rsi, Gp::R10);
     a.mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
-    a.sub_ri(true, Gp::Rsp, 256);
-    emit_save_xmm0_15(&mut a, 0);
+    a.sub_ri(true, Gp::Rsp, xmm_bytes);
+    emit_save_xmm_all(&mut a, 0, has_avx512);
     a.mov_rm(
         true,
         Gp::Rax,
@@ -1514,8 +1536,8 @@ fn emit_store_gc_collect_stub() -> Result<Asm, String> {
     );
     a.call_reg(Gp::Rax);
     a.mov_rr(false, Gp::R11, Gp::Rax);
-    emit_restore_xmm0_15(&mut a, 0);
-    a.add_ri(true, Gp::Rsp, 256);
+    emit_restore_xmm_all(&mut a, 0, has_avx512);
+    a.add_ri(true, Gp::Rsp, xmm_bytes);
     for &g in saved_gps.iter().rev() {
         a.pop(g);
     }
@@ -1527,9 +1549,10 @@ fn emit_store_gc_collect_stub() -> Result<Asm, String> {
 /// Preserve-all wrapper for `HELPER_STORE_EXN_ALLOC`:
 /// Entry: `R11d = global_tag_id`, `R10d = rec_size`, `R15 = Ctx*`.
 /// Calls `store->exn_alloc_fn(store_ptr, global_tag_id, rec_size) -> *mut u8`.
-/// Returns `R10 = exn_ptr`, `R11d = 0 | TRAP_ALLOC_FAILED`; preserves all other GPs and `Xmm0..15`.
-fn emit_store_exn_alloc_stub() -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(256);
+/// Returns `R10 = exn_ptr`, `R11d = 0 | TRAP_ALLOC_FAILED`; preserves all other GPs and XMMs.
+fn emit_store_exn_alloc_stub(has_avx512: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(if has_avx512 { 448 } else { 256 });
+    let xmm_frame = if has_avx512 { 520 } else { 264 };
     let lbl_ok = a.new_label();
     let saved_gps = [
         Gp::Rax,
@@ -1544,9 +1567,9 @@ fn emit_store_exn_alloc_stub() -> Result<Asm, String> {
     for &g in &saved_gps {
         a.push(g);
     }
-    // 8 (ret) + 64 (8 pushes) + 264 = 336 (16B aligned!).
-    a.sub_ri(true, Gp::Rsp, 264);
-    emit_save_xmm0_15(&mut a, 0);
+    // 8 (ret) + 64 (8 pushes) + 264/520 => 16B aligned!
+    a.sub_ri(true, Gp::Rsp, xmm_frame);
+    emit_save_xmm_all(&mut a, 0, has_avx512);
     a.mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
     a.mov_rr(false, Gp::Rsi, Gp::R11);
     a.mov_rr(false, Gp::Rdx, Gp::R10);
@@ -1562,8 +1585,8 @@ fn emit_store_exn_alloc_stub() -> Result<Asm, String> {
     a.jcc(Cond::Ne, lbl_ok);
     a.mov_ri32(Gp::R11, u32::from(TRAP_ALLOC_FAILED));
     a.bind(lbl_ok);
-    emit_restore_xmm0_15(&mut a, 0);
-    a.add_ri(true, Gp::Rsp, 264);
+    emit_restore_xmm_all(&mut a, 0, has_avx512);
+    a.add_ri(true, Gp::Rsp, xmm_frame);
     for &g in saved_gps.iter().rev() {
         a.pop(g);
     }
@@ -1573,10 +1596,11 @@ fn emit_store_exn_alloc_stub() -> Result<Asm, String> {
 }
 
 /// `HELPER_MEM_GROW`: `Rdi = delta_pages`, `R15 = Ctx*` -> `Rax = old_pages | -1`, updates `R13`.
-fn emit_store_mem_grow(memory64: bool) -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(192);
-    a.sub_ri(true, Gp::Rsp, 264);
-    emit_save_xmm0_15(&mut a, 0);
+fn emit_store_mem_grow(memory64: bool, has_avx512: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(if has_avx512 { 384 } else { 192 });
+    let xmm_frame = if has_avx512 { 520 } else { 264 };
+    a.sub_ri(true, Gp::Rsp, xmm_frame);
+    emit_save_xmm_all(&mut a, 0, has_avx512);
     if !memory64 {
         a.mov_rr(false, Gp::Rdx, Gp::Rdi);
     } else {
@@ -1604,21 +1628,22 @@ fn emit_store_mem_grow(memory64: bool) -> Result<Asm, String> {
     if !memory64 {
         a.mov_rr(false, Gp::Rax, Gp::Rax);
     }
-    emit_restore_xmm0_15(&mut a, 0);
-    a.add_ri(true, Gp::Rsp, 264);
+    emit_restore_xmm_all(&mut a, 0, has_avx512);
+    a.add_ri(true, Gp::Rsp, xmm_frame);
     a.ret();
     a.finish_labels()?;
     Ok(a)
 }
 
 /// `HELPER_EXTRA_MEM_GROW`: `Rdi = delta_pages`, `Rsi = mem_idx`, `R15 = Ctx*` -> `Rax = old_pages | -1`.
-fn emit_store_extra_mem_grow() -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(224);
+fn emit_store_extra_mem_grow(has_avx512: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(if has_avx512 { 416 } else { 224 });
+    let xmm_bytes = if has_avx512 { 512 } else { 256 };
     let lbl_not0 = a.new_label();
     a.push(Gp::Rbx);
-    // 8 (ret) + 8 (rbx) + 256 = 272 (16B aligned!).
-    a.sub_ri(true, Gp::Rsp, 256);
-    emit_save_xmm0_15(&mut a, 0);
+    // 8 (ret) + 8 (rbx) + 256/512 => 16B aligned!
+    a.sub_ri(true, Gp::Rsp, xmm_bytes);
+    emit_save_xmm_all(&mut a, 0, has_avx512);
     a.mov_rr(false, Gp::Rbx, Gp::Rsi); // save mem_idx across C call
     a.mov_rr(true, Gp::Rdx, Gp::Rdi);
     a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::R15, OFF_STORE_MEM_DESCS));
@@ -1639,8 +1664,8 @@ fn emit_store_extra_mem_grow() -> Result<Asm, String> {
     );
     a.mov_rm(true, Gp::R13, Mem::base_disp(Gp::R10, 8));
     a.bind(lbl_not0);
-    emit_restore_xmm0_15(&mut a, 0);
-    a.add_ri(true, Gp::Rsp, 256);
+    emit_restore_xmm_all(&mut a, 0, has_avx512);
+    a.add_ri(true, Gp::Rsp, xmm_bytes);
     a.pop(Gp::Rbx);
     a.ret();
     a.finish_labels()?;
@@ -1868,10 +1893,11 @@ fn emit_store_mem_init(
 }
 
 /// `HELPER_TABLE_GROW`: `Rdi = init_val, Rsi = delta, Rdx = table_idx` -> `Rax = old_len | -1`.
-fn emit_store_table_grow() -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(192);
-    a.sub_ri(true, Gp::Rsp, 264);
-    emit_save_xmm0_15(&mut a, 0);
+fn emit_store_table_grow(has_avx512: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(if has_avx512 { 384 } else { 192 });
+    let xmm_frame = if has_avx512 { 520 } else { 264 };
+    a.sub_ri(true, Gp::Rsp, xmm_frame);
+    emit_save_xmm_all(&mut a, 0, has_avx512);
     // C ABI: table_grow_fn(store_ptr [Rdi], tbl_desc [Rsi], init_val [Rdx], delta [Rcx])
     a.mov_rr(true, Gp::Rcx, Gp::Rsi); // delta
     a.mov_rr(false, Gp::R10, Gp::Rdx); // tbl_idx
@@ -1889,8 +1915,8 @@ fn emit_store_table_grow() -> Result<Asm, String> {
         Mem::base_disp(Gp::Rdi, STORE_OFF_TABLE_GROW_FN),
     );
     a.call_reg(Gp::Rax);
-    emit_restore_xmm0_15(&mut a, 0);
-    a.add_ri(true, Gp::Rsp, 264);
+    emit_restore_xmm_all(&mut a, 0, has_avx512);
+    a.add_ri(true, Gp::Rsp, xmm_frame);
     a.ret();
     a.finish_labels()?;
     Ok(a)
@@ -2235,10 +2261,11 @@ fn emit_store_gc_array_init_elem(_module: &X64Module, layout: &CtxLayout) -> Res
 }
 
 /// `HELPER_ATOMIC_WAIT`: `Rdi = host_ptr, Rsi = expected, Rdx = timeout_ns, Rcx = is_64` -> `Eax`.
-fn emit_store_atomic_wait() -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(192);
-    a.sub_ri(true, Gp::Rsp, 264);
-    emit_save_xmm0_15(&mut a, 0);
+fn emit_store_atomic_wait(has_avx512: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(if has_avx512 { 384 } else { 192 });
+    let xmm_frame = if has_avx512 { 520 } else { 264 };
+    a.sub_ri(true, Gp::Rsp, xmm_frame);
+    emit_save_xmm_all(&mut a, 0, has_avx512);
     // C ABI: atomic_wait_fn(store [Rdi], host_ptr [Rsi], expected [Rdx], timeout [Rcx], is_64 [R8])
     a.mov_rr(false, Gp::R8, Gp::Rcx);
     a.mov_rr(true, Gp::Rcx, Gp::Rdx);
@@ -2251,18 +2278,19 @@ fn emit_store_atomic_wait() -> Result<Asm, String> {
         Mem::base_disp(Gp::Rdi, STORE_OFF_ATOMIC_WAIT_FN),
     );
     a.call_reg(Gp::Rax);
-    emit_restore_xmm0_15(&mut a, 0);
-    a.add_ri(true, Gp::Rsp, 264);
+    emit_restore_xmm_all(&mut a, 0, has_avx512);
+    a.add_ri(true, Gp::Rsp, xmm_frame);
     a.ret();
     a.finish_labels()?;
     Ok(a)
 }
 
 /// `HELPER_ATOMIC_NOTIFY`: `Rdi = host_ptr, Rsi = count` -> `Eax`.
-fn emit_store_atomic_notify() -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(176);
-    a.sub_ri(true, Gp::Rsp, 264);
-    emit_save_xmm0_15(&mut a, 0);
+fn emit_store_atomic_notify(has_avx512: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(if has_avx512 { 368 } else { 176 });
+    let xmm_frame = if has_avx512 { 520 } else { 264 };
+    a.sub_ri(true, Gp::Rsp, xmm_frame);
+    emit_save_xmm_all(&mut a, 0, has_avx512);
     // C ABI: atomic_notify_fn(store [Rdi], host_ptr [Rsi], count [Rdx])
     a.mov_rr(false, Gp::Rdx, Gp::Rsi);
     a.mov_rr(true, Gp::Rsi, Gp::Rdi);
@@ -2273,8 +2301,8 @@ fn emit_store_atomic_notify() -> Result<Asm, String> {
         Mem::base_disp(Gp::Rdi, STORE_OFF_ATOMIC_NOTIFY_FN),
     );
     a.call_reg(Gp::Rax);
-    emit_restore_xmm0_15(&mut a, 0);
-    a.add_ri(true, Gp::Rsp, 264);
+    emit_restore_xmm_all(&mut a, 0, has_avx512);
+    a.add_ri(true, Gp::Rsp, xmm_frame);
     a.ret();
     a.finish_labels()?;
     Ok(a)
