@@ -2135,9 +2135,9 @@ impl<'a> LowerA64<'a> {
                     self.asm.ldr_uimm(false, SGP2, val_reg, 0);
                     if gt.is_final {
                         if self.layout.is_store {
-                            let hdr_off =
-                                ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32)
-                                    * 4;
+                            let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize)
+                                as i32)
+                                * 4;
                             emit_load_off(
                                 &mut self.asm,
                                 Ty::I64,

@@ -1425,24 +1425,21 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, gc_call_ret_rsp: u64) {
         .nursery_dirty
         .max(nursery_used_pages)
         .min(store.gc.nursery_commit);
-    let adaptive_max = if store.gc.nursery_init_cap >= 512 * 1024
-        && store.gc.old_cap >= 4 * 1024 * 1024
-    {
-        (store.gc.old_cap / 4)
-            .min(4 * 1024 * 1024)
-            .min(store.gc.heap_cap / 4)
-            .max(store.gc.nursery_init_cap)
-            & !4095
-    } else {
-        store.gc.nursery_init_cap
-    };
+    let adaptive_max =
+        if store.gc.nursery_init_cap >= 512 * 1024 && store.gc.old_cap >= 4 * 1024 * 1024 {
+            (store.gc.old_cap / 4)
+                .min(4 * 1024 * 1024)
+                .min(store.gc.heap_cap / 4)
+                .max(store.gc.nursery_init_cap)
+                & !4095
+        } else {
+            store.gc.nursery_init_cap
+        };
     if adaptive_max > store.gc.nursery_cap
         && nursery_used >= store.gc.nursery_cap / 2
         && promoted_bytes.saturating_mul(4) <= nursery_used
     {
-        let grown = (store.gc.nursery_cap.saturating_mul(2))
-            .min(adaptive_max)
-            & !4095;
+        let grown = (store.gc.nursery_cap.saturating_mul(2)).min(adaptive_max) & !4095;
         if grown > store.gc.nursery_cap
             && old_used_after.saturating_add(grown) <= store.gc.old_cap
             && old_used_after.saturating_add(grown) <= store.gc.heap_cap
@@ -1975,7 +1972,9 @@ fn lookup_safepoint_indexed(
                 hdr.num_entries as usize,
             )
         };
-        entries.binary_search_by_key(&rel_pc, |e| e.ret_pc_rel).ok()?
+        entries
+            .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
+            .ok()?
     } else {
         assert!(
             hdr.encoding == 0 || hdr.encoding == wtime_aot::x64::gc_rt::STORE_WIDE_SAFEPOINTS_V2,
@@ -1985,7 +1984,9 @@ fn lookup_safepoint_indexed(
         let entries = unsafe {
             std::slice::from_raw_parts(entries.cast::<SafepointEntry>(), hdr.num_entries as usize)
         };
-        entries.binary_search_by_key(&rel_pc, |e| e.ret_pc_rel).ok()?
+        entries
+            .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
+            .ok()?
     };
     let hit = unsafe { decode_safepoint_entry(range, entry_idx) };
     Some((idx, entry_idx, hit))

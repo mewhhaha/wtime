@@ -22,9 +22,8 @@ use wtime_aot::x64::X64CompileOptions;
 use wtime_aot::x64::lower::TargetIsa;
 use wtime_aot::x64::module::{GC_HDR_KIND_ARRAY, GC_HDR_KIND_STRUCT, X64Target};
 use wtime_aot::x64::store_rt::{
-    STORE_ABI_VERSION, STORE_CALLEE_SAFEPOINT_BIT, STORE_COMPACT_MAP_DESC,
-    STORE_HEADER_TABLE_BIT, StoreModuleMeta, decode_store_metadata, ty_to_code,
-    val_type_to_machine_ty,
+    STORE_ABI_VERSION, STORE_CALLEE_SAFEPOINT_BIT, STORE_COMPACT_MAP_DESC, STORE_HEADER_TABLE_BIT,
+    StoreModuleMeta, decode_store_metadata, ty_to_code, val_type_to_machine_ty,
 };
 
 #[inline]
@@ -333,7 +332,10 @@ impl Module {
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             for (local_cid, &global_cid) in local_canon_to_global.iter().enumerate() {
-                let kind_bits = match types_snap.get(global_cid as usize).map(|info| &info.composite) {
+                let kind_bits = match types_snap
+                    .get(global_cid as usize)
+                    .map(|info| &info.composite)
+                {
                     Some(crate::types::CanonComposite::Struct { .. }) => GC_HDR_KIND_STRUCT,
                     Some(crate::types::CanonComposite::Array { .. }) => GC_HDR_KIND_ARRAY,
                     _ => 0,

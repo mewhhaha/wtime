@@ -11268,7 +11268,10 @@ fn x64_wasm_gc_opt_bce_licm_subtype_sra_and_inlining() {
         .flat_map(|bb| bb.insts.iter())
         .filter(|i| matches!(i.op, Op::StructNew { .. } | Op::StructNewDefault(_)))
         .count();
-    assert_eq!(f3_allocs, 0, "non-escaping StructNewDefault must be SRA-eliminated");
+    assert_eq!(
+        f3_allocs, 0,
+        "non-escaping StructNewDefault must be SRA-eliminated"
+    );
 
     // 5. f6: calling tail_wrap (which uses return_call f4) must inline cleanly (0 Op::Call left)!
     let f6_calls = irs[6]

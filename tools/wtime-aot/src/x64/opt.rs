@@ -6605,12 +6605,18 @@ fn gc_heap_disjoint(
     use super::module::GcCompositeInfo;
     match (a, b) {
         (
-            GcHeapTarget::None | GcHeapTarget::NoFunc | GcHeapTarget::NoExtern | GcHeapTarget::NoExn,
+            GcHeapTarget::None
+            | GcHeapTarget::NoFunc
+            | GcHeapTarget::NoExtern
+            | GcHeapTarget::NoExn,
             _,
         )
         | (
             _,
-            GcHeapTarget::None | GcHeapTarget::NoFunc | GcHeapTarget::NoExtern | GcHeapTarget::NoExn,
+            GcHeapTarget::None
+            | GcHeapTarget::NoFunc
+            | GcHeapTarget::NoExtern
+            | GcHeapTarget::NoExn,
         ) => true,
         (
             GcHeapTarget::I31,
@@ -8788,8 +8794,9 @@ fn run_dom_gvn_and_bce_with_scratch(
                             if let Some(res) = inst.res {
                                 let ty_u = *ty;
                                 let fields_r = *fields;
-                                st.gc_exact_types[res.0 as usize] =
-                                    Some(GcExactType::Concrete(st.module.type_canon[ty_u as usize]));
+                                st.gc_exact_types[res.0 as usize] = Some(GcExactType::Concrete(
+                                    st.module.type_canon[ty_u as usize],
+                                ));
                                 st.mark_non_zero(res);
                                 if let super::module::GcCompositeInfo::Struct {
                                     fields: ref sfields,
@@ -8953,9 +8960,7 @@ fn run_dom_gvn_and_bce_with_scratch(
                                     let a_ep = if is_traced { st.gc_alloc_epoch } else { 0 };
                                     let w_ep = st.gc_struct_write_epoch(ty_u, field_u);
                                     st.insert_expr(
-                                        GvnKey::MutStructGet(
-                                            ty_u, field_u, lk, obj_v, w_ep, a_ep,
-                                        ),
+                                        GvnKey::MutStructGet(ty_u, field_u, lk, obj_v, w_ep, a_ep),
                                         val_v,
                                     );
                                 }
@@ -9094,9 +9099,7 @@ fn run_dom_gvn_and_bce_with_scratch(
                                 .exprs
                                 .contains_key(&GvnKey::RefCast(val_v, false, heap_t))
                                 || (null_b
-                                    && st
-                                        .exprs
-                                        .contains_key(&GvnKey::RefCast(val_v, true, heap_t)))
+                                    && st.exprs.contains_key(&GvnKey::RefCast(val_v, true, heap_t)))
                             {
                                 Some(true)
                             } else {
@@ -11059,10 +11062,10 @@ fn refine_join_param_bounds(
             }
             // Inductive non-negative signed counter (`p` enters `>= 0` and backedge passes
             // `p + 1` along a path guarded by `p <s _`, so `0 <= p <= i32::MAX - 1` => `p + 1 <= i32::MAX`).
-            let is_p_plus_1 = ir.blocks[pred as usize]
-                .insts
-                .iter()
-                .any(|ins| ins.res == Some(arg) && matches!(ins.op, Op::I32BinImm(IntBinOp::Add, x, 1) if x == p));
+            let is_p_plus_1 = ir.blocks[pred as usize].insts.iter().any(|ins| {
+                ins.res == Some(arg)
+                    && matches!(ins.op, Op::I32BinImm(IntBinOp::Add, x, 1) if x == p)
+            });
             let mut guarded_lt_s = false;
             if is_p_plus_1 {
                 let mut child = bid;
@@ -17402,10 +17405,7 @@ fn lower_small_const_array_news(ir: &mut IrFunc, module: &X64Module) -> Res<bool
         for inst in &bb.insts {
             if let (Some(r), Op::ConstI32(c)) = (inst.res, inst.op) {
                 const_i32[r.0 as usize] = Some(c);
-            } else if matches!(
-                inst.op,
-                Op::ArrayNew { .. } | Op::ArrayNewDefault { .. }
-            ) {
+            } else if matches!(inst.op, Op::ArrayNew { .. } | Op::ArrayNewDefault { .. }) {
                 has_candidate = true;
             }
         }
@@ -17697,7 +17697,9 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
                 Op::StructSet {
                     field, obj, val, ..
                 } if cur_fields.contains_key(&obj) => {
-                    if let Some(fv) = cur_fields.get_mut(&obj).and_then(|v| v.get_mut(field as usize))
+                    if let Some(fv) = cur_fields
+                        .get_mut(&obj)
+                        .and_then(|v| v.get_mut(field as usize))
                     {
                         *fv = val;
                     }

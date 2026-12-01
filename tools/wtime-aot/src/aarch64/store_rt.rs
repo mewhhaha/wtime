@@ -1567,15 +1567,7 @@ impl<'a> InitExprCtxA64<'a> {
     ) {
         let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32) * 4;
         a.ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_CANON_MAP as u32);
-        emit_load_off(
-            a,
-            Ty::I32,
-            Some(SGP2),
-            None,
-            SGP1,
-            hdr_off,
-            SGP3,
-        );
+        emit_load_off(a, Ty::I32, Some(SGP2), None, SGP1, hdr_off, SGP3);
         a.str_uimm(is_struct_64, SGP2, obj_reg, 0);
     }
 

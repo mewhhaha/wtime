@@ -657,15 +657,13 @@ impl StoreSnapshot {
         }
         for sinst in &self.instances {
             for &off in &sinst.gc_global_offs {
-                if off < CTX_HEADER_BYTES as i32
-                    || (off as usize).saturating_add(8) > sinst.ctx_len
+                if off < CTX_HEADER_BYTES as i32 || (off as usize).saturating_add(8) > sinst.ctx_len
                 {
                     return Err(Error::msg("StoreSnapshot gc_global_off out of bounds"));
                 }
             }
             for &(off, _) in &sinst.func_global_patches {
-                if off < CTX_HEADER_BYTES as i32
-                    || (off as usize).saturating_add(8) > sinst.ctx_len
+                if off < CTX_HEADER_BYTES as i32 || (off as usize).saturating_add(8) > sinst.ctx_len
                 {
                     return Err(Error::msg("StoreSnapshot func_global_patch out of bounds"));
                 }
@@ -735,9 +733,7 @@ impl StoreSnapshot {
         }
         for &(idx, _) in &self.extern_entries {
             if idx >= self.extern_arena_len {
-                return Err(Error::msg(
-                    "StoreSnapshot extern_entry index out of bounds",
-                ));
+                return Err(Error::msg("StoreSnapshot extern_entry index out of bounds"));
             }
         }
         Ok(())

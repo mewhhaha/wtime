@@ -3346,6 +3346,7 @@ pub fn verify_alloc_with_config(
         func_index: usize,
     }
     impl LiveTracker {
+        #[allow(clippy::too_many_arguments)]
         fn check_gc_safepoint(
             &self,
             ir: &IrFunc,

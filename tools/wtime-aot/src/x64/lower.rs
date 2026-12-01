@@ -2628,9 +2628,9 @@ impl<'a> Lower<'a> {
                     self.asm.mov_rm(false, SCRATCH_GP2, Mem::base(val_reg));
                     if gt.is_final {
                         if self.layout.is_store {
-                            let hdr_off =
-                                ((self.module.gc_canon_types.len() + gt.canon_id as usize) as i32)
-                                    * 4;
+                            let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize)
+                                as i32)
+                                * 4;
                             self.asm.mov_rm(
                                 true,
                                 SCRATCH_GP1,

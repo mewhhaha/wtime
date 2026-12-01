@@ -1324,7 +1324,11 @@ pub(super) fn emit_store_import_trampoline(index: u32) -> Asm {
     a.mov_rm(true, Gp::Rax, Mem::base(Gp::R10));
     a.mov_rm(true, Gp::R15, Mem::base_disp(Gp::R10, 8));
     a.mov_rm(true, Gp::R14, Mem::base_disp(Gp::R15, OFF_MEM_BASE));
-    a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::R15, OFF_MEM_RESERVE_BYTES));
+    a.mov_rm(
+        true,
+        Gp::R10,
+        Mem::base_disp(Gp::R15, OFF_MEM_RESERVE_BYTES),
+    );
     a.mov_rm(true, Gp::R13, Mem::base_disp(Gp::R10, 8));
     a.jmp_reg(Gp::Rax);
     a
