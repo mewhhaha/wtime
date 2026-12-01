@@ -3805,3 +3805,244 @@ fn dynamic_array_segment_initializers_return_the_array_base() {
     assert_eq!(byte.call(&mut store, 1).unwrap(), 254);
     assert_eq!(reference.call(&mut store, 1).unwrap(), 83);
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn outlined_fixed_allocations_keep_roots_and_unwind_on_oom() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .gc_heap_initial_size(64 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    // Global stores separate fixed allocations into individual safepoints.
+    let site = "(global.set $head (struct.new $node (local.get $n) (global.get $head)))";
+    for (cold, sites) in [(false, 4), (true, 4), (false, 12)] {
+        let hint = if cold {
+            r#"(@custom "squid:cold" "\01\01\00")"#
+        } else {
+            ""
+        };
+        let wasm = parse_wat(&format!(
+            r#"(module {hint}
+            (type $node (struct (field i32) (field (ref null $node))))
+            (global $head (mut (ref null $node)) (ref.null $node))
+            (func (export "run") (param $n i32) (result i32)
+              (local $keep (ref null $node))
+              (global.set $head (struct.new $node (local.get $n) (ref.null $node)))
+              (local.set $keep (global.get $head))
+              {prefix}
+              (loop $again
+                {site}
+                (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+                (br_if $again (local.get $n)))
+              (struct.get $node 0 (local.get $keep)))
+            (func (export "head") (result i32)
+              (struct.get $node 0 (global.get $head))))"#,
+            prefix = site.repeat(sites)
+        ));
+        let module = Module::new(&engine, wasm).unwrap();
+        let f = module.functions().find(|f| f.index.as_u32() == 0).unwrap();
+        let code = &module.text()[f.offset..f.offset + f.len];
+        // A bump call targets a helper beginning with the store pointer load
+        // and add r10,[r11]. The original inline slow stubs also call helpers
+        // with an immediate size, but their targets start with a frame setup.
+        let mut bump_entry = vec![0x4d, 0x8b, 0x9f];
+        bump_entry.extend_from_slice(&wtime_aot::x64::OFF_STORE_PTR.to_le_bytes());
+        bump_entry.extend_from_slice(&[0x4d, 0x03, 0x13]);
+        let calls = code
+            .windows(11)
+            .enumerate()
+            .filter(|(i, w)| {
+                if w[..7] != [0x41, 0xba, 24, 0, 0, 0, 0xe8] {
+                    return false;
+                }
+                let disp = i32::from_le_bytes(w[7..].try_into().unwrap());
+                (i + 11)
+                    .checked_add_signed(disp as isize)
+                    .and_then(|off| code.get(off..))
+                    .is_some_and(|body| body.starts_with(&bump_entry))
+            })
+            .count();
+        let expected = if cold {
+            sites + 2
+        } else if sites >= 8 {
+            sites + 1
+        } else {
+            0
+        };
+        assert_eq!(calls, expected, "cold={cold} prefix={sites}");
+        if cold || sites >= 8 {
+            let wave1_bytes = if cold { 760 } else { 1407 };
+            assert!(module.text().len() < wave1_bytes * 95 / 100);
+        }
+        let mut store = Store::new(
+            &engine,
+            StoreLimitsBuilder::new().memory_size(64 * 1024).build(),
+        );
+        store.limiter(|l| l);
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+        let head = inst.get_typed_func::<(), i32>(&mut store, "head").unwrap();
+        assert_eq!(run.call(&mut store, 1500).unwrap(), 1500);
+        assert!(store.gc_minor_count() > 0);
+        store.gc(None).unwrap();
+        assert_eq!(head.call(&mut store, ()).unwrap(), 1);
+        let err = run.call(&mut store, 20000).unwrap_err();
+        assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::AllocationTooLarge));
+        assert_eq!(run.call(&mut store, 7).unwrap(), 7);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn integer_spill_operands_match_wrapping_reference() {
+    use std::fmt::Write as _;
+    let engine = default_engine();
+    const N: usize = 40;
+    for wide in [false, true] {
+        let ty = if wide { "i64" } else { "i32" };
+        let mut wat = format!(
+            r#"(module (func (export "run") (param {}) (result {ty}) (local $acc {ty})"#,
+            format!("{ty} ").repeat(N)
+        );
+        let ops = ["add", "sub", "and", "or", "xor"];
+        for i in 0..N {
+            let op = ops[i % ops.len()];
+            let cmp = match i % 3 {
+                0 => format!("({ty}.lt_s (local.get {i}) ({ty}.const 0))"),
+                1 => format!("({ty}.ge_u (local.get {i}) ({ty}.const -2147483648))"),
+                _ => format!("({ty}.lt_u (local.get $acc) (local.get {i}))"),
+            };
+            let bit = if wide {
+                format!("(i64.extend_i32_u {cmp})")
+            } else {
+                cmp
+            };
+            writeln!(wat,"(local.set $acc ({ty}.add ({ty}.rotl ({ty}.{op} (local.get $acc) (local.get {i})) ({ty}.const 7)) {bit}))").unwrap();
+        }
+        wat.push_str("(local.get $acc)))");
+        let module = Module::new(&engine, parse_wat(&wat)).unwrap();
+        let text = module.text();
+        let wave1_bytes = if wide { 1635 } else { 1618 };
+        assert!(text.len() + 32 < wave1_bytes);
+        // ModR/M with mod=01 (disp8) and r/m=100 (SIB); SIB 0x24 is [rsp].
+        for opcode in [0x03, 0x2b, 0x23, 0x0b, 0x33, 0x3b] {
+            assert!(
+                text.windows(3)
+                    .any(|w| w[0] == opcode && w[1] & 0xc7 == 0x44 && w[2] == 0x24),
+                "{ty} opcode {opcode:x}"
+            );
+        }
+        for opcode in [0x81, 0x83] {
+            assert!(
+                text.windows(3).any(|w| w == [opcode, 0x7c, 0x24]),
+                "{ty} cmp immediate {opcode:x}"
+            );
+        }
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let run = inst.get_func(&mut store, "run").unwrap();
+        let values = [
+            0,
+            1,
+            -1,
+            i64::MIN,
+            i64::MAX,
+            i64::from(i32::MIN),
+            0x8000_0000,
+            i64::from(i32::MAX),
+            -19,
+        ];
+        for start in 0..values.len() {
+            let mut args = Vec::new();
+            let mut acc = 0u64;
+            let mask = if wide { u64::MAX } else { u64::from(u32::MAX) };
+            for i in 0..N {
+                let v = values[(start + i) % values.len()];
+                args.push(if wide {
+                    Val::I64(v)
+                } else {
+                    Val::I32(v as i32)
+                });
+                let x = v as u64 & mask;
+                let bit = match i % 3 {
+                    0 => {
+                        if wide {
+                            v < 0
+                        } else {
+                            (v as i32) < 0
+                        }
+                    }
+                    1 => x >= (i32::MIN as u64 & mask),
+                    _ => acc < x,
+                };
+                acc = match i % 5 {
+                    0 => acc.wrapping_add(x),
+                    1 => acc.wrapping_sub(x),
+                    2 => acc & x,
+                    3 => acc | x,
+                    _ => acc ^ x,
+                };
+                acc = if wide {
+                    acc.rotate_left(7)
+                } else {
+                    u64::from((acc as u32).rotate_left(7))
+                };
+                acc = acc.wrapping_add(u64::from(bit)) & mask;
+            }
+            let mut result = [if wide { Val::I64(0) } else { Val::I32(0) }];
+            run.call(&mut store, &args, &mut result).unwrap();
+            let actual = if wide {
+                result[0].unwrap_i64() as u64
+            } else {
+                u64::from(result[0].unwrap_i32() as u32)
+            };
+            assert_eq!(actual, acc);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn outlined_constant_arrays_collect_at_non_loop_sites() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .gc_heap_initial_size(64 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+    // Different request sizes can share a root map. The initial filled array
+    // stays live while subsequent zero-filled arrays exhaust the nursery.
+    let pair = r#"(global.set $sink (array.new_default $bytes (i32.const 4095)))
+                  (global.set $sink (array.new $bytes (local.get $byte) (i32.const 8191)))"#;
+    let wasm = parse_wat(&format!(
+        r#"(module (@custom "squid:cold" "\01\01\01")
+        (type $bytes (array (mut i8)))
+        (global $sink (mut (ref null $bytes)) (ref.null $bytes))
+        (func (export "fill") (param $byte i32) (result i32)
+            (local $keep (ref null $bytes))
+            (local.set $keep (array.new $bytes (local.get $byte) (i32.const 19)))
+            {}
+            (i32.add (array.get_u $bytes (local.get $keep) (i32.const 18))
+                     (array.get_u $bytes (global.get $sink) (i32.const 8190))))
+        (func (export "oom")
+            (global.set $sink (array.new_default $bytes (i32.const 65528)))))"#,
+        pair.repeat(5)
+    ));
+    let module = Module::new(&engine, wasm).unwrap();
+    let mut store = Store::new(
+        &engine,
+        StoreLimitsBuilder::new().memory_size(64 * 1024).build(),
+    );
+    store.limiter(|l| l);
+    let inst = Instance::new(&mut store, &module, &[]).unwrap();
+    let fill = inst.get_typed_func::<i32, i32>(&mut store, "fill").unwrap();
+    let oom = inst.get_typed_func::<(), ()>(&mut store, "oom").unwrap();
+    assert_eq!(fill.call(&mut store, 0x9d).unwrap(), 314);
+    assert!(store.gc_minor_count() > 0);
+    store.gc(None).unwrap();
+    assert_eq!(
+        oom.call(&mut store, ()).unwrap_err().downcast_ref::<Trap>(),
+        Some(&Trap::AllocationTooLarge)
+    );
+    assert_eq!(fill.call(&mut store, 0x83).unwrap(), 262);
+}

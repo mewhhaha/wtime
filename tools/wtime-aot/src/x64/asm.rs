@@ -1989,6 +1989,20 @@ impl Asm {
         self.emit_u8(imm as u8);
     }
 
+    /// Compare a dword/qword memory operand against a sign-extended immediate.
+    pub fn cmp_mi(&mut self, is64: bool, mem: Mem, imm: i32) {
+        self.outline_mem(true, mem, |asm, mem| {
+            if let Ok(short) = i8::try_from(imm) {
+                asm.cmp_mi8(is64, mem, short);
+            } else {
+                asm.rex_mem(is64, 0, mem, false);
+                asm.emit_u8(0x81);
+                asm.modrm_mem(7, mem);
+                asm.emit_i32(imm);
+            }
+        });
+    }
+
     fn alu_rm(&mut self, op: u8, is64: bool, dst: Gp, mem: Mem) {
         self.outline_mem(dst != Gp::Rsp, mem, |asm, mem| {
             asm.rex_mem(is64, dst.hi(), mem, false);

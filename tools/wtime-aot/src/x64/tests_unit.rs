@@ -568,6 +568,16 @@ fn native_immediate_test_flags_match_full_width() {
 }
 
 #[test]
+fn cmp_memory_immediate_widths_and_displacements() {
+    let mut a = Asm::new();
+    a.cmp_mi(false, Mem::base(Gp::Rsp), 0);
+    assert_eq!(a.code, [0x83, 0x3c, 0x24, 0]);
+    a.code.clear();
+    a.cmp_mi(true, Mem::base_disp(Gp::R12, 128), i32::MIN);
+    assert_eq!(a.code, [0x49, 0x81, 0xbc, 0x24, 128, 0, 0, 0, 0, 0, 0, 128]);
+}
+
+#[test]
 fn asm_byte_level_encodings() {
     // R12 as valid SIB index: `mov rax, [r14 + r12*4]` -> 4b 8b 04 a6
     let mut a = Asm::new();
@@ -11759,8 +11769,14 @@ fn squid_cold_section_blocks_inlining_orders_text_and_annotates_c() {
             .iter()
             .any(|i| matches!(i.op, Op::Call { func: 2, .. }))
     });
-    assert!(calls_f0, "squid:cold callee f0 must NOT be inlined into hot caller");
-    assert!(!calls_f2, "non-cold tiny helper f2 SHOULD be inlined into hot caller");
+    assert!(
+        calls_f0,
+        "squid:cold callee f0 must NOT be inlined into hot caller"
+    );
+    assert!(
+        !calls_f2,
+        "non-cold tiny helper f2 SHOULD be inlined into hot caller"
+    );
 
     // 2. Compiled x64 `.so` differs from unannotated build (cold tail + kept call) and matches
     //    incremental cache bit-for-bit.
@@ -11832,7 +11848,9 @@ fn regalloc_loop_depth_tier_and_isqrt_protects_loop_accumulators() {
         0x20, 0, 0x20, 1, 0x6a, 0x20, 2, 0x6a, 0x20, 3, 0x6a, 0x20, 4, 0x6a, 0x20, 5, 0x6a,
     ]);
 
-    let ty_body = vec![1u8, 0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f];
+    let ty_body = vec![
+        1u8, 0x60, 7, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+    ];
     let mut code = vec![1u8];
     code.extend_from_slice(&enc_body(&[(12, 0x7f)], &body));
     let wasm = wasm_module(&[
@@ -11878,7 +11896,8 @@ fn regalloc_loop_depth_tier_and_isqrt_protects_loop_accumulators() {
         .filter(|&&p| matches!(alloc.locs[p.0 as usize], Loc::Spill(_)))
         .count();
     assert_eq!(
-        spilled_params, 0,
+        spilled_params,
+        0,
         "loop-depth-tiered isqrt regalloc must keep all {} loop-carried params in GP registers",
         loop_bb.params.len()
     );
@@ -11996,17 +12015,17 @@ fn avx2_byte_mask32_fusion_disasm_vzeroupper_and_native_parity() {
     }
     let mut b_run = Vec::new();
     let cases: &[(u32, &[i32])] = &[
-        (0, &[0, b'A' as i32]),            // 0: 1-stream aligned, hits bits 0,5,15,16,22,31
-        (0, &[3, b'A' as i32]),            // 1: 1-stream unaligned (+3), hits across 16B boundary
-        (0, &[0, b'Q' as i32]),            // 2: 1-stream zero matches
+        (0, &[0, b'A' as i32]), // 0: 1-stream aligned, hits bits 0,5,15,16,22,31
+        (0, &[3, b'A' as i32]), // 1: 1-stream unaligned (+3), hits across 16B boundary
+        (0, &[0, b'Q' as i32]), // 2: 1-stream zero matches
         (1, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 3: 2-stream min_u (ripgrep pattern!)
         (1, &[2, 1, 3, b'A' as i32, b'Z' as i32]), // 4: 2-stream min_u unaligned
         (2, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 5: 2-stream and
         (3, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 6: 2-stream or
         (4, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 7: 2-stream xor
         (5, &[0, 0, 3, b'A' as i32, b'Z' as i32]), // 8: 2-stream max_u
-        (0, &[65505, b'A' as i32]),        // 9: OOB trap (65505 + 32 == 65537 > 65536)
-        (0, &[65504, b'A' as i32]),        // 10: exact last valid 32B window (65504..65536)
+        (0, &[65505, b'A' as i32]), // 9: OOB trap (65505 + 32 == 65537 > 65536)
+        (0, &[65504, b'A' as i32]), // 10: exact last valid 32B window (65504..65536)
     ];
     for (ci, &(fidx, args)) in cases.iter().enumerate() {
         b_run.extend_from_slice(&[0x20, 0, 0x41]);
@@ -12023,10 +12042,9 @@ fn avx2_byte_mask32_fusion_disasm_vzeroupper_and_native_parity() {
     b_run.extend_from_slice(&[0x41, 0]);
 
     let ty_body = vec![
-        3u8,
-        0x60, 2, 0x7f, 0x7f, 1, 0x7f,                         // type 0: (i32, i32) -> i32
-        0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,       // type 1: (5×i32) -> i32
-        0x60, 1, 0x7f, 1, 0x7f,                               // type 2: (i32) -> i32
+        3u8, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, // type 0: (i32, i32) -> i32
+        0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, // type 1: (5×i32) -> i32
+        0x60, 1, 0x7f, 1, 0x7f, // type 2: (i32) -> i32
     ];
     let mut code = vec![7u8];
     code.extend_from_slice(&enc_body(&[(1, 0x7b)], &b_scan1));
@@ -12087,15 +12105,12 @@ fn avx2_byte_mask32_fusion_disasm_vzeroupper_and_native_parity() {
         func_sec(&[0, 1]),
         section(5, &[1, 0, 1]), // min=1, no max -> eff_max = 65536
         export_sec(&[("scan1", 0, 0), ("scan2_minu", 0, 1)]),
-        section(
-            10,
-            &{
-                let mut c = vec![2u8];
-                c.extend_from_slice(&enc_body(&[(1, 0x7b)], &b_scan1));
-                c.extend_from_slice(&enc_body(&[(2, 0x7b)], &b_minu));
-                c
-            },
-        ),
+        section(10, &{
+            let mut c = vec![2u8];
+            c.extend_from_slice(&enc_body(&[(1, 0x7b)], &b_scan1));
+            c.extend_from_slice(&enc_body(&[(2, 0x7b)], &b_minu));
+            c
+        }),
     ]);
     let val4 =
         wtime_validate::validate(&wasm_4gib, &x64_validate_features(), &x64_validate_limits())

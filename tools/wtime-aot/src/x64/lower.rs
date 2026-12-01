@@ -580,6 +580,42 @@ fn paired_root_inputs(first: super::ir::Inst, second: super::ir::Inst) -> Option
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SharedGcKey {
+    spill_gc_regs: Vec<Gp>,
+    spill_ext_regs: Vec<Gp>,
+    gc_slots: Vec<i32>,
+    ext_slots: Vec<i32>,
+    live_callee_mask: u8,
+}
+
+fn store_gc_key(plan: &super::regalloc::SafepointPlan) -> SharedGcKey {
+    let mut spill_gc_regs = Vec::new();
+    let mut spill_ext_regs = Vec::new();
+    let mut live_callee_mask = 0u8;
+    for &g in &plan.gc_regs {
+        if let Some(bit) = Lower::callee_gp_bit(g) {
+            live_callee_mask |= bit;
+        } else {
+            spill_gc_regs.push(g);
+        }
+    }
+    for &g in &plan.ext_regs {
+        if let Some(bit) = Lower::callee_gp_bit(g) {
+            live_callee_mask |= bit;
+        } else {
+            spill_ext_regs.push(g);
+        }
+    }
+    SharedGcKey {
+        spill_gc_regs,
+        spill_ext_regs,
+        gc_slots: plan.gc_slots.clone(),
+        ext_slots: plan.ext_slots.clone(),
+        live_callee_mask,
+    }
+}
+
 struct Lower<'a> {
     ir: &'a IrFunc,
     alloc: &'a AllocResult,
@@ -617,6 +653,8 @@ struct Lower<'a> {
     wide_slow_tramps: Vec<(Label, Label, u32, ValRange)>,
     /// Cold out-of-line `HELPER_GC_COLLECT` slow-path stubs for inline GC bump allocation.
     gc_alloc_stubs: Vec<ColdGcAllocStub>,
+    bump_helpers: HashMap<SharedGcKey, Label>,
+    outline_fixed_alloc: bool,
     /// Precomputed bump-pointer folding action for the current fixed GC allocation instruction.
     cur_gc_alloc_action: GcAllocBatchAction,
     /// Globally non-null SSA `Val`s (from Wasm non-nullable ref types & non-null defs).
@@ -710,6 +748,8 @@ impl SpillRegCache {
         None
     }
 }
+
+const MIN_NON_LOOP_FIXED_SITES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GcAllocBatchAction {
@@ -2370,7 +2410,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Inline bump-pointer allocation of a fixed `size_bytes` (multiple of 8, `>= 8`) GC object
+    /// Bump-pointer allocation of a fixed `size_bytes` (multiple of 8, `>= 8`) GC object
     /// with a cold out-of-line preserve-all `HELPER_GC_COLLECT` safepoint.
     /// Returns the new object pointer in `SCRATCH_GP2 (R10)` while preserving all allocatable GP/XMM regs.
     fn emit_gc_alloc_fixed(&mut self, size_bytes: u32) -> Result<(), String> {
@@ -2421,6 +2461,19 @@ impl<'a> Lower<'a> {
             _ => size_bytes,
         };
         self.clear_known_young();
+        if self.outline_fixed_alloc && action == GcAllocBatchAction::Normal {
+            let plan = self
+                .alloc
+                .safepoint_for(self.cur_bb, self.cur_inst)
+                .ok_or("x64: missing safepoint for outlined fixed allocation")?;
+            let label = *self
+                .bump_helpers
+                .entry(store_gc_key(plan))
+                .or_insert_with(|| self.asm.new_label());
+            self.asm.mov_ri32(SCRATCH_GP2, size_bytes);
+            self.asm.call_label(label);
+            return Ok(());
+        }
         let slow_lbl = self.asm.new_label();
         let ret_lbl = self.asm.new_label();
         let _ = self.trap_alloc_lbl();
@@ -2496,6 +2549,13 @@ impl<'a> Lower<'a> {
     /// in reserved Xmm14 after collection. This keeps it out of the GP argument
     /// shuffle (including cycles) and leaves all allocatable registers intact.
     fn emit_gc_alloc_array_dyn(&mut self, len_val: Val, elem_sz: u32) -> Result<(), String> {
+        if self.outline_fixed_alloc
+            && let Some(size) = constant_array_bytes(self.loc(len_val), elem_sz)
+        {
+            // The outlined bump helper also leaves the object pointer in Xmm14,
+            // as required across the array fill argument shuffle.
+            return self.emit_gc_alloc_fixed(size);
+        }
         self.clear_known_young();
         let gc_off = self
             .layout
@@ -4637,62 +4697,32 @@ impl<'a> Lower<'a> {
             }
             Op::I32Cmp(cop, a, b) => {
                 let r = res.unwrap();
-                let ar = self.gp_read(a, SCRATCH_GP1);
+                self.emit_cmp_vals(false, a, b);
                 let d = self.gp_write_reg(r);
-                if let Loc::Spill(boff) = self.loc(b) {
-                    if let Some(br) = self.spill_cache.lookup(b, self.asm.code.len()) {
-                        self.asm.cmp_rr(false, ar, br);
-                    } else {
-                        self.asm.cmp_rm(false, ar, Mem::base_disp(Gp::Rsp, boff));
-                    }
-                } else {
-                    let br = self.gp_read(b, SCRATCH_GP2);
-                    self.asm.cmp_rr(false, ar, br);
-                }
                 self.asm.setcc(cmp_to_cond(cop), d);
                 self.asm.movzx_rr8(d, d);
                 self.gp_commit(r, d);
             }
             Op::I32CmpImm(cop, a, imm) => {
                 let r = res.unwrap();
-                let ar = self.gp_read(a, SCRATCH_GP1);
+                self.emit_cmp_imm(false, a, imm);
                 let d = self.gp_write_reg(r);
-                if imm == 0 {
-                    self.asm.test_rr(false, ar, ar);
-                } else {
-                    self.asm.cmp_ri(false, ar, imm);
-                }
                 self.asm.setcc(cmp_to_cond(cop), d);
                 self.asm.movzx_rr8(d, d);
                 self.gp_commit(r, d);
             }
             Op::I64Cmp(cop, a, b) => {
                 let r = res.unwrap();
-                let ar = self.gp_read(a, SCRATCH_GP1);
+                self.emit_cmp_vals(true, a, b);
                 let d = self.gp_write_reg(r);
-                if let Loc::Spill(boff) = self.loc(b) {
-                    if let Some(br) = self.spill_cache.lookup(b, self.asm.code.len()) {
-                        self.asm.cmp_rr(true, ar, br);
-                    } else {
-                        self.asm.cmp_rm(true, ar, Mem::base_disp(Gp::Rsp, boff));
-                    }
-                } else {
-                    let br = self.gp_read(b, SCRATCH_GP2);
-                    self.asm.cmp_rr(true, ar, br);
-                }
                 self.asm.setcc(cmp_to_cond(cop), d);
                 self.asm.movzx_rr8(d, d);
                 self.gp_commit(r, d);
             }
             Op::I64CmpImm(cop, a, imm) => {
                 let r = res.unwrap();
-                let ar = self.gp_read(a, SCRATCH_GP1);
+                self.emit_cmp_imm(true, a, imm);
                 let d = self.gp_write_reg(r);
-                if imm == 0 {
-                    self.asm.test_rr(true, ar, ar);
-                } else {
-                    self.asm.cmp_ri(true, ar, imm);
-                }
                 self.asm.setcc(cmp_to_cond(cop), d);
                 self.asm.movzx_rr8(d, d);
                 self.gp_commit(r, d);
@@ -5410,17 +5440,7 @@ impl<'a> Lower<'a> {
                             {
                                 return (cmp_to_cond(cop.swap()), None, prev_flags);
                             }
-                            let ar = l.gp_read(a, SCRATCH_GP1);
-                            if let Loc::Spill(boff) = l.loc(b) {
-                                if let Some(br) = l.spill_cache.lookup(b, l.asm.code.len()) {
-                                    l.asm.cmp_rr(false, ar, br);
-                                } else {
-                                    l.asm.cmp_rm(false, ar, Mem::base_disp(Gp::Rsp, boff));
-                                }
-                            } else {
-                                let br = l.gp_read(b, SCRATCH_GP2);
-                                l.asm.cmp_rr(false, ar, br);
-                            }
+                            l.emit_cmp_vals(false, a, b);
                             (
                                 cmp_to_cond(cop),
                                 None,
@@ -5437,12 +5457,7 @@ impl<'a> Lower<'a> {
                             {
                                 return (cmp_to_cond(cop), None, prev_flags);
                             }
-                            let ar = l.gp_read(a, SCRATCH_GP1);
-                            if imm == 0 {
-                                l.asm.test_rr(false, ar, ar);
-                            } else {
-                                l.asm.cmp_ri(false, ar, imm);
-                            }
+                            l.emit_cmp_imm(false, a, imm);
                             (
                                 cmp_to_cond(cop),
                                 None,
@@ -5466,17 +5481,7 @@ impl<'a> Lower<'a> {
                             {
                                 return (cmp_to_cond(cop.swap()), None, prev_flags);
                             }
-                            let ar = l.gp_read(a, SCRATCH_GP1);
-                            if let Loc::Spill(boff) = l.loc(b) {
-                                if let Some(br) = l.spill_cache.lookup(b, l.asm.code.len()) {
-                                    l.asm.cmp_rr(true, ar, br);
-                                } else {
-                                    l.asm.cmp_rm(true, ar, Mem::base_disp(Gp::Rsp, boff));
-                                }
-                            } else {
-                                let br = l.gp_read(b, SCRATCH_GP2);
-                                l.asm.cmp_rr(true, ar, br);
-                            }
+                            l.emit_cmp_vals(true, a, b);
                             (
                                 cmp_to_cond(cop),
                                 None,
@@ -5487,12 +5492,7 @@ impl<'a> Lower<'a> {
                             if prev_flags == Some(LiveFlags::IntRI { is64: true, a, imm }) {
                                 return (cmp_to_cond(cop), None, prev_flags);
                             }
-                            let ar = l.gp_read(a, SCRATCH_GP1);
-                            if imm == 0 {
-                                l.asm.test_rr(true, ar, ar);
-                            } else {
-                                l.asm.cmp_ri(true, ar, imm);
-                            }
+                            l.emit_cmp_imm(true, a, imm);
                             (
                                 cmp_to_cond(cop),
                                 None,
@@ -8830,28 +8830,33 @@ impl<'a> Lower<'a> {
                 vec_b,
             } => {
                 let r = res.unwrap();
-                let emit_stream_mem =
-                    |this: &mut Self, mem: u32, addr: Val, off64: u64, access_bytes: u64, checked: bool| -> Mem {
-                        if mem == 0 {
-                            let ar = this.gp_read(addr, SCRATCH_GP2);
-                            let guard_ok = this.layout.use_guard_pages
-                                && !this.layout.memory64
-                                && off64 <= u32::MAX as u64 - access_bytes;
-                            let (eff_ar, eff_off) = if this.layout.spectre_mitigations
-                                || (!checked && !guard_ok)
-                            {
+                let emit_stream_mem = |this: &mut Self,
+                                       mem: u32,
+                                       addr: Val,
+                                       off64: u64,
+                                       access_bytes: u64,
+                                       checked: bool|
+                 -> Mem {
+                    if mem == 0 {
+                        let ar = this.gp_read(addr, SCRATCH_GP2);
+                        let guard_ok = this.layout.use_guard_pages
+                            && !this.layout.memory64
+                            && off64 <= u32::MAX as u64 - access_bytes;
+                        let (eff_ar, eff_off) =
+                            if this.layout.spectre_mitigations || (!checked && !guard_ok) {
                                 this.emit_bounds_check_for_access(ar, off64, access_bytes)
                             } else {
                                 (ar, off64)
                             };
-                            this.mem_addr(eff_ar, eff_off)
-                        } else {
-                            this.emit_extra_mem_ptr(mem, addr, off64, access_bytes);
-                            Mem::base(SCRATCH_GP1)
-                        }
-                    };
+                        this.mem_addr(eff_ar, eff_off)
+                    } else {
+                        this.emit_extra_mem_ptr(mem, addr, off64, access_bytes);
+                        Mem::base(SCRATCH_GP1)
+                    }
+                };
                 if self.isa.has_avx2 {
-                    let mem_op_a = emit_stream_mem(self, mem_a, addr_a, u64::from(off_a), 32, checked_a);
+                    let mem_op_a =
+                        emit_stream_mem(self, mem_a, addr_a, u64::from(off_a), 32, checked_a);
                     let va = self.fp_read_low16(vec_a, SCRATCH_FP1);
                     self.asm.vinserti128_yyx(SCRATCH_FP1, va, va, 1);
                     self.asm.vpcmpeqb_yym(SCRATCH_FP1, SCRATCH_FP1, mem_op_a);
@@ -11921,6 +11926,49 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn cmp_immediate(&self, is64: bool, v: Val) -> Option<i32> {
+        match (is64, self.loc(v)) {
+            (false, Loc::Remat(RematConst::I32(c))) => Some(c),
+            (true, Loc::Remat(RematConst::I64(c))) => i32::try_from(c).ok(),
+            _ => None,
+        }
+    }
+
+    fn emit_cmp_vals(&mut self, is64: bool, a: Val, b: Val) {
+        if let Some(imm) = self.cmp_immediate(is64, b) {
+            self.emit_cmp_imm(is64, a, imm);
+            return;
+        }
+        let ar = self.gp_read(a, SCRATCH_GP1);
+        let br = if let Loc::Spill(off) = self.loc(b) {
+            let Some(reg) = self.spill_cache.lookup(b, self.asm.code.len()) else {
+                self.asm.cmp_rm(is64, ar, Mem::base_disp(Gp::Rsp, off));
+                return;
+            };
+            reg
+        } else {
+            self.gp_read(b, SCRATCH_GP2)
+        };
+        self.asm.cmp_rr(is64, ar, br);
+    }
+
+    fn emit_cmp_imm(&mut self, is64: bool, val: Val, imm: i32) {
+        let reg = if let Loc::Spill(off) = self.loc(val) {
+            let Some(reg) = self.spill_cache.lookup(val, self.asm.code.len()) else {
+                self.asm.cmp_mi(is64, Mem::base_disp(Gp::Rsp, off), imm);
+                return;
+            };
+            reg
+        } else {
+            self.gp_read(val, SCRATCH_GP1)
+        };
+        if imm == 0 {
+            self.asm.test_rr(is64, reg, reg);
+        } else {
+            self.asm.cmp_ri(is64, reg, imm);
+        }
+    }
+
     /// Emits integer comparison flags for `kind` (`I32`/`I32Imm`/`I64`/`I64Imm`), reusing
     /// `prev_flags` when the exact (or swapped) operands are already live in `RFLAGS`.
     fn emit_int_cmp_flags_reusing(
@@ -11939,54 +11987,27 @@ impl<'a> Lower<'a> {
                 if prev_flags == Some(LiveFlags::IntRR { is64, a: b, b: a }) {
                     return cmp_to_cond(cop.swap());
                 }
-                let remat_imm32 = |loc: Loc| -> Option<i32> {
-                    match (is64, loc) {
-                        (false, Loc::Remat(RematConst::I32(c))) => Some(c),
-                        (true, Loc::Remat(RematConst::I64(c))) => i32::try_from(c).ok(),
-                        _ => None,
-                    }
-                };
-                if let Some(imm) = remat_imm32(self.loc(b)) {
+                if let Some(imm) = self.cmp_immediate(is64, b) {
                     if imm == 0
                         && matches!(cop, CmpOp::Eq | CmpOp::Ne)
                         && prev_flags == Some(LiveFlags::IntZero { is64, val: a })
                     {
                         return cmp_to_cond(cop);
                     }
-                    let ar = self.gp_read(a, SCRATCH_GP1);
-                    if imm == 0 {
-                        self.asm.test_rr(is64, ar, ar);
-                    } else {
-                        self.asm.cmp_ri(is64, ar, imm);
-                    }
+                    self.emit_cmp_imm(is64, a, imm);
                     return cmp_to_cond(cop);
                 }
-                if let Some(imm) = remat_imm32(self.loc(a)) {
+                if let Some(imm) = self.cmp_immediate(is64, a) {
                     if imm == 0
                         && matches!(cop, CmpOp::Eq | CmpOp::Ne)
                         && prev_flags == Some(LiveFlags::IntZero { is64, val: b })
                     {
                         return cmp_to_cond(cop.swap());
                     }
-                    let br = self.gp_read(b, SCRATCH_GP1);
-                    if imm == 0 {
-                        self.asm.test_rr(is64, br, br);
-                    } else {
-                        self.asm.cmp_ri(is64, br, imm);
-                    }
+                    self.emit_cmp_imm(is64, b, imm);
                     return cmp_to_cond(cop.swap());
                 }
-                let ar = self.gp_read(a, SCRATCH_GP1);
-                if let Loc::Spill(boff) = self.loc(b) {
-                    if let Some(br) = self.spill_cache.lookup(b, self.asm.code.len()) {
-                        self.asm.cmp_rr(is64, ar, br);
-                    } else {
-                        self.asm.cmp_rm(is64, ar, Mem::base_disp(Gp::Rsp, boff));
-                    }
-                } else {
-                    let br = self.gp_read(b, SCRATCH_GP2);
-                    self.asm.cmp_rr(is64, ar, br);
-                }
+                self.emit_cmp_vals(is64, a, b);
                 cmp_to_cond(cop)
             }
             CmpBranchKind::I32Imm(cop, imm) | CmpBranchKind::I64Imm(cop, imm) => {
@@ -12000,12 +12021,7 @@ impl<'a> Lower<'a> {
                 {
                     return cmp_to_cond(cop);
                 }
-                let ar = self.gp_read(a, SCRATCH_GP1);
-                if imm == 0 {
-                    self.asm.test_rr(is64, ar, ar);
-                } else {
-                    self.asm.cmp_ri(is64, ar, imm);
-                }
+                self.emit_cmp_imm(is64, a, imm);
                 cmp_to_cond(cop)
             }
             _ => unreachable!("expected integer CmpBranchKind"),
@@ -13573,6 +13589,8 @@ pub(super) fn lower_ir_to_x64_with_outline(
         edge_tramp_cache: HashMap::new(),
         wide_slow_tramps: Vec::new(),
         gc_alloc_stubs: Vec::new(),
+        bump_helpers: HashMap::new(),
+        outline_fixed_alloc: false,
         cur_gc_alloc_action: GcAllocBatchAction::Normal,
         global_nonnull: Vec::new(),
         known_nonnull: if ir.uses_gc {
@@ -13914,6 +13932,28 @@ pub(super) fn lower_ir_to_x64_with_outline(
             l.asm.block_labels.push((start, end));
         }
     }
+    let cold =
+        layout.is_store && ir.uses_gc && module.is_squid_cold(ir.func_index - module.imports.len());
+    let mut batches = Vec::new();
+    let outline_blocks = if layout.is_store
+        && ir.uses_gc
+        && !cold
+        && alloc.safepoints.len() >= MIN_NON_LOOP_FIXED_SITES
+    {
+        batches.resize_with(ir.blocks.len(), Vec::new);
+        for (i, &bid) in emission_order.iter().enumerate() {
+            if let Some(b) = budget
+                && i.is_multiple_of(64)
+            {
+                b.check_deadline()?;
+            }
+            batches[bid as usize] =
+                compute_gc_alloc_batches(&ir.blocks[bid as usize], bid, ir, module, alloc);
+        }
+        non_loop_alloc_blocks(ir, module, alloc, &batches)
+    } else {
+        Vec::new()
+    };
     for (oi, &bid) in emission_order.iter().enumerate() {
         if split == Some(oi) {
             let ep = *l.epilogue_ok.get_or_insert_with(|| l.asm.new_label());
@@ -13957,11 +13997,14 @@ pub(super) fn lower_ir_to_x64_with_outline(
             }
             l.asm.jcc(Cond::Ne, trap_int);
         }
-        let gc_alloc_batch = if ir.uses_gc {
+        let gc_alloc_batch = if let Some(batch) = batches.get_mut(bid as usize) {
+            std::mem::take(batch)
+        } else if ir.uses_gc {
             compute_gc_alloc_batches(bb, bid, ir, module, alloc)
         } else {
             Vec::new()
         };
+        l.outline_fixed_alloc = cold || outline_blocks.get(bid as usize) == Some(&true);
         l.cur_bb = bid;
         l.live_flags = None;
         l.spill_cache.clear();
@@ -14214,7 +14257,7 @@ pub(super) fn lower_ir_to_x64_with_outline(
 
     // ---- Cold out-of-line `HELPER_GC_COLLECT` slow-path stubs ----
     let gc_stubs = std::mem::take(&mut l.gc_alloc_stubs);
-    if !gc_stubs.is_empty() {
+    if !gc_stubs.is_empty() || !l.bump_helpers.is_empty() {
         let gc_off = l
             .layout
             .gc
@@ -14224,42 +14267,6 @@ pub(super) fn lower_ir_to_x64_with_outline(
         let trap_alloc = l.trap_alloc_lbl();
         let pushed_callee_mask = l.pushed_callee_mask();
         let caller_ret_off = l.frame_caller_ret_off();
-
-        #[derive(Clone, PartialEq, Eq, Hash)]
-        struct SharedGcKey {
-            spill_gc_regs: Vec<Gp>,
-            spill_ext_regs: Vec<Gp>,
-            gc_slots: Vec<i32>,
-            ext_slots: Vec<i32>,
-            live_callee_mask: u8,
-        }
-
-        let split_store_regs = |plan: &super::regalloc::SafepointPlan| -> SharedGcKey {
-            let mut spill_gc_regs = Vec::new();
-            let mut spill_ext_regs = Vec::new();
-            let mut live_callee_mask = 0u8;
-            for &g in &plan.gc_regs {
-                if let Some(bit) = Lower::callee_gp_bit(g) {
-                    live_callee_mask |= bit;
-                } else {
-                    spill_gc_regs.push(g);
-                }
-            }
-            for &g in &plan.ext_regs {
-                if let Some(bit) = Lower::callee_gp_bit(g) {
-                    live_callee_mask |= bit;
-                } else {
-                    spill_ext_regs.push(g);
-                }
-            }
-            SharedGcKey {
-                spill_gc_regs,
-                spill_ext_regs,
-                gc_slots: plan.gc_slots.clone(),
-                ext_slots: plan.ext_slots.clone(),
-                live_callee_mask,
-            }
-        };
 
         // Pre-count StoreCdylib stub keys so repeated root sets (>= 2 sites) share one cold helper
         // and one SafepointRecord instead of duplicating spill/reload/safepoint code per site.
@@ -14273,7 +14280,7 @@ pub(super) fn lower_ir_to_x64_with_outline(
                         l.ir.func_index, stub.bb, stub.inst
                     )
                 })?;
-                let key = split_store_regs(plan);
+                let key = store_gc_key(plan);
                 *store_key_counts.entry(key.clone()).or_insert(0) += 1;
                 store_stub_keys.push(Some(key));
             }
@@ -14535,10 +14542,43 @@ pub(super) fn lower_ir_to_x64_with_outline(
         }
 
         // Emit deduplicated per-function StoreCdylib cold GC helpers.
-        // Entry: `R10 = req_bytes`, `[rsp]` = return address in per-site stub (`rsp % 16 == 8`).
-        // Return on success: `R11 = store_ptr`, `R10 = store->gc_alloc_ptr`, all GP/XMM regs intact.
-        for (key, helper_lbl) in shared_helper_list {
+        // Entry: `R10 = req_bytes`, `[rsp]` = return address in the allocating function (`rsp % 16 == 8`).
+        // The slow-only variant returns the refreshed cursor. The bump variant
+        // commits the allocation and returns the old cursor in R10 and Xmm14.
+        let mut bump_helpers: Vec<_> = l.bump_helpers.drain().collect();
+        bump_helpers.sort_unstable_by_key(|(_, label)| label.0);
+        for ((key, helper_lbl), bump) in shared_helper_list
+            .into_iter()
+            .map(|h| (h, false))
+            .chain(bump_helpers.into_iter().map(|h| (h, true)))
+        {
             l.asm.bind(helper_lbl);
+            let cursor = Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR);
+            let commit = bump.then(|| l.asm.new_label());
+            if let Some(commit) = commit {
+                let miss = l.asm.new_label();
+                let overflow = l.asm.new_label();
+                l.asm
+                    .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+                l.asm.add_rm(true, SCRATCH_GP2, cursor);
+                l.asm.jcc(Cond::B, overflow);
+                l.asm.cmp_rm(
+                    true,
+                    SCRATCH_GP2,
+                    Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_LIMIT),
+                );
+                l.asm.jcc(Cond::A, miss);
+                l.asm.bind(commit);
+                l.asm.movsd_xm(SCRATCH_FP2, cursor);
+                l.asm.mov_mr(true, cursor, SCRATCH_GP2);
+                l.asm.movq_rx(SCRATCH_GP2, SCRATCH_FP2);
+                l.asm.ret();
+                l.asm.bind(overflow);
+                l.asm.add_ri(true, Gp::Rsp, 8);
+                l.asm.jmp(trap_alloc);
+                l.asm.bind(miss);
+                l.asm.sub_rm(true, SCRATCH_GP2, cursor);
+            }
             let n_regs = key.spill_gc_regs.len() + key.spill_ext_regs.len();
             // After caller's `call helper_lbl` (-8B), subtract `pad` so `(pad + 8) % 16 == 0`
             // (keeping `rsp % 16 == 0` at `call HELPER_GC_COLLECT`, with `pad >= 8`).
@@ -14586,13 +14626,15 @@ pub(super) fn lower_ir_to_x64_with_outline(
             l.asm.jcc(Cond::Ne, lbl_oom);
             l.asm
                 .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
-            l.asm.mov_rm(
-                true,
-                SCRATCH_GP2,
-                Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
-            );
             l.asm.add_ri(true, Gp::Rsp, pad);
-            l.asm.ret();
+            if let Some(commit) = commit {
+                // HELPER_GC_COLLECT preserves the request in R10.
+                l.asm.add_rm(true, SCRATCH_GP2, cursor);
+                l.asm.jmp(commit);
+            } else {
+                l.asm.mov_rm(true, SCRATCH_GP2, cursor);
+                l.asm.ret();
+            }
             l.asm.bind(lbl_oom);
             l.asm.add_ri(true, Gp::Rsp, frame_shift);
             l.asm.jmp(trap_alloc);
@@ -14763,9 +14805,8 @@ pub(crate) fn bounds_check_covered_by_subsequent_mem_op(
                 off_b,
                 ..
             } => {
-                let a_ok = mem_a == 0
-                    && addr_a == addr
-                    && u64::from(off_a).saturating_add(32) >= end_off;
+                let a_ok =
+                    mem_a == 0 && addr_a == addr && u64::from(off_a).saturating_add(32) >= end_off;
                 let b_ok = combine != ByteMaskCombine::None
                     && mem_b == 0
                     && addr_b == addr
@@ -15113,6 +15154,77 @@ fn fixed_gc_alloc_bytes(op: Op, module: &X64Module) -> Option<u32> {
         },
         _ => None,
     }
+}
+
+fn constant_array_bytes(len: Loc, elem_size: u32) -> Option<u32> {
+    let Loc::Remat(RematConst::I32(n)) = len else {
+        return None;
+    };
+    let bytes = (n as u32).checked_mul(elem_size)?.checked_add(15)? & !7;
+    (bytes <= 65536).then_some(bytes)
+}
+
+/// Count only unbatched fixed sites. SCC membership protects all loop body
+/// blocks, including latches and conditionals without a loop-header marker.
+fn non_loop_alloc_blocks(
+    ir: &IrFunc,
+    module: &X64Module,
+    alloc: &AllocResult,
+    batches: &[Vec<GcAllocBatchAction>],
+) -> Vec<bool> {
+    let mut counts = vec![0usize; ir.blocks.len()];
+    for sp in &alloc.safepoints {
+        let bb = sp.block_id as usize;
+        let i = sp.inst_idx as usize;
+        let Some(inst) = ir.blocks[bb].insts.get(i) else {
+            continue;
+        };
+        if batches[bb]
+            .get(i)
+            .is_some_and(|&a| a != GcAllocBatchAction::Normal)
+        {
+            continue;
+        }
+        let fixed = match inst.op {
+            Op::AnyConvertExtern(_) => true,
+            Op::ArrayNew { ty, len, .. }
+            | Op::ArrayNewDefault { ty, len }
+            | Op::ArrayNewData { ty, len, .. }
+            | Op::ArrayNewElem { ty, len, .. } => {
+                matches!(module.gc_type(ty).composite, GcCompositeInfo::Array { elem, .. }
+                    if constant_array_bytes(alloc.locs[len.0 as usize], elem.byte_size()).is_some())
+            }
+            op => fixed_gc_alloc_bytes(op, module).is_some(),
+        };
+        counts[bb] += usize::from(fixed);
+    }
+    if counts.iter().sum::<usize>() < MIN_NON_LOOP_FIXED_SITES {
+        return Vec::new();
+    }
+    let edges: Vec<_> = ir
+        .blocks
+        .iter()
+        .map(|bb| {
+            let mut succ = Vec::new();
+            bb.term
+                .for_each_succ(&ir.br_tables, |s| succ.push(s.0 as usize));
+            succ
+        })
+        .collect();
+    let Some((cyclic, _)) = super::opt::try_call_graph_sccs_from_edges(&edges) else {
+        return Vec::new();
+    };
+    if counts
+        .iter()
+        .zip(&cyclic)
+        .filter(|(_, c)| !**c)
+        .map(|(n, _)| n)
+        .sum::<usize>()
+        < MIN_NON_LOOP_FIXED_SITES
+    {
+        return Vec::new();
+    }
+    cyclic.into_iter().map(|c| !c).collect()
 }
 
 /// Precomputes bump-pointer allocation folding batches within one basic block: consecutive
