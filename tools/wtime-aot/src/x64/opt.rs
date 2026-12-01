@@ -5090,40 +5090,88 @@ pub fn devirtualize_hot_indirect_calls(
 // 3. Interprocedural Effect Analysis
 // ============================================================================
 
-/// A local direct call only needs to save its instance context if the callee
-/// can transfer to a foreign instance through a chain of tail calls.
+/// Computes Store interprocedural context-effect flags (`CTX_FLAG_*`) for all functions:
+/// - `CTX_FLAG_TAIL_SWITCH`: callee can finish in a different Store instance via tail calls
+///   (determines whether a direct local call must save/restore `R15`).
+/// - `CTX_FLAG_CLOBBERS_MEM_REGS`: callee can transitively execute any import or indirect call
+///   (non-tail or tail), overwriting `R13`/`R14` without saving/restoring them in memoryless modules
+///   (determines whether a memoryless function can safely borrow `R13`/`R14` across local calls).
 pub fn mark_context_switching_functions(
     irs: &mut [IrFunc],
     n_imports: usize,
     budget: &CompileBudget,
 ) -> Result<(), String> {
     let n_funcs = n_imports + irs.len();
-    let mut changes_context = vec![false; n_funcs];
-    changes_context[..n_imports].fill(true);
+    let mut flags = vec![0u8; n_funcs];
+    flags[..n_imports]
+        .fill(super::ir::CTX_FLAG_TAIL_SWITCH | super::ir::CTX_FLAG_CLOBBERS_MEM_REGS);
     let mut tail_callers = vec![Vec::new(); n_funcs];
-    let mut work: Vec<usize> = (0..n_imports).collect();
+    let mut all_callers = vec![Vec::new(); n_funcs];
+    let mut tail_work: Vec<usize> = (0..n_imports).collect();
+    let mut mem_work: Vec<usize> = (0..n_imports).collect();
     for ir in irs.iter() {
         budget.check_deadline()?;
+        let fi = ir.func_index;
         for bb in &ir.blocks {
+            for inst in &bb.insts {
+                match inst.op {
+                    Op::Call { func, .. } => {
+                        all_callers[func as usize].push(fi);
+                    }
+                    Op::CallIndirect { .. }
+                        if (flags[fi] & super::ir::CTX_FLAG_CLOBBERS_MEM_REGS) == 0 =>
+                    {
+                        flags[fi] |= super::ir::CTX_FLAG_CLOBBERS_MEM_REGS;
+                        mem_work.push(fi);
+                    }
+                    _ => {}
+                }
+            }
             match bb.term {
-                Term::ReturnCall { func, .. } => tail_callers[func as usize].push(ir.func_index),
-                Term::ReturnCallIndirect { .. } if !changes_context[ir.func_index] => {
-                    changes_context[ir.func_index] = true;
-                    work.push(ir.func_index);
+                Term::ReturnCall { func, .. } => {
+                    tail_callers[func as usize].push(fi);
+                    all_callers[func as usize].push(fi);
+                }
+                Term::CallCatch { func, .. } => {
+                    all_callers[func as usize].push(fi);
+                }
+                Term::ReturnCallIndirect { .. } => {
+                    if (flags[fi] & super::ir::CTX_FLAG_TAIL_SWITCH) == 0 {
+                        flags[fi] |= super::ir::CTX_FLAG_TAIL_SWITCH;
+                        tail_work.push(fi);
+                    }
+                    if (flags[fi] & super::ir::CTX_FLAG_CLOBBERS_MEM_REGS) == 0 {
+                        flags[fi] |= super::ir::CTX_FLAG_CLOBBERS_MEM_REGS;
+                        mem_work.push(fi);
+                    }
+                }
+                Term::CallIndirectCatch { .. }
+                    if (flags[fi] & super::ir::CTX_FLAG_CLOBBERS_MEM_REGS) == 0 =>
+                {
+                    flags[fi] |= super::ir::CTX_FLAG_CLOBBERS_MEM_REGS;
+                    mem_work.push(fi);
                 }
                 _ => {}
             }
         }
     }
-    while let Some(f) = work.pop() {
+    while let Some(f) = tail_work.pop() {
         for &caller in &tail_callers[f] {
-            if !changes_context[caller] {
-                changes_context[caller] = true;
-                work.push(caller);
+            if (flags[caller] & super::ir::CTX_FLAG_TAIL_SWITCH) == 0 {
+                flags[caller] |= super::ir::CTX_FLAG_TAIL_SWITCH;
+                tail_work.push(caller);
             }
         }
     }
-    let effects: std::sync::Arc<[bool]> = changes_context.into();
+    while let Some(f) = mem_work.pop() {
+        for &caller in &all_callers[f] {
+            if (flags[caller] & super::ir::CTX_FLAG_CLOBBERS_MEM_REGS) == 0 {
+                flags[caller] |= super::ir::CTX_FLAG_CLOBBERS_MEM_REGS;
+                mem_work.push(caller);
+            }
+        }
+    }
+    let effects: std::sync::Arc<[u8]> = flags.into();
     for ir in irs {
         ir.context_switching_funcs = Some(effects.clone());
     }

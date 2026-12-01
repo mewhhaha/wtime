@@ -11593,3 +11593,91 @@ fn x64_edge_opt_br_table_inline_array_sra_alloc_fold_and_stub_dedup() {
     .expect("StoreCdylib compile with edge opts must succeed");
     assert!(!so.is_empty());
 }
+
+#[test]
+fn x64_store_memoryless_transitive_import_call_preserves_r13_r14() {
+    use super::module::{X64Target, admit_x64_module_for_target};
+    use super::regalloc::AllocConfig;
+    // Memoryless StoreCdylib module:
+    // - import func 0: (i32) -> i32
+    // - def 0 (func 1, $mid_import): calls import 0 non-tail (clobbers R13/R14 without restoring)
+    // - def 1 (func 2, $outer_calls_mid): calls local func 1 (`callee_may_switch_context == false`,
+    //   `callee_may_clobber_mem_regs == true`, so MUST NOT unlock R13/R14)
+    // - def 2 (func 3, $pure_leaf): local leaf
+    // - def 3 (func 4, $pure_caller): calls local func 3 (MUST still unlock R13 & R14)
+    let ty_body = vec![
+        2u8, // 2 types
+        0x60, 1, 0x7f, 1, 0x7f, // type 0: (i32) -> i32
+        0x60, 2, 0x7f, 0x7f, 1, 0x7f, // type 1: (i32, i32) -> i32
+    ];
+    // import "env" "imp" (func (type 0))
+    let imp_body = vec![1u8, 3, b'e', b'n', b'v', 3, b'i', b'm', b'p', 0x00, 0];
+    let f_mid = [0x20, 0, 0x10, 0, 0x41, 1, 0x6a]; // local.get 0; call 0; i32.const 1; i32.add
+    let f_outer = [0x20, 0, 0x10, 1, 0x20, 1, 0x6a]; // local.get 0; call 1; local.get 1; i32.add
+    let f_leaf = [0x20, 0, 0x41, 7, 0x6a]; // local.get 0; i32.const 7; i32.add
+    let f_pure = [0x20, 0, 0x10, 3, 0x20, 1, 0x6a]; // local.get 0; call 3; local.get 1; i32.add
+    let mut code = vec![4u8];
+    code.extend_from_slice(&enc_body(&[], &f_mid));
+    code.extend_from_slice(&enc_body(&[], &f_outer));
+    code.extend_from_slice(&enc_body(&[], &f_leaf));
+    code.extend_from_slice(&enc_body(&[], &f_pure));
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        section(2, &imp_body),
+        func_sec(&[0, 1, 0, 1]),
+        export_sec(&[("outer", 0, 2), ("pure", 0, 4)]),
+        section(10, &code),
+    ]);
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let dec = val.decoded();
+    let module = admit_x64_module_for_target(dec, X64Target::StoreCdylib, None).unwrap();
+    assert!(module.memory.is_none());
+    let mut irs: Vec<IrFunc> = (0..dec.code.len())
+        .map(|bi| lower_wasm_to_ir(dec, &module, module.imports.len() + bi).unwrap())
+        .collect();
+    super::opt::mark_context_switching_functions(
+        &mut irs,
+        module.imports.len(),
+        &CompileBudget::new(None),
+    )
+    .unwrap();
+
+    let mid_idx = module.imports.len() as u32;
+    let pure_leaf_idx = (module.imports.len() + 2) as u32;
+    let outer_ir = &irs[1];
+    let pure_caller_ir = &irs[3];
+    assert!(
+        !outer_ir.callee_may_switch_context(mid_idx),
+        "non-tail import caller should not force R15 save in caller"
+    );
+    assert!(
+        outer_ir.callee_may_clobber_mem_regs(mid_idx),
+        "non-tail import caller MUST be marked as clobbering R13/R14"
+    );
+    assert!(
+        !pure_caller_ir.callee_may_clobber_mem_regs(pure_leaf_idx),
+        "pure local callee must not clobber R13/R14"
+    );
+
+    let base_cfg = AllocConfig {
+        allow_r12: true,
+        allow_r13: false,
+        allow_r14: true,
+        has_bmi2: false,
+        allow_xmm16_31: false,
+        is_store: true,
+        n_imports: module.imports.len(),
+        coalesce_joins: false,
+    };
+    let outer_cfg = base_cfg.for_function(outer_ir);
+    assert!(
+        !outer_cfg.allow_r13 && !outer_cfg.allow_r14,
+        "transitive import caller must not borrow R13 or R14"
+    );
+    let pure_cfg = base_cfg.for_function(pure_caller_ir);
+    assert!(
+        pure_cfg.allow_r13 && pure_cfg.allow_r14,
+        "pure local caller in memoryless Store module should still borrow R13 and R14"
+    );
+}

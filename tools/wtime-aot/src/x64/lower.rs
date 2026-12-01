@@ -3358,6 +3358,7 @@ impl<'a> Lower<'a> {
         direct_func: Option<u32>,
         next_bb: Option<u32>,
     ) -> Result<(), String> {
+        self.clear_known_young();
         if let Some((ci_id, idx_val)) = ci_idx {
             let ci = self.layout.ci_tables[ci_id as usize];
             let is64 = ci.is_call_ref || ci.table_is64;

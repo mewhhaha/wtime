@@ -3372,3 +3372,113 @@ fn single_local_gc_alloc_loop_and_spilled_folded_batch_survive_minor_gc() {
     }
     assert_eq!(got_hash, expected_hash);
 }
+
+#[test]
+fn store_memoryless_transitive_cross_module_call_preserves_r13_r14_gc_and_scalars() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .gc_heap_initial_size(64 * 1024);
+    let engine = Engine::new(&cfg).expect("engine");
+
+    // Memoryful helper module: its memory base/len are non-zero so `emit_store_import_trampoline`
+    // loads non-zero values into `R14`/`R13`, then invokes host GC while outer memoryless frames
+    // hold live GC structs and scalars across a transitive local call.
+    let mem_wat = r#"(module
+        (type $gc_marker (struct (field i32)))
+        (import "env" "host_gc" (func $host_gc (param i32) (result i32)))
+        (memory (export "mem") 2)
+        (func (export "touch_and_gc") (param $x i32) (result i32)
+            (i32.store (i32.const 0) (local.get $x))
+            (i32.add (call $host_gc (local.get $x)) (i32.load (i32.const 0))))
+    )"#;
+
+    // Memoryless GC module: `$outer` calls local `$mid` (prevented from inlining via recursive
+    // guard), and `$mid` performs a non-tail call to imported `$touch_and_gc`.
+    // `$outer` keeps 5 distinct GC structs + 5 distinct i64 values live across `call $mid`
+    // so register pressure would allocate `R13`/`R14` if `for_function` missed transitive
+    // non-tail import calls!
+    let nomem_wat = r#"(module
+        (type $box (struct (field (mut i32)) (field (mut (ref null $box)))))
+        (import "env" "touch_and_gc" (func $touch_and_gc (param i32) (result i32)))
+        (global $sink (mut (ref null $box)) (ref.null $box))
+
+        (func $mid (param $depth i32) (result i32)
+            (if (result i32) (i32.gt_s (local.get $depth) (i32.const 0))
+                (then
+                    (i32.add
+                        (call $mid (i32.sub (local.get $depth) (i32.const 1)))
+                        (i32.const 1)))
+                (else
+                    (i32.add
+                        (call $touch_and_gc (i32.const 40))
+                        (i32.const 2)))))
+
+        (func (export "run") (param $seed i32) (result i64)
+            (local $s1 (ref $box))
+            (local $s2 (ref $box))
+            (local $s3 (ref $box))
+            (local $s4 (ref $box))
+            (local $s5 (ref $box))
+            (local $k1 i64)
+            (local $k2 i64)
+            (local $k3 i64)
+            (local $k4 i64)
+            (local $k5 i64)
+            (local $r i32)
+            (local.set $s1 (struct.new $box (i32.add (local.get $seed) (i32.const 1)) (ref.null $box)))
+            (local.set $s2 (struct.new $box (i32.add (local.get $seed) (i32.const 2)) (local.get $s1)))
+            (local.set $s3 (struct.new $box (i32.add (local.get $seed) (i32.const 3)) (local.get $s2)))
+            (local.set $s4 (struct.new $box (i32.add (local.get $seed) (i32.const 4)) (local.get $s3)))
+            (local.set $s5 (struct.new $box (i32.add (local.get $seed) (i32.const 5)) (local.get $s4)))
+            (local.set $k1 (i64.add (i64.extend_i32_s (local.get $seed)) (i64.const 1000)))
+            (local.set $k2 (i64.add (i64.extend_i32_s (local.get $seed)) (i64.const 2000)))
+            (local.set $k3 (i64.add (i64.extend_i32_s (local.get $seed)) (i64.const 3000)))
+            (local.set $k4 (i64.add (i64.extend_i32_s (local.get $seed)) (i64.const 4000)))
+            (local.set $k5 (i64.add (i64.extend_i32_s (local.get $seed)) (i64.const 5000)))
+            (local.set $r (call $mid (i32.const 2)))
+            ;; Store relocated `$s5` into a global and capture a snapshot later to mirror dd_bootstrap!
+            (global.set $sink (local.get $s5))
+            (i64.add
+                (i64.extend_i32_s
+                    (i32.add
+                        (local.get $r)
+                        (i32.add
+                            (i32.add (struct.get $box 0 (local.get $s1)) (struct.get $box 0 (local.get $s2)))
+                            (i32.add
+                                (struct.get $box 0 (local.get $s3))
+                                (i32.add (struct.get $box 0 (local.get $s4)) (struct.get $box 0 (local.get $s5)))))))
+                (i64.add
+                    (i64.add (local.get $k1) (local.get $k2))
+                    (i64.add (local.get $k3) (i64.add (local.get $k4) (local.get $k5))))))
+    )"#;
+
+    let mem_mod = Module::new(&engine, parse_wat(mem_wat)).expect("compile mem_mod");
+    let nomem_mod = Module::new(&engine, parse_wat(nomem_wat)).expect("compile nomem_mod");
+    let mut store = Store::new(&engine, ());
+    let host_gc =
+        wtime_aot_host::Func::wrap(&mut store, |mut caller: Caller<'_, ()>, x: i32| -> i32 {
+            use wtime_aot_host::AsContextMut as _;
+            caller.as_context_mut().gc(None).unwrap();
+            x + 5
+        });
+    let mem_inst = Instance::new(&mut store, &mem_mod, &[host_gc.into()]).expect("mem_inst");
+    let touch_and_gc = mem_inst
+        .get_export(&mut store, "touch_and_gc")
+        .expect("touch_and_gc");
+    let nomem_inst = Instance::new(&mut store, &nomem_mod, &[touch_and_gc]).expect("nomem_inst");
+    let run = nomem_inst
+        .get_typed_func::<i32, i64>(&mut store, "run")
+        .unwrap();
+
+    let got = run.call(&mut store, 10).unwrap();
+    // touch_and_gc(40) = (40 + 5) + 40 = 85; mid(2) = 85 + 2 + 1 + 1 = 89
+    // s1..s5 = 11+12+13+14+15 = 65; k1..k5 = 1010+2010+3010+4010+5010 = 15050
+    assert_eq!(got, 89 + 65 + 15050);
+
+    // Follow-up full Major GC (like `capture_snapshot`) must cleanly trace the relocated chain in `$sink`.
+    let snap = store
+        .capture_snapshot::<wtime_aot_host::OwnedRooted<EqRef>>(&[])
+        .expect("capture_snapshot after transitive cross-module GC");
+    assert!(snap.heap_bytes_len() > 0);
+}

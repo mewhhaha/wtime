@@ -90,16 +90,16 @@ pub struct AllocConfig {
 
 impl AllocConfig {
     /// Calls can switch memory contexts, including when the caller has no memory.
-    /// In `StoreCdylib`, memoryless functions that never call imports, indirect callees,
-    /// or context-switching local callees can safely borrow both `R13` and `R14` as
-    /// callee-saved GP registers across internal calls.
+    /// In `StoreCdylib`, memoryless functions whose transitive call graph never executes
+    /// an import or indirect/ref call can safely borrow both `R13` and `R14` as callee-saved
+    /// GP registers across internal calls.
     pub fn for_function(mut self, ir: &IrFunc) -> Self {
         if self.allow_r14 {
             if self.is_store {
-                let may_switch_mem_ctx = ir.blocks.iter().any(|bb| {
+                let may_clobber_mem_regs = ir.blocks.iter().any(|bb| {
                     let term_switches = match bb.term {
                         Term::ReturnCall { func, .. } | Term::CallCatch { func, .. } => {
-                            (func as usize) < self.n_imports || ir.callee_may_switch_context(func)
+                            (func as usize) < self.n_imports || ir.callee_may_clobber_mem_regs(func)
                         }
                         Term::ReturnCallIndirect { .. } | Term::CallIndirectCatch { .. } => true,
                         _ => false,
@@ -108,14 +108,15 @@ impl AllocConfig {
                         || bb.insts.iter().any(|inst| match inst.op {
                             Op::Call { func, .. } => {
                                 (func as usize) < self.n_imports
-                                    || ir.callee_may_switch_context(func)
+                                    || ir.callee_may_clobber_mem_regs(func)
                             }
                             Op::CallIndirect { .. } => true,
                             _ => false,
                         })
                 });
-                if may_switch_mem_ctx {
+                if may_clobber_mem_regs {
                     self.allow_r14 = false;
+                    self.allow_r13 = false;
                 } else {
                     self.allow_r13 = true;
                 }

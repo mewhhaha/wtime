@@ -2202,8 +2202,11 @@ pub struct IrFunc {
     pub func_index: usize,
     pub memory64: bool,
     pub uses_gc: bool,
-    /// Which direct callees can finish in a different Store instance after a tail call.
-    pub context_switching_funcs: Option<std::sync::Arc<[bool]>>,
+    /// Per-function Store interprocedural context-effect bitmask (`CTX_FLAG_*`):
+    /// - bit 0 (`CTX_FLAG_TAIL_SWITCH`): callee can finish in a different Store instance via tail calls.
+    /// - bit 1 (`CTX_FLAG_CLOBBERS_MEM_REGS`): callee can transitively execute a cross-module or
+    ///   indirect call, clobbering `R13`/`R14` in memoryless modules.
+    pub context_switching_funcs: Option<std::sync::Arc<[u8]>>,
     pub params: Vec<Val>,
     pub result_tys: Vec<Ty>,
     pub val_tys: Vec<Ty>,
@@ -2225,12 +2228,26 @@ pub struct IrFunc {
     pub early_pruned: u8,
 }
 
+/// Store interprocedural flag: direct callee can finish in a different Store instance via tail calls.
+pub const CTX_FLAG_TAIL_SWITCH: u8 = 1 << 0;
+/// Store interprocedural flag: direct callee can transitively run a cross-module or indirect call,
+/// overwriting `R13`/`R14` (`mem0_len`/`mem0_base`) without saving/restoring them in memoryless modules.
+pub const CTX_FLAG_CLOBBERS_MEM_REGS: u8 = 1 << 1;
+
 impl IrFunc {
     pub fn callee_may_switch_context(&self, f: u32) -> bool {
         self.context_switching_funcs
             .as_deref()
             .and_then(|known| known.get(f as usize))
-            .copied()
+            .map(|&flags| (flags & CTX_FLAG_TAIL_SWITCH) != 0)
+            .unwrap_or(true)
+    }
+
+    pub fn callee_may_clobber_mem_regs(&self, f: u32) -> bool {
+        self.context_switching_funcs
+            .as_deref()
+            .and_then(|known| known.get(f as usize))
+            .map(|&flags| (flags & CTX_FLAG_CLOBBERS_MEM_REGS) != 0)
             .unwrap_or(true)
     }
 
