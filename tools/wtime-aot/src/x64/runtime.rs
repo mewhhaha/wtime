@@ -31,6 +31,7 @@ const SYS_MPROTECT: u32 = 10;
 const SYS_MUNMAP: u32 = 11;
 const SYS_RT_SIGACTION: u32 = 13;
 const SYS_RT_SIGRETURN: u32 = 15;
+const SYS_MADVISE: u32 = 28;
 const SYS_GETPID: u32 = 39;
 const SYS_GETTID: u32 = 186;
 const SYS_TGKILL: u32 = 234;
@@ -45,6 +46,7 @@ const PROT_NONE: u32 = 0;
 const PROT_RW: u32 = 3; // PROT_READ | PROT_WRITE
 const MAP_PRIVATE_ANON: u32 = 0x22;
 const MAP_PRIVATE_ANON_NORESERVE: u32 = 0x4022;
+const MADV_NOHUGEPAGE: u32 = 15;
 
 /// Canonical trap messages for codes `1..=22` (matching `cgen.rs` verbatim + x64 code `22`).
 pub const TRAP_MESSAGES: [&str; 22] = [
@@ -1870,6 +1872,13 @@ fn emit_export_new(
     emit_mprotect_syscall(&mut a, hooks, MprotectSiteMarker::guest_stack());
     a.cmp_ri(true, Gp::Rax, -4095);
     a.jcc(Cond::Ae, lbl_fail_alloc_cleanup);
+
+    // Linux may fault in 2 MiB on the first write to this mostly unused stack.
+    // The syscall preserves the usable stack range in RDI and RSI. Treat the
+    // advice as best effort for kernels or sandboxes that reject it.
+    a.mov_ri32(Gp::Rdx, MADV_NOHUGEPAGE);
+    a.mov_ri32(Gp::Rax, SYS_MADVISE);
+    a.syscall();
 
     a.lea(
         true,
