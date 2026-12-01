@@ -615,6 +615,8 @@ struct Lower<'a> {
     wide_slow_tramps: Vec<(Label, Label, u32, ValRange)>,
     /// Cold out-of-line `HELPER_GC_COLLECT` slow-path stubs for inline GC bump allocation.
     gc_alloc_stubs: Vec<ColdGcAllocStub>,
+    /// Precomputed bump-pointer folding action for the current fixed GC allocation instruction.
+    cur_gc_alloc_action: GcAllocBatchAction,
     /// Globally non-null SSA `Val`s (from Wasm non-nullable ref types & non-null defs).
     global_nonnull: Vec<bool>,
     /// Flow-sensitive non-null tracking for GC ref `Val`s in the current basic block.
@@ -705,6 +707,18 @@ impl SpillRegCache {
         }
         None
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GcAllocBatchAction {
+    /// Standard individual bump-pointer check + cold GC stub.
+    Normal,
+    /// First allocation in a folded batch: reserve `total_bytes` in one check/stub,
+    /// advancing `gc_alloc_ptr` only by this object's own size.
+    ReserveAndAlloc(u32),
+    /// Subsequent allocation in a folded batch: capacity was already guaranteed by
+    /// the leading `ReserveAndAlloc`, so bump `gc_alloc_ptr` without checking or calling GC.
+    PreReserved,
 }
 
 #[derive(Clone, Copy)]
@@ -2328,19 +2342,64 @@ impl<'a> Lower<'a> {
     /// with a cold out-of-line preserve-all `HELPER_GC_COLLECT` safepoint.
     /// Returns the new object pointer in `SCRATCH_GP2 (R10)` while preserving all allocatable GP/XMM regs.
     fn emit_gc_alloc_fixed(&mut self, size_bytes: u32) -> Result<(), String> {
-        self.clear_known_young();
+        let action = std::mem::replace(&mut self.cur_gc_alloc_action, GcAllocBatchAction::Normal);
         let gc_off = self
             .layout
             .gc
             .as_ref()
             .ok_or("x64: GC alloc without GcCtxLayout")?
             .gc_state_off;
+        if action == GcAllocBatchAction::PreReserved {
+            // Guaranteed sufficient contiguous nursery space from the leading folded check;
+            // no GC can trigger here, so `known_young` remains valid!
+            if self.layout.is_store {
+                let sz_i32 = i32::try_from(size_bytes)
+                    .map_err(|_| "x64: StoreCdylib fixed GC alloc size exceeds i32")?;
+                self.asm
+                    .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+                self.asm.mov_rm(
+                    true,
+                    SCRATCH_GP2,
+                    Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
+                );
+                self.asm.add_ri(true, SCRATCH_GP2, sz_i32);
+                self.asm.mov_mr(
+                    true,
+                    Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
+                    SCRATCH_GP2,
+                );
+                self.asm.sub_ri(true, SCRATCH_GP2, sz_i32);
+            } else {
+                let sz_i32 = i32::try_from(size_bytes)
+                    .map_err(|_| "x64: folded GC alloc size exceeds i32")?;
+                self.asm.mov_rm(
+                    true,
+                    SCRATCH_GP2,
+                    Mem::base_disp(Gp::R15, gc_off + gc_rt::GC_OFF_ALLOC_PTR),
+                );
+                self.asm
+                    .lea(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP2, sz_i32));
+                self.asm.mov_mr(
+                    true,
+                    Mem::base_disp(Gp::R15, gc_off + gc_rt::GC_OFF_ALLOC_PTR),
+                    SCRATCH_GP1,
+                );
+            }
+            return Ok(());
+        }
+        let reserve_bytes = match action {
+            GcAllocBatchAction::ReserveAndAlloc(total) if total > size_bytes => total,
+            _ => size_bytes,
+        };
+        self.clear_known_young();
         let slow_lbl = self.asm.new_label();
         let ret_lbl = self.asm.new_label();
         let _ = self.trap_alloc_lbl();
         if self.layout.is_store {
             let sz_i32 = i32::try_from(size_bytes)
                 .map_err(|_| "x64: StoreCdylib fixed GC alloc size exceeds i32")?;
+            let res_i32 = i32::try_from(reserve_bytes)
+                .map_err(|_| "x64: StoreCdylib folded GC alloc size exceeds i32")?;
             self.asm
                 .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
             self.asm.mov_rm(
@@ -2348,7 +2407,7 @@ impl<'a> Lower<'a> {
                 SCRATCH_GP2,
                 Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
             );
-            self.asm.add_ri(true, SCRATCH_GP2, sz_i32);
+            self.asm.add_ri(true, SCRATCH_GP2, res_i32);
             self.asm.cmp_rm(
                 true,
                 SCRATCH_GP2,
@@ -2356,6 +2415,9 @@ impl<'a> Lower<'a> {
             );
             self.asm.jcc(Cond::A, slow_lbl);
             self.asm.bind(ret_lbl);
+            if res_i32 != sz_i32 {
+                self.asm.sub_ri(true, SCRATCH_GP2, res_i32 - sz_i32);
+            }
             self.asm.mov_mr(
                 true,
                 Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
@@ -2367,7 +2429,7 @@ impl<'a> Lower<'a> {
                 ret_lbl,
                 bb: self.cur_bb,
                 inst: self.cur_inst,
-                kind: ColdGcAllocKind::FixedStore(sz_i32),
+                kind: ColdGcAllocKind::FixedStore(res_i32),
             });
             return Ok(());
         }
@@ -2376,11 +2438,11 @@ impl<'a> Lower<'a> {
             SCRATCH_GP2,
             Mem::base_disp(Gp::R15, gc_off + gc_rt::GC_OFF_ALLOC_PTR),
         );
-        if let Ok(sz_i32) = i32::try_from(size_bytes) {
+        if let Ok(res_i32) = i32::try_from(reserve_bytes) {
             self.asm
-                .lea(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP2, sz_i32));
+                .lea(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP2, res_i32));
         } else {
-            self.asm.mov_ri64(SCRATCH_GP1, u64::from(size_bytes));
+            self.asm.mov_ri64(SCRATCH_GP1, u64::from(reserve_bytes));
             self.asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
         }
         self.asm.cmp_rm(
@@ -2390,6 +2452,12 @@ impl<'a> Lower<'a> {
         );
         self.asm.jcc(Cond::A, slow_lbl);
         self.asm.bind(ret_lbl);
+        if reserve_bytes != size_bytes {
+            let sz_i32 =
+                i32::try_from(size_bytes).map_err(|_| "x64: folded GC alloc size exceeds i32")?;
+            self.asm
+                .lea(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP2, sz_i32));
+        }
         self.asm.mov_mr(
             true,
             Mem::base_disp(Gp::R15, gc_off + gc_rt::GC_OFF_ALLOC_PTR),
@@ -2400,7 +2468,7 @@ impl<'a> Lower<'a> {
             ret_lbl,
             bb: self.cur_bb,
             inst: self.cur_inst,
-            kind: ColdGcAllocKind::FixedStandalone(size_bytes),
+            kind: ColdGcAllocKind::FixedStandalone(reserve_bytes),
         });
         Ok(())
     }
@@ -13304,6 +13372,7 @@ pub fn lower_ir_to_x64_with_budget(
         edge_tramp_cache: HashMap::new(),
         wide_slow_tramps: Vec::new(),
         gc_alloc_stubs: Vec::new(),
+        cur_gc_alloc_action: GcAllocBatchAction::Normal,
         global_nonnull: Vec::new(),
         known_nonnull: if ir.uses_gc {
             vec![false; ir.val_tys.len()]
@@ -13358,12 +13427,14 @@ pub fn lower_ir_to_x64_with_budget(
         let push_bytes =
             i32::try_from(alloc.used_callee_gp.len() * 8).map_err(|_| "callee save overflow")?;
         let max_cold_gc_spill: i32 = if ir.uses_gc {
-            alloc
+            let base = alloc
                 .safepoints
                 .iter()
                 .map(|sp| (((sp.gc_regs.len() + sp.ext_regs.len()) * 8) + 15) & !15)
                 .max()
-                .unwrap_or(0) as i32
+                .unwrap_or(0) as i32;
+            // Account for optional shared cold GC helper return address + 16B stack alignment pad.
+            if layout.is_store { base + 16 } else { base }
         } else {
             0
         };
@@ -13559,6 +13630,23 @@ pub fn lower_ir_to_x64_with_budget(
         Vec::new()
     };
 
+    let hoisted_int_reg = pick_hoisted_interrupt_ptr_reg(
+        ir,
+        layout,
+        alloc,
+        l.entry_call_args.as_ref().map(|(_, r)| r),
+    );
+    if let Some(reg) = hoisted_int_reg {
+        l.asm.mov_rm(
+            true,
+            reg,
+            Mem::base_disp(Gp::R15, super::OFF_STORE_INTERRUPT_WORD),
+        );
+        if let Some((ref mut code_len, _)) = l.entry_call_args {
+            *code_len = l.asm.code.len();
+        }
+    }
+
     // ---- Basic Blocks ----
     for (oi, &bid) in alloc.block_order.iter().enumerate() {
         if let Some(b) = budget
@@ -13571,16 +13659,25 @@ pub fn lower_ir_to_x64_with_budget(
             l.asm.mark_align16(l.bb_labels[bid as usize]);
         }
         l.asm.bind(l.bb_labels[bid as usize]);
-        if layout.is_store && bb.is_loop_header {
+        if layout.is_store && bb.is_loop_header && !is_small_bounded_leaf_loop(ir, bid) {
             let trap_int = l.trap_interrupt_lbl();
-            l.asm.mov_rm(
-                true,
-                SCRATCH_GP1,
-                Mem::base_disp(Gp::R15, super::OFF_STORE_INTERRUPT_WORD),
-            );
-            l.asm.cmp_mi8(false, Mem::base(SCRATCH_GP1), 0);
+            if let Some(reg) = hoisted_int_reg {
+                l.asm.cmp_mi8(false, Mem::base(reg), 0);
+            } else {
+                l.asm.mov_rm(
+                    true,
+                    SCRATCH_GP1,
+                    Mem::base_disp(Gp::R15, super::OFF_STORE_INTERRUPT_WORD),
+                );
+                l.asm.cmp_mi8(false, Mem::base(SCRATCH_GP1), 0);
+            }
             l.asm.jcc(Cond::Ne, trap_int);
         }
+        let gc_alloc_batch = if ir.uses_gc {
+            compute_gc_alloc_batches(bb, module)
+        } else {
+            Vec::new()
+        };
         l.cur_bb = bid;
         l.live_flags = None;
         l.spill_cache.clear();
@@ -13716,7 +13813,12 @@ pub fn lower_ir_to_x64_with_budget(
             l.spill_cache.populate_scratch = [keep_sgp1, keep_sgp2];
             l.spill_cache.committed_scratch = None;
             l.cur_inst = ii as u32;
+            l.cur_gc_alloc_action = gc_alloc_batch
+                .get(ii)
+                .copied()
+                .unwrap_or(GcAllocBatchAction::Normal);
             l.emit_inst(inst.res, inst.op, bc_guard_covered)?;
+            l.cur_gc_alloc_action = GcAllocBatchAction::Normal;
             if !keep_sgp1 && l.spill_cache.committed_scratch != Some(0) {
                 l.spill_cache.scratch[0] = None;
             }
@@ -13816,6 +13918,76 @@ pub fn lower_ir_to_x64_with_budget(
             .ok_or("x64: cold GC alloc stub without GcCtxLayout")?
             .gc_state_off;
         let trap_alloc = l.trap_alloc_lbl();
+        let pushed_callee_mask = l.pushed_callee_mask();
+        let caller_ret_off = l.frame_caller_ret_off();
+
+        #[derive(Clone, PartialEq, Eq, Hash)]
+        struct SharedGcKey {
+            spill_gc_regs: Vec<Gp>,
+            spill_ext_regs: Vec<Gp>,
+            gc_slots: Vec<i32>,
+            ext_slots: Vec<i32>,
+            live_callee_mask: u8,
+        }
+
+        let split_store_regs = |plan: &super::regalloc::SafepointPlan| -> SharedGcKey {
+            let mut spill_gc_regs = Vec::new();
+            let mut spill_ext_regs = Vec::new();
+            let mut live_callee_mask = 0u8;
+            for &g in &plan.gc_regs {
+                if let Some(bit) = Lower::callee_gp_bit(g) {
+                    live_callee_mask |= bit;
+                } else {
+                    spill_gc_regs.push(g);
+                }
+            }
+            for &g in &plan.ext_regs {
+                if let Some(bit) = Lower::callee_gp_bit(g) {
+                    live_callee_mask |= bit;
+                } else {
+                    spill_ext_regs.push(g);
+                }
+            }
+            SharedGcKey {
+                spill_gc_regs,
+                spill_ext_regs,
+                gc_slots: plan.gc_slots.clone(),
+                ext_slots: plan.ext_slots.clone(),
+                live_callee_mask,
+            }
+        };
+
+        // Pre-count StoreCdylib stub keys so repeated root sets (>= 2 sites) share one cold helper
+        // and one SafepointRecord instead of duplicating spill/reload/safepoint code per site.
+        let mut store_key_counts: HashMap<SharedGcKey, usize> = HashMap::new();
+        let mut store_stub_keys: Vec<Option<SharedGcKey>> = Vec::with_capacity(gc_stubs.len());
+        if l.layout.is_store {
+            for stub in &gc_stubs {
+                let plan = l.alloc.safepoint_for(stub.bb, stub.inst).ok_or_else(|| {
+                    format!(
+                        "x64: missing SafepointPlan for cold GC stub fn {} bb{} inst {}",
+                        l.ir.func_index, stub.bb, stub.inst
+                    )
+                })?;
+                let key = split_store_regs(plan);
+                *store_key_counts.entry(key.clone()).or_insert(0) += 1;
+                store_stub_keys.push(Some(key));
+            }
+        }
+        let mut shared_helpers: HashMap<SharedGcKey, Label> = HashMap::new();
+        let mut shared_helper_list: Vec<(SharedGcKey, Label)> = Vec::new();
+        if l.layout.is_store {
+            for key in store_stub_keys.iter().flatten() {
+                if store_key_counts.get(key).copied().unwrap_or(0) >= 2
+                    && !shared_helpers.contains_key(key)
+                {
+                    let lbl = l.asm.new_label();
+                    shared_helpers.insert(key.clone(), lbl);
+                    shared_helper_list.push((key.clone(), lbl));
+                }
+            }
+        }
+
         for (si, stub) in gc_stubs.into_iter().enumerate() {
             if let Some(b) = budget
                 && (si & 63) == 0
@@ -13825,7 +13997,140 @@ pub fn lower_ir_to_x64_with_budget(
             l.asm.bind(stub.slow_lbl);
             l.cur_bb = stub.bb;
             l.cur_inst = stub.inst;
-            let caller_ret_off = l.frame_caller_ret_off();
+
+            if l.layout.is_store {
+                let key = store_stub_keys[si].as_ref().unwrap();
+                if let Some(&helper_lbl) = shared_helpers.get(key) {
+                    match stub.kind {
+                        ColdGcAllocKind::FixedStore(sz_i32) => {
+                            if sz_i32 >= 0 {
+                                l.asm.mov_ri32(SCRATCH_GP2, sz_i32 as u32);
+                            } else {
+                                l.asm.mov_ri64(SCRATCH_GP2, sz_i32 as u64);
+                            }
+                            l.asm.call_label(helper_lbl);
+                            l.asm.add_ri(true, SCRATCH_GP2, sz_i32);
+                            l.asm.jmp(stub.ret_lbl);
+                        }
+                        ColdGcAllocKind::DynStore => {
+                            l.asm.mov_rm(
+                                true,
+                                SCRATCH_GP2,
+                                Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP),
+                            );
+                            l.asm.call_label(helper_lbl);
+                            l.asm.add_rm(
+                                true,
+                                SCRATCH_GP2,
+                                Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP),
+                            );
+                            l.asm.jmp(stub.ret_lbl);
+                        }
+                        ColdGcAllocKind::FixedStandalone(_) | ColdGcAllocKind::DynStandalone => {
+                            unreachable!("standalone GC stub in StoreCdylib")
+                        }
+                    }
+                    check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
+                    continue;
+                }
+
+                // Unique StoreCdylib site: emit inline, keeping callee-saved GC regs in
+                // `live_callee_mask` (zero temporary stack spills for Rbx..R14!).
+                let n_regs = key.spill_gc_regs.len() + key.spill_ext_regs.len();
+                let pad = if n_regs > 0 {
+                    (((n_regs * 8) + 15) & !15) as i32
+                } else {
+                    0
+                };
+                let (stub_gc_slots, stub_ext_slots) = if pad > 0 {
+                    l.asm.sub_ri(true, Gp::Rsp, pad);
+                    let mut slot_i = 0i32;
+                    let mut gslots =
+                        Vec::with_capacity(key.spill_gc_regs.len() + key.gc_slots.len());
+                    let mut eslots =
+                        Vec::with_capacity(key.spill_ext_regs.len() + key.ext_slots.len());
+                    for &g in &key.spill_gc_regs {
+                        l.asm.mov_mr(true, Mem::base_disp(Gp::Rsp, slot_i), g);
+                        gslots.push(slot_i);
+                        slot_i += 8;
+                    }
+                    for &g in &key.spill_ext_regs {
+                        l.asm.mov_mr(true, Mem::base_disp(Gp::Rsp, slot_i), g);
+                        eslots.push(slot_i);
+                        slot_i += 8;
+                    }
+                    for &off in &key.gc_slots {
+                        gslots.push(off + pad);
+                    }
+                    for &off in &key.ext_slots {
+                        eslots.push(off + pad);
+                    }
+                    (gslots, eslots)
+                } else {
+                    (key.gc_slots.clone(), key.ext_slots.clone())
+                };
+                match stub.kind {
+                    ColdGcAllocKind::FixedStore(sz_i32) => {
+                        if sz_i32 >= 0 {
+                            l.asm.mov_ri32(SCRATCH_GP2, sz_i32 as u32);
+                        } else {
+                            l.asm.mov_ri64(SCRATCH_GP2, sz_i32 as u64);
+                        }
+                    }
+                    ColdGcAllocKind::DynStore => {
+                        l.asm
+                            .mov_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                    }
+                    ColdGcAllocKind::FixedStandalone(_) | ColdGcAllocKind::DynStandalone => {
+                        unreachable!("standalone GC stub in StoreCdylib")
+                    }
+                }
+                l.asm.call_reloc(RelocTarget::Helper(HELPER_GC_COLLECT));
+                l.asm.record_safepoint_with_callee_masks(
+                    caller_ret_off + (pad as u32),
+                    stub_gc_slots,
+                    stub_ext_slots,
+                    key.live_callee_mask,
+                    pushed_callee_mask,
+                );
+                if pad > 0 {
+                    let mut reload_i = 0i32;
+                    for &g in &key.spill_gc_regs {
+                        l.asm.mov_rm(true, g, Mem::base_disp(Gp::Rsp, reload_i));
+                        reload_i += 8;
+                    }
+                    for &g in &key.spill_ext_regs {
+                        l.asm.mov_rm(true, g, Mem::base_disp(Gp::Rsp, reload_i));
+                        reload_i += 8;
+                    }
+                    l.asm.add_ri(true, Gp::Rsp, pad);
+                }
+                l.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                l.asm.jcc(Cond::Ne, trap_alloc);
+                l.asm
+                    .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+                l.asm.mov_rm(
+                    true,
+                    SCRATCH_GP2,
+                    Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
+                );
+                match stub.kind {
+                    ColdGcAllocKind::FixedStore(sz_i32) => {
+                        l.asm.add_ri(true, SCRATCH_GP2, sz_i32);
+                    }
+                    ColdGcAllocKind::DynStore => {
+                        l.asm
+                            .add_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                    }
+                    ColdGcAllocKind::FixedStandalone(_) | ColdGcAllocKind::DynStandalone => {
+                        unreachable!()
+                    }
+                }
+                l.asm.jmp(stub.ret_lbl);
+                check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
+                continue;
+            }
+
             let plan = l.alloc.safepoint_for(stub.bb, stub.inst).ok_or_else(|| {
                 format!(
                     "x64: missing SafepointPlan for cold GC stub fn {} bb{} inst {}",
@@ -13864,20 +14169,15 @@ pub fn lower_ir_to_x64_with_budget(
                 (plan.gc_slots.clone(), plan.ext_slots.clone())
             };
             match stub.kind {
-                ColdGcAllocKind::FixedStore(sz_i32) => {
-                    l.asm.mov_ri64(SCRATCH_GP2, sz_i32 as u64);
-                }
                 ColdGcAllocKind::FixedStandalone(size_bytes) => {
-                    l.asm.mov_ri64(SCRATCH_GP2, u64::from(size_bytes));
-                }
-                ColdGcAllocKind::DynStore => {
-                    l.asm
-                        .mov_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
+                    l.asm.mov_ri32(SCRATCH_GP2, size_bytes);
                 }
                 ColdGcAllocKind::DynStandalone => {}
+                ColdGcAllocKind::FixedStore(_) | ColdGcAllocKind::DynStore => {
+                    unreachable!("StoreCdylib stub handled above")
+                }
             }
             l.asm.call_reloc(RelocTarget::Helper(HELPER_GC_COLLECT));
-            let pushed_callee_mask = l.pushed_callee_mask();
             l.asm.record_safepoint_with_callee_masks(
                 caller_ret_off + (pad as u32),
                 stub_gc_slots,
@@ -13900,17 +14200,6 @@ pub fn lower_ir_to_x64_with_budget(
             l.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
             l.asm.jcc(Cond::Ne, trap_alloc);
             match stub.kind {
-                ColdGcAllocKind::FixedStore(sz_i32) => {
-                    l.asm
-                        .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
-                    l.asm.mov_rm(
-                        true,
-                        SCRATCH_GP2,
-                        Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
-                    );
-                    l.asm.add_ri(true, SCRATCH_GP2, sz_i32);
-                    l.asm.jmp(stub.ret_lbl);
-                }
                 ColdGcAllocKind::FixedStandalone(size_bytes) => {
                     l.asm.mov_rm(
                         true,
@@ -13926,18 +14215,6 @@ pub fn lower_ir_to_x64_with_budget(
                     }
                     l.asm.jmp(stub.ret_lbl);
                 }
-                ColdGcAllocKind::DynStore => {
-                    l.asm
-                        .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
-                    l.asm.mov_rm(
-                        true,
-                        SCRATCH_GP2,
-                        Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
-                    );
-                    l.asm
-                        .add_rm(true, SCRATCH_GP2, Mem::base_disp(Gp::R15, OFF_SCRATCH_TMP));
-                    l.asm.jmp(stub.ret_lbl);
-                }
                 ColdGcAllocKind::DynStandalone => {
                     l.asm.mov_rm(
                         true,
@@ -13947,7 +14224,73 @@ pub fn lower_ir_to_x64_with_budget(
                     l.asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
                     l.asm.jmp(stub.ret_lbl);
                 }
+                ColdGcAllocKind::FixedStore(_) | ColdGcAllocKind::DynStore => unreachable!(),
             }
+            check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
+        }
+
+        // Emit deduplicated per-function StoreCdylib cold GC helpers.
+        // Entry: `R10 = req_bytes`, `[rsp]` = return address in per-site stub (`rsp % 16 == 8`).
+        // Return on success: `R11 = store_ptr`, `R10 = store->gc_alloc_ptr`, all GP/XMM regs intact.
+        for (key, helper_lbl) in shared_helper_list {
+            l.asm.bind(helper_lbl);
+            let n_regs = key.spill_gc_regs.len() + key.spill_ext_regs.len();
+            // After caller's `call helper_lbl` (-8B), subtract `pad` so `(pad + 8) % 16 == 0`
+            // (keeping `rsp % 16 == 0` at `call HELPER_GC_COLLECT`, with `pad >= 8`).
+            let pad = ((((n_regs * 8) + 8 + 15) & !15) - 8) as i32;
+            l.asm.sub_ri(true, Gp::Rsp, pad);
+            let mut slot_i = 0i32;
+            let mut gslots = Vec::with_capacity(key.spill_gc_regs.len() + key.gc_slots.len());
+            let mut eslots = Vec::with_capacity(key.spill_ext_regs.len() + key.ext_slots.len());
+            for &g in &key.spill_gc_regs {
+                l.asm.mov_mr(true, Mem::base_disp(Gp::Rsp, slot_i), g);
+                gslots.push(slot_i);
+                slot_i += 8;
+            }
+            for &g in &key.spill_ext_regs {
+                l.asm.mov_mr(true, Mem::base_disp(Gp::Rsp, slot_i), g);
+                eslots.push(slot_i);
+                slot_i += 8;
+            }
+            let frame_shift = pad + 8;
+            for &off in &key.gc_slots {
+                gslots.push(off + frame_shift);
+            }
+            for &off in &key.ext_slots {
+                eslots.push(off + frame_shift);
+            }
+            l.asm.call_reloc(RelocTarget::Helper(HELPER_GC_COLLECT));
+            l.asm.record_safepoint_with_callee_masks(
+                caller_ret_off + (frame_shift as u32),
+                gslots,
+                eslots,
+                key.live_callee_mask,
+                pushed_callee_mask,
+            );
+            let mut reload_i = 0i32;
+            for &g in &key.spill_gc_regs {
+                l.asm.mov_rm(true, g, Mem::base_disp(Gp::Rsp, reload_i));
+                reload_i += 8;
+            }
+            for &g in &key.spill_ext_regs {
+                l.asm.mov_rm(true, g, Mem::base_disp(Gp::Rsp, reload_i));
+                reload_i += 8;
+            }
+            let lbl_oom = l.asm.new_label();
+            l.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+            l.asm.jcc(Cond::Ne, lbl_oom);
+            l.asm
+                .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+            l.asm.mov_rm(
+                true,
+                SCRATCH_GP2,
+                Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR),
+            );
+            l.asm.add_ri(true, Gp::Rsp, pad);
+            l.asm.ret();
+            l.asm.bind(lbl_oom);
+            l.asm.add_ri(true, Gp::Rsp, frame_shift);
+            l.asm.jmp(trap_alloc);
             check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
         }
     }
@@ -13990,6 +14333,11 @@ pub fn lower_ir_to_x64_with_budget(
         }
         if let Some(int_lbl) = l.trap_interrupt {
             l.asm.bind(int_lbl);
+            l.asm.mov_rm(
+                true,
+                SCRATCH_GP1,
+                Mem::base_disp(Gp::R15, super::OFF_STORE_INTERRUPT_WORD),
+            );
             l.asm.mov_rm(false, SCRATCH_GP1, Mem::base(SCRATCH_GP1));
         }
         if let Some(prop) = l.trap_prop {
@@ -14399,4 +14747,491 @@ fn compute_gc_nonnull_info(
     }
 
     (global_nn, bb_entry_out)
+}
+
+/// Returns the fixed 8-byte-aligned allocation size for a foldable fixed GC allocation op.
+fn fixed_gc_alloc_bytes(op: Op, module: &X64Module) -> Option<u32> {
+    match op {
+        Op::StructNew { ty, .. } | Op::StructNewDefault(ty) => match module.gc_type(ty).composite {
+            GcCompositeInfo::Struct { total_bytes, .. } => Some(total_bytes),
+            _ => None,
+        },
+        Op::ArrayNewFixed { ty, elems } => match module.gc_type(ty).composite {
+            GcCompositeInfo::Array { elem, .. } => {
+                let sz = (8usize + (elems.len as usize) * (elem.byte_size() as usize) + 7) & !7;
+                u32::try_from(sz).ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Precomputes bump-pointer allocation folding batches within one basic block: consecutive
+/// fixed GC allocations separated only by pure (trap-free, side-effect-free) instructions and
+/// totaling `<= 1024` bytes share a single `alloc_ptr + total <= alloc_limit` check and cold stub.
+fn compute_gc_alloc_batches(bb: &super::ir::Block, module: &X64Module) -> Vec<GcAllocBatchAction> {
+    const MAX_FOLDED_ALLOC_BYTES: u32 = 1024;
+    let n = bb.insts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut actions: Vec<GcAllocBatchAction> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let Some(first_sz) = fixed_gc_alloc_bytes(bb.insts[i].op, module) else {
+            i += 1;
+            continue;
+        };
+        if first_sz == 0 || first_sz > MAX_FOLDED_ALLOC_BYTES {
+            i += 1;
+            continue;
+        }
+        let mut total = first_sz;
+        let mut batch_indices: Vec<usize> = Vec::new();
+        let mut j = i + 1;
+        while j < n {
+            if let Some(sz) = fixed_gc_alloc_bytes(bb.insts[j].op, module) {
+                if sz > 0 && total.saturating_add(sz) <= MAX_FOLDED_ALLOC_BYTES {
+                    total += sz;
+                    batch_indices.push(j);
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if bb.insts[j].op.has_side_effect() {
+                break;
+            }
+            j += 1;
+        }
+        if !batch_indices.is_empty() {
+            if actions.is_empty() {
+                actions.resize(n, GcAllocBatchAction::Normal);
+            }
+            actions[i] = GcAllocBatchAction::ReserveAndAlloc(total);
+            let last_idx = *batch_indices.last().unwrap();
+            for idx in batch_indices {
+                actions[idx] = GcAllocBatchAction::PreReserved;
+            }
+            i = last_idx + 1;
+        } else {
+            i += 1;
+        }
+    }
+    actions
+}
+
+/// Picks an unused caller-saved GP register (`R9` or `R8`) to hold `[R15 + OFF_STORE_INTERRUPT_WORD]`
+/// across all loop headers in a call/helper-free `StoreCdylib` function, reducing each loop
+/// cancellation poll from two dependent memory loads to a single `cmp dword ptr [reg], 0`.
+fn pick_hoisted_interrupt_ptr_reg(
+    ir: &IrFunc,
+    layout: &CtxLayout,
+    alloc: &AllocResult,
+    retained_entry_args: Option<&[Option<Val>; CALL_GP_ARGS.len()]>,
+) -> Option<Gp> {
+    if !layout.is_store || !ir.blocks.iter().any(|bb| bb.is_loop_header) {
+        return None;
+    }
+    let has_clobbering_call_or_helper = ir.blocks.iter().any(|bb| {
+        matches!(
+            bb.term,
+            Term::CallCatch { .. } | Term::CallIndirectCatch { .. }
+        ) || bb.insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                Op::Call { .. }
+                    | Op::CallIndirect { .. }
+                    | Op::Trunc { .. }
+                    | Op::MemGrow(_)
+                    | Op::MemGrowIdx { .. }
+                    | Op::MemCopy { .. }
+                    | Op::MemCopyIdx { .. }
+                    | Op::MemFill { .. }
+                    | Op::MemFillIdx { .. }
+                    | Op::MemInit { .. }
+                    | Op::MemCopyConst { .. }
+                    | Op::MemFillConst { .. }
+                    | Op::MemByteSum { .. }
+                    | Op::MemByteBlur3Div { .. }
+                    | Op::F64AxpyLoop { .. }
+                    | Op::VecElemLoop { .. }
+                    | Op::SlpWideChain { .. }
+                    | Op::SimdOuterLoop { .. }
+                    | Op::TableGrow { .. }
+                    | Op::TableFill { .. }
+                    | Op::TableCopy { .. }
+                    | Op::TableInit { .. }
+                    | Op::ArrayNew { .. }
+                    | Op::ArrayNewDefault { .. }
+                    | Op::ArrayNewData { .. }
+                    | Op::ArrayNewElem { .. }
+                    | Op::ArrayFill { .. }
+                    | Op::ArrayCopy { .. }
+                    | Op::ArrayInitData { .. }
+                    | Op::ArrayInitElem { .. }
+                    | Op::ExnAlloc { .. }
+                    | Op::AtomicWait { .. }
+                    | Op::AtomicNotify { .. }
+                    | Op::PgoFuncEnter(_)
+                    | Op::PgoRecordCi { .. }
+            )
+        })
+    });
+    if has_clobbering_call_or_helper {
+        return None;
+    }
+    let mut used_mask = 0u16;
+    for loc in &alloc.locs {
+        match *loc {
+            Loc::Gp(g) => used_mask |= 1 << g.id(),
+            Loc::RematAddr { base_reg, .. } => used_mask |= 1 << base_reg.id(),
+            _ => {}
+        }
+    }
+    if let Some(retained) = retained_entry_args {
+        for (i, slot) in retained.iter().enumerate() {
+            if slot.is_some() {
+                used_mask |= 1 << CALL_GP_ARGS[i].id();
+            }
+        }
+    }
+    for cand in [Gp::R9, Gp::R8] {
+        if (used_mask & (1 << cand.id())) == 0 {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Returns `true` iff loop header `bid` is a provably terminating, call/atomic-free 1-block or
+/// 2-block counted leaf loop whose exact worst-case trip count is `<= 256` (so per-iteration
+/// cancellation polling can be elided without weakening hang preemption).
+fn is_small_bounded_leaf_loop(ir: &IrFunc, bid: u32) -> bool {
+    const MAX_ELIDED_TRIPS: i64 = 256;
+    let hdr = &ir.blocks[bid as usize];
+    if !hdr.is_loop_header || hdr.params.is_empty() {
+        return false;
+    }
+    let has_blocking_op = |bb: &super::ir::Block| {
+        bb.insts.iter().any(|inst| {
+            matches!(
+                inst.op,
+                Op::Call { .. } | Op::CallIndirect { .. } | Op::AtomicWait { .. }
+            )
+        })
+    };
+    if has_blocking_op(hdr) {
+        return false;
+    }
+    let Term::CmpBranch {
+        kind,
+        a,
+        b,
+        then_bb,
+        then_args,
+        else_bb,
+        else_args,
+    } = hdr.term
+    else {
+        return false;
+    };
+
+    // Identify either a 1-block self-loop (`hdr -> hdr`) or a 2-block top-tested loop
+    // (`hdr -> body -> hdr` with `body` exclusively entered from `hdr`).
+    let (body_bid, latch_args, cmp_on_then) = if then_bb.0 == bid && else_bb.0 != bid {
+        (bid, then_args, true)
+    } else if else_bb.0 == bid && then_bb.0 != bid {
+        (bid, else_args, false)
+    } else if then_bb.0 != bid && else_bb.0 != bid {
+        let try_two_block = |cand_body: u32, on_then: bool| -> Option<(u32, ValRange, bool)> {
+            let bbb = &ir.blocks[cand_body as usize];
+            if bbb.is_loop_header || !bbb.params.is_empty() || has_blocking_op(bbb) {
+                return None;
+            }
+            if let Term::Jump { target, args } = bbb.term
+                && target.0 == bid
+            {
+                // Ensure `cand_body` has no other predecessors besides `hdr`.
+                let mut preds = 0usize;
+                for ob in &ir.blocks {
+                    ob.term.for_each_succ(&ir.br_tables, |s| {
+                        if s.0 == cand_body {
+                            preds += 1;
+                        }
+                    });
+                }
+                if preds == 1 {
+                    return Some((cand_body, args, on_then));
+                }
+            }
+            None
+        };
+        if let Some(found) = try_two_block(then_bb.0, true) {
+            found
+        } else if let Some(found) = try_two_block(else_bb.0, false) {
+            found
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+
+    // Collect constant i32 defs across the function and check external predecessors of `hdr`.
+    let mut const_i32: HashMap<Val, i32> = HashMap::new();
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let (Some(r), Op::ConstI32(c)) = (inst.res, inst.op) {
+                const_i32.insert(r, c);
+            }
+        }
+    }
+
+    // Extract normalized `(cmp_val, backedge_cmp_op, lim)` for the condition that stays in the loop.
+    let (cmp_val, raw_op, lim) = match kind {
+        CmpBranchKind::I32Imm(op, imm) => (a, op, imm),
+        CmpBranchKind::I32(op) => {
+            if let Some(&c) = const_i32.get(&b) {
+                (a, op, c)
+            } else if let Some(&c) = const_i32.get(&a) {
+                let swapped = match op {
+                    CmpOp::Eq => CmpOp::Eq,
+                    CmpOp::Ne => CmpOp::Ne,
+                    CmpOp::LtS => CmpOp::GtS,
+                    CmpOp::LeS => CmpOp::GeS,
+                    CmpOp::GtS => CmpOp::LtS,
+                    CmpOp::GeS => CmpOp::LeS,
+                    CmpOp::LtU => CmpOp::GtU,
+                    CmpOp::LeU => CmpOp::GeU,
+                    CmpOp::GtU => CmpOp::LtU,
+                    CmpOp::GeU => CmpOp::LeU,
+                };
+                (b, swapped, c)
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    };
+    let stay_op = if cmp_on_then {
+        raw_op
+    } else {
+        match raw_op {
+            CmpOp::Eq => CmpOp::Ne,
+            CmpOp::Ne => CmpOp::Eq,
+            CmpOp::LtS => CmpOp::GeS,
+            CmpOp::LeS => CmpOp::GtS,
+            CmpOp::GtS => CmpOp::LeS,
+            CmpOp::GeS => CmpOp::LtS,
+            CmpOp::LtU => CmpOp::GeU,
+            CmpOp::LeU => CmpOp::GtU,
+            CmpOp::GtU => CmpOp::LeU,
+            CmpOp::GeU => CmpOp::LtU,
+        }
+    };
+
+    // Match inductive step `iv_next = I32BinImm(Add, iv, step)` on the latch block.
+    let latch_slice = ir.pool_slice(latch_args);
+    if latch_slice.len() != hdr.params.len() {
+        return false;
+    }
+    let body_bb = &ir.blocks[body_bid as usize];
+    let mut found_iv: Option<(usize, i32, bool)> = None;
+    for (pi, (&iv, &iv_next)) in hdr.params.iter().zip(latch_slice.iter()).enumerate() {
+        if ir.val_tys[iv.0 as usize] != Ty::I32 {
+            continue;
+        }
+        let step = body_bb.insts.iter().find_map(|inst| {
+            if inst.res == Some(iv_next)
+                && let Op::I32BinImm(IntBinOp::Add, lhs, imm) = inst.op
+                && lhs == iv
+                && imm != 0
+                && imm.unsigned_abs() <= 64
+            {
+                Some(imm)
+            } else {
+                None
+            }
+        });
+        let Some(step) = step else { continue };
+        if cmp_val == iv {
+            found_iv = Some((pi, step, false));
+            break;
+        }
+        if cmp_val == iv_next && body_bid == bid {
+            found_iv = Some((pi, step, true));
+            break;
+        }
+    }
+    let Some((iv_param_idx, step, cmp_is_post_step)) = found_iv else {
+        return false;
+    };
+
+    // Gather min/max constant initial value of `hdr.params[iv_param_idx]` across ALL external edges
+    // into `hdr`, rejecting any non-constant or `BrTable` predecessor.
+    let mut ext_min = i32::MAX;
+    let mut ext_max = i32::MIN;
+    let mut saw_ext = false;
+    for (obi, ob) in ir.blocks.iter().enumerate() {
+        if obi as u32 == body_bid {
+            continue;
+        }
+        let mut check_edge = |target: super::ir::BlockId, args: ValRange| -> bool {
+            if target.0 != bid {
+                return true;
+            }
+            let s = ir.pool_slice(args);
+            let Some(&arg_v) = s.get(iv_param_idx) else {
+                return false;
+            };
+            let Some(&c) = const_i32.get(&arg_v) else {
+                return false;
+            };
+            ext_min = ext_min.min(c);
+            ext_max = ext_max.max(c);
+            saw_ext = true;
+            true
+        };
+        match ob.term {
+            Term::Jump { target, args } => {
+                if !check_edge(target, args) {
+                    return false;
+                }
+            }
+            Term::BranchIf {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            }
+            | Term::CmpBranch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                if !check_edge(then_bb, then_args) || !check_edge(else_bb, else_args) {
+                    return false;
+                }
+            }
+            Term::BrTable { table_idx, .. } => {
+                let bt = &ir.br_tables[table_idx as usize];
+                if bt.default.0.0 == bid || bt.targets.iter().any(|&(t, _)| t.0 == bid) {
+                    return false;
+                }
+            }
+            Term::CallCatch {
+                ok_bb, catch_bb, ..
+            }
+            | Term::CallIndirectCatch {
+                ok_bb, catch_bb, ..
+            } => {
+                if ok_bb.0 == bid || catch_bb.0 == bid {
+                    return false;
+                }
+            }
+            Term::Return { .. }
+            | Term::ReturnCall { .. }
+            | Term::ReturnCallIndirect { .. }
+            | Term::ThrowActive
+            | Term::Unreachable => {}
+        }
+    }
+    if !saw_ext {
+        return false;
+    }
+
+    // Compute exact worst-case trip count in `i64` with strict no-wraparound guards.
+    let s = i64::from(step);
+    let min0 = i64::from(ext_min) + if cmp_is_post_step { s } else { 0 };
+    let max0 = i64::from(ext_max) + if cmp_is_post_step { s } else { 0 };
+    if min0 < i64::from(i32::MIN) || max0 > i64::from(i32::MAX) {
+        return false;
+    }
+    let lim_s = i64::from(lim);
+    let max_trips: Option<i64> = if s > 0 {
+        match stay_op {
+            CmpOp::LtS | CmpOp::LeS => {
+                let excl = if stay_op == CmpOp::LeS {
+                    lim_s + 1
+                } else {
+                    lim_s
+                };
+                if min0 >= excl {
+                    Some(0)
+                } else {
+                    let trips = (excl - min0 + s - 1) / s;
+                    let end_hi = max0.saturating_add(trips.saturating_mul(s));
+                    if end_hi <= i64::from(i32::MAX) {
+                        Some(trips)
+                    } else {
+                        None
+                    }
+                }
+            }
+            CmpOp::LtU | CmpOp::LeU if min0 >= 0 && lim_s >= 0 => {
+                let excl = if stay_op == CmpOp::LeU {
+                    lim_s + 1
+                } else {
+                    lim_s
+                };
+                if min0 >= excl {
+                    Some(0)
+                } else {
+                    let trips = (excl - min0 + s - 1) / s;
+                    let end_hi = max0.saturating_add(trips.saturating_mul(s));
+                    if end_hi <= i64::from(i32::MAX) {
+                        Some(trips)
+                    } else {
+                        None
+                    }
+                }
+            }
+            CmpOp::Ne if ext_min == ext_max && lim_s >= min0 && (lim_s - min0) % s == 0 => {
+                let trips = (lim_s - min0) / s;
+                if min0 + trips * s <= i64::from(i32::MAX) {
+                    Some(trips)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    } else {
+        let dec = -s;
+        match stay_op {
+            CmpOp::GtS | CmpOp::GeS => {
+                let excl = if stay_op == CmpOp::GeS {
+                    lim_s - 1
+                } else {
+                    lim_s
+                };
+                if max0 <= excl {
+                    Some(0)
+                } else {
+                    let trips = (max0 - excl + dec - 1) / dec;
+                    let end_lo = min0.saturating_sub(trips.saturating_mul(dec));
+                    if end_lo >= i64::from(i32::MIN) {
+                        Some(trips)
+                    } else {
+                        None
+                    }
+                }
+            }
+            CmpOp::Ne if ext_min == ext_max && lim_s <= max0 && (max0 - lim_s) % dec == 0 => {
+                let trips = (max0 - lim_s) / dec;
+                if max0 - trips * dec >= i64::from(i32::MIN) {
+                    Some(trips)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    max_trips.is_some_and(|t| t + i64::from(cmp_is_post_step) <= MAX_ELIDED_TRIPS)
 }

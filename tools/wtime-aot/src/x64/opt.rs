@@ -2383,8 +2383,42 @@ pub fn try_collect_pre_inline_summary(
         && ir.blocks.len() <= INLINE_MAX_CONST_DIV_CALLEE_BLOCKS
         && ir.val_tys.len() <= INLINE_MAX_CONST_DIV_CALLEE_VALS
         && callee_div_rem_param_mask(ir) != 0;
-    let inlinable = !has_disallowed && ir.br_tables.is_empty() && (fits_single || fits_const_div);
+    let inlinable =
+        !has_disallowed && callee_br_tables_inlinable(ir) && (fits_single || fits_const_div);
     Some((inst_count, inlinable, out))
+}
+
+const INLINE_MAX_CALLEE_BR_TABLES: usize = 2;
+const INLINE_MAX_CALLEE_BR_TABLE_TARGETS: usize = 16;
+const INLINE_MAX_CALLER_BR_TABLES: usize = 16;
+const INLINE_MAX_CALLER_BR_TABLE_TARGETS: usize = 64;
+
+fn callee_br_tables_inlinable(ir: &IrFunc) -> bool {
+    if ir.br_tables.len() > INLINE_MAX_CALLEE_BR_TABLES {
+        return false;
+    }
+    let total_targets: usize = ir.br_tables.iter().map(|t| t.targets.len()).sum();
+    total_targets <= INLINE_MAX_CALLEE_BR_TABLE_TARGETS
+}
+
+fn caller_can_inline_br_tables(caller: &IrFunc, callee: &IrFunc) -> bool {
+    if callee.br_tables.is_empty() {
+        return true;
+    }
+    if !callee_br_tables_inlinable(callee) {
+        return false;
+    }
+    if caller
+        .br_tables
+        .len()
+        .saturating_add(callee.br_tables.len())
+        > INLINE_MAX_CALLER_BR_TABLES
+    {
+        return false;
+    }
+    let caller_targets: usize = caller.br_tables.iter().map(|t| t.targets.len()).sum();
+    let callee_targets: usize = callee.br_tables.iter().map(|t| t.targets.len()).sum();
+    caller_targets.saturating_add(callee_targets) <= INLINE_MAX_CALLER_BR_TABLE_TARGETS
 }
 
 /// Returns `true` iff every instruction and terminator in `ir` is supported by `clone_callee_into_caller`.
@@ -2418,7 +2452,7 @@ fn callee_has_inlinable_ops(ir: &IrFunc) -> bool {
 /// Conservative check for whether `ir` could qualify as an inline callee under any threshold
 /// (general, inside-loop, single-call-site, or constant-divisor loop specialization).
 pub fn is_inlinable_ir(ir: &IrFunc) -> bool {
-    if !ir.br_tables.is_empty() {
+    if !callee_br_tables_inlinable(ir) {
         return false;
     }
     let insts = count_insts(ir);
@@ -3810,7 +3844,7 @@ fn inline_single_caller(
                 INLINE_MAX_CONST_DIV_CALLEE_VALS
             };
             // Reject obviously oversized or non-inlinable callees BEFORE computing `try_compute_in_loop_blocks`!
-            if !callee_ir.br_tables.is_empty()
+            if !caller_can_inline_br_tables(&caller_ir, callee_ir)
                 || c_insts > hard_max_insts
                 || c_blocks > hard_max_blocks
                 || c_vals > hard_max_vals
@@ -17738,6 +17772,265 @@ fn scalar_replace_non_escaping_structs(ir: &mut IrFunc, module: &X64Module) -> b
     changed
 }
 
+/// Scalar Replacement of Aggregates (SRA) for strictly non-escaping constant-indexed
+/// `Op::ArrayNewFixed` allocations (`len <= 8`): replaces in-bounds constant `ArrayGet` /
+/// `ArrayLen` / `ArraySet` / `ref.is_null` uses with SSA values and removes the heap allocation.
+fn scalar_replace_non_escaping_arrays(ir: &mut IrFunc) -> bool {
+    if !ir.uses_gc {
+        return false;
+    }
+    const MAX_ARRAY_SRA_LEN: usize = 8;
+    const MAX_SRA_CANDIDATES: usize = 256;
+
+    struct ArrayCand {
+        def_bb: usize,
+        elems: ValRange,
+        escaped: bool,
+        has_read: bool,
+        has_set: bool,
+        has_cross_block_use: bool,
+    }
+
+    let mut const_i32: HashMap<Val, i32> = fx_map();
+    let mut cands: HashMap<Val, ArrayCand> = fx_map();
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            let Some(r) = inst.res else { continue };
+            match inst.op {
+                Op::ConstI32(c) => {
+                    const_i32.insert(r, c);
+                }
+                Op::ArrayNewFixed { elems, .. }
+                    if (elems.len as usize) <= MAX_ARRAY_SRA_LEN
+                        && cands.len() < MAX_SRA_CANDIDATES =>
+                {
+                    cands.insert(
+                        r,
+                        ArrayCand {
+                            def_bb: bi,
+                            elems,
+                            escaped: false,
+                            has_read: false,
+                            has_set: false,
+                            has_cross_block_use: false,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    if cands.is_empty() {
+        return false;
+    }
+
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            match inst.op {
+                Op::ArrayLen(arr) => {
+                    if let Some(c) = cands.get_mut(&arr) {
+                        c.has_read = true;
+                        if bi != c.def_bb {
+                            c.has_cross_block_use = true;
+                        }
+                    }
+                }
+                Op::ArrayGet { arr, idx, .. } => {
+                    if let Some(c) = cands.get_mut(&arr) {
+                        let valid_idx = const_i32
+                            .get(&idx)
+                            .is_some_and(|&k| k >= 0 && (k as usize) < c.elems.len as usize);
+                        if !valid_idx {
+                            c.escaped = true;
+                        } else {
+                            c.has_read = true;
+                            if bi != c.def_bb {
+                                c.has_cross_block_use = true;
+                            }
+                        }
+                    }
+                    if let Some(ic) = cands.get_mut(&idx) {
+                        ic.escaped = true;
+                    }
+                }
+                Op::ArraySet { arr, idx, val, .. } => {
+                    if let Some(c) = cands.get_mut(&arr) {
+                        let valid_idx = const_i32
+                            .get(&idx)
+                            .is_some_and(|&k| k >= 0 && (k as usize) < c.elems.len as usize);
+                        if !valid_idx || bi != c.def_bb || val == arr {
+                            c.escaped = true;
+                        } else {
+                            c.has_set = true;
+                        }
+                    }
+                    if let Some(ic) = cands.get_mut(&idx) {
+                        ic.escaped = true;
+                    }
+                    if let Some(vc) = cands.get_mut(&val) {
+                        vc.escaped = true;
+                    }
+                }
+                Op::I64Eqz(_) => {}
+                _ => {
+                    inst.op.for_each_use(&ir.val_pool, |u| {
+                        if let Some(c) = cands.get_mut(&u) {
+                            c.escaped = true;
+                        }
+                    });
+                }
+            }
+        }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |u| {
+            if let Some(c) = cands.get_mut(&u) {
+                c.escaped = true;
+            }
+        });
+    }
+
+    cands.retain(|_, c| c.has_read && !c.escaped && !(c.has_set && c.has_cross_block_use));
+    if cands.is_empty() {
+        return false;
+    }
+
+    let mut cur_elems: HashMap<Val, Vec<Val>> = fx_map_cap(cands.len());
+    for (&a, c) in &cands {
+        cur_elems.insert(a, ir.pool_slice(c.elems).to_vec());
+    }
+
+    let mut changed = false;
+    for bi in 0..ir.blocks.len() {
+        let old_insts = std::mem::take(&mut ir.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        for mut inst in old_insts {
+            if let Some(r) = inst.res
+                && cur_elems.contains_key(&r)
+                && matches!(inst.op, Op::ArrayNewFixed { .. })
+            {
+                changed = true;
+                continue;
+            }
+            match inst.op {
+                Op::ArraySet { arr, idx, val, .. } if cur_elems.contains_key(&arr) => {
+                    if let Some(&k) = const_i32.get(&idx)
+                        && let Some(slot) =
+                            cur_elems.get_mut(&arr).and_then(|v| v.get_mut(k as usize))
+                    {
+                        *slot = val;
+                    }
+                    changed = true;
+                    continue;
+                }
+                Op::ArrayGet { kind, arr, idx, .. } if cur_elems.contains_key(&arr) => {
+                    if let Some(&k) = const_i32.get(&idx)
+                        && let Some(&ev) = cur_elems.get(&arr).and_then(|v| v.get(k as usize))
+                    {
+                        inst.op = match kind {
+                            super::ir::GcFieldLoadKind::Val(_) => Op::Copy(ev),
+                            super::ir::GcFieldLoadKind::I8S => Op::I32Extend8S(ev),
+                            super::ir::GcFieldLoadKind::I8U => {
+                                Op::I32BinImm(IntBinOp::And, ev, 0xff)
+                            }
+                            super::ir::GcFieldLoadKind::I16S => Op::I32Extend16S(ev),
+                            super::ir::GcFieldLoadKind::I16U => {
+                                Op::I32BinImm(IntBinOp::And, ev, 0xffff)
+                            }
+                        };
+                        changed = true;
+                    }
+                    new_insts.push(inst);
+                }
+                Op::ArrayLen(arr) if cur_elems.contains_key(&arr) => {
+                    let len = cur_elems[&arr].len() as i32;
+                    inst.op = Op::ConstI32(len);
+                    changed = true;
+                    new_insts.push(inst);
+                }
+                Op::I64Eqz(v) if cur_elems.contains_key(&v) => {
+                    inst.op = Op::ConstI32(0);
+                    changed = true;
+                    new_insts.push(inst);
+                }
+                _ => new_insts.push(inst),
+            }
+        }
+        ir.blocks[bi].insts = new_insts;
+    }
+    changed
+}
+
+fn propagate_trivial_copies(ir: &mut IrFunc) {
+    let n = ir.val_tys.len();
+    let mut subst: Vec<Val> = (0..n).map(|i| Val(i as u32)).collect();
+    let mut any = false;
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let (Some(r), Op::Copy(src)) = (inst.res, inst.op)
+                && r != src
+                && ir.val_tys[r.0 as usize] == ir.val_tys[src.0 as usize]
+                && (!ir.uses_gc || ir.val_ref_kind(r) == ir.val_ref_kind(src))
+            {
+                subst[r.0 as usize] = src;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return;
+    }
+    flatten_subst(&mut subst);
+    let mut pool = std::mem::take(&mut ir.val_pool);
+    let tables = std::mem::take(&mut ir.br_tables);
+    for bb in &mut ir.blocks {
+        bb.insts.retain_mut(|inst| {
+            if let Some(r) = inst.res
+                && matches!(inst.op, Op::Copy(_))
+                && subst[r.0 as usize] != r
+            {
+                return false;
+            }
+            rewrite_op_uses(&mut inst.op, &mut pool, &subst);
+            true
+        });
+        rewrite_term_uses(&mut bb.term, &mut pool, &tables, &subst);
+    }
+    ir.val_pool = pool;
+    ir.br_tables = tables;
+}
+
+/// Runs non-escaping `ArrayNewFixed` and `StructNew`/`StructNewDefault` scalar replacement
+/// up to two rounds (with copy propagation between steps) so nested non-escaping struct/array
+/// pairs collapse completely to SSA values.
+fn scalar_replace_non_escaping_gc(
+    ir: &mut IrFunc,
+    module: &X64Module,
+    budget: Option<&CompileBudget>,
+    opt_ir_sc: &mut OptIrScratch,
+) -> Res<bool> {
+    if !ir.uses_gc {
+        return Ok(false);
+    }
+    let mut any = false;
+    for _ in 0..2 {
+        let a = scalar_replace_non_escaping_arrays(ir);
+        if a {
+            any = true;
+            propagate_trivial_copies(ir);
+            optimize_ir_with_budget_and_scratch(ir, budget, opt_ir_sc)?;
+        }
+        let s = scalar_replace_non_escaping_structs(ir, module);
+        if s {
+            any = true;
+            propagate_trivial_copies(ir);
+            optimize_ir_with_budget_and_scratch(ir, budget, opt_ir_sc)?;
+        }
+        if !(a || s) {
+            break;
+        }
+    }
+    Ok(any)
+}
+
 pub fn optimize_func_stage2_with_options(
     ir: &mut IrFunc,
     module: &X64Module,
@@ -17764,15 +18057,26 @@ pub fn optimize_func_stage2_with_options(
         }
         if ir.blocks.len() == 1 {
             let euclid_changed = fold_euclidean_pow2_rem(ir, scratch);
+            let pre_arr = lower_small_const_array_news(ir, module)?;
+            let pre_sra = scalar_replace_non_escaping_gc(ir, module, budget, &mut scratch.opt_ir)?;
             let (_, gvn_changed) = run_dom_gvn_and_bce_with_scratch(
                 ir, &dom, module, effects, allow_bce, budget, scratch,
             )?;
-            let arr_fixed_changed = lower_small_const_array_news(ir, module)?;
-            let sra_changed = scalar_replace_non_escaping_structs(ir, module);
+            let arr_fixed_changed = pre_arr || lower_small_const_array_news(ir, module)?;
+            let sra_changed =
+                pre_sra || scalar_replace_non_escaping_gc(ir, module, budget, &mut scratch.opt_ir)?;
             let op_flags = scratch.op_flags;
             if euclid_changed || gvn_changed || arr_fixed_changed || sra_changed || early_state != 2
             {
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
+            }
+            if sra_changed {
+                let (_, gvn2) = run_dom_gvn_and_bce_with_scratch(
+                    ir, &dom, module, effects, allow_bce, budget, scratch,
+                )?;
+                if gvn2 {
+                    optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
+                }
             }
             if allow_bce {
                 let packed = ((op_flags & OP_FLAG_F64_LOAD) != 0 && slp_vectorize_f64x2(ir, &dom))
@@ -17806,7 +18110,7 @@ pub fn optimize_func_stage2_with_options(
                     ir, &dom, module, effects, allow_bce, budget, scratch,
                 )?;
                 let _ = lower_small_const_array_news(ir, module)?;
-                let _ = scalar_replace_non_escaping_structs(ir, module);
+                let _ = scalar_replace_non_escaping_gc(ir, module, budget, &mut scratch.opt_ir)?;
                 let op_flags = scratch.op_flags;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 if allow_bce {
@@ -17836,16 +18140,29 @@ pub fn optimize_func_stage2_with_options(
             rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
             has_loops = ir.blocks.iter().any(|b| b.is_loop_header);
         }
+        let pre_arr = lower_small_const_array_news(ir, module)?;
+        let pre_sra = scalar_replace_non_escaping_gc(ir, module, budget, &mut scratch.opt_ir)?;
         let (folded_branch, gvn_mutated) = run_dom_gvn_and_bce_with_scratch(
             ir, &dom, module, effects, allow_bce, budget, scratch,
         )?;
-        let arr_fixed_changed = lower_small_const_array_news(ir, module)?;
-        let sra_changed = scalar_replace_non_escaping_structs(ir, module);
+        let arr_fixed_changed = pre_arr || lower_small_const_array_news(ir, module)?;
+        let sra_changed =
+            pre_sra || scalar_replace_non_escaping_gc(ir, module, budget, &mut scratch.opt_ir)?;
         let mut op_flags = scratch.op_flags;
         let split_sc = split_short_circuit_branches(ir);
         let prev_blocks = ir.blocks.len();
         if cfg_or_ir_mutated || gvn_mutated || arr_fixed_changed || sra_changed || split_sc {
             optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
+        }
+        let mut folded_branch = folded_branch;
+        if sra_changed {
+            let (fb2, gvn2) = run_dom_gvn_and_bce_with_scratch(
+                ir, &dom, module, effects, allow_bce, budget, scratch,
+            )?;
+            folded_branch |= fb2;
+            if gvn2 {
+                optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
+            }
         }
         let cfg_rebuilt = folded_branch
             || split_sc

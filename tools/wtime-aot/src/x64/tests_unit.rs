@@ -11298,3 +11298,231 @@ fn x64_wasm_gc_opt_bce_licm_subtype_sra_and_inlining() {
     .expect("StoreCdylib compile with all Step 7a GC optimizations must succeed");
     assert!(!so.is_empty());
 }
+
+#[test]
+fn x64_edge_opt_br_table_inline_array_sra_alloc_fold_and_stub_dedup() {
+    use super::module::{X64Target, admit_x64_module_for_target};
+    use super::opt;
+    use super::regalloc::{AllocConfig, allocate_with_config};
+    use super::{CompileBudget, TargetIsa, build_shared_rodata};
+
+    // Types:
+    //  0: (struct (field (mut i32)))
+    //  1: (struct (field (ref 0)) (field (ref 0)))
+    //  2: (array (mut (ref 0)))
+    //  3: (func (param i32) (result i32))
+    //  4: (func (param i32) (result (ref 1)))
+    //  5: (func (param i32) (result (ref 0)))
+    let mut ty_body = vec![6u8];
+    // type 0: struct (mut i32)
+    ty_body.extend_from_slice(&[0x5f, 1, 0x7f, 1]);
+    // type 1: struct ((ref 0), (ref 0))
+    ty_body.extend_from_slice(&[0x5f, 2, 0x64, 0, 0, 0x64, 0, 0]);
+    // type 2: array (mut (ref 0))
+    ty_body.extend_from_slice(&[0x5e, 0x64, 0, 1]);
+    // type 3: (i32) -> i32
+    ty_body.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
+    // type 4: (i32) -> (ref 1)
+    ty_body.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x64, 1]);
+    // type 5: (i32) -> (ref 0)
+    ty_body.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x64, 0]);
+
+    // f0: small 3-target br_table switch(x): 0 -> 10, 1 -> 20, 2 -> 30, default -> 40
+    let f0 = vec![
+        0x02, 0x7f, // block (result i32)
+        0x02, 0x40, // block $d
+        0x02, 0x40, // block $c
+        0x02, 0x40, // block $b
+        0x02, 0x40, // block $a
+        0x20, 0, // local.get 0
+        0x0e, 3, 0, 1, 2, 3,    // br_table 0 1 2 3
+        0x0b, // end $a
+        0x41, 10, 0x0c, 3,    // i32.const 10; br 3
+        0x0b, // end $b
+        0x41, 20, 0x0c, 2,    // i32.const 20; br 2
+        0x0b, // end $c
+        0x41, 30, 0x0c, 1,    // i32.const 30; br 1
+        0x0b, // end $d
+        0x41, 40,   // i32.const 40
+        0x0b, // end block
+    ];
+    // f1: calls f0(x) + f0(x + 1)
+    let f1 = vec![
+        0x20, 0, 0x10, 0, // call f0
+        0x20, 0, 0x41, 1, 0x6a, 0x10, 0,    // call f0(x + 1)
+        0x6a, // i32.add
+    ];
+    // f2: non-escaping nested ArrayNewFixed([StructNew(x), StructNew(x + 5)]) -> get[0].0 + get[1].0 + array.len
+    let f2 = vec![
+        0x20, 0, 0xfb, 0x00, 0, // struct.new 0 (x)
+        0x20, 0, 0x41, 5, 0x6a, 0xfb, 0x00, 0, // struct.new 0 (x + 5)
+        0xfb, 0x08, 2, 2, // array.new_fixed 2 2
+        0x22, 1, // local.tee $arr
+        0x41, 0, 0xfb, 0x0b, 2, // array.get 2 (0)
+        0xfb, 0x02, 0, 0, // struct.get 0 0
+        0x20, 1, 0x41, 1, 0xfb, 0x0b, 2, // array.get 2 (1)
+        0xfb, 0x02, 0, 0,    // struct.get 0 0
+        0x6a, // add
+        0x20, 1, 0xfb, 0x0f, // array.len
+        0x6a, // add
+    ];
+    // f3: 3 back-to-back escaping fixed allocations -> folded into 1 bump check & 1 safepoint!
+    let f3 = vec![
+        0x20, 0, 0xfb, 0x00, 0, // struct.new 0 (x)
+        0x20, 0, 0x41, 1, 0x6a, 0xfb, 0x00, 0, // struct.new 0 (x + 1)
+        0xfb, 0x00, 1, // struct.new 1 (a, b)
+    ];
+    // f4: 2 escaping allocations separated by a global.set (barrier!) sharing identical empty root set -> deduped to 1 safepoint!
+    let f4 = vec![
+        0x20, 0, 0xfb, 0x00, 0, // struct.new 0 (x)
+        0x24,
+        0, // global.set 0 (barrier, so not folded; root set at 2nd alloc is still empty!)
+        0x20, 0, 0x41, 2, 0x6a, 0xfb, 0x00, 0, // struct.new 0 (x + 2)
+    ];
+    // f5: bounded 16-iteration counted loop -> cancel poll elided!
+    let f5 = vec![
+        0x41, 0, 0x21, 1, // i = 0
+        0x41, 0, 0x21, 2, // acc = 0
+        0x03, 0x40, // loop
+        0x20, 2, 0x20, 0, 0x6a, 0x20, 1, 0x6a, 0x21, 2, // acc += x + i
+        0x20, 1, 0x41, 1, 0x6a, 0x22, 1, // i = i + 1
+        0x41, 16, 0x48, 0x0d, 0,    // br_if 0 (i <s 16)
+        0x0b, // end loop
+        0x20, 2,
+    ];
+
+    // Global 0: (mut (ref null 0)) = ref.null 0
+    let glob_body = vec![1u8, 0x63, 0, 1, 0xd0, 0, 0x0b];
+    let enc_f2 = {
+        let mut b = vec![1u8, 1, 0x63, 2]; // 1 local of (ref null 2)
+        b.extend_from_slice(&f2);
+        b.push(0x0b);
+        let mut out = vec![b.len() as u8];
+        out.extend_from_slice(&b);
+        out
+    };
+    let mut code = vec![6u8];
+    code.extend_from_slice(&enc_body(&[], &f0));
+    code.extend_from_slice(&enc_body(&[], &f1));
+    code.extend_from_slice(&enc_f2);
+    code.extend_from_slice(&enc_body(&[], &f3));
+    code.extend_from_slice(&enc_body(&[], &f4));
+    code.extend_from_slice(&enc_body(&[(2, 0x7f)], &f5));
+
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        func_sec(&[3, 3, 3, 4, 5, 3]),
+        section(6, &glob_body),
+        export_sec(&[
+            ("sw", 0, 1),
+            ("sra", 0, 2),
+            ("fold", 0, 3),
+            ("dedup", 0, 4),
+            ("bounded", 0, 5),
+        ]),
+        section(10, &code),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let dec = val.decoded();
+    let module = admit_x64_module_for_target(dec, X64Target::StoreCdylib, None).unwrap();
+    let mut irs: Vec<IrFunc> = (0..dec.code.len())
+        .map(|bi| lower_wasm_to_ir(dec, &module, bi).unwrap())
+        .collect();
+    opt::inline_small_helpers(&mut irs, &module, None).unwrap();
+    let eff = opt::compute_module_effects(&irs, &module, None).unwrap();
+    for ir in &mut irs {
+        opt::optimize_func_stage2(ir, &module, &eff, None).unwrap();
+        verify_ir(ir, &module).unwrap();
+    }
+
+    // 1. Small br_table helper f0 was inlined into f1 (zero Op::Call left).
+    let f1_calls = irs[1]
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|i| matches!(i.op, Op::Call { .. }))
+        .count();
+    assert_eq!(f1_calls, 0, "small br_table helper must be inlined into f1");
+
+    // 2. Nested non-escaping ArrayNewFixed + StructNew in f2 both eliminated by SRA!
+    let f2_allocs = irs[2]
+        .blocks
+        .iter()
+        .flat_map(|bb| bb.insts.iter())
+        .filter(|i| matches!(i.op, Op::ArrayNewFixed { .. } | Op::StructNew { .. }))
+        .count();
+    assert_eq!(
+        f2_allocs,
+        0,
+        "nested non-escaping ArrayNewFixed + StructNew must both be SRA-eliminated; insts={:?}",
+        irs[2].blocks[0]
+            .insts
+            .iter()
+            .map(|i| (i.res, i.op))
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Lower f3 (3 folded allocs) and f4 (2 deduped stubs) in StoreCdylib mode!
+    let layout = CtxLayout::compute(&module, Vec::new()).unwrap();
+    let shared =
+        build_shared_rodata(dec, &module, &layout, None, &CompileBudget::new(None)).unwrap();
+    let base_cfg = AllocConfig {
+        allow_r12: layout.pinned_global.is_none(),
+        allow_r13: false,
+        allow_r14: module.memory.is_none(),
+        has_bmi2: false,
+        allow_xmm16_31: false,
+        is_store: true,
+        n_imports: 0,
+    };
+    let cfg3 = base_cfg.for_function(&irs[3]);
+    let alloc3 = allocate_with_config(&irs[3], cfg3, None).unwrap();
+    let asm3 = super::lower::lower_ir_to_x64(
+        &irs[3],
+        &alloc3,
+        &module,
+        &layout,
+        &shared.consts,
+        TargetIsa::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        asm3.safepoints.len(),
+        1,
+        "3 back-to-back fixed GC allocations must fold into 1 safepoint, got {}",
+        asm3.safepoints.len()
+    );
+
+    let cfg4 = base_cfg.for_function(&irs[4]);
+    let alloc4 = allocate_with_config(&irs[4], cfg4, None).unwrap();
+    let asm4 = super::lower::lower_ir_to_x64(
+        &irs[4],
+        &alloc4,
+        &module,
+        &layout,
+        &shared.consts,
+        TargetIsa::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        asm4.safepoints.len(),
+        1,
+        "2 cold GC stubs with identical root set must deduplicate into 1 shared safepoint, got {}",
+        asm4.safepoints.len()
+    );
+
+    // Full StoreCdylib compile with verify=true must succeed cleanly!
+    let so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("StoreCdylib compile with edge opts must succeed");
+    assert!(!so.is_empty());
+}
