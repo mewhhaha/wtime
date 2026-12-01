@@ -512,6 +512,17 @@ pub struct ExtraMemMeta {
     pub host_ro: bool,
 }
 
+impl ExtraMemMeta {
+    pub(crate) fn host_binding_limit(self) -> u64 {
+        let address_limit = if self.memory64 {
+            1u64 << 48
+        } else {
+            1u64 << 32
+        };
+        self.max_pages.saturating_mul(65_536).min(address_limit)
+    }
+}
+
 /// Returns `true` iff `name` marks an extra linear memory (`mem_index >= 1`) as a
 /// host-bound read-only view memory (`blot_aot_bind_ro_memory` / `blot_aot_unbind_ro_memory`).
 #[inline]

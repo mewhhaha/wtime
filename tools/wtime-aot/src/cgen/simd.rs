@@ -206,7 +206,7 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
         _ => return Err("SIMD access on another memory or missing memory immediate".into()),
     };
     let is_store = matches!(op, 0xfd0b | 0xfd58..=0xfd5b);
-    if memory != 0 && (is_store || !module.host_ro_mems.contains(&memory)) {
+    if memory != 0 && (is_store || !module.host_ro_mems.contains_key(&memory)) {
         return Err("SIMD access on another memory or missing memory immediate".into());
     }
     let vector = if matches!(op, 0xfd0b | 0xfd54..=0xfd5b) {

@@ -2033,8 +2033,8 @@ pub(crate) struct Module {
     pub(crate) fixed32: Option<u64>,
     /// The bytes of a flat 64-bit memory whose minimum and maximum are equal.
     pub(crate) fixed64: Option<u64>,
-    /// Extra memory indices (`>= 1`) exported as statically read-only host view memories (`squid:host_ro*`).
-    pub(crate) host_ro_mems: Vec<u32>,
+    /// Binding limits in bytes for read-only extra memories (`squid:host_ro*`).
+    pub(crate) host_ro_mems: BTreeMap<u32, u64>,
     /// Per-defined-function cold hint mask from the optional `"squid:cold"` v1 custom section.
     pub(crate) squid_cold_funcs: Vec<bool>,
     /// Static `table 0` length and `(slot, func_idx, is64)` entries eligible for
@@ -2080,7 +2080,7 @@ impl Module {
                 rust_type(*v)?;
             }
         }
-        let mut host_ro_mems: Vec<u32> = Vec::new();
+        let mut host_ro_mems = BTreeMap::new();
         if m.memories.len() > 1 {
             if target != Target::BlotCdylib {
                 return Err("more than one memory is not supported".into());
@@ -2103,11 +2103,17 @@ impl Module {
                         "read-only host memory {mi} must be 32-bit, non-shared, 64 KiB page, min_pages == 0"
                     ));
                 }
-                host_ro_mems.push(mi as u32);
+                let addressable_pages = mt.addressable_pages();
+                let max_pages = mt
+                    .limits
+                    .max
+                    .unwrap_or(addressable_pages)
+                    .min(addressable_pages);
+                host_ro_mems.insert(mi as u32, max_pages * 65_536);
             }
             for seg in &m.data {
                 if let SegmentMode::Active { index, .. } = &seg.mode
-                    && host_ro_mems.contains(index)
+                    && host_ro_mems.contains_key(index)
                 {
                     return Err(format!(
                         "active data segment cannot initialize read-only host memory {index}"
@@ -2145,7 +2151,7 @@ impl Module {
                         _ => None,
                     };
                     if let Some(mem) = written_mem
-                        && host_ro_mems.contains(&mem)
+                        && host_ro_mems.contains_key(&mem)
                     {
                         return Err(format!("read-only host memory {mem} cannot be mutated"));
                     }

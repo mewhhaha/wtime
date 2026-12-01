@@ -245,10 +245,13 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   `NULL` handle or while `in_call != 0`), `blot_aot_bind_ro_memory(h, mem_index, ptr, byte_len)`
   / `blot_aot_unbind_ro_memory(h, mem_index)` (bind/clear a host `*const u8` slice
   directly into a statically verified read-only extra memory exported as
-  `"squid:host_ro"` or `"squid:host_ro_*"` with `min_pages == 0`, enforcing exact
-  byte-length bounds and never `munmap`-ing or scrubbing host memory; returns `0`
-  on success, `1` fail-closed on invalid handle, `in_call != 0`, non-RO memory,
-  or `NULL` pointer with non-zero length).
+  `"squid:host_ro"` or `"squid:host_ro_*"` with `min_pages == 0`.
+  The binding must fit the declared maximum, when present, as well as the
+  backend's address limit. Loads check the exact bound byte length. The
+  guest never unmaps or scrubs the host memory. Returns `0` on success and
+  `1` for an invalid handle, an active call, a non-RO memory, a span that
+  exceeds the limit, or a `NULL` pointer with nonzero length. A rejected
+  binding keeps the preceding binding intact).
 - **Parallel pure worker dispatch**: `blot_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
   invokes a static `table 0` defined function matching `(i32×4) -> i32` or `(i64×4) -> i64`
   on any host worker thread while the parent thread is synchronously inside a `host_fn`

@@ -3481,11 +3481,7 @@ pub fn emit_a64_exports(
                 a.mov_imm32(Reg::X9, (mi + 1) as u32);
                 a.cmp_r(false, Reg::X1, Reg::X9);
                 a.b_cond(Cond::Ne, next);
-                let max_bytes = if layout.extra_mem_is64[mi] {
-                    1u64 << 48
-                } else {
-                    1u64 << 32
-                };
+                let max_bytes = module.extra_memories[mi].host_binding_limit();
                 a.mov_imm64(Reg::X9, max_bytes);
                 a.cmp_r(true, Reg::X3, Reg::X9);
                 a.b_cond(Cond::Hi, fail);

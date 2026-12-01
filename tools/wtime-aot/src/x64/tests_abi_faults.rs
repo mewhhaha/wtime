@@ -3143,7 +3143,7 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
 
     // Build a valid multi-memory module:
     //   mem 0: (memory 1 2) exported as "memory"
-    //   mem 1: (memory 0) exported as "squid:host_ro" (read-only host view)
+    //   mem 1: (memory 0 1) exported as "squid:host_ro" (read-only host view)
     //   import 0: env.cb(i32) -> i32 (tests in_call bind/unbind fail-closed)
     //   export "read_u8"(off: i32) -> i32: i32.load8_u (mem=1)
     //   export "read_simd_lane15"(off: i32) -> i32: i8x16.extract_lane_u 15 (v128.load mem=1)
@@ -3163,8 +3163,8 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
     );
     // Function section (3): 4 defined functions of type 0
     push_sec(&mut wasm, 3, &[4, 0, 0, 0, 0]);
-    // Memory section (5): mem 0 = (min=1, max=2), mem 1 = (min=0)
-    push_sec(&mut wasm, 5, &[2, 0x01, 1, 2, 0x00, 0]);
+    // Memory section (5): mem 0 = (min=1, max=2), mem 1 = (min=0, max=1)
+    push_sec(&mut wasm, 5, &[2, 0x01, 1, 2, 0x01, 0, 1]);
     // Export section (7): memory(0), squid:host_ro(1), and 4 funcs (1..=4)
     {
         let mut s = vec![6];
@@ -3318,6 +3318,20 @@ static int run_one(const char *so_path, const char *label) {
     void *h = f_new(&st, test_cb, 0, &tr);
     if (!h || tr != 0) { fprintf(stderr, "[%s] new failed tr=%u\n", label, tr); return 3; }
     st.handle = h;
+
+    // A failed binding must leave the preceding exact-size span in place.
+    static uint8_t limit_buf[65537];
+    limit_buf[65535] = 62;
+    if (f_bind(h, 1, limit_buf, 65536) != 0 || f_bind(h, 1, limit_buf, 65537) == 0) {
+        fprintf(stderr, "[%s] declared host memory limit ignored\n", label); return 28;
+    }
+    uint64_t limit_result = 0;
+    if (f_call(h, (const uint8_t *)"read_u8", 7, 65535, &limit_result, &tr) != 0 || limit_result != 62) {
+        fprintf(stderr, "[%s] preceding host binding was lost\n", label); return 29;
+    }
+    if (f_call(h, (const uint8_t *)"read_u8", 7, 65536, &limit_result, &tr) == 0 || tr != 2) {
+        fprintf(stderr, "[%s] load crossed the declared host memory limit\n", label); return 30;
+    }
 
     // 1. Fail-closed validation checks:
     const uint8_t buf[19] = {

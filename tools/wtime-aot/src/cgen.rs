@@ -1948,7 +1948,7 @@ fn emit_c_function(
     if uses_ml {
         writeln!(out, "  size_t ml = ctx->mem.len;").unwrap();
     }
-    for &ro_m in &module.host_ro_mems {
+    for &ro_m in module.host_ro_mems.keys() {
         writeln!(
             out,
             "  const uint8_t *const wt_ro_ptr_{ro_m} = ctx->ro_ptr_{ro_m}; const size_t wt_ro_len_{ro_m} = ctx->ro_len_{ro_m}; (void)wt_ro_ptr_{ro_m}; (void)wt_ro_len_{ro_m};"
@@ -3149,7 +3149,7 @@ fn try_outline_c_function(
         if uses_ml {
             writeln!(csrc, "  size_t ml = ctx->mem.len;").unwrap();
         }
-        for &ro_m in &module.host_ro_mems {
+        for &ro_m in module.host_ro_mems.keys() {
             writeln!(
                 csrc,
                 "  const uint8_t *const wt_ro_ptr_{ro_m} = ctx->ro_ptr_{ro_m}; const size_t wt_ro_len_{ro_m} = ctx->ro_len_{ro_m}; (void)wt_ro_ptr_{ro_m}; (void)wt_ro_len_{ro_m};"
@@ -3409,7 +3409,7 @@ fn try_outline_c_function(
     if uses_ml {
         writeln!(out, "  size_t ml = ctx->mem.len;").unwrap();
     }
-    for &ro_m in &module.host_ro_mems {
+    for &ro_m in module.host_ro_mems.keys() {
         writeln!(
             out,
             "  const uint8_t *const wt_ro_ptr_{ro_m} = ctx->ro_ptr_{ro_m}; const size_t wt_ro_len_{ro_m} = ctx->ro_len_{ro_m}; (void)wt_ro_ptr_{ro_m}; (void)wt_ro_len_{ro_m};"
@@ -3944,7 +3944,7 @@ fn emit_c_insn(
                 } else {
                     e.push(ValType::I32, "(int32_t)(ml >> 16)")?;
                 }
-            } else if module.host_ro_mems.contains(&mem) {
+            } else if module.host_ro_mems.contains_key(&mem) {
                 e.push(ValType::I32, &format!("(int32_t)(wt_ro_len_{mem} >> 16)"))?;
             } else {
                 return Err(format!("memory.size on unsupported memory {mem}"));
@@ -4025,7 +4025,7 @@ fn emit_c_insn(
                         e.line(&format!("if (WT_UNLIKELY(wt_mcopy(mb, {ml}, (uint32_t)({dst}), (uint32_t)({src}), (uint32_t)({n})))) {go}"));
                     }
                 }
-            } else if dst_mem == 0 && module.host_ro_mems.contains(&src_mem) {
+            } else if dst_mem == 0 && module.host_ro_mems.contains_key(&src_mem) {
                 if module.memory64 {
                     e.declare("tu64_0", "uint64_t");
                     e.declare("tu1", "uint32_t");
@@ -4140,7 +4140,7 @@ fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instruction) -> 
     let Immediate::MemArg { memory, offset, .. } = i.immediate else {
         return Err("memory load missing memarg".into());
     };
-    if memory != 0 && !module.host_ro_mems.contains(&memory) {
+    if memory != 0 && !module.host_ro_mems.contains_key(&memory) {
         return Err("memory load on another memory".into());
     }
     let (a, _) = e.pop()?;
@@ -4666,7 +4666,7 @@ fn generate_c_sources(
         writeln!(types_h, "uint8_t trap; }} R_m{id};").unwrap();
     }
     types_h.push_str("\ntypedef struct Ctx {\n  uintptr_t stack_floor;\n  Mem32Meta mem;\n");
-    for &ro_m in &module.host_ro_mems {
+    for &ro_m in module.host_ro_mems.keys() {
         writeln!(types_h, "  const uint8_t *ro_ptr_{ro_m};").unwrap();
         writeln!(types_h, "  size_t ro_len_{ro_m};").unwrap();
     }
@@ -5887,12 +5887,12 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
     );
     s.push_str(
         "WT_EXPORT int32_t blot_aot_bind_ro_memory(BlotHandle *h, uint32_t mem_index, const uint8_t *ptr, size_t byte_len) {\n\
-         \x20 if (!h || h->ctx.in_call || (byte_len != 0 && !ptr) || (uint64_t)byte_len > (1ULL << 32)) return 1;\n",
+         \x20 if (!h || h->ctx.in_call || (byte_len != 0 && !ptr)) return 1;\n",
     );
-    for &ro_m in &module.host_ro_mems {
+    for (&ro_m, &limit) in &module.host_ro_mems {
         writeln!(
             s,
-            "  if (mem_index == {ro_m}u) {{ h->ctx.ro_ptr_{ro_m} = ptr; h->ctx.ro_len_{ro_m} = byte_len; return 0; }}"
+            "  if (mem_index == {ro_m}u) {{ if ((uint64_t)byte_len > {limit}ULL) return 1; h->ctx.ro_ptr_{ro_m} = ptr; h->ctx.ro_len_{ro_m} = byte_len; return 0; }}"
         )
         .unwrap();
     }
@@ -5903,7 +5903,7 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          WT_EXPORT int32_t blot_aot_unbind_ro_memory(BlotHandle *h, uint32_t mem_index) {\n\
          \x20 if (!h || h->ctx.in_call) return 1;\n",
     );
-    for &ro_m in &module.host_ro_mems {
+    for &ro_m in module.host_ro_mems.keys() {
         writeln!(
             s,
             "  if (mem_index == {ro_m}u) {{ h->ctx.ro_ptr_{ro_m} = NULL; h->ctx.ro_len_{ro_m} = 0; return 0; }}"
