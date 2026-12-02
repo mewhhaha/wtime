@@ -9,8 +9,8 @@ use wtime_validate::{DecodedModule, ExternalKind};
 
 impl Module {
     /// Generates `src/lib.rs` for a Blot ABI 8 `cdylib` loaded by `pen/blot-host`.
-    /// All generated Wasm code (`core` and `p0..pN`) stays 100% `#![forbid(unsafe_code)]`;
-    /// only this thin C-ABI boundary exposes opaque instance & active-call pointers.
+    /// Guest functions use checked BlotMemory operations. The C boundary owns
+    /// the descriptors and the host callback lifetime.
     pub(super) fn blot_lib(
         &self,
         m: &DecodedModule,
@@ -46,11 +46,13 @@ impl Module {
         s.push_str(
             "#[repr(C)]\n\
              pub struct ActiveCall {\n\
-                 ctx: *mut Ctx,\n\
+                 handle: *mut BlotHandle,\n\
                  mem_ptr: *mut u8,\n\
                  mem_len: usize,\n\
+                 ctx: *mut Ctx,\n\
              }\n\n\
              struct HostBridge {\n\
+                 handle: *mut BlotHandle,\n\
                  user_ctx: *mut c_void,\n\
                  host_fn: Option<HostFn>,\n\
              }\n\n\
@@ -73,8 +75,8 @@ impl Module {
                      Ok(Self { ptr, len })\n\
                  }\n\
                  #[inline(always)]\n\
-                 fn as_mut_slice(&mut self) -> &mut [u8] {\n\
-                     unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }\n\
+                 fn memory(&self) -> BlotMemory {\n\
+                     unsafe { BlotMemory::new(self.ptr, self.len) }\n\
                  }\n\
                  #[inline(always)]\n\
                  fn as_mut_ptr(&self) -> *mut u8 {\n\
@@ -92,7 +94,9 @@ impl Module {
                      }\n\
                  }\n\
              }\n\n\
+             #[repr(C)]\n\
              pub struct BlotHandle {\n\
+                 worker_lock: std::sync::Mutex<()>,\n\
                  in_call: std::cell::Cell<bool>,\n\
                  ctx: std::cell::UnsafeCell<Box<Ctx>>,\n\
                  mem: std::cell::UnsafeCell<MemBuf>,\n\
@@ -156,7 +160,7 @@ impl Module {
              #[inline(never)]\n\
              fn set_mxcsr(_val: u32) {}\n\n\
              #[inline(never)]\n\
-             fn run_with_wasm_mxcsr<A, O>(ctx: &mut Ctx, mb: &mut [u8], arg: A, f: fn(&mut Ctx, &mut [u8], A) -> O, save_host_mxcsr: bool) -> O {\n\
+             fn run_with_wasm_mxcsr<A, O>(ctx: &mut Ctx, mb: BlotMemory, arg: A, f: fn(&mut Ctx, BlotMemory, A) -> O, save_host_mxcsr: bool) -> O {\n\
                  let saved = get_mxcsr();\n\
                  if save_host_mxcsr {\n\
                      ctx.host_mxcsr = saved;\n\
@@ -218,14 +222,15 @@ impl Module {
              fn blot_stack_floor() -> usize {\n\
                  stack_floor_for(7 << 20)\n\
              }\n\n\
-             fn host_trampoline(ctx: &mut Ctx, mb: &mut [u8], import_idx: u32, token: u64, arg_bits: u64) -> R<u64> {\n\
+             fn host_trampoline(ctx: &mut Ctx, mb: BlotMemory, import_idx: u32, token: u64, arg_bits: u64) -> R<u64> {\n\
                  if ctx.host_ctx == 0 { return trap(Trap::Host); }\n\
-                 let (user_ctx, host_fn) = unsafe {\n\
+                 let (handle, user_ctx, host_fn) = unsafe {\n\
                      let bridge = &*(ctx.host_ctx as *const HostBridge);\n\
-                     (bridge.user_ctx, bridge.host_fn)\n\
+                     (bridge.handle, bridge.user_ctx, bridge.host_fn)\n\
                  };\n\
                  let Some(host_fn) = host_fn else { return trap(Trap::Host); };\n\
                  let mut active = ActiveCall {\n\
+                     handle,\n\
                      ctx: ctx as *mut Ctx,\n\
                      mem_ptr: mb.as_mut_ptr(),\n\
                      mem_len: mb.len(),\n\
@@ -295,7 +300,7 @@ impl Module {
                      write_trap(trap_out, Trap::MemoryTooLarge);\n\
                      return std::ptr::null_mut();\n\
                  }};\n\
-                 let mut mem = match MemBuf::alloc_zeroed(cap_bytes) {{\n\
+                 let mem = match MemBuf::alloc_zeroed(cap_bytes) {{\n\
                      Ok(m) => m,\n\
                      Err(t) => {{ write_trap(trap_out, t); return std::ptr::null_mut(); }}\n\
                  }};\n\
@@ -304,7 +309,7 @@ impl Module {
                      write_trap(trap_out, Trap::CallStackExhausted);\n\
                      return std::ptr::null_mut();\n\
                  }}\n\
-                 let bridge = Box::into_raw(Box::new(HostBridge {{ user_ctx, host_fn }}));\n\
+                 let bridge = Box::into_raw(Box::new(HostBridge {{ handle: std::ptr::null_mut(), user_ctx, host_fn }}));\n\
                  let host_ctx = bridge as usize;"
         )
         .unwrap();
@@ -360,19 +365,25 @@ impl Module {
             .unwrap();
         }
         s.push_str(
-            "    let init_res = run_with_wasm_mxcsr::<(), R<()>>(&mut ctx, mem.as_mut_slice(), (), |ctx, mb, ()| initialize(ctx, mb), true);\n\
-                 if let Err(t) = init_res {\n\
-                     unsafe { drop(Box::from_raw(bridge)); }\n\
-                     write_trap(trap_out, t);\n\
-                     return std::ptr::null_mut();\n\
-                 }\n\
-                 Box::into_raw(Box::new(BlotHandle {\n\
-                     in_call: std::cell::Cell::new(false),\n\
-                     ctx: std::cell::UnsafeCell::new(ctx),\n\
-                     mem: std::cell::UnsafeCell::new(mem),\n\
-                     bridge,\n\
-                 }))\n\
-                 }\n\n\
+            "    let handle = Box::into_raw(Box::new(BlotHandle {
+                    worker_lock: std::sync::Mutex::new(()),
+                    in_call: std::cell::Cell::new(true),
+                    ctx: std::cell::UnsafeCell::new(ctx),
+                    mem: std::cell::UnsafeCell::new(mem),
+                    bridge,
+                }));
+                unsafe { (*bridge).handle = handle; }
+                let ctx = unsafe { &mut **(*handle).ctx.get() };
+                let mb = unsafe { (*(*handle).mem.get()).memory() };
+                let init_res = run_with_wasm_mxcsr(ctx, mb, (), |ctx, mb, ()| initialize(ctx, mb), true);
+                if let Err(t) = init_res {
+                    unsafe { drop(Box::from_raw(handle)); }
+                    write_trap(trap_out, t);
+                    return std::ptr::null_mut();
+                }
+                unsafe { (*handle).in_call.set(false); }
+                handle
+             }\n\n\
                  #[unsafe(no_mangle)]\n\
                  pub extern \"C\" fn blot_aot_drop(handle: *mut BlotHandle) {\n\
                      if handle.is_null() { return; }\n\
@@ -407,7 +418,7 @@ impl Module {
                              let (ctx_ptr, mem_ptr, mem_len) = unsafe {{ ((*active).ctx, (*active).mem_ptr, (*active).mem_len) }};\n\
                              if ctx_ptr.is_null() || (mem_len > 0 && mem_ptr.is_null()) {{ write_trap(trap_out, Trap::Host); return 2; }}\n\
                              let ctx = unsafe {{ &mut *ctx_ptr }};\n\
-                             let mb = unsafe {{ std::slice::from_raw_parts_mut(if mem_len == 0 {{ std::ptr::NonNull::dangling().as_ptr() }} else {{ mem_ptr }}, mem_len) }};\n\
+                             let mb = unsafe {{ BlotMemory::new(mem_ptr, mem_len) }};\n\
                              if sp_here() <= ctx.stack_floor {{ write_trap(trap_out, Trap::CallStackExhausted); return 1; }}\n\
                              match run_with_wasm_mxcsr::<i32, R<i32>>(ctx, mb, arg, |ctx, mb, arg| {call}, false) {{\n\
                                  Ok(v) => {{ if !res_out.is_null() {{ unsafe {{ *res_out = v; }} }} 0 }}\n\
@@ -425,7 +436,7 @@ impl Module {
                              let mem = unsafe {{ &mut *(*std::ptr::addr_of!((*handle).mem)).get() }};\n\
                              ctx.stack_floor = blot_stack_floor();\n\
                              if sp_here() <= ctx.stack_floor {{ write_trap(trap_out, Trap::CallStackExhausted); return 1; }}\n\
-                             let res = run_with_wasm_mxcsr::<i32, R<i32>>(ctx, mem.as_mut_slice(), arg, |ctx, mb, arg| {call}, true);\n\
+                             let res = run_with_wasm_mxcsr::<i32, R<i32>>(ctx, mem.memory(), arg, |ctx, mb, arg| {call}, true);\n\
                              match res {{\n\
                                  Ok(v) => {{ if !res_out.is_null() {{ unsafe {{ *res_out = v; }} }} 0 }}\n\
                                  Err(Trap::Host) => {{ write_trap(trap_out, Trap::Host); 2 }}\n\
@@ -463,7 +474,7 @@ impl Module {
                      let mem = unsafe {{ &mut *(*std::ptr::addr_of!((*handle).mem)).get() }};\n\
                      ctx.stack_floor = blot_stack_floor();\n\
                      if sp_here() <= ctx.stack_floor {{ write_trap(trap_out, Trap::CallStackExhausted); return 1; }}\n\
-                     let res = run_with_wasm_mxcsr::<(), R<i32>>(ctx, mem.as_mut_slice(), (), |ctx, mb, ()| {call}, true);\n\
+                     let res = run_with_wasm_mxcsr::<(), R<i32>>(ctx, mem.memory(), (), |ctx, mb, ()| {call}, true);\n\
                      match res {{\n\
                          Ok(v) => {{ if !res_out.is_null() {{ unsafe {{ *res_out = v; }} }} 0 }}\n\
                          Err(Trap::Host) => {{ write_trap(trap_out, Trap::Host); 2 }}\n\
@@ -516,7 +527,7 @@ impl Module {
                 let call = self.top_call(f, &args);
                 writeln!(
                     s,
-                    "        {:?} => {{\n            if sp_here() <= ctx.stack_floor {{ Err(Trap::CallStackExhausted) }} else {{\n                run_with_wasm_mxcsr::<u64, R<u64>>(ctx, mem.as_mut_slice(), arg_bits, |ctx, mb, arg_bits| {{ let _ = arg_bits; {call}{rmap} }}, true)\n            }}\n        }},",
+                    "        {:?} => {{\n            if sp_here() <= ctx.stack_floor {{ Err(Trap::CallStackExhausted) }} else {{\n                run_with_wasm_mxcsr::<u64, R<u64>>(ctx, mem.memory(), arg_bits, |ctx, mb, arg_bits| {{ let _ = arg_bits; {call}{rmap} }}, true)\n            }}\n        }},",
                     exp.name
                 )
                 .unwrap();
@@ -579,29 +590,10 @@ impl Module {
                  if handle.is_null() || unsafe { handle_in_call(handle) } { return -1; }\n\
                  let ctx: &mut Ctx = unsafe { &mut **(*std::ptr::addr_of!((*handle).ctx)).get() };\n\
                  ctx.mem.grow(delta_pages)\n\
-             }\n\n\
-             #[unsafe(no_mangle)]\n\
-             pub extern \"C\" fn blot_aot_bind_ro_memory(_handle: *mut BlotHandle, _mem_index: u32, _ptr: *const u8, _byte_len: usize) -> i32 {\n\
-                 1\n\
-             }\n\n\
-             #[unsafe(no_mangle)]\n\
-             pub extern \"C\" fn blot_aot_unbind_ro_memory(_handle: *mut BlotHandle, _mem_index: u32) -> i32 {\n\
-                 1\n\
-             }\n\n\
-             #[unsafe(no_mangle)]\n\
-             pub extern \"C\" fn blot_aot_bind_rw_memory(_handle: *mut BlotHandle, _mem_index: u32, _ptr: *mut u8, _byte_len: usize) -> i32 {\n\
-                 1\n\
-             }\n\n\
-             #[unsafe(no_mangle)]\n\
-             pub extern \"C\" fn blot_aot_unbind_rw_memory(_handle: *mut BlotHandle, _mem_index: u32) -> i32 {\n\
-                 1\n\
-             }\n\n\
-             #[unsafe(no_mangle)]\n\
-             pub extern \"C\" fn blot_aot_call_pure_worker(_ac: *const ActiveCall, _table_slot: u32, _args4: *const u64, _res_out: *mut u64, trap_out: *mut u8) -> i32 {\n\
-                 if !trap_out.is_null() { unsafe { *trap_out = 5; } }\n\
-                 1\n\
              }\n\n",
         );
+        self.emit_host_bindings(&mut s);
+        self.emit_pure_worker(&mut s);
 
         // Exported globals read/write.
         s.push_str(
@@ -675,5 +667,140 @@ impl Module {
         }
         s.push_str("        _ => 1,\n    }\n}\n");
         Ok(s)
+    }
+}
+
+impl Module {
+    fn emit_host_bindings(&self, s: &mut String) {
+        for (role, slots, qualifier) in [
+            ("ro", &self.host_ro_mems, "const"),
+            ("rw", &self.host_rw_mems, "mut"),
+        ] {
+            writeln!(s, "#[unsafe(no_mangle)]\npub extern \"C\" fn blot_aot_bind_{role}_memory(h: *mut BlotHandle, index: u32, ptr: *{qualifier} u8, len: usize) -> i32 {{").unwrap();
+            s.push_str("if h.is_null() || unsafe { handle_in_call(h) } { return 1; }\n");
+            s.push_str("let start = ptr.addr();\nlet Some(end) = start.checked_add(len) else { return 1; };\nif ptr.is_null() && len != 0 { return 1; }\n");
+            s.push_str("let mem = unsafe { &*(*h).mem.get() };\nif mem.memory().overlaps(start, end) { return 1; }\nlet ctx = unsafe { &mut **(*h).ctx.get() };\n");
+            for m in self.host_rw_mems.keys() {
+                writeln!(
+                    s,
+                    "if index != {m} && ctx.view{m}.overlaps(start, end) {{ return 1; }}"
+                )
+                .unwrap();
+            }
+            if role == "rw" {
+                for m in self.host_ro_mems.keys() {
+                    writeln!(s, "if ctx.view{m}.overlaps(start, end) {{ return 1; }}").unwrap();
+                }
+            }
+            s.push_str("match index {\n");
+            for (m, limit) in slots {
+                let bound = if role == "rw" {
+                    format!("ctx.bound{m} = true;")
+                } else {
+                    String::new()
+                };
+                writeln!(s, "{m} if len as u64 <= {limit} => {{ ctx.view{m} = unsafe {{ BlotMemory::new(ptr as *mut u8, len) }}; {bound} 0 }},").unwrap();
+            }
+            s.push_str("_ => 1,\n}\n}\n");
+            writeln!(s, "#[unsafe(no_mangle)]\npub extern \"C\" fn blot_aot_unbind_{role}_memory(h: *mut BlotHandle, index: u32) -> i32 {{").unwrap();
+            s.push_str("if h.is_null() || unsafe { handle_in_call(h) } { return 1; }\nlet ctx = unsafe { &mut **(*h).ctx.get() };\nmatch index {\n");
+            for m in slots.keys() {
+                let unbind = if role == "rw" {
+                    format!("ctx.bound{m} = false;")
+                } else {
+                    String::new()
+                };
+                writeln!(
+                    s,
+                    "{m} => {{ ctx.view{m} = Default::default(); {unbind} 0 }},"
+                )
+                .unwrap();
+            }
+            s.push_str("_ => 1,\n}\n}\n");
+        }
+    }
+
+    fn emit_pure_worker(&self, s: &mut String) {
+        s.push_str(r#"
+#[unsafe(no_mangle)]
+pub extern "C" fn blot_aot_call_pure_worker(ac: *const ActiveCall, slot: u32, args4: *const u64, res_out: *mut u64, trap_out: *mut u8) -> i32 {
+    if ac.is_null() || args4.is_null() {
+        write_trap(trap_out, Trap::Host);
+        return 2;
+    }
+    let handle = unsafe { (*ac).handle };
+    if handle.is_null() || !unsafe { handle_in_call(handle) } {
+        write_trap(trap_out, Trap::Host);
+        return 2;
+    }
+    let ctx_ptr = unsafe { (*ac).ctx };
+    let parent = unsafe { &*ctx_ptr };
+"#);
+        for m in self.host_rw_mems.keys() {
+            writeln!(
+                s,
+                "if parent.bound{m} {{ write_trap(trap_out, Trap::Host); return 2; }}"
+            )
+            .unwrap();
+        }
+        let len = self.pure_worker_table_len;
+        if len == 0 {
+            s.push_str("write_trap(trap_out, Trap::TableOutOfBounds); return 1;\n}\n");
+            return;
+        }
+        writeln!(
+            s,
+            "if slot >= {len} {{ write_trap(trap_out, Trap::TableOutOfBounds); return 1; }}"
+        )
+        .unwrap();
+        // A module may have thousands of globals. Allocate its worker snapshot
+        // directly on the heap, and give each owned table independent storage.
+        s.push_str(
+            r#"
+    let raw = unsafe { std::alloc::alloc(std::alloc::Layout::new::<Ctx>()).cast::<Ctx>() };
+    if raw.is_null() { write_trap(trap_out, Trap::AllocationFailed); return 1; }
+    unsafe { raw.copy_from_nonoverlapping(parent, 1); }
+"#,
+        );
+        for tbl in self.mut_extern_tables.keys() {
+            writeln!(
+                s,
+                "unsafe {{ std::ptr::addr_of_mut!((*raw).t{tbl}).write(Box::default()); }}"
+            )
+            .unwrap();
+        }
+        s.push_str("let mut worker = unsafe { Box::from_raw(raw) };\n");
+        for tbl in self.mut_extern_tables.keys() {
+            writeln!(s, "worker.t{tbl} = match zeroed_u64(parent.t{tbl}.len()) {{ Ok(t) => t, Err(e) => {{ write_trap(trap_out, e); return 1; }} }}; worker.t{tbl}.copy_from_slice(&parent.t{tbl});").unwrap();
+        }
+        s.push_str(r#"
+    worker.mem.max_pages = (worker.mem.len >> 16) as u64;
+    worker.host_ctx = 0;
+    worker.stack_floor = blot_stack_floor();
+    if sp_here() <= worker.stack_floor { write_trap(trap_out, Trap::CallStackExhausted); return 1; }
+    let mb = unsafe { BlotMemory::new((*ac).mem_ptr, (*ac).mem_len).for_worker(&(*handle).worker_lock) };
+    let args = unsafe { args4.cast::<[u64; 4]>().read() };
+    let result: R<u64> = run_with_wasm_mxcsr(&mut worker, mb, (slot, args), |ctx, mb, (slot, args)| match slot {
+"#);
+        for &(slot, f, is64) in &self.pure_workers {
+            let ty = if is64 { "i64" } else { "i32" };
+            let args = (0..4)
+                .map(|i| format!("args[{i}] as {ty}"))
+                .collect::<Vec<_>>();
+            let call = self.top_call(f, &args);
+            let cast = if is64 { "as u64" } else { "as u32 as u64" };
+            writeln!(s, "{slot} => ({call}).map(|v| v {cast}),").unwrap();
+        }
+        s.push_str(
+            r#"
+        _ => Err(Trap::IndirectCall),
+    }, false);
+    match result {
+        Ok(v) => { if !res_out.is_null() { unsafe { *res_out = v; } } 0 }
+        Err(t) => { write_trap(trap_out, t); if t == Trap::Host { 2 } else { 1 } }
+    }
+}
+"#,
+        );
     }
 }

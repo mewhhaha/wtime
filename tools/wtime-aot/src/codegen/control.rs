@@ -463,8 +463,14 @@ impl Function<'_> {
             }
             0x28..=0x35 | 0xfd00 => self.load(e, i)?,
             0x36..=0x3e | 0xfd0b => self.store(e, i)?,
+            0xfd01..=0xfd0a | 0xfd54..=0xfd5d if self.module.target == Target::BlotCdylib => {
+                self.simd_memory(e, i)?
+            }
             0x3f => {
-                if !self.module.memory64 {
+                let mem = index()?;
+                if mem != 0 {
+                    e.push(ValType::I32, &format!("(ctx.view{mem}.len() >> 16) as i32"))?;
+                } else if !self.module.memory64 {
                     if let Some(bytes) = self.module.fixed32 {
                         e.push_plain(ValType::I32, format!("({}i32)", bytes >> 16));
                     } else {
@@ -530,6 +536,15 @@ impl Function<'_> {
                 let (n, _) = e.pop()?;
                 let (src, _) = e.pop()?;
                 let (dst, _) = e.pop()?;
+                if self.module.target == Target::BlotCdylib {
+                    let Immediate::Pair(dst_mem, src_mem) = i.immediate else {
+                        return Err("memory.copy immediate".into());
+                    };
+                    let dest = self.blot_memory(dst_mem);
+                    let source = self.blot_memory(src_mem);
+                    e.line(&format!("t!({dest}.copy_from({dst} as u32, {source}, {src} as u32, {n} as u32){suf});"));
+                    return Ok(());
+                }
                 let literal = n.trim_matches(['(', ')']);
                 let constant = literal
                     .strip_suffix("i32")
@@ -537,9 +552,6 @@ impl Function<'_> {
                     .and_then(|k| k.parse::<usize>().ok());
                 let ml = self.ml();
                 match constant {
-                    Some(k @ 1..=COPY_INLINE) if !self.module.memory64 && self.module.target == Target::BlotCdylib => {
-                        e.line(&format!("t!(m32s::copy_n::<{k}>(mb, {ml}, {dst} as u32, {src} as u32){suf});"))
-                    }
                     Some(k @ 1..=COPY_INLINE) if !self.module.memory64 => {
                         e.line(&format!("t!(m32::copy_n::<CAP32, {k}>(mb, {ml}, {dst} as u32, {src} as u32){suf});"))
                     }
@@ -551,9 +563,6 @@ impl Function<'_> {
                     }
                     Some(k @ 1..=COPY_INLINE) => {
                         e.line(&format!("t!(m64::copy_n::<{k}>(mb, {ml}, &mut ctx.outer, {dst} as u64, {src} as u64){suf});"))
-                    }
-                    _ if !self.module.memory64 && self.module.target == Target::BlotCdylib => {
-                        e.line(&format!("t!(m32s::copy(mb, {ml}, {dst} as u32, {src} as u32, {n} as u32){suf});"));
                     }
                     _ if !self.module.memory64 => {
                         e.line(&format!("t!(m32::copy::<CAP32>(mb, {ml}, {dst} as u32, {src} as u32, {n} as u32){suf});"));
@@ -568,6 +577,13 @@ impl Function<'_> {
                 let (n, _) = e.pop()?;
                 let (value, _) = e.pop()?;
                 let (dst, _) = e.pop()?;
+                if self.module.target == Target::BlotCdylib {
+                    let dest = self.blot_memory(index()?);
+                    e.line(&format!(
+                        "t!({dest}.fill({dst} as u32, {value} as u8, {n} as u32){suf});"
+                    ));
+                    return Ok(());
+                }
                 let literal = n.trim_matches(['(', ')']);
                 let constant = literal
                     .strip_suffix("i32")
@@ -575,9 +591,6 @@ impl Function<'_> {
                     .and_then(|k| k.parse::<usize>().ok());
                 let ml = self.ml();
                 match constant {
-                    Some(k @ 1..=COPY_INLINE) if !self.module.memory64 && self.module.target == Target::BlotCdylib => {
-                        e.line(&format!("t!(m32s::fill_n::<{k}>(mb, {ml}, {dst} as u32, {value} as u8){suf});"))
-                    }
                     Some(k @ 1..=COPY_INLINE) if !self.module.memory64 => {
                         e.line(&format!("t!(m32::fill_n::<CAP32, {k}>(mb, {ml}, {dst} as u32, {value} as u8){suf});"))
                     }
@@ -589,9 +602,6 @@ impl Function<'_> {
                     }
                     Some(k @ 1..=COPY_INLINE) => {
                         e.line(&format!("t!(m64::fill_n::<{k}>(mb, {ml}, &mut ctx.outer, {dst} as u64, {value} as u8){suf});"))
-                    }
-                    _ if !self.module.memory64 && self.module.target == Target::BlotCdylib => {
-                        e.line(&format!("t!(m32s::fill(mb, {ml}, {dst} as u32, {value} as u8, {n} as u32){suf});"));
                     }
                     _ if !self.module.memory64 => {
                         e.line(&format!("t!(m32::fill::<CAP32>(mb, {ml}, {dst} as u32, {value} as u8, {n} as u32){suf});"));
@@ -629,6 +639,11 @@ impl Function<'_> {
                     ValType::V128,
                     &format!("(({a} as u64 as u128) | (({a} as u64 as u128) << 64))"),
                 )?;
+            }
+            0xfd16 => {
+                let lane = index()?;
+                let (v, _) = e.pop()?;
+                e.push(ValType::I32, &format!("({v} >> {}) as u8 as i32", lane * 8))?;
             }
             0xfd1d => {
                 let lane = index()?;

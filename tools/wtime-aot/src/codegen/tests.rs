@@ -553,3 +553,254 @@ fn generate_blot_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[cfg(target_os = "linux")]
+fn host_views_fixture() -> Vec<u8> {
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, enc_str, export_sec, func_sec, section, type_sec, wasm_module,
+    };
+    let mut imports = vec![2];
+    for (module, name) in [("env", "inspect"), ("squid:par", "dispatch")] {
+        enc_str(&mut imports, module);
+        enc_str(&mut imports, name);
+        imports.extend([0, 0]);
+    }
+    let mut exports = vec![
+        ("memory".to_owned(), 2, 0),
+        ("squid:host_ro".into(), 2, 1),
+        ("squid:host_rw".into(), 2, 2),
+        ("squid:host_rw_second".into(), 2, 3),
+        ("squid:host_ro_second".into(), 2, 4),
+    ];
+    // Wasm index 2 is the real four-argument worker installed in table slot 0.
+    let mut bodies = vec![enc_body(&[], &[0x20, 0])];
+    let mut add = |name: &str, body: &[u8]| {
+        exports.push((name.into(), 0, bodies.len() as u32 + 2));
+        bodies.push(enc_body(&[], body));
+    };
+    add("inspect", &[0x20, 0, 0x10, 0]);
+    add("dispatch", &[0x20, 0, 0x10, 1]);
+    // The host supplies dst/src offsets in mem0 words 0 and 1, and length as an argument.
+    let offsets = [0x41, 0, 0x28, 2, 0, 0x41, 4, 0x28, 2, 0];
+    for (dst, src) in [(0, 0), (0, 1), (0, 2), (2, 0), (2, 1), (2, 2), (3, 2)] {
+        let mut op = offsets.to_vec();
+        op.extend([0x20, 0, 0xfc, 10, dst, src, 0x20, 0]);
+        add(&format!("copy{dst}{src}"), &op);
+    }
+    add(
+        "fill",
+        &[0x41, 0, 0x28, 2, 0, 0x41, 33, 0x20, 0, 0xfc, 11, 2, 0x20, 0],
+    );
+    // Write and read back 32 bits at the requested byte offset in RW.
+    add(
+        "scalar",
+        &[
+            0x20, 0, 0x41, 42, 0x36, 0x42, 2, 0, 0x20, 0, 0x28, 0x42, 2, 0,
+        ],
+    );
+    add(
+        "vector",
+        &[
+            0x20, 0, 0x41, 0, 0xfd, 0, 0x40, 1, 0, 0xfd, 11, 0x40, 2, 0, 0x20, 0, 0xfd, 0, 0x40, 2,
+            0, 0xfd, 0x16, 15,
+        ],
+    );
+    // Replace lane 3 with RO[1], store just that lane to RW, read it back.
+    add(
+        "lane",
+        &[
+            0x20, 0, 0x41, 1, 0x41, 0, 0xfd, 0, 0x40, 2, 0, 0xfd, 0x54, 0x40, 1, 0, 3, 0xfd, 0x58,
+            0x40, 2, 0, 3, 0x20, 0, 0x2d, 0x40, 2, 0,
+        ],
+    );
+    add("size", &[0x3f, 2]);
+    for op in (1..=10).chain([0x5c, 0x5d]) {
+        // Load from RO at argument + 1 and store all result lanes in RW.
+        add(
+            &format!("simd{op}"),
+            &[
+                0x41, 0, 0x20, 0, 0xfd, op, 0x40, 1, 1, 0xfd, 11, 0x40, 2, 0, 0x20, 0,
+            ],
+        );
+    }
+    // A worker reads a byte from RO, writes it to its own mem0 offset and returns it.
+    let worker_index = bodies.len() as u32 + 2;
+    bodies.push(enc_body(
+        &[],
+        &[
+            0x20, 1, 0x20, 0, 0x2d, 0x40, 1, 0, 0x3a, 0, 0, 0x20, 1, 0x2d, 0, 0,
+        ],
+    ));
+    let mut types = vec![0; bodies.len()];
+    types[0] = 1;
+    *types.last_mut().unwrap() = 1;
+    let exports: Vec<_> = exports
+        .iter()
+        .map(|(n, k, i)| (n.as_str(), *k, *i))
+        .collect();
+    wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[0x7f; 4], &[0x7f])]),
+        section(2, &imports),
+        func_sec(&types),
+        section(4, &[1, 0x70, 1, 2, 2]),
+        section(5, &[5, 1, 1, 3, 1, 0, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1]),
+        export_sec(&exports),
+        section(9, &[1, 0, 0x41, 0, 0x0b, 2, 2, worker_index as u8]),
+        code_sec(&bodies),
+    ])
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rust_host_views_native() {
+    use std::{path::Path, process::Command};
+
+    let root = crate::build::create_fresh_test_root("rust-host-views");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let project = root.0.join("guest");
+    let wasm = host_views_fixture();
+    let generate = |target| {
+        generate_target(
+            &wasm,
+            &project,
+            "host-views",
+            &manifest.join("rt"),
+            "views.wasm",
+            false,
+            target,
+        )
+    };
+    assert!(
+        generate(Target::GooseBin)
+            .unwrap_err()
+            .contains("more than one memory")
+    );
+    generate(Target::BlotCdylib).unwrap();
+
+    let run = |cmd: &mut Command| {
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd:?}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.0.join("target"));
+    let target = std::path::absolute(target).unwrap();
+    run(Command::new(env!("CARGO"))
+        .arg("build")
+        .arg("--offline")
+        .current_dir(&project)
+        .env("CARGO_TARGET_DIR", &target)
+        .env("RUSTFLAGS", "-Dwarnings"));
+    let driver = root.0.join("driver");
+    let cc = match crate::cgen::detect_cc_with_deadline("native", None, None) {
+        Ok(cc) => cc,
+        Err(err)
+            if std::env::var_os("WTIME_AOT_REQUIRE_NATIVE_TESTS").is_some_and(|v| v == "1") =>
+        {
+            panic!("{err}")
+        }
+        Err(_) => return,
+    };
+    run(Command::new(&cc.cc_path)
+        .arg(manifest.join("src/x64/tests_abi_faults/host_rw_driver.c"))
+        .args(["-ldl", "-o"])
+        .arg(&driver));
+    run(Command::new(driver)
+        .arg(target.join("debug/libhost_views.so"))
+        .arg("rust"));
+    let simd_driver = root.0.join("simd-driver");
+    run(Command::new(cc.cc_path)
+        .arg(manifest.join("src/codegen/host_views_driver.c"))
+        .arg(target.join("debug/libhost_views.so"))
+        .arg("-pthread")
+        .arg("-o")
+        .arg(&simd_driver));
+    run(&mut Command::new(simd_driver));
+}
+
+#[test]
+fn rust_host_view_admission() {
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, section, type_sec, wasm_module,
+    };
+    let root = crate::build::create_fresh_test_root("rust-view-admission");
+    let reject =
+        |roles: &[(&str, u8, u32)], extra: &[u8], code: &[u8], data: Option<&[u8]>, error: &str| {
+            let mut memories = vec![3, 1, 1, 3];
+            memories.extend(extra);
+            memories.extend([1, 0, 1]);
+            let mut sections = vec![
+                type_sec(&[(&[], &[])]),
+                func_sec(&[0]),
+                section(5, &memories),
+                export_sec(roles),
+            ];
+            if data.is_some() {
+                sections.push(section(12, &[1]));
+            }
+            sections.push(code_sec(&[enc_body(&[], code)]));
+            if let Some(data) = data {
+                sections.push(section(11, data));
+            }
+            let err = generate_target(
+                &wasm_module(&sections),
+                &root.0,
+                "reject",
+                &root.0,
+                "bad.wasm",
+                false,
+                Target::BlotCdylib,
+            )
+            .unwrap_err();
+            assert!(err.contains(error), "{err}: expected {error}");
+        };
+    let roles = [("squid:host_ro", 2, 1), ("squid:host_rw_dst", 2, 2)];
+    let valid = [1, 0, 1];
+    let zeros = [0x41, 0, 0x41, 0, 0x41, 0];
+    for tail in [&[0xfc, 10, 1, 2][..], &[0xfc, 10, 1, 0], &[0xfc, 11, 1]] {
+        reject(
+            &roles,
+            &valid,
+            &[zeros.as_slice(), tail].concat(),
+            None,
+            "cannot be mutated",
+        );
+    }
+    for mem in [1, 2] {
+        let error = if mem == 1 {
+            "cannot be mutated"
+        } else {
+            "grow or initialize"
+        };
+        reject(&roles, &valid, &[0x41, 0, 0x40, mem, 0x1a], None, error);
+        reject(
+            &roles,
+            &valid,
+            &[zeros.as_slice(), &[0xfc, 8, 0, mem]].concat(),
+            Some(&[1, 1, 1, 42]),
+            error,
+        );
+        reject(
+            &roles,
+            &valid,
+            &[],
+            Some(&[1, 2, mem, 0x41, 0, 0x0b, 1, 42]),
+            "active data",
+        );
+    }
+    reject(
+        &[roles[0], roles[1], ("squid:host_rw_conflict", 2, 1)],
+        &valid,
+        &[],
+        None,
+        "conflicting",
+    );
+    for extra in [&[0, 0][..], &[1, 1, 1], &[5, 0, 1], &[3, 0, 1]] {
+        reject(&roles, extra, &[], None, "host memory");
+    }
+}

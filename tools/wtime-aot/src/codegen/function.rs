@@ -572,7 +572,10 @@ impl Function<'_> {
                     }
                 }
                 (0x12..=0x15, _) => sites += 1,
-                (0x28..=0x3e | 0x3f | 0x40 | 0xfc0a | 0xfc0b | 0xfd00 | 0xfd0b, _) if !is_fixed => {
+                (
+                    0x28..=0x3e | 0x3f | 0x40 | 0xfc0a | 0xfc0b | 0xfd00..=0xfd0b | 0xfd54..=0xfd5d,
+                    _,
+                ) if !is_fixed => {
                     uses_ml = true;
                 }
                 _ => {}
@@ -897,7 +900,7 @@ impl Function<'_> {
                             }
                         }
                     }
-                    0x28..=0x3e | 0xfc0a | 0xfc0b | 0xfd00 | 0xfd0b => {
+                    0x28..=0x3e | 0xfc0a | 0xfc0b | 0xfd00..=0xfd0b | 0xfd54..=0xfd5d => {
                         for &s in &open {
                             region_mem_ops[s] += 1;
                         }

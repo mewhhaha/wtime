@@ -243,13 +243,12 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   `in_call != 0`, or limit failure), `blot_aot_get_global` (returns `1` on
   `NULL` handle or while `in_call != 0`), `blot_aot_set_global` (returns `1` on
   `NULL` handle or while `in_call != 0`).
-- **Host views.** C, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
+- **Host views.** C, Rust, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
   pages, minimum zero and an explicit maximum. A memory export named
   `squid:host_ro` or prefixed `squid:host_ro_` declares a read-only view;
   `squid:host_rw` or `squid:host_rw_` declares an exclusive writable view.
   Each index has one role. Host memories reject active data, `memory.init`
   and `memory.grow`. Writes to RO are rejected during compilation.
-  Rust rejects RW modules and exposes failing RW binding stubs.
   Store rejects RW modules.
   ```c
   int32_t blot_aot_bind_ro_memory(BlotHandle *, uint32_t mem_index, const uint8_t *ptr, size_t byte_len);
@@ -259,24 +258,26 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   ```
   Bind and unbind require an idle handle and a matching role. Binding checks
   the declared maximum, permits a null pointer only for an empty slice, and
-  rejects native address wrap. On C, AArch64 and x64, host spans must be outside the
+  rejects native address wrap. Host spans must be outside the
   guest memory reservations. RO slices may overlap each other. Each nonempty
   RW slice must be disjoint from all other bindings. Adjacent spans are valid.
   Success returns zero. Failure returns one and preserves the previous binding.
   The caller keeps each span valid and grants exclusive access to RW bytes
   until unbind, including during callbacks. Unbind after return or trap
   before releasing the storage. The guest never frees or scrubs a host span.
+  `memory.size` returns the live byte length divided by 65536, rounded down.
   All accesses use the live byte length. Bulk operations check the complete
   range of each operand before writing. A zero-byte access permits the end offset.
 - **Parallel pure worker dispatch**: `blot_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
   invokes a static `table 0` defined function matching `(i32×4) -> i32` or `(i64×4) -> i64`
   on any host worker thread while the parent thread is synchronously inside a `host_fn`
-  callback (`ac->ctx->in_call != 0`). On C, AArch64 and x64 any bound RW slot, including
+  callback (`ac->ctx->in_call != 0`). On C, Rust, AArch64 and x64 any bound RW slot, including
   an empty binding, blocks this entry point and the `squid:par.dispatch` import
-  with host failure 2 and `TRAP_HOST` (19). Each allowed call copies `ac->ctx` onto the worker thread's
-  own stack, clamps `stack_floor` to the worker stack, disables `host_fn` (`TRAP_HOST`) and
+  with host failure 2 and `TRAP_HOST` (19). Each allowed call takes a private snapshot of `ac->ctx`,
+  clamps `stack_floor` to the worker stack, disables `host_fn` (`TRAP_HOST`) and
   `memory.grow` (`-1`), and shares read/write `ac->mem` and bound `squid:host_ro*` views
-  zero-copy across concurrent threads with independent per-thread guard-page trap recovery.
+  zero-copy across concurrent threads. Rust checks byte ranges explicitly and synchronizes
+  worker accesses to memory 0. Guard-page backends recover traps independently on each thread.
 - **Handle lifetime & serialization**: a `BlotHandle` is single-threaded and
   must not be called concurrently from multiple host threads. During a
   synchronous `host_fn` callback, the handle is marked `in_call != 0`; all

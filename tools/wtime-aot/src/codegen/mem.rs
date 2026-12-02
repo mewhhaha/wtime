@@ -82,19 +82,96 @@ impl Function<'_> {
         }
     }
 
-    fn memarg(&self, i: &Instruction) -> Res<u64> {
-        match i.immediate {
-            Immediate::MemArg {
-                memory: 0, offset, ..
-            } => Ok(offset),
-            _ => Err("memory instruction on another memory".into()),
+    pub(super) fn blot_memory(&self, memory: u32) -> String {
+        if memory == 0 {
+            format!("mb.active({})", self.ml())
+        } else {
+            format!("ctx.view{memory}")
         }
+    }
+
+    fn memarg(&self, i: &Instruction) -> Res<(u32, u64)> {
+        match i.immediate {
+            Immediate::MemArg { memory, offset, .. } => Ok((memory, offset)),
+            _ => Err("expected memory immediate".into()),
+        }
+    }
+
+    fn blot_load(&self, memory: u32, bits: usize, address: &str, offset: u64, suf: &str) -> String {
+        let view = self.blot_memory(memory);
+        format!("u{bits}::from_le_bytes(t!({view}.load({address} as u32, {offset}){suf}))")
+    }
+
+    pub(super) fn simd_memory(&self, e: &mut Emitter, i: &Instruction) -> Res<()> {
+        let (memory, offset, lane) = match &i.immediate {
+            Immediate::MemLane {
+                memory,
+                offset,
+                lane,
+                ..
+            } => (*memory, *offset, *lane),
+            Immediate::Bytes(bs) if bs.len() == 17 => (
+                u32::from_le_bytes(bs[12..16].try_into().unwrap()),
+                u64::from_le_bytes(bs[4..12].try_into().unwrap()),
+                bs[16],
+            ),
+            _ => {
+                let (memory, offset) = self.memarg(i)?;
+                (memory, offset, 0)
+            }
+        };
+        let op = i.opcode;
+        let vector = if matches!(op, 0xfd54..=0xfd5b) {
+            e.pop()?.0
+        } else {
+            String::new()
+        };
+        let address = e.pop()?.0;
+        let bits = match op {
+            0xfd01..=0xfd06 | 0xfd5d => 64,
+            0xfd07..=0xfd0a => 8 << (op - 0xfd07),
+            0xfd54..=0xfd5b => 8 << ((op - 0xfd54) % 4),
+            0xfd5c => 32,
+            _ => return Err(format!("SIMD memory opcode {op:#x}")),
+        };
+        let shift = usize::from(lane) * bits;
+        let suf = try_suffix(e.ret_abi)?;
+        if matches!(op, 0xfd58..=0xfd5b) {
+            let view = self.blot_memory(memory);
+            e.line(&format!("t!({view}.store({address} as u32, {offset}, (({vector} >> {shift}) as u{bits}).to_le_bytes()){suf});"));
+            return Ok(());
+        }
+        let raw = self.blot_load(memory, bits, &address, offset, &suf);
+        let expr = match op {
+            0xfd01..=0xfd06 => {
+                let width = 8 << ((op - 0xfd01) / 2);
+                let wide = 2 * width;
+                let cast = if op % 2 == 1 {
+                    format!("as i{width} as i{wide}")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{{ let raw = {raw}; (0..{}).fold(0u128, |v, i| v | ((((raw >> (i * {width})) as u{width} {cast} as u{wide} as u128)) << (i * {wide}))) }}",
+                    64 / width
+                )
+            }
+            0xfd07..=0xfd0a => {
+                let ones = u128::MAX / ((1u128 << bits) - 1);
+                format!("({raw} as u128) * {ones}u128")
+            }
+            0xfd54..=0xfd57 => format!(
+                "({vector} & !((u{bits}::MAX as u128) << {shift})) | (({raw} as u128) << {shift})"
+            ),
+            _ => format!("{raw} as u128"),
+        };
+        e.push(ValType::V128, &expr)
     }
 
     pub(super) fn load(&self, e: &mut Emitter, i: &Instruction) -> Res<()> {
         let ml = self.ml();
         let suf = try_suffix(e.ret_abi)?;
-        let offset = self.memarg(i)?;
+        let (memory, offset) = self.memarg(i)?;
         let (a, _) = e.pop()?;
         // (bytes, result type, conversion of the loaded unsigned integer)
         let (n, t, conversion) = match i.opcode {
@@ -116,7 +193,7 @@ impl Function<'_> {
             op => return Err(format!("load {op:#x}")),
         };
         let loaded = if !self.module.memory64 && self.module.target == Target::BlotCdylib {
-            format!("t!(m32s::l{}(mb, {ml}, {a} as u32, {offset}){suf})", n * 8)
+            self.blot_load(memory, n * 8, &a, offset, &suf)
         } else if !self.module.memory64 {
             format!("t!(m32::l{}(mb, {ml}, {a} as u32, {offset}){suf})", n * 8)
         } else if self.module.cap64.is_some() {
@@ -144,7 +221,7 @@ impl Function<'_> {
     pub(super) fn store(&self, e: &mut Emitter, i: &Instruction) -> Res<()> {
         let ml = self.ml();
         let suf = try_suffix(e.ret_abi)?;
-        let offset = self.memarg(i)?;
+        let (memory, offset) = self.memarg(i)?;
         let (v, _) = e.pop()?;
         let (a, _) = e.pop()?;
         // (bytes, the stored unsigned integer)
@@ -160,10 +237,8 @@ impl Function<'_> {
             op => return Err(format!("store {op:#x}")),
         };
         let store = if !self.module.memory64 && self.module.target == Target::BlotCdylib {
-            format!(
-                "t!(m32s::s{}(mb, {ml}, {a} as u32, {offset}, {value}){suf});",
-                n * 8
-            )
+            let view = self.blot_memory(memory);
+            format!("t!({view}.store({a} as u32, {offset}, ({value}).to_le_bytes()){suf});")
         } else if !self.module.memory64 {
             format!(
                 "t!(m32::s{}(mb, {ml}, {a} as u32, {offset}, {value}){suf});",
