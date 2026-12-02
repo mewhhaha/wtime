@@ -567,12 +567,13 @@ fn x64_vidx_shell_hash_isolates_spectre_and_size_modes_and_stack_scrub_survives_
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(b"call run 0\n")
-            .unwrap();
+        if let Err(err) = child.stdin.take().unwrap().write_all(b"call run 0\n") {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe,
+                "unexpected stdin write error: {err}"
+            );
+        }
         let out = child.wait_with_output().unwrap();
         let stdout = std::str::from_utf8(&out.stdout).unwrap();
         assert!(

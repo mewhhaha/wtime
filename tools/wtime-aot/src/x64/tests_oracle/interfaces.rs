@@ -199,16 +199,30 @@ fn oracle_standalone_x64_cli_parse_u64_rejects_invalid_and_overflow() {
     std::fs::write(&bin_path, &elf).unwrap();
     std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o700)).unwrap();
 
+    let run_bin = |args: &[&str]| -> std::process::Output {
+        for _ in 0..20 {
+            match std::process::Command::new(&bin_path).args(args).output() {
+                Ok(out) => return out,
+                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(err) => panic!("spawning {} failed: {err}", bin_path.display()),
+            }
+        }
+        std::process::Command::new(&bin_path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
     // Valid flags must exit 0.
-    let ok_st = std::process::Command::new(&bin_path)
-        .args([
-            "--memory-limit-pages",
-            "64",
-            "--output-limit",
-            "18446744073709551615",
-        ])
-        .status()
-        .unwrap();
+    let ok_st = run_bin(&[
+        "--memory-limit-pages",
+        "64",
+        "--output-limit",
+        "18446744073709551615",
+    ])
+    .status;
     assert!(
         ok_st.success(),
         "valid numeric flags should succeed: {ok_st}"
@@ -227,10 +241,7 @@ fn oracle_standalone_x64_cli_parse_u64_rejects_invalid_and_overflow() {
         &["--output-limit", "100x"][..],
         &["--output-limit", "18446744073709551616"][..],
     ] {
-        let out = std::process::Command::new(&bin_path)
-            .args(args)
-            .output()
-            .unwrap();
+        let out = run_bin(args);
         assert!(
             !out.status.success(),
             "malformed standalone flag {args:?} must fail closed"
