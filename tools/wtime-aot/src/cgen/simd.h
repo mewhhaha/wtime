@@ -1,4 +1,12 @@
 // Fixed-width Wasm SIMD on the C backend's little-endian targets.
+#if defined(__SSSE3__)
+#include <tmmintrin.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 // Keep the scalar v128 ABI. Use vector types inside helpers so packed operations
 // stay packed even when automatic loop and SLP vectorization are disabled.
 #define WT_SIMD_TYPE(tag, scalar) \
@@ -41,9 +49,24 @@ static inline wt_v128 wt_simd_replace(wt_v128 v, unsigned bits, unsigned lane, u
 #define WT_UNARY(op) static inline wt_v128 wt_simd_##op(wt_v128 a)
 #define WT_BINARY(op) static inline wt_v128 wt_simd_##op(wt_v128 a, wt_v128 b)
 WT_BINARY(0e) { // i8x16.swizzle
+#if defined(__SSSE3__)
+    __m128i bytes, indices;
+    memcpy(&bytes, &a, 16);
+    memcpy(&indices, &b, 16);
+    // Valid lanes keep their low nibble. Every other index sets the
+    // shuffle's high-bit zero flag, including values that saturate.
+    indices = _mm_adds_epu8(indices, _mm_set1_epi8(0x70));
+    bytes = _mm_shuffle_epi8(bytes, indices);
+    wt_v128 result;
+    memcpy(&result, &bytes, 16);
+    return result;
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    return wt_from_u8((wt_u8)vqtbl1q_u8((uint8x16_t)wt_as_u8(a), (uint8x16_t)wt_as_u8(b)));
+#else
     wt_u8 x = wt_as_u8(a), idx = wt_as_u8(b), r;
     for (unsigned i = 0; i < 16; ++i) r[i] = idx[i] < 16 ? x[idx[i]] : 0;
     return wt_from_u8(r);
+#endif
 }
 
 #define WT_CMP(op, src, dst, pred) \
@@ -104,7 +127,6 @@ WT_INT_UNARY(c0, c1, c3, 64)
 #undef WT_INT_UNARY
 
 #if defined(__SSE2__)
-#include <emmintrin.h>
 static inline int32_t wt_simd_64(wt_v128 a) {
     __m128i bytes;
     __builtin_memcpy(&bytes, &a, sizeof(bytes));
@@ -206,18 +228,33 @@ WT_SAT(93, u16, 8, -, 0, 65535)
 WT_ZIP(82, i16, i16, 8, WT_CLAMP(((int32_t)x[i] * y[i] + 16384) >> 15, -32768, 32767))
 #undef WT_CLAMP
 
-#define WT_MINMAX(min, max, tag, lanes) \
-    WT_ZIP(min, tag, tag, lanes, x[i] < y[i] ? x[i] : y[i]) \
-    WT_ZIP(max, tag, tag, lanes, x[i] > y[i] ? x[i] : y[i])
-WT_MINMAX(76, 78, i8, 16)
-WT_MINMAX(77, 79, u8, 16)
-WT_MINMAX(96, 98, i16, 8)
-WT_MINMAX(97, 99, u16, 8)
-WT_MINMAX(b6, b8, i32, 4)
-WT_MINMAX(b7, b9, u32, 4)
+// Comparisons produce all-ones or zero per lane. Select the input bits
+// directly so min/max stay packed without loop or SLP vectorization.
+#define WT_MINMAX(min, max, tag, bits) \
+    WT_BINARY(min) { \
+        wt_u##bits mask = (wt_u##bits)(wt_as_##tag(a) < wt_as_##tag(b)); \
+        return wt_simd_52(a, b, wt_from_u##bits(mask)); \
+    } \
+    WT_BINARY(max) { \
+        wt_u##bits mask = (wt_u##bits)(wt_as_##tag(a) > wt_as_##tag(b)); \
+        return wt_simd_52(a, b, wt_from_u##bits(mask)); \
+    }
+WT_MINMAX(76, 78, i8, 8)
+WT_MINMAX(77, 79, u8, 8)
+WT_MINMAX(96, 98, i16, 16)
+WT_MINMAX(97, 99, u16, 16)
+WT_MINMAX(b6, b8, i32, 32)
+WT_MINMAX(b7, b9, u32, 32)
 #undef WT_MINMAX
-WT_ZIP(7b, u8, u8, 16, ((uint32_t)x[i] + y[i] + 1u) >> 1)
-WT_ZIP(9b, u16, u16, 8, ((uint32_t)x[i] + y[i] + 1u) >> 1)
+// Rounded unsigned averages without widening or overflow.
+#define WT_AVGR(op, bits) \
+    WT_BINARY(op) { \
+        wt_u##bits x = wt_as_u##bits(a), y = wt_as_u##bits(b); \
+        return wt_from_u##bits((x | y) - ((x ^ y) >> 1)); \
+    }
+WT_AVGR(7b, 8)
+WT_AVGR(9b, 16)
+#undef WT_AVGR
 
 WT_MAP(7c, i8, i16, 8, x[2 * i] + x[2 * i + 1])
 WT_MAP(7d, u8, u16, 8, x[2 * i] + x[2 * i + 1])
