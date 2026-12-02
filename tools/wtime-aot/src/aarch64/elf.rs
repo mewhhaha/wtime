@@ -2,13 +2,17 @@
 //! wtime-aot cdylib ABI 8 shared libraries (`ET_DYN`, zero `DT_NEEDED`, zero dynamic relocations)
 //! and standalone static Linux AArch64 executables (`ET_EXEC`, zero `PT_INTERP`).
 //!
-//! Uses 64 KiB (`0x10000`) segment alignment so emitted binaries run cleanly across
-//! 4 KiB, 16 KiB, and 64 KiB Linux AArch64 kernels.
+//! Uses standard compact `ld.lld` ELF64 layout: `PT_LOAD` segments are 4 KiB
+//! (`0x1000`) aligned in the file while maintaining 64 KiB (`0x10000`) virtual
+//! page separation (`p_vaddr >= p_offset`, `(p_vaddr - p_offset) % 0x10000 == 0`,
+//! `p_align = 0x10000`), so emitted binaries are compact on disk and run cleanly
+//! across 4 KiB, 16 KiB, and 64 KiB Linux AArch64 kernels.
 
 use std::collections::BTreeSet;
 
 use crate::x64::elf::ExportDef;
 
+const FILE_ALIGN: usize = 0x1000; // 4 KiB compact file alignment between PT_LOAD segments
 const SEG_ALIGN: usize = 0x10000; // 64 KiB universal Linux AArch64 page alignment
 const EM_AARCH64: u16 = 183;
 
@@ -18,6 +22,28 @@ fn checked_align_up(n: usize, a: usize) -> Result<usize, String> {
     n.checked_add(mask)
         .map(|v| v & !mask)
         .ok_or_else(|| "aarch64 ELF layout size overflow".to_string())
+}
+
+/// Computes the compact `ld.lld`-style virtual address for a `PT_LOAD` segment at
+/// file offset `p_offset` following a previous segment ending at `prev_vaddr_end`.
+///
+/// Guarantees:
+/// - `p_vaddr >= p_offset`
+/// - `(p_vaddr - p_offset) % SEG_ALIGN == 0` (congruent mod 4 KiB, 16 KiB, and 64 KiB)
+/// - `(p_vaddr & !(SEG_ALIGN - 1)) >= align_up(prev_vaddr_end, SEG_ALIGN)` (strictly
+///   64 KiB page-disjoint from the preceding segment, preserving W^X on all page sizes).
+fn compact_seg_vaddr(prev_vaddr_end: usize, p_offset: usize) -> Result<usize, String> {
+    let page_base = checked_align_up(prev_vaddr_end, SEG_ALIGN)?;
+    let page_off = p_offset & (SEG_ALIGN - 1);
+    let mut vaddr = page_base
+        .checked_add(page_off)
+        .ok_or_else(|| "aarch64 ELF layout vaddr overflow".to_string())?;
+    while vaddr < p_offset {
+        vaddr = vaddr
+            .checked_add(SEG_ALIGN)
+            .ok_or_else(|| "aarch64 ELF layout vaddr overflow".to_string())?;
+    }
+    Ok(vaddr)
 }
 
 fn elf_hash(name: &[u8]) -> u32 {
@@ -51,6 +77,7 @@ fn put_u64(buf: &mut [u8], off: usize, v: u64) {
 /// Planned Linux AArch64 ELF64 `ET_DYN` shared library layout.
 pub struct A64ElfSoLayout {
     pub rodata_vaddr: usize,
+    pub text_off: usize,
     pub text_vaddr: usize,
     planned_rodata_len: usize,
     export_names: Vec<String>,
@@ -111,10 +138,12 @@ impl A64ElfSoLayout {
         let seg0_end = rodata_vaddr
             .checked_add(rodata_len)
             .ok_or("rodata overflow")?;
-        let text_vaddr = checked_align_up(seg0_end, SEG_ALIGN)?;
+        let text_off = checked_align_up(seg0_end, FILE_ALIGN)?;
+        let text_vaddr = compact_seg_vaddr(seg0_end, text_off)?;
 
         Ok(Self {
             rodata_vaddr,
+            text_off,
             text_vaddr,
             planned_rodata_len: rodata_len,
             export_names: owned_names,
@@ -129,14 +158,24 @@ impl A64ElfSoLayout {
         })
     }
 
-    /// Virtual address of the 64-byte writable `GuardState` tail inside `PT_LOAD 2`
-    /// when emitting a `--guard-pages` `ET_DYN` image for a `.text` section of `text_len` bytes.
-    pub fn guard_state_vaddr_for(&self, text_len: usize) -> Result<usize, String> {
-        let seg1_end = self
+    fn dyn_layout_for(&self, text_len: usize) -> Result<(usize, usize), String> {
+        let text_file_end = self
+            .text_off
+            .checked_add(text_len)
+            .ok_or("aarch64 ELF: text file offset overflow")?;
+        let dyn_off = checked_align_up(text_file_end, FILE_ALIGN)?;
+        let text_vaddr_end = self
             .text_vaddr
             .checked_add(text_len)
             .ok_or("aarch64 ELF: text size overflow")?;
-        let dyn_vaddr = checked_align_up(seg1_end, SEG_ALIGN)?;
+        let dyn_vaddr = compact_seg_vaddr(text_vaddr_end, dyn_off)?;
+        Ok((dyn_off, dyn_vaddr))
+    }
+
+    /// Virtual address of the 64-byte writable `GuardState` tail inside `PT_LOAD 2`
+    /// when emitting a `--guard-pages` `ET_DYN` image for a `.text` section of `text_len` bytes.
+    pub fn guard_state_vaddr_for(&self, text_len: usize) -> Result<usize, String> {
+        let (_dyn_off, dyn_vaddr) = self.dyn_layout_for(text_len)?;
         // 7 dynamic entries (including DT_FLAGS_1 = DF_1_NODELETE) * 16 bytes = 112 bytes.
         dyn_vaddr
             .checked_add(7 * 16)
@@ -177,8 +216,7 @@ impl A64ElfSoLayout {
         }
 
         let seg0_end = self.rodata_vaddr + rodata.len();
-        let seg1_end = self.text_vaddr + text.len();
-        let dyn_vaddr = checked_align_up(seg1_end, SEG_ALIGN)?;
+        let (dyn_off, dyn_vaddr) = self.dyn_layout_for(text.len())?;
         let dyn_size = if use_guard_pages { 7 * 16 } else { 6 * 16 };
         let rw_size = if use_guard_pages {
             dyn_size + 64
@@ -203,7 +241,7 @@ impl A64ElfSoLayout {
             shstrtab.extend_from_slice(name.as_bytes());
             shstrtab.push(0);
         }
-        let shstrtab_off = dyn_vaddr + rw_size;
+        let shstrtab_off = dyn_off + rw_size;
         let shoff = checked_align_up(shstrtab_off + shstrtab.len(), 8)?;
         let total_size = shoff + 8 * 64;
         let mut img = vec![0u8; total_size];
@@ -249,13 +287,13 @@ impl A64ElfSoLayout {
             1,
             1,
             5,
-            self.text_vaddr,
+            self.text_off,
             self.text_vaddr,
             text.len(),
             SEG_ALIGN,
         );
-        ph(&mut img, 2, 1, 6, dyn_vaddr, dyn_vaddr, rw_size, SEG_ALIGN);
-        ph(&mut img, 3, 2, 6, dyn_vaddr, dyn_vaddr, dyn_size, 8);
+        ph(&mut img, 2, 1, 6, dyn_off, dyn_vaddr, rw_size, SEG_ALIGN);
+        ph(&mut img, 3, 2, 6, dyn_off, dyn_vaddr, dyn_size, 8);
         ph(&mut img, 4, 0x6474_e551, 6, 0, 0, 0, 16); // PT_GNU_STACK (RW, non-exec)
 
         // .dynsym + .hash + .dynstr + .rodata + .text
@@ -285,7 +323,7 @@ impl A64ElfSoLayout {
         }
         img[self.dynstr_off..self.dynstr_off + self.dynstr.len()].copy_from_slice(&self.dynstr);
         img[self.rodata_vaddr..self.rodata_vaddr + rodata.len()].copy_from_slice(rodata);
-        img[self.text_vaddr..self.text_vaddr + text.len()].copy_from_slice(text);
+        img[self.text_off..self.text_off + text.len()].copy_from_slice(text);
 
         // .dynamic
         let mut dyn_entries: Vec<(u64, u64)> = vec![
@@ -300,8 +338,8 @@ impl A64ElfSoLayout {
         }
         dyn_entries.push((0, 0)); // DT_NULL
         for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
-            put_u64(&mut img, dyn_vaddr + i * 16, tag);
-            put_u64(&mut img, dyn_vaddr + i * 16 + 8, val);
+            put_u64(&mut img, dyn_off + i * 16, tag);
+            put_u64(&mut img, dyn_off + i * 16 + 8, val);
         }
         img[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(&shstrtab);
 
@@ -393,7 +431,7 @@ impl A64ElfSoLayout {
             1,
             6,
             self.text_vaddr,
-            self.text_vaddr,
+            self.text_off,
             text.len(),
             0,
             0,
@@ -407,7 +445,7 @@ impl A64ElfSoLayout {
             6,
             3,
             dyn_vaddr,
-            dyn_vaddr,
+            dyn_off,
             dyn_size,
             3,
             0,
@@ -449,9 +487,11 @@ impl A64ElfExecLayout {
     pub fn plan(rodata_len: usize) -> Result<Self, String> {
         let rodata_off = checked_align_up(64 + 3 * 56, 16)?;
         let rodata_vaddr = Self::BASE_VADDR + rodata_off;
-        let seg0_end = rodata_off + rodata_len;
-        let text_off = checked_align_up(seg0_end, SEG_ALIGN)?;
-        let text_vaddr = Self::BASE_VADDR + text_off;
+        let seg0_end = rodata_off
+            .checked_add(rodata_len)
+            .ok_or("rodata overflow")?;
+        let text_off = checked_align_up(seg0_end, FILE_ALIGN)?;
+        let text_vaddr = compact_seg_vaddr(Self::BASE_VADDR + seg0_end, text_off)?;
         Ok(Self {
             base_vaddr: Self::BASE_VADDR,
             rodata_off,

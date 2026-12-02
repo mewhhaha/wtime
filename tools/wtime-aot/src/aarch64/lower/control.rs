@@ -948,13 +948,19 @@ impl<'a> LowerA64<'a> {
 
     pub(super) fn emit_call_inst(&mut self, res: Option<Val>, op: Op) -> Result<(), String> {
         match op {
-            Op::Call { func, args, rets } => self.emit_call_abi(args, rets, None, Some(func))?,
+            Op::Call { func, args, rets } => {
+                self.clear_known_young();
+                self.emit_call_abi(args, rets, None, Some(func))?;
+            }
             Op::CallIndirect {
                 ci_id,
                 idx,
                 args,
                 rets,
-            } => self.emit_call_abi(args, rets, Some((ci_id, idx)), None)?,
+            } => {
+                self.clear_known_young();
+                self.emit_call_abi(args, rets, Some((ci_id, idx)), None)?;
+            }
             Op::ExnAlloc { tag, args } => {
                 let r = res.unwrap();
                 let (ref fields, rec_size) = self.layout.tag_layouts[tag as usize];

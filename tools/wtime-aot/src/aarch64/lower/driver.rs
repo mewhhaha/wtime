@@ -369,8 +369,9 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
     }
     let mut pushed_callee_mask = 0u8;
     for &r in &used_callee_gp {
-        debug_assert!((19..=23).contains(&r.0));
-        pushed_callee_mask |= 1u8 << (r.0 - 19);
+        if (19..=23).contains(&r.0) {
+            pushed_callee_mask |= 1u8 << (r.0 - 19);
+        }
     }
     let mut l = LowerA64 {
         is_cold,
@@ -398,6 +399,12 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         restore_ctx_stub: None,
         edge_tramps: Vec::new(),
         edge_tramp_cache: HashMap::new(),
+        gc_alloc_stubs: Vec::new(),
+        bump_helpers: HashMap::new(),
+        bump_helper_order: Vec::new(),
+        card_mark_stubs: Vec::new(),
+        known_young: Vec::new(),
+        young_trail: Vec::new(),
         cur_bb: 0,
         cur_inst: 0,
         elided_gc_null_checks: elided_gc_null_checks(ir, budget)?,
@@ -665,6 +672,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
             let ep = l.epilogue_ok_lbl();
             l.asm.bind(ep);
             l.emit_epilogue_body();
+            l.flush_gc_stubs()?;
             l.finish_restore_ctx_stub();
             l.asm.start_cold();
         }
@@ -682,7 +690,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
             .peek()
             .filter(|&&(next, _)| next == fragment)
             .map(|&(_, next)| next);
-        if bid != 0 && l.ir.blocks[bid as usize].is_loop_header {
+        if !l.alloc.optimize_for_size && bid != 0 && l.ir.blocks[bid as usize].is_loop_header {
             while (l.asm.pos() & 15) != 0 {
                 l.asm.nop();
             }
@@ -713,6 +721,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         };
         l.cur_bb = bid;
         l.live_flags = None;
+        l.clear_known_young();
         let bb = &l.ir.blocks[bid as usize];
         let mut ii = 0usize;
         while ii < bb.insts.len() {
@@ -817,27 +826,42 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         l.asm.b(l.bb_labels[target_bb as usize]);
     }
 
+    // 3b. Emit cold out-of-line GC collect stubs, per-function bump helpers, and card-mark stubs
+    //     BEFORE trap stubs so any newly requested `TRAP_ALLOC_FAILED` label gets bound below.
+    l.flush_gc_stubs()?;
+
     // 4. Emit epilogues & cold trap stubs.
-    if !split && let Some(ep) = l.epilogue_ok {
+    let has_trap_epilogue = l.epilogue_trap.is_some()
+        || l.trap_prop.is_some()
+        || l.trap_interrupt.is_some()
+        || !l.trap_stubs.is_empty();
+    let share_ok_trap_epilogue =
+        !split && l.alloc.optimize_for_size && l.epilogue_ok.is_some() && has_trap_epilogue;
+    if !split
+        && !share_ok_trap_epilogue
+        && let Some(ep) = l.epilogue_ok
+    {
         l.asm.bind(ep);
         l.emit_epilogue_body();
     }
-    if l.epilogue_trap.is_some()
-        || l.trap_prop.is_some()
-        || l.trap_interrupt.is_some()
-        || !l.trap_stubs.is_empty()
-    {
+    if has_trap_epilogue {
         let ep_trap = l.epilogue_trap_lbl();
-        for (code, lbl) in l.trap_stubs.iter().copied() {
+        let n_traps = l.trap_stubs.len();
+        for (idx, (code, lbl)) in l.trap_stubs.iter().copied().enumerate() {
             l.asm.bind(lbl);
             l.asm.mov_imm32(SGP1, u32::from(code));
-            l.asm.b(ep_trap);
+            if idx + 1 < n_traps {
+                l.asm.b(ep_trap);
+            }
         }
         if let Some(lbl) = l.trap_interrupt {
             l.asm.bind(lbl);
         }
         if let Some(lbl) = l.trap_prop {
             l.asm.bind(lbl);
+        }
+        if share_ok_trap_epilogue && let Some(ep) = l.epilogue_ok {
+            l.asm.bind(ep);
         }
         l.asm.bind(ep_trap);
         l.emit_epilogue_body();

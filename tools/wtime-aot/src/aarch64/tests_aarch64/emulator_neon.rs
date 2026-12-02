@@ -146,6 +146,43 @@ impl A64Vm {
                 }
             }
             self.v[rd] = out;
+        } else if (insn & 0xff3f_fc00) == 0x6e20_6800 {
+            // UADALP Vd.<T>, Vn.<2T> (128-bit)
+            let size = (insn >> 22) & 3;
+            let src = self.v[rn];
+            let acc = self.v[rd];
+            let mut out = [0u8; 16];
+            match size {
+                0 => {
+                    for i in 0..8 {
+                        let a = u16::from_le_bytes(acc[2 * i..2 * i + 2].try_into().unwrap());
+                        let s = a
+                            .wrapping_add(u16::from(src[2 * i]))
+                            .wrapping_add(u16::from(src[2 * i + 1]));
+                        out[2 * i..2 * i + 2].copy_from_slice(&s.to_le_bytes());
+                    }
+                }
+                1 => {
+                    for i in 0..4 {
+                        let cur = u32::from_le_bytes(acc[4 * i..4 * i + 4].try_into().unwrap());
+                        let a = u16::from_le_bytes(src[4 * i..4 * i + 2].try_into().unwrap());
+                        let b = u16::from_le_bytes(src[4 * i + 2..4 * i + 4].try_into().unwrap());
+                        let s = cur.wrapping_add(u32::from(a)).wrapping_add(u32::from(b));
+                        out[4 * i..4 * i + 4].copy_from_slice(&s.to_le_bytes());
+                    }
+                }
+                2 => {
+                    for i in 0..2 {
+                        let cur = u64::from_le_bytes(acc[8 * i..8 * i + 8].try_into().unwrap());
+                        let a = u32::from_le_bytes(src[8 * i..8 * i + 4].try_into().unwrap());
+                        let b = u32::from_le_bytes(src[8 * i + 4..8 * i + 8].try_into().unwrap());
+                        let s = cur.wrapping_add(u64::from(a)).wrapping_add(u64::from(b));
+                        out[8 * i..8 * i + 8].copy_from_slice(&s.to_le_bytes());
+                    }
+                }
+                _ => return Err(format!("A64Vm: bad uadalp size {size}")),
+            }
+            self.v[rd] = out;
         } else if (insn & 0xdf3f_fc00) == 0x4e20_2800 {
             // SADDLP (U=0) / UADDLP (U=1) 128-bit
             let unsigned = ((insn >> 29) & 1) != 0;
@@ -614,8 +651,9 @@ impl A64Vm {
                 }
             }
             self.v[rd] = out;
-        } else if (insn & 0xff80_fc00) == 0x4f00_0400 && ((insn >> 19) & 15) != 0 {
-            // SSHR Vd.<T>, Vn.<T>, #shift (Q=1)
+        } else if (insn & 0xdf80_fc00) == 0x4f00_0400 && ((insn >> 19) & 15) != 0 {
+            // SSHR (U=0) / USHR (U=1) Vd.<T>, Vn.<T>, #shift (Q=1)
+            let unsigned = ((insn >> 29) & 1) != 0;
             let enc = (insn >> 16) & 0x7f;
             let immh = enc >> 3;
             let (size, base_w) = if (immh & 8) != 0 {
@@ -633,28 +671,132 @@ impl A64Vm {
             match size {
                 0 => {
                     for i in 0..16 {
-                        out[i] = ((src[i] as i8) >> shift.min(7)) as u8;
+                        out[i] = if unsigned {
+                            if shift >= 8 { 0 } else { src[i] >> shift }
+                        } else {
+                            ((src[i] as i8) >> shift.min(7)) as u8
+                        };
                     }
                 }
                 1 => {
                     for i in 0..8 {
-                        let x = i16::from_le_bytes(src[2 * i..2 * i + 2].try_into().unwrap());
-                        out[2 * i..2 * i + 2].copy_from_slice(&(x >> shift.min(15)).to_le_bytes());
+                        if unsigned {
+                            let x = u16::from_le_bytes(src[2 * i..2 * i + 2].try_into().unwrap());
+                            let r = if shift >= 16 { 0 } else { x >> shift };
+                            out[2 * i..2 * i + 2].copy_from_slice(&r.to_le_bytes());
+                        } else {
+                            let x = i16::from_le_bytes(src[2 * i..2 * i + 2].try_into().unwrap());
+                            out[2 * i..2 * i + 2]
+                                .copy_from_slice(&(x >> shift.min(15)).to_le_bytes());
+                        }
                     }
                 }
                 2 => {
                     for i in 0..4 {
-                        let x = i32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap());
-                        out[4 * i..4 * i + 4].copy_from_slice(&(x >> shift.min(31)).to_le_bytes());
+                        if unsigned {
+                            let x = u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap());
+                            let r = if shift >= 32 { 0 } else { x >> shift };
+                            out[4 * i..4 * i + 4].copy_from_slice(&r.to_le_bytes());
+                        } else {
+                            let x = i32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap());
+                            out[4 * i..4 * i + 4]
+                                .copy_from_slice(&(x >> shift.min(31)).to_le_bytes());
+                        }
                     }
                 }
                 3 => {
                     for i in 0..2 {
-                        let x = i64::from_le_bytes(src[8 * i..8 * i + 8].try_into().unwrap());
-                        out[8 * i..8 * i + 8].copy_from_slice(&(x >> shift.min(63)).to_le_bytes());
+                        if unsigned {
+                            let x = u64::from_le_bytes(src[8 * i..8 * i + 8].try_into().unwrap());
+                            let r = if shift >= 64 { 0 } else { x >> shift };
+                            out[8 * i..8 * i + 8].copy_from_slice(&r.to_le_bytes());
+                        } else {
+                            let x = i64::from_le_bytes(src[8 * i..8 * i + 8].try_into().unwrap());
+                            out[8 * i..8 * i + 8]
+                                .copy_from_slice(&(x >> shift.min(63)).to_le_bytes());
+                        }
                     }
                 }
                 _ => unreachable!(),
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xbf20_fc00) == 0x2e20_0000 {
+            // UADDL / UADDL2
+            let high = ((insn >> 30) & 1) != 0;
+            let size = (insn >> 22) & 3;
+            let (a, b) = (self.v[rn], self.v[rm]);
+            let base = if high { 8 } else { 0 };
+            let mut out = [0u8; 16];
+            match size {
+                0 => {
+                    for i in 0..8 {
+                        let r = u16::from(a[base + i]) + u16::from(b[base + i]);
+                        out[2 * i..2 * i + 2].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                1 => {
+                    for i in 0..4 {
+                        let x = u16::from_le_bytes(
+                            a[base + 2 * i..base + 2 * i + 2].try_into().unwrap(),
+                        );
+                        let y = u16::from_le_bytes(
+                            b[base + 2 * i..base + 2 * i + 2].try_into().unwrap(),
+                        );
+                        out[4 * i..4 * i + 4]
+                            .copy_from_slice(&(u32::from(x) + u32::from(y)).to_le_bytes());
+                    }
+                }
+                2 => {
+                    for i in 0..2 {
+                        let x = u32::from_le_bytes(
+                            a[base + 4 * i..base + 4 * i + 4].try_into().unwrap(),
+                        );
+                        let y = u32::from_le_bytes(
+                            b[base + 4 * i..base + 4 * i + 4].try_into().unwrap(),
+                        );
+                        out[8 * i..8 * i + 8]
+                            .copy_from_slice(&(u64::from(x) + u64::from(y)).to_le_bytes());
+                    }
+                }
+                _ => return Err(format!("A64Vm: bad uaddl size {size}")),
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xbf20_fc00) == 0x2e20_1000 {
+            // UADDW / UADDW2
+            let high = ((insn >> 30) & 1) != 0;
+            let size = (insn >> 22) & 3;
+            let (a, b) = (self.v[rn], self.v[rm]);
+            let base = if high { 8 } else { 0 };
+            let mut out = [0u8; 16];
+            match size {
+                0 => {
+                    for i in 0..8 {
+                        let x = u16::from_le_bytes(a[2 * i..2 * i + 2].try_into().unwrap());
+                        let r = x.wrapping_add(u16::from(b[base + i]));
+                        out[2 * i..2 * i + 2].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                1 => {
+                    for i in 0..4 {
+                        let x = u32::from_le_bytes(a[4 * i..4 * i + 4].try_into().unwrap());
+                        let y = u16::from_le_bytes(
+                            b[base + 2 * i..base + 2 * i + 2].try_into().unwrap(),
+                        );
+                        out[4 * i..4 * i + 4]
+                            .copy_from_slice(&x.wrapping_add(u32::from(y)).to_le_bytes());
+                    }
+                }
+                2 => {
+                    for i in 0..2 {
+                        let x = u64::from_le_bytes(a[8 * i..8 * i + 8].try_into().unwrap());
+                        let y = u32::from_le_bytes(
+                            b[base + 4 * i..base + 4 * i + 4].try_into().unwrap(),
+                        );
+                        out[8 * i..8 * i + 8]
+                            .copy_from_slice(&x.wrapping_add(u64::from(y)).to_le_bytes());
+                    }
+                }
+                _ => return Err(format!("A64Vm: bad uaddw size {size}")),
             }
             self.v[rd] = out;
         } else if (insn & 0x9f80_fc00) == 0x0f00_a400 {

@@ -1494,12 +1494,16 @@ impl<'a> LowerA64<'a> {
             Op::MemSize => {
                 let r = res.unwrap();
                 let d = self.gp_write_reg(r);
-                if self.layout.is_store {
-                    self.asm
-                        .ldr_uimm(true, MEM_LEN_REG, CTX_REG, OFF_MEM_RESERVE_BYTES as u32);
-                    self.asm.ldr_uimm(true, MEM_LEN_REG, MEM_LEN_REG, 8);
+                if let Some(cap) = self.layout.fixed_mem_bytes {
+                    self.asm.mov_imm64(d, cap >> 16);
+                } else {
+                    if self.layout.is_store {
+                        self.asm
+                            .ldr_uimm(true, MEM_LEN_REG, CTX_REG, OFF_MEM_RESERVE_BYTES as u32);
+                        self.asm.ldr_uimm(true, MEM_LEN_REG, MEM_LEN_REG, 8);
+                    }
+                    self.asm.lsr_imm(true, d, MEM_LEN_REG, 16);
                 }
-                self.asm.lsr_imm(true, d, MEM_LEN_REG, 16);
                 self.gp_commit(r, d);
             }
             Op::MemGrow(delta) => {

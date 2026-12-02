@@ -14,7 +14,7 @@ use crate::x64::CtxLayout;
 use crate::x64::ir::{IrFunc, Val, ValRange};
 use crate::x64::module::X64Module;
 use driver::FunctionAssembly;
-use gc::GcAllocBatchAction;
+use gc::{CardMarkStub, ColdGcAllocStub, GcAllocBatchAction, SharedGcKey};
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -91,6 +91,12 @@ struct LowerA64<'a> {
     restore_ctx_stub: Option<Label>,
     edge_tramps: Vec<(Label, u32, ValRange)>,
     edge_tramp_cache: HashMap<(u32, u32, u32), Label>,
+    gc_alloc_stubs: Vec<ColdGcAllocStub>,
+    bump_helpers: HashMap<SharedGcKey, Label>,
+    bump_helper_order: Vec<(SharedGcKey, Label)>,
+    card_mark_stubs: Vec<CardMarkStub>,
+    known_young: Vec<bool>,
+    young_trail: Vec<u32>,
     cur_bb: u32,
     cur_inst: u32,
     is_cold: bool,

@@ -294,3 +294,20 @@ pub(super) fn elf_section_range(elf: &[u8], name: &[u8]) -> std::ops::Range<usiz
     let start = u64_at(section + 24);
     start..start + u64_at(section + 32)
 }
+
+pub(super) fn elf_section_vaddr(elf: &[u8], name: &[u8]) -> u64 {
+    let u16_at = |at| u16::from_le_bytes(elf[at..at + 2].try_into().unwrap()) as usize;
+    let u32_at = |at| u32::from_le_bytes(elf[at..at + 4].try_into().unwrap()) as usize;
+    let u64_at = |at| u64::from_le_bytes(elf[at..at + 8].try_into().unwrap()) as usize;
+    let header = |i| u64_at(40) + i * u16_at(58);
+    let strings = u64_at(header(u16_at(62)) + 24);
+    let section = (0..u16_at(60))
+        .map(header)
+        .find(|&at| {
+            elf[strings + u32_at(at)..]
+                .strip_prefix(name)
+                .is_some_and(|s| s.first() == Some(&0))
+        })
+        .unwrap();
+    u64_at(section + 16) as u64
+}

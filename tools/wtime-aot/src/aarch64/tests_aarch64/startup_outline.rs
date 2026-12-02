@@ -1,7 +1,7 @@
 use wtime_runtime::{Config, Engine, External, Linker, RunOutcome, Store, Value};
 
 use super::emulator::{A64Vm, RET_SENTINEL};
-use super::helpers::{elf_section_range, verify_store_elf_and_desc};
+use super::helpers::{elf_section_range, elf_section_vaddr, verify_store_elf_and_desc};
 use crate::aarch64::{A64CompileOptions, A64CompiledImage};
 use crate::x64::module::{X64Target, x64_validate_features, x64_validate_limits};
 
@@ -53,9 +53,12 @@ fn aarch64_store_startup_split_relocates_jump_tables_and_gc_return_pcs() {
     };
     let (base_elf, base) = compile(None).unwrap();
     let target_at = |elf: &[u8], table: usize, index: usize| {
+        let text_off = elf_section_range(elf, b".text").start;
+        let text_va = elf_section_vaddr(elf, b".text") as usize;
         let at = table + 4 * index;
         let delta = i32::from_le_bytes(elf[at..at + 4].try_into().unwrap());
-        table.wrapping_add_signed(delta as isize)
+        let target_va = table.wrapping_add_signed(delta as isize);
+        target_va - (text_va - text_off)
     };
     let dispatch_block = |elf: &[u8], blocks: &[std::ops::Range<usize>]| {
         blocks
@@ -136,7 +139,10 @@ fn aarch64_store_startup_split_relocates_jump_tables_and_gc_return_pcs() {
     let plan = NativeStartupPlan::new(sha, selections.clone(), true).unwrap();
     let (elf, map) = compile(Some(&plan)).unwrap();
     let text = elf_section_range(&elf, b".text");
+    let text_va = elf_section_vaddr(&elf, b".text");
+    let text_va_bias = text_va as usize - text.start;
     let rodata = elf_section_range(&elf, b".rodata");
+    let rodata_va = elf_section_vaddr(&elf, b".rodata");
     let dynsym = elf_section_range(&elf, b".dynsym");
     let symbol_value = dynsym.start + 24 + 8;
     let descriptor = u64::from_le_bytes(elf[symbol_value..symbol_value + 8].try_into().unwrap());
@@ -146,8 +152,8 @@ fn aarch64_store_startup_split_relocates_jump_tables_and_gc_return_pcs() {
     );
     assert_eq!(map.store_metadata.end, rodata.end);
     let img = A64CompiledImage {
-        text_vaddr: text.start as u64,
-        rodata_vaddr: rodata.start as u64,
+        text_vaddr: text_va,
+        rodata_vaddr: rodata_va,
         text: elf[text.clone()].to_vec(),
         rodata: elf[rodata.clone()].to_vec(),
         elf,
@@ -196,8 +202,8 @@ fn aarch64_store_startup_split_relocates_jump_tables_and_gc_return_pcs() {
         map.functions[0].cold.as_ref().unwrap(),
     ];
     assert!(map.functions[1].cold.is_none());
-    assert_eq!(fragments[0].start, code_start as usize);
-    assert_eq!(fragments[4].end, code_end as usize);
+    assert_eq!(fragments[0].start + text_va_bias, code_start as usize);
+    assert_eq!(fragments[4].end + text_va_bias, code_end as usize);
     assert_eq!(fragments[4].end, text.end);
     for pair in fragments.windows(2) {
         let padding = &img.elf[pair[0].end..pair[1].start];
@@ -211,7 +217,7 @@ fn aarch64_store_startup_split_relocates_jump_tables_and_gc_return_pcs() {
     }
     for (di, function) in map.functions.iter().enumerate() {
         assert_eq!(function.defined_ordinal as usize, di);
-        assert_eq!(function.entry.start, entries[di]);
+        assert_eq!(function.entry.start + text_va_bias, entries[di]);
     }
     for selection in &selections {
         let function = &map.functions[selection.defined_ordinal as usize];
@@ -246,7 +252,7 @@ fn aarch64_store_startup_split_relocates_jump_tables_and_gc_return_pcs() {
         for fragment in [&function.entry, cold] {
             let points: Vec<_> = safepoints
                 .iter()
-                .filter(|(pc, _)| fragment.contains(&(pc - 4)))
+                .filter(|(pc, _)| fragment.contains(&(pc - text_va_bias - 4)))
                 .collect();
             assert_eq!(points.len(), 2);
             assert!(points.iter().any(|&&(_, slots)| slots > 0));
@@ -527,13 +533,16 @@ fn aarch64_store_checked_outlines_execute_and_preserve_gc_pcs() {
             assert_eq!(at + ((word & 0x03ffffff) as usize) * 4, thunk);
             assert!(f.blocks.iter().any(|r| r.contains(&at)));
         }
+        let text_va = elf_section_vaddr(&elf, b".text");
+        let text_va_bias = text_va as usize - text.start;
         let ro = elf_section_range(&elf, b".rodata");
+        let ro_va = elf_section_vaddr(&elf, b".rodata");
         let sym = elf_section_range(&elf, b".dynsym").start + 32;
         let descriptor = u64::from_le_bytes(elf[sym..sym + 8].try_into().unwrap());
         let img = A64CompiledImage {
-            text_vaddr: text.start as u64,
+            text_vaddr: text_va,
             text: elf[text].to_vec(),
-            rodata_vaddr: ro.start as u64,
+            rodata_vaddr: ro_va,
             rodata: elf[ro].to_vec(),
             elf,
             export_vaddrs: vec![("wt_store_get_desc".into(), descriptor)],
@@ -542,7 +551,7 @@ fn aarch64_store_checked_outlines_execute_and_preserve_gc_pcs() {
         };
         let (_, _, guest, end, header, _) =
             verify_store_elf_and_desc("aarch64_checked_outlines", &img);
-        assert_eq!(end as usize, thunk + expected.len() + 4);
+        assert_eq!(end as usize, thunk + text_va_bias + expected.len() + 4);
         let mut vm = A64Vm::new(&img);
         assert_eq!(vm.read_u32(header).unwrap(), 2);
         let table = header + u64::from(vm.read_u32(header + 8).unwrap());
@@ -573,14 +582,14 @@ fn aarch64_store_checked_outlines_execute_and_preserve_gc_pcs() {
                 vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &0u64.to_le_bytes())
                     .unwrap();
                 vm.x[0] = key as u32 as u64;
-                vm.pc = map.functions[di].entry.start as u64;
+                vm.pc = (map.functions[di].entry.start + text_va_bias) as u64;
                 vm.x[30] = RET_SENTINEL;
                 let mut visits = (0, 0);
                 for _ in 0..1000 {
                     if vm.pc == RET_SENTINEL {
                         break;
                     }
-                    if vm.pc == thunk as u64 {
+                    if vm.pc == (thunk + text_va_bias) as u64 {
                         visits.0 += 1;
                     }
                     if vm.pc == collect {

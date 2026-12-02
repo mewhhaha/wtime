@@ -14,11 +14,12 @@ pub use float_fmt::emit_a64_helper_goose_fmt_float;
 pub use fs::{emit_a64_helper_standalone_fs, emit_a64_helper_standalone_reserve_copy};
 pub use start::emit_a64_standalone_start;
 
-use crate::x64::OFF_EXEC_CLOCK_QUANTUM;
+use crate::x64::ir::Ty;
 use crate::x64::module::X64Module;
+use crate::x64::{OFF_EXEC_CLOCK_QUANTUM, OFF_MEM_LEN};
 
 use super::asm::{A64Asm, A64RelocTarget, Cond, Label, Reg};
-use super::lower::{CTX_REG, MEM_LEN_REG};
+use super::lower::{CTX_REG, SGP3, emit_load_off};
 
 pub(super) const SYS_GETCWD: u64 = 17;
 pub(super) const SYS_MKDIRAT: u64 = 34;
@@ -126,12 +127,13 @@ pub(super) fn emit_write_all(a: &mut A64Asm, fd_reg: Reg, ptr_reg: Reg, len_reg:
     a.bind(done);
 }
 
-/// Checks `ptr + len <= MEM_LEN_REG` without unsigned wrap; jumps to `oob` on failure.
-/// Clobbers `X11`.
+/// Checks `ptr + len <= [CTX_REG + OFF_MEM_LEN]` without unsigned wrap; jumps to `oob` on failure.
+/// Clobbers `X11` and `SGP3 (X24)`.
 pub(super) fn emit_check_range(a: &mut A64Asm, ptr_reg: Reg, len_reg: Reg, oob: Label) {
     a.adds_r(true, Reg::X11, ptr_reg, len_reg);
     a.b_cond(Cond::Hs, oob);
-    a.cmp_r(true, Reg::X11, MEM_LEN_REG);
+    emit_load_off(a, Ty::I64, Some(SGP3), None, CTX_REG, OFF_MEM_LEN, SGP3);
+    a.cmp_r(true, Reg::X11, SGP3);
     a.b_cond(Cond::Hi, oob);
 }
 

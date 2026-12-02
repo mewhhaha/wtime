@@ -1791,6 +1791,11 @@ impl A64Asm {
     pub fn uaddlp_128(&mut self, size: u8, vd: VReg, vn: VReg) {
         self.emit(0x6e20_2800 | (((size & 3) as u32) << 22) | ((vn.0 as u32) << 5) | vd.0 as u32);
     }
+    /// `uadalp vd.<T>, vn.<2T>`: unsigned add & accumulate long pairwise
+    /// (`size`: `0`=16b->8h, `1`=8h->4s, `2`=4s->2d).
+    pub fn uadalp_128(&mut self, size: u8, vd: VReg, vn: VReg) {
+        self.emit(0x6e20_6800 | (((size & 3) as u32) << 22) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
     /// `add vd.<T>, vn.<T>, vm.<T>` (`size`: `0`=16b, `1`=8h, `2`=4s, `3`=2d).
     pub fn add_v128(&mut self, size: u8, vd: VReg, vn: VReg, vm: VReg) {
         self.emit(
@@ -2110,6 +2115,33 @@ impl A64Asm {
         let enc = (16u32 << size) - u32::from(shift);
         self.emit(0x4f00_0400 | (enc << 16) | ((vn.0 as u32) << 5) | vd.0 as u32);
     }
+    /// `ushr vd.<T>, vn.<T>, #shift` (`size`: `0`=16b, `1`=8h, `2`=4s, `3`=2d; `1 <= shift <= 8<<size`).
+    pub fn ushr_imm_v128(&mut self, size: u8, vd: VReg, vn: VReg, shift: u8) {
+        let enc = (16u32 << size) - u32::from(shift);
+        self.emit(0x6f00_0400 | (enc << 16) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
+    /// `uaddl` / `uaddl2`: unsigned add long (`size`: `0`=8b+8b->8h, `1`=4h+4h->4s, `2`=2s+2s->2d).
+    pub fn uaddl_128(&mut self, high: bool, size: u8, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit(
+            0x2e20_0000
+                | (u32::from(high) << 30)
+                | (((size & 3) as u32) << 22)
+                | ((vm.0 as u32) << 16)
+                | ((vn.0 as u32) << 5)
+                | vd.0 as u32,
+        );
+    }
+    /// `uaddw` / `uaddw2`: unsigned add wide (`size`: `0`=8h+8b->8h, `1`=4s+4h->4s, `2`=2d+2s->2d).
+    pub fn uaddw_128(&mut self, high: bool, size: u8, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit(
+            0x2e20_1000
+                | (u32::from(high) << 30)
+                | (((size & 3) as u32) << 22)
+                | ((vm.0 as u32) << 16)
+                | ((vn.0 as u32) << 5)
+                | vd.0 as u32,
+        );
+    }
 
     /// `sxtl` / `sxtl2` / `uxtl` / `uxtl2` (`size`: `0`=8b->8h, `1`=4h->4s, `2`=2s->2d).
     pub fn xtl_128(&mut self, unsigned: bool, high: bool, size: u8, vd: VReg, vn: VReg) {
@@ -2193,10 +2225,11 @@ impl A64Asm {
     }
 }
 
-/// Patches all link-time relocations inside `code_slice` given resolved `.text` and `.rodata`
-/// virtual addresses.
-pub fn patch_a64_relocs(
-    code: &mut [u8],
+/// Patches all link-time relocations for a function residing at `.text` offset `fn_text_off`
+/// inside a mutable sub-slice `code_slice` starting at `.text` offset `slice_base_off`.
+pub fn patch_a64_relocs_in_slice(
+    code_slice: &mut [u8],
+    slice_base_off: usize,
     text_vaddr: u64,
     fn_text_off: usize,
     relocs: &[A64Reloc],
@@ -2204,6 +2237,7 @@ pub fn patch_a64_relocs(
 ) -> Result<(), String> {
     for r in relocs {
         let abs_off = fn_text_off + r.patch_off;
+        let local_off = abs_off - slice_base_off;
         let pc = text_vaddr + abs_off as u64;
         let target = resolve(r.target)?;
         match r.kind {
@@ -2213,9 +2247,10 @@ pub fn patch_a64_relocs(
                 if !(-(1i64 << 25)..(1i64 << 25)).contains(&imm) {
                     return Err(format!("aarch64: link b/bl offset {diff} out of ±128 MiB"));
                 }
-                let mut insn = u32::from_le_bytes(code[abs_off..abs_off + 4].try_into().unwrap());
+                let mut insn =
+                    u32::from_le_bytes(code_slice[local_off..local_off + 4].try_into().unwrap());
                 insn = (insn & 0xfc00_0000) | ((imm as u32) & 0x03ff_ffff);
-                code[abs_off..abs_off + 4].copy_from_slice(&insn.to_le_bytes());
+                code_slice[local_off..local_off + 4].copy_from_slice(&insn.to_le_bytes());
             }
             A64RelocKind::AdrpAdd => {
                 let pc_page = pc & !0xfff;
@@ -2229,17 +2264,31 @@ pub fn patch_a64_relocs(
                 let pd = page_diff as u32;
                 let immlo = pd & 3;
                 let immhi = (pd >> 2) & 0x7_ffff;
-                let mut adrp = u32::from_le_bytes(code[abs_off..abs_off + 4].try_into().unwrap());
+                let mut adrp =
+                    u32::from_le_bytes(code_slice[local_off..local_off + 4].try_into().unwrap());
                 adrp = (adrp & 0x9f00_001f) | (immlo << 29) | (immhi << 5);
-                code[abs_off..abs_off + 4].copy_from_slice(&adrp.to_le_bytes());
+                code_slice[local_off..local_off + 4].copy_from_slice(&adrp.to_le_bytes());
 
                 let lo12 = (target & 0xfff) as u32;
-                let mut add =
-                    u32::from_le_bytes(code[abs_off + 4..abs_off + 8].try_into().unwrap());
+                let mut add = u32::from_le_bytes(
+                    code_slice[local_off + 4..local_off + 8].try_into().unwrap(),
+                );
                 add = (add & 0xffc0_03ff) | (lo12 << 10);
-                code[abs_off + 4..abs_off + 8].copy_from_slice(&add.to_le_bytes());
+                code_slice[local_off + 4..local_off + 8].copy_from_slice(&add.to_le_bytes());
             }
         }
     }
     Ok(())
+}
+
+/// Patches all link-time relocations inside `code` given resolved `.text` and `.rodata`
+/// virtual addresses.
+pub fn patch_a64_relocs(
+    code: &mut [u8],
+    text_vaddr: u64,
+    fn_text_off: usize,
+    relocs: &[A64Reloc],
+    resolve: impl Fn(A64RelocTarget) -> Result<u64, String>,
+) -> Result<(), String> {
+    patch_a64_relocs_in_slice(code, 0, text_vaddr, fn_text_off, relocs, resolve)
 }

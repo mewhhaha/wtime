@@ -381,58 +381,70 @@ pub fn emit_a64_helpers(
     // 1. HELPER_MEM_GROW: X0 = delta_pages -> returns old_pages or u64::MAX (-1) in X0, updates X26 & [X28+OFF_MEM_LEN].
     {
         let mut a = A64Asm::new();
-        let fail = a.new_label();
-        let ok_zero = a.new_label();
-        a.stp_x_pre(Reg::FP, Reg::LR, Reg::SP, -16);
-        a.lsr_imm(true, Reg::X1, MEM_LEN_REG, 16); // old_pages
-        a.cbz(true, Reg::X0, ok_zero);
-        // Check old_pages + delta <= max_pages (stored at [X28 + OFF_MEM_MAX_PAGES])
-        a.adds_r(true, Reg::X2, Reg::X1, Reg::X0);
-        a.b_cond(Cond::Hs, fail);
-        emit_load_off(
-            &mut a,
-            Ty::I64,
-            Some(Reg::X3),
-            None,
-            CTX_REG,
-            OFF_MEM_MAX_PAGES,
-            SGP3,
-        );
-        a.cmp_r(true, Reg::X2, Reg::X3);
-        a.b_cond(Cond::Hi, fail);
-        // mprotect(mem_base + old_len, delta * 65536, PROT_READ | PROT_WRITE)
-        a.mov_r(true, Reg::X9, Reg::X1); // save old_pages
-        a.lsl_imm(true, Reg::X10, Reg::X2, 16); // new_len
-        a.lsl_imm(true, Reg::X1, Reg::X0, 16); // len = delta << 16
-        a.add_r(true, Reg::X0, MEM_BASE_REG, MEM_LEN_REG);
-        a.mov_imm32(Reg::X2, 3); // PROT_READ | PROT_WRITE
-        emit_syscall(&mut a, SYS_MPROTECT);
-        a.mov_imm64(Reg::X3, (-4095i64) as u64);
-        a.cmp_r(true, Reg::X0, Reg::X3);
-        a.b_cond(Cond::Hs, fail);
-        a.mov_r(true, MEM_LEN_REG, Reg::X10);
-        emit_store_off(
-            &mut a,
-            Ty::I64,
-            Some(MEM_LEN_REG),
-            None,
-            CTX_REG,
-            OFF_MEM_LEN,
-            SGP3,
-        );
-        a.mov_r(true, Reg::X0, Reg::X9);
-        a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
-        a.ret();
+        if let Some(cap) = layout.fixed_mem_bytes {
+            // Fixed-size memory (`min == max`): delta == 0 returns `cap >> 16`, any positive
+            // delta fails without reading or modifying `MEM_LEN_REG (X26)`.
+            let ok_zero = a.new_label();
+            a.cbz(true, Reg::X0, ok_zero);
+            a.mov_imm64(Reg::X0, u64::MAX);
+            a.ret();
+            a.bind(ok_zero);
+            a.mov_imm64(Reg::X0, cap >> 16);
+            a.ret();
+        } else {
+            let fail = a.new_label();
+            let ok_zero = a.new_label();
+            a.stp_x_pre(Reg::FP, Reg::LR, Reg::SP, -16);
+            a.lsr_imm(true, Reg::X1, MEM_LEN_REG, 16); // old_pages
+            a.cbz(true, Reg::X0, ok_zero);
+            // Check old_pages + delta <= max_pages (stored at [X28 + OFF_MEM_MAX_PAGES])
+            a.adds_r(true, Reg::X2, Reg::X1, Reg::X0);
+            a.b_cond(Cond::Hs, fail);
+            emit_load_off(
+                &mut a,
+                Ty::I64,
+                Some(Reg::X3),
+                None,
+                CTX_REG,
+                OFF_MEM_MAX_PAGES,
+                SGP3,
+            );
+            a.cmp_r(true, Reg::X2, Reg::X3);
+            a.b_cond(Cond::Hi, fail);
+            // mprotect(mem_base + old_len, delta * 65536, PROT_READ | PROT_WRITE)
+            a.mov_r(true, Reg::X9, Reg::X1); // save old_pages
+            a.lsl_imm(true, Reg::X10, Reg::X2, 16); // new_len
+            a.lsl_imm(true, Reg::X1, Reg::X0, 16); // len = delta << 16
+            a.add_r(true, Reg::X0, MEM_BASE_REG, MEM_LEN_REG);
+            a.mov_imm32(Reg::X2, 3); // PROT_READ | PROT_WRITE
+            emit_syscall(&mut a, SYS_MPROTECT);
+            a.mov_imm64(Reg::X3, (-4095i64) as u64);
+            a.cmp_r(true, Reg::X0, Reg::X3);
+            a.b_cond(Cond::Hs, fail);
+            a.mov_r(true, MEM_LEN_REG, Reg::X10);
+            emit_store_off(
+                &mut a,
+                Ty::I64,
+                Some(MEM_LEN_REG),
+                None,
+                CTX_REG,
+                OFF_MEM_LEN,
+                SGP3,
+            );
+            a.mov_r(true, Reg::X0, Reg::X9);
+            a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
+            a.ret();
 
-        a.bind(ok_zero);
-        a.mov_r(true, Reg::X0, Reg::X1);
-        a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
-        a.ret();
+            a.bind(ok_zero);
+            a.mov_r(true, Reg::X0, Reg::X1);
+            a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
+            a.ret();
 
-        a.bind(fail);
-        a.mov_imm64(Reg::X0, u64::MAX);
-        a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
-        a.ret();
+            a.bind(fail);
+            a.mov_imm64(Reg::X0, u64::MAX);
+            a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
+            a.ret();
+        }
         a.finish()?;
         out.push((HELPER_MEM_GROW, a));
     }
@@ -445,13 +457,19 @@ pub fn emit_a64_helpers(
         let bwd = a.new_label();
         let fwd_loop = a.new_label();
         let bwd_loop = a.new_label();
+        let len_reg = if let Some(cap) = layout.fixed_mem_bytes {
+            a.mov_imm64(Reg::X4, cap);
+            Reg::X4
+        } else {
+            MEM_LEN_REG
+        };
         a.adds_r(true, Reg::X3, Reg::X0, Reg::X2);
         a.b_cond(Cond::Hs, oob);
-        a.cmp_r(true, Reg::X3, MEM_LEN_REG);
+        a.cmp_r(true, Reg::X3, len_reg);
         a.b_cond(Cond::Hi, oob);
         a.adds_r(true, Reg::X3, Reg::X1, Reg::X2);
         a.b_cond(Cond::Hs, oob);
-        a.cmp_r(true, Reg::X3, MEM_LEN_REG);
+        a.cmp_r(true, Reg::X3, len_reg);
         a.b_cond(Cond::Hi, oob);
         a.cbz(true, Reg::X2, done);
         emit_a64_spec_barrier(&mut a, spectre);
@@ -495,9 +513,15 @@ pub fn emit_a64_helpers(
         let oob = a.new_label();
         let done = a.new_label();
         let lp = a.new_label();
+        let len_reg = if let Some(cap) = layout.fixed_mem_bytes {
+            a.mov_imm64(Reg::X4, cap);
+            Reg::X4
+        } else {
+            MEM_LEN_REG
+        };
         a.adds_r(true, Reg::X3, Reg::X0, Reg::X2);
         a.b_cond(Cond::Hs, oob);
-        a.cmp_r(true, Reg::X3, MEM_LEN_REG);
+        a.cmp_r(true, Reg::X3, len_reg);
         a.b_cond(Cond::Hi, oob);
         a.cbz(true, Reg::X2, done);
         emit_a64_spec_barrier(&mut a, spectre);
@@ -1308,15 +1332,17 @@ pub fn emit_a64_helper_host_call(module: &X64Module, layout: &CtxLayout) -> Resu
         SGP3,
     );
     a.mov_r(true, Reg::SP, Reg::X12);
-    emit_load_off(
-        &mut a,
-        Ty::I64,
-        Some(MEM_LEN_REG),
-        None,
-        CTX_REG,
-        OFF_MEM_LEN,
-        SGP3,
-    );
+    if layout.fixed_mem_bytes.is_none() {
+        emit_load_off(
+            &mut a,
+            Ty::I64,
+            Some(MEM_LEN_REG),
+            None,
+            CTX_REG,
+            OFF_MEM_LEN,
+            SGP3,
+        );
+    }
     emit_a64_pinned_load(&mut a, module, layout);
 
     a.ldp_q(VReg::V8, VReg::V9, Reg::SP, 32);

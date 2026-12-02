@@ -445,6 +445,6 @@ fn aarch64_nested_forwarding_allocation_size_and_context_restore() {
         "AArch64 nested fixture .text bytes (inline, size, cold, size+shared restore): {sizes:?}"
     );
     assert!(sizes[1] < sizes[0]);
-    assert_eq!(sizes[2], sizes[1]);
+    assert!(sizes[2] < sizes[0] && sizes[1] <= sizes[2]);
     assert!(sizes[3] < sizes[1]);
 }

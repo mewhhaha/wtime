@@ -556,6 +556,7 @@ impl<'a> LowerA64<'a> {
                 } else {
                     self.live_flags = prev_flags;
                 }
+                self.propagate_young(r, src);
             }
             Op::ConstI32(c) => {
                 let r = res.unwrap();

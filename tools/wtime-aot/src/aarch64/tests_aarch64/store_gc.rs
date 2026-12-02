@@ -2,7 +2,9 @@ use std::process::Command;
 use wtime_runtime::{Config, Engine, External, Linker, RunOutcome, Store, Value};
 
 use super::emulator::{A64Vm, RET_SENTINEL};
-use super::helpers::{elf_section_range, verify_disasm_aarch64, verify_store_elf_and_desc};
+use super::helpers::{
+    elf_section_range, elf_section_vaddr, verify_disasm_aarch64, verify_store_elf_and_desc,
+};
 use crate::aarch64::{A64CompileOptions, A64CompiledImage, compile_wasm_to_aarch64_for_test};
 use crate::x64::module::{X64Target, x64_validate_features, x64_validate_limits};
 
@@ -221,10 +223,11 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
             def_table.wrapping_add_signed(i64::from(rel))
         });
         let ordered_defs = expected_text_order.map(|i| defs[i]);
+        let text_va_bias = (img.text_vaddr as usize) - text.start;
         assert_eq!(map.functions.len(), defs.len());
         for (di, function) in map.functions.iter().enumerate() {
             assert_eq!(function.defined_ordinal as usize, di);
-            assert_eq!(function.entry.start, defs[di] as usize);
+            assert_eq!(function.entry.start + text_va_bias, defs[di] as usize);
             assert!(text.start <= function.entry.start && function.entry.end <= text.end);
             assert!(function.cold.is_none());
             assert!(function.blocks.len() >= 3);
@@ -255,7 +258,9 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
             let call = vm.read_u32(pc - 4).unwrap();
             assert_eq!(call & 0xfc00_0000, 0x9400_0000);
             let function = &map.functions[expected_text_order[i]];
-            let padding = &elf[function.entry.end..end as usize];
+            let end_off = end as usize - text_va_bias;
+            let pc_off = pc as usize - text_va_bias;
+            let padding = &elf[function.entry.end..end_off];
             let (words, tail) = padding.as_chunks::<4>();
             assert!(words.len() < 4 && tail.is_empty());
             assert!(
@@ -264,9 +269,8 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
                     .all(|word| *word == 0xd503_201fu32.to_le_bytes())
             );
             assert!(
-                function.blocks.iter().any(|block| {
-                    block.contains(&(pc as usize - 4)) && pc as usize <= block.end
-                })
+                function.entry.contains(&(pc_off - 4)) && pc_off <= function.entry.end,
+                "safepoint PC must sit inside the owning function's entry fragment"
             );
         }
 
@@ -1063,7 +1067,9 @@ fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
                     let insn = u32::from_le_bytes(w);
                     let rn = (insn >> 5) & 31;
                     let imm12 = (insn >> 10) & 0xfff;
-                    (insn & 0xffc0_001f) == 0x9100_0011 && (19..=23).contains(&rn) && imm12 > 0
+                    (insn & 0xffc0_001f) == 0x9100_0011
+                        && (rn <= 15 || (19..=23).contains(&rn) || (25..=27).contains(&rn))
+                        && imm12 > 0
                 })
                 .count()
         };
@@ -1734,7 +1740,10 @@ fn aarch64_store_loop_interrupt_hoist_cold_stub_and_pressure_fallback() {
         "split function must emit a Cold fragment containing the shared interrupt trap stub"
     );
     let text = elf_section_range(&split_elf, b".text");
+    let split_text_va = elf_section_vaddr(&split_elf, b".text");
+    let split_text_bias = split_text_va as usize - text.start;
     let ro = elf_section_range(&split_elf, b".rodata");
+    let split_ro_va = elf_section_vaddr(&split_elf, b".rodata");
     let dynsym = elf_section_range(&split_elf, b".dynsym");
     let descriptor = u64::from_le_bytes(
         split_elf[dynsym.start + 32..dynsym.start + 40]
@@ -1742,8 +1751,8 @@ fn aarch64_store_loop_interrupt_hoist_cold_stub_and_pressure_fallback() {
             .unwrap(),
     );
     let split_img = A64CompiledImage {
-        text_vaddr: text.start as u64,
-        rodata_vaddr: ro.start as u64,
+        text_vaddr: split_text_va,
+        rodata_vaddr: split_ro_va,
         text: split_elf[text].to_vec(),
         rodata: split_elf[ro].to_vec(),
         elf: split_elf,
@@ -1760,7 +1769,7 @@ fn aarch64_store_loop_interrupt_hoist_cold_stub_and_pressure_fallback() {
             &split_int.to_le_bytes(),
         )
         .unwrap();
-    let split_f1_entry = split_map.functions[1].entry.start as u64;
+    let split_f1_entry = (split_map.functions[1].entry.start + split_text_bias) as u64;
     for flag in [0u32, u32::from(TRAP_STOP_ITER)] {
         split_vm
             .write_bytes(split_int, &flag.to_le_bytes())
@@ -2112,4 +2121,377 @@ fn aarch64_store_loop_interrupt_hoist_preserves_gc_safepoint_root_walking() {
             19 + i
         );
     }
+}
+
+#[test]
+fn aarch64_regalloc_parity_caller_saved_gc_roots_known_young_and_x25_x27_reclaim() {
+    use crate::aarch64::asm::Reg;
+    use crate::x64::gc_rt::{
+        GC_OFF_ALLOC_LIMIT, GC_OFF_ALLOC_PTR, GC_OFF_FROM_BASE, GC_OFF_TO_BASE, GC_OFF_TO_CAP,
+    };
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_u32, section, wasm_module,
+    };
+    use crate::x64::{OFF_STORE_CANON_MAP, OFF_STORE_PTR, STORE_OFF_GC_COLLECT_FN};
+    use std::collections::BTreeMap;
+
+    let encode_raw = |locals: &[u8], body: &[u8]| -> Vec<u8> {
+        let mut raw = Vec::with_capacity(locals.len() + body.len() + 1);
+        raw.extend_from_slice(locals);
+        raw.extend_from_slice(body);
+        raw.push(0x0b);
+        let mut out = Vec::new();
+        leb_u32(&mut out, raw.len() as u32);
+        out.extend_from_slice(&raw);
+        out
+    };
+
+    // Type 0: struct { (mut i32), (mut (ref null 0)) }  (24 bytes: hdr8 + i32/pad + ref8)
+    // Type 1: func (i32) -> i32
+    // Type 2: func ((ref null 0), i32) -> i32
+    let ty_sec = section(
+        1,
+        &[
+            3, 0x5f, 2, 0x7f, 1, 0x63, 0, 1, // struct 0
+            0x60, 1, 0x7f, 1, 0x7f, // func 1: (i32) -> i32
+            0x60, 2, 0x63, 0, 0x7f, 1, 0x7f, // func 2: ((ref null 0), i32) -> i32
+        ],
+    );
+    // Global 0: (mut (ref null 0)) = null (prevents SRA and breaks batching between allocs).
+    let glob_sec = section(6, &[1, 0x63, 0, 1, 0xd0, 0, 0x0b]);
+
+    // f0 (`caller_saved_gc_reloc(x)`):
+    // Allocates 9 structs sequentially, escaping each to global 0 so batching doesn't fold them,
+    // keeping ALL 9 struct refs live across EVERY subsequent allocation (in a call-free function
+    // so they live in caller-saved X0..X15 + X19..X23 + X25..X27, exercising BOTH cold GC stubs
+    // in Speed mode AND per-function bump helpers in `--opt-size` mode!).
+    let mut b0 = Vec::new();
+    for k in 0..9u8 {
+        b0.extend_from_slice(&[
+            0x20,
+            0,
+            0x41,
+            k + 1,
+            0x6a, // x + (k + 1)
+            0xd0,
+            0, // ref.null 0
+            0xfb,
+            0x00,
+            0, // struct.new 0
+            0x22,
+            1 + k, // local.tee (1+k)
+            0x24,
+            0, // global.set 0 (side effect -> separates allocations)
+        ]);
+    }
+    // Sum field 0 across all 9 live structs!
+    b0.extend_from_slice(&[0x41, 0]);
+    for k in 0..9u8 {
+        b0.extend_from_slice(&[0x20, 1 + k, 0xfb, 0x02, 0, 0, 0x6a]);
+    }
+    let f0 = encode_raw(&[1, 9, 0x63, 0], &b0);
+
+    // f1 (`young_set(x)`):
+    // Allocates `s0 = struct.new 0 (x, null)` and `s1 = struct.new 0 (x + 1, null)` back-to-back
+    // (batched/PreReserved so `s0` stays `known_young`!), then `struct.set 0 1 s0 s1` and
+    // `struct.set 0 1 s1 s0` -> BOTH write barriers MUST be statically elided!
+    let b1 = vec![
+        0x20, 0, 0xd0, 0, 0xfb, 0x00, 0, 0x21, 1, // s0
+        0x20, 0, 0x41, 1, 0x6a, 0xd0, 0, 0xfb, 0x00, 0, 0x21, 2, // s1
+        0x20, 1, 0x20, 2, 0xfb, 0x05, 0, 1, // s0.f1 = s1 (elided!)
+        0x20, 2, 0x20, 1, 0xfb, 0x05, 0, 1, // s1.f1 = s0 (elided!)
+        0x20, 1, 0x24, 0, // escape s0
+        0x20, 1, 0xfb, 0x02, 0, 1, 0xfb, 0x02, 0, 0, // s0.f1.f0 == x + 1
+    ];
+    let f1 = encode_raw(&[1, 2, 0x63, 0], &b1);
+
+    // f2 (`old_set(old_obj, x)`):
+    // Allocates young `y = struct.new 0 (x, null)` and stores it into parameter `old_obj`
+    // (NOT known_young -> MUST emit out-of-line card-mark slow path & dirty exact card byte!).
+    let b2 = vec![
+        0x20, 1, 0xd0, 0, 0xfb, 0x00, 0, 0x21, 2, // y = struct.new 0 (x, null)
+        0x20, 0, 0x20, 2, 0xfb, 0x05, 0, 1, // old_obj.f1 = y
+        0x20, 0, 0x20, 2, 0xfb, 0x05, 0, 1, // second site exercises shared card-mark helper
+        0x20, 0, 0xfb, 0x02, 0, 1, 0xfb, 0x02, 0, 0, // return old_obj.f1.f0 == x
+    ];
+    let f2 = encode_raw(&[1, 1, 0x63, 0], &b2);
+
+    let wasm = wasm_module(&[
+        ty_sec,
+        func_sec(&[1, 1, 2]),
+        glob_sec,
+        export_sec(&[("reloc", 0, 0), ("young", 0, 1), ("old_set", 0, 2)]),
+        code_sec(&[f0, f1, f2]),
+    ]);
+
+    let ldr_to_cap_word = encode_single_a64(|a| {
+        a.ldr_uimm(true, Reg::X24, Reg::X16, GC_OFF_TO_CAP as u32);
+    });
+
+    for opt_size in [false, true] {
+        let img = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target: X64Target::StoreCdylib,
+                optimize: false,
+                optimize_for_size: opt_size,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        verify_disasm_aarch64(
+            if opt_size {
+                "a64_gc_parity_size"
+            } else {
+                "a64_gc_parity_speed"
+            },
+            &img.elf,
+        );
+
+        let mut vm = A64Vm::new(&img);
+        let (code_start, _code_end, sp_hdr, defs, ranges) = a64_def_ranges(&mut vm, &img, 3);
+        let (sp_maps, sp_slots) = decode_a64_safepoint_map(&vm, code_start, sp_hdr);
+
+        // Verify `young_set` (def 1) elided ALL write barriers (zero `ldr x24, [x16, #GC_OFF_TO_CAP]`)!
+        let f1_barriers = img.text[ranges[1].clone()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&w| u32::from_le_bytes(w) == ldr_to_cap_word)
+            .count();
+        assert_eq!(
+            f1_barriers, 0,
+            "opt_size={opt_size}: known_young must elide all write barriers in young_set"
+        );
+        // Verify `old_set` (def 2) emitted out-of-line write barriers.
+        let f2_barriers = img.text[ranges[2].clone()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|&&w| u32::from_le_bytes(w) == ldr_to_cap_word)
+            .count();
+        assert!(
+            f2_barriers >= 2,
+            "opt_size={opt_size}: expected >= 2 write barrier checks in old_set"
+        );
+
+        let ctx = vm.alloc_seg(4096);
+        let state = vm.alloc_seg(4096);
+        let canon = vm.alloc_seg(64);
+        let gc_hook = vm.alloc_seg(8);
+        let old_heap = vm.alloc_seg(8192);
+        let nursery = vm.alloc_seg(4096);
+        let card_table = vm.alloc_seg(4096);
+        let header_word = 2u32; // type_idx=0, GC_HDR_KIND_STRUCT=2
+        vm.write_bytes(canon + 12, &header_word.to_le_bytes())
+            .unwrap();
+        for (addr, v) in [
+            (ctx + OFF_STORE_PTR as u64, state),
+            (ctx + OFF_STORE_CANON_MAP as u64, canon),
+            (state + STORE_OFF_GC_COLLECT_FN as u64, gc_hook),
+            (state + GC_OFF_FROM_BASE as u64, old_heap),
+            (state + GC_OFF_TO_CAP as u64, nursery), // nursery_base > old_heap
+            (state + GC_OFF_TO_BASE as u64, card_table),
+            (state + GC_OFF_ALLOC_PTR as u64, nursery),
+            (state + GC_OFF_ALLOC_LIMIT as u64, nursery), // force GC on EVERY alloc!
+        ] {
+            vm.write_bytes(addr, &v.to_le_bytes()).unwrap();
+        }
+
+        // 1. Run `reloc(10)` forcing a moving/copying GC on EVERY ONE of the 9 allocations!
+        //    Any un-relocated caller-saved GC root would read zeroed dead memory and fail!
+        let sentinels = [
+            0x1919_1919u64,
+            0x2020_2020,
+            0x2121_2121,
+            0x2222_2222,
+            0x2323_2323,
+            0x2525_2525,
+            0x2626_2626,
+            0x2727_2727,
+        ];
+        vm.x[28] = ctx;
+        vm.x[0] = 10;
+        for (idx, reg) in [19, 20, 21, 22, 23, 25, 26, 27].into_iter().enumerate() {
+            vm.x[reg] = sentinels[idx];
+        }
+        vm.x[30] = RET_SENTINEL;
+        vm.pc = defs[0];
+        let mut gcs = 0usize;
+        let mut relocated_roots = 0usize;
+        for _ in 0..200_000 {
+            if vm.pc == RET_SENTINEL {
+                break;
+            }
+            if vm.pc == gc_hook {
+                gcs += 1;
+                let mut ret = vm.x[2];
+                let mut save: [u64; 5] = std::array::from_fn(|i| ret - 16 - 8 * i as u64);
+                let mut root_addrs = Vec::new();
+                while let Some(&(frame, first, packed)) = sp_maps.get(&vm.read_u64(ret).unwrap()) {
+                    let sp = ret + 8;
+                    let live = (packed >> 22) & 31;
+                    let pushed = (packed >> 27) & 31;
+                    let count = packed & 0x3f_ffff;
+                    for i in 0..count {
+                        let slot =
+                            u64::from(vm.read_u32(sp_slots + 4 * u64::from(first + i)).unwrap());
+                        root_addrs.push(sp + slot);
+                    }
+                    ret = sp + u64::from(frame);
+                    let mut pos = 0u64;
+                    for (i, addr) in save.iter_mut().enumerate() {
+                        if (live & (1 << i)) != 0 {
+                            root_addrs.push(*addr);
+                        }
+                        if (pushed & (1 << i)) != 0 {
+                            *addr = ret - 16 - 8 * pos;
+                            pos += 1;
+                        }
+                    }
+                }
+                // Verify adjusted `frame_caller_ret_off + pad` unwound straight to `RET_SENTINEL`!
+                assert_eq!(vm.read_u64(ret).unwrap(), RET_SENTINEL);
+                let mut fwd = BTreeMap::new();
+                for addr in root_addrs {
+                    let old = vm.read_u64(addr).unwrap();
+                    if old == 0 {
+                        continue;
+                    }
+                    let new_ptr = *fwd.entry(old).or_insert_with(|| {
+                        let bytes = vm.read_bytes(old, 24).unwrap().to_vec();
+                        let dst = vm.alloc_seg(24);
+                        vm.write_bytes(dst, &bytes).unwrap();
+                        vm.write_bytes(old, &[0u8; 24]).unwrap(); // poison old memory!
+                        dst
+                    });
+                    vm.write_bytes(addr, &new_ptr.to_le_bytes()).unwrap();
+                    relocated_roots += 1;
+                }
+                let next_lim = vm.read_u64(state + GC_OFF_ALLOC_PTR as u64).unwrap() + vm.x[1];
+                vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &next_lim.to_le_bytes())
+                    .unwrap();
+                vm.x[0] = 0;
+                vm.pc = vm.x[30];
+            } else {
+                vm.step().unwrap();
+            }
+        }
+        assert_eq!(vm.pc, RET_SENTINEL);
+        assert_eq!(vm.x[16], 0);
+        // sum_{k=1..=9} (10 + k) = 90 + 45 = 135
+        assert_eq!(
+            vm.x[0] as i32, 135,
+            "opt_size={opt_size}: caller-saved GC root relocation mismatch"
+        );
+        assert_eq!(gcs, 9, "opt_size={opt_size}: expected 9 forced GCs");
+        assert!(
+            relocated_roots >= 36,
+            "opt_size={opt_size}: expected >= 36 relocated root slots across 9 GCs (got {relocated_roots})"
+        );
+        for (idx, reg) in [19, 20, 21, 22, 23, 25, 26, 27].into_iter().enumerate() {
+            assert_eq!(
+                vm.x[reg], sentinels[idx],
+                "opt_size={opt_size}: callee-saved X{reg} clobbered"
+            );
+        }
+
+        // 2. Run `old_set(old_obj, 77)` and verify out-of-line card-mark dirties exact card byte!
+        let old_obj = old_heap + 1024; // card index = 1024 >> 9 = 2
+        vm.write_bytes(old_obj, &header_word.to_le_bytes()).unwrap();
+        vm.write_bytes(state + GC_OFF_ALLOC_PTR as u64, &nursery.to_le_bytes())
+            .unwrap();
+        vm.write_bytes(
+            state + GC_OFF_ALLOC_LIMIT as u64,
+            &(nursery + 4096).to_le_bytes(),
+        )
+        .unwrap();
+        vm.write_bytes(card_table, &[0u8; 64]).unwrap();
+        vm.x[28] = ctx;
+        vm.x[0] = old_obj;
+        vm.x[1] = 77;
+        vm.run_until_ret(defs[2], 10_000).unwrap();
+        assert_eq!(vm.x[16], 0);
+        assert_eq!(vm.x[0] as i32, 77);
+        assert_eq!(
+            vm.read_bytes(card_table + 2, 1).unwrap()[0],
+            1,
+            "opt_size={opt_size}: out-of-line card-mark stub must dirty card index 2"
+        );
+        assert_eq!(
+            vm.read_bytes(card_table + 1, 1).unwrap()[0],
+            0,
+            "adjacent card must remain clean"
+        );
+    }
+
+    // 3. Verify `X25`/`X26`/`X27` reclamation on a memory-free leaf function with high GP pressure.
+    let mut b_hi = Vec::new();
+    // 23 live i64 locals + param 0 = 24 simultaneously live values (uses X0..X15, X19..X23, X25..X27!).
+    for i in 0..23u8 {
+        b_hi.extend_from_slice(&[0x20, 0, 0x42, i + 1, 0x7c, 0x21, 1 + i]); // local[1+i] = p0 + (i+1)
+    }
+    b_hi.extend_from_slice(&[0x20, 0]);
+    for i in 0..23u8 {
+        b_hi.extend_from_slice(&[0x20, 1 + i, 0x7c]);
+    }
+    let hi_wasm = wasm_module(&[
+        section(1, &[1, 0x60, 1, 0x7e, 1, 0x7e]), // (i64) -> i64
+        func_sec(&[0]),
+        export_sec(&[("hi", 0, 0)]),
+        code_sec(&[enc_body(&[(23, 0x7e)], &b_hi)]),
+    ]);
+    let val = wtime_validate::validate(&hi_wasm, &x64_validate_features(), &x64_validate_limits())
+        .unwrap();
+    let module = crate::x64::module::admit_x64_module_for_target(
+        val.decoded(),
+        X64Target::StoreCdylib,
+        None,
+    )
+    .unwrap();
+    let ir = crate::x64::ir::lower_wasm_to_ir_unopt(val.decoded(), &module, 0).unwrap();
+    let alloc = super::regalloc::allocate_with_config(
+        &ir,
+        super::regalloc::A64AllocConfig {
+            is_store: true,
+            allow_x25: true,
+            allow_x26: true,
+            allow_x27: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        alloc.used_callee_gp.contains(&Reg::X25)
+            && alloc.used_callee_gp.contains(&Reg::X26)
+            && alloc.used_callee_gp.contains(&Reg::X27),
+        "expected leaf memory-free fn to reclaim X25, X26, X27 (got {:?})",
+        alloc.used_callee_gp
+    );
+    let hi_img = compile_wasm_to_aarch64_for_test(
+        &hi_wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_disasm_aarch64("a64_reclaim_x25_x27", &hi_img.elf);
+    let mut hi_vm = A64Vm::new(&hi_img);
+    let (_, _, _, hi_defs, _) = a64_def_ranges(&mut hi_vm, &hi_img, 1);
+    let ctx = hi_vm.alloc_seg(4096);
+    hi_vm.x[28] = ctx;
+    hi_vm.x[0] = 10;
+    hi_vm.x[25] = 0xaaaa_2525;
+    hi_vm.x[26] = 0xbbbb_2626;
+    hi_vm.x[27] = 0xcccc_2727;
+    hi_vm.run_until_ret(hi_defs[0], 10_000).unwrap();
+    assert_eq!(hi_vm.x[16], 0);
+    // 10 + sum_{i=1..=23} (10 + i) = 240 + 276 = 516
+    assert_eq!(hi_vm.x[0], 516);
+    assert_eq!(hi_vm.x[25], 0xaaaa_2525);
+    assert_eq!(hi_vm.x[26], 0xbbbb_2626);
+    assert_eq!(hi_vm.x[27], 0xcccc_2727);
 }

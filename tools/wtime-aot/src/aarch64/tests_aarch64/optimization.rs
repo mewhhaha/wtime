@@ -1581,3 +1581,278 @@ fn aarch64_regalloc_scratch_reuse_and_parallel_batch_determinism() {
 
     let _ = std::fs::remove_dir_all(&root.0);
 }
+
+#[test]
+fn aarch64_256fn_compact_elf_and_opt_size_density() {
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_i32, section, type_sec, wasm_module,
+    };
+
+    const N: usize = 256;
+    let mut bodies = Vec::with_capacity(N);
+    for i in 0..N as i32 {
+        match i % 4 {
+            0 => {
+                // Loop with memory load + div trap check
+                let mut b = vec![0x41, 0, 0x21, 1, 0x41, 0, 0x21, 2, 0x03, 0x40];
+                b.extend_from_slice(&[0x20, 2, 0x41, 2, 0x74, 0x28, 2, 0]); // i32.load(idx<<2)
+                b.extend_from_slice(&[0x20, 0, 0x6d, 0x20, 1, 0x6a, 0x21, 1]); // div_s(param0) + acc
+                b.extend_from_slice(&[0x20, 2, 0x41, 1, 0x6a, 0x22, 2, 0x41]);
+                leb_i32(&mut b, 16 + (i % 7));
+                b.extend_from_slice(&[0x48, 0x0d, 0, 0x0b, 0x20, 1]);
+                bodies.push(enc_body(&[(2, 0x7f)], &b));
+            }
+            1 => {
+                // Multi-branch with division/rem traps
+                let mut b = vec![0x20, 0, 0x41, 0, 0x46, 0x04, 0x7f, 0x41];
+                leb_i32(&mut b, i * 3 + 1);
+                b.extend_from_slice(&[0x05, 0x20, 0, 0x41]);
+                leb_i32(&mut b, (i & 31) + 3);
+                b.extend_from_slice(&[0x6d, 0x20, 0, 0x41]);
+                leb_i32(&mut b, (i & 15) + 5);
+                b.extend_from_slice(&[0x6f, 0x6a, 0x0b]);
+                bodies.push(enc_body(&[], &b));
+            }
+            2 => {
+                // Calls preceding function + arithmetic
+                let callee = (i - 1) as u32;
+                let mut b = vec![0x20, 0, 0x10];
+                crate::x64::tests_unit::leb_u32(&mut b, callee);
+                b.extend_from_slice(&[0x41]);
+                leb_i32(&mut b, i * 5 + 7);
+                b.push(0x6a);
+                bodies.push(enc_body(&[], &b));
+            }
+            _ => {
+                // Compact leaf
+                let mut b = vec![0x20, 0, 0x41];
+                leb_i32(&mut b, i * 11 + 3);
+                b.extend_from_slice(&[0x6a, 0x41, 7, 0x73]);
+                bodies.push(enc_body(&[], &b));
+            }
+        }
+    }
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&vec![0u32; N]),
+        section(5, &[1, 0x01, 1, 2]),
+        export_sec(&[("f0", 0, 0), ("f2", 0, 2), ("f255", 0, 255)]),
+        code_sec(&bodies),
+    ]);
+
+    let verify_compact_elf_phdrs = |label: &str, elf: &[u8], expected_loads: usize| {
+        let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let e_phentsize = u16::from_le_bytes(elf[54..56].try_into().unwrap()) as usize;
+        let e_phnum = u16::from_le_bytes(elf[56..58].try_into().unwrap()) as usize;
+        let mut loads = Vec::new();
+        for i in 0..e_phnum {
+            let off = e_phoff + i * e_phentsize;
+            let p_type = u32::from_le_bytes(elf[off..off + 4].try_into().unwrap());
+            let p_flags = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+            let p_offset = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+            let p_vaddr = u64::from_le_bytes(elf[off + 16..off + 24].try_into().unwrap());
+            let p_filesz = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap());
+            let p_memsz = u64::from_le_bytes(elf[off + 40..off + 48].try_into().unwrap());
+            let p_align = u64::from_le_bytes(elf[off + 48..off + 56].try_into().unwrap());
+            if p_type == 1 {
+                assert_eq!(p_align, 0x10000, "{label}: PT_LOAD p_align must be 64 KiB");
+                assert_ne!(p_flags & 3, 3, "{label}: W^X violated (PF_W|PF_X)");
+                assert!(
+                    p_vaddr >= p_offset,
+                    "{label}: p_vaddr (0x{p_vaddr:x}) < p_offset (0x{p_offset:x})"
+                );
+                assert_eq!(
+                    (p_vaddr - p_offset) & 0xffff,
+                    0,
+                    "{label}: p_vaddr % 64K != p_offset % 64K"
+                );
+                assert_eq!(
+                    p_offset & 0xfff,
+                    0,
+                    "{label}: p_offset must be 4 KiB aligned"
+                );
+                assert!(p_offset + p_filesz <= elf.len() as u64);
+                loads.push((p_flags, p_offset, p_vaddr, p_filesz, p_memsz));
+            }
+        }
+        assert_eq!(loads.len(), expected_loads, "{label}: PT_LOAD count");
+        // PT_LOAD[0] maps readable ELF header at offset 0.
+        assert_eq!(loads[0].1, 0, "{label}: PT_LOAD[0].p_offset must be 0");
+        assert_eq!(loads[0].0, 4, "{label}: PT_LOAD[0] must be PF_R");
+        // Adjacent PT_LOAD segments must be strictly 64 KiB page-disjoint in virtual memory.
+        for pair in loads.windows(2) {
+            let prev_end_64k = (pair[0].2 + pair[0].4 + 0xffff) & !0xffff;
+            let next_start_64k = pair[1].2 & !0xffff;
+            assert!(
+                next_start_64k >= prev_end_64k,
+                "{label}: PT_LOAD segments share a 64 KiB virtual page (prev_end=0x{prev_end_64k:x}, next_start=0x{next_start_64k:x})"
+            );
+        }
+    };
+
+    let inc_root = crate::build::create_fresh_test_root("wtime-aot-a64-256fn-inc");
+    let inc_dir = inc_root.0.join("a64-inc");
+
+    for target in [X64Target::Cdylib, X64Target::StoreCdylib] {
+        let speed_1 = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target,
+                optimize: true,
+                optimize_for_size: false,
+                jobs: 1,
+                verify: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let speed = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target,
+                optimize: true,
+                optimize_for_size: false,
+                jobs: 4,
+                verify: false,
+                inc_cache_dir: Some(inc_dir.clone()),
+                gen_fingerprint: [0x5au8; 32],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            speed.elf, speed_1.elf,
+            "256-fn {target:?} speed jobs=4 parallel compile/link must match jobs=1 byte-for-byte"
+        );
+        let speed_warm = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target,
+                optimize: true,
+                optimize_for_size: false,
+                jobs: 4,
+                verify: false,
+                inc_cache_dir: Some(inc_dir.clone()),
+                gen_fingerprint: [0x5au8; 32],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(speed_warm.inc_reused_funcs, 256);
+        assert_eq!(
+            speed_warm.elf, speed_1.elf,
+            "256-fn {target:?} speed warm a64-inc must match cold jobs=1 byte-for-byte"
+        );
+
+        let size_1 = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target,
+                optimize: true,
+                optimize_for_size: true,
+                jobs: 1,
+                verify: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let size = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target,
+                optimize: true,
+                optimize_for_size: true,
+                jobs: 4,
+                verify: false,
+                inc_cache_dir: Some(inc_dir.clone()),
+                gen_fingerprint: [0x5au8; 32],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            size.elf, size_1.elf,
+            "256-fn {target:?} opt-size jobs=4 parallel compile/link must match jobs=1 byte-for-byte"
+        );
+        let size_warm = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target,
+                optimize: true,
+                optimize_for_size: true,
+                jobs: 4,
+                verify: false,
+                inc_cache_dir: Some(inc_dir.clone()),
+                gen_fingerprint: [0x5au8; 32],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(size_warm.inc_reused_funcs, 256);
+        assert_eq!(
+            size_warm.elf, size_1.elf,
+            "256-fn {target:?} opt-size warm a64-inc must match cold jobs=1 byte-for-byte"
+        );
+        eprintln!(
+            "256-fn {target:?}: speed .so={} B (.text={} B), opt-size .so={} B (.text={} B)",
+            speed.elf.len(),
+            speed.text.len(),
+            size.elf.len(),
+            size.text.len(),
+        );
+        verify_compact_elf_phdrs("256fn_speed", &speed.elf, 3);
+        verify_compact_elf_phdrs("256fn_size", &size.elf, 3);
+        assert!(
+            speed.elf.len() < 64 * 1024,
+            "compact ELF .so must eliminate 64 KiB inter-segment padding ({} B)",
+            speed.elf.len()
+        );
+        assert!(
+            size.text.len() < speed.text.len(),
+            "opt-size .text ({}) must be smaller than speed .text ({})",
+            size.text.len(),
+            speed.text.len()
+        );
+        assert!(
+            size.elf.len() < speed.elf.len(),
+            "compact ELF opt-size .so ({}) must be smaller than speed .so ({})",
+            size.elf.len(),
+            speed.elf.len()
+        );
+        verify_disasm_aarch64("256fn_speed", &speed.elf);
+        verify_disasm_aarch64("256fn_size", &size.elf);
+        if target == X64Target::Cdylib {
+            let calls = [
+                ("f0", Value::I32(3)),
+                ("f0", Value::I32(0)), // div-by-zero trap
+                ("f2", Value::I32(17)),
+                ("f255", Value::I32(-9)),
+            ];
+            assert_aarch64_image_matches_oracle("256fn_speed", &wasm, &calls, 0, &speed);
+            assert_aarch64_image_matches_oracle("256fn_size", &wasm, &calls, 0, &size);
+        }
+    }
+
+    // Also verify compact ET_EXEC standalone layout!
+    let exec_wasm = wasm_module(&[
+        type_sec(&[(&[], &[])]),
+        func_sec(&[0]),
+        export_sec(&[("_start", 0, 0)]),
+        code_sec(&[enc_body(&[], &[])]),
+    ]);
+    let exec = compile_wasm_to_aarch64_for_test(
+        &exec_wasm,
+        &A64CompileOptions {
+            target: X64Target::StandaloneExec,
+            optimize: true,
+            optimize_for_size: true,
+            jobs: 2,
+            verify: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_compact_elf_phdrs("256fn_exec", &exec.elf, 2);
+    assert!(exec.elf.len() < 64 * 1024);
+    verify_disasm_aarch64("256fn_exec", &exec.elf);
+}

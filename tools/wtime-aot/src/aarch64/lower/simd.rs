@@ -319,6 +319,8 @@ impl<'a> LowerA64<'a> {
                 count,
                 offset,
             } => {
+                // Regalloc reserves FP clobbers V0..V1 (zero GP clobbers, zero CTX spills).
+                // 64B/iter unrolled `uaddlp`/`uadalp` into V1.8h, widening once per 64B into V0.4s.
                 let r = res.unwrap();
                 let d = self.gp_write_reg(r);
                 let br = self.gp_read(base, SGP1);
@@ -326,7 +328,10 @@ impl<'a> LowerA64<'a> {
                 let cr = self.gp_read(count, SGP2);
                 self.asm.uxtw(SGP2, cr);
                 let lbl_zero = self.asm.new_label();
-                let lbl_loop = self.asm.new_label();
+                let lbl_loop64 = self.asm.new_label();
+                let lbl_tail16 = self.asm.new_label();
+                let lbl_loop16 = self.asm.new_label();
+                let lbl_reduce = self.asm.new_label();
                 let lbl_done = self.asm.new_label();
                 self.asm.cbz(false, SGP2, lbl_zero);
                 if offset != 0 {
@@ -334,21 +339,45 @@ impl<'a> LowerA64<'a> {
                     self.asm.add_r(true, SGP1, SGP1, SGP3);
                 }
                 self.asm.add_r(true, SGP1, MEM_BASE_REG, SGP1); // cur
-                self.asm.add_r(true, SGP2, SGP1, SGP2); // end
-                self.asm.movi_zero_16b(SFP1);
-                self.asm.bind(lbl_loop);
-                self.asm.ldr_q_uimm(SFP2, SGP1, 0);
-                self.asm.uaddlp_128(0, SFP2, SFP2);
-                self.asm.uaddlp_128(1, SFP2, SFP2);
-                self.asm.uaddlp_128(2, SFP2, SFP2);
-                self.asm.add_v128(3, SFP1, SFP1, SFP2);
+                self.asm.movi_zero_16b(VReg::V0); // 4x u32 accumulator
+                self.asm.cmp_imm(true, SGP2, 64);
+                self.asm.b_cond(Cond::Lo, lbl_tail16);
+
+                self.asm.bind(lbl_loop64);
+                self.asm.ldr_q_uimm(SFP1, SGP1, 0);
+                self.asm.uaddlp_128(0, VReg::V1, SFP1);
+                self.asm.ldr_q_uimm(SFP2, SGP1, 16);
+                self.asm.uadalp_128(0, VReg::V1, SFP2);
+                self.asm.ldr_q_uimm(SFP1, SGP1, 32);
+                self.asm.uadalp_128(0, VReg::V1, SFP1);
+                self.asm.ldr_q_uimm(SFP2, SGP1, 48);
+                self.asm.uadalp_128(0, VReg::V1, SFP2);
+                self.asm.uadalp_128(1, VReg::V0, VReg::V1);
+                self.asm.add_imm(true, SGP1, SGP1, 64);
+                self.asm.sub_imm(true, SGP2, SGP2, 64);
+                self.asm.cmp_imm(true, SGP2, 64);
+                self.asm.b_cond(Cond::Hs, lbl_loop64);
+
+                self.asm.bind(lbl_tail16);
+                self.asm.cmp_imm(true, SGP2, 16);
+                self.asm.b_cond(Cond::Lo, lbl_reduce);
+                self.asm.bind(lbl_loop16);
+                self.asm.ldr_q_uimm(SFP1, SGP1, 0);
+                self.asm.uaddlp_128(0, VReg::V1, SFP1);
+                self.asm.uadalp_128(1, VReg::V0, VReg::V1);
                 self.asm.add_imm(true, SGP1, SGP1, 16);
-                self.asm.cmp_r(true, SGP1, SGP2);
-                self.asm.b_cond(Cond::Lo, lbl_loop);
-                self.asm.umov(2, d, SFP1, 0);
-                self.asm.umov(2, SGP3, SFP1, 2);
+                self.asm.sub_imm(true, SGP2, SGP2, 16);
+                self.asm.cmp_imm(true, SGP2, 16);
+                self.asm.b_cond(Cond::Hs, lbl_loop16);
+
+                self.asm.bind(lbl_reduce);
+                // Sum 4x u32 lanes in V0.4s mod 2^32.
+                self.asm.uaddlp_128(2, VReg::V0, VReg::V0);
+                self.asm.umov(2, d, VReg::V0, 0);
+                self.asm.umov(2, SGP3, VReg::V0, 2);
                 self.asm.add_r(false, d, d, SGP3);
                 self.asm.b(lbl_done);
+
                 self.asm.bind(lbl_zero);
                 self.asm.mov_imm32(d, 0);
                 self.asm.bind(lbl_done);
@@ -361,58 +390,116 @@ impl<'a> LowerA64<'a> {
                 dst_off,
                 divisor,
             } => {
-                let br = self.gp_read(base, SGP1);
-                self.asm.uxtw(SGP1, br);
-                let cr = self.gp_read(count, SGP2);
-                self.asm.uxtw(SGP2, cr);
+                // Regalloc reserves GP clobbers X0..X2 and FP clobbers V0..V6.
+                // 16B/iter NEON `uaddl`/`uaddw` + vector multiply-shift (or `ushr`), with zero
+                // over-read past `src + count + 1` and a scalar tail for non-16B counts.
+                let moves = [
+                    (MoveLoc::Gp(Reg::X0), MoveLoc::from(self.loc(base)), Ty::I32),
+                    (
+                        MoveLoc::Gp(Reg::X2),
+                        MoveLoc::from(self.loc(count)),
+                        Ty::I32,
+                    ),
+                ];
+                emit_parallel_moves(&mut self.asm, &moves);
+                self.asm.uxtw(Reg::X0, Reg::X0);
+                self.asm.uxtw(Reg::X2, Reg::X2);
                 let lbl_done = self.asm.new_label();
-                self.asm.cbz(false, SGP2, lbl_done);
-                // Stash `count` in SFP1.d0 while building `src_ptr` (SGP1) and `dst_ptr` (SGP3).
-                self.asm.fmov_fp_from_gp(true, SFP1, SGP2);
-                self.asm.add_r(true, SGP3, MEM_BASE_REG, SGP1);
+                self.asm.cbz(true, Reg::X2, lbl_done);
+
+                self.asm.add_r(true, Reg::X1, MEM_BASE_REG, Reg::X0); // dst_ptr
                 if dst_off != 0 {
-                    self.asm.mov_imm64(SGP2, dst_off);
-                    self.asm.add_r(true, SGP3, SGP3, SGP2);
+                    self.asm.mov_imm64(SGP1, dst_off);
+                    self.asm.add_r(true, Reg::X1, Reg::X1, SGP1);
                 }
-                self.asm.add_r(true, SGP1, MEM_BASE_REG, SGP1);
+                self.asm.add_r(true, Reg::X0, MEM_BASE_REG, Reg::X0); // src_ptr
                 if src_off != 0 {
-                    self.asm.mov_imm64(SGP2, src_off);
-                    self.asm.add_r(true, SGP1, SGP1, SGP2);
+                    self.asm.mov_imm64(SGP1, src_off);
+                    self.asm.add_r(true, Reg::X0, Reg::X0, SGP1);
                 }
-                // `SFP1.d0 = end_src = src_ptr + count`, `SFP2.d0 = dst_ptr`.
-                self.asm.fmov_gp_from_fp(true, SGP2, SFP1);
-                self.asm.add_r(true, SGP2, SGP1, SGP2);
-                self.asm.fmov_fp_from_gp(true, SFP1, SGP2);
-                self.asm.fmov_fp_from_gp(true, SFP2, SGP3);
+
                 let is_pow2 = divisor.is_power_of_two();
                 let (magic16, shift16) = if is_pow2 {
                     (0u32, divisor.trailing_zeros() as u8)
                 } else {
-                    let (m, sh, _) = crate::x64::lower::magic_u(16, u64::from(divisor));
+                    let (m, sh, add) = crate::x64::lower::magic_u(16, u64::from(divisor));
+                    debug_assert!(!add);
                     (m as u32, sh as u8)
                 };
-                let lbl_loop = self.asm.new_label();
-                self.asm.bind(lbl_loop);
-                self.asm.ldrb_uimm(SGP2, SGP1, 0);
-                self.asm.ldrb_uimm(SGP3, SGP1, 1);
-                self.asm.add_r(false, SGP2, SGP2, SGP3);
-                self.asm.ldrb_uimm(SGP3, SGP1, 2);
-                self.asm.add_r(false, SGP2, SGP2, SGP3);
+                if !is_pow2 {
+                    self.asm.mov_imm32(SGP1, magic16);
+                    self.asm.dup_gp_128(1, VReg::V6, SGP1); // V6.8h = [magic16; 8]
+                }
+
+                let lbl_vec16 = self.asm.new_label();
+                let lbl_scalar = self.asm.new_label();
+                let lbl_scalar_lp = self.asm.new_label();
+                self.asm.cmp_imm(true, Reg::X2, 16);
+                self.asm.b_cond(Cond::Lo, lbl_scalar);
+
+                self.asm.bind(lbl_vec16);
+                self.asm.ldr_q_uimm(VReg::V0, Reg::X0, 0); // src[0..16]
+                self.asm.ldrh_uimm(SGP1, Reg::X0, 16); // src[16..18]
+                self.asm.ins_gp(1, VReg::V3, 0, SGP1);
+                self.asm.ext_16b(VReg::V1, VReg::V0, VReg::V3, 1); // src[1..17]
+                self.asm.ext_16b(VReg::V2, VReg::V0, VReg::V3, 2); // src[2..18]
+                self.asm.uaddl_128(false, 0, VReg::V4, VReg::V0, VReg::V1);
+                self.asm.uaddw_128(false, 0, VReg::V4, VReg::V4, VReg::V2);
+                self.asm.uaddl_128(true, 0, VReg::V5, VReg::V0, VReg::V1);
+                self.asm.uaddw_128(true, 0, VReg::V5, VReg::V5, VReg::V2);
+                if is_pow2 {
+                    if shift16 > 0 {
+                        self.asm.ushr_imm_v128(1, VReg::V4, VReg::V4, shift16);
+                        self.asm.ushr_imm_v128(1, VReg::V5, VReg::V5, shift16);
+                    }
+                    self.asm.uzp1_128(0, VReg::V0, VReg::V4, VReg::V5);
+                } else {
+                    let sh = 16 + shift16;
+                    self.asm
+                        .mull_128(true, false, 1, VReg::V0, VReg::V4, VReg::V6);
+                    self.asm
+                        .mull_128(true, true, 1, VReg::V1, VReg::V4, VReg::V6);
+                    self.asm.ushr_imm_v128(2, VReg::V0, VReg::V0, sh);
+                    self.asm.ushr_imm_v128(2, VReg::V1, VReg::V1, sh);
+                    self.asm.uzp1_128(1, VReg::V4, VReg::V0, VReg::V1);
+                    self.asm
+                        .mull_128(true, false, 1, VReg::V0, VReg::V5, VReg::V6);
+                    self.asm
+                        .mull_128(true, true, 1, VReg::V1, VReg::V5, VReg::V6);
+                    self.asm.ushr_imm_v128(2, VReg::V0, VReg::V0, sh);
+                    self.asm.ushr_imm_v128(2, VReg::V1, VReg::V1, sh);
+                    self.asm.uzp1_128(1, VReg::V5, VReg::V0, VReg::V1);
+                    self.asm.uzp1_128(0, VReg::V0, VReg::V4, VReg::V5);
+                }
+                self.asm.str_q_uimm(VReg::V0, Reg::X1, 0);
+                self.asm.add_imm(true, Reg::X0, Reg::X0, 16);
+                self.asm.add_imm(true, Reg::X1, Reg::X1, 16);
+                self.asm.sub_imm(true, Reg::X2, Reg::X2, 16);
+                self.asm.cmp_imm(true, Reg::X2, 16);
+                self.asm.b_cond(Cond::Hs, lbl_vec16);
+
+                self.asm.bind(lbl_scalar);
+                self.asm.cbz(true, Reg::X2, lbl_done);
                 if !is_pow2 {
                     self.asm.mov_imm32(SGP3, magic16);
-                    self.asm.mul(false, SGP2, SGP2, SGP3);
-                    self.asm.lsr_imm(false, SGP2, SGP2, 16 + shift16);
-                } else if shift16 > 0 {
-                    self.asm.lsr_imm(false, SGP2, SGP2, shift16);
                 }
-                self.asm.fmov_gp_from_fp(true, SGP3, SFP2);
-                self.asm.strb_uimm(SGP2, SGP3, 0);
-                self.asm.add_imm(true, SGP3, SGP3, 1);
-                self.asm.fmov_fp_from_gp(true, SFP2, SGP3);
-                self.asm.add_imm(true, SGP1, SGP1, 1);
-                self.asm.fmov_gp_from_fp(true, SGP3, SFP1);
-                self.asm.cmp_r(true, SGP1, SGP3);
-                self.asm.b_cond(Cond::Lo, lbl_loop);
+                self.asm.bind(lbl_scalar_lp);
+                self.asm.ldrb_uimm(SGP1, Reg::X0, 0);
+                self.asm.ldrb_uimm(SGP2, Reg::X0, 1);
+                self.asm.add_r(false, SGP1, SGP1, SGP2);
+                self.asm.ldrb_uimm(SGP2, Reg::X0, 2);
+                self.asm.add_r(false, SGP1, SGP1, SGP2);
+                if !is_pow2 {
+                    self.asm.mul(false, SGP1, SGP1, SGP3);
+                    self.asm.lsr_imm(false, SGP1, SGP1, 16 + shift16);
+                } else if shift16 > 0 {
+                    self.asm.lsr_imm(false, SGP1, SGP1, shift16);
+                }
+                self.asm.strb_uimm(SGP1, Reg::X1, 0);
+                self.asm.add_imm(true, Reg::X0, Reg::X0, 1);
+                self.asm.add_imm(true, Reg::X1, Reg::X1, 1);
+                self.asm.sub_imm(true, Reg::X2, Reg::X2, 1);
+                self.asm.cbnz(true, Reg::X2, lbl_scalar_lp);
                 self.asm.bind(lbl_done);
             }
             Op::F64AxpyLoop {
@@ -422,13 +509,10 @@ impl<'a> LowerA64<'a> {
                 scale,
                 is_sub,
             } => {
-                // `SGP1 = dst_ptr`, `SGP2 = src_ptr`, `SGP3 = count` (elements).
-                // Save `V0` into `[CTX_REG + OFF_SCRATCH_V128]` to broadcast `[scale, scale]`
-                // with zero regalloc clobbers!
-                let sr = self.fp_read(scale, SFP2);
-                if sr != SFP2 {
-                    self.asm.fmov_fp(true, SFP2, sr);
-                }
+                // Regalloc reserves FP clobbers V0..V4 (zero GP clobbers, zero CTX scratch spills).
+                // Unrolled 4-lane NEON (2x 2d, strictly non-FMA IEEE-754) + 2-lane + 1-lane tail.
+                let sr = self.fp_read(scale, VReg::V0);
+                self.asm.dup_elt_128(3, VReg::V0, sr, 0);
                 let dr = self.gp_read(dst, SGP1);
                 self.asm.uxtw(SGP1, dr);
                 let sr_ptr = self.gp_read(src, SGP2);
@@ -437,52 +521,67 @@ impl<'a> LowerA64<'a> {
                 self.asm.uxtw(SGP3, cr);
 
                 let lbl_done = self.asm.new_label();
-                let lbl_restore = self.asm.new_label();
+                let lbl_vec4 = self.asm.new_label();
+                let lbl_vec2 = self.asm.new_label();
+                let lbl_tail = self.asm.new_label();
                 self.asm.cbz(true, SGP3, lbl_done);
 
                 self.asm.add_r(true, SGP1, MEM_BASE_REG, SGP1);
                 self.asm.add_r(true, SGP2, MEM_BASE_REG, SGP2);
 
-                self.asm
-                    .str_q_uimm(VReg::V0, CTX_REG, OFF_SCRATCH_V128 as u32);
-                self.asm.dup_elt_128(3, VReg::V0, SFP2, 0);
+                self.asm.cmp_imm(true, SGP3, 4);
+                self.asm.b_cond(Cond::Lo, lbl_vec2);
 
-                let lbl_vec2 = self.asm.new_label();
-                let lbl_tail = self.asm.new_label();
-                self.asm.cmp_imm(true, SGP3, 2);
-                self.asm.b_cond(Cond::Lo, lbl_tail);
+                self.asm.bind(lbl_vec4);
+                self.asm.ldr_q_uimm(VReg::V1, SGP2, 0);
+                self.asm.ldr_q_uimm(VReg::V2, SGP2, 16);
+                self.asm.fmul_v128(true, VReg::V1, VReg::V1, VReg::V0);
+                self.asm.fmul_v128(true, VReg::V2, VReg::V2, VReg::V0);
+                self.asm.ldr_q_uimm(VReg::V3, SGP1, 0);
+                self.asm.ldr_q_uimm(VReg::V4, SGP1, 16);
+                if !is_sub {
+                    self.asm.fadd_v128(true, VReg::V3, VReg::V3, VReg::V1);
+                    self.asm.fadd_v128(true, VReg::V4, VReg::V4, VReg::V2);
+                } else {
+                    self.asm.fsub_v128(true, VReg::V3, VReg::V3, VReg::V1);
+                    self.asm.fsub_v128(true, VReg::V4, VReg::V4, VReg::V2);
+                }
+                self.asm.str_q_uimm(VReg::V3, SGP1, 0);
+                self.asm.str_q_uimm(VReg::V4, SGP1, 16);
+                self.asm.add_imm(true, SGP1, SGP1, 32);
+                self.asm.add_imm(true, SGP2, SGP2, 32);
+                self.asm.sub_imm(true, SGP3, SGP3, 4);
+                self.asm.cmp_imm(true, SGP3, 4);
+                self.asm.b_cond(Cond::Hs, lbl_vec4);
 
                 self.asm.bind(lbl_vec2);
-                self.asm.ldr_q_uimm(SFP1, SGP2, 0);
-                self.asm.fmul_v128(true, SFP1, SFP1, VReg::V0);
-                self.asm.ldr_q_uimm(SFP2, SGP1, 0);
+                self.asm.cmp_imm(true, SGP3, 2);
+                self.asm.b_cond(Cond::Lo, lbl_tail);
+                self.asm.ldr_q_uimm(VReg::V1, SGP2, 0);
+                self.asm.fmul_v128(true, VReg::V1, VReg::V1, VReg::V0);
+                self.asm.ldr_q_uimm(VReg::V3, SGP1, 0);
                 if !is_sub {
-                    self.asm.fadd_v128(true, SFP2, SFP2, SFP1);
+                    self.asm.fadd_v128(true, VReg::V3, VReg::V3, VReg::V1);
                 } else {
-                    self.asm.fsub_v128(true, SFP2, SFP2, SFP1);
+                    self.asm.fsub_v128(true, VReg::V3, VReg::V3, VReg::V1);
                 }
-                self.asm.str_q_uimm(SFP2, SGP1, 0);
+                self.asm.str_q_uimm(VReg::V3, SGP1, 0);
                 self.asm.add_imm(true, SGP1, SGP1, 16);
                 self.asm.add_imm(true, SGP2, SGP2, 16);
                 self.asm.sub_imm(true, SGP3, SGP3, 2);
-                self.asm.cmp_imm(true, SGP3, 2);
-                self.asm.b_cond(Cond::Hs, lbl_vec2);
 
                 self.asm.bind(lbl_tail);
-                self.asm.cbz(true, SGP3, lbl_restore);
-                self.asm.ldr_d_uimm(SFP1, SGP2, 0);
-                self.asm.fmul(true, SFP1, SFP1, VReg::V0);
-                self.asm.ldr_d_uimm(SFP2, SGP1, 0);
+                self.asm.cbz(true, SGP3, lbl_done);
+                self.asm.ldr_d_uimm(VReg::V1, SGP2, 0);
+                self.asm.fmul(true, VReg::V1, VReg::V1, VReg::V0);
+                self.asm.ldr_d_uimm(VReg::V3, SGP1, 0);
                 if !is_sub {
-                    self.asm.fadd(true, SFP2, SFP2, SFP1);
+                    self.asm.fadd(true, VReg::V3, VReg::V3, VReg::V1);
                 } else {
-                    self.asm.fsub(true, SFP2, SFP2, SFP1);
+                    self.asm.fsub(true, VReg::V3, VReg::V3, VReg::V1);
                 }
-                self.asm.str_d_uimm(SFP2, SGP1, 0);
+                self.asm.str_d_uimm(VReg::V3, SGP1, 0);
 
-                self.asm.bind(lbl_restore);
-                self.asm
-                    .ldr_q_uimm(VReg::V0, CTX_REG, OFF_SCRATCH_V128 as u32);
                 self.asm.bind(lbl_done);
             }
             Op::VecElemLoop {

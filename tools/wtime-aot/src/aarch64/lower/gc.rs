@@ -26,6 +26,37 @@ use crate::x64::{
 
 pub(super) const MIN_NON_LOOP_FIXED_SITES: usize = 8;
 
+#[derive(Clone, Copy)]
+pub(super) enum ColdGcAllocKind {
+    FixedStore(i32),
+    FixedStandalone(u32),
+    DynStore,
+    DynStandalone,
+}
+
+pub(super) struct ColdGcAllocStub {
+    pub(super) slow_lbl: Label,
+    pub(super) ret_lbl: Label,
+    pub(super) bb: u32,
+    pub(super) inst: u32,
+    pub(super) kind: ColdGcAllocKind,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct SharedGcKey {
+    gc_slots: Vec<i32>,
+    ext_slots: Vec<i32>,
+    gc_regs: Vec<u8>,
+    ext_regs: Vec<u8>,
+    live_callee_mask: u8,
+}
+
+pub(super) struct CardMarkStub {
+    pub(super) slow_lbl: Label,
+    pub(super) done_lbl: Label,
+    pub(super) obj_reg: Reg,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum GcAllocBatchAction {
     /// Standard individual bump-pointer check + slow-path GC collect safepoint.
@@ -58,10 +89,415 @@ impl<'a> LowerA64<'a> {
         }
     }
 
+    /// Marks SSA `v` as guaranteed nursery-resident (young) within the current basic block
+    /// until the next potentially collecting GC allocation or call.
+    pub(super) fn mark_young(&mut self, v: Val) {
+        if !self.layout.is_store || !self.ir.uses_gc {
+            return;
+        }
+        let vi = v.0 as usize;
+        if self.known_young.is_empty() {
+            self.known_young.resize(self.ir.val_tys.len(), false);
+        }
+        if vi < self.known_young.len() && !self.known_young[vi] {
+            self.known_young[vi] = true;
+            self.young_trail.push(v.0);
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_known_young(&self, v: Val) -> bool {
+        self.known_young.get(v.0 as usize).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub(super) fn clear_known_young(&mut self) {
+        for vi in self.young_trail.drain(..) {
+            self.known_young[vi as usize] = false;
+        }
+    }
+
+    #[inline]
+    pub(super) fn propagate_young(&mut self, dst: Val, src: Val) {
+        if self.is_known_young(src) {
+            self.mark_young(dst);
+        }
+    }
+
+    /// Returns `true` when `val` is statically known to be null or an immediate i31/extern-i31
+    /// (never a nursery heap pointer), allowing card-marking write barriers to be elided.
+    #[inline]
+    fn val_is_non_heap_ref(&self, val: Val) -> bool {
+        match self.loc(val) {
+            A64Loc::Remat(A64RematConst::I32(0)) => true,
+            A64Loc::Remat(A64RematConst::I64(c)) => {
+                let u = c as u64;
+                u == 0 || (u & 1) != 0 || (u & GC_EXT_I31_TAG_HI) != 0
+            }
+            _ => false,
+        }
+    }
+
     #[inline]
     fn frame_caller_ret_off(&self) -> u32 {
         debug_assert!(self.alloc.has_calls);
         (self.saved_fp_lr_off + 8) as u32
+    }
+
+    /// Spills `gc_regs`, `ext_regs`, and optionally `LR` onto a 16-byte aligned temporary stack
+    /// extension `[SP + 0 .. pad)` before a cold `bl HELPER_GC_COLLECT`, returning `pad`.
+    fn emit_spill_cold_gc_regs(&mut self, gc_regs: &[u8], ext_regs: &[u8], save_lr: bool) -> i32 {
+        let total = gc_regs.len() + ext_regs.len() + usize::from(save_lr);
+        if total == 0 {
+            return 0;
+        }
+        let pad = (((total * 8) + 15) & !15) as i32;
+        self.asm.sub_imm(true, Reg::SP, Reg::SP, pad as u16);
+        let mut regs: Vec<Reg> = Vec::with_capacity(total);
+        regs.extend(gc_regs.iter().map(|&r| Reg(r)));
+        regs.extend(ext_regs.iter().map(|&r| Reg(r)));
+        if save_lr {
+            regs.push(Reg::LR);
+        }
+        let mut i = 0usize;
+        while i < regs.len() {
+            let off = (i as i32) * 8;
+            if i + 1 < regs.len() {
+                self.asm.stp_x(regs[i], regs[i + 1], Reg::SP, off);
+                i += 2;
+            } else {
+                self.asm.str_uimm(true, regs[i], Reg::SP, off as u32);
+                i += 1;
+            }
+        }
+        pad
+    }
+
+    /// Reloads `gc_regs`, `ext_regs`, and optionally `LR` from `[SP + 0 .. pad)` and restores `SP`.
+    /// Preserves `W16` (`SGP1`) and `X17` (`SGP2`).
+    fn emit_reload_cold_gc_regs(
+        &mut self,
+        gc_regs: &[u8],
+        ext_regs: &[u8],
+        save_lr: bool,
+        pad: i32,
+    ) {
+        if pad == 0 {
+            return;
+        }
+        let mut regs: Vec<Reg> =
+            Vec::with_capacity(gc_regs.len() + ext_regs.len() + usize::from(save_lr));
+        regs.extend(gc_regs.iter().map(|&r| Reg(r)));
+        regs.extend(ext_regs.iter().map(|&r| Reg(r)));
+        if save_lr {
+            regs.push(Reg::LR);
+        }
+        let mut i = 0usize;
+        while i < regs.len() {
+            let off = (i as i32) * 8;
+            if i + 1 < regs.len() {
+                self.asm.ldp_x(regs[i], regs[i + 1], Reg::SP, off);
+                i += 2;
+            } else {
+                self.asm.ldr_uimm(true, regs[i], Reg::SP, off as u32);
+                i += 1;
+            }
+        }
+        self.asm.add_imm(true, Reg::SP, Reg::SP, pad as u16);
+    }
+
+    fn record_cold_gc_safepoint(
+        &mut self,
+        base_gc_slots: &[i32],
+        base_ext_slots: &[i32],
+        n_gc_regs: usize,
+        n_ext_regs: usize,
+        live_callee_mask: u8,
+        pad: i32,
+    ) {
+        if !self.ir.uses_gc {
+            return;
+        }
+        if let Some(reg) = self.hoisted_int_reg {
+            debug_assert!((19..=23).contains(&reg.0));
+            debug_assert_eq!(
+                live_callee_mask & (1u8 << (reg.0 - 19)),
+                0,
+                "aarch64: hoisted interrupt pointer register must not be marked live as a GC root"
+            );
+        }
+        let mut gc_slots = Vec::with_capacity(n_gc_regs + base_gc_slots.len());
+        for i in 0..n_gc_regs {
+            gc_slots.push((i as i32) * 8);
+        }
+        for &off in base_gc_slots {
+            gc_slots.push(off + pad);
+        }
+        let mut ext_slots = Vec::with_capacity(n_ext_regs + base_ext_slots.len());
+        for j in 0..n_ext_regs {
+            ext_slots.push(((n_gc_regs + j) as i32) * 8);
+        }
+        for &off in base_ext_slots {
+            ext_slots.push(off + pad);
+        }
+        let frame_caller_ret_off = self.frame_caller_ret_off() + pad as u32;
+        self.asm.record_safepoint(
+            frame_caller_ret_off,
+            gc_slots,
+            ext_slots,
+            live_callee_mask,
+            self.pushed_callee_mask,
+        );
+    }
+
+    /// Emits all deferred cold out-of-line GC collect stubs, per-function bump helpers, and
+    /// card-marking slow paths into the currently active fragment (`Entry` or `Cold`).
+    pub(super) fn flush_gc_stubs(&mut self) -> Result<(), String> {
+        let gc_stubs = std::mem::take(&mut self.gc_alloc_stubs);
+        let bump_order = std::mem::take(&mut self.bump_helper_order);
+        self.bump_helpers.clear();
+        let card_stubs = std::mem::take(&mut self.card_mark_stubs);
+
+        if !gc_stubs.is_empty() {
+            let gc_off = self.layout.gc.as_ref().map(|g| g.gc_state_off).unwrap_or(0);
+            let trap_alloc = self.trap_label(TRAP_ALLOC_FAILED);
+            for stub in gc_stubs {
+                self.asm.bind(stub.slow_lbl);
+                let plan = self
+                    .alloc
+                    .safepoint_for(stub.bb, stub.inst)
+                    .ok_or_else(|| {
+                        format!(
+                            "aarch64: missing SafepointPlan for cold GC stub fn {} bb{} inst {}",
+                            self.ir.func_index, stub.bb, stub.inst
+                        )
+                    })?;
+                let gc_regs: Vec<u8> = plan.gc_regs.iter().map(|r| r.0).collect();
+                let ext_regs: Vec<u8> = plan.ext_regs.iter().map(|r| r.0).collect();
+                match stub.kind {
+                    ColdGcAllocKind::FixedStore(res_i32) => {
+                        let pad = self.emit_spill_cold_gc_regs(&gc_regs, &ext_regs, false);
+                        self.asm.mov_imm64(SGP2, res_i32 as u32 as u64);
+                        self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
+                        self.record_cold_gc_safepoint(
+                            &plan.gc_slots,
+                            &plan.ext_slots,
+                            gc_regs.len(),
+                            ext_regs.len(),
+                            plan.live_callee_mask,
+                            pad,
+                        );
+                        self.emit_reload_cold_gc_regs(&gc_regs, &ext_regs, false, pad);
+                        self.asm.cbnz(false, SGP1, trap_alloc);
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            CTX_REG,
+                            OFF_STORE_PTR,
+                            SGP3,
+                        );
+                        self.asm.ldr_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
+                        self.asm.add_i32_checked(true, SGP2, SGP2, res_i32, SGP3);
+                        self.asm.b(stub.ret_lbl);
+                    }
+                    ColdGcAllocKind::FixedStandalone(reserve_bytes) => {
+                        let res_i32 = reserve_bytes as i32;
+                        let pad = self.emit_spill_cold_gc_regs(&gc_regs, &ext_regs, false);
+                        self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
+                        self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
+                        self.record_cold_gc_safepoint(
+                            &plan.gc_slots,
+                            &plan.ext_slots,
+                            gc_regs.len(),
+                            ext_regs.len(),
+                            plan.live_callee_mask,
+                            pad,
+                        );
+                        self.emit_reload_cold_gc_regs(&gc_regs, &ext_regs, false, pad);
+                        self.asm.cbnz(false, SGP1, trap_alloc);
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP2),
+                            None,
+                            CTX_REG,
+                            gc_off + GC_OFF_ALLOC_PTR,
+                            SGP3,
+                        );
+                        self.asm.add_i32_checked(true, SGP1, SGP2, res_i32, SGP3);
+                        self.asm.b(stub.ret_lbl);
+                    }
+                    ColdGcAllocKind::DynStore => {
+                        // On entry: SGP1 = store_ptr, SGP2 = old_ptr + req_bytes, [SGP1+ALLOC_PTR] = old_ptr.
+                        self.asm.ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
+                        self.asm.sub_r(true, SGP2, SGP2, SGP3);
+                        let pad = self.emit_spill_cold_gc_regs(&gc_regs, &ext_regs, false);
+                        self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
+                        self.record_cold_gc_safepoint(
+                            &plan.gc_slots,
+                            &plan.ext_slots,
+                            gc_regs.len(),
+                            ext_regs.len(),
+                            plan.live_callee_mask,
+                            pad,
+                        );
+                        self.emit_reload_cold_gc_regs(&gc_regs, &ext_regs, false, pad);
+                        self.asm.cbnz(false, SGP1, trap_alloc);
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            CTX_REG,
+                            OFF_STORE_PTR,
+                            SGP3,
+                        );
+                        self.asm.ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
+                        self.asm.add_r(true, SGP2, SGP3, SGP2);
+                        self.asm.b(stub.ret_lbl);
+                    }
+                    ColdGcAllocKind::DynStandalone => {
+                        // On entry: SGP1 = old_ptr + req_bytes, [CTX+gc_off+ALLOC_PTR] = old_ptr.
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP2),
+                            None,
+                            CTX_REG,
+                            gc_off + GC_OFF_ALLOC_PTR,
+                            SGP3,
+                        );
+                        self.asm.sub_r(true, SGP2, SGP1, SGP2);
+                        let pad = self.emit_spill_cold_gc_regs(&gc_regs, &ext_regs, false);
+                        self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
+                        self.record_cold_gc_safepoint(
+                            &plan.gc_slots,
+                            &plan.ext_slots,
+                            gc_regs.len(),
+                            ext_regs.len(),
+                            plan.live_callee_mask,
+                            pad,
+                        );
+                        self.emit_reload_cold_gc_regs(&gc_regs, &ext_regs, false, pad);
+                        self.asm.cbnz(false, SGP1, trap_alloc);
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            CTX_REG,
+                            gc_off + GC_OFF_ALLOC_PTR,
+                            SGP3,
+                        );
+                        self.asm.add_r(true, SGP1, SGP1, SGP2);
+                        self.asm.b(stub.ret_lbl);
+                    }
+                }
+            }
+        }
+
+        // Per-function deduplicated bump helpers for `outline_blocks` sites with live caller-saved
+        // (or reclaimed callee-saved) GC register roots.
+        for (key, helper_lbl) in bump_order {
+            let slow_lbl = self.asm.active.new_label();
+            let ret_err = self.asm.active.new_label();
+            self.asm.active.bind(helper_lbl);
+            // Fast path: identical to module-wide `HELPER_STORE_BUMP` (X17 = req_bytes -> X17 = obj, W16 = 0).
+            self.asm
+                .active
+                .ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
+            self.asm
+                .active
+                .ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
+            self.asm.active.add_r(true, SGP3, SGP3, SGP2);
+            self.asm
+                .active
+                .ldr_uimm(true, SGP1, SGP1, GC_OFF_ALLOC_LIMIT as u32);
+            self.asm.active.cmp_r(true, SGP3, SGP1);
+            self.asm.active.b_cond(Cond::Hi, slow_lbl);
+            self.asm
+                .active
+                .ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
+            self.asm
+                .active
+                .str_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
+            self.asm.active.sub_r(true, SGP2, SGP3, SGP2);
+            self.asm.active.movz(false, SGP1, 0, 0);
+            self.asm.active.ret();
+
+            // Slow path: save LR + caller-saved GC regs, collect, reload, commit bump.
+            self.asm.active.bind(slow_lbl);
+            let pad = self.emit_spill_cold_gc_regs(&key.gc_regs, &key.ext_regs, true);
+            self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
+            self.record_cold_gc_safepoint(
+                &key.gc_slots,
+                &key.ext_slots,
+                key.gc_regs.len(),
+                key.ext_regs.len(),
+                key.live_callee_mask,
+                pad,
+            );
+            self.emit_reload_cold_gc_regs(&key.gc_regs, &key.ext_regs, true, pad);
+            self.asm.active.cbnz(false, SGP1, ret_err);
+            self.asm
+                .active
+                .ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
+            self.asm
+                .active
+                .ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
+            self.asm.active.add_r(true, SGP2, SGP3, SGP2);
+            self.asm
+                .active
+                .str_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
+            self.asm.active.mov_r(true, SGP2, SGP3);
+            self.asm.active.movz(false, SGP1, 0, 0);
+            self.asm.active.bind(ret_err);
+            self.asm.active.ret();
+        }
+
+        // Cold out-of-line card-marking slow paths (7 insns moved out of hot blocks; shared via
+        // fragment-local `bl` helper when `has_calls && stubs.len() >= 2`).
+        if !card_stubs.is_empty() {
+            if self.alloc.has_calls && card_stubs.len() >= 2 {
+                let shared_lbl = self.asm.active.new_label();
+                for stub in card_stubs {
+                    self.asm.bind(stub.slow_lbl);
+                    if stub.obj_reg != SGP2 {
+                        self.asm.mov_r(true, SGP2, stub.obj_reg);
+                    }
+                    self.asm.active.bl_label(shared_lbl);
+                    self.asm.b(stub.done_lbl);
+                }
+                self.asm.active.bind(shared_lbl);
+                self.asm
+                    .active
+                    .ldr_uimm(true, SGP3, SGP1, GC_OFF_FROM_BASE as u32);
+                self.asm.active.sub_r(true, SGP3, SGP2, SGP3);
+                self.asm.active.lsr_imm(true, SGP3, SGP3, 9);
+                self.asm
+                    .active
+                    .ldr_uimm(true, SGP1, SGP1, GC_OFF_TO_BASE as u32);
+                self.asm.active.add_r(true, SGP1, SGP1, SGP3);
+                self.asm.active.movz(false, SGP3, 1, 0);
+                self.asm.active.strb_uimm(SGP3, SGP1, 0);
+                self.asm.active.ret();
+            } else {
+                for stub in card_stubs {
+                    self.asm.bind(stub.slow_lbl);
+                    self.asm.ldr_uimm(true, SGP3, SGP1, GC_OFF_FROM_BASE as u32);
+                    self.asm.sub_r(true, SGP3, stub.obj_reg, SGP3);
+                    self.asm.lsr_imm(true, SGP3, SGP3, 9);
+                    self.asm.ldr_uimm(true, SGP1, SGP1, GC_OFF_TO_BASE as u32);
+                    self.asm.add_r(true, SGP1, SGP1, SGP3);
+                    self.asm.movz(false, SGP3, 1, 0);
+                    self.asm.strb_uimm(SGP3, SGP1, 0);
+                    self.asm.b(stub.done_lbl);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Records a machine-code GC safepoint at the current `asm.pos()` (immediately after a `bl`/`blr`).
@@ -183,6 +619,9 @@ impl<'a> LowerA64<'a> {
             self.asm.add_i32_checked(true, SGP2, SGP2, -tail_i32, SGP3);
             return Ok(());
         }
+        // Any non-PreReserved allocation may trigger a minor GC, invalidating nursery-residency
+        // facts for previously allocated objects in the current basic block.
+        self.clear_known_young();
         let reserve_bytes = match action {
             GcAllocBatchAction::ReserveAndAlloc(total) if total > size_bytes => total,
             _ => size_bytes,
@@ -192,12 +631,42 @@ impl<'a> LowerA64<'a> {
                 || self.is_cold
                 || action == GcAllocBatchAction::Normal)
         {
-            self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
-            self.asm
-                .bl_reloc(A64RelocTarget::Helper(crate::aarch64::HELPER_STORE_BUMP));
-            self.record_gc_safepoint(self.cur_inst)?;
+            let plan = self
+                .alloc
+                .safepoint_for(self.cur_bb, self.cur_inst)
+                .ok_or_else(|| {
+                    format!(
+                        "aarch64: missing SafepointPlan for outlined alloc fn {} bb{} inst {}",
+                        self.ir.func_index, self.cur_bb, self.cur_inst
+                    )
+                })?;
             let trap = self.trap_label(TRAP_ALLOC_FAILED);
-            self.asm.cbnz(false, SGP1, trap);
+            if plan.gc_regs.is_empty() && plan.ext_regs.is_empty() {
+                self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
+                self.asm
+                    .bl_reloc(A64RelocTarget::Helper(crate::aarch64::HELPER_STORE_BUMP));
+                self.record_gc_safepoint(self.cur_inst)?;
+                self.asm.cbnz(false, SGP1, trap);
+            } else {
+                let key = SharedGcKey {
+                    gc_slots: plan.gc_slots.clone(),
+                    ext_slots: plan.ext_slots.clone(),
+                    gc_regs: plan.gc_regs.iter().map(|r| r.0).collect(),
+                    ext_regs: plan.ext_regs.iter().map(|r| r.0).collect(),
+                    live_callee_mask: plan.live_callee_mask,
+                };
+                let helper_lbl = if let Some(&lbl) = self.bump_helpers.get(&key) {
+                    lbl
+                } else {
+                    let lbl = self.asm.active.new_label();
+                    self.bump_helpers.insert(key.clone(), lbl);
+                    self.bump_helper_order.push((key, lbl));
+                    lbl
+                };
+                self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
+                self.asm.active.bl_label(helper_lbl);
+                self.asm.cbnz(false, SGP1, trap);
+            }
             return Ok(());
         }
         let gc_off = self
@@ -206,8 +675,8 @@ impl<'a> LowerA64<'a> {
             .as_ref()
             .ok_or("aarch64: GC alloc without GcCtxLayout")?
             .gc_state_off;
-        let lbl_have = self.asm.new_label();
-        let trap_alloc = self.trap_label(TRAP_ALLOC_FAILED);
+        let slow_lbl = self.asm.new_label();
+        let ret_lbl = self.asm.new_label();
         let res_i32 =
             i32::try_from(reserve_bytes).map_err(|_| "aarch64: fixed GC alloc size exceeds i32")?;
         if self.layout.is_store {
@@ -225,25 +694,17 @@ impl<'a> LowerA64<'a> {
             self.asm
                 .ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_LIMIT as u32);
             self.asm.cmp_r(true, SGP2, SGP3);
-            self.asm.b_cond(Cond::Ls, lbl_have);
-            self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
-            self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
-            self.record_gc_safepoint(self.cur_inst)?;
-            self.asm.cbnz(false, SGP1, trap_alloc);
-            emit_load_off(
-                &mut self.asm,
-                Ty::I64,
-                Some(SGP1),
-                None,
-                CTX_REG,
-                OFF_STORE_PTR,
-                SGP3,
-            );
-            self.asm.ldr_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
-            self.asm.add_i32_checked(true, SGP2, SGP2, res_i32, SGP3);
-            self.asm.bind(lbl_have);
+            self.asm.b_cond(Cond::Hi, slow_lbl);
+            self.asm.bind(ret_lbl);
             self.asm.str_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
             self.asm.add_i32_checked(true, SGP2, SGP2, -res_i32, SGP3);
+            self.gc_alloc_stubs.push(ColdGcAllocStub {
+                slow_lbl,
+                ret_lbl,
+                bb: self.cur_bb,
+                inst: self.cur_inst,
+                kind: ColdGcAllocKind::FixedStore(res_i32),
+            });
             return Ok(());
         }
         emit_load_off(
@@ -266,22 +727,8 @@ impl<'a> LowerA64<'a> {
             SGP3,
         );
         self.asm.cmp_r(true, SGP1, SGP3);
-        self.asm.b_cond(Cond::Ls, lbl_have);
-        self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
-        self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
-        self.record_gc_safepoint(self.cur_inst)?;
-        self.asm.cbnz(false, SGP1, trap_alloc);
-        emit_load_off(
-            &mut self.asm,
-            Ty::I64,
-            Some(SGP2),
-            None,
-            CTX_REG,
-            gc_off + GC_OFF_ALLOC_PTR,
-            SGP3,
-        );
-        self.asm.add_i32_checked(true, SGP1, SGP2, res_i32, SGP3);
-        self.asm.bind(lbl_have);
+        self.asm.b_cond(Cond::Hi, slow_lbl);
+        self.asm.bind(ret_lbl);
         emit_store_off(
             &mut self.asm,
             Ty::I64,
@@ -291,11 +738,18 @@ impl<'a> LowerA64<'a> {
             gc_off + GC_OFF_ALLOC_PTR,
             SGP3,
         );
+        self.gc_alloc_stubs.push(ColdGcAllocStub {
+            slow_lbl,
+            ret_lbl,
+            bb: self.cur_bb,
+            inst: self.cur_inst,
+            kind: ColdGcAllocKind::FixedStandalone(reserve_bytes),
+        });
         Ok(())
     }
 
     /// Inline bump-pointer allocation of a dynamic-length GC array (`align8(8 + len * elem_sz)`)
-    /// with a cold preserve-all `HELPER_GC_COLLECT` safepoint, preserving ALL allocatable regs.
+    /// with a cold out-of-line preserve-all `HELPER_GC_COLLECT` safepoint, preserving ALL allocatable regs.
     /// Stores the freshly allocated `new_obj` pointer into `[CTX_REG + OFF_SCRATCH_TMP]`.
     fn emit_gc_alloc_array_dyn(&mut self, len_val: Val, elem_sz: u32) -> Result<(), String> {
         if self.outline_blocks.get(self.cur_bb as usize) == Some(&true)
@@ -313,13 +767,15 @@ impl<'a> LowerA64<'a> {
             );
             return Ok(());
         }
+        self.clear_known_young();
         let gc_off = self
             .layout
             .gc
             .as_ref()
             .ok_or("aarch64: GC array alloc without GcCtxLayout")?
             .gc_state_off;
-        let lbl_have = self.asm.new_label();
+        let slow_lbl = self.asm.new_label();
+        let ret_lbl = self.asm.new_label();
         let trap_alloc = self.trap_label(TRAP_ALLOC_FAILED);
         let lr = self.gp_read(len_val, SGP1);
         self.asm.uxtw(SGP2, lr);
@@ -330,15 +786,6 @@ impl<'a> LowerA64<'a> {
         }
         self.asm.add_imm(true, SGP2, SGP2, 15);
         self.asm.and_imm_align8(SGP2, SGP2);
-        emit_store_off(
-            &mut self.asm,
-            Ty::I64,
-            Some(SGP2),
-            None,
-            CTX_REG,
-            OFF_SCRATCH_TMP,
-            SGP3,
-        );
 
         if self.layout.is_store {
             emit_load_off(
@@ -356,60 +803,26 @@ impl<'a> LowerA64<'a> {
             self.asm
                 .ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_LIMIT as u32);
             self.asm.cmp_r(true, SGP2, SGP3);
-            self.asm.b_cond(Cond::Ls, lbl_have);
-            emit_load_off(
-                &mut self.asm,
-                Ty::I64,
-                Some(SGP2),
-                None,
-                CTX_REG,
-                OFF_SCRATCH_TMP,
-                SGP3,
-            );
-            self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
-            self.record_gc_safepoint(self.cur_inst)?;
-            self.asm.cbnz(false, SGP1, trap_alloc);
-            emit_load_off(
-                &mut self.asm,
-                Ty::I64,
-                Some(SGP1),
-                None,
-                CTX_REG,
-                OFF_STORE_PTR,
-                SGP3,
-            );
-            self.asm.ldr_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
-            emit_load_off(
-                &mut self.asm,
-                Ty::I64,
-                Some(SGP3),
-                None,
-                CTX_REG,
-                OFF_SCRATCH_TMP,
-                SGP3,
-            );
-            self.asm.add_r(true, SGP2, SGP2, SGP3);
-            self.asm.bind(lbl_have);
+            self.asm.b_cond(Cond::Hi, slow_lbl);
+            self.asm.bind(ret_lbl);
+            self.asm.ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
             self.asm.str_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
-            emit_load_off(
-                &mut self.asm,
-                Ty::I64,
-                Some(SGP3),
-                None,
-                CTX_REG,
-                OFF_SCRATCH_TMP,
-                SGP3,
-            );
-            self.asm.sub_r(true, SGP2, SGP2, SGP3);
             emit_store_off(
                 &mut self.asm,
                 Ty::I64,
-                Some(SGP2),
+                Some(SGP3),
                 None,
                 CTX_REG,
                 OFF_SCRATCH_TMP,
-                SGP3,
+                SGP2,
             );
+            self.gc_alloc_stubs.push(ColdGcAllocStub {
+                slow_lbl,
+                ret_lbl,
+                bb: self.cur_bb,
+                inst: self.cur_inst,
+                kind: ColdGcAllocKind::DynStore,
+            });
             return Ok(());
         }
 
@@ -434,30 +847,17 @@ impl<'a> LowerA64<'a> {
             SGP3,
         );
         self.asm.cmp_r(true, SGP1, SGP3);
-        self.asm.b_cond(Cond::Ls, lbl_have);
-        self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
-        self.record_gc_safepoint(self.cur_inst)?;
-        self.asm.cbnz(false, SGP1, trap_alloc);
-        emit_load_off(
-            &mut self.asm,
-            Ty::I64,
-            Some(SGP1),
-            None,
-            CTX_REG,
-            gc_off + GC_OFF_ALLOC_PTR,
-            SGP3,
-        );
+        self.asm.b_cond(Cond::Hi, slow_lbl);
+        self.asm.bind(ret_lbl);
         emit_load_off(
             &mut self.asm,
             Ty::I64,
             Some(SGP2),
             None,
             CTX_REG,
-            OFF_SCRATCH_TMP,
+            gc_off + GC_OFF_ALLOC_PTR,
             SGP3,
         );
-        self.asm.add_r(true, SGP1, SGP1, SGP2);
-        self.asm.bind(lbl_have);
         emit_store_off(
             &mut self.asm,
             Ty::I64,
@@ -467,7 +867,7 @@ impl<'a> LowerA64<'a> {
             gc_off + GC_OFF_ALLOC_PTR,
             SGP3,
         );
-        emit_load_off(
+        emit_store_off(
             &mut self.asm,
             Ty::I64,
             Some(SGP2),
@@ -476,16 +876,13 @@ impl<'a> LowerA64<'a> {
             OFF_SCRATCH_TMP,
             SGP3,
         );
-        self.asm.sub_r(true, SGP1, SGP1, SGP2);
-        emit_store_off(
-            &mut self.asm,
-            Ty::I64,
-            Some(SGP1),
-            None,
-            CTX_REG,
-            OFF_SCRATCH_TMP,
-            SGP3,
-        );
+        self.gc_alloc_stubs.push(ColdGcAllocStub {
+            slow_lbl,
+            ret_lbl,
+            bb: self.cur_bb,
+            inst: self.cur_inst,
+            kind: ColdGcAllocKind::DynStandalone,
+        });
         Ok(())
     }
 
@@ -756,7 +1153,9 @@ impl<'a> LowerA64<'a> {
     }
 
     /// Emits the generational GC card-marking write barrier for `StoreCdylib` on AArch64.
-    /// Uses only `SGP1` and `SGP3` (never clobbers `obj_reg`, `val_reg`, or `SGP2`).
+    /// Keeps the hot path to a 4-6 instruction nursery check and moves the 7-insn card-table
+    /// dirtying slow path out-of-line into a cold stub (shared via fragment-local `bl` when
+    /// `has_calls && stubs >= 2`). Preserves `obj_reg`, `val_reg`, and all allocatable GP/FP regs.
     fn emit_store_gc_write_barrier(
         &mut self,
         obj_reg: Reg,
@@ -769,28 +1168,29 @@ impl<'a> LowerA64<'a> {
         debug_assert_ne!(obj_reg, SGP1);
         debug_assert_ne!(obj_reg, SGP3);
         let lbl_done = self.asm.new_label();
+        let slow_lbl = self.asm.new_label();
         if check_null {
             self.asm.cbz(true, obj_reg, lbl_done);
         }
         self.asm.ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
         self.asm.ldr_uimm(true, SGP3, SGP1, GC_OFF_TO_CAP as u32);
         self.asm.cmp_r(true, obj_reg, SGP3);
-        self.asm.b_cond(Cond::Hs, lbl_done);
         if let Some(vr) = val_reg
             && vr != SGP1
             && vr != SGP3
         {
+            self.asm.b_cond(Cond::Hs, lbl_done);
             self.asm.cmp_r(true, vr, SGP3);
-            self.asm.b_cond(Cond::Lo, lbl_done);
+            self.asm.b_cond(Cond::Hs, slow_lbl);
+        } else {
+            self.asm.b_cond(Cond::Lo, slow_lbl);
         }
-        self.asm.ldr_uimm(true, SGP3, SGP1, GC_OFF_FROM_BASE as u32);
-        self.asm.sub_r(true, SGP3, obj_reg, SGP3);
-        self.asm.lsr_imm(true, SGP3, SGP3, 9);
-        self.asm.ldr_uimm(true, SGP1, SGP1, GC_OFF_TO_BASE as u32);
-        self.asm.add_r(true, SGP1, SGP1, SGP3);
-        self.asm.movz(false, SGP3, 1, 0);
-        self.asm.strb_uimm(SGP3, SGP1, 0);
         self.asm.bind(lbl_done);
+        self.card_mark_stubs.push(CardMarkStub {
+            slow_lbl,
+            done_lbl: lbl_done,
+            obj_reg,
+        });
     }
 
     /// Stores a GC struct/array field of `storage` kind from SSA `val` into `[base + off]`.
@@ -1086,6 +1486,7 @@ impl<'a> LowerA64<'a> {
                     self.asm.mov_r(true, d, SGP2);
                 }
                 self.gp_commit(r, d);
+                self.mark_young(r);
             }
             Op::StructNewDefault(ty) => {
                 let r = res.unwrap();
@@ -1113,6 +1514,7 @@ impl<'a> LowerA64<'a> {
                     self.asm.mov_r(true, d, SGP2);
                 }
                 self.gp_commit(r, d);
+                self.mark_young(r);
             }
             Op::StructGet {
                 obj,
@@ -1145,10 +1547,8 @@ impl<'a> LowerA64<'a> {
                 self.emit_gc_null_check(or);
                 self.emit_gc_storage_store(or, fd.offset as i32, fd.storage, val);
                 if matches!(fd.storage, GcStorageKind::GcRef | GcStorageKind::ExternRef)
-                    && !matches!(
-                        self.loc(val),
-                        A64Loc::Remat(A64RematConst::I32(0) | A64RematConst::I64(0))
-                    )
+                    && !self.is_known_young(obj)
+                    && !self.val_is_non_heap_ref(val)
                 {
                     let vr = match self.loc(val) {
                         A64Loc::Gp(g) => Some(g),
@@ -1223,6 +1623,7 @@ impl<'a> LowerA64<'a> {
                     self.asm.mov_r(true, d, Reg::X0);
                 }
                 self.gp_commit(r, d);
+                self.mark_young(r);
             }
             Op::ArrayNewDefault { ty, len } => {
                 let r = res.unwrap();
@@ -1259,6 +1660,7 @@ impl<'a> LowerA64<'a> {
                     self.asm.mov_r(true, d, Reg::X0);
                 }
                 self.gp_commit(r, d);
+                self.mark_young(r);
             }
             Op::ArrayNewFixed { ty, elems } => {
                 let r = res.unwrap();
@@ -1283,6 +1685,7 @@ impl<'a> LowerA64<'a> {
                     self.asm.mov_r(true, d, SGP2);
                 }
                 self.gp_commit(r, d);
+                self.mark_young(r);
             }
             Op::ArrayNewData { ty, data, src, len } => {
                 let r = res.unwrap();
@@ -1368,6 +1771,7 @@ impl<'a> LowerA64<'a> {
                     SGP3,
                 );
                 self.gp_commit(r, d);
+                self.mark_young(r);
             }
             Op::ArrayNewElem { ty, elem, src, len } => {
                 let r = res.unwrap();
@@ -1450,6 +1854,7 @@ impl<'a> LowerA64<'a> {
                     SGP3,
                 );
                 self.gp_commit(r, d);
+                self.mark_young(r);
             }
             Op::ArrayGet {
                 arr,
@@ -1520,10 +1925,8 @@ impl<'a> LowerA64<'a> {
                 self.emit_gc_storage_store(SGP2, 0, elem, val);
                 if self.layout.is_store
                     && matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
-                    && !matches!(
-                        self.loc(val),
-                        A64Loc::Remat(A64RematConst::I32(0) | A64RematConst::I64(0))
-                    )
+                    && !self.is_known_young(arr)
+                    && !self.val_is_non_heap_ref(val)
                 {
                     let ar_wb = self.gp_read(arr, SGP2);
                     let vr = match self.loc(val) {
@@ -1585,10 +1988,8 @@ impl<'a> LowerA64<'a> {
                     }
                 }
                 if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
-                    && !matches!(
-                        self.loc(val),
-                        A64Loc::Remat(A64RematConst::I32(0) | A64RematConst::I64(0))
-                    )
+                    && !self.is_known_young(arr)
+                    && !self.val_is_non_heap_ref(val)
                 {
                     self.emit_store_gc_write_barrier(Reg::X0, Some(Reg::X2), true);
                 }
@@ -1628,7 +2029,9 @@ impl<'a> LowerA64<'a> {
                     (MoveLoc::Gp(Reg::X4), MoveLoc::from(self.loc(len)), Ty::I32),
                 ];
                 emit_parallel_moves(&mut self.asm, &moves);
-                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
+                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                    && !self.is_known_young(dst)
+                {
                     self.emit_store_gc_write_barrier(Reg::X0, None, true);
                 }
                 self.asm.mov_imm32(Reg::X5, elem_sz);
@@ -1686,7 +2089,8 @@ impl<'a> LowerA64<'a> {
                 if matches!(
                     elem_storage,
                     GcStorageKind::GcRef | GcStorageKind::ExternRef
-                ) {
+                ) && !self.is_known_young(arr)
+                {
                     self.emit_store_gc_write_barrier(Reg::X0, None, true);
                 }
                 self.asm.mov_imm32(Reg::X4, elem);
@@ -1767,6 +2171,7 @@ impl<'a> LowerA64<'a> {
                         }
                     }
                 }
+                self.propagate_young(r, val);
             }
             _ => unreachable!("expected gc IR op"),
         }
@@ -2104,9 +2509,10 @@ pub(super) fn compute_gc_alloc_batches(
                         let A64Loc::Gp(anchor_reg) = alloc.locs[anchor_val.0 as usize] else {
                             continue;
                         };
-                        if !(19..=23).contains(&anchor_reg.0)
-                            || (sp.live_callee_mask & (1u8 << (anchor_reg.0 - 19))) == 0
-                        {
+                        let anchor_live = ((19..=23).contains(&anchor_reg.0)
+                            && (sp.live_callee_mask & (1u8 << (anchor_reg.0 - 19))) != 0)
+                            || sp.gc_regs.contains(&anchor_reg);
+                        if !anchor_live {
                             continue;
                         }
                         let clobbered = bb.insts[idx_p + 1..idx_m].iter().any(|mid| {

@@ -1258,3 +1258,203 @@ fn aarch64_byte_mask32_neon_parity_and_squid_cold_tail() {
     ];
     assert_aarch64_image_matches_oracle("aarch64 bytemask32 + cold", &wasm, &calls, 16, &img);
 }
+
+#[test]
+fn aarch64_neon_blur3_axpy_and_bytesum_vectorized_encodings_and_parity() {
+    use crate::aarch64::asm::{A64Asm, Reg, VReg};
+    use crate::x64::OFF_SCRATCH_V128;
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_i32, leb_u32, section, type_sec, wasm_module,
+    };
+
+    let enc = |f: fn(&mut A64Asm)| -> u32 {
+        let mut a = A64Asm::new();
+        f(&mut a);
+        a.finish().unwrap();
+        u32::from_le_bytes(a.code[0..4].try_into().unwrap())
+    };
+    let uaddl_w = enc(|a| a.uaddl_128(false, 0, VReg::V4, VReg::V0, VReg::V1));
+    let uaddw_w = enc(|a| a.uaddw_128(false, 0, VReg::V4, VReg::V4, VReg::V2));
+    let uadalp_h_w = enc(|a| a.uadalp_128(0, VReg::V1, VReg::V31));
+    let uadalp_s_w = enc(|a| a.uadalp_128(1, VReg::V0, VReg::V1));
+    let scratch_v0_str = enc(|a| a.str_q_uimm(VReg::V0, Reg::X28, OFF_SCRATCH_V128 as u32));
+
+    // Build a module with:
+    // - f0(n): MemByteSum over [0..n]
+    // - f1(n): 3-tap blur / 3 (non-pow2) and / 4 (pow2) over [0..n] -> [512..] and [1024..]
+    // - f2(n): f64 AXPY (`dst[i] += src[i] * -1.75`, `dst[i] -= src[i] * 0.625`)
+    let mut seed = vec![0u8; 512];
+    for (i, b) in seed.iter_mut().enumerate() {
+        *b = if i < 64 {
+            0xff
+        } else {
+            ((i.wrapping_mul(73).wrapping_add(19)) & 0xff) as u8
+        };
+    }
+    let mut f64_a = Vec::new();
+    let mut f64_b = Vec::new();
+    for i in 0..16 {
+        let x = (i as f64 - 5.25) * 1.125;
+        let y = if i == 3 {
+            -0.0f64
+        } else {
+            (i as f64 + 0.5) * -0.375
+        };
+        f64_a.extend_from_slice(&x.to_le_bytes());
+        f64_b.extend_from_slice(&y.to_le_bytes());
+    }
+    let mut data_sec = vec![3, 0, 0x41, 0, 0x0b];
+    leb_u32(&mut data_sec, seed.len() as u32);
+    data_sec.extend_from_slice(&seed);
+    data_sec.extend_from_slice(&[0, 0x41]);
+    leb_i32(&mut data_sec, 2048);
+    data_sec.push(0x0b);
+    leb_u32(&mut data_sec, f64_a.len() as u32);
+    data_sec.extend_from_slice(&f64_a);
+    data_sec.extend_from_slice(&[0, 0x41]);
+    leb_i32(&mut data_sec, 2560);
+    data_sec.push(0x0b);
+    leb_u32(&mut data_sec, f64_b.len() as u32);
+    data_sec.extend_from_slice(&f64_b);
+
+    // f0(n): sum bytes [0..n] -> triggers Op::MemByteSum
+    let f0 = vec![
+        0x41, 0, 0x21, 1, 0x41, 0, 0x21, 2, 0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, 0, 0x4f, 0x0d,
+        1, 0x20, 2, 0x20, 1, 0x2d, 0, 0, 0x6a, 0x21, 2, 0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0,
+        0x0b, 0x0b, 0x20, 2,
+    ];
+    // Helper for 3-tap blur / div from [0..n] -> [dst..dst+n], returning byte checksum.
+    let make_blur = |dst: i32, div: i32| -> Vec<u8> {
+        let mut b = vec![
+            0x41, 0, 0x21, 1, 0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, 0, 0x4f, 0x0d, 1, 0x20, 1,
+            0x41,
+        ];
+        leb_i32(&mut b, dst);
+        b.extend_from_slice(&[
+            0x6a, 0x20, 1, 0x2d, 0, 0, 0x20, 1, 0x2d, 0, 1, 0x6a, 0x20, 1, 0x2d, 0, 2, 0x6a, 0x41,
+        ]);
+        leb_i32(&mut b, div);
+        b.extend_from_slice(&[
+            0x6e, 0x3a, 0, 0, 0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b,
+        ]);
+        // Sum dst[0..n]
+        b.extend_from_slice(&[
+            0x41, 0, 0x21, 1, 0x41, 0, 0x21, 2, 0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, 0, 0x4f,
+            0x0d, 1, 0x20, 2, 0x20, 1, 0x41,
+        ]);
+        leb_i32(&mut b, dst);
+        b.extend_from_slice(&[
+            0x6a, 0x2d, 0, 0, 0x6a, 0x21, 2, 0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b,
+            0x20, 2,
+        ]);
+        b
+    };
+    let f1 = make_blur(512, 3);
+    let f2 = make_blur(1024, 4);
+    // f3(n): f64 AXPY (`dst[2048+i*8] += src[2560+i*8] * -1.75`), returning bit-exact XOR hash of dst[0..n].
+    let mut f3 = vec![
+        0x41, 0, 0x21, 1, 0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, 0, 0x4f, 0x0d, 1,
+    ];
+    f3.extend_from_slice(&[0x20, 1, 0x41, 3, 0x74, 0x22, 2, 0x41]);
+    leb_i32(&mut f3, 2048);
+    f3.extend_from_slice(&[0x6a, 0x20, 2, 0x41]);
+    leb_i32(&mut f3, 2048);
+    f3.extend_from_slice(&[0x6a, 0x2b, 3, 0, 0x20, 2, 0x41]);
+    leb_i32(&mut f3, 2560);
+    f3.extend_from_slice(&[0x6a, 0x2b, 3, 0, 0x44]);
+    f3.extend_from_slice(&(-1.75f64).to_le_bytes());
+    f3.extend_from_slice(&[0xa2, 0xa0, 0x39, 3, 0]);
+    f3.extend_from_slice(&[0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b]);
+    // Hash all 16 f64s at 2048..2176 into i32!
+    f3.extend_from_slice(&[0x41, 0, 0x21, 1, 0x41, 0, 0x21, 2, 0x03, 0x40]);
+    f3.extend_from_slice(&[0x20, 2, 0x20, 1, 0x41, 3, 0x74, 0x41]);
+    leb_i32(&mut f3, 2048);
+    f3.extend_from_slice(&[0x6a, 0x29, 3, 0, 0xa7, 0x73, 0x20, 1, 0x41, 3, 0x74, 0x41]);
+    leb_i32(&mut f3, 2048);
+    f3.extend_from_slice(&[
+        0x6a, 0x29, 3, 0, 0x42, 32, 0x88, 0xa7, 0x73, 0x21, 2, 0x20, 1, 0x41, 1, 0x6a, 0x22, 1,
+        0x41, 16, 0x48, 0x0d, 0, 0x0b, 0x20, 2,
+    ]);
+
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0, 0, 0]),
+        section(5, &[1, 1, 1, 1]),
+        export_sec(&[
+            ("bytesum", 0, 0),
+            ("blur3", 0, 1),
+            ("blur4", 0, 2),
+            ("axpy", 0, 3),
+            ("memory", 2, 0),
+        ]),
+        code_sec(&[
+            enc_body(&[(2, 0x7f)], &f0),
+            enc_body(&[(2, 0x7f)], &f1),
+            enc_body(&[(2, 0x7f)], &f2),
+            enc_body(&[(2, 0x7f)], &f3),
+        ]),
+        section(11, &data_sec),
+    ]);
+
+    let img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            optimize: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_disasm_aarch64("a64_neon_blur3_axpy_bytesum", &img.elf);
+    let words: Vec<u32> = img
+        .text
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    assert!(
+        words.contains(&uaddl_w),
+        "MemByteBlur3Div must emit NEON uaddl"
+    );
+    assert!(
+        words.contains(&uaddw_w),
+        "MemByteBlur3Div must emit NEON uaddw"
+    );
+    assert!(
+        words.contains(&uadalp_h_w) && words.contains(&uadalp_s_w),
+        "MemByteSum must emit unrolled NEON uadalp"
+    );
+    assert!(
+        !words.contains(&scratch_v0_str),
+        "F64AxpyLoop must NOT spill V0 to [CTX + OFF_SCRATCH_V128]"
+    );
+
+    let calls = [
+        ("bytesum", Value::I32(0)),
+        ("bytesum", Value::I32(16)),
+        ("bytesum", Value::I32(48)),
+        ("bytesum", Value::I32(64)),
+        ("bytesum", Value::I32(80)),
+        ("bytesum", Value::I32(144)),
+        ("bytesum", Value::I32(512)),
+        ("blur3", Value::I32(0)),
+        ("blur3", Value::I32(16)),
+        ("blur3", Value::I32(32)),
+        ("blur3", Value::I32(80)),
+        ("blur3", Value::I32(256)),
+        ("blur4", Value::I32(0)),
+        ("blur4", Value::I32(16)),
+        ("blur4", Value::I32(64)),
+        ("blur4", Value::I32(256)),
+        ("axpy", Value::I32(0)),
+        ("axpy", Value::I32(1)),
+        ("axpy", Value::I32(2)),
+        ("axpy", Value::I32(3)),
+        ("axpy", Value::I32(4)),
+        ("axpy", Value::I32(5)),
+        ("axpy", Value::I32(7)),
+        ("axpy", Value::I32(13)),
+        ("axpy", Value::I32(16)),
+    ];
+    assert_aarch64_image_matches_oracle("a64_neon_blur3_axpy_bytesum", &wasm, &calls, 0, &img);
+}

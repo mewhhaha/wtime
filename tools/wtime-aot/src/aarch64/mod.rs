@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use asm::{A64Asm, A64RelocTarget, patch_a64_relocs};
+use asm::{A64Asm, A64RelocTarget, patch_a64_relocs, patch_a64_relocs_in_slice};
 use elf::{A64ElfExecLayout, A64ElfSoLayout};
 use inc_cache::{
     A64IncCacheData, CachedA64Fn, compute_a64_abi_hash, compute_a64_shell_salt, has_a64_val_index,
@@ -917,11 +917,16 @@ fn try_compile_a64_incremental(
     // 7. Compile ONLY `dirty_list` through Stage 2 -> optional verify_ir -> regalloc -> AArch64 lower!
     let mut dirty_asms: Vec<Option<A64Asm>> = (0..n_defs).map(|_| None).collect();
     if !dirty_list.is_empty() {
+        let x26_fixed_mem = !layout.is_store && layout.fixed_mem_bytes.is_some();
         let alloc_cfg = A64AllocConfig {
             host_ro_mask: host_ro_mask(layout, opts.optimize),
             optimize_for_size: opts.optimize_for_size,
             is_store: layout.is_store,
             n_imports,
+            allow_x25: layout.pinned_global.is_none(),
+            allow_x26: x26_fixed_mem || module.memory.is_none(),
+            allow_x27: module.memory.is_none(),
+            x26_fixed_mem,
         };
         let workers = n_workers.min(dirty_list.len());
         if workers <= 1 {
@@ -2056,13 +2061,68 @@ fn compile_wasm_to_aarch64_detailed(
                     hit_inline_cap = true;
                 }
             }
-            let mut own_effs = Vec::with_capacity(n_defs);
-            for ir in &irs {
-                let s = try_compute_fn_own_effects(ir, &module, n_total).ok_or_else(|| {
-                    X64CompileError::Failed("aarch64: out of memory computing effects".into())
-                })?;
-                own_effs.push(s);
-            }
+            let own_effs: Vec<FnOwnEffects> = if n_workers > 1 && n_defs >= 64 {
+                let eff_workers = n_workers.min(n_defs / 32).max(1);
+                let chunk_sz = n_defs.div_ceil(eff_workers);
+                let mut out: Vec<Option<FnOwnEffects>> = (0..n_defs).map(|_| None).collect();
+                let oom = AtomicBool::new(false);
+                let irs_ref = irs.as_slice();
+                let mod_ref = &module;
+                std::thread::scope(|s| {
+                    for (ci, slot_chunk) in out.chunks_mut(chunk_sz).enumerate() {
+                        let start = ci * chunk_sz;
+                        let oom_ref = &oom;
+                        let is_last = start + slot_chunk.len() == n_defs;
+                        let mut run = move || {
+                            for (off, slot) in slot_chunk.iter_mut().enumerate() {
+                                if oom_ref.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let bi = start + off;
+                                match try_compute_fn_own_effects(&irs_ref[bi], mod_ref, n_total) {
+                                    Some(eff) => *slot = Some(eff),
+                                    None => {
+                                        oom_ref.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                }
+                            }
+                        };
+                        if is_last {
+                            run();
+                        } else {
+                            let _ = std::thread::Builder::new().spawn_scoped(s, run);
+                        }
+                    }
+                });
+                if oom.load(Ordering::Acquire) {
+                    return Err(X64CompileError::Failed(
+                        "aarch64: out of memory computing effects".into(),
+                    ));
+                }
+                for (bi, slot) in out.iter_mut().enumerate() {
+                    if slot.is_none() {
+                        let s = try_compute_fn_own_effects(&irs[bi], &module, n_total).ok_or_else(
+                            || {
+                                X64CompileError::Failed(
+                                    "aarch64: out of memory computing effects".into(),
+                                )
+                            },
+                        )?;
+                        *slot = Some(s);
+                    }
+                }
+                out.into_iter().map(|o| o.unwrap()).collect()
+            } else {
+                let mut own_effs = Vec::with_capacity(n_defs);
+                for ir in &irs {
+                    let s = try_compute_fn_own_effects(ir, &module, n_total).ok_or_else(|| {
+                        X64CompileError::Failed("aarch64: out of memory computing effects".into())
+                    })?;
+                    own_effs.push(s);
+                }
+                own_effs
+            };
             let eff = compute_module_effects_from_summaries(&own_effs, &module, Some(&budget))
                 .map_err(X64CompileError::Failed)?;
             (Some(eff), Some(own_effs))
@@ -2097,11 +2157,16 @@ fn compile_wasm_to_aarch64_detailed(
             }
         }
 
+        let x26_fixed_mem = !layout.is_store && layout.fixed_mem_bytes.is_some();
         let alloc_cfg = A64AllocConfig {
             host_ro_mask: host_ro_mask(&layout, opts.optimize),
             optimize_for_size: opts.optimize_for_size,
             is_store: layout.is_store,
             n_imports,
+            allow_x25: layout.pinned_global.is_none(),
+            allow_x26: x26_fixed_mem || module.memory.is_none(),
+            allow_x27: module.memory.is_none(),
+            x26_fixed_mem,
         };
         let lower_function = |ir: &IrFunc, alloc: &A64AllocResult| {
             let di = ir.func_index - n_imports;
@@ -2683,15 +2748,16 @@ fn compile_wasm_to_aarch64_detailed(
             PlannedElf::Exec(A64ElfExecLayout::plan(rodata.len()).map_err(X64CompileError::Failed)?)
         }
     };
-    let (rodata_vaddr, text_vaddr) = match &planned {
-        PlannedElf::So(p) => (p.rodata_vaddr as u64, p.text_vaddr as u64),
-        PlannedElf::Exec(p) => (p.rodata_vaddr as u64, p.text_vaddr as u64),
+    let (rodata_vaddr, text_vaddr, text_off) = match &planned {
+        PlannedElf::So(p) => (p.rodata_vaddr as u64, p.text_vaddr as u64, p.text_off),
+        PlannedElf::Exec(p) => (p.rodata_vaddr as u64, p.text_vaddr as u64, p.text_off),
     };
 
-    // 6. Place all `.text` sections (16-byte aligned, NOP padded).
+    // 6. Place all `.text` sections (16-byte aligned in Speed mode, 4-byte aligned in Size mode).
+    let fn_align = if opts.optimize_for_size { 4 } else { 16 };
     let mut text = Vec::new();
     let pad_text = |text: &mut Vec<u8>| {
-        let next = align_up(text.len(), 16);
+        let next = align_up(text.len(), fn_align);
         while text.len() < next {
             text.extend_from_slice(&0xd503_201fu32.to_le_bytes()); // AArch64 NOP
         }
@@ -2761,42 +2827,90 @@ fn compile_wasm_to_aarch64_detailed(
     if let Some(plan) = plan {
         a64_text_order.sort_by_key(|&di| plan.function(di).is_none());
     }
-    let mut thunks = outline::Thunks::new(groups.into_inner().unwrap());
-    let mut defs_start_off = text.len();
-    for (pos, &di) in a64_text_order.iter().enumerate() {
-        thunks.before_fragment(&mut text, &mut helper_offs, fn_asms[di].pos());
-        pad_text(&mut text);
-        let off = text.len();
-        if pos == 0 {
-            defs_start_off = off;
+    let prefix_len = text.len();
+    let use_parallel_link = n_workers > 1
+        && startup.is_none()
+        && outline.is_empty()
+        && n_defs >= 32
+        && a64_text_order.len() == n_defs;
+    let fill_a64_nops = |buf: &mut [u8]| {
+        debug_assert_eq!(buf.len() & 3, 0);
+        let nop = 0xd503_201fu32.to_le_bytes();
+        for chunk in buf.as_chunks_mut::<4>().0 {
+            *chunk = nop;
         }
-        thunks.bind_calls(&mut fn_asms[di], off, &mut helper_offs);
-        func_offs[n_imports + di] = off;
-        text.extend_from_slice(&fn_asms[di].code);
-    }
-    for &di in &a64_text_order {
-        if let Some(cold) = startup_code.get_mut(di).and_then(|code| code.cold.as_mut()) {
-            thunks.before_fragment(&mut text, &mut helper_offs, cold.asm.pos());
-            pad_text(&mut text);
-            let placement = &mut cold_placement[di];
-            placement.text = text.len();
-            thunks.bind_calls(&mut cold.asm, placement.text, &mut helper_offs);
-            text.extend_from_slice(&cold.asm.code);
-            let advance = placement.text - func_offs[n_imports + di];
-            for sp in &mut fn_asms[di].safepoints[placement.first_safepoint..] {
-                sp.code_off = u32::try_from(advance + sp.code_off as usize).map_err(|_| {
-                    X64CompileError::Failed("aarch64: cold safepoint offset overflow".into())
-                })?;
+    };
+    let mut defs_start_off = text.len();
+    if use_parallel_link {
+        let mut planned_text_len = text.len();
+        for (pos, &di) in a64_text_order.iter().enumerate() {
+            let align = if !opts.optimize_for_size && module.is_squid_cold(di) {
+                4
+            } else {
+                fn_align
+            };
+            let off = align_up(planned_text_len, align);
+            if pos == 0 {
+                defs_start_off = off;
+            }
+            func_offs[n_imports + di] = off;
+            planned_text_len = off.checked_add(fn_asms[di].code.len()).ok_or_else(|| {
+                X64CompileError::AdmissionRejected("aarch64: .text exceeds cap".into())
+            })?;
+            if planned_text_len > MAX_TOTAL_CODE_BYTES {
+                return Err(X64CompileError::AdmissionRejected(
+                    "aarch64: .text exceeds cap".into(),
+                ));
             }
         }
-    }
-    thunks
-        .link(&mut text, &mut helper_offs)
-        .map_err(X64CompileError::Failed)?;
-    if text.len() > MAX_TOTAL_CODE_BYTES {
-        return Err(X64CompileError::AdmissionRejected(
-            "aarch64: .text exceeds cap".into(),
-        ));
+        text.resize(planned_text_len, 0u8);
+        if defs_start_off > prefix_len {
+            fill_a64_nops(&mut text[prefix_len..defs_start_off]);
+        }
+    } else {
+        let mut thunks = outline::Thunks::new(groups.into_inner().unwrap());
+        for (pos, &di) in a64_text_order.iter().enumerate() {
+            thunks.before_fragment(&mut text, &mut helper_offs, fn_asms[di].pos());
+            if !opts.optimize_for_size && module.is_squid_cold(di) {
+                let next = align_up(text.len(), 4);
+                while text.len() < next {
+                    text.extend_from_slice(&0xd503_201fu32.to_le_bytes());
+                }
+            } else {
+                pad_text(&mut text);
+            }
+            let off = text.len();
+            if pos == 0 {
+                defs_start_off = off;
+            }
+            thunks.bind_calls(&mut fn_asms[di], off, &mut helper_offs);
+            func_offs[n_imports + di] = off;
+            text.extend_from_slice(&fn_asms[di].code);
+        }
+        for &di in &a64_text_order {
+            if let Some(cold) = startup_code.get_mut(di).and_then(|code| code.cold.as_mut()) {
+                thunks.before_fragment(&mut text, &mut helper_offs, cold.asm.pos());
+                pad_text(&mut text);
+                let placement = &mut cold_placement[di];
+                placement.text = text.len();
+                thunks.bind_calls(&mut cold.asm, placement.text, &mut helper_offs);
+                text.extend_from_slice(&cold.asm.code);
+                let advance = placement.text - func_offs[n_imports + di];
+                for sp in &mut fn_asms[di].safepoints[placement.first_safepoint..] {
+                    sp.code_off = u32::try_from(advance + sp.code_off as usize).map_err(|_| {
+                        X64CompileError::Failed("aarch64: cold safepoint offset overflow".into())
+                    })?;
+                }
+            }
+        }
+        thunks
+            .link(&mut text, &mut helper_offs)
+            .map_err(X64CompileError::Failed)?;
+        if text.len() > MAX_TOTAL_CODE_BYTES {
+            return Err(X64CompileError::AdmissionRejected(
+                "aarch64: .text exceeds cap".into(),
+            ));
+        }
     }
 
     // 7. Patch jump tables, safepoint table, call_indirect tables, and StoreCdylib rel32 tables in `.rodata`.
@@ -2981,16 +3095,158 @@ fn compile_wasm_to_aarch64_detailed(
         )
         .map_err(X64CompileError::Failed)?;
     }
-    for (di, a) in fn_asms.iter().enumerate() {
-        let lro = fn_lro[di];
-        patch_a64_relocs(
-            &mut text,
-            text_vaddr,
-            func_offs[n_imports + di],
-            &a.relocs,
-            |t| resolve_reloc(t, lro),
-        )
-        .map_err(X64CompileError::Failed)?;
+    if use_parallel_link {
+        let planned_text_len = text.len();
+        let defs_slice = &mut text[defs_start_off..];
+        let fn_asms_ref = fn_asms.as_slice();
+        let fn_lro_ref = fn_lro.as_slice();
+        let func_offs_ref = func_offs.as_slice();
+        let text_order_ref = a64_text_order.as_slice();
+        let resolve_ref = &resolve_reloc;
+        let budget_ref = &budget;
+        let write_and_patch_range = |start_pos: usize,
+                                     end_pos: usize,
+                                     chunk_base_off: usize,
+                                     chunk: &mut [u8]|
+         -> Result<(), String> {
+            for pos in start_pos..end_pos {
+                if (pos & 1023) == 1023 {
+                    budget_ref.check_deadline()?;
+                }
+                let di = text_order_ref[pos];
+                let asm = &fn_asms_ref[di];
+                let fn_off = func_offs_ref[n_imports + di];
+                let local_off = fn_off - chunk_base_off;
+                let code_end = local_off + asm.code.len();
+                chunk[local_off..code_end].copy_from_slice(&asm.code);
+                let next_off = if pos + 1 < end_pos {
+                    let next_di = text_order_ref[pos + 1];
+                    func_offs_ref[n_imports + next_di] - chunk_base_off
+                } else {
+                    chunk.len()
+                };
+                if next_off > code_end {
+                    fill_a64_nops(&mut chunk[code_end..next_off]);
+                }
+                let lro = fn_lro_ref[di];
+                patch_a64_relocs_in_slice(
+                    chunk,
+                    chunk_base_off,
+                    text_vaddr,
+                    fn_off,
+                    &asm.relocs,
+                    |t| resolve_ref(t, lro),
+                )?;
+            }
+            Ok(())
+        };
+
+        let link_workers = n_workers.min(8).min(n_defs);
+        let total_def_bytes = defs_slice.len();
+        let target_bytes = total_def_bytes.div_ceil(link_workers).max(1);
+        let mut ranges: [(usize, usize); 8] = [(0, 0); 8];
+        let mut n_ranges = 0usize;
+        let mut cur_pos = 0usize;
+        let mut cur_byte = defs_start_off;
+        while cur_pos < n_defs {
+            let start_pos = cur_pos;
+            if n_ranges + 1 == link_workers {
+                cur_pos = n_defs;
+            } else {
+                let goal = cur_byte + target_bytes;
+                while cur_pos < n_defs && func_offs_ref[n_imports + text_order_ref[cur_pos]] < goal
+                {
+                    cur_pos += 1;
+                }
+                if cur_pos == start_pos {
+                    cur_pos += 1;
+                }
+            }
+            ranges[n_ranges] = (start_pos, cur_pos);
+            n_ranges += 1;
+            if cur_pos < n_defs {
+                cur_byte = func_offs_ref[n_imports + text_order_ref[cur_pos]];
+            }
+        }
+
+        let first_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
+        let failed = AtomicBool::new(false);
+        let mut unspawned: [Option<(usize, usize)>; 8] = [None; 8];
+        let mut n_unspawned = 0usize;
+        std::thread::scope(|s| {
+            let mut rem = &mut *defs_slice;
+            let mut cur_base = defs_start_off;
+            for &(start_pos, end_pos) in &ranges[..n_ranges] {
+                let next_base = if end_pos < n_defs {
+                    func_offs_ref[n_imports + text_order_ref[end_pos]]
+                } else {
+                    planned_text_len
+                };
+                let chunk_len = next_base - cur_base;
+                let (chunk, rest) = rem.split_at_mut(chunk_len);
+                let base_off = cur_base;
+                rem = rest;
+                cur_base = next_base;
+                let first_err_ref = &first_err;
+                let failed_ref = &failed;
+                let mut task = move || {
+                    if failed_ref.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Err(e) = write_and_patch_range(start_pos, end_pos, base_off, chunk) {
+                        failed_ref.store(true, Ordering::Release);
+                        let mut g = first_err_ref.lock().unwrap_or_else(|x| x.into_inner());
+                        if g.as_ref().is_none_or(|(prev, _)| start_pos < *prev) {
+                            *g = Some((start_pos, e));
+                        }
+                    }
+                };
+                if end_pos == n_defs {
+                    task();
+                } else if std::thread::Builder::new().spawn_scoped(s, task).is_err() {
+                    unspawned[n_unspawned] = Some((start_pos, end_pos));
+                    n_unspawned += 1;
+                }
+            }
+        });
+        for &(start_pos, end_pos) in unspawned[..n_unspawned].iter().flatten() {
+            if failed.load(Ordering::Acquire) {
+                break;
+            }
+            let base_off = func_offs_ref[n_imports + text_order_ref[start_pos]];
+            let end_off = if end_pos < n_defs {
+                func_offs_ref[n_imports + text_order_ref[end_pos]]
+            } else {
+                planned_text_len
+            };
+            if let Err(e) = write_and_patch_range(
+                start_pos,
+                end_pos,
+                base_off,
+                &mut defs_slice[base_off - defs_start_off..end_off - defs_start_off],
+            ) {
+                failed.store(true, Ordering::Release);
+                let mut g = first_err.lock().unwrap_or_else(|x| x.into_inner());
+                if g.as_ref().is_none_or(|(prev, _)| start_pos < *prev) {
+                    *g = Some((start_pos, e));
+                }
+            }
+        }
+        if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|x| x.into_inner()) {
+            return Err(X64CompileError::Failed(err));
+        }
+    } else {
+        for (di, a) in fn_asms.iter().enumerate() {
+            let lro = fn_lro[di];
+            patch_a64_relocs(
+                &mut text,
+                text_vaddr,
+                func_offs[n_imports + di],
+                &a.relocs,
+                |t| resolve_reloc(t, lro),
+            )
+            .map_err(X64CompileError::Failed)?;
+        }
     }
 
     for (di, code) in startup_code.iter().enumerate() {
@@ -3019,7 +3275,8 @@ fn compile_wasm_to_aarch64_detailed(
 
     if let Some((_, map)) = startup {
         let meta = store_ro_info.as_ref().expect("Store startup layout");
-        // The shared image maps .rodata and .text at their ELF file offsets.
+        // `NativeStartupLayout` records ELF file offsets: `.rodata` sits in `PT_LOAD[0]`
+        // (`p_offset == p_vaddr == 0`), while `.text` sits at compact file offset `text_off`.
         let metadata_start = rodata_vaddr as usize + meta.meta_ro_off as usize;
         map.store_metadata = metadata_start..metadata_start + meta.meta_len as usize;
         map.functions = fn_asms
@@ -3027,9 +3284,9 @@ fn compile_wasm_to_aarch64_detailed(
             .zip(startup_code)
             .enumerate()
             .map(|(di, (asm, code))| {
-                let entry = text_vaddr as usize + func_offs[n_imports + di];
+                let entry = text_off + func_offs[n_imports + di];
                 let placement = &cold_placement[di];
-                let cold_start = text_vaddr as usize + placement.text;
+                let cold_start = text_off + placement.text;
                 let local = rodata_vaddr as usize + fn_lro[di] as usize;
                 let mut local_rodata =
                     (!asm.local_rodata.is_empty()).then_some(local..local + asm.local_rodata.len());
@@ -3062,33 +3319,72 @@ fn compile_wasm_to_aarch64_detailed(
             .collect();
     }
 
-    // 9. Emit final ELF64 image and persist incremental cache (`a64-inc` + `.vidx`).
-    let elf = match planned {
-        PlannedElf::So(p) => {
-            let defs: Vec<ExportDef<'_>> = export_defs
-                .iter()
-                .map(|(n, o, s)| ExportDef {
-                    name: n.as_str(),
-                    text_off: *o,
-                    size: *s,
-                })
-                .collect();
-            p.emit_with_guard_pages(&rodata, &text, &defs, layout.use_guard_pages)
-                .map_err(X64CompileError::Failed)?
+    // 9. Emit final ELF64 image and persist incremental cache (`a64-inc` + `.vidx`) concurrently.
+    let emit_elf = || -> Result<Vec<u8>, X64CompileError> {
+        match planned {
+            PlannedElf::So(p) => {
+                let defs: Vec<ExportDef<'_>> = export_defs
+                    .iter()
+                    .map(|(n, o, s)| ExportDef {
+                        name: n.as_str(),
+                        text_off: *o,
+                        size: *s,
+                    })
+                    .collect();
+                p.emit_with_guard_pages(&rodata, &text, &defs, layout.use_guard_pages)
+                    .map_err(X64CompileError::Failed)
+            }
+            PlannedElf::Exec(p) => p
+                .emit(&rodata, &text, standalone_off.unwrap() as u64)
+                .map_err(X64CompileError::Failed),
         }
-        PlannedElf::Exec(p) => p
-            .emit(&rodata, &text, standalone_off.unwrap() as u64)
-            .map_err(X64CompileError::Failed)?,
     };
 
-    if let Some((dir, cache_data_opt, vidx_opt)) = pending_cache_save {
-        if let Some(cache_data) = cache_data_opt {
-            save_a64_inc_cache(&dir, &cache_data);
+    let elf = if let Some((dir, cache_data_opt, vidx_opt)) = pending_cache_save {
+        if n_workers > 1 && (cache_data_opt.is_some() || vidx_opt.is_some()) {
+            let mut cache_fallback = false;
+            let mut vidx_fallback = false;
+            let elf_res = std::thread::scope(|s| {
+                if let Some(ref cache_data) = cache_data_opt {
+                    let dir_ref = &dir;
+                    if std::thread::Builder::new()
+                        .spawn_scoped(s, move || save_a64_inc_cache(dir_ref, cache_data))
+                        .is_err()
+                    {
+                        cache_fallback = true;
+                    }
+                }
+                if let Some(ref vidx) = vidx_opt {
+                    let dir_ref = &dir;
+                    if std::thread::Builder::new()
+                        .spawn_scoped(s, move || save_a64_val_index(dir_ref, vidx))
+                        .is_err()
+                    {
+                        vidx_fallback = true;
+                    }
+                }
+                emit_elf()
+            });
+            if cache_fallback && let Some(ref cache_data) = cache_data_opt {
+                save_a64_inc_cache(&dir, cache_data);
+            }
+            if vidx_fallback && let Some(ref vidx) = vidx_opt {
+                save_a64_val_index(&dir, vidx);
+            }
+            elf_res?
+        } else {
+            let elf = emit_elf()?;
+            if let Some(cache_data) = cache_data_opt {
+                save_a64_inc_cache(&dir, &cache_data);
+            }
+            if let Some(vidx) = vidx_opt {
+                save_a64_val_index(&dir, &vidx);
+            }
+            elf
         }
-        if let Some(vidx) = vidx_opt {
-            save_a64_val_index(&dir, &vidx);
-        }
-    }
+    } else {
+        emit_elf()?
+    };
 
     let _ = (
         x64_inc::try_vec_with_capacity::<u8>,
