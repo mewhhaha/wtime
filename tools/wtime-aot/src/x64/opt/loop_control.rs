@@ -4,7 +4,7 @@ use super::cfg::{
     remap_op_uses_map, rewrite_op_uses, rewrite_op_uses_with, rewrite_term_uses,
     rewrite_term_uses_with,
 };
-use super::{CfgDom, HashMap, HashSet, Res, fx_map, fx_map_cap, fx_set};
+use super::{CfgDom, HashMap, HashSet, PassResult, Res, fx_map, fx_map_cap, fx_set};
 use crate::x64::ir::{
     Block, BlockId, CmpBranchKind, CmpOp, Inst, IntBinOp, IrFunc, Op, StoreKind, Term, Ty, Val,
     ValRange,
@@ -26,52 +26,15 @@ pub(super) fn rotate_counted_loops(
         return Ok(false);
     }
 
-    // Discover natural loops by backedge `b -> s` where `dom.dominates(s, b)`.
-    let mut has_backedge = false;
-    'chk_ver: for &b in &dom.rpo {
-        let bp = dom.rpo_pos[b as usize];
-        for &s in dom.succs(b) {
-            if dom.rpo_pos[s as usize] <= bp && dom.dominates(s, b) {
-                has_backedge = true;
-                break 'chk_ver;
-            }
-        }
-    }
-    if !has_backedge {
-        return Ok(false);
-    }
-    let mut loops_by_hdr: HashMap<u32, HashSet<u32>> = fx_map();
-    for &b in &dom.rpo {
-        let bp = dom.rpo_pos[b as usize];
-        for &s in dom.succs(b) {
-            if dom.rpo_pos[s as usize] <= bp && dom.dominates(s, b) {
-                let body = loops_by_hdr.entry(s).or_insert_with(fx_set);
-                body.insert(s);
-                if body.insert(b) {
-                    let mut wl = vec![b];
-                    while let Some(cur) = wl.pop() {
-                        for &p in dom.preds(cur) {
-                            if body.insert(p) {
-                                wl.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if loops_by_hdr.is_empty() {
-        return Ok(false);
-    }
-
-    let mut loops: Vec<(u32, Vec<u32>)> = loops_by_hdr
-        .into_iter()
-        .filter(|&(h, ref set)| {
-            h != 0
-                && set.len() >= 2
-                && ir.blocks[h as usize].insts.is_empty()
+    let loops: Vec<_> = dom
+        .natural_loops()
+        .iter()
+        .filter(|lp| {
+            lp.header != 0
+                && lp.body.len() >= 2
+                && ir.blocks[lp.header as usize].insts.is_empty()
                 && matches!(
-                    ir.blocks[h as usize].term,
+                    ir.blocks[lp.header as usize].term,
                     Term::CmpBranch {
                         kind: CmpBranchKind::I32(_)
                             | CmpBranchKind::I32Imm(_, _)
@@ -81,16 +44,10 @@ pub(super) fn rotate_counted_loops(
                     } | Term::BranchIf { .. }
                 )
         })
-        .map(|(h, set)| {
-            let mut v: Vec<u32> = set.into_iter().collect();
-            v.sort_by_key(|&b| dom.rpo_pos[b as usize]);
-            (h, v)
-        })
         .collect();
     if loops.is_empty() {
         return Ok(false);
     }
-    loops.sort_by_key(|(h, body)| (body.len(), *h));
 
     let mut def_block = vec![u32::MAX; ir.val_tys.len()];
     for (bi, bb) in ir.blocks.iter().enumerate() {
@@ -116,7 +73,8 @@ pub(super) fn rotate_counted_loops(
     let mut touched: HashSet<u32> = fx_set();
     let mut scan_steps = 0usize;
 
-    for (hdr, body) in loops {
+    for lp in loops {
+        let (hdr, body, body_set) = (lp.header, &lp.body, &lp.members);
         if let Some(bg) = budget {
             bg.check_deadline()?;
         }
@@ -164,7 +122,6 @@ pub(super) fn rotate_counted_loops(
             continue;
         }
 
-        let body_set: HashSet<u32> = body.iter().copied().collect();
         let then_in = body_set.contains(&then_bb.0);
         let else_in = body_set.contains(&else_bb.0);
         if then_in == else_in {
@@ -452,7 +409,7 @@ pub(super) fn rotate_counted_loops(
                 subst[hp.0 as usize] = bp;
             }
             let mut pool = std::mem::take(&mut ir.val_pool);
-            for &bb_id in &body {
+            for &bb_id in body {
                 if bb_id == hdr {
                     continue;
                 }
@@ -578,7 +535,7 @@ pub(super) fn rotate_counted_loops(
             ir.val_pool = pool;
         }
 
-        for &bb_id in &body {
+        for &bb_id in body {
             touched.insert(bb_id);
         }
         if !promoted_hdr_vals.is_empty() {
@@ -2609,7 +2566,7 @@ pub(super) fn peel_boundary_clamped_loops(ir: &mut IrFunc, module: &X64Module) -
 /// - **Dynamic loop-invariant `limit` (`LtU`/`LtS` with constant positive `step`)**: emits a
 ///   non-wrapping preheader check into a 4× unrolled main loop falling through to the original 1×
 ///   remainder loop for the trailing `0..=3` iterations.
-pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<bool> {
+pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<PassResult> {
     const MAX_BODY_INSTS_EXACT: usize = 16;
     const MAX_BODY_INSTS_DYN: usize = 12;
     const MAX_HDR_PARAMS: usize = 8;
@@ -2618,14 +2575,14 @@ pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<bool
 
     let orig_blocks = ir.blocks.len();
     if !(2..=MAX_FN_BLOCKS).contains(&orig_blocks) {
-        return Ok(false);
+        return Ok(PassResult::default());
     }
     let mut total_insts = 0usize;
     let mut has_cand = false;
     for (bi, bb) in ir.blocks.iter().enumerate() {
         total_insts += bb.insts.len();
         if total_insts > MAX_FN_INSTS {
-            return Ok(false);
+            return Ok(PassResult::default());
         }
         if bi > 0
             && bb.is_loop_header
@@ -2642,7 +2599,7 @@ pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<bool
         }
     }
     if !has_cand {
-        return Ok(false);
+        return Ok(PassResult::default());
     }
 
     let n_orig_vals = ir.val_tys.len();
@@ -2675,6 +2632,7 @@ pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<bool
     };
 
     let mut touched = vec![false; orig_blocks];
+    let mut changed_cfg = false;
     let mut unrolled_any = false;
 
     for hdr in 1..orig_blocks as u32 {
@@ -3412,6 +3370,7 @@ pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<bool
             }
         };
 
+        changed_cfg = true;
         ir.blocks.push(Block {
             params: hdr4_params,
             insts: hdr4_insts,
@@ -3715,5 +3674,8 @@ pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<bool
         unrolled_any = true;
     }
 
-    Ok(unrolled_any)
+    Ok(PassResult {
+        changed_ir: unrolled_any,
+        changed_cfg,
+    })
 }

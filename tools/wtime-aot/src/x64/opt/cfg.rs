@@ -1,9 +1,9 @@
 //! Control-flow graphs, dominators, and branch simplification.
 
-use super::{HashMap, HashSet, Res, fx_map, fx_set};
+use super::{HashMap, HashSet, PassResult, Res, fx_map, fx_set};
 use crate::x64::ir::{
     Block, BlockId, BrTableData, ByteMaskCombine, CmpBranchKind, CmpOp, Inst, IntBinOp, IrFunc, Op,
-    StoreKind, Term, Val, ValRange,
+    OptIrScratch, StoreKind, Term, Val, ValRange, optimize_ir_with_budget_and_scratch,
 };
 use crate::x64::module::{
     CompileBudget, MAX_BLOCKS_PER_FN, MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN,
@@ -33,6 +33,217 @@ pub struct CfgScratch {
     rpo_tmp: Vec<u32>,
 }
 
+/// Stage 2's worker-local analysis. Invalidating it preserves the backing buffers.
+#[derive(Default)]
+pub(super) struct CfgCache {
+    dom: CfgDom,
+    scratch: CfgScratch,
+    prune_scratch: PruneScratch,
+    valid: bool,
+    needs_prune: bool,
+    branches: Vec<(usize, BlockId, BlockId)>,
+    #[cfg(debug_assertions)]
+    fingerprint: Vec<u32>,
+    #[cfg(debug_assertions)]
+    check: (CfgDom, CfgScratch, Vec<u32>),
+}
+
+impl CfgCache {
+    pub fn reset(&mut self, needs_prune: bool) {
+        self.valid = false;
+        self.needs_prune = needs_prune;
+    }
+
+    pub fn invalidate_cfg(&mut self) {
+        self.reset(true);
+    }
+
+    pub fn analysis(&mut self, ir: &IrFunc, budget: Option<&CompileBudget>) -> Res<&CfgDom> {
+        if !self.valid {
+            self.dom.compute_into(ir, budget, &mut self.scratch)?;
+            self.record_analysis(ir);
+        }
+        #[cfg(debug_assertions)]
+        self.check_analysis(ir);
+        Ok(&self.dom)
+    }
+
+    /// Compact only at the pass boundaries that call for it. A pass can request
+    /// current analysis between a CFG edit and the scheduled compaction.
+    pub fn prune(&mut self, ir: &mut IrFunc, budget: Option<&CompileBudget>) -> Res<bool> {
+        if !self.needs_prune {
+            return Ok(false);
+        }
+        self.valid = false;
+        rebuild_cfg_and_prune_into(ir, &mut self.dom, budget, &mut self.scratch)?;
+        self.needs_prune = false;
+        self.record_analysis(ir);
+        Ok(true)
+    }
+
+    pub fn prune_params(&mut self, ir: &mut IrFunc, budget: Option<&CompileBudget>) -> Res<()> {
+        self.analysis(ir, budget)?;
+        let result = prune_block_params_impl(ir, &self.dom, budget, &mut self.prune_scratch)?;
+        if result.changed_cfg {
+            self.invalidate_cfg();
+        }
+        Ok(())
+    }
+
+    pub fn prune_nonempty_params(
+        &mut self,
+        ir: &mut IrFunc,
+        budget: Option<&CompileBudget>,
+    ) -> Res<()> {
+        if ir.blocks.iter().skip(1).any(|b| !b.params.is_empty()) {
+            self.prune_params(ir, budget)?;
+        }
+        Ok(())
+    }
+
+    pub fn if_convert_diamonds(&mut self, ir: &mut IrFunc) -> bool {
+        if ir.blocks.len() < 3 {
+            return false;
+        }
+        let changed = if_convert_trivial_diamonds(ir, self.exact_incoming_edges(ir));
+        if changed {
+            self.invalidate_cfg();
+        }
+        changed
+    }
+
+    pub fn thread_empty_trampolines(&mut self, ir: &mut IrFunc) -> bool {
+        if ir.blocks.len() <= 2 {
+            return false;
+        }
+        let changed = thread_empty_branch_trampolines(ir, self.exact_incoming_edges(ir));
+        if changed {
+            self.invalidate_cfg();
+        }
+        changed
+    }
+
+    fn exact_incoming_edges(&mut self, ir: &IrFunc) -> &mut [u32] {
+        let counts = &mut self.scratch.edge_in;
+        counts.clear();
+        // Early parameter pruning can coalesce parallel br_table edges after
+        // recording bb.preds. Count those functions from the live terminators.
+        if self.needs_prune || !ir.br_tables.is_empty() {
+            counts.resize(ir.blocks.len(), 0);
+            for bb in &ir.blocks {
+                bb.term.for_each_succ(&ir.br_tables, |target| {
+                    if let Some(count) = counts.get_mut(target.0 as usize) {
+                        *count = count.saturating_add(1);
+                    }
+                });
+            }
+        } else {
+            // Early pruning and CFG compaction record edge multiplicity on each block.
+            counts.extend(ir.blocks.iter().map(|bb| bb.preds));
+            #[cfg(debug_assertions)]
+            {
+                let mut fresh = vec![0u32; counts.len()];
+                for bb in &ir.blocks {
+                    bb.term.for_each_succ(&ir.br_tables, |target| {
+                        fresh[target.0 as usize] += 1;
+                    });
+                }
+                debug_assert_eq!(*counts, fresh, "stale Stage 2 predecessor counts");
+            }
+        }
+        counts
+    }
+
+    /// The shared peephole pass can fold or invert conditional branches. Compare their
+    /// ordered targets, including duplicate edges, since RPO depends on successor order.
+    pub fn optimize_ir(
+        &mut self,
+        ir: &mut IrFunc,
+        budget: Option<&CompileBudget>,
+        scratch: &mut OptIrScratch,
+    ) -> Res<()> {
+        if self.needs_prune && !self.valid {
+            return optimize_ir_with_budget_and_scratch(ir, budget, scratch);
+        }
+        self.branches.clear();
+        self.branches
+            .extend(ir.blocks.iter().enumerate().filter_map(|(i, bb)| {
+                branch_targets(bb.term).map(|(then_bb, else_bb)| (i, then_bb, else_bb))
+            }));
+        optimize_ir_with_budget_and_scratch(ir, budget, scratch)?;
+        for &(i, then_bb, else_bb) in &self.branches {
+            let Some(targets) = branch_targets(ir.blocks[i].term) else {
+                self.invalidate_cfg();
+                break;
+            };
+            if targets == (then_bb, else_bb) {
+                continue;
+            }
+            if targets == (else_bb, then_bb) {
+                // Inverting a branch changes DFS ordering without exposing CFG cleanup.
+                self.valid = false;
+            } else {
+                self.invalidate_cfg();
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_analysis(&mut self, _ir: &IrFunc) {
+        self.valid = true;
+        #[cfg(debug_assertions)]
+        write_cfg_fingerprint(_ir, &mut self.fingerprint);
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn check_analysis(&mut self, ir: &IrFunc) {
+        if !self.valid {
+            return;
+        }
+        let (fresh, scratch, fingerprint) = &mut self.check;
+        write_cfg_fingerprint(ir, fingerprint);
+        debug_assert_eq!(
+            &self.fingerprint, fingerprint,
+            "Stage 2 CFG changed without cache invalidation"
+        );
+        fresh.compute_into(ir, None, scratch).unwrap();
+        let cached = &self.dom;
+        debug_assert_eq!(cached.succ_offs, fresh.succ_offs);
+        debug_assert_eq!(cached.succ_data, fresh.succ_data);
+        debug_assert_eq!(cached.pred_offs, fresh.pred_offs);
+        debug_assert_eq!(cached.pred_data, fresh.pred_data);
+        debug_assert_eq!(cached.rpo, fresh.rpo);
+        debug_assert_eq!(cached.rpo_pos, fresh.rpo_pos);
+        debug_assert_eq!(cached.idom, fresh.idom);
+        debug_assert_eq!(cached.dom_child_offs, fresh.dom_child_offs);
+        debug_assert_eq!(cached.dom_child_data, fresh.dom_child_data);
+    }
+}
+
+fn branch_targets(term: Term) -> Option<(BlockId, BlockId)> {
+    match term {
+        Term::BranchIf {
+            then_bb, else_bb, ..
+        }
+        | Term::CmpBranch {
+            then_bb, else_bb, ..
+        } => Some((then_bb, else_bb)),
+        _ => None,
+    }
+}
+
+/// Exact fingerprint with a delimiter per block. Preserve edge order and multiplicity.
+#[cfg(debug_assertions)]
+fn write_cfg_fingerprint(ir: &IrFunc, edges: &mut Vec<u32>) {
+    edges.clear();
+    for bb in &ir.blocks {
+        bb.term
+            .for_each_succ(&ir.br_tables, |target| edges.push(target.0));
+        edges.push(u32::MAX);
+    }
+}
+
 /// Compact flat-CSR CFG + exact Cooper–Harvey–Kennedy dominator tree (zero per-block `Vec`s).
 #[derive(Default)]
 pub struct CfgDom {
@@ -45,9 +256,59 @@ pub struct CfgDom {
     pub idom: Vec<u32>,
     dom_child_offs: Vec<u32>,
     dom_child_data: Vec<u32>,
+    natural_loops: std::sync::OnceLock<Vec<NaturalLoop>>,
+}
+
+pub(super) struct NaturalLoop {
+    pub header: u32,
+    pub body: Vec<u32>,
+    pub members: HashSet<u32>,
 }
 
 impl CfgDom {
+    /// Loop bodies in RPO, ordered innermost first with a header-ID tie-breaker.
+    pub(super) fn natural_loops(&self) -> &[NaturalLoop] {
+        self.natural_loops.get_or_init(|| {
+            let mut by_header: HashMap<u32, HashSet<u32>> = fx_map();
+            let mut work = Vec::new();
+            for &latch in &self.rpo {
+                for &header in self.succs(latch) {
+                    if self.rpo_pos[header as usize] > self.rpo_pos[latch as usize]
+                        || !self.dominates(header, latch)
+                    {
+                        continue;
+                    }
+                    let members = by_header.entry(header).or_insert_with(fx_set);
+                    members.insert(header);
+                    if members.insert(latch) {
+                        work.push(latch);
+                    }
+                    while let Some(block) = work.pop() {
+                        for &pred in self.preds(block) {
+                            if members.insert(pred) {
+                                work.push(pred);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut loops: Vec<_> = by_header
+                .into_iter()
+                .map(|(header, members)| {
+                    let mut body: Vec<_> = members.iter().copied().collect();
+                    body.sort_by_key(|&b| self.rpo_pos[b as usize]);
+                    NaturalLoop {
+                        header,
+                        body,
+                        members,
+                    }
+                })
+                .collect();
+            loops.sort_by_key(|lp| (lp.body.len(), lp.header));
+            loops
+        })
+    }
+
     #[inline]
     pub fn preds(&self, b: u32) -> &[u32] {
         let bi = b as usize;
@@ -90,6 +351,7 @@ impl CfgDom {
             bg.check_deadline()?;
         }
         let n = ir.blocks.len();
+        self.natural_loops.take();
         self.rpo.clear();
         self.rpo_pos.clear();
         self.pred_offs.clear();
@@ -1145,6 +1407,8 @@ pub fn rebuild_cfg_and_prune_into(
     }
     if n > 1 {
         // Step 1: Count exact incoming edge occurrences and merge linear `A -> Jump(B)` chains.
+        // A merge removes only the incoming edge to B. B's outgoing edges are moved to A,
+        // so all surviving destinations retain their counts.
         sc.edge_in.clear();
         sc.edge_in.resize(n, 0);
         sc.reachable.clear();
@@ -1262,6 +1526,7 @@ pub fn rebuild_cfg_and_prune_into(
         // Step 2: Check if any block is unreachable or merged away; if so, compute lightweight RPO
         // ONCE and compact dead blocks BEFORE computing full dominators (avoiding double CHK!).
         let need_compact = any_merged || sc.reachable.iter().any(|&r| !r);
+        let mut compacted = false;
         if need_compact {
             // Lightweight deduplicated successor + DFS RPO matching `CfgDom` order identically.
             dom.succ_offs.clear();
@@ -1311,7 +1576,9 @@ pub fn rebuild_cfg_and_prune_into(
                 let mut old_opt: Vec<Option<Block>> = old_blocks.into_iter().map(Some).collect();
                 for (new_id, &old_id) in sc.rpo_tmp.iter().enumerate() {
                     sc.remap[old_id as usize] = new_id as u32;
-                    new_blocks.push(old_opt[old_id as usize].take().unwrap());
+                    let mut block = old_opt[old_id as usize].take().unwrap();
+                    block.preds = sc.edge_in[old_id as usize];
+                    new_blocks.push(block);
                 }
                 let remap_ref = &sc.remap;
                 let map_b = |b: BlockId| BlockId(remap_ref[b.0 as usize]);
@@ -1405,29 +1672,30 @@ pub fn rebuild_cfg_and_prune_into(
                     }
                 }
                 ir.blocks = new_blocks;
+                compacted = true;
+            }
+        }
+        if !compacted {
+            for (bb, &count) in ir.blocks.iter_mut().zip(&sc.edge_in) {
+                bb.preds = count;
             }
         }
     }
 
-    // Step 3: Compute full exact `CfgDom` ONCE on the compacted CFG and update `bb.preds`/`is_loop_header`.
+    // Step 3: Compute exact dominators on the compacted CFG and identify loop headers.
     dom.compute_into(ir, budget, sc)?;
     let nb = ir.blocks.len();
-    sc.pred_counts.clear();
-    sc.pred_counts.resize(nb, 0);
     sc.loop_hdrs.clear();
     sc.loop_hdrs.resize(nb, false);
-    for (bi, bb) in ir.blocks.iter().enumerate() {
-        let b = bi as u32;
-        bb.term.for_each_succ(&ir.br_tables, |s| {
-            sc.pred_counts[s.0 as usize] = sc.pred_counts[s.0 as usize].saturating_add(1);
-            if dom.dominates(s.0, b) {
-                sc.loop_hdrs[s.0 as usize] = true;
+    for &b in &dom.rpo {
+        for &s in dom.succs(b) {
+            if !sc.loop_hdrs[s as usize] && dom.dominates(s, b) {
+                sc.loop_hdrs[s as usize] = true;
             }
-        });
+        }
     }
-    for (bi, bb) in ir.blocks.iter_mut().enumerate() {
-        bb.preds = sc.pred_counts[bi];
-        bb.is_loop_header = sc.loop_hdrs[bi];
+    for (bb, &is_loop_header) in ir.blocks.iter_mut().zip(&sc.loop_hdrs) {
+        bb.is_loop_header = is_loop_header;
     }
     Ok(())
 }
@@ -1477,10 +1745,20 @@ pub fn prune_block_params_with_scratch(
     budget: Option<&CompileBudget>,
     sc: &mut PruneScratch,
 ) -> Res<bool> {
+    Ok(prune_block_params_impl(ir, dom, budget, sc)?.changed_ir)
+}
+
+fn prune_block_params_impl(
+    ir: &mut IrFunc,
+    dom: &CfgDom,
+    budget: Option<&CompileBudget>,
+    sc: &mut PruneScratch,
+) -> Res<PassResult> {
     if ir.blocks.len() <= 1 {
-        return Ok(false);
+        return Ok(PassResult::default());
     }
     let mut changed_any = false;
+    let mut changed_cfg = false;
 
     for _round in 0..3 {
         if let Some(bg) = budget {
@@ -1997,6 +2275,11 @@ pub fn prune_block_params_with_scratch(
                     *e = map_edge(*e);
                 }
                 td.default = map_edge(td.default);
+                changed_cfg |= !td
+                    .unique_edges
+                    .iter()
+                    .map(|&(target, _)| target)
+                    .eq(new_unique.iter().map(|&(target, _)| target));
                 td.unique_edges = new_unique;
             }
             ir.val_pool = new_pool;
@@ -2007,7 +2290,10 @@ pub fn prune_block_params_with_scratch(
             break;
         }
     }
-    Ok(changed_any)
+    Ok(PassResult {
+        changed_ir: changed_any,
+        changed_cfg,
+    })
 }
 
 /// Early per-function CFG compaction + dead/redundant block-param pruning before inlining so
@@ -2056,11 +2342,8 @@ pub fn prune_early_block_params_with_scratch(
 /// GP instructions per arm (plus optional identical-address GP `Op::Store` in both arms) into
 /// branchless `Op::CmpSelect` / `Op::Select` + `Term::Jump(merge)`.
 /// Returns `true` if any diamond was converted (so caller can compact merged blocks).
-pub(super) fn if_convert_trivial_diamonds(ir: &mut IrFunc) -> bool {
+fn if_convert_trivial_diamonds(ir: &mut IrFunc, edge_in: &[u32]) -> bool {
     let n = ir.blocks.len();
-    if n < 3 {
-        return false;
-    }
     let is_trivial_pure = |op: &Op| -> bool {
         matches!(
             *op,
@@ -2126,45 +2409,6 @@ pub(super) fn if_convert_trivial_diamonds(ir: &mut IrFunc) -> bool {
                 )
         )
     };
-
-    // Exact incoming edge counts so we never speculatively hoist a shared block.
-    let mut edge_in = vec![0u32; n];
-    for bb in &ir.blocks {
-        match bb.term {
-            Term::Jump { target, .. } => {
-                edge_in[target.0 as usize] = edge_in[target.0 as usize].saturating_add(1);
-            }
-            Term::BranchIf {
-                then_bb, else_bb, ..
-            }
-            | Term::CmpBranch {
-                then_bb, else_bb, ..
-            } => {
-                edge_in[then_bb.0 as usize] = edge_in[then_bb.0 as usize].saturating_add(1);
-                edge_in[else_bb.0 as usize] = edge_in[else_bb.0 as usize].saturating_add(1);
-            }
-            Term::BrTable { table_idx, .. } => {
-                let td = &ir.br_tables[table_idx as usize];
-                for &(t, _) in &td.unique_edges {
-                    edge_in[t.0 as usize] = edge_in[t.0 as usize].saturating_add(1);
-                }
-            }
-            Term::CallCatch {
-                ok_bb, catch_bb, ..
-            }
-            | Term::CallIndirectCatch {
-                ok_bb, catch_bb, ..
-            } => {
-                edge_in[ok_bb.0 as usize] = edge_in[ok_bb.0 as usize].saturating_add(1);
-                edge_in[catch_bb.0 as usize] = edge_in[catch_bb.0 as usize].saturating_add(1);
-            }
-            Term::Return { .. }
-            | Term::ReturnCall { .. }
-            | Term::ReturnCallIndirect { .. }
-            | Term::ThrowActive
-            | Term::Unreachable => {}
-        }
-    }
 
     let mut converted_any = false;
     let mut dead_arm = vec![false; n];
@@ -2659,19 +2903,8 @@ pub(super) fn split_short_circuit_branches(ir: &mut IrFunc) -> bool {
 /// Late CFG cleanup: threads single-predecessor empty jump trampolines off `BranchIf`/`CmpBranch`
 /// edges (`cur -> tramp(empty) -> m(m_args)` -> `cur -> m(m_args)` when `m != other`), exposing
 /// true triangle `if` shapes to `regalloc` without perturbing earlier loop pattern matchers.
-pub(super) fn thread_empty_branch_trampolines(ir: &mut IrFunc) -> bool {
+fn thread_empty_branch_trampolines(ir: &mut IrFunc, edge_in: &mut [u32]) -> bool {
     let n = ir.blocks.len();
-    if n <= 2 {
-        return false;
-    }
-    let mut edge_in = vec![0u32; n];
-    for bb in &ir.blocks {
-        bb.term.for_each_succ(&ir.br_tables, |s| {
-            if (s.0 as usize) < n {
-                edge_in[s.0 as usize] = edge_in[s.0 as usize].saturating_add(1);
-            }
-        });
-    }
     let mut dead = vec![false; n];
     let mut changed = false;
     for bi in 0..n {
@@ -2878,4 +3111,188 @@ pub(super) fn thread_short_circuit_joins(ir: &mut IrFunc) -> Res<bool> {
         ir.blocks[bi].term = term;
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::x64::ir::Ty;
+
+    fn loop_ir() -> IrFunc {
+        let block = |term, preds, is_loop_header| Block {
+            params: Vec::new(),
+            insts: Vec::new(),
+            term,
+            preds,
+            is_loop_header,
+        };
+        IrFunc {
+            func_index: 0,
+            memory64: false,
+            uses_gc: false,
+            context_switching_funcs: None,
+            params: vec![Val(0)],
+            result_tys: Vec::new(),
+            val_tys: vec![Ty::I32],
+            val_ref_kinds: Vec::new(),
+            blocks: vec![
+                block(
+                    Term::Jump {
+                        target: BlockId(1),
+                        args: ValRange::EMPTY,
+                    },
+                    0,
+                    false,
+                ),
+                block(
+                    Term::BranchIf {
+                        cond: Val(0),
+                        then_bb: BlockId(1),
+                        then_args: ValRange::EMPTY,
+                        else_bb: BlockId(2),
+                        else_args: ValRange::EMPTY,
+                    },
+                    2,
+                    true,
+                ),
+                block(
+                    Term::Return {
+                        vals: ValRange::EMPTY,
+                    },
+                    1,
+                    false,
+                ),
+            ],
+            val_pool: Vec::new(),
+            v128_consts: Vec::new(),
+            br_tables: Vec::new(),
+            wide_chains: Vec::new(),
+            outer_simd_loops: Vec::new(),
+            needs_stack_check: false,
+            elided_callee_stack_bytes: 0,
+            early_pruned: 2,
+        }
+    }
+
+    #[test]
+    fn cfg_cache_retains_analysis_after_instruction_edit_and_rebuilds_after_branch_fold() {
+        let mut ir = loop_ir();
+        let mut cache = CfgCache::default();
+        let mut peephole = OptIrScratch::default();
+        let dom = cache.analysis(&ir, None).unwrap();
+        assert_eq!(dom.preds(1), &[0, 1]);
+        assert_eq!(dom.rpo, [0, 1, 2]);
+        assert_eq!(dom.idom, [0, 0, 1]);
+        assert_eq!(dom.natural_loops()[0].body, [1]);
+
+        let cond = ir.push_val(Ty::I32);
+        ir.blocks[1].insts.push(Inst {
+            res: Some(cond),
+            op: Op::ConstI32(0),
+        });
+        cache.optimize_ir(&mut ir, None, &mut peephole).unwrap();
+        assert!(!cache.prune(&mut ir, None).unwrap());
+        assert!(
+            cache
+                .analysis(&ir, None)
+                .unwrap()
+                .natural_loops
+                .get()
+                .is_some()
+        );
+
+        let Term::BranchIf { cond: old_cond, .. } = &mut ir.blocks[1].term else {
+            unreachable!()
+        };
+        *old_cond = cond;
+        // The previous peephole eliminated the constant because the branch did not use it.
+        ir.blocks[1].insts.push(Inst {
+            res: Some(cond),
+            op: Op::ConstI32(0),
+        });
+        cache.optimize_ir(&mut ir, None, &mut peephole).unwrap();
+        assert!(!cache.valid);
+        let dom = cache.analysis(&ir, None).unwrap();
+        assert_eq!(dom.preds(1), &[0]);
+        assert!(dom.natural_loops().is_empty());
+        assert!(cache.prune(&mut ir, None).unwrap());
+        assert_eq!(ir.blocks.len(), 1);
+        assert_eq!(cache.analysis(&ir, None).unwrap().idom, [0]);
+    }
+
+    #[test]
+    fn cfg_cache_detects_branch_inversion_without_compaction() {
+        let mut ir = loop_ir();
+        let mut cache = CfgCache::default();
+        cache.analysis(&ir, None).unwrap();
+        let cond = ir.push_val(Ty::I32);
+        ir.blocks[1].insts.push(Inst {
+            res: Some(cond),
+            op: Op::I32Eqz(Val(0)),
+        });
+        let Term::BranchIf { cond: old_cond, .. } = &mut ir.blocks[1].term else {
+            unreachable!()
+        };
+        *old_cond = cond;
+        cache
+            .optimize_ir(&mut ir, None, &mut OptIrScratch::default())
+            .unwrap();
+
+        assert!(!cache.valid);
+        assert!(!cache.prune(&mut ir, None).unwrap());
+        assert_eq!(cache.analysis(&ir, None).unwrap().succs(1), &[2, 1]);
+    }
+
+    #[test]
+    fn cfg_cache_invalidates_when_param_pruning_coalesces_table_edges() {
+        let mut ir = loop_ir();
+        ir.blocks.truncate(2);
+        ir.params.push(Val(1));
+        ir.val_tys.resize(3, Ty::I32);
+        ir.blocks[1].params.push(Val(2));
+        ir.blocks[1].term = Term::Return {
+            vals: ValRange::EMPTY,
+        };
+        ir.blocks[1].is_loop_header = false;
+        let a = (BlockId(1), ir.push_pool(&[Val(0)]).unwrap());
+        let b = (BlockId(1), ir.push_pool(&[Val(1)]).unwrap());
+        ir.br_tables.push(BrTableData {
+            targets: vec![a],
+            default: b,
+            unique_edges: vec![a, b],
+        });
+        ir.blocks[0].term = Term::BrTable {
+            idx: Val(0),
+            table_idx: 0,
+        };
+
+        let mut cache = CfgCache::default();
+        cache.prune_params(&mut ir, None).unwrap();
+        assert!(ir.blocks[1].params.is_empty());
+        assert_eq!(
+            ir.br_tables[0].unique_edges,
+            [(BlockId(1), ValRange::EMPTY)]
+        );
+        assert!(!cache.valid);
+        assert!(cache.prune(&mut ir, None).unwrap());
+        assert_eq!(ir.blocks[1].preds, 1);
+        assert_eq!(cache.analysis(&ir, None).unwrap().preds(1), &[0]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Stage 2 CFG changed without cache invalidation")]
+    fn cfg_cache_fingerprint_rejects_unreported_edge_order_change() {
+        let mut ir = loop_ir();
+        let mut cache = CfgCache::default();
+        cache.analysis(&ir, None).unwrap();
+        let Term::BranchIf {
+            then_bb, else_bb, ..
+        } = &mut ir.blocks[1].term
+        else {
+            unreachable!()
+        };
+        std::mem::swap(then_bb, else_bb);
+        let _ = cache.analysis(&ir, None);
+    }
 }

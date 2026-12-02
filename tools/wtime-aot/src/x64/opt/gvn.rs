@@ -1,7 +1,8 @@
 //! Dominator-scoped value numbering, memory forwarding, and bounds-check elimination.
 
+use super::cfg::CfgCache;
 use super::cfg::{rewrite_op_uses, rewrite_term_uses};
-use super::{CfgDom, CfgScratch, HashMap, ModuleEffects, PruneScratch, Res, fx_map, fx_map_cap};
+use super::{CfgDom, HashMap, ModuleEffects, PassResult, Res, fx_map, fx_map_cap};
 use crate::x64::ir::{
     BlockId, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp, Inst, IntBinOp, IrFunc, LoadKind, Op,
     OptIrScratch, SimdLaneKind, SimdSplatKind, StoreKind, Term, TruncOp, Ty, Val, ValRange,
@@ -392,9 +393,7 @@ pub(super) const OP_FLAG_UNCHECKED_MEM: u8 = 1 << 6;
 /// Worker-local reusable scratch buffers for `optimize_func_stage2_with_scratch`, eliminating
 /// per-function `HashMap`/`Vec` heap churn across parallel compilation threads.
 pub struct Stage2Scratch {
-    pub(super) dom: CfgDom,
-    pub(super) cfg_scratch: CfgScratch,
-    pub(super) prune_scratch: PruneScratch,
+    pub(super) cfg: CfgCache,
     pub(super) subst: Vec<Val>,
     exprs: HashMap<GvnKey, Val>,
     const32: Vec<Option<i32>>,
@@ -428,9 +427,7 @@ pub struct Stage2Scratch {
 impl Default for Stage2Scratch {
     fn default() -> Self {
         Self {
-            dom: CfgDom::default(),
-            cfg_scratch: CfgScratch::default(),
-            prune_scratch: PruneScratch::default(),
+            cfg: CfgCache::default(),
             subst: Vec::new(),
             exprs: fx_map(),
             const32: Vec::new(),
@@ -1421,7 +1418,7 @@ fn try_fold_schoolbook_mul_hi_u(st: &GvnState, lhs: Val, rhs: Val) -> Option<Sch
 
 /// Runs dominator-tree scoped GVN/CSE, post-inlining `const32` folding, `GlobalGet`/`MemSize`/`TableGet`/
 /// alias-safe `Load` CSE, cross-block dominator `checked_max` bounds-check elimination, and wrap-safe
-/// addressing-mode folding. Returns `(folded_any_branch, ir_mutated)`.
+/// addressing-mode folding. Branch folding invalidates the caller’s CFG analysis.
 pub(super) fn run_dom_gvn_and_bce_with_scratch(
     ir: &mut IrFunc,
     dom: &CfgDom,
@@ -1430,9 +1427,9 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     allow_bce: bool,
     budget: Option<&CompileBudget>,
     scratch: &mut Stage2Scratch,
-) -> Res<(bool, bool)> {
+) -> Res<PassResult> {
     if dom.rpo.is_empty() {
-        return Ok((false, false));
+        return Ok(PassResult::default());
     }
     let mut folded_any_branch = false;
     let mut ir_mutated = false;
@@ -4377,10 +4374,10 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     scratch.gvn_def_op = st.def_op;
     scratch.fn_written_globals = st.fn_written_globals;
     scratch.out_insts = out_insts;
-    Ok((
-        folded_any_branch,
-        ir_mutated || st.any_subst || folded_any_branch,
-    ))
+    Ok(PassResult {
+        changed_cfg: folded_any_branch,
+        changed_ir: ir_mutated || st.any_subst || folded_any_branch,
+    })
 }
 
 /// Returns `x` if `v` is defined by an unsigned minimum `CmpSelect` clamping `x` (`min_u(x, _) <=u x`).

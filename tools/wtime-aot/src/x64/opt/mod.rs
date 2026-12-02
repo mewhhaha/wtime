@@ -110,6 +110,12 @@ fn intern_v128_const(ir: &mut IrFunc, bytes: [u8; 16]) -> u32 {
 
 type Res<T> = Result<T, String>;
 
+#[derive(Default)]
+struct PassResult {
+    changed_ir: bool,
+    changed_cfg: bool,
+}
+
 mod cfg;
 mod gvn;
 mod inline;

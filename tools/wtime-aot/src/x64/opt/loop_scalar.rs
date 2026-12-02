@@ -1,7 +1,7 @@
 //! Loop-invariant code motion, scalar loop rewrites, and scheduling.
 
 use super::cfg::{remap_op_uses_map, rewrite_op_uses, rewrite_term_uses};
-use super::{CfgDom, HashMap, HashSet, ModuleEffects, Res, fx_map, fx_map_cap, fx_set};
+use super::{CfgDom, HashMap, HashSet, ModuleEffects, PassResult, Res, fx_map, fx_map_cap, fx_set};
 use crate::x64::ir::{
     Block, BlockId, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp, Inst, IntBinOp, IrFunc, LoadKind,
     Op, StoreKind, Term, Ty, Val, ValRange,
@@ -122,44 +122,7 @@ pub(super) fn run_licm_with_guarded_preheader(
         return Ok(false);
     }
 
-    // Group natural loops by header (`header -> union of body blocks for all backedges latch -> header`).
-    let mut loops_by_hdr: HashMap<u32, HashSet<u32>> = fx_map();
-    for &b in &dom.rpo {
-        let bp = dom.rpo_pos[b as usize];
-        for &s in dom.succs(b) {
-            if dom.rpo_pos[s as usize] <= bp && dom.dominates(s, b) {
-                let body = loops_by_hdr.entry(s).or_insert_with(fx_set);
-                body.insert(s);
-                if body.insert(b) {
-                    let mut wl = vec![b];
-                    while let Some(cur) = wl.pop() {
-                        for &p in dom.preds(cur) {
-                            if body.insert(p) {
-                                wl.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if loops_by_hdr.is_empty() {
-        return Ok(false);
-    }
-
-    // Sort loops innermost-first (smallest body first), skip header == 0 (entry block has no preheader).
-    let mut loops: Vec<_> = loops_by_hdr
-        .into_iter()
-        .filter(|&(h, _)| h != 0)
-        .map(|(h, set)| {
-            let mut v: Vec<u32> = set.iter().copied().collect();
-            v.sort_by_key(|&b| dom.rpo_pos[b as usize]);
-            (h, v, set)
-        })
-        .collect();
-    // Sort loops innermost-first with a deterministic header-id tie-breaker so `HashMap`
-    // iteration order can never alter guarded-LICM selection or block/value numbering.
-    loops.sort_by_key(|(h, body, _)| (body.len(), *h));
+    let loops = dom.natural_loops();
     if loops.is_empty() {
         return Ok(false);
     }
@@ -189,7 +152,8 @@ pub(super) fn run_licm_with_guarded_preheader(
     let mut guarded_candidates = Vec::new();
     let mut loop_written_globals = vec![0u64; effects.global_words];
     let mut known_nonnull_at_pre = fx_set();
-    for (li, (hdr, body, body_set)) in loops.into_iter().enumerate() {
+    for (li, lp) in loops.iter().filter(|lp| lp.header != 0).enumerate() {
+        let (hdr, body, body_set) = (lp.header, &lp.body, &lp.members);
         if let Some(bg) = budget
             && (li & 15) == 0
         {
@@ -220,7 +184,7 @@ pub(super) fn run_licm_with_guarded_preheader(
         let mut loop_writes_all_globals = false;
         loop_written_globals.fill(0);
         let mut has_gc_hoist_candidate = false;
-        for &b in &body {
+        for &b in body {
             for inst in &ir.blocks[b as usize].insts {
                 match inst.op {
                     Op::ArrayLen(_) | Op::StructGet { .. } => has_gc_hoist_candidate = true,
@@ -342,7 +306,7 @@ pub(super) fn run_licm_with_guarded_preheader(
         let mut progress = true;
         while progress && hoisted_count < LICM_MAX_HOIST_PER_LOOP {
             progress = false;
-            for &b in &body {
+            for &b in body {
                 let mut i = 0;
                 while i < ir.blocks[b as usize].insts.len()
                     && hoisted_count < LICM_MAX_HOIST_PER_LOOP
@@ -506,7 +470,7 @@ pub(super) fn run_licm_with_guarded_preheader(
         // Scan body for loop-invariant unsigned `DivU`/`RemU` with divisor == `nz_val` (100% trap-free
         // inside `guarded_pre` because `nz_val >= 1` is proven by the entry guard!).
         let mut to_hoist: Vec<(u32, usize)> = Vec::new();
-        for &bb_id in &body {
+        for &bb_id in body {
             guard_steps += 1;
             if let Some(bg) = budget
                 && guard_steps >= 4096
@@ -2279,15 +2243,15 @@ pub(super) fn forward_loop_carried_scaled_loads(
     ir: &mut IrFunc,
     dom: &CfgDom,
     module: &X64Module,
-) -> bool {
+) -> PassResult {
     if module.memory64 || ir.blocks.len() <= 1 {
-        return false;
+        return PassResult::default();
     }
     let mem_min_bytes = module
         .memory
         .map_or(0u64, |(min_p, _)| min_p.saturating_mul(65_536));
     if mem_min_bytes == 0 {
-        return false;
+        return PassResult::default();
     }
 
     let is_mem_write_or_call = |op: &Op| -> bool {
@@ -2474,6 +2438,7 @@ pub(super) fn forward_loop_carried_scaled_loads(
     };
 
     let mut replacements: Vec<(Val, Val)> = Vec::new();
+    let mut changed_cfg = false;
     let mut changed = false;
 
     let orig_n_blocks = ir.blocks.len() as u32;
@@ -2691,6 +2656,7 @@ pub(super) fn forward_loop_carried_scaled_loads(
                     ir.val_tys.pop();
                     continue;
                 }
+                changed_cfg = true;
                 ir.blocks.push(Block {
                     params: Vec::new(),
                     insts: vec![load_inst],
@@ -2724,7 +2690,10 @@ pub(super) fn forward_loop_carried_scaled_loads(
         }
         ir.val_pool = pool;
     }
-    changed
+    PassResult {
+        changed_ir: changed,
+        changed_cfg,
+    }
 }
 
 /// Binary-heap `sift_down` algebraic reassociation + Floyd hole-sift dead-store sinking.

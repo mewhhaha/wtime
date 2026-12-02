@@ -1,6 +1,6 @@
 //! Superword-level parallelism, scalar packing, and wide SIMD fusion.
 
-use super::{CfgDom, HashMap, HashSet, fx_map, fx_map_cap, fx_set, intern_v128_const};
+use super::{CfgDom, HashMap, HashSet, PassResult, fx_map, fx_map_cap, fx_set, intern_v128_const};
 use crate::x64::ir::{
     Block, BlockId, ByteMaskCombine, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp, Inst, IntBinOp,
     IrFunc, LoadKind, Op, SimdLaneKind, SimdSplatKind, StoreKind, Term, Ty, Val, ValRange,
@@ -580,7 +580,7 @@ fn op_touches_linear_mem(op: &Op) -> bool {
 /// 3. Packs paired loop-carried `F64` sum accumulators `(acc0 += x0, acc1 += x1)` in rotated
 ///    single-block loops into a single `V128` `addpd` accumulator (preserving exact iteration order!).
 /// 4. Combines adjacent checked `F64` store pairs into a single `Store(V128)`.
-pub(super) fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> bool {
+pub(super) fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> PassResult {
     // Fast-path exit: skip immediately on functions without >= 2 checked F64 loads in any block.
     let mut candidate_blocks: Vec<usize> = Vec::new();
     for (bi, bb) in ir.blocks.iter().enumerate() {
@@ -603,7 +603,7 @@ pub(super) fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         }
     }
     if candidate_blocks.is_empty() {
-        return false;
+        return PassResult::default();
     }
 
     // Collect global `ConstF64` bits and `def_block` for safe hoisting & constant-pair packing.
@@ -632,6 +632,7 @@ pub(super) fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         }
     }
 
+    let mut changed_cfg = false;
     let mut changed_any = false;
 
     for bi in candidate_blocks {
@@ -1502,6 +1503,7 @@ pub(super) fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> bool {
                             };
                         } else {
                             let tramp_id = BlockId(ir.blocks.len() as u32);
+                            changed_cfg = true;
                             ir.blocks.push(Block {
                                 params: Vec::new(),
                                 insts: exit_insts,
@@ -1643,7 +1645,10 @@ pub(super) fn slp_vectorize_f64x2(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         }
     }
 
-    changed_any
+    PassResult {
+        changed_ir: changed_any,
+        changed_cfg,
+    }
 }
 
 /// Bring two independent f64x2.sqrt operations together before assigning registers.

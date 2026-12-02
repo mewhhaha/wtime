@@ -1125,66 +1125,23 @@ pub(super) fn version_checked_counted_loops(
         return Ok(false);
     }
 
-    // Discover natural loops by backedge `b -> s` where `dom.dominates(s, b)`.
-    let mut has_backedge = false;
-    'chk_ver: for &b in &dom.rpo {
-        let bp = dom.rpo_pos[b as usize];
-        for &s in dom.succs(b) {
-            if dom.rpo_pos[s as usize] <= bp && dom.dominates(s, b) {
-                has_backedge = true;
-                break 'chk_ver;
-            }
-        }
-    }
-    if !has_backedge {
-        return Ok(false);
-    }
-    let mut loops_by_hdr: HashMap<u32, HashSet<u32>> = fx_map();
-    for &b in &dom.rpo {
-        let bp = dom.rpo_pos[b as usize];
-        for &s in dom.succs(b) {
-            if dom.rpo_pos[s as usize] <= bp && dom.dominates(s, b) {
-                let body = loops_by_hdr.entry(s).or_insert_with(fx_set);
-                body.insert(s);
-                if body.insert(b) {
-                    let mut wl = vec![b];
-                    while let Some(cur) = wl.pop() {
-                        for &p in dom.preds(cur) {
-                            if body.insert(p) {
-                                wl.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if loops_by_hdr.is_empty() {
-        return Ok(false);
-    }
-
-    let mut loops: Vec<(u32, Vec<u32>)> = loops_by_hdr
-        .into_iter()
-        .filter(|&(h, ref set)| {
-            h != 0
-                && set.len() >= 2
-                && set.len() <= LOOP_VER_MAX_BLOCKS
-                && set
+    let loops: Vec<_> = dom
+        .natural_loops()
+        .iter()
+        .filter(|lp| {
+            lp.header != 0
+                && (2..=LOOP_VER_MAX_BLOCKS).contains(&lp.body.len())
+                && lp
+                    .body
                     .iter()
                     .map(|&b| ir.blocks[b as usize].insts.len())
                     .sum::<usize>()
                     <= LOOP_VER_MAX_INSTS
         })
-        .map(|(h, set)| {
-            let mut v: Vec<u32> = set.into_iter().collect();
-            v.sort_by_key(|&b| dom.rpo_pos[b as usize]);
-            (h, v)
-        })
         .collect();
     if loops.is_empty() {
         return Ok(false);
     }
-    loops.sort_by_key(|(h, body)| (body.len(), *h));
 
     let mut def_block = vec![u32::MAX; ir.val_tys.len()];
     let mut def_inst: Vec<Option<Op>> = vec![None; ir.val_tys.len()];
@@ -1215,7 +1172,8 @@ pub(super) fn version_checked_counted_loops(
     let mut versioned_exits: HashSet<u32> = fx_set();
     let mut ver_steps = 0usize;
 
-    for (hdr, body) in loops {
+    for lp in loops {
+        let (hdr, body, body_set) = (lp.header, &lp.body, &lp.members);
         if versioned_count >= LOOP_VER_MAX_PER_FN {
             break;
         }
@@ -1243,7 +1201,6 @@ pub(super) fn version_checked_counted_loops(
             break;
         }
 
-        let body_set: HashSet<u32> = body.iter().copied().collect();
         let outside_preds: Vec<u32> = dom
             .preds(hdr)
             .iter()
@@ -1312,7 +1269,7 @@ pub(super) fn version_checked_counted_loops(
         // cleanly outside `body_set` (e.g. `sift_down` early break) provided no body value escapes.
         let mut body_clean = true;
         let mut has_inner_exit = false;
-        for &bb_id in &body {
+        for &bb_id in body {
             let bb = &ir.blocks[bb_id as usize];
             if matches!(
                 bb.term,
@@ -1440,7 +1397,7 @@ pub(super) fn version_checked_counted_loops(
                             *all_ok = false;
                         }
                     };
-                for &bb_id in &body {
+                for &bb_id in body {
                     match ir.blocks[bb_id as usize].term {
                         Term::Jump { target, args } if target.0 == hdr => {
                             check_backedge_arg(
@@ -1585,7 +1542,7 @@ pub(super) fn version_checked_counted_loops(
 
         // Dominating per-block `x <u limit` facts within `body \ {hdr}` (in RPO order).
         let mut bb_lt_limit: HashMap<u32, Vec<Val>> = fx_map();
-        for &bb_id in &body {
+        for &bb_id in body {
             if bb_id == hdr {
                 continue;
             }
@@ -1614,7 +1571,7 @@ pub(super) fn version_checked_counted_loops(
 
         // Collect all backedges `(src_bb, args)` into `hdr` for inductive header-param verification.
         let mut backedges: Vec<(u32, ValRange)> = Vec::new();
-        for &bb_id in &body {
+        for &bb_id in body {
             match ir.blocks[bb_id as usize].term {
                 Term::Jump { target, args } if target.0 == hdr => backedges.push((bb_id, args)),
                 Term::BranchIf {
@@ -1794,7 +1751,7 @@ pub(super) fn version_checked_counted_loops(
                 bounds.insert(hp, LoopBound::ScaleAdd { shift: 0, add: 0 });
             }
 
-            for &bb_id in &body {
+            for &bb_id in body {
                 if bb_id == hdr {
                     continue;
                 }
@@ -2344,7 +2301,7 @@ pub(super) fn version_checked_counted_loops(
             .sum::<usize>()
             + promoted_hdr_vals.len();
         let mut needed_pool = entry_args.len as usize;
-        for &bb_id in &body {
+        for &bb_id in body {
             for ins in &ir.blocks[bb_id as usize].insts {
                 if let Op::SlpWideChain { args, .. } | Op::SimdOuterLoop { args, .. } = ins.op {
                     needed_pool += args.len as usize;
@@ -2422,7 +2379,7 @@ pub(super) fn version_checked_counted_loops(
         }
         let mut val_map: HashMap<Val, Val> = fx_map_cap(added_vals);
         let mut new_params_per_block: Vec<Vec<Val>> = Vec::with_capacity(body.len());
-        for &old_b in &body {
+        for &old_b in body {
             let new_b = block_map[&old_b].0;
             let old_params: Vec<Val> = ir.blocks[old_b as usize].params.clone();
             let mut nparams = Vec::with_capacity(old_params.len());
@@ -2811,7 +2768,7 @@ pub(super) fn version_checked_counted_loops(
                 _ => {}
             }
         }
-        for &b in &body {
+        for &b in body {
             versioned_body_blocks.insert(b);
         }
         versioned_count += 1;
@@ -2863,31 +2820,6 @@ pub(super) fn version_dynamic_counted_loops(
         return Ok(false);
     }
 
-    // Discover natural loops by backedge `b -> s` where `dom.dominates(s, b)`.
-    let mut loops_by_hdr: HashMap<u32, HashSet<u32>> = fx_map();
-    for &b in &dom.rpo {
-        let bp = dom.rpo_pos[b as usize];
-        for &s in dom.succs(b) {
-            if dom.rpo_pos[s as usize] <= bp && dom.dominates(s, b) {
-                let body = loops_by_hdr.entry(s).or_insert_with(fx_set);
-                body.insert(s);
-                if body.insert(b) {
-                    let mut wl = vec![b];
-                    while let Some(cur) = wl.pop() {
-                        for &p in dom.preds(cur) {
-                            if body.insert(p) {
-                                wl.push(p);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if loops_by_hdr.is_empty() {
-        return Ok(false);
-    }
-
     let has_unchecked_mem = |set: &HashSet<u32>| -> bool {
         set.iter().any(|&b| {
             ir.blocks[b as usize].insts.iter().any(|ins| {
@@ -2910,29 +2842,24 @@ pub(super) fn version_dynamic_counted_loops(
         })
     };
 
-    let mut loops: Vec<(u32, Vec<u32>)> = loops_by_hdr
-        .into_iter()
-        .filter(|&(h, ref set)| {
-            h != 0
-                && !set.is_empty()
-                && set.len() <= DYN_VER_MAX_BLOCKS
-                && set
+    let loops: Vec<_> = dom
+        .natural_loops()
+        .iter()
+        .filter(|lp| {
+            lp.header != 0
+                && lp.body.len() <= DYN_VER_MAX_BLOCKS
+                && lp
+                    .body
                     .iter()
                     .map(|&b| ir.blocks[b as usize].insts.len())
                     .sum::<usize>()
                     <= DYN_VER_MAX_INSTS
-                && has_unchecked_mem(set)
-        })
-        .map(|(h, set)| {
-            let mut v: Vec<u32> = set.into_iter().collect();
-            v.sort_by_key(|&b| dom.rpo_pos[b as usize]);
-            (h, v)
+                && has_unchecked_mem(&lp.members)
         })
         .collect();
     if loops.is_empty() {
         return Ok(false);
     }
-    loops.sort_by_key(|(h, body)| (body.len(), *h));
 
     let mut def_block = vec![u32::MAX; ir.val_tys.len()];
     let mut def_inst: Vec<Option<Op>> = vec![None; ir.val_tys.len()];
@@ -2963,7 +2890,8 @@ pub(super) fn version_dynamic_counted_loops(
     let mut versioned_exits: HashSet<u32> = fx_set();
     let mut ver_steps = 0usize;
 
-    for (hdr, body) in loops {
+    for lp in loops {
+        let (hdr, body, body_set) = (lp.header, &lp.body, &lp.members);
         if versioned_count >= DYN_VER_MAX_PER_FN {
             break;
         }
@@ -2985,7 +2913,6 @@ pub(super) fn version_dynamic_counted_loops(
             continue;
         }
 
-        let body_set: HashSet<u32> = body.iter().copied().collect();
         let outside_preds: Vec<u32> = dom
             .preds(hdr)
             .iter()
@@ -3030,7 +2957,7 @@ pub(super) fn version_dynamic_counted_loops(
 
         // Ensure body has no calls, memory.grow, br_table, or EH ops.
         let mut body_clean = true;
-        for &bb_id in &body {
+        for &bb_id in body {
             let bb = &ir.blocks[bb_id as usize];
             if matches!(
                 bb.term,
@@ -3079,7 +3006,7 @@ pub(super) fn version_dynamic_counted_loops(
 
         // Collect all backedges `(src_bb, args)` into `hdr`.
         let mut backedges: Vec<(u32, ValRange)> = Vec::new();
-        for &bb_id in &body {
+        for &bb_id in body {
             match ir.blocks[bb_id as usize].term {
                 Term::Jump { target, args } if target.0 == hdr => backedges.push((bb_id, args)),
                 Term::BranchIf {
@@ -3488,7 +3415,7 @@ pub(super) fn version_dynamic_counted_loops(
             }
         };
 
-        for &bb_id in &body {
+        for &bb_id in body {
             if !is_bottom_tested && bb_id == hdr {
                 continue;
             }
@@ -3806,7 +3733,7 @@ pub(super) fn version_dynamic_counted_loops(
 
         // Check if any value defined inside `body_set` escapes to blocks outside `body_set`.
         let mut has_inner_exit = false;
-        for &bb_id in &body {
+        for &bb_id in body {
             if bb_id != ctrl_bb {
                 if matches!(ir.blocks[bb_id as usize].term, Term::Return { .. }) {
                     has_inner_exit = true;
@@ -3921,7 +3848,7 @@ pub(super) fn version_dynamic_counted_loops(
             .sum::<usize>();
         let est_guard_vals = 16 + grouped.len() * 8 + promoted_ctrl_vals.len();
         let mut needed_pool = (entry_args.len as usize) * (max_guard_blocks + 2);
-        for &bb_id in &body {
+        for &bb_id in body {
             for ins in &ir.blocks[bb_id as usize].insts {
                 if let Op::SlpWideChain { args, .. } | Op::SimdOuterLoop { args, .. } = ins.op {
                     needed_pool += args.len as usize;
@@ -3979,7 +3906,7 @@ pub(super) fn version_dynamic_counted_loops(
         }
         let mut val_map: HashMap<Val, Val> = fx_map_cap(added_body_vals);
         let mut new_params_per_block: Vec<Vec<Val>> = Vec::with_capacity(body.len());
-        for &old_b in &body {
+        for &old_b in body {
             let new_b = block_map[&old_b].0;
             let old_params: Vec<Val> = ir.blocks[old_b as usize].params.clone();
             let mut nparams = Vec::with_capacity(old_params.len());
@@ -4755,7 +4682,7 @@ pub(super) fn version_dynamic_counted_loops(
 
         versioned_pres.insert(pre);
         versioned_exits.insert(exit_bb.0);
-        for &b in &body {
+        for &b in body {
             versioned_body_blocks.insert(b);
         }
         versioned_count += 1;

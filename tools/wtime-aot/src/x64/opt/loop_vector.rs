@@ -8,6 +8,77 @@ use crate::x64::ir::{
 };
 use crate::x64::module::{MAX_BLOCKS_PER_FN, MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64Module};
 
+#[derive(Clone, Copy)]
+enum PreEdge {
+    Jump,
+    ThenArm,
+    ElseArm,
+}
+
+fn unique_loop_entry(
+    ir: &IrFunc,
+    dom: &CfgDom,
+    bi: usize,
+    changed: bool,
+) -> Option<(usize, PreEdge, ValRange)> {
+    let target = BlockId(bi as u32);
+    let arity = ir.blocks[bi].params.len();
+    let entry = |p: usize| match ir.blocks[p].term {
+        Term::Jump { target: t, args } if t == target => Some((PreEdge::Jump, args)),
+        Term::BranchIf {
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+            ..
+        }
+        | Term::CmpBranch {
+            then_bb,
+            then_args,
+            else_bb,
+            else_args,
+            ..
+        } => match (then_bb == target, else_bb == target) {
+            (true, false) => Some((PreEdge::ThenArm, then_args)),
+            (false, true) => Some((PreEdge::ElseArm, else_args)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if !changed && dom.rpo.len() == ir.blocks.len() {
+        // The loop has one self-edge. Only a sole outside predecessor can enter it.
+        let [a, b] = *dom.preds(target.0) else {
+            return None;
+        };
+        let p = if a == target.0 { b } else { a } as usize;
+        let (edge, args) = entry(p)?;
+        return (args.len as usize == arity).then_some((p, edge, args));
+    }
+
+    // Earlier rewrites in this pass can add predecessors. Also include unreachable
+    // predecessors if the IR has not reached its next compaction point.
+    let mut result = None;
+    for (p, bb) in ir.blocks.iter().enumerate() {
+        if p == bi {
+            continue;
+        }
+        let mut edges = 0;
+        bb.term
+            .for_each_succ(&ir.br_tables, |s| edges += usize::from(s == target));
+        if edges != 0 {
+            if edges != 1 || result.is_some() {
+                return None;
+            }
+            let (edge, args) = entry(p)?;
+            if args.len as usize != arity {
+                return None;
+            }
+            result = Some((p, edge, args));
+        }
+    }
+    result
+}
+
 /// Vectorizes bounds-check-free rotated byte-sum reduction loops (`acc += mem.u8[i + off]; i += 1;
 /// i <u limit`) using 16-byte SSE2 `psadbw` + `paddq` chunks followed by the original scalar tail
 /// loop for the `< 16` remainder. 100% wrap-proof and bit-exact modulo `2^32`.
@@ -394,7 +465,7 @@ pub(super) fn vectorize_byte_sum_loops(ir: &mut IrFunc, module: &X64Module) -> b
 /// — supporting both indexed (`base + (iv << 3)`) and byte-pointer (`p_dst += 8, p_src += 8`) forms —
 /// into a preheader-guarded `Op::F64AxpyLoop` (2×-unrolled 256-bit AVX2 / 128-bit SSE2 / 128-bit NEON)
 /// with fallback to the exact original scalar loop on small counts, OOB, `u32` wrap, or partial overlap.
-pub(super) fn vectorize_f64_axpy_loops(ir: &mut IrFunc, module: &X64Module) -> bool {
+pub(super) fn vectorize_f64_axpy_loops(ir: &mut IrFunc, dom: &CfgDom, module: &X64Module) -> bool {
     if module.memory64 || module.memory.is_none() {
         return false;
     }
@@ -432,79 +503,9 @@ pub(super) fn vectorize_f64_axpy_loops(ir: &mut IrFunc, module: &X64Module) -> b
             continue;
         }
 
-        // Find unique non-loop predecessor edge entering `bi` (supports `Jump`, `BranchIf`, and
-        // `CmpBranch` entry guards created by `rotate_counted_loops`!).
-        #[derive(Clone, Copy)]
-        enum PreEdge {
-            Jump,
-            ThenArm,
-            ElseArm,
-        }
-        let mut pre_opt: Option<(usize, PreEdge, ValRange)> = None;
-        let mut multi_pre = false;
-        for (p_idx, pbb) in ir.blocks.iter().enumerate() {
-            if p_idx == bi {
-                continue;
-            }
-            let mut hit_count = 0usize;
-            pbb.term.for_each_succ(&ir.br_tables, |s| {
-                if s == bi_id {
-                    hit_count += 1;
-                }
-            });
-            if hit_count > 0 {
-                if hit_count > 1 || pre_opt.is_some() {
-                    multi_pre = true;
-                    break;
-                }
-                match pbb.term {
-                    Term::Jump { target, args }
-                        if target == bi_id && args.len as usize == bb.params.len() =>
-                    {
-                        pre_opt = Some((p_idx, PreEdge::Jump, args));
-                    }
-                    Term::BranchIf {
-                        then_bb,
-                        then_args,
-                        else_bb,
-                        else_args,
-                        ..
-                    }
-                    | Term::CmpBranch {
-                        then_bb,
-                        then_args,
-                        else_bb,
-                        else_args,
-                        ..
-                    } => {
-                        if then_bb == bi_id
-                            && else_bb != bi_id
-                            && then_args.len as usize == bb.params.len()
-                        {
-                            pre_opt = Some((p_idx, PreEdge::ThenArm, then_args));
-                        } else if else_bb == bi_id
-                            && then_bb != bi_id
-                            && else_args.len as usize == bb.params.len()
-                        {
-                            pre_opt = Some((p_idx, PreEdge::ElseArm, else_args));
-                        } else {
-                            multi_pre = true;
-                            break;
-                        }
-                    }
-                    _ => {
-                        multi_pre = true;
-                        break;
-                    }
-                }
-            }
-        }
-        let Some((pre_idx, pre_edge, entry_args)) = pre_opt else {
+        let Some((pre_idx, pre_edge, entry_args)) = unique_loop_entry(ir, dom, bi, changed) else {
             continue;
         };
-        if multi_pre {
-            continue;
-        }
 
         // Map values defined inside `bb`.
         let is_in_bb = |v: Val| -> bool {
@@ -1151,7 +1152,11 @@ pub(super) fn vectorize_f64_axpy_loops(ir: &mut IrFunc, module: &X64Module) -> b
 ///   across `i32`, `i64`, `f32`, `f64` (exact IEEE-754 lane parity and exact alias guards).
 /// - `Op::VecReduceLoop`: bit-exact associative integer reductions (`i32`/`i64` sum & xor,
 ///   plus `i32` dot product `sum(a[k] * b[k])`).
-pub(super) fn vectorize_general_counted_loops(ir: &mut IrFunc, module: &X64Module) -> bool {
+pub(super) fn vectorize_general_counted_loops(
+    ir: &mut IrFunc,
+    dom: &CfgDom,
+    module: &X64Module,
+) -> bool {
     if module.memory64 || module.memory.is_none() {
         return false;
     }
@@ -1161,12 +1166,6 @@ pub(super) fn vectorize_general_counted_loops(ir: &mut IrFunc, module: &X64Modul
     }
     let mut changed = false;
 
-    #[derive(Clone, Copy)]
-    enum PreEdge {
-        Jump,
-        ThenArm,
-        ElseArm,
-    }
     #[derive(Clone, Copy)]
     enum AddrForm {
         Indexed {
@@ -1252,66 +1251,9 @@ pub(super) fn vectorize_general_counted_loops(ir: &mut IrFunc, module: &X64Modul
             continue;
         }
 
-        // Find unique non-loop predecessor edge entering `bi`.
-        let mut pre_opt: Option<(usize, PreEdge, ValRange)> = None;
-        let mut multi_pre = false;
-        for (p_idx, pbb) in ir.blocks.iter().enumerate() {
-            if p_idx == bi {
-                continue;
-            }
-            let mut hit = 0usize;
-            pbb.term.for_each_succ(&ir.br_tables, |s| {
-                if s == bi_id {
-                    hit += 1;
-                }
-            });
-            if hit > 0 {
-                if hit > 1 || pre_opt.is_some() {
-                    multi_pre = true;
-                    break;
-                }
-                match pbb.term {
-                    Term::Jump { target, args }
-                        if target == bi_id && args.len as usize == bb.params.len() =>
-                    {
-                        pre_opt = Some((p_idx, PreEdge::Jump, args));
-                    }
-                    Term::BranchIf {
-                        then_bb,
-                        then_args,
-                        else_bb,
-                        else_args,
-                        ..
-                    }
-                    | Term::CmpBranch {
-                        then_bb,
-                        then_args,
-                        else_bb,
-                        else_args,
-                        ..
-                    } => {
-                        if then_bb == bi_id && then_args.len as usize == bb.params.len() {
-                            pre_opt = Some((p_idx, PreEdge::ThenArm, then_args));
-                        } else if else_bb == bi_id && else_args.len as usize == bb.params.len() {
-                            pre_opt = Some((p_idx, PreEdge::ElseArm, else_args));
-                        } else {
-                            multi_pre = true;
-                            break;
-                        }
-                    }
-                    _ => {
-                        multi_pre = true;
-                        break;
-                    }
-                }
-            }
-        }
-        let Some((pre_idx, pre_edge, entry_args)) = pre_opt else {
+        let Some((pre_idx, pre_edge, entry_args)) = unique_loop_entry(ir, dom, bi, changed) else {
             continue;
         };
-        if multi_pre {
-            continue;
-        }
 
         // Collect values defined inside `bi` and reject any block whose internal defs escape directly.
         let bb = &ir.blocks[bi];
