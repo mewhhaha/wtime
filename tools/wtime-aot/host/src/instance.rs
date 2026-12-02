@@ -28,7 +28,9 @@ use crate::gc::{
 };
 use crate::memory::{PrivateMemoryData, SharedMemory, WASM_PAGE_BYTES};
 use crate::module::Module;
-use crate::signal::{ActiveWasmFrame, pop_active_frame, push_active_frame, sigsetjmp};
+use crate::signal::{
+    ActiveWasmFrame, ensure_thread_altstack, pop_active_frame, push_active_frame, sigsetjmp,
+};
 use crate::store::{
     ActiveCaller, AsContext, AsContextMut, DynamicTableData, ErasedHostCallback, HostFuncEntry,
     InstanceData, MemRef, StandaloneGlobalData, StoreContext, StoreContextMut, StoreInner,
@@ -52,15 +54,22 @@ pub struct Memory {
 impl Memory {
     pub fn new(mut store: impl AsContextMut, ty: MemoryType) -> Result<Self> {
         let inner = store.as_store_inner_mut();
+        if let crate::InstanceAllocationStrategy::Pooling(pool) =
+            &inner.engine.config().allocation_strategy
+        {
+            pool.check_memory_max(ty.maximum())?;
+        }
         if inner.memories.len() + inner.shared_memories.len() >= inner.memory_count_limit {
             return Err(Error::msg("Store memory count limit exceeded"));
         }
+        let pool_permit = inner.engine.acquire_memory_slot()?;
         let data = PrivateMemoryData::new(
             ty,
             inner.memory_limit_bytes,
             inner.interrupt.clone(),
             inner.engine.config().wasm_memory_views,
             inner.linear_memory_budget.as_ref(),
+            pool_permit,
         )?;
         let index = inner.memories.len();
         inner.memories.push(data);
@@ -244,10 +253,24 @@ impl Table {
     pub fn new(mut store: impl AsContextMut, ty: TableType, init: Val) -> Result<Self> {
         let inner = store.as_store_inner_mut();
         inner.check_table_count(1)?;
+        if let crate::InstanceAllocationStrategy::Pooling(pool) =
+            &inner.engine.config().allocation_strategy
+            && let Some(cap) = pool.table_elements
+            && ty.maximum().is_none_or(|max| max > cap as u64)
+        {
+            return Err(Error::msg(
+                "pool requires a declared table maximum within table_elements",
+            ));
+        }
         let wvt = host_type_to_wasm(inner, &ValType::Ref(ty.element().clone()))?;
         let [init_word, _] = init.encode(inner, wvt)?;
         let fam = ref_family_of_reftype(inner, ty.element());
-        let data = DynamicTableData::new(ty, init_word, fam, inner.table_elements_limit)?;
+        let pool_guard = inner.engine.acquire_table_slot()?;
+        let mut data =
+            DynamicTableData::new(ty, init_word, fam, inner.table_elements_limit, pool_guard)?;
+        if data.is_traced && data.desc.cur_len > 0 && inner.gc.word_is_young(init_word) {
+            data.may_have_young = true;
+        }
         let index = inner.tables.len();
         inner.tables.push(data);
         Ok(Self {
@@ -276,9 +299,15 @@ impl Table {
         let wvt = wtime_types::ValType::Ref(inner.tables[self.index].ty.element().to_wasm());
         let [init_word, _] = init.encode(inner, wvt)?;
         let limit = inner.table_elements_limit;
-        inner.tables[self.index]
+        let is_young = inner.gc.word_is_young(init_word);
+        let tbl = &mut inner.tables[self.index];
+        let prev = tbl
             .grow(init_word, delta, limit)
-            .ok_or_else(|| Error::msg("failed to grow table"))
+            .ok_or_else(|| Error::msg("failed to grow table"))?;
+        if delta > 0 && tbl.is_traced && is_young {
+            tbl.may_have_young = true;
+        }
+        Ok(prev)
     }
 
     pub fn get(&self, mut store: impl AsContextMut, index: u64) -> Option<Val> {
@@ -301,11 +330,15 @@ impl Table {
         }
         let wvt = wtime_types::ValType::Ref(inner.tables[self.index].ty.element().to_wasm());
         let [word, _] = val.encode(inner, wvt)?;
+        let is_young = inner.gc.word_is_young(word);
         let tbl = &mut inner.tables[self.index];
         if index >= u64::from(tbl.desc.cur_len) {
             return Err(Trap::TableOutOfBounds.into());
         }
         unsafe { *tbl.desc.ptr.add(index as usize) = word };
+        if tbl.is_traced && is_young {
+            tbl.may_have_young = true;
+        }
         Ok(())
     }
 }
@@ -648,7 +681,9 @@ fn invoke_store_func_raw(
 
     inner.sync_type_descs();
     inner.stamp_stack_floors();
+    ensure_thread_altstack();
     inner.state.last_trap_code = 0;
+    inner.pending_trap_backtrace = None;
 
     let entry_inst_id = unsafe {
         *(fr.ctx_ptr
@@ -669,6 +704,9 @@ fn invoke_store_func_raw(
         jmp_buf: MaybeUninit::uninit(),
         store_ptr: store_state_ptr,
         trap_code: 0,
+        stack_lo: inner.stamped_stack_lo,
+        backtrace_len: 0,
+        backtrace_pcs: MaybeUninit::uninit(),
     };
 
     let status: u32 = unsafe {
@@ -694,10 +732,27 @@ fn invoke_store_func_raw(
     };
     inner.active_entry_instance = prev_entry;
 
-    interpret_wasm_status(inner, status)
+    let signal_bt = if status != 0 && frame.backtrace_len > 0 {
+        let pcs = unsafe {
+            std::slice::from_raw_parts(
+                frame.backtrace_pcs.as_ptr().cast::<usize>(),
+                frame.backtrace_len,
+            )
+        };
+        Some(inner.resolve_backtrace_pcs(pcs))
+    } else {
+        None
+    };
+
+    interpret_wasm_status(inner, status, signal_bt, Some(fr.code_ptr as usize))
 }
 
-fn interpret_wasm_status(inner: &mut StoreInner, status: u32) -> Result<()> {
+fn interpret_wasm_status(
+    inner: &mut StoreInner,
+    status: u32,
+    signal_bt: Option<crate::error::WasmBacktrace>,
+    entry_pc: Option<usize>,
+) -> Result<()> {
     if status == 0 {
         return Ok(());
     }
@@ -719,7 +774,12 @@ fn interpret_wasm_status(inner: &mut StoreInner, status: u32) -> Result<()> {
         inner.pending_exn_ptr = Some(exn_ptr);
         return Err(Error::new(ThrownExnSignal { exn_ptr }));
     }
-    Err(Trap::from_x64_code(status).into())
+    let bt = signal_bt
+        .or_else(|| inner.pending_trap_backtrace.take())
+        .unwrap_or_else(|| {
+            inner.capture_live_stack_backtrace(0, 0, inner.state.gc_stack_chain, entry_pc)
+        });
+    Err(Error::from(Trap::from_x64_code(status)).with_wasm_backtrace(bt))
 }
 
 #[derive(Clone, Debug)]
@@ -1009,6 +1069,7 @@ impl Instance {
         if inner._pool_guard.is_none() {
             inner._pool_guard = inner.engine.acquire_store_slot()?;
         }
+        let instance_pool_guard = inner.engine.acquire_instance_slot()?;
         if imports.len() != meta.import_order.len() {
             return Err(Error::msg(format!(
                 "import count mismatch: expected {}, got {}",
@@ -1181,10 +1242,12 @@ impl Instance {
                         "initial shared memory exceeds Store memory limit",
                     ));
                 }
+                let pool_permit = inner.engine.acquire_memory_slot()?;
                 let sm = SharedMemory {
                     inner: crate::memory::SharedMemoryInner::new(
                         ty,
                         inner.linear_memory_budget.as_ref(),
+                        pool_permit,
                     )?,
                 };
                 let desc_ptr = sm.inner.desc.as_ref() as *const StoreMemDesc as *mut StoreMemDesc;
@@ -1192,12 +1255,14 @@ impl Instance {
                 mem_handles.push(MemRef::Shared(sm));
                 mem_desc_ptrs.push(desc_ptr);
             } else {
+                let pool_permit = inner.engine.acquire_memory_slot()?;
                 let data = PrivateMemoryData::new(
                     ty,
                     inner.memory_limit_bytes,
                     inner.interrupt.clone(),
                     inner.engine.config().wasm_memory_views,
                     inner.linear_memory_budget.as_ref(),
+                    pool_permit,
                 )?;
                 let idx = inner.memories.len();
                 inner.memories.push(data);
@@ -1215,6 +1280,7 @@ impl Instance {
             Vec::with_capacity(meta.imported_tables.len() + meta.defined_tables.len());
         for t in imp_tables {
             let tbl = t.expect("validated imported table");
+            inner.tables[tbl.index].wasm_accessible = true;
             table_indices.push(tbl.index);
             table_desc_ptrs.push(inner.tables[tbl.index].desc.as_mut() as *mut StoreTableDesc);
         }
@@ -1230,7 +1296,10 @@ impl Instance {
                 2 => GcRefFamily::Any,
                 _ => GcRefFamily::Exn,
             };
-            let data = DynamicTableData::new(tt, 0, fam, inner.table_elements_limit)?;
+            let pool_guard = inner.engine.acquire_table_slot()?;
+            let mut data =
+                DynamicTableData::new(tt, 0, fam, inner.table_elements_limit, pool_guard)?;
+            data.wasm_accessible = true;
             let idx = inner.tables.len();
             inner.tables.push(data);
             table_indices.push(idx);
@@ -1414,13 +1483,16 @@ impl Instance {
             traced_const_defined_global_offs,
             const_roots_may_have_young: true,
             global_ptrs,
+            _pool_guard: instance_pool_guard,
         });
 
         // 10. Sync type descriptors & stack floors, then run `init_instance_fn(ctx_ptr)` inside `ActiveWasmFrame`!
         inner.consume_entry_fuel()?;
         inner.sync_type_descs();
         inner.stamp_stack_floors();
+        ensure_thread_altstack();
         inner.state.last_trap_code = 0;
+        inner.pending_trap_backtrace = None;
 
         let instance = Instance {
             store_id: inner.id,
@@ -1442,6 +1514,9 @@ impl Instance {
             jmp_buf: MaybeUninit::uninit(),
             store_ptr: store_state_ptr,
             trap_code: 0,
+            stack_lo: inner.stamped_stack_lo,
+            backtrace_len: 0,
+            backtrace_pcs: MaybeUninit::uninit(),
         };
         let status: u32 = unsafe {
             push_active_frame(&mut frame);
@@ -1459,7 +1534,23 @@ impl Instance {
             rc
         };
         inner.active_entry_instance = prev_entry;
-        interpret_wasm_status(inner, status)?;
+        let signal_bt = if status != 0 && frame.backtrace_len > 0 {
+            let pcs = unsafe {
+                std::slice::from_raw_parts(
+                    frame.backtrace_pcs.as_ptr().cast::<usize>(),
+                    frame.backtrace_len,
+                )
+            };
+            Some(inner.resolve_backtrace_pcs(pcs))
+        } else {
+            None
+        };
+        interpret_wasm_status(
+            inner,
+            status,
+            signal_bt,
+            Some(module.inner.so.desc.init_instance_fn as usize),
+        )?;
 
         Ok(instance)
     }
@@ -2013,9 +2104,15 @@ fn make_dynamic_host_callback<T: 'static>(
     func: impl Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
 ) -> ErasedHostCallback {
     let (wparams, wresults) = ty.wasm_params_results();
+    let need_scope = wparams
+        .iter()
+        .chain(&wresults)
+        .any(|vt| matches!(vt, wtime_types::ValType::Ref(_)));
     Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
         let inner = unsafe { &mut *store_ptr };
-        inner.gc.push_root_scope();
+        if need_scope {
+            inner.gc.push_root_scope();
+        }
         let res = (|| {
             let data = unsafe { &mut *(user_data as *mut T) };
             let mut in_stack = [const { Val::I32(0) }; 16];
@@ -2064,8 +2161,10 @@ fn make_dynamic_host_callback<T: 'static>(
             Ok(())
         })();
 
-        let inner = unsafe { &mut *store_ptr };
-        inner.gc.pop_root_scope();
+        if need_scope {
+            let inner = unsafe { &mut *store_ptr };
+            inner.gc.pop_root_scope();
+        }
         res
     })
 }
@@ -2613,6 +2712,7 @@ pub trait WasmParams: Sized {
 
 pub trait WasmResults: Sized {
     const MAX_WORDS: usize;
+    const NEEDS_ROOT_SCOPE: bool = false;
     fn val_types() -> Vec<ValType>;
     fn check_types(tys: &[wtime_types::ValType]) -> Result<()>;
     fn write_flat(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()>;
@@ -2680,6 +2780,7 @@ impl<T: WasmTy> WasmParams for T {
 
 impl<T: WasmTy> WasmResults for T {
     const MAX_WORDS: usize = T::MAX_WORDS;
+    const NEEDS_ROOT_SCOPE: bool = T::NEEDS_ROOT_SCOPE;
     fn val_types() -> Vec<ValType> {
         vec![T::val_type()]
     }
@@ -2723,6 +2824,7 @@ macro_rules! impl_wasm_tuples {
 
         impl<$($t: WasmTy),+> WasmResults for ($($t,)+) {
             const MAX_WORDS: usize = 0 $(+ $t::MAX_WORDS)+;
+            const NEEDS_ROOT_SCOPE: bool = false $(|| $t::NEEDS_ROOT_SCOPE)+;
             fn val_types() -> Vec<ValType> {
                 vec![$($t::val_type()),+]
             }
@@ -2801,7 +2903,7 @@ macro_rules! impl_into_func {
                 let n_params = ft.params().len();
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, _user_data, args_ptr, rets_ptr| {
-                    let need_scope: bool = false $(|| $p::NEEDS_ROOT_SCOPE)*;
+                    let need_scope: bool = false $(|| $p::NEEDS_ROOT_SCOPE)* || R::Results::NEEDS_ROOT_SCOPE;
                     let inner = unsafe { &mut *store_ptr };
                     if need_scope {
                         inner.gc.push_root_scope();
@@ -2852,8 +2954,11 @@ macro_rules! impl_into_func {
                 let n_params = ft.params().len();
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
+                    let need_scope: bool = false $(|| $p::NEEDS_ROOT_SCOPE)* || R::Results::NEEDS_ROOT_SCOPE;
                     let inner = unsafe { &mut *store_ptr };
-                    inner.gc.push_root_scope();
+                    if need_scope {
+                        inner.gc.push_root_scope();
+                    }
                     let write_res = (|| {
                         let data = unsafe { &mut *(user_data as *mut T) };
                         let args_slice = if n_params == 0 {
@@ -2874,8 +2979,10 @@ macro_rules! impl_into_func {
                         let mut rc = 0usize;
                         ret_val.write_flat(inner, rets_slice, &mut rc)
                     })();
-                    let inner = unsafe { &mut *store_ptr };
-                    inner.gc.pop_root_scope();
+                    if need_scope {
+                        let inner = unsafe { &mut *store_ptr };
+                        inner.gc.pop_root_scope();
+                    }
                     write_res
                 });
                 (ft, cb)

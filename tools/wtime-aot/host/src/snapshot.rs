@@ -158,6 +158,7 @@ struct SnapshotMemory {
 struct SnapshotTable {
     cur_len: u32,
     is_traced: bool,
+    expected_elem_ty: Option<WR>,
     traced_words: Vec<u64>,
     traced_gc_indices: Vec<u32>,
     func_entries: Vec<(u32, FuncRefTarget)>,
@@ -165,6 +166,7 @@ struct SnapshotTable {
 
 struct SnapshotStandaloneGlobal {
     is_traced: bool,
+    expected_val_ty: Option<WV>,
     words: [u64; 2],
     is_gc_ptr: bool,
     func_target: Option<FuncRefTarget>,
@@ -189,6 +191,8 @@ struct SnapshotEphemeron {
 /// module globals, linear memories, tables, passive element buffers, and weak/ephemeron state.
 pub struct StoreSnapshot {
     source_old_base: u64,
+    /// Owning `EngineInner::id` for trusted in-memory snapshots (`None` when decoded from wire bytes).
+    source_engine_id: Option<u64>,
     from_wire: bool,
     heap_bytes: Vec<u8>,
     old_card_first_obj: Vec<u16>,
@@ -514,6 +518,7 @@ impl StoreSnapshot {
             tables.push(SnapshotTable {
                 cur_len,
                 is_traced,
+                expected_elem_ty: None,
                 traced_words,
                 traced_gc_indices,
                 func_entries,
@@ -538,6 +543,7 @@ impl StoreSnapshot {
             };
             standalone_globals.push(SnapshotStandaloneGlobal {
                 is_traced,
+                expected_val_ty: None,
                 words: [w0, w1],
                 is_gc_ptr,
                 func_target,
@@ -606,6 +612,7 @@ impl StoreSnapshot {
 
         let snap = Self {
             source_old_base,
+            source_engine_id: None,
             from_wire: true,
             heap_bytes,
             old_card_first_obj,
@@ -1168,18 +1175,25 @@ impl FuncRefClassifier {
 }
 
 #[inline]
-fn resolve_func_ref(store: &StoreInner, target: FuncRefTarget) -> Result<&StoreFuncRef> {
+fn resolve_func_ref_parts<'a>(
+    instances: &'a [crate::store::InstanceData],
+    host_funcs: &'a [crate::store::HostFuncEntry],
+    target: FuncRefTarget,
+) -> Result<&'a StoreFuncRef> {
     match target {
-        FuncRefTarget::Defined { inst_idx, def_idx } => store
-            .instances
+        FuncRefTarget::Defined { inst_idx, def_idx } => instances
             .get(inst_idx as usize)
             .and_then(|inst| inst._def_func_refs.get(def_idx as usize)),
-        FuncRefTarget::Host(hf_idx) => store
-            .host_funcs
+        FuncRefTarget::Host(hf_idx) => host_funcs
             .get(hf_idx as usize)
             .map(|hf| hf.func_ref.as_ref()),
     }
     .ok_or_else(|| Error::msg("StoreSnapshot function target out of bounds"))
+}
+
+#[inline]
+fn resolve_func_ref(store: &StoreInner, target: FuncRefTarget) -> Result<&StoreFuncRef> {
+    resolve_func_ref_parts(&store.instances, &store.host_funcs, target)
 }
 
 #[inline]
@@ -1504,6 +1518,7 @@ where
             tables.push(SnapshotTable {
                 cur_len,
                 is_traced: true,
+                expected_elem_ty: Some(tbl.ty.element().to_wasm()),
                 traced_words: words.to_vec(),
                 traced_gc_indices: gc_indices,
                 func_entries: Vec::new(),
@@ -1527,6 +1542,7 @@ where
             tables.push(SnapshotTable {
                 cur_len,
                 is_traced: false,
+                expected_elem_ty: Some(tbl.ty.element().to_wasm()),
                 traced_words: Vec::new(),
                 traced_gc_indices: Vec::new(),
                 func_entries,
@@ -1562,6 +1578,7 @@ where
         }
         standalone_globals.push(SnapshotStandaloneGlobal {
             is_traced: g.is_traced,
+            expected_val_ty: Some(g._ty.content().to_wasm()),
             words,
             is_gc_ptr,
             func_target,
@@ -1662,6 +1679,7 @@ where
 
     let snap = StoreSnapshot {
         source_old_base: old_base,
+        source_engine_id: Some(store.engine.inner.id),
         from_wire: false,
         heap_bytes,
         old_card_first_obj: store.gc.old_card_first_obj.clone(),
@@ -2199,23 +2217,59 @@ where
         return Err(Error::from(GcHeapOutOfMemory::new((), live_bytes as u64)));
     }
     store.sync_type_descs();
-    let validator = SnapshotValidator::new(store, snap, cid_remap.as_deref())?;
-    validator.check_heap_refs()?;
-    validator.check_resource_refs()?;
-    let header_patches: Vec<_> = if cid_remap.is_some() {
-        validator
-            .objects
+
+    // Fast path for trusted in-memory snapshots captured on this exact Engine with matching
+    // destination table/global types and zero canonical type remapping: all internal heap/ref
+    // invariants were proven at capture time and `StoreSnapshot` exposes no safe mutation API.
+    // Wire snapshots (`from_wire == true`), cross-Engine restores, or mismatched resource types
+    // unconditionally execute the full `SnapshotValidator` heap-graph and type-layout checks.
+    let trusted_fast_restore = !snap.from_wire
+        && snap.source_engine_id == Some(store.engine.inner.id)
+        && cid_remap.is_none()
+        && store.tables.iter().zip(&snap.tables).all(|(table, saved)| {
+            table.is_traced == saved.is_traced
+                && saved.expected_elem_ty == Some(table.ty.element().to_wasm())
+        })
+        && store
+            .standalone_globals
             .iter()
-            .filter_map(|obj| {
-                let WH::ExactDefined(idx) = obj.heap_type else {
-                    return None;
-                };
-                let header = read_word(&snap.heap_bytes, obj.offset) as u32;
-                Some((obj.offset, (idx.0 << 3) | (header & 7)))
-            })
-            .collect()
-    } else {
+            .zip(&snap.standalone_globals)
+            .all(|(global, saved)| {
+                global.is_traced == saved.is_traced
+                    && saved.expected_val_ty == Some(global._ty.content().to_wasm())
+            });
+
+    let header_patches: Vec<(usize, u32)> = if trusted_fast_restore {
+        for (table, saved) in store.tables.iter().zip(&snap.tables) {
+            if saved.cur_len > table.desc.max_len
+                || u64::from(saved.cur_len) < table.ty.minimum()
+                || saved.cur_len as usize > store.table_elements_limit
+            {
+                return Err(Error::msg(
+                    "StoreSnapshot table layout or size exceeds destination limits",
+                ));
+            }
+        }
         Vec::new()
+    } else {
+        let validator = SnapshotValidator::new(store, snap, cid_remap.as_deref())?;
+        validator.check_heap_refs()?;
+        validator.check_resource_refs()?;
+        if cid_remap.is_some() {
+            validator
+                .objects
+                .iter()
+                .filter_map(|obj| {
+                    let WH::ExactDefined(idx) = obj.heap_type else {
+                        return None;
+                    };
+                    let header = read_word(&snap.heap_bytes, obj.offset) as u32;
+                    Some((obj.offset, (idx.0 << 3) | (header & 7)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
     };
 
     let weak_generations = SnapshotGenerations::new(
@@ -2239,36 +2293,26 @@ where
         extern_arena[*idx as usize].data = Some(decode_extern(&restore_ctx, payload)?);
     }
 
-    // Resolve function targets and perform fallible growth before replacing any heap pointers.
-    let resolve =
-        |target| resolve_func_ref(store, target).map(|ptr| ptr as *const StoreFuncRef as u64);
-    let resolve_patches = |patches: &[(u32, FuncRefTarget)]| -> Result<Vec<_>> {
-        patches
-            .iter()
-            .map(|&(off, target)| Ok((off, resolve(target)?)))
-            .collect()
-    };
-    let heap_funcs = resolve_patches(&snap.func_ref_patches)?;
-    let table_funcs = snap
-        .tables
-        .iter()
-        .map(|tbl| resolve_patches(&tbl.func_entries))
-        .collect::<Result<Vec<_>>>()?;
-    let inst_funcs = snap
-        .instances
-        .iter()
-        .map(|inst| {
-            inst.func_global_patches
-                .iter()
-                .map(|&(off, target)| Ok((off, resolve(target)?)))
-                .collect::<Result<Vec<_>>>()
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let global_funcs = snap
-        .standalone_globals
-        .iter()
-        .map(|g| g.func_target.map(resolve).transpose())
-        .collect::<Result<Vec<_>>>()?;
+    // Validate all function targets and perform fallible growth before replacing any heap pointers
+    // (zero intermediate patch Vec allocations; instances and host_funcs are immutable during steps 2-6).
+    for &(_, target) in &snap.func_ref_patches {
+        resolve_func_ref(store, target)?;
+    }
+    for tbl in &snap.tables {
+        for &(_, target) in &tbl.func_entries {
+            resolve_func_ref(store, target)?;
+        }
+    }
+    for inst in &snap.instances {
+        for &(_, target) in &inst.func_global_patches {
+            resolve_func_ref(store, target)?;
+        }
+    }
+    for g in &snap.standalone_globals {
+        if let Some(target) = g.func_target {
+            resolve_func_ref(store, target)?;
+        }
+    }
 
     for (table, saved) in store.tables.iter_mut().zip(&snap.tables) {
         table.reserve_slots(saved.cur_len as usize)?;
@@ -2324,7 +2368,8 @@ where
                 }
             }
         }
-        for (off, resolved) in heap_funcs {
+        for &(off, target) in &snap.func_ref_patches {
+            let resolved = resolve_func_ref(store, target).unwrap() as *const StoreFuncRef as u64;
             unsafe { *((new_old_base + u64::from(off)) as *mut u64) = resolved };
         }
         for (off, header) in header_patches {
@@ -2355,46 +2400,69 @@ where
     store.state.gc_alloc_limit = store.gc.nursery_limit();
 
     // 3. Restore per-instance `ctx_buf` tails (preserving imported-global pointers!) and `elem_buf`.
-    for ((inst, sinst), funcs) in store
-        .instances
-        .iter_mut()
-        .zip(&snap.instances)
-        .zip(inst_funcs)
-    {
-        let meta = &inst.module.inner.meta;
-        let saved_imp_globals: Vec<(i32, u64)> = if meta.imported_globals.is_empty() {
-            Vec::new()
-        } else {
-            let mut saved = Vec::with_capacity(meta.imported_globals.len());
-            for &(_, _, _, _, off) in &meta.imported_globals {
-                if off >= 0 {
-                    let ptr =
-                        unsafe { *(inst.ctx_buf.as_ptr().offset(off as isize).cast::<u64>()) };
-                    saved.push((off, ptr));
+    let mut saved_imp_stack = [(0i32, 0u64); 16];
+    let mut saved_imp_heap: Vec<(i32, u64)> = Vec::new();
+    for (inst_idx, sinst) in snap.instances.iter().enumerate() {
+        let n_imp_globals = store.instances[inst_idx]
+            .module
+            .inner
+            .meta
+            .imported_globals
+            .len();
+        let mut stack_len = 0usize;
+        saved_imp_heap.clear();
+        if n_imp_globals > 0 {
+            let inst = &store.instances[inst_idx];
+            let ctx_ptr = inst.ctx_buf.as_ptr();
+            if n_imp_globals <= saved_imp_stack.len() {
+                for &(_, _, _, _, off) in &inst.module.inner.meta.imported_globals {
+                    if off >= 0 {
+                        let ptr = unsafe { *(ctx_ptr.offset(off as isize).cast::<u64>()) };
+                        saved_imp_stack[stack_len] = (off, ptr);
+                        stack_len += 1;
+                    }
+                }
+            } else {
+                saved_imp_heap.reserve(n_imp_globals);
+                for &(_, _, _, _, off) in &inst.module.inner.meta.imported_globals {
+                    if off >= 0 {
+                        let ptr = unsafe { *(ctx_ptr.offset(off as isize).cast::<u64>()) };
+                        saved_imp_heap.push((off, ptr));
+                    }
                 }
             }
-            saved
-        };
-        inst.ctx_buf[CTX_HEADER_BYTES..].copy_from_slice(&sinst.ctx_tail);
-        let ctx_mut = inst.ctx_buf.as_mut_ptr();
-        for (off, ptr) in saved_imp_globals {
-            unsafe {
-                *(ctx_mut.offset(off as isize).cast::<u64>()) = ptr;
-            }
         }
-        if delta != 0 {
-            for &off in &sinst.gc_global_offs {
-                let slot = unsafe { ctx_mut.offset(off as isize).cast::<u64>() };
+        {
+            let inst = &mut store.instances[inst_idx];
+            inst.ctx_buf[CTX_HEADER_BYTES..].copy_from_slice(&sinst.ctx_tail);
+            let ctx_mut = inst.ctx_buf.as_mut_ptr();
+            let saved_slice = if !saved_imp_heap.is_empty() {
+                saved_imp_heap.as_slice()
+            } else {
+                &saved_imp_stack[..stack_len]
+            };
+            for &(off, ptr) in saved_slice {
                 unsafe {
-                    *slot = (*slot).wrapping_add(delta);
+                    *(ctx_mut.offset(off as isize).cast::<u64>()) = ptr;
+                }
+            }
+            if delta != 0 {
+                for &off in &sinst.gc_global_offs {
+                    let slot = unsafe { ctx_mut.offset(off as isize).cast::<u64>() };
+                    unsafe {
+                        *slot = (*slot).wrapping_add(delta);
+                    }
                 }
             }
         }
-        for (off, resolved) in funcs {
+        for &(off, target) in &sinst.func_global_patches {
+            let resolved = resolve_func_ref(store, target).unwrap() as *const StoreFuncRef as u64;
+            let ctx_mut = store.instances[inst_idx].ctx_buf.as_mut_ptr();
             unsafe {
                 *(ctx_mut.offset(off as isize).cast::<u64>()) = resolved;
             }
         }
+        let inst = &mut store.instances[inst_idx];
         if !inst.elem_buf.is_null() && !sinst.elem_bytes.is_empty() {
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -2426,7 +2494,7 @@ where
     }
 
     // 5. Replace the table contents and scrub slots beyond the snapshot length.
-    for ((tbl, saved), funcs) in store.tables.iter_mut().zip(&snap.tables).zip(table_funcs) {
+    for (tbl, saved) in store.tables.iter_mut().zip(&snap.tables) {
         let len = saved.cur_len as usize;
         if let Some(tail) = tbl.storage.get_mut(len..) {
             tail.fill(0);
@@ -2440,26 +2508,29 @@ where
             }
         } else {
             tbl.storage.fill(0);
-            for (idx, resolved) in funcs {
+            for &(idx, target) in &saved.func_entries {
+                let resolved = resolve_func_ref_parts(&store.instances, &store.host_funcs, target)
+                    .unwrap() as *const StoreFuncRef as u64;
                 tbl.storage[idx as usize] = resolved;
             }
         }
         tbl.desc.cur_len = saved.cur_len;
+        tbl.may_have_young = false;
         tbl.update_storage_desc();
     }
 
     // 6. Restore standalone globals.
-    for ((g, sg), func_ptr) in store
+    for (g, sg) in store
         .standalone_globals
         .iter_mut()
         .zip(&snap.standalone_globals)
-        .zip(global_funcs)
     {
         let mut words = sg.words;
         if sg.is_gc_ptr {
             words[0] = words[0].wrapping_add(delta);
-        } else if let Some(fp) = func_ptr {
-            words[0] = fp;
+        } else if let Some(target) = sg.func_target {
+            words[0] = resolve_func_ref_parts(&store.instances, &store.host_funcs, target).unwrap()
+                as *const StoreFuncRef as u64;
         }
         *g.cell = words;
     }
@@ -2581,12 +2652,17 @@ where
     store.state.exn_active_ptr = 0;
     store.pending_exn_ptr = None;
     // Every restored reference points into OLD_A (zero Young Nursery references).
+    store.gc.minor_headroom_bumps = 0;
     store.gc.host_roots_may_have_young = false;
     store.gc.weak_refs_may_have_young = false;
     store.gc.ephemerons_may_have_young = false;
     store.gc.exn_objects_may_have_young = false;
     store.stamped_stack_floor = 0;
     store.stamped_instances_len = 0;
+    store.stamped_stack_lo = 0;
+    store.stamped_stack_hi = 0;
+    store.stamped_entry_sp = 0;
+    store.stamped_floor_is_os_bound = false;
     store.last_caller_code_range = (0, 0, 0, 0);
 
     // 8. Reconstruct caller's `OwnedRooted<EqRef>` roots in destination Store.

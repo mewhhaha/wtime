@@ -36,6 +36,13 @@ pub enum CanonComposite {
     Struct {
         fields: Vec<CanonStructField>,
         total_bytes: u32,
+        /// Bit `i` (`0..64`) is set iff 8-byte slot `8 + i * 8` holds a `GcRef`.
+        gc_ref_mask: u64,
+        /// Bit `i` (`0..64`) is set iff 8-byte slot `8 + i * 8` holds an `ExternRef`.
+        ext_ref_mask: u64,
+        /// True iff every `GcRef` and `ExternRef` field lies within the first 64 8-byte slots
+        /// (so `gc_ref_mask | ext_ref_mask` is complete with zero heap slice indirection).
+        refs_inline: bool,
         gc_ref_offs: Vec<u32>,
         ext_ref_offs: Vec<u32>,
     },
@@ -306,6 +313,9 @@ impl CanonicalTypeRegistry {
                         let mut fields = Vec::with_capacity(s.fields.len());
                         let mut gc_ref_offs = Vec::new();
                         let mut ext_ref_offs = Vec::new();
+                        let mut gc_ref_mask = 0u64;
+                        let mut ext_ref_mask = 0u64;
+                        let mut refs_inline = true;
                         for f in &s.fields {
                             let wst = resolve_storage(f.storage);
                             let sk = storage_gc_kind(wst, &self.infos);
@@ -316,8 +326,20 @@ impl CanonicalTypeRegistry {
                                 .ok_or_else(|| Error::msg("GC struct offset overflow"))?;
                             if sk == GcStorageKind::GcRef {
                                 gc_ref_offs.push(off);
+                                let slot = (off - 8) / 8;
+                                if slot < 64 {
+                                    gc_ref_mask |= 1u64 << slot;
+                                } else {
+                                    refs_inline = false;
+                                }
                             } else if sk == GcStorageKind::ExternRef {
                                 ext_ref_offs.push(off);
+                                let slot = (off - 8) / 8;
+                                if slot < 64 {
+                                    ext_ref_mask |= 1u64 << slot;
+                                } else {
+                                    refs_inline = false;
+                                }
                             }
                             fields.push(CanonStructField {
                                 offset: off,
@@ -336,6 +358,9 @@ impl CanonicalTypeRegistry {
                         CanonComposite::Struct {
                             fields,
                             total_bytes,
+                            gc_ref_mask,
+                            ext_ref_mask,
+                            refs_inline,
                             gc_ref_offs,
                             ext_ref_offs,
                         }
@@ -515,14 +540,29 @@ impl CanonicalTypeRegistry {
                 let mut fields = Vec::with_capacity(s.fields.len());
                 let mut gc_ref_offs = Vec::new();
                 let mut ext_ref_offs = Vec::new();
+                let mut gc_ref_mask = 0u64;
+                let mut ext_ref_mask = 0u64;
+                let mut refs_inline = true;
                 for f in &s.fields {
                     let sk = storage_gc_kind(f.storage, &self.infos);
                     let align = sk.align();
                     off = (off + align - 1) & !(align - 1);
                     if sk == GcStorageKind::GcRef {
                         gc_ref_offs.push(off);
+                        let slot = (off - 8) / 8;
+                        if slot < 64 {
+                            gc_ref_mask |= 1u64 << slot;
+                        } else {
+                            refs_inline = false;
+                        }
                     } else if sk == GcStorageKind::ExternRef {
                         ext_ref_offs.push(off);
+                        let slot = (off - 8) / 8;
+                        if slot < 64 {
+                            ext_ref_mask |= 1u64 << slot;
+                        } else {
+                            refs_inline = false;
+                        }
                     }
                     fields.push(CanonStructField {
                         offset: off,
@@ -536,6 +576,9 @@ impl CanonicalTypeRegistry {
                 CanonComposite::Struct {
                     fields,
                     total_bytes,
+                    gc_ref_mask,
+                    ext_ref_mask,
+                    refs_inline,
                     gc_ref_offs,
                     ext_ref_offs,
                 }

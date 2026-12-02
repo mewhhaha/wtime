@@ -22,7 +22,9 @@ pub use config::{
     InstanceAllocationStrategy, ModuleVersionStrategy, OptLevel, PoolingAllocationConfig,
     PoolingAllocatorMetrics, RegallocAlgorithm, WasmBacktraceDetails, WasmFeatures,
 };
-pub use error::{Error, GcHeapOutOfMemory, PoolConcurrencyLimitError, Result, Trap};
+pub use error::{
+    Error, FrameInfo, GcHeapOutOfMemory, PoolConcurrencyLimitError, Result, Trap, WasmBacktrace,
+};
 pub use gc::{
     AnyRef, ArrayRef, ArrayRefPre, EqRef, ExnRef, ExnRefPre, ExternRef, GcEphemeron,
     GcEphemeronUpdate, GcRefType, I31, OwnedRooted, RawGcEphemerons, RootScope, Rooted, RootedRef,

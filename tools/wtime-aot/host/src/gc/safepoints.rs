@@ -351,6 +351,52 @@ pub(super) fn lookup_safepoint_cached<'a>(
     None
 }
 
+/// Async-signal-safe, allocation-free lookup of a return address's `frame_caller_ret_off`
+/// from a registered module's mapped safepoint table (`SafepointsV3` or legacy encodings).
+#[inline]
+pub(crate) unsafe fn lookup_safepoint_frame_off_raw(
+    code_start: usize,
+    code_end: usize,
+    safepoint_header: *const SafepointHeader,
+    ret_pc: usize,
+) -> Option<u32> {
+    if ret_pc < code_start || ret_pc >= code_end || safepoint_header.is_null() {
+        return None;
+    }
+    let range = RegisteredCodeRange {
+        code_start,
+        code_end,
+        safepoint_header,
+    };
+    let rel_pc = u32::try_from(ret_pc - code_start).ok()?;
+    let hdr = unsafe { *safepoint_header };
+    if hdr.num_entries == 0 {
+        return None;
+    }
+    if hdr.encoding == STORE_COMPACT_SAFEPOINTS_V3 {
+        let table = unsafe { mapped_safepoints_v3(&range)? };
+        let entry_idx = table.lookup(rel_pc)?;
+        return Some(table.decode(entry_idx)?.frame_caller_ret_off);
+    }
+    let entry_idx = match hdr.encoding {
+        STORE_COMPACT_SAFEPOINTS | STORE_COMPACT_SAFEPOINTS_V2 => {
+            let entries = unsafe { mapped_legacy_entries::<CompactSafepointEntry>(&range, hdr)? };
+            entries
+                .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
+                .ok()?
+        }
+        0 | STORE_WIDE_SAFEPOINTS_V2 => {
+            let entries = unsafe { mapped_legacy_entries::<SafepointEntry>(&range, hdr)? };
+            entries
+                .binary_search_by_key(&rel_pc, |e| e.ret_pc_rel)
+                .ok()?
+        }
+        _ => return None,
+    };
+    let hit = unsafe { decode_legacy_safepoint_entry(&range, hdr, entry_idx)? };
+    Some(hit.frame_caller_ret_off)
+}
+
 #[cfg(test)]
 #[inline]
 fn lookup_safepoint(ranges: &[RegisteredCodeRange], ret_pc: usize) -> Option<SafepointHit<'_>> {

@@ -19,7 +19,7 @@ mod collect;
 mod heap;
 mod objects;
 mod roots;
-mod safepoints;
+pub(crate) mod safepoints;
 mod values;
 
 pub(crate) use values::{heap_family, host_type_to_wasm, ref_type_matches};
@@ -154,6 +154,10 @@ pub(crate) struct GcHeap {
     /// Count of Minor (nursery-only) and Major (full old+nursery) collections.
     pub(crate) minor_gc_count: u64,
     pub(crate) major_gc_count: u64,
+    /// Exponential moving average of Minor GC nursery survival ratio in permille (`0..=1000`).
+    pub(crate) nursery_survival_ema: u32,
+    /// Bounded count of speculative pre-committed Minor GC headroom extensions since last Major GC.
+    pub(crate) minor_headroom_bumps: u8,
     /// Active interrupt handle to keep GC heap regions registered for `mprotect`.
     pub(crate) interrupt: InterruptHandle,
     /// Generational host root table (`Rooted` & `OwnedRooted`).
@@ -234,17 +238,40 @@ pub(crate) unsafe fn collect_store_gc(
     let nursery_used = (store.state.gc_alloc_ptr - nursery_base) as usize;
     let req_usize = usize::try_from(req_bytes).unwrap_or(usize::MAX);
 
-    let can_minor = !reclaim_old
+    let mut minor_reserve_cap: Option<usize> = None;
+    if !reclaim_old
         && nursery_used > 0
         && req_usize <= store.gc.nursery_cap
-        && old_used.saturating_add(nursery_used) <= store.gc.old_cap
         && old_used
             .saturating_add(nursery_used)
             .saturating_add(req_usize)
-            <= store.gc.heap_cap;
+            <= store.gc.heap_cap
+    {
+        let worst_case_old = old_used.saturating_add(nursery_used);
+        if worst_case_old <= store.gc.old_cap {
+            minor_reserve_cap = Some(store.gc.old_cap);
+        } else if store.gc.nursery_survival_ema <= 200 && store.gc.minor_headroom_bumps < 2 {
+            // Low-survival workloads approaching `old_cap` can safely avoid a full Major GC
+            // when expected survivors fit within `old_cap` AND we pre-commit the full worst-case
+            // evacuation footprint (`old_used + nursery_used <= heap_cap`) before copying.
+            let est_survivors =
+                ((nursery_used as u128 * u128::from(store.gc.nursery_survival_ema)) / 500) as usize;
+            let est_survivors = est_survivors.max(16 * 1024);
+            let reserve = ((worst_case_old + 4095) & !4095).min(store.gc.heap_cap);
+            if old_used.saturating_add(est_survivors) <= store.gc.old_cap
+                && reserve >= worst_case_old
+                && reserve <= store.gc.heap_cap
+                && store
+                    .gc
+                    .ensure_old_committed(store.gc.old_active_is_b, reserve)
+            {
+                minor_reserve_cap = Some(reserve);
+            }
+        }
+    }
 
-    let res = if can_minor {
-        unsafe { collect_minor_gc(store, req_usize, gc_call_ret_rsp) };
+    let res = if let Some(to_cap) = minor_reserve_cap {
+        unsafe { collect_minor_gc(store, req_usize, gc_call_ret_rsp, to_cap) };
         Ok(())
     } else {
         unsafe { collect_major_gc(store, req_bytes, gc_call_ret_rsp, reclaim_old) }

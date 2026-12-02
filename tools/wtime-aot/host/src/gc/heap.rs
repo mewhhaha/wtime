@@ -134,6 +134,8 @@ impl GcHeap {
             nursery_dirty: 0,
             minor_gc_count: 0,
             major_gc_count: 0,
+            nursery_survival_ema: 500,
+            minor_headroom_bumps: 0,
             interrupt,
             host_roots: Vec::new(),
             host_roots_free: Vec::new(),

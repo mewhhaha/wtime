@@ -184,10 +184,109 @@ impl<E: StdError + Any + Send + Sync + 'static> AnyStdError for E {
     }
 }
 
+/// One WebAssembly frame captured inside a [`WasmBacktrace`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameInfo {
+    module_id: u64,
+    func_index: Option<u32>,
+    func_name: Option<String>,
+    module_offset: usize,
+    func_offset: usize,
+}
+
+impl FrameInfo {
+    pub(crate) fn new(
+        module_id: u64,
+        func_index: Option<u32>,
+        func_name: Option<String>,
+        module_offset: usize,
+        func_offset: usize,
+    ) -> Self {
+        Self {
+            module_id,
+            func_index,
+            func_name,
+            module_offset,
+            func_offset,
+        }
+    }
+
+    /// Unique identifier of the [`crate::Module`] containing this frame.
+    pub fn module_id(&self) -> u64 {
+        self.module_id
+    }
+
+    /// Wasm function index within the module (`None` for module runtime stubs).
+    pub fn func_index(&self) -> Option<u32> {
+        self.func_index
+    }
+
+    /// Exported function name if available.
+    pub fn func_name(&self) -> Option<&str> {
+        self.func_name.as_deref()
+    }
+
+    /// Byte offset of the trapped/call PC relative to the module's `.text` start.
+    pub fn module_offset(&self) -> usize {
+        self.module_offset
+    }
+
+    /// Byte offset relative to the start of the enclosing function.
+    pub fn func_offset(&self) -> usize {
+        self.func_offset
+    }
+}
+
+/// Captured WebAssembly backtrace attached to a trapped [`Error`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmBacktrace {
+    frames: Vec<FrameInfo>,
+}
+
+impl WasmBacktrace {
+    pub(crate) fn new(frames: Vec<FrameInfo>) -> Self {
+        Self { frames }
+    }
+
+    /// Captured WebAssembly frames ordered from innermost (trapped) to outermost (entry).
+    pub fn frames(&self) -> &[FrameInfo] {
+        &self.frames
+    }
+}
+
+impl fmt::Display for WasmBacktrace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "wasm backtrace:")?;
+        for (i, frame) in self.frames.iter().enumerate() {
+            write!(
+                f,
+                "    {i}: module[{}]+{:#x} - ",
+                frame.module_id, frame.module_offset
+            )?;
+            match (frame.func_index, frame.func_name.as_deref()) {
+                (Some(idx), Some(name)) => {
+                    writeln!(f, "func[{idx}] `{name}`+{:#x}", frame.func_offset)?;
+                }
+                (Some(idx), None) => {
+                    writeln!(f, "func[{idx}]+{:#x}", frame.func_offset)?;
+                }
+                (None, Some(name)) => {
+                    writeln!(f, "`{name}`+{:#x}", frame.func_offset)?;
+                }
+                (None, None) => {
+                    writeln!(f, "<stub>+{:#x}", frame.func_offset)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Dynamic error wrapper supporting `downcast_ref::<T>()` and `is::<T>()` (compatible with `wasmtime::Error` / `anyhow::Error`).
 pub struct Error {
     inner: Box<dyn AnyStdError>,
     context: Vec<String>,
+    backtrace: Option<WasmBacktrace>,
 }
 
 #[derive(Debug)]
@@ -209,6 +308,7 @@ impl Error {
         Self {
             inner: Box::new(err),
             context: Vec::new(),
+            backtrace: None,
         }
     }
 
@@ -216,11 +316,24 @@ impl Error {
         Self {
             inner: Box::new(MsgError(msg.to_string())),
             context: Vec::new(),
+            backtrace: None,
         }
     }
 
     pub fn context<C: fmt::Display>(mut self, ctx: C) -> Self {
         self.context.push(ctx.to_string());
+        self
+    }
+
+    /// Returns the captured WebAssembly backtrace if this error originated from a Wasm trap.
+    pub fn wasm_backtrace(&self) -> Option<&WasmBacktrace> {
+        self.backtrace.as_ref()
+    }
+
+    pub(crate) fn with_wasm_backtrace(mut self, bt: WasmBacktrace) -> Self {
+        if !bt.frames.is_empty() && self.backtrace.is_none() {
+            self.backtrace = Some(bt);
+        }
         self
     }
 
@@ -263,7 +376,13 @@ impl fmt::Debug for Error {
         for c in self.context.iter().rev() {
             writeln!(f, "{c}:")?;
         }
-        write!(f, "{}", self.inner)
+        write!(f, "{}", self.inner)?;
+        if let Some(bt) = &self.backtrace
+            && !bt.frames.is_empty()
+        {
+            write!(f, "\n{bt}")?;
+        }
+        Ok(())
     }
 }
 

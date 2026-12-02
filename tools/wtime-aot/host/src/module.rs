@@ -137,9 +137,19 @@ impl From<Vec<u8>> for OwnedElf {
     }
 }
 
+/// Sorted compiled native function symbol record used for backtraces and `perf` maps.
+#[derive(Clone, Debug)]
+pub(crate) struct CompiledFuncSym {
+    pub(crate) start_addr: usize,
+    pub(crate) end_addr: usize,
+    pub(crate) func_index: u32,
+    pub(crate) name: Option<String>,
+}
+
 pub(crate) struct ModuleInner {
     pub(crate) id: u64,
     fingerprint: OnceLock<[u8; 32]>,
+    symtab: OnceLock<Vec<CompiledFuncSym>>,
     pub(crate) engine: Engine,
     pub(crate) so: LoadedSo,
     /// Retained raw ELF64 `.so` image for in-memory compiled modules (`None` for file-backed
@@ -543,6 +553,7 @@ impl Module {
             tail_arg_slots,
             id,
             fingerprint: OnceLock::new(),
+            symtab: OnceLock::new(),
             engine: engine.clone(),
             so,
             so_bytes,
@@ -561,6 +572,9 @@ impl Module {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .previous_module = Arc::downgrade(&inner);
+        if engine.config().profiler_perf_map {
+            write_perf_map_entries(&inner);
+        }
         Ok(Self { inner })
     }
 
@@ -942,6 +956,183 @@ impl Module {
     }
 }
 
+impl ModuleInner {
+    /// Lazily builds the address-sorted compiled function symbol table for this module.
+    pub(crate) fn symtab(&self) -> &[CompiledFuncSym] {
+        self.symtab
+            .get_or_init(|| {
+                let n_imp = self.meta.n_imports;
+                let n_defs = self.meta.n_defs as usize;
+                let code_end = self.so.desc.code_end;
+                let mut export_names: HashMap<u32, &str> =
+                    HashMap::with_capacity(self.meta.exported_funcs.len());
+                for (name, func_idx, _) in &self.meta.exported_funcs {
+                    export_names.entry(*func_idx).or_insert(name.as_str());
+                }
+                let tbl = self.so.desc.def_fn_table;
+                let mut entries: Vec<(usize, u32)> = Vec::with_capacity(n_defs);
+                for i in 0..n_defs {
+                    let rel = unsafe { *tbl.add(i) };
+                    let addr = unsafe { tbl.cast::<u8>().offset(rel as isize) } as usize;
+                    entries.push((addr, n_imp + i as u32));
+                }
+                entries.sort_unstable_by_key(|&(addr, _)| addr);
+                let mut out = Vec::with_capacity(n_defs);
+                for (i, &(start_addr, func_index)) in entries.iter().enumerate() {
+                    let end_addr = entries
+                        .get(i + 1)
+                        .map(|&(next, _)| next)
+                        .unwrap_or(code_end)
+                        .max(start_addr);
+                    out.push(CompiledFuncSym {
+                        start_addr,
+                        end_addr,
+                        func_index,
+                        name: export_names.get(&func_index).map(|s| (*s).to_string()),
+                    });
+                }
+                out
+            })
+            .as_slice()
+    }
+
+    /// Resolves a runtime PC inside this module's `.text` to its enclosing compiled function.
+    pub(crate) fn lookup_pc(&self, pc: usize) -> Option<&CompiledFuncSym> {
+        let syms = self.symtab();
+        let idx = syms.partition_point(|s| s.end_addr <= pc);
+        let sym = syms.get(idx)?;
+        if pc >= sym.start_addr && pc < sym.end_addr {
+            Some(sym)
+        } else {
+            None
+        }
+    }
+}
+
+/// Appends Linux `perf` map entries (`<hex_addr> <hex_size> <symbol>\n`) to `/tmp/perf-<pid>.map`.
+fn write_perf_map_entries(inner: &ModuleInner) {
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        static PERF_MAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        let syms = inner.symtab();
+        if syms.is_empty() {
+            return;
+        }
+        let mut buf = String::with_capacity(syms.len() * 48);
+        for sym in syms {
+            let size = sym.end_addr.saturating_sub(sym.start_addr);
+            if size == 0 {
+                continue;
+            }
+            if let Some(ref name) = sym.name {
+                let _ = writeln!(
+                    buf,
+                    "{:x} {:x} wasm[mod{}]::func[{}]::{}",
+                    sym.start_addr, size, inner.id, sym.func_index, name
+                );
+            } else {
+                let _ = writeln!(
+                    buf,
+                    "{:x} {:x} wasm[mod{}]::func[{}]",
+                    sym.start_addr, size, inner.id, sym.func_index
+                );
+            }
+        }
+        if buf.is_empty() {
+            return;
+        }
+        let path = format!("/tmp/perf-{}.map", std::process::id());
+        let _guard = PERF_MAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = f.write_all(buf.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = inner;
+    }
+}
+
+/// Parses an ELF64 `PT_NOTE` payload for an `NT_GNU_BUILD_ID` (`type == 3`, `name == b"GNU\0"`).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn find_gnu_build_id_in_note_segment(note_bytes: &[u8], note_align: usize) -> Option<Vec<u8>> {
+    const NT_GNU_BUILD_ID: u32 = 3;
+    let align = if note_align == 8 { 8 } else { 4 };
+    let mut off = 0usize;
+    while off.checked_add(12)? <= note_bytes.len() {
+        let namesz = read_u32_le(note_bytes, off)? as usize;
+        let descsz = read_u32_le(note_bytes, off + 4)? as usize;
+        let note_type = read_u32_le(note_bytes, off + 8)?;
+        let name_start = off + 12;
+        let name_end = name_start.checked_add(namesz)?;
+        let desc_start = align_up(name_end, align)?;
+        let desc_end = desc_start.checked_add(descsz)?;
+        if desc_end > note_bytes.len() {
+            return None;
+        }
+        if note_type == NT_GNU_BUILD_ID
+            && descsz > 0
+            && note_bytes.get(name_start..name_end) == Some(b"GNU\0")
+        {
+            return Some(note_bytes[desc_start..desc_end].to_vec());
+        }
+        off = align_up(desc_end, align)?;
+    }
+    None
+}
+
+/// Reads ELF64 `NT_GNU_BUILD_ID` directly from an executable's ELF header and `PT_NOTE`
+/// program headers (a few KiB total, avoiding reading/hashing a multi-MB executable).
+#[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn read_elf_gnu_build_id(file: &File) -> Option<Vec<u8>> {
+    const PT_NOTE: u32 = 4;
+    const MAX_PHNUM: usize = 128;
+    const MAX_NOTE_BYTES: usize = 64 * 1024;
+
+    let mut ehdr = [0u8; 64];
+    file.read_exact_at(&mut ehdr, 0).ok()?;
+    if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
+        return None;
+    }
+    if read_u16_le(&ehdr, 54)? != 56 {
+        return None;
+    }
+    let e_phoff = read_u64_le(&ehdr, 32)?;
+    let e_phnum = usize::from(read_u16_le(&ehdr, 56)?);
+    if e_phnum == 0 || e_phnum > MAX_PHNUM {
+        return None;
+    }
+    let mut phdrs = vec![0u8; e_phnum * 56];
+    file.read_exact_at(&mut phdrs, e_phoff).ok()?;
+    for i in 0..e_phnum {
+        let base = i * 56;
+        if read_u32_le(&phdrs, base)? != PT_NOTE {
+            continue;
+        }
+        let p_offset = read_u64_le(&phdrs, base + 8)?;
+        let p_filesz = usize::try_from(read_u64_le(&phdrs, base + 32)?).ok()?;
+        let p_align = usize::try_from(read_u64_le(&phdrs, base + 48)?).ok()?;
+        if p_filesz == 0 || p_filesz > MAX_NOTE_BYTES {
+            continue;
+        }
+        let mut note_buf = vec![0u8; p_filesz];
+        if file.read_exact_at(&mut note_buf, p_offset).is_err() {
+            continue;
+        }
+        if let Some(build_id) = find_gnu_build_id_in_note_segment(&note_buf, p_align) {
+            return Some(build_id);
+        }
+    }
+    None
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn host_cache_salt() -> [u8; 32] {
     static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
@@ -950,6 +1141,22 @@ fn host_cache_salt() -> [u8; 32] {
         h.update(b"WTIME-AOT-HOST-INC-V1\0");
         h.update(&STORE_ABI_VERSION.to_le_bytes());
         h.update(env!("CARGO_PKG_VERSION").as_bytes());
+        #[cfg(unix)]
+        {
+            let exe_file = File::open("/proc/self/exe").ok().or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| File::open(p).ok())
+            });
+            if let Some(ref f) = exe_file
+                && let Some(build_id) = read_elf_gnu_build_id(f)
+            {
+                h.update(b"GNU-BUILD-ID\0");
+                h.update(&(build_id.len() as u32).to_le_bytes());
+                h.update(&build_id);
+                return h.finish();
+            }
+        }
         if let Ok(exe_bytes) = std::fs::read("/proc/self/exe") {
             h.update(&(exe_bytes.len() as u64).to_le_bytes());
             h.update(&exe_bytes);
@@ -966,6 +1173,17 @@ fn host_cache_salt() -> [u8; 32] {
     })
 }
 
+/// Detects runtime AVX-512F/VL/BW/DQ (+ AVX2) support matching `wtime-aot`'s x86-64-v4 gate.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn host_has_avx512() -> bool {
+    std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512vl")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("avx512dq")
+}
+
 #[cfg(target_arch = "x86_64")]
 fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64CompileOptions {
     let cfg = engine.config();
@@ -977,7 +1195,7 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
             && std::is_x86_feature_detected!("bmi1"),
         has_bmi2: std::is_x86_feature_detected!("bmi2"),
         has_avx2: std::is_x86_feature_detected!("avx2"),
-        has_avx512: false,
+        has_avx512: host_has_avx512(),
     };
     let inc_cache_dir = cfg
         .cache
@@ -1302,7 +1520,7 @@ fn locate_in_proc_self_exe(bytes: &[u8]) -> Option<(Arc<File>, u64)> {
     Some((Arc::new(file), file_off))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ElfLoadSeg {
     flags: u32,
     offset: usize,
@@ -1310,6 +1528,7 @@ struct ElfLoadSeg {
     filesz: usize,
 }
 
+#[derive(Debug)]
 struct ParsedElfSo {
     loads: Vec<ElfLoadSeg>,
     dyn_seg: Option<(usize, usize)>,
@@ -1383,10 +1602,16 @@ fn decode_store_elf_layout(header_and_phdrs: &[u8], so_len: usize) -> Option<Par
         let p_memsz = usize::try_from(read_u64_le(header_and_phdrs, base + 40)?).ok()?;
         if p_type == PT_LOAD {
             if p_filesz != p_memsz
-                || p_offset != p_vaddr
-                || !p_vaddr.is_multiple_of(page_size)
+                || p_vaddr < p_offset
+                || !(p_vaddr - p_offset).is_multiple_of(page_size)
                 || p_offset.checked_add(p_filesz)? > so_len
             {
+                return None;
+            }
+            let vaddr_floor = p_vaddr & !(page_size - 1);
+            let delta = p_vaddr - vaddr_floor;
+            let offset_floor = p_offset.checked_sub(delta)?;
+            if !offset_floor.is_multiple_of(page_size) {
                 return None;
             }
             let seg_end = p_vaddr.checked_add(p_memsz)?;
@@ -1404,14 +1629,16 @@ fn decode_store_elf_layout(header_and_phdrs: &[u8], so_len: usize) -> Option<Par
     if loads.len() < 2 || max_end == 0 {
         return None;
     }
-    // Verify `PT_LOAD` segments are strictly ordered and page-disjoint, and segment 0 starts at 0.
+    // Verify `PT_LOAD` segments are strictly ordered and virtual-page-disjoint,
+    // and segment 0 starts at virtual and file offset 0.
     loads.sort_by_key(|s| s.vaddr);
-    if loads[0].vaddr != 0 || loads[0].filesz < ph_end {
+    if loads[0].vaddr != 0 || loads[0].offset != 0 || loads[0].filesz < ph_end {
         return None;
     }
     for pair in loads.windows(2) {
         let prev_end = align_up(pair[0].vaddr.checked_add(pair[0].filesz)?, page_size)?;
-        if prev_end > pair[1].vaddr {
+        let next_floor = pair[1].vaddr & !(page_size - 1);
+        if prev_end > next_floor {
             return None;
         }
     }
@@ -1631,18 +1858,30 @@ fn load_so_mmap_file(
         len: parsed.map_len,
     };
 
+    let page_size = host_page_size();
     let fd = file.as_raw_fd();
     for seg in &parsed.loads {
         if seg.filesz == 0 {
             continue;
         }
-        let dst = unsafe { region.base().add(seg.vaddr) };
-        let foff = libc::off_t::try_from(so_file_offset + seg.offset as u64)
-            .map_err(|_| Error::msg("StoreCdylib mmap file offset overflow"))?;
+        let vaddr_floor = seg.vaddr & !(page_size - 1);
+        let delta = seg.vaddr - vaddr_floor;
+        let offset_floor = seg.offset - delta;
+        debug_assert!(offset_floor.is_multiple_of(page_size));
+        let map_len = delta
+            .checked_add(seg.filesz)
+            .ok_or_else(|| Error::msg("StoreCdylib segment size overflow"))?;
+        let dst = unsafe { region.base().add(vaddr_floor) };
+        let foff = libc::off_t::try_from(
+            so_file_offset
+                .checked_add(offset_floor as u64)
+                .ok_or_else(|| Error::msg("StoreCdylib mmap file offset overflow"))?,
+        )
+        .map_err(|_| Error::msg("StoreCdylib mmap file offset overflow"))?;
         let ptr = unsafe {
             libc::mmap(
                 dst.cast(),
-                seg.filesz,
+                map_len,
                 elf_flags_to_prot(seg.flags),
                 libc::MAP_PRIVATE | libc::MAP_FIXED,
                 fd,
@@ -1721,22 +1960,33 @@ fn populate_segments(region: &MmapRegion, parsed: &ParsedElfSo, so_bytes: &[u8])
         if seg.filesz == 0 {
             continue;
         }
-        let seg_map_len = align_up(seg.filesz, page_size)
+        let vaddr_floor = seg.vaddr & !(page_size - 1);
+        let delta = seg.vaddr - vaddr_floor;
+        let seg_map_len = delta
+            .checked_add(seg.filesz)
+            .and_then(|n| align_up(n, page_size))
             .ok_or_else(|| Error::msg("StoreCdylib segment size overflow"))?;
-        let dst = unsafe { region.base().add(seg.vaddr) };
-        let rc =
-            unsafe { libc::mprotect(dst.cast(), seg_map_len, libc::PROT_READ | libc::PROT_WRITE) };
+        let page_dst = unsafe { region.base().add(vaddr_floor) };
+        let copy_dst = unsafe { region.base().add(seg.vaddr) };
+        let rc = unsafe {
+            libc::mprotect(
+                page_dst.cast(),
+                seg_map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
         if rc != 0 {
             return Err(Error::msg("mprotect RW for StoreCdylib segment failed"));
         }
         unsafe {
-            std::ptr::copy_nonoverlapping(so_bytes.as_ptr().add(seg.offset), dst, seg.filesz);
+            std::ptr::copy_nonoverlapping(so_bytes.as_ptr().add(seg.offset), copy_dst, seg.filesz);
         }
         #[cfg(target_arch = "aarch64")]
         if (seg.flags & 1) != 0 {
-            unsafe { flush_icache_range(dst, seg.filesz) };
+            unsafe { flush_icache_range(copy_dst, seg.filesz) };
         }
-        let rc = unsafe { libc::mprotect(dst.cast(), seg_map_len, elf_flags_to_prot(seg.flags)) };
+        let rc =
+            unsafe { libc::mprotect(page_dst.cast(), seg_map_len, elf_flags_to_prot(seg.flags)) };
         if rc != 0 {
             return Err(Error::msg("mprotect final prot for StoreCdylib failed"));
         }
@@ -1945,4 +2195,143 @@ fn load_so_dlopen(
         desc,
         engine: engine.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_synthetic_elf(segs: &[(u32, u64, u64, u64, u64)]) -> Vec<u8> {
+        let phoff = 64usize;
+        let phnum = segs.len();
+        let mut buf = vec![0u8; phoff + phnum * 56];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        let machine = host_elf_machine().expect("supported host arch");
+        buf[18..20].copy_from_slice(&machine.to_le_bytes());
+        buf[32..40].copy_from_slice(&(phoff as u64).to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&(phnum as u16).to_le_bytes());
+        for (i, &(flags, offset, vaddr, filesz, memsz)) in segs.iter().enumerate() {
+            let base = phoff + i * 56;
+            buf[base..base + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+            buf[base + 4..base + 8].copy_from_slice(&flags.to_le_bytes());
+            buf[base + 8..base + 16].copy_from_slice(&offset.to_le_bytes());
+            buf[base + 16..base + 24].copy_from_slice(&vaddr.to_le_bytes());
+            buf[base + 32..base + 40].copy_from_slice(&filesz.to_le_bytes());
+            buf[base + 40..base + 48].copy_from_slice(&memsz.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn compact_elf_pt_load_compatibility_and_validation() {
+        let page = host_page_size() as u64;
+        // Standard compact ELF: seg0 at (0, 0), seg1 at (offset=page, vaddr=page + 0x10000).
+        // On 4 KiB hosts this is exact (p_offset = 4096, p_vaddr = 0x11000).
+        let compact =
+            build_synthetic_elf(&[(4, 0, 0, page, page), (5, page, page + 0x10000, page, page)]);
+        let parsed =
+            parse_store_elf_headers(&compact, (page * 2) as usize).expect("compact ELF must pass");
+        assert_eq!(parsed.loads.len(), 2);
+        assert_eq!(parsed.loads[1].offset, page as usize);
+        assert_eq!(parsed.loads[1].vaddr, (page + 0x10000) as usize);
+        assert_eq!(parsed.map_len, (page * 2 + 0x10000) as usize);
+
+        // Sub-page congruent offset/vaddr: (p_vaddr - p_offset) % page == 0, non-overlapping pages.
+        let congruent = build_synthetic_elf(&[
+            (4, 0, 0, page, page),
+            (5, page + 0x200, page + 0x10200, 0x400, 0x400),
+        ]);
+        let parsed_cong = parse_store_elf_headers(&congruent, (page * 2) as usize)
+            .expect("page-congruent compact ELF must pass");
+        assert_eq!(parsed_cong.loads[1].offset, (page + 0x200) as usize);
+        assert_eq!(parsed_cong.loads[1].vaddr, (page + 0x10200) as usize);
+
+        // Misaligned (p_vaddr - p_offset) % page_size != 0 -> rejected.
+        let misaligned = build_synthetic_elf(&[
+            (4, 0, 0, page, page),
+            (5, page, page + 0x10000 + 16, page, page),
+        ]);
+        assert!(parse_store_elf_headers(&misaligned, (page * 2) as usize).is_err());
+
+        // p_vaddr < p_offset -> rejected.
+        let vaddr_lt_off =
+            build_synthetic_elf(&[(4, 0, 0, page, page), (5, page * 2, page, page, page)]);
+        assert!(parse_store_elf_headers(&vaddr_lt_off, (page * 3) as usize).is_err());
+
+        // Overlapping virtual pages (seg0 ends mid-page 1, seg1 starts later in page 1) -> rejected.
+        let overlap = build_synthetic_elf(&[
+            (4, 0, 0, page + 64, page + 64),
+            (5, page + 128, page + 128, 256, 256),
+        ]);
+        assert!(parse_store_elf_headers(&overlap, (page * 2) as usize).is_err());
+
+        // Non-zero seg0 file offset -> rejected.
+        let bad_seg0 = build_synthetic_elf(&[
+            (4, page, 0, page, page),
+            (5, page * 2, page * 2, page, page),
+        ]);
+        assert!(parse_store_elf_headers(&bad_seg0, (page * 3) as usize).is_err());
+
+        // W^X and unreadable seg0 still rejected.
+        let wx =
+            build_synthetic_elf(&[(4, 0, 0, page, page), (7, page, page + 0x10000, page, page)]);
+        assert!(
+            parse_store_elf_headers(&wx, (page * 2) as usize)
+                .unwrap_err()
+                .to_string()
+                .contains("writable executable")
+        );
+        let unreadable =
+            build_synthetic_elf(&[(0, 0, 0, page, page), (5, page, page + 0x10000, page, page)]);
+        assert!(
+            parse_store_elf_headers(&unreadable, (page * 2) as usize)
+                .unwrap_err()
+                .to_string()
+                .contains("must be readable")
+        );
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn elf_gnu_build_id_note_parser_handles_multiple_notes_and_linux_exe() {
+        let mut notes = Vec::new();
+        // First note: dummy non-build-id note (type 1, name "AB\0", desc 3 bytes, 4-byte aligned).
+        notes.extend_from_slice(&3u32.to_le_bytes());
+        notes.extend_from_slice(&3u32.to_le_bytes());
+        notes.extend_from_slice(&1u32.to_le_bytes());
+        notes.extend_from_slice(b"AB\0\0");
+        notes.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0x00]);
+        // Second note: NT_GNU_BUILD_ID (type 3, name "GNU\0", 20-byte SHA-1 build id).
+        let expected: Vec<u8> = (0u8..20u8).collect();
+        notes.extend_from_slice(&4u32.to_le_bytes());
+        notes.extend_from_slice(&(expected.len() as u32).to_le_bytes());
+        notes.extend_from_slice(&3u32.to_le_bytes());
+        notes.extend_from_slice(b"GNU\0");
+        notes.extend_from_slice(&expected);
+        assert_eq!(find_gnu_build_id_in_note_segment(&notes, 4), Some(expected));
+        // Truncated note returns None cleanly.
+        assert_eq!(
+            find_gnu_build_id_in_note_segment(&notes[..notes.len() - 1], 4),
+            None
+        );
+        // Exercise host_cache_salt() stability (and on Linux verify /proc/self/exe note scan works).
+        let salt1 = host_cache_salt();
+        let salt2 = host_cache_salt();
+        assert_eq!(salt1, salt2);
+        assert_ne!(salt1, [0u8; 32]);
+        #[cfg(target_os = "linux")]
+        {
+            let exe = File::open("/proc/self/exe").expect("open /proc/self/exe");
+            // Rust/GNU ld test binaries on Linux normally include NT_GNU_BUILD_ID;
+            // even if stripped/disabled, read_elf_gnu_build_id must never panic.
+            if let Some(id) = read_elf_gnu_build_id(&exe) {
+                assert!(!id.is_empty());
+            }
+        }
+    }
 }

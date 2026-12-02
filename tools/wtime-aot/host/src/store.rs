@@ -13,8 +13,10 @@ use crate::abi::{
     HostFuncCtx, StoreFuncRef, StoreMemDesc, StoreState, StoreTableDesc, TRAP_HOST_PANIC,
     TRAP_HOST_STORED_ERROR,
 };
-use crate::config::{Engine, PoolStoreGuard, RegisteredCodeRange};
-use crate::error::{Error, Result};
+use crate::config::{
+    Engine, PoolInstanceGuard, PoolStoreGuard, PoolTableGuard, RegisteredCodeRange,
+};
+use crate::error::{Error, FrameInfo, Result, WasmBacktrace};
 use crate::gc::{ExnRef, GcHeap, Rooted, StoreExnBox, collect_store_gc};
 use crate::memory::{PrivateMemoryData, SharedMemory, SharedMemoryInner};
 use crate::module::Module;
@@ -144,7 +146,13 @@ pub(crate) struct DynamicTableData {
     pub(crate) desc: Box<StoreTableDesc>,
     pub(crate) storage: Vec<u64>,
     pub(crate) is_traced: bool,
+    /// True once any Wasm instance owns or imports this table (Wasm `table.set`/`fill`/`copy`
+    /// writes directly to `desc.ptr` without a host write barrier).
+    pub(crate) wasm_accessible: bool,
+    /// Conservative Minor-GC dirty flag for host-only traced tables.
+    pub(crate) may_have_young: bool,
     pub(crate) _ref_family: GcRefFamily,
+    pub(crate) _pool_guard: Option<PoolTableGuard>,
 }
 
 impl DynamicTableData {
@@ -153,6 +161,7 @@ impl DynamicTableData {
         init_word: u64,
         ref_family: GcRefFamily,
         max_elements: usize,
+        pool_guard: Option<PoolTableGuard>,
     ) -> Result<Self> {
         let min =
             u32::try_from(ty.minimum()).map_err(|_| Error::msg("table minimum exceeds u32"))?;
@@ -185,7 +194,10 @@ impl DynamicTableData {
             desc,
             storage,
             is_traced: ref_family.is_traced(),
+            wasm_accessible: false,
+            may_have_young: false,
             _ref_family: ref_family,
+            _pool_guard: pool_guard,
         })
     }
 
@@ -267,6 +279,7 @@ pub(crate) struct InstanceData {
     pub(crate) const_roots_may_have_young: bool,
     /// Global handles for every global `0..total_globals` (imported pointer OR own `ctx_buf + off`).
     pub(crate) global_ptrs: Vec<(*mut u8, GlobalType)>,
+    pub(crate) _pool_guard: Option<PoolInstanceGuard>,
 }
 
 impl Drop for InstanceData {
@@ -319,12 +332,17 @@ pub struct StoreInner {
     pub(crate) pending_host_error: Option<Error>,
     pub(crate) pending_host_panic: Option<Box<dyn std::any::Any + Send>>,
     pub(crate) pending_exn_ptr: Option<u64>,
+    pub(crate) pending_trap_backtrace: Option<WasmBacktrace>,
     pub(crate) fuel: Option<u64>,
     pub(crate) active_entry_instance: Option<usize>,
     pub(crate) active_caller: ActiveCaller,
     pub(crate) last_caller_code_range: (usize, usize, usize, usize),
     pub(crate) stamped_stack_floor: u64,
     pub(crate) stamped_instances_len: usize,
+    pub(crate) stamped_stack_lo: usize,
+    pub(crate) stamped_stack_hi: usize,
+    pub(crate) stamped_entry_sp: usize,
+    pub(crate) stamped_floor_is_os_bound: bool,
     pub(crate) types_snapshot: Arc<[CanonTypeInfo]>,
     pub(crate) synced_types_version: u64,
     pub(crate) code_ranges_snapshot: Arc<[RegisteredCodeRange]>,
@@ -430,12 +448,17 @@ impl StoreInner {
             pending_host_error: None,
             pending_host_panic: None,
             pending_exn_ptr: None,
+            pending_trap_backtrace: None,
             fuel: if cfg.consume_fuel { Some(0) } else { None },
             active_entry_instance: None,
             active_caller: ActiveCaller::None,
             last_caller_code_range: (0, 0, 0, 0),
             stamped_stack_floor: 0,
             stamped_instances_len: 0,
+            stamped_stack_lo: 0,
+            stamped_stack_hi: 0,
+            stamped_entry_sp: 0,
+            stamped_floor_is_os_bound: false,
             types_snapshot,
             synced_types_version,
             code_ranges_snapshot,
@@ -456,11 +479,18 @@ impl StoreInner {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn sync_type_descs(&mut self) {
         let cur_ver = self.engine.inner.types_version.load(Ordering::Acquire);
         if cur_ver == self.synced_types_version {
             return;
         }
+        self.sync_type_descs_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_type_descs_slow(&mut self) {
         let reg = self
             .engine
             .inner
@@ -528,12 +558,49 @@ impl StoreInner {
     }
 
     /// Stamps `OFF_STACK_FLOOR` on every instantiated module `Ctx` for the current OS thread/fiber.
+    #[inline]
     pub(crate) fn stamp_stack_floors(&mut self) {
-        let floor = current_thread_stack_floor(self.engine.config().max_wasm_stack);
-        if self.stamped_stack_floor == floor && self.stamped_instances_len == self.instances.len() {
-            return;
+        let sp_approx = std::ptr::addr_of!(self) as usize;
+        let inst_len = self.instances.len();
+        if self.stamped_instances_len == inst_len {
+            if self.stamped_floor_is_os_bound
+                && sp_approx >= self.stamped_stack_lo
+                && sp_approx <= self.stamped_stack_hi
+            {
+                return;
+            }
+            if self.active_entry_instance.is_some()
+                && self.stamped_stack_floor != 0
+                && sp_approx > self.stamped_stack_floor as usize
+                && sp_approx <= self.stamped_entry_sp
+            {
+                return;
+            }
         }
-        for inst in &mut self.instances {
+        self.stamp_stack_floors_slow(sp_approx);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn stamp_stack_floors_slow(&mut self, sp_approx: usize) {
+        let (mut floor, os_bounds, is_os_bound) =
+            current_thread_stack_floor_info(self.engine.config().max_wasm_stack, sp_approx);
+        // Never weaken the active outer call's stack floor during nested reentrancy on the same stack.
+        if self.active_entry_instance.is_some()
+            && self.stamped_stack_floor != 0
+            && os_bounds
+                .is_some_and(|(lo, hi)| lo == self.stamped_stack_lo && hi == self.stamped_stack_hi)
+        {
+            floor = floor.max(self.stamped_stack_floor);
+        }
+        let start_idx = if self.stamped_stack_floor == floor
+            && self.stamped_instances_len <= self.instances.len()
+        {
+            self.stamped_instances_len
+        } else {
+            0
+        };
+        for inst in &mut self.instances[start_idx..] {
             let ptr = unsafe {
                 inst.ctx_buf
                     .as_mut_ptr()
@@ -544,6 +611,16 @@ impl StoreInner {
         }
         self.stamped_stack_floor = floor;
         self.stamped_instances_len = self.instances.len();
+        self.stamped_entry_sp = sp_approx;
+        if let Some((lo, hi)) = os_bounds {
+            self.stamped_stack_lo = lo;
+            self.stamped_stack_hi = hi;
+            self.stamped_floor_is_os_bound = is_os_bound;
+        } else {
+            self.stamped_stack_lo = 0;
+            self.stamped_stack_hi = 0;
+            self.stamped_floor_is_os_bound = false;
+        }
     }
 
     #[inline]
@@ -742,6 +819,147 @@ impl StoreInner {
         None
     }
 
+    /// Resolves raw Wasm PCs into structured [`WasmBacktrace`] frames using instantiated modules.
+    pub(crate) fn resolve_backtrace_pcs(&self, pcs: &[usize]) -> WasmBacktrace {
+        let mut frames = Vec::with_capacity(pcs.len());
+        for &pc in pcs {
+            if pc == 0 {
+                continue;
+            }
+            for inst in &self.instances {
+                let d = &inst.module.inner.so.desc;
+                if pc >= d.code_start && pc < d.code_end {
+                    let module_offset = pc - d.code_start;
+                    if let Some(sym) = inst.module.inner.lookup_pc(pc) {
+                        frames.push(FrameInfo::new(
+                            inst.module.inner.id,
+                            Some(sym.func_index),
+                            sym.name.clone(),
+                            module_offset,
+                            pc.saturating_sub(sym.start_addr),
+                        ));
+                    } else {
+                        frames.push(FrameInfo::new(
+                            inst.module.inner.id,
+                            None,
+                            None,
+                            module_offset,
+                            module_offset,
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+        WasmBacktrace::new(frames)
+    }
+
+    /// Walks live Wasm stack segments via `SafepointsV3` / legacy safepoints to capture a backtrace.
+    pub(crate) fn capture_live_stack_backtrace(
+        &mut self,
+        start_ret_rsp: u64,
+        stop_rsp: u64,
+        chain_ptr: u64,
+        extra_leading_pc: Option<usize>,
+    ) -> WasmBacktrace {
+        let code_ranges = self.sync_code_ranges();
+        let mut pcs: Vec<usize> = Vec::new();
+        if let Some(pc) = extra_leading_pc
+            && pc != 0
+        {
+            pcs.push(pc);
+        }
+        let walk_seg = |pcs: &mut Vec<usize>, mut cur_ret_rsp: u64, stop: u64| {
+            while cur_ret_rsp != 0
+                && cur_ret_rsp < stop
+                && pcs.len() < crate::signal::MAX_BACKTRACE_FRAMES
+            {
+                let ret_pc = unsafe { *(cur_ret_rsp as *const usize) };
+                let idx = code_ranges.partition_point(|r| r.code_end <= ret_pc);
+                let Some(range) = code_ranges.get(idx) else {
+                    break;
+                };
+                if ret_pc < range.code_start || ret_pc >= range.code_end {
+                    break;
+                }
+                if let Some(frame_off) = unsafe {
+                    crate::gc::safepoints::lookup_safepoint_frame_off_raw(
+                        range.code_start,
+                        range.code_end,
+                        range.safepoint_header,
+                        ret_pc,
+                    )
+                } {
+                    pcs.push(ret_pc);
+                    let next = cur_ret_rsp
+                        .saturating_add(8)
+                        .saturating_add(u64::from(frame_off));
+                    if next <= cur_ret_rsp {
+                        break;
+                    }
+                    cur_ret_rsp = next;
+                } else {
+                    // Non-GC module without safepoint table: record this return PC and scan upward.
+                    pcs.push(ret_pc);
+                    let scan_end = stop.min(cur_ret_rsp.saturating_add(4096));
+                    let mut probe = cur_ret_rsp.saturating_add(8);
+                    let mut next_found = 0u64;
+                    while probe < scan_end && pcs.len() < crate::signal::MAX_BACKTRACE_FRAMES {
+                        let cand = unsafe { *(probe as *const usize) };
+                        let ci = code_ranges.partition_point(|r| r.code_end <= cand);
+                        if let Some(cr) = code_ranges.get(ci)
+                            && cand >= cr.code_start
+                            && cand < cr.code_end
+                        {
+                            if unsafe {
+                                crate::gc::safepoints::lookup_safepoint_frame_off_raw(
+                                    cr.code_start,
+                                    cr.code_end,
+                                    cr.safepoint_header,
+                                    cand,
+                                )
+                            }
+                            .is_some()
+                            {
+                                next_found = probe;
+                                break;
+                            }
+                            if cr.safepoint_header.is_null()
+                                && unsafe {
+                                    crate::signal::is_call_return_pc(
+                                        cr.code_start,
+                                        cr.code_end,
+                                        cand,
+                                    )
+                                }
+                            {
+                                pcs.push(cand);
+                            }
+                        }
+                        probe += 8;
+                    }
+                    if next_found != 0 {
+                        cur_ret_rsp = next_found;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        };
+        if start_ret_rsp != 0 && stop_rsp != 0 {
+            walk_seg(&mut pcs, start_ret_rsp, stop_rsp);
+        }
+        let mut cur_chain = chain_ptr;
+        while cur_chain != 0 && pcs.len() < crate::signal::MAX_BACKTRACE_FRAMES {
+            let node = unsafe { *(cur_chain as *const crate::abi::GcStackChainNode) };
+            if node.outer_paused_ret_rsp != 0 && node.outer_stop_rsp != 0 {
+                walk_seg(&mut pcs, node.outer_paused_ret_rsp, node.outer_stop_rsp);
+            }
+            cur_chain = node.prev_chain;
+        }
+        self.resolve_backtrace_pcs(&pcs)
+    }
+
     /// Patches any pending `HostFuncEntry` whose `code_ptr` was null when created before `module` loaded.
     pub(crate) fn patch_pending_host_tramps_from(&mut self, module: &Module) {
         for hf in &mut self.host_funcs {
@@ -754,16 +972,14 @@ impl StoreInner {
     }
 }
 
-/// Computes a safe stack-overflow floor for the current thread (handles both pthreads and custom fibers).
-fn current_thread_stack_floor(max_wasm_stack: usize) -> u64 {
-    let sp_approx = (&max_wasm_stack as *const usize) as usize;
-    let max_span = max_wasm_stack.clamp(64 * 1024, 32 << 20);
+/// Returns cached `(stack_lo, stack_hi)` for the current OS pthread, if queryable.
+pub(crate) fn current_os_thread_stack_bounds() -> Option<(usize, usize)> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         thread_local! {
             static OS_STACK_BOUNDS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
         }
-        let bounds = OS_STACK_BOUNDS.with(|cell| {
+        OS_STACK_BOUNDS.with(|cell| {
             if let Some(b) = cell.get() {
                 return Some(b);
             }
@@ -794,19 +1010,33 @@ fn current_thread_stack_floor(max_wasm_stack: usize) -> u64 {
             };
             cell.set(queried);
             queried
-        });
-        if let Some((lo, hi)) = bounds
-            && sp_approx >= lo
-            && sp_approx <= hi
-        {
-            // Running on the OS thread stack: keep 128 KiB headroom above the guard page.
-            let os_floor = lo.saturating_add(128 * 1024);
-            let cfg_floor = sp_approx.saturating_sub(max_span);
-            return os_floor.max(cfg_floor) as u64;
-        }
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+/// Computes a safe stack-overflow floor for the current thread (handles both pthreads and custom fibers).
+/// Returns `(floor, active_os_bounds, floor_is_constant_os_bound)`.
+fn current_thread_stack_floor_info(
+    max_wasm_stack: usize,
+    sp_approx: usize,
+) -> (u64, Option<(usize, usize)>, bool) {
+    let max_span = max_wasm_stack.clamp(64 * 1024, 32 << 20);
+    if let Some((lo, hi)) = current_os_thread_stack_bounds()
+        && sp_approx >= lo
+        && sp_approx <= hi
+    {
+        // Running on the OS thread stack: keep 128 KiB headroom above the guard page.
+        let os_floor = lo.saturating_add(128 * 1024);
+        let cfg_floor = sp_approx.saturating_sub(max_span);
+        let is_os_bound = hi.saturating_sub(lo) <= max_span.saturating_add(128 * 1024);
+        return (os_floor.max(cfg_floor) as u64, Some((lo, hi)), is_os_bound);
     }
     // Running on a custom fiber stack (e.g. Scriptw's 64 MiB fiber): bound below current RSP.
-    sp_approx.saturating_sub(max_span) as u64
+    (sp_approx.saturating_sub(max_span) as u64, None, false)
 }
 
 // =========================================================================
@@ -829,6 +1059,15 @@ extern "C" fn store_gc_collect_cb(
         }
         Err(_) => {
             store.state.gc_alloc_limit = store.gc.nursery_limit();
+            let bt = store.capture_live_stack_backtrace(
+                gc_call_ret_rsp,
+                store.state.gc_walk_stop_rsp,
+                store.state.gc_stack_chain,
+                None,
+            );
+            if !bt.frames().is_empty() {
+                store.pending_trap_backtrace = Some(bt);
+            }
             u32::from(TRAP_ALLOC_FAILED)
         }
     }
@@ -994,6 +1233,13 @@ extern "C" fn store_host_call_cb(
                 store.state.exn_active_ptr = sig.exn_ptr;
                 u32::from(INTERNAL_EXN_SIGNAL)
             } else {
+                let err = if err.wasm_backtrace().is_none() && store.state.gc_stack_chain != 0 {
+                    let bt =
+                        store.capture_live_stack_backtrace(0, 0, store.state.gc_stack_chain, None);
+                    err.with_wasm_backtrace(bt)
+                } else {
+                    err
+                };
                 store.pending_host_error = Some(err);
                 store.state.last_trap_code = TRAP_HOST_STORED_ERROR;
                 TRAP_HOST_STORED_ERROR
@@ -1214,7 +1460,7 @@ impl<T> Store<T> {
         self.inner.instances.len()
     }
 
-    /// Returns a clone of the [`Module`](crate::module::Module) backing instance `index`, if any.
+    /// Returns a clone of the [`Module`] backing instance `index`, if any.
     pub fn instance_module(&self, index: usize) -> Option<crate::module::Module> {
         self.inner.instances.get(index).map(|i| i.module.clone())
     }

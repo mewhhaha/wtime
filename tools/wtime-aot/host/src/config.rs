@@ -143,24 +143,49 @@ impl Cache {
 #[derive(Clone, Debug, Default)]
 pub struct PoolingAllocatorMetrics {
     pub(crate) active_stores: usize,
+    pub(crate) active_instances: usize,
+    pub(crate) active_memories: usize,
+    pub(crate) active_tables: usize,
+    pub(crate) warm_memory_slots: usize,
 }
 
 impl PoolingAllocatorMetrics {
     pub fn core_instances(&self) -> isize {
+        self.active_instances as isize
+    }
+
+    pub fn stores(&self) -> isize {
         self.active_stores as isize
+    }
+
+    pub fn memories(&self) -> isize {
+        self.active_memories as isize
+    }
+
+    pub fn tables(&self) -> isize {
+        self.active_tables as isize
+    }
+
+    pub fn warm_memory_slots(&self) -> usize {
+        self.warm_memory_slots
     }
 }
 
-/// Limits concurrent Stores that have started instantiation. Each such Store holds
-/// one `total_gc_heaps` slot until drop. Memories, heaps and stacks are allocated
-/// per Store. Resident and warm-slot hints have no effect without cross-Store reuse.
-/// Cross-Store memory, table, instance and stack counts are unsupported.
+/// Cross-Store resource limits and warm virtual-memory reservation pooling configuration.
+///
+/// Pooled engines reuse scrubbed `4 GiB + 32 MiB` anonymous linear-memory reservations across
+/// Stores without `mmap`/`munmap` churn and enforce `total_gc_heaps`, `total_core_instances`,
+/// `total_memories`, and `total_tables` concurrently across all Stores sharing the `Engine`.
 #[derive(Clone, Debug)]
 pub struct PoolingAllocationConfig {
     unsupported_pool_count: Option<&'static str>,
     memory_protection_keys: Enabled,
     pub(crate) max_gc_heap_size: usize,
     pub(crate) total_gc_heaps: u32,
+    pub(crate) total_core_instances: u32,
+    pub(crate) total_memories: u32,
+    pub(crate) total_tables: u32,
+    pub(crate) max_unused_warm_slots: u32,
     pub(crate) max_memory_size: Option<usize>,
     pub(crate) max_core_instance_size: usize,
     pub(crate) memory_keep_resident: usize,
@@ -183,6 +208,10 @@ impl PoolingAllocationConfig {
             memory_protection_keys: Enabled::No,
             max_gc_heap_size: crate::gc::SEMI_SPACE_RESERVE_BYTES,
             total_gc_heaps: 1000,
+            total_core_instances: 1000,
+            total_memories: 1000,
+            total_tables: 1000,
+            max_unused_warm_slots: 100,
             max_memory_size: None,
             max_core_instance_size: 64 << 20,
             memory_keep_resident: 0,
@@ -256,8 +285,8 @@ impl PoolingAllocationConfig {
         false
     }
 
-    pub fn total_memories(&mut self, _count: u32) -> &mut Self {
-        self.unsupported_pool_count = Some("total_memories");
+    pub fn total_memories(&mut self, count: u32) -> &mut Self {
+        self.total_memories = count;
         self
     }
 
@@ -266,8 +295,8 @@ impl PoolingAllocationConfig {
         self
     }
 
-    pub fn total_core_instances(&mut self, _count: u32) -> &mut Self {
-        self.unsupported_pool_count = Some("total_core_instances");
+    pub fn total_core_instances(&mut self, count: u32) -> &mut Self {
+        self.total_core_instances = count;
         self
     }
 
@@ -292,8 +321,8 @@ impl PoolingAllocationConfig {
         self
     }
 
-    pub fn total_tables(&mut self, _count: u32) -> &mut Self {
-        self.unsupported_pool_count = Some("total_tables");
+    pub fn total_tables(&mut self, count: u32) -> &mut Self {
+        self.total_tables = count;
         self
     }
 
@@ -314,7 +343,8 @@ impl PoolingAllocationConfig {
         self
     }
 
-    pub fn max_unused_warm_slots(&mut self, _count: u32) -> &mut Self {
+    pub fn max_unused_warm_slots(&mut self, count: u32) -> &mut Self {
+        self.max_unused_warm_slots = count;
         self
     }
 
@@ -446,6 +476,7 @@ pub struct Config {
     pub(crate) module_version: ModuleVersionStrategy,
     pub(crate) parallel_compilation: bool,
     pub(crate) backtrace_details: WasmBacktraceDetails,
+    pub(crate) profiler_perf_map: bool,
     pub(crate) cache: Option<Cache>,
     pub(crate) consume_fuel: bool,
 }
@@ -489,6 +520,7 @@ impl Config {
             module_version: ModuleVersionStrategy::WasmtimeVersion,
             parallel_compilation: true,
             backtrace_details: WasmBacktraceDetails::Disable,
+            profiler_perf_map: false,
             cache: None,
             consume_fuel: false,
         }
@@ -706,6 +738,13 @@ impl Config {
         self
     }
 
+    /// When enabled on Unix hosts, appends Linux `perf` symbol map entries to
+    /// `/tmp/perf-<pid>.map` for each compiled Wasm function when a [`crate::Module`] is loaded.
+    pub fn profiler_perf_map(&mut self, enable: bool) -> &mut Self {
+        self.profiler_perf_map = enable;
+        self
+    }
+
     /// Charges one unit per guest entry or instance initialization. Use
     /// [`crate::InterruptHandle`] to preempt running native code, or `wtime-runtime`
     /// for deterministic source-level instruction fuel.
@@ -732,6 +771,88 @@ pub struct RegisteredCodeRange {
 unsafe impl Send for RegisteredCodeRange {}
 unsafe impl Sync for RegisteredCodeRange {}
 
+/// Reusable `PROT_NONE`, zero-scrubbed anonymous linear memory virtual reservation.
+pub(crate) struct PooledMemoryReservation {
+    pub(crate) base: *mut u8,
+    pub(crate) reserve_bytes: usize,
+}
+
+// SAFETY: Owns an exclusive, scrubbed `PROT_NONE` anonymous mapping with no live aliases.
+unsafe impl Send for PooledMemoryReservation {}
+
+impl Drop for PooledMemoryReservation {
+    fn drop(&mut self) {
+        if !self.base.is_null() && self.reserve_bytes > 0 {
+            unsafe {
+                let _ = libc::munmap(self.base.cast(), self.reserve_bytes);
+            }
+        }
+    }
+}
+
+/// Thread-safe cross-Store resource pool attached to a pooled `Engine`.
+pub(crate) struct EnginePool {
+    pub(crate) max_stores: usize,
+    pub(crate) max_instances: usize,
+    pub(crate) max_memories: usize,
+    pub(crate) max_tables: usize,
+    pub(crate) max_unused_warm_slots: usize,
+    pub(crate) active_stores: AtomicUsize,
+    pub(crate) active_instances: AtomicUsize,
+    pub(crate) active_memories: AtomicUsize,
+    pub(crate) active_tables: AtomicUsize,
+    pub(crate) free_memories: Mutex<Vec<PooledMemoryReservation>>,
+}
+
+impl EnginePool {
+    fn new(p: &PoolingAllocationConfig) -> Self {
+        Self {
+            max_stores: p.total_gc_heaps as usize,
+            max_instances: p.total_core_instances as usize,
+            max_memories: p.total_memories as usize,
+            max_tables: p.total_tables as usize,
+            max_unused_warm_slots: p.max_unused_warm_slots as usize,
+            active_stores: AtomicUsize::new(0),
+            active_instances: AtomicUsize::new(0),
+            active_memories: AtomicUsize::new(0),
+            active_tables: AtomicUsize::new(0),
+            free_memories: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn try_acquire(counter: &AtomicUsize, limit: usize, name: &'static str) -> Result<()> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= limit {
+                return Err(PoolConcurrencyLimitError::new(limit, name).into());
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(()),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(crate) fn pop_warm_memory(&self, reserve_bytes: usize) -> Option<PooledMemoryReservation> {
+        let mut free = self.free_memories.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = free
+            .iter()
+            .rposition(|slot| slot.reserve_bytes == reserve_bytes)?;
+        Some(free.swap_remove(pos))
+    }
+
+    pub(crate) fn push_warm_memory(&self, slot: PooledMemoryReservation) {
+        if self.max_unused_warm_slots == 0 {
+            return;
+        }
+        let mut free = self.free_memories.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < self.max_unused_warm_slots {
+            free.push(slot);
+        }
+        // Otherwise `slot` drops here and calls `munmap`.
+    }
+}
+
 pub(crate) struct EngineInner {
     pub(crate) id: u64,
     pub(crate) config: Config,
@@ -743,10 +864,8 @@ pub(crate) struct EngineInner {
     pub(crate) code_ranges: RwLock<Vec<RegisteredCodeRange>>,
     pub(crate) code_ranges_snapshot: RwLock<Arc<[RegisteredCodeRange]>>,
     pub(crate) code_ranges_version: AtomicU64,
-    /// Active concurrent Stores when using `InstanceAllocationStrategy::Pooling`.
-    pub(crate) active_stores: AtomicUsize,
-    /// Optional pool concurrency cap (`None` for OnDemand).
-    pub(crate) max_pooled_stores: Option<usize>,
+    /// Cross-Store pooling state (`None` for OnDemand).
+    pub(crate) pool: Option<Arc<EnginePool>>,
     /// Cached compiled `.so` modules keyed by blake/fnv/sha hash when needed.
     pub(crate) _extra: Mutex<HashMap<u64, ()>>,
 }
@@ -806,7 +925,7 @@ impl Engine {
         config.wasm_gc &= config.gc_support && config.wasm_function_references;
         config.wasm_relaxed_simd &= config.wasm_simd;
         config.shared_memory &= config.wasm_threads;
-        let max_pooled_stores = match &config.allocation_strategy {
+        let pool = match &config.allocation_strategy {
             InstanceAllocationStrategy::OnDemand => None,
             InstanceAllocationStrategy::Pooling(p) => {
                 if p.memory_protection_keys == Enabled::Yes {
@@ -814,7 +933,7 @@ impl Engine {
                 }
                 if let Some(setting) = p.unsupported_pool_count {
                     return Err(Error::msg(format!(
-                        "cross-Store pool count {setting} is unsupported; use total_gc_heaps to limit concurrent Stores"
+                        "cross-Store pool count {setting} is unsupported"
                     )));
                 }
                 if p.max_gc_heap_size < 64 * 1024 {
@@ -828,7 +947,7 @@ impl Engine {
                 if let Some(limit) = p.max_memory_size {
                     config.memory_reservation = config.memory_reservation.min(limit as u64);
                 }
-                Some(p.total_gc_heaps as usize)
+                Some(Arc::new(EnginePool::new(p)))
             }
         };
         let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
@@ -842,8 +961,7 @@ impl Engine {
                 code_ranges: RwLock::new(Vec::new()),
                 code_ranges_snapshot: RwLock::new(Arc::from([])),
                 code_ranges_version: AtomicU64::new(0),
-                active_stores: AtomicUsize::new(0),
-                max_pooled_stores,
+                pool,
                 _extra: Mutex::new(HashMap::new()),
             }),
         })
@@ -968,6 +1086,10 @@ impl Engine {
         #[cfg(not(target_os = "linux"))]
         std::env::consts::OS.as_bytes().hash(&mut h);
         std::env::consts::ARCH.as_bytes().hash(&mut h);
+        #[cfg(target_arch = "x86_64")]
+        if crate::module::host_has_avx512() {
+            b"x64-avx512-v1".hash(&mut h);
+        }
         wtime_aot::x64::store_rt::STORE_ABI_VERSION.hash(&mut h);
         let c = &self.inner.config;
         c.collector.map(|v| v as u8).hash(&mut h);
@@ -1017,41 +1139,72 @@ impl Engine {
     }
 
     pub fn pooling_allocator_metrics(&self) -> Option<PoolingAllocatorMetrics> {
-        self.inner
-            .max_pooled_stores
-            .map(|_| PoolingAllocatorMetrics {
-                active_stores: self.inner.active_stores.load(Ordering::Relaxed),
-            })
+        self.inner.pool.as_ref().map(|pool| {
+            let warm_memory_slots = pool
+                .free_memories
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            PoolingAllocatorMetrics {
+                active_stores: pool.active_stores.load(Ordering::Relaxed),
+                active_instances: pool.active_instances.load(Ordering::Relaxed),
+                active_memories: pool.active_memories.load(Ordering::Relaxed),
+                active_tables: pool.active_tables.load(Ordering::Relaxed),
+                warm_memory_slots,
+            }
+        })
     }
 
-    /// Acquires a pooled Store slot if pooling is configured.
+    /// Acquires a pooled Store slot (`total_gc_heaps`) if pooling is configured.
     pub(crate) fn acquire_store_slot(&self) -> Result<Option<PoolStoreGuard>> {
-        let Some(limit) = self.inner.max_pooled_stores else {
+        let Some(pool) = &self.inner.pool else {
             return Ok(None);
         };
-        let mut cur = self.inner.active_stores.load(Ordering::Acquire);
-        loop {
-            if cur >= limit {
-                return Err(PoolConcurrencyLimitError::new(limit, "stores").into());
-            }
-            match self.inner.active_stores.compare_exchange_weak(
-                cur,
-                cur + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(Some(PoolStoreGuard {
-                        engine: Arc::clone(&self.inner),
-                    }));
-                }
-                Err(actual) => cur = actual,
-            }
-        }
+        EnginePool::try_acquire(&pool.active_stores, pool.max_stores, "stores")?;
+        Ok(Some(PoolStoreGuard {
+            pool: Arc::clone(pool),
+        }))
+    }
+
+    /// Acquires a pooled core instance slot (`total_core_instances`) if pooling is configured.
+    pub(crate) fn acquire_instance_slot(&self) -> Result<Option<PoolInstanceGuard>> {
+        let Some(pool) = &self.inner.pool else {
+            return Ok(None);
+        };
+        EnginePool::try_acquire(&pool.active_instances, pool.max_instances, "core instances")?;
+        Ok(Some(PoolInstanceGuard {
+            pool: Arc::clone(pool),
+        }))
+    }
+
+    /// Acquires a pooled linear memory slot (`total_memories`) if pooling is configured.
+    pub(crate) fn acquire_memory_slot(&self) -> Result<Option<PoolMemoryPermit>> {
+        let Some(pool) = &self.inner.pool else {
+            return Ok(None);
+        };
+        EnginePool::try_acquire(&pool.active_memories, pool.max_memories, "memories")?;
+        Ok(Some(PoolMemoryPermit {
+            pool: Arc::clone(pool),
+        }))
+    }
+
+    /// Acquires a pooled table slot (`total_tables`) if pooling is configured.
+    pub(crate) fn acquire_table_slot(&self) -> Result<Option<PoolTableGuard>> {
+        let Some(pool) = &self.inner.pool else {
+            return Ok(None);
+        };
+        EnginePool::try_acquire(&pool.active_tables, pool.max_tables, "tables")?;
+        Ok(Some(PoolTableGuard {
+            pool: Arc::clone(pool),
+        }))
     }
 
     pub(crate) fn register_code_range(&self, range: RegisteredCodeRange) -> Result<usize> {
-        let slot = crate::signal::register_global_code_range(range.code_start, range.code_end)?;
+        let slot = crate::signal::register_global_code_range(
+            range.code_start,
+            range.code_end,
+            range.safepoint_header,
+        )?;
         let mut ranges = self
             .inner
             .code_ranges
@@ -1097,11 +1250,51 @@ impl Engine {
 }
 
 pub(crate) struct PoolStoreGuard {
-    engine: Arc<EngineInner>,
+    pool: Arc<EnginePool>,
 }
 
 impl Drop for PoolStoreGuard {
     fn drop(&mut self) {
-        self.engine.active_stores.fetch_sub(1, Ordering::AcqRel);
+        self.pool.active_stores.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) struct PoolInstanceGuard {
+    pool: Arc<EnginePool>,
+}
+
+impl Drop for PoolInstanceGuard {
+    fn drop(&mut self) {
+        self.pool.active_instances.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) struct PoolTableGuard {
+    pool: Arc<EnginePool>,
+}
+
+impl Drop for PoolTableGuard {
+    fn drop(&mut self) {
+        self.pool.active_tables.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) struct PoolMemoryPermit {
+    pub(crate) pool: Arc<EnginePool>,
+}
+
+impl PoolMemoryPermit {
+    pub(crate) fn pop_warm(&self, reserve_bytes: usize) -> Option<PooledMemoryReservation> {
+        self.pool.pop_warm_memory(reserve_bytes)
+    }
+
+    pub(crate) fn push_warm(&self, slot: PooledMemoryReservation) {
+        self.pool.push_warm_memory(slot);
+    }
+}
+
+impl Drop for PoolMemoryPermit {
+    fn drop(&mut self) {
+        self.pool.active_memories.fetch_sub(1, Ordering::AcqRel);
     }
 }

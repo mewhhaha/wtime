@@ -165,22 +165,37 @@ impl<'a> Collector<'a> {
         match kind {
             GC_HDR_KIND_STRUCT => {
                 let cid = (hdr as u32) >> 3;
-                let (total_bytes, gc_offs, ext_offs) = match &self.infos[cid as usize].composite {
+                match &self.infos[cid as usize].composite {
                     CanonComposite::Struct {
                         total_bytes,
+                        gc_ref_mask,
+                        ext_ref_mask,
+                        refs_inline,
                         gc_ref_offs,
                         ext_ref_offs,
                         ..
-                    } => (*total_bytes, gc_ref_offs, ext_ref_offs),
+                    } => {
+                        if *refs_inline {
+                            let mut mask = *gc_ref_mask | *ext_ref_mask;
+                            while mask != 0 {
+                                let slot = mask.trailing_zeros();
+                                mask &= mask - 1;
+                                unsafe {
+                                    self.trace_slot((obj + 8 + u64::from(slot) * 8) as *mut u64);
+                                }
+                            }
+                        } else {
+                            for &off in gc_ref_offs {
+                                unsafe { self.trace_slot((obj + u64::from(off)) as *mut u64) };
+                            }
+                            for &off in ext_ref_offs {
+                                unsafe { self.trace_slot((obj + u64::from(off)) as *mut u64) };
+                            }
+                        }
+                        u64::from(*total_bytes)
+                    }
                     _ => unreachable!(),
-                };
-                for &off in gc_offs {
-                    unsafe { self.trace_slot((obj + u64::from(off)) as *mut u64) };
                 }
-                for &off in ext_offs {
-                    unsafe { self.trace_slot((obj + u64::from(off)) as *mut u64) };
-                }
-                u64::from(total_bytes)
             }
             GC_HDR_KIND_ARRAY => {
                 let cid = (hdr as u32) >> 3;
@@ -406,9 +421,26 @@ unsafe fn trace_all_strong_roots(
 
     // (f) All traced dynamic tables (`Any` / `Extern` ref families).
     for tbl in tables {
-        if tbl.is_traced && !tbl.desc.ptr.is_null() {
-            for i in 0..tbl.desc.cur_len {
-                unsafe { col.trace_slot(tbl.desc.ptr.add(i as usize)) };
+        if tbl.is_traced
+            && tbl.desc.cur_len > 0
+            && !tbl.desc.ptr.is_null()
+            && (!is_minor || tbl.wasm_accessible || tbl.may_have_young)
+        {
+            let slice =
+                unsafe { std::slice::from_raw_parts_mut(tbl.desc.ptr, tbl.desc.cur_len as usize) };
+            if is_minor {
+                let nbase = col.from_nursery_base;
+                let nend = col.from_nursery_end;
+                for slot in slice {
+                    let v = *slot;
+                    if v >= nbase && v < nend && (v & 7) == 0 {
+                        *slot = unsafe { col.evacuate(v) };
+                    }
+                }
+            } else {
+                for slot in slice {
+                    unsafe { col.trace_slot(slot as *mut u64) };
+                }
             }
         }
     }
@@ -432,13 +464,37 @@ unsafe fn trace_all_strong_roots(
     }
 }
 
+/// Scans all objects starting in dirty Old Space card `card_idx`.
+#[inline(always)]
+unsafe fn scan_dirty_old_card(
+    col: &mut Collector<'_>,
+    old_space_start: usize,
+    old_alloc_before: u64,
+    card_idx: usize,
+) {
+    let first_off = col
+        .to_card_first_obj
+        .get(card_idx)
+        .copied()
+        .unwrap_or(u16::MAX);
+    if first_off != u16::MAX {
+        let card_start = (old_space_start + (card_idx << CARD_SHIFT)) as u64;
+        let card_end = (card_start + CARD_BYTES as u64).min(old_alloc_before);
+        let mut p = card_start + u64::from(first_off);
+        while p < card_end {
+            p += unsafe { col.scan_object_fields(p) };
+        }
+    }
+}
+
 /// Fast Young-Nursery Minor GC: evacuates only live Young Nursery objects into active Old Space,
-/// scanning only dirty 512-byte Old Space cards (zero `mprotect`/`madvise` syscalls, zero copying
-/// of Old Space objects, and NO `extern_arena` sweep).
+/// scanning only dirty 512-byte Old Space cards (zero `mprotect`/`madvise` syscalls in steady state,
+/// zero copying of Old Space objects, and NO `extern_arena` sweep).
 pub(super) unsafe fn collect_minor_gc(
     store: &mut StoreInner,
     req_usize: usize,
     gc_call_ret_rsp: u64,
+    reserved_old_cap: usize,
 ) {
     store.sync_type_descs();
     let types_snap = Arc::clone(&store.types_snapshot);
@@ -448,7 +504,7 @@ pub(super) unsafe fn collect_minor_gc(
     let old_space_start = store.gc.old_space_start(old_is_b);
     let old_base = store.gc.old_base(old_is_b);
     let old_alloc_before = store.gc.old_alloc_ptr;
-    let old_limit = old_base + store.gc.old_cap as u64;
+    let old_limit = old_base + reserved_old_cap as u64;
     let nursery_base = store.gc.nursery_base();
     let nursery_end = store.state.gc_alloc_ptr;
     let card_base = store.gc.card_table_start(old_is_b) as *mut u8;
@@ -498,49 +554,74 @@ pub(super) unsafe fn collect_minor_gc(
         );
     }
 
-    // 2. Scan dirty 512-byte Old Space cards (skipping 8 clean cards = 4 KiB per u64 check).
+    // 2. Scan dirty 512-byte Old Space cards up to `old_alloc_before`:
+    //    64-card (32 KiB) OR-reduction skips clean chunks at full SIMD/word speed, and
+    //    non-zero 8-byte words clear all 8 cards in one store and iterate only dirty lanes.
     if old_alloc_before > old_base {
-        let num_cards =
+        let old_card_dirty_limit =
             (((old_alloc_before as usize) - old_space_start) + CARD_BYTES - 1) >> CARD_SHIFT;
         let mut c = 0usize;
-        while c < num_cards {
-            if c + 8 <= num_cards {
-                let word = unsafe { (card_base.add(c) as *const u64).read_unaligned() };
-                if word == 0 {
-                    c += 8;
-                    continue;
-                }
-                let end_chunk = c + 8;
-                while c < end_chunk {
-                    if unsafe { *card_base.add(c) } != 0 {
-                        unsafe { *card_base.add(c) = 0 };
-                        let first_off = col.to_card_first_obj.get(c).copied().unwrap_or(u16::MAX);
-                        if first_off != u16::MAX {
-                            let card_start = (old_space_start + (c << CARD_SHIFT)) as u64;
-                            let card_end = (card_start + CARD_BYTES as u64).min(old_alloc_before);
-                            let mut p = card_start + u64::from(first_off);
-                            while p < card_end {
-                                p += unsafe { col.scan_object_fields(p) };
-                            }
-                        }
-                    }
-                    c += 1;
-                }
-            } else {
-                if unsafe { *card_base.add(c) } != 0 {
-                    unsafe { *card_base.add(c) = 0 };
-                    let first_off = col.to_card_first_obj.get(c).copied().unwrap_or(u16::MAX);
-                    if first_off != u16::MAX {
-                        let card_start = (old_space_start + (c << CARD_SHIFT)) as u64;
-                        let card_end = (card_start + CARD_BYTES as u64).min(old_alloc_before);
-                        let mut p = card_start + u64::from(first_off);
-                        while p < card_end {
-                            p += unsafe { col.scan_object_fields(p) };
-                        }
-                    }
-                }
-                c += 1;
+        while c + 64 <= old_card_dirty_limit {
+            let p = unsafe { card_base.add(c) as *const u64 };
+            let any = unsafe {
+                p.read_unaligned()
+                    | p.add(1).read_unaligned()
+                    | p.add(2).read_unaligned()
+                    | p.add(3).read_unaligned()
+                    | p.add(4).read_unaligned()
+                    | p.add(5).read_unaligned()
+                    | p.add(6).read_unaligned()
+                    | p.add(7).read_unaligned()
+            };
+            if any == 0 {
+                c += 64;
+                continue;
             }
+            let chunk_end = c + 64;
+            while c < chunk_end {
+                let word = unsafe { (card_base.add(c) as *const u64).read_unaligned() };
+                if word != 0 {
+                    unsafe { (card_base.add(c) as *mut u64).write_unaligned(0) };
+                    let mut w = u64::from_le(word);
+                    while w != 0 {
+                        let lane = (w.trailing_zeros() >> 3) as usize;
+                        w &= !(0xffu64 << (lane * 8));
+                        unsafe {
+                            scan_dirty_old_card(
+                                &mut col,
+                                old_space_start,
+                                old_alloc_before,
+                                c + lane,
+                            );
+                        }
+                    }
+                }
+                c += 8;
+            }
+        }
+        while c + 8 <= old_card_dirty_limit {
+            let word = unsafe { (card_base.add(c) as *const u64).read_unaligned() };
+            if word != 0 {
+                unsafe { (card_base.add(c) as *mut u64).write_unaligned(0) };
+                let mut w = u64::from_le(word);
+                while w != 0 {
+                    let lane = (w.trailing_zeros() >> 3) as usize;
+                    w &= !(0xffu64 << (lane * 8));
+                    unsafe {
+                        scan_dirty_old_card(&mut col, old_space_start, old_alloc_before, c + lane);
+                    }
+                }
+            }
+            c += 8;
+        }
+        while c < old_card_dirty_limit {
+            if unsafe { *card_base.add(c) } != 0 {
+                unsafe { *card_base.add(c) = 0 };
+                unsafe {
+                    scan_dirty_old_card(&mut col, old_space_start, old_alloc_before, c);
+                }
+            }
+            c += 1;
         }
     }
 
@@ -713,16 +794,30 @@ pub(super) unsafe fn collect_minor_gc(
     for inst in &mut store.instances {
         inst.const_roots_may_have_young = false;
     }
+    for tbl in &mut store.tables {
+        tbl.may_have_young = false;
+    }
     store.gc.host_roots_may_have_young = false;
     store.gc.weak_refs_may_have_young = false;
     store.gc.ephemerons_may_have_young = false;
     store.gc.exn_objects_may_have_young = false;
 
-    // 6. Reset Young Nursery bump pointer, adapt nursery cap for large low-survival heaps,
-    //    and update dirty watermark (zero syscalls in steady state).
+    // 6. Reset Young Nursery bump pointer, update EMA survival ratio, adapt nursery cap for
+    //    large low-survival heaps, and update dirty watermark (zero syscalls in steady state).
     let nursery_used = nursery_end.saturating_sub(nursery_base) as usize;
     let promoted_bytes = final_old_alloc.saturating_sub(old_alloc_before) as usize;
     let old_used_after = final_old_alloc.saturating_sub(old_base) as usize;
+    if old_used_after > store.gc.old_cap {
+        let bumped = ((old_used_after + 4095) & !4095).min(store.gc.heap_cap);
+        store.gc.old_cap = bumped.max(store.gc.old_cap);
+        store.gc.minor_headroom_bumps = store.gc.minor_headroom_bumps.saturating_add(1);
+    }
+    let cycle_permille = if nursery_used > 0 {
+        ((promoted_bytes as u128 * 1000) / nursery_used as u128).min(1000) as u32
+    } else {
+        0
+    };
+    store.gc.nursery_survival_ema = (store.gc.nursery_survival_ema * 3 + cycle_permille) / 4;
     let nursery_used_pages =
         page_extent(nursery_end.saturating_sub(store.gc.nursery_start() as u64) as usize)
             .min(store.gc.nursery_commit);
@@ -747,7 +842,7 @@ pub(super) unsafe fn collect_minor_gc(
         ((req_usize.max(store.gc.nursery_init_cap) + 4095) & !4095).min(store.gc.nursery_cap);
     if adaptive_max > store.gc.nursery_cap
         && nursery_used >= store.gc.nursery_cap / 2
-        && promoted_bytes.saturating_mul(4) <= nursery_used
+        && store.gc.nursery_survival_ema <= 200
     {
         let grown = (store.gc.nursery_cap.saturating_mul(2)).min(adaptive_max) & !4095;
         if grown > store.gc.nursery_cap
@@ -759,7 +854,7 @@ pub(super) unsafe fn collect_minor_gc(
         }
     } else if store.gc.nursery_cap > min_needed_cap
         && (store.gc.nursery_cap > adaptive_max
-            || promoted_bytes.saturating_mul(2) > nursery_used
+            || store.gc.nursery_survival_ema >= 450
             || old_used_after.saturating_add(store.gc.nursery_cap) > store.gc.old_cap)
     {
         store.gc.shrink_nursery(min_needed_cap);
@@ -1012,6 +1107,10 @@ pub(super) unsafe fn collect_major_gc(
     for inst in &mut store.instances {
         inst.const_roots_may_have_young = false;
     }
+    for tbl in &mut store.tables {
+        tbl.may_have_young = false;
+    }
+    store.gc.minor_headroom_bumps = 0;
     store.gc.host_roots_may_have_young = false;
     store.gc.weak_refs_may_have_young = false;
     store.gc.ephemerons_may_have_young = false;
@@ -1133,4 +1232,221 @@ pub(super) unsafe fn collect_major_gc(
     store.state.gc_alloc_limit = store.gc.nursery_limit();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod gc_nextgen_tests {
+    use crate::{
+        ArrayRef, ArrayRefPre, ArrayType, Collector, Config, Engine, ExternRef, FieldType,
+        Mutability, RefType, RootScope, StorageType, Store, StructRef, StructRefPre, StructType,
+        Table, TableType, Val, ValType,
+    };
+
+    #[test]
+    fn inline_and_overflow_struct_bitmasks_and_multi_chunk_cards_preserve_refs() {
+        let mut cfg = Config::new();
+        cfg.collector(Collector::Copying)
+            .wasm_gc(true)
+            .gc_heap_initial_size(256 * 1024);
+        let engine = Engine::new(&cfg).unwrap();
+        let mut store = Store::new(&engine, ());
+
+        // 1. Inline-bitmask struct (<= 64 8-byte slots): i32, anyref, f64, externref.
+        let small_ty = StructType::new(
+            &engine,
+            [
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::I32)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::F64)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::EXTERNREF)),
+            ],
+        )
+        .unwrap();
+        // Verify bitmasks directly on CanonTypeInfo.
+        {
+            let reg = engine.inner.types.read().unwrap();
+            let info = reg.info(small_ty.canon_id).unwrap();
+            let crate::types::CanonComposite::Struct {
+                gc_ref_mask,
+                ext_ref_mask,
+                refs_inline,
+                ..
+            } = &info.composite
+            else {
+                panic!("expected struct");
+            };
+            assert!(*refs_inline);
+            assert_eq!(gc_ref_mask.count_ones(), 1);
+            assert_eq!(ext_ref_mask.count_ones(), 1);
+            assert_eq!(*gc_ref_mask & *ext_ref_mask, 0);
+        }
+
+        // 2. Overflow struct (> 64 8-byte slots): 70 i64 fields + mutable anyref + mutable externref.
+        let mut wide_fields =
+            vec![FieldType::new(Mutability::Const, StorageType::ValType(ValType::I64)); 70];
+        wide_fields.push(FieldType::new(
+            Mutability::Var,
+            StorageType::ValType(ValType::ANYREF),
+        ));
+        wide_fields.push(FieldType::new(
+            Mutability::Var,
+            StorageType::ValType(ValType::EXTERNREF),
+        ));
+        let wide_ty = StructType::new(&engine, wide_fields).unwrap();
+        {
+            let reg = engine.inner.types.read().unwrap();
+            let info = reg.info(wide_ty.canon_id).unwrap();
+            let crate::types::CanonComposite::Struct { refs_inline, .. } = &info.composite else {
+                panic!("expected struct");
+            };
+            assert!(
+                !*refs_inline,
+                "70+ slot struct must fall back to overflow offsets"
+            );
+        }
+
+        let small_pre = StructRefPre::new(&store, small_ty);
+        let wide_pre = StructRefPre::new(&store, wide_ty);
+        let arr_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I8));
+        let arr_pre = ArrayRefPre::new(&store, arr_ty);
+
+        // Allocate many Old Space objects spanning > 70 cards (> 35 KiB) to exercise
+        // 64-card chunk skipping, 8-card word lane extraction, and tail cards.
+        let mut holders = Vec::new();
+        for i in 0..80 {
+            let s = StructRef::new(
+                &mut store,
+                &small_pre,
+                &[
+                    Val::I32(i),
+                    Val::AnyRef(None),
+                    Val::F64(0),
+                    Val::ExternRef(None),
+                ],
+            )
+            .unwrap();
+            let pad = ArrayRef::new(&mut store, &arr_pre, &Val::I32(i), 512).unwrap();
+            s.set_field(&mut store, 1, pad.to_anyref().into()).unwrap();
+            holders.push(s.to_owned_rooted(&mut store).unwrap());
+        }
+        let mut wide_init = vec![Val::I64(99); 70];
+        wide_init.push(Val::AnyRef(None));
+        wide_init.push(Val::ExternRef(None));
+        let wide = StructRef::new(&mut store, &wide_pre, &wide_init)
+            .unwrap()
+            .to_owned_rooted(&mut store)
+            .unwrap();
+        let table = Table::new(
+            &mut store,
+            TableType::new(RefType::ANYREF, 2, Some(8)),
+            Val::AnyRef(None),
+        )
+        .unwrap();
+
+        // Promote everything to Old Space.
+        store.gc(None).unwrap();
+        assert!(!store.inner.tables[0].may_have_young);
+
+        // Now write Young objects into card 0, a high card (> 64), the wide overflow struct,
+        // and the host-only traced table, then force Minor GCs via nursery allocation churn.
+        {
+            let mut scope = RootScope::new(&mut store);
+            let y0 = ArrayRef::new(&mut scope, &arr_pre, &Val::I32(41), 128).unwrap();
+            let y_hi = ArrayRef::new(&mut scope, &arr_pre, &Val::I32(42), 128).unwrap();
+            let y_wide = ArrayRef::new(&mut scope, &arr_pre, &Val::I32(43), 128).unwrap();
+            let y_tbl = ArrayRef::new(&mut scope, &arr_pre, &Val::I32(44), 128).unwrap();
+            let ext_small = ExternRef::new(&mut scope, 777u32).unwrap();
+            let ext_wide = ExternRef::new(&mut scope, 888u32).unwrap();
+
+            let h0 = holders[0].to_rooted(&mut scope);
+            h0.set_field(&mut scope, 1, y0.to_anyref().into()).unwrap();
+            h0.set_field(&mut scope, 3, ext_small.into()).unwrap();
+
+            let h_hi = holders[75].to_rooted(&mut scope);
+            h_hi.set_field(&mut scope, 1, y_hi.to_anyref().into())
+                .unwrap();
+
+            let w = wide.to_rooted(&mut scope);
+            w.set_field(&mut scope, 70, y_wide.to_anyref().into())
+                .unwrap();
+            w.set_field(&mut scope, 71, ext_wide.into()).unwrap();
+
+            table.set(&mut scope, 1, y_tbl.to_anyref().into()).unwrap();
+        }
+        assert!(store.inner.tables[0].may_have_young);
+
+        let minor_before = store.gc_minor_count();
+        for _ in 0..20 {
+            let mut scope = RootScope::new(&mut store);
+            let _ = ArrayRef::new(&mut scope, &arr_pre, &Val::I32(1), 16 * 1024).unwrap();
+        }
+        assert!(store.gc_minor_count() > minor_before);
+        assert!(!store.inner.tables[0].may_have_young);
+
+        // Verify all references survived Minor GC AND subsequent Major GC intact.
+        store.gc(None).unwrap();
+        let mut scope = RootScope::new(&mut store);
+        let a0 = holders[0]
+            .to_rooted(&mut scope)
+            .field(&mut scope, 1)
+            .unwrap()
+            .unwrap_anyref()
+            .unwrap()
+            .as_array(&scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a0.get(&mut scope, 127).unwrap().i32(), Some(41));
+        let e0 = holders[0]
+            .to_rooted(&mut scope)
+            .field(&mut scope, 3)
+            .unwrap()
+            .unwrap_externref()
+            .unwrap();
+        assert_eq!(
+            e0.data(&scope).unwrap().unwrap().downcast_ref::<u32>(),
+            Some(&777)
+        );
+
+        let a_hi = holders[75]
+            .to_rooted(&mut scope)
+            .field(&mut scope, 1)
+            .unwrap()
+            .unwrap_anyref()
+            .unwrap()
+            .as_array(&scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_hi.get(&mut scope, 127).unwrap().i32(), Some(42));
+
+        let a_wide = wide
+            .to_rooted(&mut scope)
+            .field(&mut scope, 70)
+            .unwrap()
+            .unwrap_anyref()
+            .unwrap()
+            .as_array(&scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_wide.get(&mut scope, 127).unwrap().i32(), Some(43));
+        let e_wide = wide
+            .to_rooted(&mut scope)
+            .field(&mut scope, 71)
+            .unwrap()
+            .unwrap_externref()
+            .unwrap();
+        assert_eq!(
+            e_wide.data(&scope).unwrap().unwrap().downcast_ref::<u32>(),
+            Some(&888)
+        );
+
+        let a_tbl = table
+            .get(&mut scope, 1)
+            .unwrap()
+            .unwrap_anyref()
+            .unwrap()
+            .as_array(&scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(a_tbl.get(&mut scope, 127).unwrap().i32(), Some(44));
+    }
 }

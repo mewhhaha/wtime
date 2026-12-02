@@ -369,6 +369,32 @@ fn snapshot_rejects_an_incompatible_destination_before_expiring_roots() {
     .unwrap();
     assert!(destination.restore_snapshot(&snap).is_err());
     assert_eq!(live.as_i31(&destination).unwrap().unwrap().get_i32(), 29);
+
+    // Same check for trusted in-memory snapshots (`from_wire == false`): mismatched global,
+    // mismatched table element type, or destination table limits must fail before expiring roots.
+    let in_mem_snap = source.capture_snapshot::<Rooted<EqRef>>(&[]).unwrap();
+    assert!(destination.restore_snapshot(&in_mem_snap).is_err());
+    assert_eq!(live.as_i31(&destination).unwrap().unwrap().get_i32(), 29);
+
+    let mut tbl_src = Store::new(&engine, ());
+    Table::new(
+        &mut tbl_src,
+        TableType::new(RefType::EQREF, 2, Some(4)),
+        Val::AnyRef(None),
+    )
+    .unwrap();
+    let tbl_snap = tbl_src.capture_snapshot::<Rooted<EqRef>>(&[]).unwrap();
+    let mut tbl_dst = Store::new(&engine, StoreLimitsBuilder::new().table_elements(1).build());
+    tbl_dst.limiter(|l| l);
+    let dst_live = AnyRef::from_i31(&mut tbl_dst, I31::new_i32(31).unwrap());
+    Table::new(
+        &mut tbl_dst,
+        TableType::new(RefType::EQREF, 1, Some(4)),
+        Val::AnyRef(None),
+    )
+    .unwrap();
+    assert!(tbl_dst.restore_snapshot(&tbl_snap).is_err());
+    assert_eq!(dst_live.as_i31(&tbl_dst).unwrap().unwrap().get_i32(), 31);
 }
 
 #[test]

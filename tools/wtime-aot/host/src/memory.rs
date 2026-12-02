@@ -6,7 +6,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::abi::StoreMemDesc;
-use crate::config::Engine;
+use crate::config::{Engine, PoolMemoryPermit, PooledMemoryReservation};
 use crate::error::{Error, Result};
 use crate::signal::InterruptHandle;
 use crate::types::MemoryType;
@@ -171,6 +171,7 @@ pub(crate) struct PrivateMemoryData {
     aliasable: bool,
     account: MemoryAccount,
     view_generation: Option<Arc<AtomicBool>>,
+    pool_permit: Option<PoolMemoryPermit>,
 }
 
 impl PrivateMemoryData {
@@ -180,6 +181,7 @@ impl PrivateMemoryData {
         interrupt: InterruptHandle,
         aliasable: bool,
         budget: Option<&LinearMemoryBudget>,
+        pool_permit: Option<PoolMemoryPermit>,
     ) -> Result<Self> {
         if ty.is_shared() {
             return Err(Error::msg(
@@ -211,29 +213,43 @@ impl PrivateMemoryData {
             .saturating_add(32 << 20);
         let reserve_bytes = needed_reserve.max(PRIVATE_RESERVE_BYTES);
 
-        // SAFETY: Reserve `PROT_NONE` anonymous private address space (zero physical RAM committed).
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                reserve_bytes,
-                libc::PROT_NONE,
-                libc::MAP_ANONYMOUS
-                    | if aliasable {
-                        ALIAS_MAPPING_FLAGS
-                    } else {
-                        libc::MAP_PRIVATE
-                    },
-                -1,
-                0,
-            )
+        // Reuse a scrubbed `PROT_NONE` warm reservation from the Engine pool when eligible
+        // (never recycle `MAP_SHARED` aliasable mappings, which may have external view aliases).
+        let (base, reused_from_pool): (*mut libc::c_void, bool) = if !aliasable
+            && reserve_bytes == PRIVATE_RESERVE_BYTES
+            && let Some(ref permit) = pool_permit
+            && let Some(mut slot) = permit.pop_warm(reserve_bytes)
+        {
+            let ptr = slot.base.cast::<libc::c_void>();
+            slot.base = std::ptr::null_mut();
+            slot.reserve_bytes = 0;
+            (ptr, true)
+        } else {
+            // SAFETY: Reserve `PROT_NONE` anonymous private address space (zero physical RAM committed).
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    reserve_bytes,
+                    libc::PROT_NONE,
+                    libc::MAP_ANONYMOUS
+                        | if aliasable {
+                            ALIAS_MAPPING_FLAGS
+                        } else {
+                            libc::MAP_PRIVATE
+                        },
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(Error::msg(
+                    "failed to reserve virtual address space for linear memory",
+                ));
+            }
+            (ptr, false)
         };
-        if base == libc::MAP_FAILED {
-            return Err(Error::msg(
-                "failed to reserve virtual address space for linear memory",
-            ));
-        }
         #[cfg(target_os = "linux")]
-        if init_bytes <= 1024 * 1024 {
+        if !reused_from_pool && init_bytes <= 1024 * 1024 {
             // Keep the first 1 MiB on 4 KiB base pages so small/sparse linear memories
             // avoid 2 MiB THP inflation while larger grown regions still benefit from THP.
             let nohp_len = (1024 * 1024).min(reserve_bytes);
@@ -241,6 +257,8 @@ impl PrivateMemoryData {
                 let _ = libc::madvise(base, nohp_len, libc::MADV_NOHUGEPAGE);
             }
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = reused_from_pool;
         if init_bytes > 0 {
             let rc = unsafe {
                 libc::mprotect(
@@ -275,6 +293,7 @@ impl PrivateMemoryData {
             #[cfg(target_os = "linux")]
             aliasable,
             view_generation: None,
+            pool_permit,
         })
     }
 
@@ -403,10 +422,50 @@ impl PrivateMemoryData {
 impl Drop for PrivateMemoryData {
     fn drop(&mut self) {
         if !self.desc.base.is_null() {
-            self.interrupt.remove_region(self.desc.base as usize);
+            let base = self.desc.base;
+            self.desc.base = std::ptr::null_mut();
+            self.interrupt.remove_region(base as usize);
+            #[cfg(target_os = "linux")]
+            let is_aliasable = self.aliasable;
+            #[cfg(not(target_os = "linux"))]
+            let is_aliasable = false;
+            // Scrub committed pages and return the `4 GiB + 32 MiB` reservation to the Engine
+            // pool BEFORE `self.pool_permit` drops and releases the active-memory slot count.
+            if !is_aliasable
+                && self.reserve_bytes == PRIVATE_RESERVE_BYTES
+                && let Some(ref permit) = self.pool_permit
+            {
+                let mut clean_ok = true;
+                if self.committed_bytes > 0 {
+                    // Ensure pages are RW in case an interrupt left them PROT_NONE, then
+                    // zero/discard them and restore strict PROT_NONE guard semantics.
+                    let rw_ok = unsafe {
+                        libc::mprotect(
+                            base.cast(),
+                            self.committed_bytes,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                        )
+                    } == 0;
+                    if rw_ok {
+                        unsafe { reset_private_pages(base.cast(), self.committed_bytes) };
+                        clean_ok = unsafe {
+                            libc::mprotect(base.cast(), self.committed_bytes, libc::PROT_NONE)
+                        } == 0;
+                    } else {
+                        clean_ok = false;
+                    }
+                }
+                if clean_ok {
+                    permit.push_warm(PooledMemoryReservation {
+                        base,
+                        reserve_bytes: self.reserve_bytes,
+                    });
+                    return;
+                }
+            }
             // SAFETY: Matches `mmap` in `PrivateMemoryData::new`.
             unsafe {
-                let _ = libc::munmap(self.desc.base.cast(), self.reserve_bytes);
+                let _ = libc::munmap(base.cast(), self.reserve_bytes);
             }
         }
     }
@@ -462,6 +521,7 @@ pub(crate) struct SharedMemoryInner {
     grow_mu: Mutex<()>,
     generation: AtomicU64,
     wait_queues: Mutex<HashMap<usize, VecDeque<QueuedWaiter>>>,
+    _pool_permit: Option<PoolMemoryPermit>,
 }
 
 // SAFETY: Shared memory backing is a fixed-base `mmap` with atomic `len_bytes`, mutex-serialized
@@ -480,7 +540,11 @@ impl Drop for SharedMemoryInner {
 }
 
 impl SharedMemoryInner {
-    pub(crate) fn new(ty: MemoryType, budget: Option<&LinearMemoryBudget>) -> Result<Arc<Self>> {
+    pub(crate) fn new(
+        ty: MemoryType,
+        budget: Option<&LinearMemoryBudget>,
+        pool_permit: Option<PoolMemoryPermit>,
+    ) -> Result<Arc<Self>> {
         if !ty.is_shared() {
             return Err(Error::msg("SharedMemory::new requires a shared MemoryType"));
         }
@@ -559,6 +623,7 @@ impl SharedMemoryInner {
             grow_mu: Mutex::new(()),
             generation: AtomicU64::new(0),
             wait_queues: Mutex::new(HashMap::new()),
+            _pool_permit: pool_permit,
         }))
     }
 
@@ -984,8 +1049,9 @@ impl SharedMemory {
         if let crate::InstanceAllocationStrategy::Pooling(pool) = &config.allocation_strategy {
             pool.check_memory_max(ty.maximum())?;
         }
+        let pool_permit = engine.acquire_memory_slot()?;
         Ok(Self {
-            inner: SharedMemoryInner::new(ty, None)?,
+            inner: SharedMemoryInner::new(ty, None, pool_permit)?,
         })
     }
 
