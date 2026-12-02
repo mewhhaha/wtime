@@ -2,6 +2,67 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.1.20] - 2026-12-02
+
+Full four-backend Blot ABI 8 host-view parity (`c`, `rust`, `x64`, `aarch64`),
+AArch64 `StoreCdylib` feature parity (callee-saved `[X19..X23]` GC root
+tracking, checked `NativeOutlinePlan` outlining, startup splitting, spill-slot
+coloring, and `StoreContextRestore`), macOS / Apple Silicon `wtime-aot-host`
+support with a shared `MAP_JIT` hardened-runtime arena, real `OptLevel::SpeedAndSize`
+(`--opt-size`) code-size optimization, x64 Stage 2 CFG/dominator caching, and
+major codebase modularization across `wtime-aot`, `wtime-aot-host`, and
+`wtime-runtime`. Core crates (`wtime-types`, `wtime-decode`, `wtime-validate`,
+`wtime-runtime`) and `wtime-cli` remain `#![forbid(unsafe_code)]` with zero
+external production dependencies.
+
+### Ahead-of-time compiler (`tools/wtime-aot`)
+- **Blot ABI 8 host-memory views (`c`, `rust`, `x64`, `aarch64`)**:
+  - Added checked exclusive `squid:host_rw` / `squid:host_rw_*` views across
+    C, x64, AArch64, and Rust backends (alongside `squid:host_ro` parity in
+    the Rust backend), with `blot_aot_bind_rw_memory` / `blot_aot_unbind_rw_memory`,
+    bidirectional overlap checks, pure-worker dispatch blocking while RW views
+    are bound, checked scalar/SIMD loads & stores, `memory.fill`, and all six
+    legal `memory.copy` directions.
+  - Optimized `host_ro` extra-memory loads and short-circuit mismatch blocks on
+    x64 and AArch64, and added affine host-read loop versioning and packed
+    integer SIMD ops in C.
+- **AArch64 `StoreCdylib` parity**:
+  - Enabled `[X19..X23]` callee-saved GC root allocation and safepoint root
+    encoding (`caller_ret_rsp - 16 - 8*pos`), matching `wtime-aot-host`'s stack
+    walker.
+  - Implemented checked `NativeOutlinePlan` instruction outlining (with exact
+    digest, `LR`-safety, and group-identity verification), `NativeStartupPlan`
+    hot/cold splitting, `StoreContextRestore`, spill-slot coloring, linear
+    `active_len` FP interval scoring, and cold/non-loop GC bump allocator
+    outlining.
+- **x64 code-size & compile-time optimizations**:
+  - Added real `optimize_for_size` (`--opt-size` / `OptLevel::SpeedAndSize`)
+    for x64 and AArch64 (−37.7% to −39.4% `.text` and ~45% faster cold compile
+    on multi-function GC fixtures).
+  - Added spill-slot coloring, cold/non-loop Store GC bump outlining,
+    `cmp [spill], imm` folding, linear `active_len` FP/XMM scoring, `Op::Trap`
+    deduplication, and a shared Stage 2 CFG/dominator/loop cache cutting
+    redundant Stage 2 CFG rebuilds and whole-graph loop discoveries with
+    byte-identical ELF parity across all 166 tracked Wasm fixtures.
+- **Modularization**:
+  - Split `cgen.rs`, `codegen.rs`, `x64/opt.rs`, `x64/lower.rs`, `x64/ir.rs`,
+    `x64/asm.rs`, `x64/mod.rs`, `x64/tests_unit.rs`, `x64/tests_oracle.rs`,
+    `aarch64/lower.rs`, and `aarch64/tests_aarch64.rs` into cohesive submodules.
+
+### Embedded native host (`tools/wtime-aot/host`)
+- Added native macOS (`aarch64-apple-darwin` & `x86_64-apple-darwin`) support
+  using the self-contained ELF `PT_LOAD` loader, a single process-wide shared
+  `MAP_JIT` slab/free-list arena for Apple Silicon hardened runtime, Darwin
+  signal/ucontext trap handling, OS-bound serialization versioning, and
+  macOS-safe page reclamation, with a dedicated `macos-15` CI lane.
+- Enabled AArch64 `[X19..X23]` callee-saved GC root stack walking, wired
+  `OptLevel::SpeedAndSize` and AArch64 `StoreContextRestore` + `NativeOutlinePlan`,
+  and modularized `host/src/gc.rs` into `host/src/gc/`.
+
+### Core runtime (`crates/wtime-runtime`)
+- Modularized the experimental `register-executor` fast-tier implementation
+  (`execution/register/fast.rs` → `execution/register/fast/`).
+
 ## [0.1.19] - 2026-12-01
 
 Edge-function (`StoreCdylib` / WasmGC) compiler and `wtime-aot-host` runtime
