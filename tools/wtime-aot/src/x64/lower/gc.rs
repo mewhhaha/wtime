@@ -342,7 +342,9 @@ impl<'a> Lower<'a> {
             _ => size_bytes,
         };
         self.clear_known_young();
-        if self.outline_fixed_alloc && action == GcAllocBatchAction::Normal {
+        if self.outline_store_alloc
+            || (self.outline_fixed_alloc && action == GcAllocBatchAction::Normal)
+        {
             let plan = self
                 .alloc
                 .safepoint_for(self.cur_bb, self.cur_inst)
@@ -351,7 +353,7 @@ impl<'a> Lower<'a> {
                 .bump_helpers
                 .entry(store_gc_key(plan))
                 .or_insert_with(|| self.asm.new_label());
-            self.asm.mov_ri32(SCRATCH_GP2, size_bytes);
+            self.asm.mov_ri32(SCRATCH_GP2, reserve_bytes);
             self.asm.call_label(label);
             return Ok(());
         }
@@ -430,7 +432,7 @@ impl<'a> Lower<'a> {
     /// in reserved Xmm14 after collection. This keeps it out of the GP argument
     /// shuffle (including cycles) and leaves all allocatable registers intact.
     fn emit_gc_alloc_array_dyn(&mut self, len_val: Val, elem_sz: u32) -> Result<(), String> {
-        if self.outline_fixed_alloc
+        if (self.outline_fixed_alloc || self.outline_store_alloc)
             && let Some(size) = constant_array_bytes(self.loc(len_val), elem_sz)
         {
             // The outlined bump helper also leaves the object pointer in Xmm14,
@@ -462,6 +464,18 @@ impl<'a> Lower<'a> {
         self.asm.add_ri(true, SCRATCH_GP2, 15);
         self.asm.and_ri(true, SCRATCH_GP2, -8);
 
+        if self.outline_store_alloc {
+            let plan = self
+                .alloc
+                .safepoint_for(self.cur_bb, self.cur_inst)
+                .ok_or("x64: missing safepoint for outlined dynamic allocation")?;
+            let label = *self
+                .bump_helpers
+                .entry(store_gc_key(plan))
+                .or_insert_with(|| self.asm.new_label());
+            self.asm.call_label(label);
+            return Ok(());
+        }
         if self.layout.is_store {
             self.asm
                 .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
@@ -2331,6 +2345,21 @@ pub(super) fn non_loop_alloc_blocks(
     if counts.iter().sum::<usize>() < MIN_NON_LOOP_FIXED_SITES {
         return Vec::new();
     }
+    let non_loop = non_loop_blocks(ir);
+    if counts
+        .iter()
+        .zip(&non_loop)
+        .filter(|(_, outside)| **outside)
+        .map(|(n, _)| n)
+        .sum::<usize>()
+        < MIN_NON_LOOP_FIXED_SITES
+    {
+        return Vec::new();
+    }
+    non_loop
+}
+
+pub(super) fn non_loop_blocks(ir: &IrFunc) -> Vec<bool> {
     let edges: Vec<_> = ir
         .blocks
         .iter()
@@ -2344,16 +2373,6 @@ pub(super) fn non_loop_alloc_blocks(
     let Some((cyclic, _)) = crate::x64::opt::try_call_graph_sccs_from_edges(&edges) else {
         return Vec::new();
     };
-    if counts
-        .iter()
-        .zip(&cyclic)
-        .filter(|(_, c)| !**c)
-        .map(|(n, _)| n)
-        .sum::<usize>()
-        < MIN_NON_LOOP_FIXED_SITES
-    {
-        return Vec::new();
-    }
     cyclic.into_iter().map(|c| !c).collect()
 }
 

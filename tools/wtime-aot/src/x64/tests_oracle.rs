@@ -1,6 +1,5 @@
-//! Stage 1 Differential Oracle (`wtime-runtime` vs `--backend x64`) across all 4 matrix cells:
-//! `(opt=false, v2)`, `(opt=false, v3)`, `(opt=true, v2)`, `(opt=true, v3)`,
-//! running `verify_ir` + `verify_alloc` on every single function.
+//! Differential oracle comparing the interpreter and verified native x64 code
+//! in unoptimized, Speed, and SpeedAndSize modes on baseline and host SIMD ISAs.
 #![cfg_attr(
     not(all(target_os = "linux", target_arch = "x86_64")),
     allow(dead_code, unused_imports)
@@ -44,14 +43,14 @@ pub(super) fn get_oracle_driver() -> Option<&'static Path> {
             let bin = root.0.join("oracle_driver");
             crate::build::assert_inside_test_root(&root.0, &c_path);
             crate::build::assert_inside_test_root(&root.0, &bin);
-            fs::write(&c_path, ORACLE_DRIVER_C).ok()?;
+            fs::write(&c_path, ORACLE_DRIVER_C).expect("write native oracle driver");
             let st = Command::new(&cc.cc_path)
                 .args(["-O1", "-o"])
                 .arg(&bin)
                 .arg(&c_path)
                 .args(["-ldl", "-lm"])
                 .status()
-                .ok()?;
+                .expect("start C compiler for native oracle driver");
             if !st.success() {
                 if require {
                     panic!("WTIME_AOT_REQUIRE_NATIVE_TESTS=1 is set, but oracle driver compilation failed ({st})");
@@ -81,6 +80,8 @@ typedef int32_t (*fn_call_export)(void *, const uint8_t *, size_t, uint64_t, uin
 typedef void (*fn_mem_data)(void *, uint8_t **, size_t *);
 typedef int32_t (*fn_get_global)(void *, const uint8_t *, size_t, uint64_t *, uint8_t *);
 typedef int32_t (*fn_set_global)(void *, const uint8_t *, size_t, uint64_t);
+typedef int32_t (*fn_bind_ro)(void *, uint32_t, const uint8_t *, size_t);
+typedef int32_t (*fn_bind_rw)(void *, uint32_t, uint8_t *, size_t);
 
 typedef struct {
     uint32_t idx;
@@ -112,12 +113,78 @@ static int32_t oracle_host_cb(void *u, void *ac, uint32_t idx, uint64_t tok, uin
     return 0;
 }
 
+// A minimal Store embedder exercises the generated Store entry, bump probe and
+// collector callback ABI. The callback commits more space in a fixed arena.
+typedef struct {
+    uint32_t version, flags;
+    size_t ctx_size;
+    const uint8_t *guest_start, *guest_end, *safepoints, *rodata, *metadata;
+    size_t metadata_size;
+    const void *init;
+    const int32_t *defs, *host_tramps, *export_tramps;
+} StoreDesc;
+typedef uint32_t (*store_invoke)(void *, const void *, const uint64_t *, uint64_t *);
+static _Alignas(16) uint8_t store_state[224], nursery[65536], memory[65536];
+static unsigned collect_count;
+static void put_word(void *base, size_t offset, uintptr_t word) {
+    memcpy((uint8_t *)base + offset, &word, sizeof(word));
+}
+static uint32_t grow_nursery(void *store, uint64_t size, const void *safepoint) {
+    uintptr_t cursor;
+    memcpy(&cursor, store, sizeof(cursor));
+    uintptr_t end = (uintptr_t)nursery + sizeof(nursery);
+    if (!safepoint || cursor > end || size > end - cursor) return 12;
+    uintptr_t limit = (cursor + size + 511) & ~(uintptr_t)511;
+    put_word(store, 8, limit < end ? limit : end);
+    collect_count++;
+    return 0;
+}
+static int run_store(void *dl) {
+    typedef void (*get_desc)(StoreDesc *);
+    get_desc get = (get_desc)dlsym(dl, "wt_store_get_desc");
+    if (!get) return 10;
+    StoreDesc desc = {0};
+    get(&desc);
+    if (!desc.safepoints || !desc.defs || !desc.export_tramps || desc.ctx_size < 256) return 11;
+    void *ctx = calloc(1, desc.ctx_size);
+    if (!ctx) return 12;
+    uint64_t mem_desc[] = {(uintptr_t)memory, sizeof(memory), 1, 0};
+    uint64_t mem_desc_ptr = (uintptr_t)mem_desc;
+    uint32_t type_headers[16] = {0};
+    uint32_t interrupt = 0;
+    put_word(ctx, 0, (uintptr_t)memory);
+    put_word(ctx, 24, (uintptr_t)mem_desc);
+    put_word(ctx, 144, (uintptr_t)store_state);
+    put_word(ctx, 152, (uintptr_t)type_headers);
+    put_word(ctx, 168, (uintptr_t)&mem_desc_ptr);
+    put_word(ctx, 216, (uintptr_t)&interrupt);
+    put_word(store_state, 0, (uintptr_t)nursery);
+    put_word(store_state, 8, (uintptr_t)nursery); // Force the first GC slow path.
+    put_word(store_state, 136, (uintptr_t)grow_nursery);
+
+    printf("TEXT %zu\n", (size_t)(desc.guest_end - desc.guest_start));
+    unsigned ordinal;
+    unsigned long long input;
+    while (scanf("%u %llx", &ordinal, &input) == 2) {
+        const void *entry = (const uint8_t *)desc.defs + desc.defs[ordinal];
+        // All exports share the same (i32)->i32 signature.
+        store_invoke invoke = (store_invoke)((const uint8_t *)desc.export_tramps + desc.export_tramps[0]);
+        uint64_t arg = input, result = 0xdeadbeefcafebabeULL;
+        uint32_t trap = invoke(ctx, entry, &arg, &result);
+        printf("%u %016llx\n", trap, (unsigned long long)result);
+    }
+    free(ctx);
+    return collect_count > 1 ? 0 : 13;
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
-    const int host_round_down = argc > 2;
+    const int store_mode = argc > 2 && strcmp(argv[2], "--store") == 0;
+    const int host_round_down = argc > 2 && !store_mode;
     if (host_round_down && fesetround(FE_DOWNWARD) != 0) return 5;
     void *dl = dlopen(argv[1], RTLD_NOW);
     if (!dl) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
+    if (store_mode) return run_store(dl);
     fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
     fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
     fn_call_export b_call = (fn_call_export)dlsym(dl, "blot_aot_call_export");
@@ -140,11 +207,18 @@ int main(int argc, char **argv) {
     }
     printf("NEW_OK\n");
 
+    static uint8_t ro[65536], rw[65536];
     char line[512];
     while (fgets(line, sizeof(line), stdin)) {
         char cmd[32];
         if (sscanf(line, "%31s", cmd) != 1) continue;
-        if (strcmp(cmd, "call") == 0) {
+        if (strcmp(cmd, "views") == 0) {
+            fn_bind_ro bind_ro = (fn_bind_ro)dlsym(dl, "blot_aot_bind_ro_memory");
+            fn_bind_rw bind_rw = (fn_bind_rw)dlsym(dl, "blot_aot_bind_rw_memory");
+            for (size_t i = 0; i < sizeof(ro); i++) ro[i] = (uint8_t)(i * 13 + 19);
+            if (!bind_ro || !bind_rw ||
+                bind_ro(h, 1, ro, sizeof(ro)) || bind_rw(h, 2, rw, sizeof(rw))) return 7;
+        } else if (strcmp(cmd, "call") == 0) {
             char name[128];
             unsigned long long arg = 0;
             if (sscanf(line, "%*s %127s %llx", name, &arg) != 2) continue;
@@ -301,6 +375,16 @@ fn run_wtime_oracle(
     check_globals: &[&str],
     check_mem: &[(u64, usize)],
 ) -> RunTrace {
+    run_wtime_oracle_with_views(wasm, calls, check_globals, check_mem, false)
+}
+
+fn run_wtime_oracle_with_views(
+    wasm: &[u8],
+    calls: &[OracleCall],
+    check_globals: &[&str],
+    check_mem: &[(u64, usize)],
+    host_views: bool,
+) -> RunTrace {
     let cfg = Config {
         features: x64_validate_features(),
         limits: x64_validate_limits(),
@@ -351,6 +435,13 @@ fn run_wtime_oracle(
     }
 
     let inst = linker.instantiate(&mut store, &module).unwrap();
+    if host_views {
+        let External::Memory(ro) = inst.export(&store, "squid:host_ro").unwrap() else {
+            panic!("missing interpreter RO memory");
+        };
+        let bytes: Vec<u8> = (0..65536).map(|i| (i * 13 + 19) as u8).collect();
+        store.write_memory(ro, 0, &bytes).unwrap();
+    }
     let mut outcomes = Vec::with_capacity(calls.len());
     for c in calls {
         cb_log.lock().unwrap().clear();
@@ -405,7 +496,30 @@ fn run_blot_so(
     check_mem: &[(u64, usize)],
     host_round_down: bool,
 ) -> RunTrace {
+    run_blot_so_with_views(
+        driver,
+        so_path,
+        calls,
+        check_globals,
+        check_mem,
+        host_round_down,
+        false,
+    )
+}
+
+fn run_blot_so_with_views(
+    driver: &Path,
+    so_path: &Path,
+    calls: &[OracleCall],
+    check_globals: &[&str],
+    check_mem: &[(u64, usize)],
+    host_round_down: bool,
+    host_views: bool,
+) -> RunTrace {
     let mut script = String::new();
+    if host_views {
+        script.push_str("views\n");
+    }
     for c in calls {
         script.push_str(&format!("call {} {:016x}\n", c.export, c.arg.to_u64()));
     }
@@ -529,18 +643,51 @@ fn assert_oracle_matrix_with_gc_heap(
     gc_initial_heap_bytes: u64,
     gc_max_heap_bytes: u64,
 ) {
-    let Some(driver) = get_oracle_driver() else {
-        return;
-    };
-    let expected = run_wtime_oracle(wasm, calls, check_globals, check_mem);
+    assert_oracle_matrix_with_options(
+        name,
+        wasm,
+        calls,
+        check_globals,
+        check_mem,
+        X64CompileOptions {
+            gc_initial_heap_bytes,
+            gc_max_heap_bytes,
+            ..Default::default()
+        },
+        None,
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn assert_oracle_matrix_with_options(
+    name: &str,
+    wasm: &[u8],
+    calls: &[OracleCall],
+    check_globals: &[&str],
+    check_mem: &[(u64, usize)],
+    opts: X64CompileOptions,
+    host_views_reference: Option<&[u8]>,
+) -> Option<[[usize; 2]; 2]> {
+    let driver = get_oracle_driver()?;
+    let host_views = host_views_reference.is_some();
+    let expected = run_wtime_oracle_with_views(
+        host_views_reference.unwrap_or(wasm),
+        calls,
+        check_globals,
+        check_mem,
+        host_views,
+    );
     let root = crate::build::create_fresh_test_root("wtime-aot-x64-oracle");
     let cells = [
-        ("unopt-v2", false, false),
-        ("unopt-v3", false, true),
-        ("opt-v2", true, false),
-        ("opt-v3", true, true),
+        ("unopt-v2", false, false, false),
+        ("unopt-v3", false, false, true),
+        ("speed-v2", true, false, false),
+        ("speed-v3", true, false, true),
+        ("size-v2", true, true, false),
+        ("size-v3", true, true, true),
     ];
-    for (tag, opt, v3) in cells {
+    let mut sizes = [[0; 2]; 2];
+    for (tag, opt, optimize_for_size, v3) in cells {
         if v3
             && (!std::is_x86_feature_detected!("lzcnt")
                 || !std::is_x86_feature_detected!("bmi1")
@@ -565,17 +712,29 @@ fn assert_oracle_matrix_with_gc_heap(
                 jobs: 2,
                 deadline: None,
                 opt,
-                verify: true, // Runs BOTH verify_ir and verify_alloc on every function!
-                gc_initial_heap_bytes,
-                gc_max_heap_bytes,
-                ..Default::default()
+                optimize_for_size,
+                verify: true,
+                ..opts.clone()
             },
         )
         .unwrap_or_else(|e| panic!("[{name}/{tag}] compile failed: {e}"));
         let so_path = root.0.join(format!("{name}_{tag}.so"));
         crate::build::assert_inside_test_root(&root.0, &so_path);
         fs::write(&so_path, &so_bytes).unwrap();
-        let actual = run_blot_so(driver, &so_path, calls, check_globals, check_mem, false);
+        if opt {
+            sizes[usize::from(v3)][usize::from(optimize_for_size)] =
+                super::tests_unit::x64_elf_text(&so_bytes).len();
+        }
+        let actual = run_blot_so_with_views(
+            driver,
+            &so_path,
+            calls,
+            check_globals,
+            check_mem,
+            false,
+            host_views,
+        );
+        assert_eq!(actual.outcomes.len(), expected.outcomes.len());
         for (i, ((exp_o, exp_tr), (act_o, act_tr))) in
             expected.outcomes.iter().zip(&actual.outcomes).enumerate()
         {
@@ -641,6 +800,7 @@ fn assert_oracle_matrix_with_gc_heap(
             "[{name}/{tag}] post-run memory mismatch"
         );
     }
+    Some(sizes)
 }
 
 fn c(export: &str, arg: ArgSpec) -> OracleCall {
@@ -7528,4 +7688,305 @@ fn oracle_paired_f64_roots_and_word_carry() {
         });
         assert_eq!(wide_root, has_avx2, "VEX.256.66.0F 51 /r (vsqrtpd)");
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_x64_spilled_immediate_and_gc_safepoints() {
+    let calls = [0, 0x1234 ^ 12, 1, i64::MIN, -1].map(|arg| c("run", ArgSpec::I64(arg)));
+    assert_oracle_matrix_with_gc_heap(
+        "spill_gc",
+        &super::tests_unit::spill_gc_wasm(),
+        &calls,
+        &[],
+        &[],
+        4096,
+        0,
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_x64_bound_host_views() {
+    // The interpreter has no Blot binding ABI. Give its two corresponding Wasm
+    // memories one page each, with the same initial bytes and bounds as the views.
+    let build = |view_min| {
+        let mut simd = vec![0x20, 0];
+        push_simd_op(&mut simd, 0xfd00); // v128.load (RO)
+        simd.extend([0x40, 1, 0]);
+        push_simd_op(&mut simd, 0xfd16); // i8x16.extract_lane_u
+        simd.push(15);
+        wasm_module(&[
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            func_sec(&[0; 10]),
+            section(5, &[3, 1, 1, 1, 1, view_min, 1, 1, view_min, 1]),
+            export_sec(&[
+                ("blot:memory", 2, 0),
+                ("squid:host_ro", 2, 1),
+                ("squid:host_rw", 2, 2),
+                ("match", 0, 0),
+                ("simd", 0, 1),
+                ("copy", 0, 2),
+                ("fill", 0, 3),
+                ("snapshot", 0, 4),
+                ("scalar", 0, 5),
+                ("overlap", 0, 6),
+                ("scan", 0, 7),
+                ("word", 0, 8),
+                ("wide_offset", 0, 9),
+            ]),
+            code_sec(&[
+                // A mismatch avoids a second load that would trap at the end of the view.
+                enc_body(
+                    &[],
+                    &[
+                        0x20, 0, 0x2d, 0x40, 1, 0, 0x41, 19, 0x46, 0x04, 0x7f, 0x20, 0, 0x2d, 0x40,
+                        1, 1, 0x41, 32, 0x46, 0x05, 0x41, 0, 0x0b, 0x04, 0x7f, 0x41, 11, 0x05,
+                        0x41, 22, 0x0b,
+                    ],
+                ),
+                enc_body(&[], &simd),
+                // RO[0..len] -> RW[4..4+len].
+                enc_body(&[], &[0x41, 4, 0x41, 0, 0x20, 0, 0xfc, 10, 2, 1, 0x20, 0]),
+                enc_body(&[], &[0x20, 0, 0x41, 35, 0x41, 8, 0xfc, 11, 2, 0x20, 0]),
+                // RW[0..32] -> guest[arg..arg+32]. Check post-trap writes and bytes.
+                enc_body(&[], &[0x20, 0, 0x41, 0, 0x41, 32, 0xfc, 10, 0, 2, 0x20, 0]),
+                enc_body(
+                    &[],
+                    &[
+                        0x20, 0, 0x41, 42, 0x36, 0x42, 2, 0, 0x20, 0, 0x28, 0x42, 2, 0,
+                    ],
+                ),
+                enc_body(&[], &[0x41, 5, 0x41, 4, 0x20, 0, 0xfc, 10, 2, 2, 0x20, 0]),
+                // Two RO loads per iteration. The second uses a nonzero offset.
+                enc_body(
+                    &[(2, 0x7f)],
+                    &[
+                        0x41, 4, 0x21, 1, 0x03, 0x40, 0x20, 2, 0x20, 0, 0x2d, 0x40, 1, 0, 0x6a,
+                        0x20, 0, 0x2d, 0x40, 1, 1, 0x73, 0x21, 2, 0x20, 0, 0x41, 1, 0x6a, 0x21, 0,
+                        0x20, 1, 0x41, 1, 0x6b, 0x22, 1, 0x0d, 0, 0x0b, 0x20, 2,
+                    ],
+                ),
+                enc_body(&[], &[0x20, 0, 0x2f, 0x40, 1, 3]),
+                enc_body(&[], &[0x20, 0, 0x2d, 0x40, 1, 0xff, 0xff, 0xff, 0xff, 0x0f]),
+            ]),
+        ])
+    };
+    let calls = [
+        ("match", 0),
+        ("match", 65535),
+        ("match", 65536),
+        ("scan", 0),
+        ("scan", 65531),
+        ("scan", 65532),
+        ("word", 65531),
+        ("word", 65532),
+        ("wide_offset", 1),
+        ("simd", 65520),
+        ("simd", 65521),
+        ("copy", 16),
+        ("overlap", 15),
+        ("snapshot", 0),
+        ("copy", 65533),
+        ("fill", 65533),
+        ("scalar", 65533),
+        ("snapshot", 32),
+        ("fill", 9),
+        ("scalar", 21),
+        ("snapshot", 64),
+    ]
+    .map(|(name, arg)| c(name, ArgSpec::I32(arg)));
+    assert_oracle_matrix_with_options(
+        "host_views",
+        &build(0),
+        &calls,
+        &[],
+        &[(0, 96)],
+        Default::default(),
+        Some(&build(1)),
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_x64_mixed_fp_and_simd_loop_pressure() {
+    let mut body = Vec::new();
+    for local in 1..=21 {
+        body.push(0x41);
+        leb_i32(&mut body, 16 * i32::from(local));
+        match local {
+            1..=7 => body.extend([0x2a, 2, 0]),  // f32.load
+            8..=14 => body.extend([0x2b, 3, 0]), // f64.load
+            _ => body.extend([0xfd, 0, 4, 0]),   // v128.load
+        }
+        body.extend([0x21, local]);
+    }
+    body.extend([0x02, 0x40, 0x03, 0x40]); // block; loop
+    body.extend([0x20, 0, 0x41, 0, 0x4c, 0x0d, 1]); // exit if count <= 0
+    for local in 1..=21 {
+        body.extend([0x20, local, 0x20, 0, 0x41, local, 0x6a]);
+        match local {
+            1..=7 => body.extend([0xb2, 0x92]),  // f32.convert_i32_s; f32.add
+            8..=14 => body.extend([0xb7, 0xa1]), // f64.convert_i32_s; f64.sub
+            _ => {
+                push_simd_op(&mut body, 0xfd11); // i32x4.splat
+                push_simd_op(&mut body, 0xfdae); // i32x4.add
+            }
+        }
+        body.extend([0x21, local]);
+    }
+    body.extend([0x20, 0, 0x41, 1, 0x6b, 0x21, 0, 0x0c, 0, 0x0b, 0x0b]);
+    body.extend([0x41, 0]);
+    for local in 1..=21 {
+        // Hash every carried value into the scalar result, using the high f64 bits.
+        body.extend([0x41, 31, 0x6c, 0x20, local]);
+        match local {
+            1..=7 => body.push(0xbc),
+            8..=14 => body.extend([0xbd, 0x42, 32, 0x88, 0xa7]),
+            _ => body.extend([0xfd, 27, local % 4]),
+        }
+        body.push(0x73);
+    }
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        section(5, &[1, 1, 1, 1]),
+        export_sec(&[("run", 0, 0)]),
+        code_sec(&[enc_body(&[(7, 0x7d), (7, 0x7c), (7, 0x7b)], &body)]),
+    ]);
+    let calls = [-1, 0, 1, 2, 9, 37].map(|arg| c("run", ArgSpec::I32(arg)));
+    assert_oracle_matrix("mixed_fp_simd", &wasm, &calls, &[], &[]);
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_x64_size_gc_simd_module() {
+    let wasm = super::tests_unit::size_gc_simd_wasm(96, 2);
+    let calls: Vec<_> = (0..96)
+        .cycle()
+        .take(288)
+        .enumerate()
+        .map(|(i, f)| c(&format!("f{f}"), ArgSpec::I32((i as i32 % 31) - 15)))
+        .collect();
+    if let Some(sizes) = assert_oracle_matrix_with_options(
+        "gc_simd",
+        &wasm,
+        &calls,
+        &[],
+        &[],
+        X64CompileOptions {
+            gc_initial_heap_bytes: 4096,
+            ..Default::default()
+        },
+        None,
+    ) {
+        for [speed, size] in sizes {
+            if speed != 0 {
+                assert!(
+                    size * 100 < speed * 90,
+                    "Blot .text Speed={speed}, Size={size}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_x64_size_store_allocations() {
+    use std::fmt::Write as _;
+
+    let Some(driver) = get_oracle_driver() else {
+        return;
+    };
+    let wasm = super::tests_unit::size_gc_simd_wasm(96, 2);
+    let ordinals: Vec<_> = (0..96).cycle().take(288).collect();
+    let calls: Vec<_> = ordinals
+        .iter()
+        .enumerate()
+        .map(|(i, f)| c(&format!("f{f}"), ArgSpec::I32(i as i32 - 40)))
+        .collect();
+    let expected = run_wtime_oracle(&wasm, &calls, &[], &[]);
+    let mut script = String::new();
+    for (&ordinal, call) in ordinals.iter().zip(&calls) {
+        // Function zero is the non-exported helper.
+        writeln!(script, "{} {:x}", ordinal + 1, call.arg.to_u64()).unwrap();
+    }
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-store-size-oracle");
+    let mut sizes = [(0, 0); 2];
+    for (mode, opt, optimize_for_size) in [
+        ("unoptimized", false, false),
+        ("speed", true, false),
+        ("size", true, true),
+    ] {
+        let image = compile_wasm_to_x64_so(
+            &wasm,
+            &X64CompileOptions {
+                target: super::module::X64Target::StoreCdylib,
+                store_context_restore: super::StoreContextRestore::Shared,
+                opt,
+                optimize_for_size,
+                verify: true,
+                jobs: 2,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let path = root.0.join(format!("{mode}.so"));
+        fs::write(&path, &image).unwrap();
+        let mut child = Command::new(driver)
+            .arg(path)
+            .arg("--store")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "Store driver failed in {mode}: {:?}",
+            output.status
+        );
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let mut lines = stdout.lines();
+        let text: usize = lines
+            .next()
+            .unwrap()
+            .strip_prefix("TEXT ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        if opt {
+            sizes[usize::from(optimize_for_size)] =
+                (text, super::tests_unit::x64_elf_text(&image).len());
+        }
+        let outcomes: Vec<_> = lines
+            .map(|line| {
+                let (trap, result) = line.split_once(' ').unwrap();
+                let trap: u8 = trap.parse().unwrap();
+                let result = u64::from_str_radix(result, 16).unwrap();
+                if trap == 0 {
+                    Outcome::Ok(result)
+                } else {
+                    Outcome::Trap(trap)
+                }
+            })
+            .collect();
+        assert_eq!(outcomes.len(), calls.len());
+        for (i, ((want, _), actual)) in expected.outcomes.iter().zip(&outcomes).enumerate() {
+            assert_eq!(want, actual, "Store {mode} call {i}");
+        }
+    }
+    let [(speed_guest, speed_text), (size_guest, size_text)] = sizes;
+    eprintln!(
+        "Store GC+SIMD guest .text {speed_guest} -> {size_guest}, ELF .text {speed_text} -> {size_text}"
+    );
+    assert!(size_guest * 100 < speed_guest * 85);
+    assert!(size_text * 100 < speed_text * 85);
 }

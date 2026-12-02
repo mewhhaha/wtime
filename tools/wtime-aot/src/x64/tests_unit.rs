@@ -11758,6 +11758,7 @@ fn squid_cold_section_blocks_inlining_orders_text_and_annotates_c() {
         None,
         None,
         None,
+        false,
         None,
     )
     .unwrap();
@@ -11922,11 +11923,31 @@ fn regalloc_fp_linear_density_avoids_spilling_short_fp_chains() {
     // sum2 = l8*l12 + l9*l13 + l10*l14 + l11*l15
     for base in [0u8, 4, 8] {
         body.extend_from_slice(&[
-            0x20, base, 0x20, 12, 0x94, // f32.mul
-            0x20, base + 1, 0x20, 13, 0x94, 0x92, // f32.add
-            0x20, base + 2, 0x20, 14, 0x94, 0x92,
-            0x20, base + 3, 0x20, 15, 0x94, 0x92,
-            0x21, 16 + (base / 4), // local.set sum_k
+            0x20,
+            base,
+            0x20,
+            12,
+            0x94, // f32.mul
+            0x20,
+            base + 1,
+            0x20,
+            13,
+            0x94,
+            0x92, // f32.add
+            0x20,
+            base + 2,
+            0x20,
+            14,
+            0x94,
+            0x92,
+            0x20,
+            base + 3,
+            0x20,
+            15,
+            0x94,
+            0x92,
+            0x21,
+            16 + (base / 4), // local.set sum_k
         ]);
     }
     // Keep all 16 params live past the chains by folding them into the return value.
@@ -12429,6 +12450,7 @@ fn x64_jump_table_targets_shared_trap_bodies() {
         None,
         None,
         true,
+        false,
     )
     .unwrap();
     let ranges = asm.block_range_offsets().unwrap();
@@ -12490,6 +12512,7 @@ fn x64_dominated_gc_guards_and_dynamic_array_scratch() {
             None,
             None,
             true,
+            false,
         )
         .unwrap();
         let ranges = asm.block_range_offsets().unwrap();
@@ -12542,6 +12565,14 @@ fn spill_test_alloc(wasm: &[u8], func: usize) -> (IrFunc, super::regalloc::Alloc
     (ir, alloc)
 }
 
+pub(super) fn x64_elf_text(image: &[u8]) -> &[u8] {
+    // The second ELF64 program header describes the executable .text segment.
+    let read = |off| u64::from_le_bytes(image[off..off + 8].try_into().unwrap()) as usize;
+    let ph = read(32) + 56;
+    let offset = read(ph + 8);
+    &image[offset..offset + read(ph + 32)]
+}
+
 fn spill_test_run(wasm: &[u8], calls: &[(u64, u64)], gc_heap: u64) -> usize {
     let opts = X64CompileOptions {
         opt: false,
@@ -12550,9 +12581,7 @@ fn spill_test_run(wasm: &[u8], calls: &[(u64, u64)], gc_heap: u64) -> usize {
         ..X64CompileOptions::default()
     };
     let image = compile_wasm_to_x64_so(wasm, &opts).unwrap();
-    // The second ELF64 program header describes the executable .text segment.
-    let read_u64 = |off| u64::from_le_bytes(image[off..off + 8].try_into().unwrap()) as usize;
-    let text_len = read_u64(read_u64(32) + 56 + 32);
+    let text_len = x64_elf_text(&image).len();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(driver) = super::tests_oracle::get_oracle_driver() {
         use std::io::Write as _;
@@ -12692,8 +12721,7 @@ fn x64_spill_packing_prioritizes_hot_colors() {
     assert!(text_len < 5628, ".text={text_len}");
 }
 
-#[test]
-fn x64_spill_coloring_reuses_precise_gc_roots() {
+pub(super) fn spill_gc_wasm() -> Vec<u8> {
     // Type 0: a mutable i64 box. Type 1: a mutable i32 array for heap churn.
     // Functions 0 and 1 are an allocation-heavy callee and the exported caller.
     let types = [
@@ -12722,6 +12750,14 @@ fn x64_spill_coloring_reuses_precise_gc_roots() {
             body.extend_from_slice(&[0x21, local]); // local.set
         }
         body.extend_from_slice(&[0x10, 0]); // call churn with all 12 values live
+        if phase == 0 {
+            // Compare all live-across-call scalars before their first reload, including spills.
+            for local in locals.clone() {
+                body.extend([0x20, local, 0x42]);
+                leb_i64(&mut body, 0x1234);
+                body.extend([0x51, 0x04, 0x40, 0x00, 0x0b]); // i64.eq; if; unreachable; end
+            }
+        }
         for local in locals {
             // Multiply the running hash so swapping any two roots changes the result.
             body.extend_from_slice(&[0x20, hash_local, 0x42, 31, 0x7e, 0x20, local]);
@@ -12735,7 +12771,7 @@ fn x64_spill_coloring_reuses_precise_gc_roots() {
         }
     }
     body.extend_from_slice(&[0x20, hash_local]);
-    let wasm = wasm_module(&[
+    wasm_module(&[
         section(1, &types),
         func_sec(&[2, 3]),
         export_sec(&[("run", 0, 1)]),
@@ -12743,8 +12779,35 @@ fn x64_spill_coloring_reuses_precise_gc_roots() {
             enc_body(&[], &churn),
             enc_body(&[(12, 0x7e), (12, 0x6e), (12, 0x6f), (1, 0x7e)], &body),
         ]),
-    ]);
+    ])
+}
 
+#[test]
+fn x64_spill_coloring_reuses_precise_gc_roots() {
+    let wasm = spill_gc_wasm();
+    let image = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            opt: false,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // CMP r/m64, imm32, with RSP as the SIB base. Accept all three disp widths.
+    let text = x64_elf_text(&image);
+    assert!(
+        text.windows(4).enumerate().any(|(i, encoding)| {
+            let disp = match encoding {
+                [0x48, 0x81, 0x3c, 0x24] => 0,
+                [0x48, 0x81, 0x7c, 0x24] => 1,
+                [0x48, 0x81, 0xbc, 0x24] => 4,
+                _ => return false,
+            };
+            text.get(i + 4 + disp..i + 8 + disp) == Some(&0x1234i32.to_le_bytes())
+        }),
+        "expected cmp [spill], imm32 before reloading the scalar"
+    );
     let (ir, alloc) = spill_test_alloc(&wasm, 1);
     let at_call: Vec<_> = alloc
         .safepoints
@@ -12807,5 +12870,141 @@ fn x64_spill_coloring_reuses_precise_gc_roots() {
     assert_eq!(
         image,
         compile_wasm_to_x64_so(&wasm, &X64CompileOptions { jobs: 2, ..opts }).unwrap()
+    );
+}
+
+pub(super) fn size_gc_simd_wasm(functions: u32, loops: u8) -> Vec<u8> {
+    let push_const = |body: &mut Vec<u8>, value| {
+        body.push(0x41);
+        leb_i32(body, value);
+    };
+    let push_simd = |body: &mut Vec<u8>, opcode| {
+        body.push(0xfd);
+        leb_u32(body, opcode);
+    };
+    let mut helper = vec![0x20, 0];
+    for i in 0..5 {
+        // Mix the seed through wrapping multiplication, unsigned shifts, and XOR.
+        helper.extend([0x41, i + 3, 0x6c, 0x20, 0, 0x41, 2 * i + 1, 0x76, 0x73]);
+    }
+    let mut bodies = vec![enc_body(&[], &helper)];
+    let names: Vec<_> = (0..functions).map(|i| format!("f{i}")).collect();
+    let exports: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), 0, i as u32 + 1))
+        .collect();
+    for i in 0..functions {
+        // Fixed struct and array, then variable-sized array. Global writes keep the
+        // allocations observable and prevent scalar replacement or adjacent batching.
+        let mut body = vec![
+            0x20, 0, 0xfb, 0, 1, 0x24, 0, 0x20, 0, 0x41, 3, 0xfb, 6, 2, 0x24, 1, 0x20, 0, 0x41, 15,
+            0x71, 0xfb, 7, 2, 0x24, 1, 0x20, 0, 0x10, 0, 0x21, 1,
+        ];
+        for j in 0..loops {
+            body.extend([0x41, 4, 0x21, 2, 0x03, 0x40]);
+            body.extend([0x20, 2, 0x41, 4, 0x74]);
+            push_simd(&mut body, 0);
+            body.extend([4, 0]);
+            push_const(&mut body, 128 + 16 * i32::from(j));
+            push_simd(&mut body, 0);
+            body.extend([4, 0]);
+            push_simd(&mut body, 174); // i32x4.add
+            push_simd(&mut body, 27); // i32x4.extract_lane
+            body.extend([j % 4, 0x21, 3]);
+            body.extend([0x20, 1, 0x20, 3, 0x6a, 0x20, 0, 0x45, 0x04, 0x7f]);
+            push_const(&mut body, ((i + u32::from(j)) % 49 + 1) as i32);
+            body.extend([0x05, 0x20, 2, 0x0b, 0x73, 0x21, 1]);
+            body.extend([
+                0x20, 2, 0x41, 1, 0x6b, 0x22, 2, 0x41, 0, 0x4a, 0x0d, 0, 0x0b,
+            ]);
+        }
+        // Keep the first allocation live across later allocation safepoints.
+        body.extend([0x20, 1, 0x23, 0, 0xfb, 2, 1, 0, 0x6a]);
+        bodies.push(enc_body(&[(3, 0x7f)], &body));
+    }
+    let cold_functions: Vec<_> = (10..=functions).step_by(10).collect();
+    let mut cold = Vec::new();
+    enc_str(&mut cold, "squid:cold");
+    cold.push(1);
+    leb_u32(&mut cold, cold_functions.len() as u32);
+    for f in cold_functions {
+        leb_u32(&mut cold, f);
+    }
+    wasm_module(&[
+        section(
+            1,
+            &[3, 0x60, 1, 0x7f, 1, 0x7f, 0x5f, 1, 0x7f, 1, 0x5e, 0x7f, 1],
+        ),
+        func_sec(&vec![0; bodies.len()]),
+        section(5, &[1, 1, 1, 1]),
+        section(
+            6,
+            &[2, 0x63, 1, 1, 0xd0, 1, 0x0b, 0x63, 2, 1, 0xd0, 2, 0x0b],
+        ),
+        export_sec(&exports),
+        code_sec(&bodies),
+        section(0, &cold),
+    ])
+}
+
+#[test]
+fn x64_size_mode_separates_cache_entries_and_survives_warm_reuse() {
+    // The GC pipeline does not use function caching. Use a scalar/loop module
+    // here so this test exercises both the validation index and native bodies.
+    let wasm = super::tests_oracle::build_stage9_loop_opt_test_wasm();
+    let cache = crate::build::create_fresh_test_root("wtime-aot-size-cache");
+    let opts = X64CompileOptions {
+        jobs: 1,
+        verify: true,
+        ..Default::default()
+    };
+    let cached = |optimize_for_size| X64CompileOptions {
+        optimize_for_size,
+        inc_cache_dir: Some(cache.0.clone()),
+        cache_key_salt: Some([0x42; 32]),
+        ..opts.clone()
+    };
+    let speed = compile_wasm_to_x64_so(&wasm, &cached(false)).unwrap();
+    let size = compile_wasm_to_x64_so(&wasm, &cached(true)).unwrap();
+    assert!(x64_elf_text(&size).len() < x64_elf_text(&speed).len());
+    assert_eq!(
+        speed,
+        compile_wasm_to_x64_so(&wasm, &cached(false)).unwrap()
+    );
+    assert_eq!(size, compile_wasm_to_x64_so(&wasm, &cached(true)).unwrap());
+    let uncached = X64CompileOptions {
+        optimize_for_size: true,
+        ..opts.clone()
+    };
+    assert_eq!(size, compile_wasm_to_x64_so(&wasm, &uncached).unwrap());
+    // Change the multiplier in one loop while preserving the Wasm shell.
+    let mut changed = wasm.clone();
+    let mul = changed
+        .windows(9)
+        .position(|bytes| bytes == [0x20, 1, 0x41, 5, 0x6c, 0x20, 0, 0x20, 2])
+        .unwrap();
+    changed[mul + 3] = 7;
+    let rebuilt = compile_wasm_to_x64_so(&changed, &cached(true)).unwrap();
+    assert_ne!(rebuilt, size);
+    assert_eq!(
+        rebuilt,
+        compile_wasm_to_x64_so(&changed, &uncached).unwrap()
+    );
+    assert_eq!(
+        speed,
+        compile_wasm_to_x64_so(&wasm, &cached(false)).unwrap()
+    );
+    let unoptimized = X64CompileOptions { opt: false, ..opts };
+    assert_eq!(
+        compile_wasm_to_x64_so(&wasm, &unoptimized).unwrap(),
+        compile_wasm_to_x64_so(
+            &wasm,
+            &X64CompileOptions {
+                optimize_for_size: true,
+                ..unoptimized
+            }
+        )
+        .unwrap()
     );
 }

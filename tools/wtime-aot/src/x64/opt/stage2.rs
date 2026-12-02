@@ -14,8 +14,8 @@ use super::loop_control::{
 };
 use super::loop_scalar::{
     fold_scaled_mem_addrs, forward_loop_carried_scaled_loads, lower_loop_magic_div_i32,
-    optimize_sift_down_loops, schedule_loop_fp_chains, share_const_div_rem,
-    split_live_ranges_for_regalloc, strength_reduce_loop_add_scaled,
+    optimize_sift_down_loops, run_licm_with_guarded_preheader, schedule_loop_fp_chains,
+    share_const_div_rem, split_live_ranges_for_regalloc, strength_reduce_loop_add_scaled,
 };
 use super::loop_vector::{
     vectorize_byte_blur3_loops, vectorize_byte_sum_loops, vectorize_f64_axpy_loops,
@@ -30,7 +30,7 @@ use super::slp::{
 };
 use super::{
     HashMap, HashSet, ModuleEffects, Res, Stage2Scratch, fx_map, fx_map_cap, fx_set,
-    intern_v128_const, prune_block_params_with_scratch, rebuild_cfg_and_prune_into, run_licm,
+    intern_v128_const, prune_block_params_with_scratch, rebuild_cfg_and_prune_into,
 };
 use crate::x64::ir::{
     CmpBranchKind, CmpOp, Inst, IntBinOp, IrFunc, Op, OptIrScratch, Ty, Val, ValRange,
@@ -77,7 +77,31 @@ pub fn optimize_func_stage2_with_options(
     budget: Option<&CompileBudget>,
     scratch: &mut Stage2Scratch,
 ) -> Res<()> {
+    optimize_func_stage2_with_size(
+        ir,
+        module,
+        effects,
+        spectre_mitigations,
+        false,
+        budget,
+        scratch,
+    )
+}
+
+pub fn optimize_func_stage2_with_size(
+    ir: &mut IrFunc,
+    module: &X64Module,
+    effects: &ModuleEffects,
+    spectre_mitigations: bool,
+    optimize_for_size: bool,
+    budget: Option<&CompileBudget>,
+    scratch: &mut Stage2Scratch,
+) -> Res<()> {
     let allow_bce = !spectre_mitigations;
+    // WTPGO1 records function entries and indirect targets but no loop trip profile.
+    // Keep scalar cleanup active and avoid duplicating unprofiled loop bodies.
+    let expand_loops = !optimize_for_size;
+    let pack_slp = allow_bce && !optimize_for_size;
     // Take `dom`, `cfg_scratch`, `prune_scratch` temporarily so we can pass `&dom` alongside `&mut scratch`.
     let mut dom = std::mem::take(&mut scratch.dom);
     let mut cfg_sc = std::mem::take(&mut scratch.cfg_scratch);
@@ -116,7 +140,7 @@ pub fn optimize_func_stage2_with_options(
                     optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 }
             }
-            if allow_bce {
+            if pack_slp {
                 let packed = ((op_flags & OP_FLAG_F64_LOAD) != 0 && slp_vectorize_f64x2(ir, &dom))
                     | slp_vectorize_f32_packs(ir)
                     | ((op_flags & OP_FLAG_V128_MEM) != 0 && narrow_checked_vector_loads(ir));
@@ -155,7 +179,7 @@ pub fn optimize_func_stage2_with_options(
                 let _ = scalar_replace_non_escaping_gc(ir, module, budget, &mut scratch.opt_ir)?;
                 let op_flags = scratch.op_flags;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
-                if allow_bce {
+                if pack_slp {
                     let packed = ((op_flags & OP_FLAG_F64_LOAD) != 0
                         && slp_vectorize_f64x2(ir, &dom))
                         | slp_vectorize_f32_packs(ir)
@@ -181,7 +205,9 @@ pub fn optimize_func_stage2_with_options(
         }
         // 3. LICM (only when natural loops exist) + Dominator GVN/BCE/Store-to-Load + peephole/DCE.
         let mut has_loops = ir.blocks.iter().any(|b| b.is_loop_header);
-        if has_loops && run_licm(ir, &dom, module, effects, budget)? {
+        if has_loops
+            && run_licm_with_guarded_preheader(ir, &dom, module, effects, expand_loops, budget)?
+        {
             cfg_or_ir_mutated = true;
             rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
             has_loops = ir.blocks.iter().any(|b| b.is_loop_header);
@@ -248,7 +274,9 @@ pub fn optimize_func_stage2_with_options(
                 }
                 has_loops = ir.blocks.iter().any(|b| b.is_loop_header);
             }
-            if has_loops && run_licm(ir, &dom, module, effects, budget)? {
+            if has_loops
+                && run_licm_with_guarded_preheader(ir, &dom, module, effects, expand_loops, budget)?
+            {
                 rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
                 has_loops = ir.blocks.iter().any(|b| b.is_loop_header);
             }
@@ -262,6 +290,7 @@ pub fn optimize_func_stage2_with_options(
             let mut versioned_slow_addrs: HashSet<Val> = fx_set();
             if allow_bce
                 && (op_flags & OP_FLAG_UNCHECKED_MEM) != 0
+                && expand_loops
                 && version_checked_counted_loops(
                     ir,
                     &dom,
@@ -291,14 +320,14 @@ pub fn optimize_func_stage2_with_options(
                     }
                 }
             }
-            if rotate_counted_loops(ir, &dom, budget)? {
+            if expand_loops && rotate_counted_loops(ir, &dom, budget)? {
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
                 if ir.blocks.iter().skip(1).any(|b| !b.params.is_empty()) {
                     let _ = prune_block_params_with_scratch(ir, &dom, budget, &mut prune_sc)?;
                 }
             }
-            if if_convert_two_ptr_merge_loops(ir, &dom) {
+            if expand_loops && if_convert_two_ptr_merge_loops(ir, &dom) {
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
                 if ir.blocks.iter().skip(1).any(|b| !b.params.is_empty()) {
@@ -308,7 +337,7 @@ pub fn optimize_func_stage2_with_options(
             // Full unrolling for tiny innermost constant-trip counted loops (`1..=4` iterations),
             // running up to 2 rounds so nested 3x3 stencil loops (e.g. `dy in -1..2 { dx in -1..2 }`)
             // collapse completely into straight-line code with dead center/guard checks folded away.
-            for round in 0..2 {
+            for round in 0..if expand_loops { 2 } else { 0 } {
                 let max_body = if round == 0 { 44 } else { 96 };
                 if !unroll_small_constant_loops(ir, &dom, max_body) {
                     break;
@@ -330,7 +359,14 @@ pub fn optimize_func_stage2_with_options(
                     optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 }
                 if round == 0 && ir.blocks.iter().any(|b| b.is_loop_header) {
-                    if run_licm(ir, &dom, module, effects, budget)? {
+                    if run_licm_with_guarded_preheader(
+                        ir,
+                        &dom,
+                        module,
+                        effects,
+                        expand_loops,
+                        budget,
+                    )? {
                         rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
                     }
                     if rotate_counted_loops(ir, &dom, budget)? {
@@ -342,12 +378,19 @@ pub fn optimize_func_stage2_with_options(
                         }
                     }
                 } else if ir.blocks.iter().any(|b| b.is_loop_header)
-                    && run_licm(ir, &dom, module, effects, budget)?
+                    && run_licm_with_guarded_preheader(
+                        ir,
+                        &dom,
+                        module,
+                        effects,
+                        expand_loops,
+                        budget,
+                    )?
                 {
                     rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
                 }
             }
-            if narrow_equality_filtered_loops(ir, &dom) {
+            if expand_loops && narrow_equality_filtered_loops(ir, &dom) {
                 op_flags |= OP_FLAG_SELECT;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
@@ -355,7 +398,8 @@ pub fn optimize_func_stage2_with_options(
                     let _ = prune_block_params_with_scratch(ir, &dom, budget, &mut prune_sc)?;
                 }
             }
-            post_rot_changed = allow_bce
+            post_rot_changed = expand_loops
+                && allow_bce
                 && (op_flags & OP_FLAG_SELECT) != 0
                 && peel_boundary_clamped_loops(ir, module);
             if post_rot_changed {
@@ -368,6 +412,7 @@ pub fn optimize_func_stage2_with_options(
             if allow_bce
                 && (op_flags & (OP_FLAG_BYTE_LOAD | OP_FLAG_BYTE_STORE))
                     == (OP_FLAG_BYTE_LOAD | OP_FLAG_BYTE_STORE)
+                && expand_loops
                 && vectorize_byte_blur3_loops(ir, module)
             {
                 post_rot_changed = true;
@@ -379,6 +424,7 @@ pub fn optimize_func_stage2_with_options(
             }
             if allow_bce
                 && (op_flags & OP_FLAG_BYTE_LOAD) != 0
+                && expand_loops
                 && vectorize_byte_sum_loops(ir, module)
             {
                 post_rot_changed = true;
@@ -390,6 +436,7 @@ pub fn optimize_func_stage2_with_options(
             }
             if allow_bce
                 && (op_flags & OP_FLAG_F64_LOAD) != 0
+                && expand_loops
                 && vectorize_f64_axpy_loops(ir, module)
             {
                 post_rot_changed = true;
@@ -399,7 +446,7 @@ pub fn optimize_func_stage2_with_options(
                     let _ = prune_block_params_with_scratch(ir, &dom, budget, &mut prune_sc)?;
                 }
             }
-            if allow_bce && vectorize_general_counted_loops(ir, module) {
+            if expand_loops && allow_bce && vectorize_general_counted_loops(ir, module) {
                 post_rot_changed = true;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
@@ -407,7 +454,7 @@ pub fn optimize_func_stage2_with_options(
                     let _ = prune_block_params_with_scratch(ir, &dom, budget, &mut prune_sc)?;
                 }
             }
-            if allow_bce {
+            if expand_loops && allow_bce {
                 if thread_empty_branch_trampolines(ir) {
                     rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
                 }
@@ -422,6 +469,7 @@ pub fn optimize_func_stage2_with_options(
             }
             if allow_bce
                 && (op_flags & OP_FLAG_UNCHECKED_MEM) != 0
+                && expand_loops
                 && version_dynamic_counted_loops(
                     ir,
                     &dom,
@@ -438,7 +486,7 @@ pub fn optimize_func_stage2_with_options(
                     let _ = prune_block_params_with_scratch(ir, &dom, budget, &mut prune_sc)?;
                 }
             }
-            if allow_bce && unroll_counted_loops_4x(ir, &dom)? {
+            if expand_loops && allow_bce && unroll_counted_loops_4x(ir, &dom)? {
                 post_rot_changed = true;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
                 rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
@@ -454,7 +502,8 @@ pub fn optimize_func_stage2_with_options(
             if (op_flags & OP_FLAG_DIV_REM) != 0 && lower_loop_magic_div_i32(ir, &dom) {
                 post_rot_changed = true;
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
-                if run_licm(ir, &dom, module, effects, budget)? {
+                if run_licm_with_guarded_preheader(ir, &dom, module, effects, expand_loops, budget)?
+                {
                     rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
                 }
                 let _ = run_dom_gvn_and_bce_with_scratch(
@@ -463,7 +512,7 @@ pub fn optimize_func_stage2_with_options(
                 optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
             }
         }
-        if allow_bce {
+        if pack_slp {
             let packed = ((op_flags & OP_FLAG_F64_LOAD) != 0 && slp_vectorize_f64x2(ir, &dom))
                 | slp_vectorize_f32_packs(ir)
                 | ((op_flags & OP_FLAG_V128_MEM) != 0 && narrow_checked_vector_loads(ir));
@@ -517,7 +566,7 @@ pub fn optimize_func_stage2_with_options(
         if thread_empty_branch_trampolines(ir) {
             rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
         }
-        if scaled_folded && optimize_sift_down_loops(ir, &dom, module)? {
+        if expand_loops && scaled_folded && optimize_sift_down_loops(ir, &dom, module)? {
             optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
             rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
         }

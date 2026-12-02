@@ -132,8 +132,8 @@ pub use inline::{
     devirtualize_hot_indirect_calls, inline_small_helpers, inline_small_helpers_subset,
     inline_small_helpers_subset_parallel, inline_small_helpers_subset_parallel_with_pre,
     inline_small_helpers_subset_parallel_with_pre_and_pgo, inline_small_helpers_with_pgo,
-    instrument_pgo, is_inlinable_ir, try_collect_pre_inline_callees,
-    try_collect_pre_inline_summary,
+    inline_small_helpers_with_policy, instrument_pgo, is_inlinable_ir,
+    try_collect_pre_inline_callees, try_collect_pre_inline_summary,
 };
 pub use interprocedural::{
     ElideOutput, FnElideInput, FnOwnEffects, ModuleEffects, call_graph_sccs_from_edges,
@@ -147,6 +147,6 @@ pub use interprocedural::{
 };
 pub use loop_scalar::run_licm;
 pub(super) use slp::schedule_paired_roots;
-pub use stage2::optimize_func_stage2_with_options;
 #[cfg(test)]
 pub use stage2::{optimize_func_stage2, optimize_func_stage2_with_scratch};
+pub use stage2::{optimize_func_stage2_with_options, optimize_func_stage2_with_size};

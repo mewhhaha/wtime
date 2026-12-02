@@ -357,6 +357,7 @@ pub struct Asm {
     labels: Vec<Option<u32>>,
     /// Optional per-label code alignment (`0` = none, `16` = loop header, `32` = hot AVX2 loop).
     align_labels: Vec<u8>,
+    pub(super) suppress_loop_alignment: bool,
     /// True when at least one label requested 32-byte alignment (so the linker aligns the function to 32B).
     pub has_align32: bool,
     /// When true (`x64-v3`/`x64-v4`), basic FP/V128 moves, loads, stores, and RIP ops emit VEX encodings
@@ -386,6 +387,7 @@ impl Asm {
             fragment_patches: Vec::new(),
             labels: Vec::new(),
             align_labels: Vec::new(),
+            suppress_loop_alignment: false,
             has_align32: false,
             use_vex: false,
             guard_legacy_sse_vzeroupper: false,
@@ -410,6 +412,7 @@ impl Asm {
             fragment_patches: Vec::new(),
             labels: Vec::new(),
             align_labels: Vec::new(),
+            suppress_loop_alignment: false,
             has_align32: false,
             use_vex: false,
             guard_legacy_sse_vzeroupper: false,
@@ -485,7 +488,8 @@ impl Asm {
 
     #[inline]
     pub fn mark_align16(&mut self, label: Label) {
-        if let Some(slot) = self.align_labels.get_mut(label.0 as usize)
+        if !self.suppress_loop_alignment
+            && let Some(slot) = self.align_labels.get_mut(label.0 as usize)
             && *slot < 16
         {
             *slot = 16;
@@ -494,7 +498,9 @@ impl Asm {
 
     #[inline]
     pub fn mark_align32(&mut self, label: Label) {
-        if let Some(slot) = self.align_labels.get_mut(label.0 as usize) {
+        if !self.suppress_loop_alignment
+            && let Some(slot) = self.align_labels.get_mut(label.0 as usize)
+        {
             *slot = 32;
             self.has_align32 = true;
         }
@@ -525,7 +531,9 @@ impl Asm {
         debug_assert!(self.fragment_split.is_none());
         let label = self.new_label();
         self.bind(label);
-        self.mark_align32(label);
+        // Explicit startup placement aligns both independently linked fragments.
+        self.align_labels[label.0 as usize] = 32;
+        self.has_align32 = true;
         self.fragment_split = Some(label);
     }
 
@@ -653,19 +661,17 @@ impl Asm {
                     dedup.push((off, req));
                 }
             }
+            let mut prefix = Vec::with_capacity(dedup.len() + 1);
+            prefix.push(0i64);
+            for &(_, align) in &dedup {
+                prefix.push(prefix.last().unwrap() + i64::from(align - 1));
+            }
+            let padding_through =
+                |offset| prefix[dedup.partition_point(|&(site, _)| site <= offset)];
             self.fixups
                 .iter()
-                .enumerate()
-                .map(|(i, f)| {
-                    let tgt = target_orig[i];
-                    let mut m = 0i64;
-                    for &(off, req) in &dedup {
-                        if (f.inst_off < off && tgt >= off) || (f.inst_off >= off && tgt < off) {
-                            m += i64::from(req.saturating_sub(1));
-                        }
-                    }
-                    m
-                })
+                .zip(&target_orig)
+                .map(|(f, &target)| (padding_through(f.inst_off) - padding_through(target)).abs())
                 .collect()
         } else {
             Vec::new()
@@ -1088,6 +1094,7 @@ impl Asm {
             fragment_patches: Vec::new(),
             labels,
             align_labels: Vec::new(),
+            suppress_loop_alignment: false,
             has_align32: false,
             use_vex: false,
             guard_legacy_sse_vzeroupper: false,

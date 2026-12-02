@@ -665,6 +665,10 @@ pub(super) fn unroll_small_constant_loops(
     let mut def_tables: Option<DefTables> = None;
     let mut touched = vec![false; orig_blocks];
     let mut unrolled_any = false;
+    // Keep an identity map across candidates. Each iteration overwrites just the
+    // loop's definitions, and the original mappings are restored after the loop.
+    let mut subst = Vec::new();
+    let mut body_defs = Vec::new();
 
     for hdr in 1..orig_blocks as u32 {
         if !ir.blocks[hdr as usize].is_loop_header
@@ -970,21 +974,21 @@ pub(super) fn unroll_small_constant_loops(
 
         // Check budgets & ensure NO value defined inside `body` is directly used outside `body`.
         let mut defined_in_body = vec![false; ir.val_tys.len()];
-        let mut body_val_count = 0usize;
+        body_defs.clear();
         for &b in &body {
             for &p in &ir.blocks[b as usize].params {
                 defined_in_body[p.0 as usize] = true;
-                body_val_count += 1;
+                body_defs.push(p);
             }
             for ins in &ir.blocks[b as usize].insts {
                 if let Some(r) = ins.res {
                     defined_in_body[r.0 as usize] = true;
-                    body_val_count += 1;
+                    body_defs.push(r);
                 }
                 if let Op::Call { rets, .. } | Op::CallIndirect { rets, .. } = ins.op {
                     for &rv in ir.pool_slice(rets) {
                         defined_in_body[rv.0 as usize] = true;
-                        body_val_count += 1;
+                        body_defs.push(rv);
                     }
                 }
             }
@@ -1026,7 +1030,7 @@ pub(super) fn unroll_small_constant_loops(
             })
             .sum();
         if ir.blocks.len() + trip * body.len() > MAX_BLOCKS_PER_FN
-            || ir.val_tys.len() + trip * body_val_count > MAX_IR_VALS_PER_FN
+            || ir.val_tys.len() + trip * body_defs.len() > MAX_IR_VALS_PER_FN
             || ir.val_pool.len() + trip * (body_pool_need + hdr_params.len()) > MAX_VAL_POOL_PER_FN
         {
             continue;
@@ -1104,10 +1108,8 @@ pub(super) fn unroll_small_constant_loops(
         }
 
         let mut incoming_args = pre_args_vec;
-        let mut last_subst: Vec<Val> = Vec::new();
+        subst.extend((subst.len() as u32..ir.val_tys.len() as u32).map(Val));
         for k in 0..trip {
-            let base_nvals = ir.val_tys.len();
-            let mut subst: Vec<Val> = (0..base_nvals as u32).map(Val).collect();
             for (&hp, &av) in hdr_params_vec.iter().zip(&incoming_args) {
                 subst[hp.0 as usize] = av;
             }
@@ -1124,33 +1126,30 @@ pub(super) fn unroll_small_constant_loops(
                     }
                     ir.blocks[new_bb.0 as usize].params = new_params;
                 }
-                let orig_insts_res: Vec<Option<Val>> = ir.blocks[orig_b as usize]
+                let orig_insts_res: Vec<Val> = ir.blocks[orig_b as usize]
                     .insts
                     .iter()
-                    .map(|ins| ins.res)
+                    .filter_map(|ins| ins.res)
                     .collect();
-                for r in orig_insts_res.into_iter().flatten() {
+                for r in orig_insts_res {
                     let nv = ir.push_val(ir.val_tys[r.0 as usize]);
                     subst[r.0 as usize] = nv;
                 }
                 let orig_call_rets: Vec<Val> = ir.blocks[orig_b as usize]
                     .insts
                     .iter()
-                    .flat_map(|ins| match ins.op {
-                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
-                            ir.pool_slice(rets).to_vec()
-                        }
-                        _ => Vec::new(),
+                    .filter_map(|ins| match ins.op {
+                        Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => Some(rets),
+                        _ => None,
                     })
+                    .flat_map(|rets| ir.pool_slice(rets).iter().copied())
                     .collect();
                 for rv in orig_call_rets {
                     let nv = ir.push_val(ir.val_tys[rv.0 as usize]);
                     subst[rv.0 as usize] = nv;
                 }
             }
-            while subst.len() < ir.val_tys.len() {
-                subst.push(Val(subst.len() as u32));
-            }
+            subst.extend((subst.len() as u32..ir.val_tys.len() as u32).map(Val));
 
             let map_bb = |t: BlockId| -> BlockId {
                 if (t.0 as usize) < orig_blocks
@@ -1347,25 +1346,23 @@ pub(super) fn unroll_small_constant_loops(
             }
 
             incoming_args = back_args_vec.iter().map(|&v| subst[v.0 as usize]).collect();
-            if escapes && k + 1 == trip {
-                last_subst = subst;
-            }
         }
         if escapes {
-            while last_subst.len() < ir.val_tys.len() {
-                last_subst.push(Val(last_subst.len() as u32));
-            }
             for (bi, bb) in ir.blocks.iter_mut().enumerate().take(first_new_bb) {
                 if bi < orig_blocks && in_body[bi] {
                     continue;
                 }
                 for ins in &mut bb.insts {
-                    rewrite_op_uses(&mut ins.op, &mut ir.val_pool, &last_subst);
+                    rewrite_op_uses(&mut ins.op, &mut ir.val_pool, &subst);
                 }
-                rewrite_term_uses(&mut bb.term, &mut ir.val_pool, &ir.br_tables, &last_subst);
+                rewrite_term_uses(&mut bb.term, &mut ir.val_pool, &ir.br_tables, &subst);
             }
             const32.resize(ir.val_tys.len(), None);
             def_op.resize(ir.val_tys.len(), None);
+        }
+
+        for &v in &body_defs {
+            subst[v.0 as usize] = v;
         }
 
         // Redirect `pre`'s single edge to `hdr` -> `clone_bbs[0][0]` with EMPTY args.

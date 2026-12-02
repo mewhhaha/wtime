@@ -1507,6 +1507,40 @@ pub fn emit_store_helpers(
     Ok(helpers)
 }
 
+/// Shared Store nursery fast path. On entry R10 is the allocation size. On success
+/// R10 and Xmm14 hold the old cursor and CF=0. On failure R10 still holds the size,
+/// CF=1, and ZF distinguishes address overflow from a full nursery.
+pub(super) fn emit_store_gc_try_bump(use_vex: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(64);
+    a.use_vex = use_vex;
+    let overflow = a.new_label();
+    let miss = a.new_label();
+    let cursor = Mem::base_disp(Gp::R11, gc_rt::GC_OFF_ALLOC_PTR);
+    a.mov_rm(true, Gp::R11, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+    a.movq_xr(Xmm::Xmm14, Gp::R10);
+    a.add_rm(true, Gp::R10, cursor);
+    a.jcc(Cond::B, overflow);
+    a.cmp_rm(
+        true,
+        Gp::R10,
+        Mem::base_disp(Gp::R11, gc_rt::GC_OFF_ALLOC_LIMIT),
+    );
+    a.jcc(Cond::A, miss);
+    a.movsd_xm(Xmm::Xmm14, cursor);
+    a.mov_mr(true, cursor, Gp::R10);
+    a.movq_rx(Gp::R10, Xmm::Xmm14);
+    a.emit_u8(0xf8); // clc
+    a.ret();
+    a.bind(overflow);
+    a.xor_rr(false, Gp::R11, Gp::R11); // ZF=1 (the capacity miss retains ZF=0).
+    a.bind(miss);
+    a.movq_rx(Gp::R10, Xmm::Xmm14);
+    a.emit_u8(0xf9); // stc
+    a.ret();
+    a.finish_labels()?;
+    Ok(a)
+}
+
 /// Preserve-all wrapper for `HELPER_GC_COLLECT`:
 /// Entry: `R10 = req_bytes`, `R15 = Ctx*`, `[rsp]` = caller Wasm return address.
 /// Calls `store->gc_collect_fn(store_ptr, req_bytes, gc_call_ret_rsp) -> u32`.

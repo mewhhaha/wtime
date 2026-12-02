@@ -2,7 +2,8 @@
 
 use super::gc::{
     ColdGcAllocKind, GcAllocBatchAction, MIN_NON_LOOP_FIXED_SITES, SharedGcKey,
-    compute_gc_alloc_batches, compute_gc_nonnull_info, non_loop_alloc_blocks, store_gc_key,
+    compute_gc_alloc_batches, compute_gc_nonnull_info, non_loop_alloc_blocks, non_loop_blocks,
+    store_gc_key,
 };
 use super::mem::bounds_check_covered_by_subsequent_mem_op;
 use super::moves::{MoveLoc, emit_fp_load, emit_parallel_moves};
@@ -75,6 +76,7 @@ pub fn lower_ir_to_x64_with_budget(
         None,
         None,
         false,
+        false,
     )
 }
 
@@ -91,6 +93,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     outline: Option<(&crate::x64::outline::FunctionPlan, u32)>,
     placement: Option<&crate::x64::NativeStartupFunction>,
     capture_blocks: bool,
+    optimize_for_size: bool,
 ) -> Result<Asm, String> {
     if ir.blocks.len() > MAX_BLOCKS_PER_FN {
         return Err(format!(
@@ -109,6 +112,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         .saturating_add(128)
         .min(MAX_FN_CODE_BYTES);
     let mut asm = Asm::with_capacity(init_cap);
+    asm.suppress_loop_alignment = optimize_for_size;
     asm.use_vex = isa.has_avx2;
     asm.guard_legacy_sse_vzeroupper = isa.has_avx2
         && ir.blocks.iter().any(|bb| {
@@ -160,6 +164,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         gc_alloc_stubs: Vec::new(),
         bump_helpers: HashMap::new(),
         outline_fixed_alloc: false,
+        outline_store_alloc: false,
         cur_gc_alloc_action: GcAllocBatchAction::Normal,
         global_nonnull: Vec::new(),
         known_nonnull: if ir.uses_gc {
@@ -521,6 +526,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     let outline_blocks = if layout.is_store
         && ir.uses_gc
         && !cold
+        && !optimize_for_size
         && alloc.safepoints.len() >= MIN_NON_LOOP_FIXED_SITES
     {
         batches.resize_with(ir.blocks.len(), Vec::new);
@@ -534,6 +540,11 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
                 compute_gc_alloc_batches(&ir.blocks[bid as usize], bid, ir, module, alloc);
         }
         non_loop_alloc_blocks(ir, module, alloc, &batches)
+    } else {
+        Vec::new()
+    };
+    let size_outline_blocks = if optimize_for_size && layout.is_store && ir.uses_gc && !cold {
+        non_loop_blocks(ir)
     } else {
         Vec::new()
     };
@@ -588,6 +599,8 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             Vec::new()
         };
         l.outline_fixed_alloc = cold || outline_blocks.get(bid as usize) == Some(&true);
+        l.outline_store_alloc =
+            optimize_for_size && (cold || size_outline_blocks.get(bid as usize) == Some(&true));
         l.cur_bb = bid;
         l.live_flags = None;
         l.spill_cache.clear();
@@ -1137,7 +1150,27 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         {
             l.asm.bind(helper_lbl);
             let cursor = Mem::base_disp(SCRATCH_GP1, gc_rt::GC_OFF_ALLOC_PTR);
-            let commit = bump.then(|| l.asm.new_label());
+            let commit = (bump && !optimize_for_size).then(|| l.asm.new_label());
+            let retry = if bump && optimize_for_size {
+                let miss = l.asm.new_label();
+                let retry = l.asm.new_label();
+                l.asm.bind(retry);
+                l.asm
+                    .call_reloc(RelocTarget::Helper(crate::x64::HELPER_STORE_GC_TRY_BUMP));
+                l.asm.jcc(Cond::B, miss);
+                l.asm.ret();
+                l.asm.bind(miss);
+                // The probe returns CF=1 with ZF=1 on address overflow.
+                let can_collect = l.asm.new_label();
+                l.asm.jcc(Cond::Ne, can_collect);
+                l.asm.add_ri(true, Gp::Rsp, 8);
+                l.asm.jmp(trap_alloc);
+                l.asm.bind(can_collect);
+                // After a successful collection R10 still holds the requested size.
+                Some(retry)
+            } else {
+                None
+            };
             if let Some(commit) = commit {
                 let miss = l.asm.new_label();
                 let overflow = l.asm.new_label();
@@ -1207,13 +1240,17 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             let lbl_oom = l.asm.new_label();
             l.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
             l.asm.jcc(Cond::Ne, lbl_oom);
-            l.asm
-                .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+            if retry.is_none() {
+                l.asm
+                    .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+            }
             l.asm.add_ri(true, Gp::Rsp, pad);
             if let Some(commit) = commit {
                 // HELPER_GC_COLLECT preserves the request in R10.
                 l.asm.add_rm(true, SCRATCH_GP2, cursor);
                 l.asm.jmp(commit);
+            } else if let Some(retry) = retry {
+                l.asm.jmp(retry);
             } else {
                 l.asm.mov_rm(true, SCRATCH_GP2, cursor);
                 l.asm.ret();

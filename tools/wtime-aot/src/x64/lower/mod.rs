@@ -100,6 +100,7 @@ struct Lower<'a> {
     gc_alloc_stubs: Vec<ColdGcAllocStub>,
     bump_helpers: HashMap<SharedGcKey, Label>,
     outline_fixed_alloc: bool,
+    outline_store_alloc: bool,
     /// Precomputed bump-pointer folding action for the current fixed GC allocation instruction.
     cur_gc_alloc_action: GcAllocBatchAction,
     /// Globally non-null SSA `Val`s (from Wasm non-nullable ref types & non-null defs).

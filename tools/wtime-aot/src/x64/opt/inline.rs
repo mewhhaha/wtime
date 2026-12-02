@@ -1667,6 +1667,7 @@ fn inline_single_caller(
     mut track_ok: bool,
     warm: bool,
     pgo: Option<&crate::pgo::PgoProfile>,
+    optimize_for_size: bool,
     squid_cold: &[bool],
     budget: Option<&CompileBudget>,
 ) -> Res<Option<CallerInlineOutcome>> {
@@ -1698,6 +1699,8 @@ fn inline_single_caller(
             }
             let max_added_cap = if caller_is_hot {
                 INLINE_MAX_CONST_DIV_ADDED_PER_CALLER.max(PGO_HOT_INLINE_ADDED_PER_CALLER)
+            } else if optimize_for_size {
+                12
             } else {
                 INLINE_MAX_CONST_DIV_ADDED_PER_CALLER
             };
@@ -1772,6 +1775,26 @@ fn inline_single_caller(
                 && c_insts <= PGO_HOT_INLINE_CALLEE_INSTS
                 && c_blocks <= PGO_HOT_INLINE_CALLEE_BLOCKS
                 && c_vals <= PGO_HOT_INLINE_CALLEE_VALS;
+            // Originals are emitted even after all their callsites disappear. Outside hot
+            // PGO pairs, require the cloned work to be cheaper than the removed call.
+            if optimize_for_size && !qualifies_pgo_hot {
+                let single_site =
+                    !ext_ref[callee_bi] && total_call_counts.get(callee_bi).copied() == Some(1);
+                let tiny = c_blocks == 1
+                    && callee_ir.params.len() <= 2
+                    && callee_ir.result_tys.len() <= 1
+                    && (c_insts == 0
+                        || (single_site
+                            && c_insts == 1
+                            && matches!(
+                                callee_ir.blocks[0].insts[0].op,
+                                Op::ConstI32(_) | Op::Copy(_) | Op::I32WrapI64(_)
+                            )));
+                if !tiny || caller_added >= 12 {
+                    ii += 1;
+                    continue;
+                }
+            }
             let caller_fits_standard = caller_added < INLINE_MAX_ADDED_PER_CALLER
                 && caller_insts < INLINE_MAX_CALLER_INSTS
                 && caller_ir.blocks.len() + c_blocks < INLINE_MAX_CALLER_BLOCKS
@@ -2043,6 +2066,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre(
         pre_inst_counts,
         pre_was_inlinable,
         None,
+        false,
         budget,
     )
 }
@@ -2064,6 +2088,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
     pre_inst_counts: Option<&[usize]>,
     pre_was_inlinable: Option<&[bool]>,
     pgo: Option<&crate::pgo::PgoProfile>,
+    optimize_for_size: bool,
     budget: Option<&CompileBudget>,
 ) -> Res<Option<InlineTrack>> {
     use std::sync::Mutex;
@@ -2413,6 +2438,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
                                     track_ok,
                                     warm,
                                     pgo,
+                                    optimize_for_size,
                                     &module.squid_cold_funcs,
                                     budget,
                                 ) {
@@ -2503,6 +2529,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
                         track_ok,
                         warm,
                         pgo,
+                        optimize_for_size,
                         &module.squid_cold_funcs,
                         budget,
                     )?;
@@ -2585,6 +2612,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
             track_ok,
             warm,
             pgo,
+            optimize_for_size,
             &module.squid_cold_funcs,
             budget,
         )?;
@@ -2636,6 +2664,16 @@ pub fn inline_small_helpers_with_pgo(
     irs: &mut [IrFunc],
     module: &X64Module,
     pgo: Option<&crate::pgo::PgoProfile>,
+    budget: Option<&CompileBudget>,
+) -> Res<()> {
+    inline_small_helpers_with_policy(irs, module, pgo, false, budget)
+}
+
+pub fn inline_small_helpers_with_policy(
+    irs: &mut [IrFunc],
+    module: &X64Module,
+    pgo: Option<&crate::pgo::PgoProfile>,
+    optimize_for_size: bool,
     budget: Option<&CompileBudget>,
 ) -> Res<()> {
     let n_imports = module.imports.len();
@@ -2696,6 +2734,7 @@ pub fn inline_small_helpers_with_pgo(
         None,
         None,
         pgo,
+        optimize_for_size,
         budget,
     );
     for (dst, src) in irs.iter_mut().zip(opt_irs) {

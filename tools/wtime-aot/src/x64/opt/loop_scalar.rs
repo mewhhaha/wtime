@@ -106,25 +106,23 @@ pub fn run_licm(
     effects: &ModuleEffects,
     budget: Option<&CompileBudget>,
 ) -> Res<bool> {
+    run_licm_with_guarded_preheader(ir, dom, module, effects, true, budget)
+}
+
+pub(super) fn run_licm_with_guarded_preheader(
+    ir: &mut IrFunc,
+    dom: &CfgDom,
+    module: &X64Module,
+    effects: &ModuleEffects,
+    allow_guarded_preheader: bool,
+    budget: Option<&CompileBudget>,
+) -> Res<bool> {
     let n = ir.blocks.len();
     if n <= 1 {
         return Ok(false);
     }
 
     // Group natural loops by header (`header -> union of body blocks for all backedges latch -> header`).
-    let mut has_backedge = false;
-    'chk_licm: for &b in &dom.rpo {
-        let bp = dom.rpo_pos[b as usize];
-        for &s in dom.succs(b) {
-            if dom.rpo_pos[s as usize] <= bp && dom.dominates(s, b) {
-                has_backedge = true;
-                break 'chk_licm;
-            }
-        }
-    }
-    if !has_backedge {
-        return Ok(false);
-    }
     let mut loops_by_hdr: HashMap<u32, HashSet<u32>> = fx_map();
     for &b in &dom.rpo {
         let bp = dom.rpo_pos[b as usize];
@@ -150,18 +148,21 @@ pub fn run_licm(
     }
 
     // Sort loops innermost-first (smallest body first), skip header == 0 (entry block has no preheader).
-    let mut loops: Vec<(u32, Vec<u32>)> = loops_by_hdr
+    let mut loops: Vec<_> = loops_by_hdr
         .into_iter()
         .filter(|&(h, _)| h != 0)
         .map(|(h, set)| {
-            let mut v: Vec<u32> = set.into_iter().collect();
+            let mut v: Vec<u32> = set.iter().copied().collect();
             v.sort_by_key(|&b| dom.rpo_pos[b as usize]);
-            (h, v)
+            (h, v, set)
         })
         .collect();
     // Sort loops innermost-first with a deterministic header-id tie-breaker so `HashMap`
     // iteration order can never alter guarded-LICM selection or block/value numbering.
-    loops.sort_by_key(|(h, body)| (body.len(), *h));
+    loops.sort_by_key(|(h, body, _)| (body.len(), *h));
+    if loops.is_empty() {
+        return Ok(false);
+    }
 
     // Map every Val -> defining block.
     let mut def_block = vec![u32::MAX; ir.val_tys.len()];
@@ -185,27 +186,27 @@ pub fn run_licm(
     }
 
     let any_mem_can_grow = module.fixed32.is_none() || !module.extra_memories.is_empty();
-    let mut guarded_candidates: Vec<(u32, u32, Vec<u32>)> = Vec::new();
-    for (li, (hdr, body)) in loops.into_iter().enumerate() {
+    let mut guarded_candidates = Vec::new();
+    let mut loop_written_globals = vec![0u64; effects.global_words];
+    let mut known_nonnull_at_pre = fx_set();
+    for (li, (hdr, body, body_set)) in loops.into_iter().enumerate() {
         if let Some(bg) = budget
             && (li & 15) == 0
         {
             bg.check_deadline()?;
         }
-        let body_set: HashSet<u32> = body.iter().copied().collect();
-        // Find all non-loop predecessors of `hdr`. Only hoist cleanly into a single Jump preheader
-        // (avoids allocating extra blocks on complex multi-entry loops while covering 99%+ of Wasm loops,
-        // since Wasm `loop` entry always has a single dominating fallthrough Jump predecessor!).
-        let outside_preds: Vec<u32> = dom
+        // Find the sole predecessor outside this natural loop.
+        let mut outside_preds = dom
             .preds(hdr)
             .iter()
             .copied()
-            .filter(|p| !body_set.contains(p))
-            .collect();
-        if outside_preds.len() != 1 {
+            .filter(|p| !body_set.contains(p));
+        let Some(pre) = outside_preds.next() else {
+            continue;
+        };
+        if outside_preds.next().is_some() {
             continue;
         }
-        let pre = outside_preds[0];
         if !matches!(ir.blocks[pre as usize].term, Term::Jump { target, .. } if target.0 == hdr) {
             continue;
         }
@@ -217,10 +218,12 @@ pub fn run_licm(
         // Compute loop-body effect summary.
         let mut loop_grows_mem = false;
         let mut loop_writes_all_globals = false;
-        let mut loop_written_globals: Vec<u64> = vec![0u64; effects.global_words];
+        loop_written_globals.fill(0);
+        let mut has_gc_hoist_candidate = false;
         for &b in &body {
             for inst in &ir.blocks[b as usize].insts {
                 match inst.op {
+                    Op::ArrayLen(_) | Op::StructGet { .. } => has_gc_hoist_candidate = true,
                     Op::MemGrow(_) | Op::MemGrowIdx { .. } => {
                         if any_mem_can_grow {
                             loop_grows_mem = true;
@@ -286,8 +289,8 @@ pub fn run_licm(
 
         // Collect values provably non-null on entry to `pre` (for hoisting `ArrayLen` and
         // immutable non-traced `StructGet` out of GC loops without introducing null traps).
-        let mut known_nonnull_at_pre: HashSet<Val> = fx_set();
-        if ir.uses_gc {
+        known_nonnull_at_pre.clear();
+        if ir.uses_gc && has_gc_hoist_candidate {
             let mut cur = pre;
             loop {
                 for ins in &ir.blocks[cur as usize].insts {
@@ -391,7 +394,9 @@ pub fn run_licm(
                 }
             }
         }
-        guarded_candidates.push((hdr, pre, body));
+        if allow_guarded_preheader {
+            guarded_candidates.push((hdr, pre, body, body_set));
+        }
     }
 
     // Second pass: guarded preheader hoisting for loop-invariant unsigned `DivU`/`RemU` when
@@ -400,7 +405,7 @@ pub fn run_licm(
     let mut created_guard = false;
     let mut touched_blocks: HashSet<u32> = fx_set();
     let mut guard_steps: usize = 0;
-    for (gi, (hdr, pre, body)) in guarded_candidates.into_iter().enumerate() {
+    for (gi, (hdr, pre, body, body_set)) in guarded_candidates.into_iter().enumerate() {
         if let Some(bg) = budget
             && (gi & 7) == 0
         {
@@ -437,7 +442,6 @@ pub fn run_licm(
         else {
             continue;
         };
-        let body_set: HashSet<u32> = body.iter().copied().collect();
         let then_in = body_set.contains(&then_bb.0);
         let else_in = body_set.contains(&else_bb.0);
         if then_in == else_in {

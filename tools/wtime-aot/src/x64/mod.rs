@@ -40,7 +40,7 @@ use wtime_validate::DecodedModule;
 use asm::{Asm, Reloc, RelocTarget};
 use elf::{ElfExecLayout, ElfLayout, ExportDef};
 use ir::{IrFunc, OptIrScratch, lower_wasm_to_ir_with_budget_and_scratch};
-use lower::{TargetIsa, lower_ir_to_x64_with_budget};
+use lower::{TargetIsa, lower_ir_to_x64_with_outline};
 use module::{
     CompileBudget, MAX_CTX_BYTES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_RODATA_BYTES, X64ConstVal,
     X64Module, X64Target, x64_validate_features, x64_validate_limits,
@@ -221,6 +221,7 @@ pub const HELPER_ATOMIC_WAIT: u32 = 40;
 pub const HELPER_ATOMIC_NOTIFY: u32 = 41;
 pub const HELPER_STORE_EXN_ALLOC: u32 = 42;
 pub(crate) const NUM_HELPERS: usize = 43;
+const HELPER_STORE_GC_TRY_BUMP: u32 = NUM_HELPERS as u32;
 
 /// Per-signature `call_indirect` (or typed `call_ref`) dispatch table metadata in `.rodata` (or dynamic `Ctx` table).
 #[derive(Clone, Copy, Debug)]
@@ -706,6 +707,8 @@ pub struct X64CompileOptions {
     pub spectre_mitigations: bool,
     /// Enable SSA IR optimizations (`false` exercises `lower_wasm_to_ir_unopt` for differential tests).
     pub opt: bool,
+    /// Favor smaller machine code when SSA optimization is enabled.
+    pub optimize_for_size: bool,
     /// Run `verify_ir` and `verify_alloc` on every defined function during compilation.
     pub verify: bool,
     /// Optional private cache directory enabling content-addressed per-function incremental reuse.
@@ -739,6 +742,7 @@ impl Default for X64CompileOptions {
             guard_pages: false,
             spectre_mitigations: false,
             opt: true,
+            optimize_for_size: false,
             verify: true,
             inc_cache_dir: None,
             cache_key_salt: None,
@@ -1819,6 +1823,14 @@ fn compile_wasm_to_x64_so_inner(
     startup: Option<StartupBuild<'_>>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     let capture_blocks = startup.is_some();
+    let optimize_for_size = opts.opt && opts.optimize_for_size;
+    let cache_key_salt = opts.cache_key_salt.map(|salt| {
+        if optimize_for_size {
+            inc_cache::size_cache_salt(salt)
+        } else {
+            salt
+        }
+    });
     let plan = startup.as_ref().and_then(|(plan, _)| *plan);
     let t_total = Instant::now();
     let budget = CompileBudget::new(opts.deadline);
@@ -1864,7 +1876,7 @@ fn compile_wasm_to_x64_so_inner(
     let mut pre_admit_skip: Vec<bool> = Vec::new();
 
     if inc_enabled
-        && let (Some(cache_dir), Some(salt)) = (opts.inc_cache_dir.as_deref(), opts.cache_key_salt)
+        && let (Some(cache_dir), Some(salt)) = (opts.inc_cache_dir.as_deref(), cache_key_salt)
         && let Some((sh, spans)) = inc_cache::scan_wasm_shell_and_body_spans(
             wasm,
             &salt,
@@ -2195,7 +2207,7 @@ fn compile_wasm_to_x64_so_inner(
                 .map_err(X64CompileError::Failed)?,
         ],
     };
-    let helper_asms = match opts.target {
+    let mut helper_asms = match opts.target {
         X64Target::StoreCdylib => {
             store_rt::emit_store_helpers(&module, &layout, &ro, &tables, opts.isa.has_avx512)
                 .map_err(X64CompileError::Failed)?
@@ -2205,6 +2217,11 @@ fn compile_wasm_to_x64_so_inner(
                 .map_err(X64CompileError::Failed)?
         }
     };
+    if optimize_for_size && layout.is_store && module.uses_gc {
+        helper_asms.push(
+            store_rt::emit_store_gc_try_bump(opts.isa.has_avx2).map_err(X64CompileError::Failed)?,
+        );
+    }
     let first_outline_helper = helper_asms.len() as u32;
     let mut import_asms = Vec::new();
     let mut store_host_tramp_asms = Vec::new();
@@ -2324,7 +2341,7 @@ fn compile_wasm_to_x64_so_inner(
         Option<inc_cache::IncCacheData>,
     );
     let mut inc_ctx: Option<IncCtx> = if let (Some(cache_dir), Some(salt)) =
-        (opts.inc_cache_dir.as_deref(), opts.cache_key_salt)
+        (opts.inc_cache_dir.as_deref(), cache_key_salt)
         && opts.opt
         && default_hooks
         && opts.pgo_gen_path.is_none()
@@ -2826,7 +2843,7 @@ fn compile_wasm_to_x64_so_inner(
                         for ir in std::mem::take(&mut irs) {
                             opt_irs.push(Some(ir));
                         }
-                        let tr = opt::inline_small_helpers_subset_parallel_with_pre(
+                        let tr = opt::inline_small_helpers_subset_parallel_with_pre_and_pgo(
                             &mut opt_irs,
                             &in_cycle,
                             &topo,
@@ -2838,6 +2855,8 @@ fn compile_wasm_to_x64_so_inner(
                             Some(&pre_inline_callees),
                             Some(&pre_inst_counts),
                             Some(&pre_was_inlinable),
+                            None,
+                            optimize_for_size,
                             Some(&budget),
                         )
                         .map_err(map_worker_err)?
@@ -2910,7 +2929,7 @@ fn compile_wasm_to_x64_so_inner(
                                 });
                             let mut opt_irs: Vec<Option<IrFunc>> =
                                 std::mem::take(&mut irs).into_iter().map(Some).collect();
-                            opt::inline_small_helpers_subset_parallel_with_pre(
+                            opt::inline_small_helpers_subset_parallel_with_pre_and_pgo(
                                 &mut opt_irs,
                                 &in_cycle,
                                 &topo,
@@ -2922,6 +2941,8 @@ fn compile_wasm_to_x64_so_inner(
                                 Some(&pre_inline_callees),
                                 Some(&pre_inst_counts),
                                 Some(&pre_was_inlinable),
+                                None,
+                                optimize_for_size,
                                 Some(&budget),
                             )
                             .map_err(map_worker_err)?;
@@ -2948,10 +2969,11 @@ fn compile_wasm_to_x64_so_inner(
                             d_inline_effects = ti.elapsed();
                             Ok(Some(eff))
                         } else {
-                            opt::inline_small_helpers_with_pgo(
+                            opt::inline_small_helpers_with_policy(
                                 &mut irs,
                                 &module,
                                 opts.pgo_use.as_ref(),
+                                optimize_for_size,
                                 Some(&budget),
                             )
                             .map_err(map_worker_err)?;
@@ -3042,11 +3064,12 @@ fn compile_wasm_to_x64_so_inner(
                         (|| {
                             if let Some(ref eff) = effects {
                                 let ts = Instant::now();
-                                opt::optimize_func_stage2_with_options(
+                                opt::optimize_func_stage2_with_size(
                                     &mut ir,
                                     &module,
                                     eff,
                                     opts.spectre_mitigations,
+                                    optimize_for_size,
                                     Some(&budget),
                                     &mut scratch,
                                 )?;
@@ -3220,7 +3243,7 @@ fn compile_wasm_to_x64_so_inner(
                 }
                 let bi = order_5e[pos];
                 let te = Instant::now();
-                let res = lower::lower_ir_to_x64_with_outline(
+                let res = lower_ir_to_x64_with_outline(
                     &irs[bi],
                     &allocs[bi],
                     &module,
@@ -3232,6 +3255,7 @@ fn compile_wasm_to_x64_so_inner(
                     outline.function(bi).map(|f| (f, first_outline_helper)),
                     plan.and_then(|p| p.function(bi)),
                     capture_blocks,
+                    optimize_for_size,
                 );
                 loc_em = loc_em.saturating_add(te.elapsed().as_nanos() as u64);
                 match res {
@@ -3460,7 +3484,7 @@ fn compile_wasm_to_x64_so_inner(
             None
         };
 
-    let link_res: Result<(Vec<u8>, usize, usize), X64CompileError> = (|| {
+    let link_res: Result<(Vec<u8>, usize, usize, usize), X64CompileError> = (|| {
         let mut def_asms: Vec<Asm> = if link_cache.is_some() {
             Vec::new()
         } else {
@@ -3530,25 +3554,33 @@ fn compile_wasm_to_x64_so_inner(
         //     bytes yet, in deterministic order: 1. exports / `_start`, 2. shared helpers,
         //     3. import trampolines, 4. defined functions.
         let mut planned_text_len = 0usize;
-        let reserve_text_off = |planned: &mut usize, len: usize| -> Result<u64, X64CompileError> {
-            let fn_align = if len >= 256 { 32 } else { 16 };
-            let aligned = align_up_checked(*planned, fn_align).map_err(X64CompileError::Failed)?;
-            let next = aligned
-                .checked_add(len)
-                .ok_or_else(|| X64CompileError::Failed("x64: merged .text size overflow".into()))?;
-            if next > MAX_TOTAL_CODE_BYTES {
-                return Err(X64CompileError::Failed(format!(
-                    "x64: complete merged .text ({next} B) exceeds cap {MAX_TOTAL_CODE_BYTES} B"
-                )));
-            }
-            *planned = next;
-            Ok(aligned as u64)
-        };
+        let reserve_text_off =
+            |planned: &mut usize, len: usize, compact: bool| -> Result<u64, X64CompileError> {
+                let fn_align = if compact {
+                    1
+                } else if len >= 256 {
+                    32
+                } else {
+                    16
+                };
+                let aligned =
+                    align_up_checked(*planned, fn_align).map_err(X64CompileError::Failed)?;
+                let next = aligned.checked_add(len).ok_or_else(|| {
+                    X64CompileError::Failed("x64: merged .text size overflow".into())
+                })?;
+                if next > MAX_TOTAL_CODE_BYTES {
+                    return Err(X64CompileError::Failed(format!(
+                        "x64: complete merged .text ({next} B) exceeds cap {MAX_TOTAL_CODE_BYTES} B"
+                    )));
+                }
+                *planned = next;
+                Ok(aligned as u64)
+            };
 
         let mut export_defs: Vec<ExportDef<'_>> = Vec::with_capacity(export_asms.len());
         let mut export_text_offs: Vec<u64> = Vec::with_capacity(export_asms.len());
         for (i, asm) in export_asms.iter().enumerate() {
-            let off = reserve_text_off(&mut planned_text_len, asm.code.len())?;
+            let off = reserve_text_off(&mut planned_text_len, asm.code.len(), optimize_for_size)?;
             export_text_offs.push(off);
             match opts.target {
                 X64Target::BlotCdylib => {
@@ -3571,21 +3603,37 @@ fn compile_wasm_to_x64_so_inner(
 
         let mut helper_text_offs: Vec<u64> = Vec::with_capacity(helper_asms.len());
         for asm in &helper_asms {
-            helper_text_offs.push(reserve_text_off(&mut planned_text_len, asm.code.len())?);
+            helper_text_offs.push(reserve_text_off(
+                &mut planned_text_len,
+                asm.code.len(),
+                optimize_for_size,
+            )?);
         }
 
         let mut func_text_offs: Vec<u64> = Vec::with_capacity(n_imports + n_defs);
         for asm in &import_asms {
-            func_text_offs.push(reserve_text_off(&mut planned_text_len, asm.code.len())?);
+            func_text_offs.push(reserve_text_off(
+                &mut planned_text_len,
+                asm.code.len(),
+                optimize_for_size,
+            )?);
         }
         let mut store_host_tramp_offs: Vec<u64> = Vec::with_capacity(store_host_tramp_asms.len());
         for asm in &store_host_tramp_asms {
-            store_host_tramp_offs.push(reserve_text_off(&mut planned_text_len, asm.code.len())?);
+            store_host_tramp_offs.push(reserve_text_off(
+                &mut planned_text_len,
+                asm.code.len(),
+                optimize_for_size,
+            )?);
         }
         let mut store_export_tramp_offs: Vec<u64> =
             Vec::with_capacity(store_export_tramp_asms.len());
         for asm in &store_export_tramp_asms {
-            store_export_tramp_offs.push(reserve_text_off(&mut planned_text_len, asm.code.len())?);
+            store_export_tramp_offs.push(reserve_text_off(
+                &mut planned_text_len,
+                asm.code.len(),
+                optimize_for_size,
+            )?);
         }
         let pgo_order = opts
             .pgo_use
@@ -3661,7 +3709,13 @@ fn compile_wasm_to_x64_so_inner(
                 planned_text_len =
                     align_up_checked(planned_text_len, 32).map_err(X64CompileError::Failed)?;
             }
-            func_text_offs[n_imports + bi] = reserve_text_off(&mut planned_text_len, len)?;
+            func_text_offs[n_imports + bi] = reserve_text_off(
+                &mut planned_text_len,
+                len,
+                optimize_for_size
+                    && !split_layout
+                    && !opts.pgo_use.as_ref().is_some_and(|p| p.is_hot_func(bi)),
+            )?;
         }
         if split_layout {
             for &bi in text_order {
@@ -3671,8 +3725,11 @@ fn compile_wasm_to_x64_so_inner(
                 };
                 planned_text_len =
                     align_up_checked(planned_text_len, 32).map_err(X64CompileError::Failed)?;
-                let cold =
-                    reserve_text_off(&mut planned_text_len, asm.code.len() - split as usize)?;
+                let cold = reserve_text_off(
+                    &mut planned_text_len,
+                    asm.code.len() - split as usize,
+                    false,
+                )?;
                 cold_offsets[bi] = Some(cold);
                 let advance = cold - func_text_offs[n_imports + bi];
                 for sp in &mut asm.safepoints {
@@ -4384,10 +4441,10 @@ fn compile_wasm_to_x64_so_inner(
             PlannedElf::Exec(lay) => lay.emit(&rodata, &text, export_text_offs[0]),
         }
         .map_err(X64CompileError::Failed)?;
-        Ok((img, text_len, rodata_len))
+        Ok((img, text_len, text_len - defs_start_off, rodata_len))
     })();
 
-    let (img, text_len, rodata_len) = link_res?;
+    let (img, text_len, guest_text_len, rodata_len) = link_res?;
     let d_link = t_link.elapsed();
 
     if std::env::var_os("WTIME_AOT_TIMINGS").is_some_and(|v| v == "1") {
@@ -4398,7 +4455,7 @@ fn compile_wasm_to_x64_so_inner(
         let ra_ms = (ns_regalloc.load(Ordering::Relaxed) as f64) / 1e6;
         let em_ms = (ns_emit.load(Ordering::Relaxed) as f64) / 1e6;
         eprintln!(
-            "wtime-aot x64 timings: validate={:.2}ms admit={:.2}ms ssa_opt={:.2}ms(cpu) [l5a={:.2}+o5c={:.2}] inline_eff={:.2}ms regalloc={:.2}ms(cpu) elide={:.2}ms emit={:.2}ms(cpu) link={:.2}ms total={:.2}ms (fns={} reused={} workers={} text={}B rodata={}B)",
+            "wtime-aot x64 timings: validate={:.2}ms admit={:.2}ms ssa_opt={:.2}ms(cpu) [l5a={:.2}+o5c={:.2}] inline_eff={:.2}ms regalloc={:.2}ms(cpu) elide={:.2}ms emit={:.2}ms(cpu) link={:.2}ms total={:.2}ms (fns={} reused={} workers={} text={}B guest_text={}B rodata={}B)",
             d_validate.as_secs_f64() * 1000.0,
             d_admit.as_secs_f64() * 1000.0,
             ssa_ms,
@@ -4414,6 +4471,7 @@ fn compile_wasm_to_x64_so_inner(
             inc_reused_count,
             n_workers,
             text_len,
+            guest_text_len,
             rodata_len,
         );
     }
@@ -4908,7 +4966,7 @@ fn try_compile_defs_incremental(
                     outside_added = outside_added.saturating_add(add);
                 }
             }
-            let Some(mut track) = opt::inline_small_helpers_subset_parallel(
+            let Some(mut track) = opt::inline_small_helpers_subset_parallel_with_pre_and_pgo(
                 &mut work_irs,
                 &in_cycle,
                 &topo_bottom_up,
@@ -4917,6 +4975,11 @@ fn try_compile_defs_incremental(
                 outside_added,
                 opt::InlineMode::WarmSpeculative,
                 n_workers,
+                None,
+                None,
+                None,
+                None,
+                opts.optimize_for_size,
                 Some(budget),
             )
             .map_err(map_worker_err)?
@@ -5096,11 +5159,12 @@ fn try_compile_defs_incremental(
                     };
                     let step_res: Result<AllocResult, String> = (|| {
                         let ts = Instant::now();
-                        opt::optimize_func_stage2_with_options(
+                        opt::optimize_func_stage2_with_size(
                             &mut ir,
                             module,
                             &effects,
                             opts.spectre_mitigations,
+                            opts.optimize_for_size,
                             Some(budget),
                             &mut scratch,
                         )?;
@@ -5271,7 +5335,7 @@ fn try_compile_defs_incremental(
                 }
                 let bi = dirty_indices[pos];
                 let te = Instant::now();
-                let res = lower_ir_to_x64_with_budget(
+                let res = lower_ir_to_x64_with_outline(
                     opt_irs[bi].as_deref().unwrap(),
                     opt_allocs[bi].as_deref().unwrap(),
                     module,
@@ -5280,6 +5344,10 @@ fn try_compile_defs_incremental(
                     opts.isa,
                     fn_can_trap_ref,
                     Some(budget),
+                    None,
+                    None,
+                    false,
+                    opts.optimize_for_size,
                 );
                 loc_em = loc_em.saturating_add(te.elapsed().as_nanos() as u64);
                 match res {

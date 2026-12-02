@@ -923,6 +923,11 @@ pub struct RegallocScratch {
     fp_intervals: Vec<Interval>,
     active_gp: Vec<ActiveEntry>,
     active_fp: Vec<ActiveEntry>,
+    gc_safepoint_pos: Vec<u32>,
+    gc_call_safepoint_pos: Vec<u32>,
+    gc_safepoint_blocks: Vec<bool>,
+    gc_live_stamp: Vec<u32>,
+    gc_live_vals: Vec<u32>,
 }
 
 #[inline]
@@ -1423,13 +1428,16 @@ pub fn allocate_with_config_and_scratch(
     let val_remat_addr = &mut scratch.val_remat_addr;
     let clobbers = &mut scratch.clobbers;
     let mut slp_bcast_avoid_xmm0: Vec<u32> = Vec::new();
-    let mut gc_safepoint_pos: Vec<u32> = Vec::new();
-    let mut gc_call_safepoint_pos: Vec<u32> = Vec::new();
-    let mut gc_safepoint_blocks: Vec<bool> = if ir.uses_gc {
-        vec![false; n_ord]
-    } else {
-        Vec::new()
-    };
+    scratch.gc_safepoint_pos.clear();
+    scratch.gc_call_safepoint_pos.clear();
+    let gc_safepoint_pos = &mut scratch.gc_safepoint_pos;
+    let gc_call_safepoint_pos = &mut scratch.gc_call_safepoint_pos;
+    let gc_safepoint_blocks = &mut scratch.gc_safepoint_blocks;
+    reset_fill(
+        gc_safepoint_blocks,
+        if ir.uses_gc { n_ord } else { 0 },
+        false,
+    );
     let mut max_outgoing_arg_bytes = 0i32;
     let mut max_ret_buf_bytes = 0i32;
     let mut needs_store_saved_r15 = false;
@@ -4021,9 +4029,10 @@ pub fn allocate_with_config_and_scratch(
     // 6b. Build exact per-safepoint GC stack maps via reverse intra-block liveness from exact `saved_live_out`.
     let mut safepoints: Vec<SafepointPlan> = Vec::new();
     if ir.uses_gc && !gc_safepoint_pos.is_empty() {
-        let mut live_stamp = vec![0u32; n_vals];
+        let live_stamp = &mut scratch.gc_live_stamp;
+        let live_vals = &mut scratch.gc_live_vals;
+        reset_fill(live_stamp, n_vals, 0);
         let mut stamp = 0u32;
-        let mut live_vals: Vec<u32> = Vec::new();
         let insert_traced =
             |v: Val, live_stamp: &mut [u32], cur_stamp: u32, live_vals: &mut Vec<u32>| {
                 let vi = v.0 as usize;
@@ -4113,13 +4122,13 @@ pub fn allocate_with_config_and_scratch(
                         bits &= bits - 1;
                         let c = (w << 6) + tz;
                         let vi = cb_vals[c];
-                        insert_traced(Val(vi), &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(Val(vi), live_stamp, stamp, live_vals);
                     }
                 }
             } else if !saved_sparse_live_out.is_empty() {
                 for &c in &saved_sparse_live_out[oi] {
                     let vi = cb_vals[c as usize];
-                    insert_traced(Val(vi), &mut live_stamp, stamp, &mut live_vals);
+                    insert_traced(Val(vi), live_stamp, stamp, live_vals);
                 }
             }
             let bb = &ir.blocks[bid as usize];
@@ -4128,21 +4137,21 @@ pub fn allocate_with_config_and_scratch(
                     args, catch_args, ..
                 } => {
                     for &v in ir.pool_slice(catch_args) {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     }
                     snapshot_plan(
                         bid,
                         u32::MAX,
                         false,
                         cfg.is_store,
-                        &mut live_vals,
-                        &live_stamp,
+                        live_vals,
+                        live_stamp,
                         stamp,
                         &locs,
                         &mut safepoints,
                     )?;
                     for &v in ir.pool_slice(args) {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     }
                 }
                 Term::CallIndirectCatch {
@@ -4152,22 +4161,22 @@ pub fn allocate_with_config_and_scratch(
                     ..
                 } => {
                     for &v in ir.pool_slice(catch_args) {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     }
                     snapshot_plan(
                         bid,
                         u32::MAX,
                         false,
                         cfg.is_store,
-                        &mut live_vals,
-                        &live_stamp,
+                        live_vals,
+                        live_stamp,
                         stamp,
                         &locs,
                         &mut safepoints,
                     )?;
-                    insert_traced(idx, &mut live_stamp, stamp, &mut live_vals);
+                    insert_traced(idx, live_stamp, stamp, live_vals);
                     for &v in ir.pool_slice(args) {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     }
                 }
                 Term::ReturnCall { args, .. } | Term::ReturnCallIndirect { args, .. } => {
@@ -4187,12 +4196,12 @@ pub fn allocate_with_config_and_scratch(
                         });
                     }
                     bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     });
                 }
                 _ => {
                     bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     });
                 }
             }
@@ -4210,8 +4219,8 @@ pub fn allocate_with_config_and_scratch(
                             ii as u32,
                             false,
                             cfg.is_store,
-                            &mut live_vals,
-                            &live_stamp,
+                            live_vals,
+                            live_stamp,
                             stamp,
                             &locs,
                             &mut safepoints,
@@ -4220,7 +4229,7 @@ pub fn allocate_with_config_and_scratch(
                     _ => {}
                 }
                 inst.op.for_each_use(&ir.val_pool, |v| {
-                    insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                    insert_traced(v, live_stamp, stamp, live_vals);
                 });
                 if inst.op.is_gc_alloc() {
                     snapshot_plan(
@@ -4228,8 +4237,8 @@ pub fn allocate_with_config_and_scratch(
                         ii as u32,
                         true,
                         true,
-                        &mut live_vals,
-                        &live_stamp,
+                        live_vals,
+                        live_stamp,
                         stamp,
                         &locs,
                         &mut safepoints,

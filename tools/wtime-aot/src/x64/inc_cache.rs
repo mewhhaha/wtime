@@ -30,7 +30,7 @@ use super::opt::{FnElideInput, FnOwnEffects, ModuleEffects};
 use super::{CtxLayout, NUM_HELPERS, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 40;
+const FORMAT_VERSION: u32 = 41;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 1;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -214,6 +214,14 @@ fn hash_func_type(h: &mut Sha256, ft: &FuncType) {
     for &r in &ft.results {
         hash_val_type(h, r);
     }
+}
+
+/// Separates size-mode cache entries in both the ABI and validation-index namespaces.
+pub(super) fn size_cache_salt(salt: [u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"x64 optimize_for_size\0");
+    h.update(&salt);
+    h.finish()
 }
 
 /// Computes the exact module-wide ABI & layout fingerprint that every cached function depends on.

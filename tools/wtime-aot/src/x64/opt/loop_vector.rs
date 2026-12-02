@@ -3125,7 +3125,14 @@ pub(super) fn vectorize_byte_blur3_loops(ir: &mut IrFunc, module: &X64Module) ->
 pub(super) fn vectorize_pure_outer_loops(ir: &mut IrFunc, dom: &CfgDom) -> Res<bool> {
     use crate::x64::ir::{MAX_OUTER_SIMD_VREGS, OuterSimdLoopDesc, OuterSimdStep};
 
-    if ir.blocks.len() < 3 || dom.rpo.is_empty() {
+    if ir.blocks.len() < 3
+        || dom.rpo.is_empty()
+        || !ir
+            .blocks
+            .iter()
+            .skip(1)
+            .any(|b| b.is_loop_header && b.params.len() == 2)
+    {
         return Ok(false);
     }
 
