@@ -102,7 +102,7 @@ Measured `2026-12-02` on the same host (`AMD Ryzen 7 7800X3D`, Linux `7.3.5`, `r
 
 - **AArch64 `StoreCdylib` incremental cache (`a64-inc` v24 + `.vidx` + `.delta`)**: 160-function `StoreCdylib` module reuses **159 / 160** functions on a 1-function edit with a **258 B** `.delta` sidecar vs. **24,645 B** base `.bin` (~95× smaller write) and 100% byte-identical ELF parity across `{Speed, Size} × {Inline, Shared}` and WasmGC safepoints.
 - **AArch64 WasmGC allocation batching & loop-interrupt hoisting**: folding consecutive fixed allocations reduces bump-pointer stores and safepoints from **4→1** and **8→1** (shrinking inline `.text` on the 11-allocation nested GC fixture from **4,848 B → 4,384 B**, **−464 B**), while hoisting the Store interrupt pointer into a free callee-saved GP register cuts loop-header interrupt polls from **16 B → 8 B** (**−50%**) and **16 B → 12 B** under full register pressure.
-- **`--backend rust` `BlotMemory` lock-elision fast path**: inlining `BlotMemory` bounds checks and gating worker locks behind compile-time `BLOT_MAY_HAVE_WORKERS` + `#[cold]` slow paths recovered **3.7×–14.0×** on the 6 self-contained kernels (`matmul_f64` `4,058 → 289 µs`, `image_filter` `123 → 13.1 µs`, `parser_hash` `28.9 → 5.4 µs`, `ecs_kernel` `84.9 → 23.1 µs`) with 6/6 byte-exact parity hashes.
+- **`--backend rust` `WtimeMemory` lock-elision fast path**: inlining `WtimeMemory` bounds checks and gating worker locks behind compile-time `WTIME_MAY_HAVE_WORKERS` + `#[cold]` slow paths recovered **3.7×–14.0×** on the 6 self-contained kernels (`matmul_f64` `4,058 → 289 µs`, `image_filter` `123 → 13.1 µs`, `parser_hash` `28.9 → 5.4 µs`, `ecs_kernel` `84.9 → 23.1 µs`) with 6/6 byte-exact parity hashes.
 
 ---
 

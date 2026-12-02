@@ -2,7 +2,7 @@
 """Reproducible benchmark harness for wtime-aot README charts.
 
 Measures four separate categories on the host machine and writes JSON for chart.py:
-  1. Blot game runtime (real 4,935-fn gdev: wtime-aot x64, wtime-aot c -O2, Wasmtime)
+  1. AOT game runtime (real 4,935-fn gdev: wtime-aot x64, wtime-aot c -O2, Wasmtime)
   2. Representative Wasm kernels runtime (wtime-aot x64, c -O2, rust -O3, V8/Node)
   3. Cold compilation time (multi-core --jobs 0, fresh cache: x64, c -O2, rust -O3, Wasmtime)
   4. Hot compilation & warm cache-hit time (incremental 1-fn edit, warm pen load, build --cache hit)
@@ -11,7 +11,7 @@ Usage:
     # Self-contained kernel suite (runs anywhere with clang, rustc, and node):
     python3 -B tools/wtime-aot/bench.py --kernels-only -o tools/wtime-aot/charts/results.json
 
-    # Full suite including an external Blot game package (e.g. gdev):
+    # Full suite including an external AOT game package (e.g. gdev):
     python3 -B tools/wtime-aot/bench.py --pen /path/to/pen --gdev-wasm /path/to/game.wasm --gdev-pkg /path/to/package/game -o tools/wtime-aot/charts/results.json
 """
 
@@ -63,7 +63,7 @@ int main(int argc, char **argv) {
         double t0 = now_ns();
         void *dl = dlopen(argv[2], RTLD_NOW);
         if (!dl) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
-        fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
+        fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
         if (!b_new) { fprintf(stderr, "dlsym failed\n"); return 4; }
         double elapsed_ms = (now_ns() - t0) / 1e6;
         printf("%.3f\n", elapsed_ms);
@@ -83,9 +83,9 @@ int main(int argc, char **argv) {
 
     void *dl = dlopen(so_path, RTLD_NOW);
     if (!dl) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call_export b_call = (fn_call_export)dlsym(dl, "blot_aot_call_export");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop b_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call_export b_call = (fn_call_export)dlsym(dl, "wtime_aot_call_export");
     uint8_t tr = 0;
     void *h = b_new(NULL, NULL, 0, &tr);
     if (!h) { fprintf(stderr, "new failed tr=%u\n", tr); return 4; }
@@ -194,7 +194,7 @@ def enc_body(locals_spec: list[tuple[int, int]], body: bytearray | bytes) -> byt
 
 
 def build_ecs_kernel_wasm() -> bytes:
-    """Blot-like ECS + physics + bulk-copy kernel (fixed 256 KiB memory, 5 fns)."""
+    """wtime-aot cdylib-like ECS + physics + bulk-copy kernel (fixed 256 KiB memory, 5 fns)."""
     types = bytearray([4])
     types += bytes([0x60, 3, 0x7C, 0x7C, 0x7C, 1, 0x7C])
     types += bytes([0x60, 2, 0x7F, 0x7F, 1, 0x7F])
@@ -206,7 +206,7 @@ def build_ecs_kernel_wasm() -> bytes:
     globs += bytes([0x7C, 1, 0x44]) + struct.pack("<d", 0.016666667) + bytes([0x0B])
     globs += bytes([0x7F, 1, 0x41]) + leb_i32(1337) + bytes([0x0B])
     exps = bytearray([3])
-    for name, kind, idx in [("blot:memory", 2, 0), ("prepare", 0, 3), ("run", 0, 4)]:
+    for name, kind, idx in [("wtime:memory", 2, 0), ("prepare", 0, 3), ("run", 0, 4)]:
         nb = name.encode()
         exps += leb_u32(len(nb)) + nb + bytes([kind]) + leb_u32(idx)
 
@@ -305,9 +305,9 @@ def strip_gdev_kernel(src_path: Path, dst_path: Path) -> None:
         if sid == 0:
             nlen, j = read_leb(payload, 0)
             cname = payload[j : j + nlen]
-            if cname == b"blot:kernels":
+            if cname == b"wtime:kernels":
                 continue
-            if cname == b"blot:abi":
+            if cname == b"wtime:abi":
                 payload = leb_u32(len(cname)) + cname + b"\x08\x01\x04main\x04\x06\x06\x00\x00"
         elif sid == 7:
             cnt, j = read_leb(payload, 0)
@@ -319,7 +319,7 @@ def strip_gdev_kernel(src_path: Path, dst_path: Path) -> None:
                 kind = payload[j]
                 j += 1
                 idx, j = read_leb(payload, j)
-                if name not in (b"blot:kernel_ctx:plan_routes", b"blot:kernel_clear:plan_routes", b"plan_routes"):
+                if name not in (b"wtime:kernel_ctx:plan_routes", b"wtime:kernel_clear:plan_routes", b"plan_routes"):
                     kept.append((name, kind, idx))
             np = bytearray(leb_u32(len(kept)))
             for name, kind, idx in kept:
@@ -505,7 +505,7 @@ def main() -> None:
     if run_gdev:
         if args.pen is None or args.gdev_wasm is None or args.gdev_pkg is None:
             raise SystemExit(
-                "External Blot game paths are not configured. Pass --kernels-only to run the self-contained "
+                "External AOT game paths are not configured. Pass --kernels-only to run the self-contained "
                 "kernel benchmarks, --large-wasm PATH for large-module compile/load benchmarks, or supply "
                 "--pen, --gdev-wasm, and --gdev-pkg."
             )
@@ -562,7 +562,7 @@ def main() -> None:
 
             gdev_fn_count = count_defined_functions(gdev_wasm)
             # ------------------------------------------------------------------
-            # 1. Blot game runtime (real gdev, CPU 0 pinned, 600 frames)
+            # 1. AOT game runtime (real gdev, CPU 0 pinned, 600 frames)
             # ------------------------------------------------------------------
             print("=== [1/4] Real gdev runtime (%d fns, 600 frames x %d rounds, CPU 0) ===" % (gdev_fn_count, args.gdev_rounds), flush=True)
             wt_cache = td / "gdev_wt_cache"; wt_cache.mkdir(mode=0o700)
@@ -657,7 +657,7 @@ def main() -> None:
                     cc.mkdir(mode=0o700)
                     cmd = [
                         str(wtime_aot_bin), "build", str(wpath),
-                        "--cache", str(cc), "--blot-cdylib", "--backend", backend,
+                        "--cache", str(cc), "--cdylib", "--backend", backend,
                         "--target-cpu", "native", "--jobs", "0",
                     ] + extra
                     dt_ms, out_path = time_cmd_ms(cmd)
@@ -669,7 +669,7 @@ def main() -> None:
                 # Measure warm build --cache hit latency (fresh CLI invocation)
                 cmd_warm = [
                     str(wtime_aot_bin), "build", str(wpath),
-                    "--cache", str(warm_caches[backend]), "--blot-cdylib", "--backend", backend,
+                    "--cache", str(warm_caches[backend]), "--cdylib", "--backend", backend,
                     "--target-cpu", "native", "--jobs", "0",
                 ] + extra
                 for _ in range(args.hot_rounds):
@@ -754,7 +754,7 @@ def main() -> None:
                 xc_cli = td / f"gdev_cold_x64_cli_{cr}"; xc_cli.mkdir(mode=0o700)
                 dt_x64_cli, _ = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(gdev_wasm),
-                    "--cache", str(xc_cli), "--blot-cdylib", "--backend", "x64",
+                    "--cache", str(xc_cli), "--cdylib", "--backend", "x64",
                     "--target-cpu", "native", "--jobs", "0",
                 ])
                 gdev_cold_cli["x64"].append(dt_x64_cli)
@@ -786,7 +786,7 @@ def main() -> None:
                 cc_cli = td / f"gdev_cold_c_cli_{cr}"; cc_cli.mkdir(mode=0o700)
                 dt_c_cli, _ = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(gdev_wasm),
-                    "--cache", str(cc_cli), "--blot-cdylib", "--backend", "c",
+                    "--cache", str(cc_cli), "--cdylib", "--backend", "c",
                     "--c-opt", "auto", "--target-cpu", "native", "--jobs", "0",
                 ])
                 gdev_cold_cli["c"].append(dt_c_cli)
@@ -818,13 +818,13 @@ def main() -> None:
             x64_cli_warm = td / "gdev_cli_warm_x64"; x64_cli_warm.mkdir(mode=0o700)
             time_cmd_ms([
                 str(wtime_aot_bin), "build", str(gdev_wasm),
-                "--cache", str(x64_cli_warm), "--blot-cdylib", "--backend", "x64",
+                "--cache", str(x64_cli_warm), "--cdylib", "--backend", "x64",
                 "--target-cpu", "native", "--jobs", "0",
             ])
             c_cli_warm = td / "gdev_cli_warm_c"; c_cli_warm.mkdir(mode=0o700)
             time_cmd_ms([
                 str(wtime_aot_bin), "build", str(gdev_wasm),
-                "--cache", str(c_cli_warm), "--blot-cdylib", "--backend", "c",
+                "--cache", str(c_cli_warm), "--cdylib", "--backend", "c",
                 "--c-opt", "auto", "--target-cpu", "native", "--jobs", "0",
             ])
             for ir in range(args.cold_rounds):
@@ -844,7 +844,7 @@ def main() -> None:
 
                 dt_x64_cli, _ = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(ed_wasm),
-                    "--cache", str(x64_cli_warm), "--blot-cdylib", "--backend", "x64",
+                    "--cache", str(x64_cli_warm), "--cdylib", "--backend", "x64",
                     "--target-cpu", "native", "--jobs", "0",
                 ])
                 inc_cli_samples["x64"].append(dt_x64_cli)
@@ -860,7 +860,7 @@ def main() -> None:
 
                 dt_c_cli, _ = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(ed_wasm),
-                    "--cache", str(c_cli_warm), "--blot-cdylib", "--backend", "c",
+                    "--cache", str(c_cli_warm), "--cdylib", "--backend", "c",
                     "--c-opt", "auto", "--target-cpu", "native", "--jobs", "0",
                 ])
                 inc_cli_samples["c"].append(dt_c_cli)
@@ -896,13 +896,13 @@ def main() -> None:
             for _ in range(args.hot_rounds):
                 dt_x64, _ = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(gdev_wasm),
-                    "--cache", str(x64_cli_warm), "--blot-cdylib", "--backend", "x64",
+                    "--cache", str(x64_cli_warm), "--cdylib", "--backend", "x64",
                     "--target-cpu", "native", "--jobs", "0",
                 ])
                 gdev_build_hit["x64"].append(dt_x64)
                 dt_c, _ = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(gdev_wasm),
-                    "--cache", str(c_cli_warm), "--blot-cdylib", "--backend", "c",
+                    "--cache", str(c_cli_warm), "--cdylib", "--backend", "c",
                     "--c-opt", "auto", "--target-cpu", "native", "--jobs", "0",
                 ])
                 gdev_build_hit["c"].append(dt_c)
@@ -940,7 +940,7 @@ def main() -> None:
                 xc = td / f"large_cold_x64_{cr}"; xc.mkdir(mode=0o700)
                 dt_x64, x64_out = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(large_wasm),
-                    "--cache", str(xc), "--blot-cdylib", "--backend", "x64",
+                    "--cache", str(xc), "--cdylib", "--backend", "x64",
                     "--target-cpu", "native", "--jobs", "0",
                 ])
                 large_cold["x64"].append(dt_x64)
@@ -960,7 +960,7 @@ def main() -> None:
                     try:
                         dt_c, c_out = time_cmd_ms([
                             str(wtime_aot_bin), "build", str(large_wasm),
-                            "--cache", str(cc), "--blot-cdylib", "--backend", "c",
+                            "--cache", str(cc), "--cdylib", "--backend", "c",
                             "--c-opt", "auto", "--target-cpu", "native", "--jobs", "0",
                         ])
                         large_cold.setdefault("c", []).append(dt_c)
@@ -1008,7 +1008,7 @@ def main() -> None:
                 edit_one_func_nop(large_wasm, ed_wasm, nop_count=ir + 1)
                 dt_x64, _ = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(ed_wasm),
-                    "--cache", str(last_x64_cache), "--blot-cdylib", "--backend", "x64",
+                    "--cache", str(last_x64_cache), "--cdylib", "--backend", "x64",
                     "--target-cpu", "native", "--jobs", "0",
                 ])
                 inc_samples["x64"].append(dt_x64)
@@ -1016,7 +1016,7 @@ def main() -> None:
                 if c_supported and last_c_cache is not None:
                     dt_c, _ = time_cmd_ms([
                         str(wtime_aot_bin), "build", str(ed_wasm),
-                        "--cache", str(last_c_cache), "--blot-cdylib", "--backend", "c",
+                        "--cache", str(last_c_cache), "--cdylib", "--backend", "c",
                         "--c-opt", "auto", "--target-cpu", "native", "--jobs", "0",
                     ])
                     inc_samples["c"].append(dt_c)
@@ -1053,14 +1053,14 @@ def main() -> None:
             for _ in range(args.hot_rounds):
                 dt_x64, _ = time_cmd_ms([
                     str(wtime_aot_bin), "build", str(large_wasm),
-                    "--cache", str(last_x64_cache), "--blot-cdylib", "--backend", "x64",
+                    "--cache", str(last_x64_cache), "--cdylib", "--backend", "x64",
                     "--target-cpu", "native", "--jobs", "0",
                 ])
                 large_hit["x64"].append(dt_x64)
                 if c_supported and last_c_cache is not None:
                     dt_c, _ = time_cmd_ms([
                         str(wtime_aot_bin), "build", str(large_wasm),
-                        "--cache", str(last_c_cache), "--blot-cdylib", "--backend", "c",
+                        "--cache", str(last_c_cache), "--cdylib", "--backend", "c",
                         "--c-opt", "auto", "--target-cpu", "native", "--jobs", "0",
                     ])
                     large_hit["c"].append(dt_c)

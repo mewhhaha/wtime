@@ -4,7 +4,7 @@ use std::process::Command;
 use super::get_oracle_driver;
 use super::helpers::{
     ArgSpec, OracleCall, Outcome, RetMode, assert_oracle_matrix, assert_oracle_matrix_with_gc_heap,
-    c, run_blot_so, run_wtime_oracle,
+    c, run_cdylib_so, run_wtime_oracle,
 };
 use crate::x64::tests_unit::{
     code_sec, enc_body, export_sec, func_sec, leb_u32, section, wasm_module,
@@ -1190,7 +1190,7 @@ fn oracle_wasm_gc_cheney_4kib_stress_cycles_deep_stack_and_growth() {
         .expect("compile OOM-capped GC module");
         let so_path = root.0.join("gc_oom.so");
         fs::write(&so_path, &so_bytes).unwrap();
-        let oom_trace = run_blot_so(
+        let oom_trace = run_cdylib_so(
             driver,
             &so_path,
             &[c("stress_growth", ArgSpec::I32(500))],

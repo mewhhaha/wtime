@@ -2570,7 +2570,7 @@ truncate!(
 /// larger sparse virtual reservations (`Memory`/`Memory32` in `#![forbid(unsafe_code)]`
 /// safe Rust) use `vec![0u8; n]` after verifying reservation so the OS backs
 /// untouched pages lazily instead of faulting gigabytes of physical RAM.
-/// (`--blot-cdylib` allocates its capped backing directly via `alloc_zeroed`.)
+/// (`--cdylib` allocates its capped backing directly via `alloc_zeroed`.)
 fn zeroed(n: usize) -> R<Vec<u8>> {
     if n == 0 {
         return Ok(Vec::new());

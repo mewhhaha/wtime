@@ -38,7 +38,7 @@ pub(super) fn verify_disasm_aarch64(label: &str, elf_bytes: &[u8]) {
 }
 
 /// Runs `(name, arg)` through both `wtime-runtime` and the compiled AArch64 ELF64 binary
-/// (via `blot_aot_new` + `blot_aot_call_export` inside `A64Vm`) and asserts bit-exact parity!
+/// (via `wtime_aot_new` + `wtime_aot_call_export` inside `A64Vm`) and asserts bit-exact parity!
 pub(super) fn assert_aarch64_oracle(
     label: &str,
     wasm: &[u8],
@@ -48,7 +48,7 @@ pub(super) fn assert_aarch64_oracle(
     let img = compile_wasm_to_aarch64_for_test(
         wasm,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 0,
             deadline: None,
@@ -78,15 +78,15 @@ pub(super) fn assert_aarch64_image_matches_oracle(
     let linker = Linker::new(&engine);
     let inst = linker.instantiate(&mut store, &compiled).unwrap();
 
-    // 2. Emulated AArch64 instance calling real `blot_aot_new` & `blot_aot_call_export`!
+    // 2. Emulated AArch64 instance calling real `wtime_aot_new` & `wtime_aot_call_export`!
     let mut vm = A64Vm::new(img);
     let exp_map: BTreeMap<String, u64> = img.export_vaddrs.iter().cloned().collect();
-    let fn_new = exp_map["blot_aot_new"];
-    let fn_call = exp_map["blot_aot_call_export"];
-    let fn_ver = exp_map["blot_aot_abi_version"];
+    let fn_new = exp_map["wtime_aot_new"];
+    let fn_call = exp_map["wtime_aot_call_export"];
+    let fn_ver = exp_map["wtime_aot_abi_version"];
 
     vm.run_until_ret(fn_ver, 100).unwrap();
-    assert_eq!(vm.x[0], 1, "{label}: blot_aot_abi_version must return 1");
+    assert_eq!(vm.x[0], 1, "{label}: wtime_aot_abi_version must return 1");
 
     let scratch_page = vm.alloc_seg(4096);
     let trap_ptr = scratch_page;
@@ -99,7 +99,7 @@ pub(super) fn assert_aarch64_image_matches_oracle(
     vm.x[3] = trap_ptr;
     vm.run_until_ret(fn_new, 10_000_000).unwrap();
     let ctx_ptr = vm.x[0];
-    assert_ne!(ctx_ptr, 0, "{label}: blot_aot_new returned NULL");
+    assert_ne!(ctx_ptr, 0, "{label}: wtime_aot_new returned NULL");
 
     for &(fname, ref arg) in calls {
         let External::Func(fhandle) = inst.export(&store, fname).unwrap() else {
@@ -161,7 +161,7 @@ pub(super) fn assert_aarch64_image_matches_oracle(
 
     if mem_check_len > 0 {
         let External::Memory(mhandle) = inst
-            .export(&store, "blot:memory")
+            .export(&store, "wtime:memory")
             .or_else(|_| inst.export(&store, "memory"))
             .unwrap()
         else {

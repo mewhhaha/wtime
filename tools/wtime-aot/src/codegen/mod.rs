@@ -8,7 +8,7 @@ use wtime_validate::validate;
 mod abi;
 mod analysis;
 mod arith;
-mod blot;
+mod cdylib;
 mod control;
 mod function;
 mod mem;
@@ -31,11 +31,11 @@ enum Kind {
     If,
 }
 
-/// Output crate kind: standalone Goose CLI executable or Blot ABI 8 shared library.
+/// Output crate kind: standalone Goose CLI executable or wtime-aot cdylib ABI 8 shared library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     GooseBin,
-    BlotCdylib,
+    Cdylib,
 }
 
 /// A functions file is closed once it holds this many bytes. rustc's
@@ -123,7 +123,7 @@ pub fn generate(
     generate_target(bytes, out, name, rt, module_path, flat64, Target::GooseBin)
 }
 
-/// Generates a crate for `target` (Goose CLI binary or Blot ABI 8 cdylib).
+/// Generates a crate for `target` (Goose CLI binary or wtime-aot cdylib ABI 8 cdylib).
 #[allow(dead_code)]
 pub fn generate_target(
     bytes: &[u8],
@@ -173,9 +173,9 @@ pub fn generate_target_with_deadline(
     check_dl("rust codegen validate")?;
     let m = validated.decoded();
     let module = Module::new(m, flat64, target)?;
-    if target == Target::BlotCdylib && module.memory64 {
+    if target == Target::Cdylib && module.memory64 {
         return Err(
-            "Rust backend does not support memory64 Blot cdylibs; use --backend x64 or --backend c"
+            "Rust backend does not support memory64 cdylibs; use --backend x64 or --backend c"
                 .into(),
         );
     }
@@ -237,7 +237,7 @@ pub fn generate_target_with_deadline(
     } else {
         16
     };
-    let lib_section = if target == Target::BlotCdylib {
+    let lib_section = if target == Target::Cdylib {
         "\n[lib]\ncrate-type = [\"cdylib\"]\n"
     } else {
         ""
@@ -259,10 +259,10 @@ pub fn generate_target_with_deadline(
         &package(&core, &format!("wtime-aot-rt = {{ path = {rt:?} }}\n")),
     )?;
     write(&out.join("core/src/lib.rs"), &module.core(m)?)?;
-    if target == Target::BlotCdylib {
+    if target == Target::Cdylib {
         write(
-            &out.join("core/src/blot_memory.rs"),
-            include_str!("blot_memory.rs"),
+            &out.join("core/src/cdylib_memory.rs"),
+            include_str!("cdylib_memory.rs"),
         )?;
     }
     let file_head = format!(
@@ -302,8 +302,8 @@ pub fn generate_target_with_deadline(
             let main = module.main(m, &mut data, module_path, &ident(&core), &paths)?;
             write(&out.join("src/main.rs"), &main)?;
         }
-        Target::BlotCdylib => {
-            let lib = module.blot_lib(m, &mut data, &ident(&core), &paths)?;
+        Target::Cdylib => {
+            let lib = module.cdylib_lib(m, &mut data, &ident(&core), &paths)?;
             write(&out.join("src/lib.rs"), &lib)?;
         }
     }

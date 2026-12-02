@@ -12,7 +12,7 @@ pub const X64_ADMISSION_REJECTED_EXIT_CODE: i32 = 4;
 /// Maximum Wasm input module size accepted by `--backend x64` (64 MiB).
 pub const MAX_WASM_BYTES_X64: usize = 64 << 20;
 
-/// Maximum synchronous `blot_aot_active_*` callback reentry depth.
+/// Maximum synchronous `wtime_aot_active_*` callback reentry depth.
 pub const MAX_ACTIVE_REENTRY_DEPTH: u32 = 16;
 
 /// Dedicated guest stack geometry: 64 KiB `PROT_NONE` guard + 8 MiB usable RW stack,
@@ -22,7 +22,7 @@ pub const GUEST_STACK_USABLE_BYTES: usize = 8 << 20;
 pub const GUEST_STACK_TOTAL_BYTES: usize = GUEST_STACK_GUARD_BYTES + GUEST_STACK_USABLE_BYTES;
 pub const GUEST_STACK_FLOOR_HEADROOM: usize = 128 << 10;
 
-// ---- `Ctx` (`BlotHandle`) byte-for-byte fixed header offsets ----
+// ---- `Ctx` (`WtimeHandle`) byte-for-byte fixed header offsets ----
 pub const OFF_MEM_BASE: i32 = 0;
 pub const OFF_MEM_LEN: i32 = 8;
 pub const OFF_MEM_MAX_PAGES: i32 = 16;
@@ -46,11 +46,11 @@ pub const OFF_SCRATCH_V128: i32 = 128;
 /// (covers every `u32::MAX + u32::MAX + 16` static+dynamic address with `64 KiB` to spare).
 pub const GUARD_RESERVE_BYTES: u64 = (1u64 << 33) + 65_536;
 
-/// Standalone executable runtime fields inside `Ctx` (unused by Blot cdylib).
+/// Standalone executable runtime fields inside `Ctx` (unused by cdylib).
 pub const OFF_EXEC_ARGC: i32 = 144;
 pub const OFF_EXEC_ARGV: i32 = 152;
-/// Opt-in `--blot-cdylib --guard-pages` per-invocation SIGSEGV recovery slots inside `Ctx`
-/// (reusing `OFF_EXEC_ARGC` / `OFF_EXEC_ARGV`, which are unused by Blot cdylib).
+/// Opt-in `--cdylib --guard-pages` per-invocation SIGSEGV recovery slots inside `Ctx`
+/// (reusing `OFF_EXEC_ARGC` / `OFF_EXEC_ARGV`, which are unused by cdylib).
 pub const OFF_GUARD_RESUME_PC: i32 = 144;
 pub const OFF_GUARD_RESUME_SP: i32 = 152;
 pub const OFF_EXEC_CLOCK_ORIGIN: i32 = 160;
@@ -141,8 +141,8 @@ pub const TRAP_EXIT: u8 = 20;
 pub const TRAP_STOP_ITER: u8 = 21;
 pub const TRAP_UNSUPPORTED_ISA: u8 = 22;
 /// Internal guest-only trap register sentinel (`R11d` / `W16`) signalling an in-flight Wasm
-/// exception. Caught exclusively by `try_table` handlers; mapped to `TRAP_UNREACHABLE` at Blot ABI 8
-/// outer boundaries so the canonical Blot trap table `1..=22` remains unchanged across all backends.
+/// exception. Caught exclusively by `try_table` handlers; mapped to `TRAP_UNREACHABLE` at wtime-aot cdylib ABI 8
+/// outer boundaries so the canonical cdylib trap table `1..=22` remains unchanged across all backends.
 pub const INTERNAL_EXN_SIGNAL: u8 = 0xff;
 /// Demand-paged RW exception arena slab size (4 MiB; zero physical pages touched until thrown).
 pub const EXN_SLAB_BYTES: usize = 4 << 20;
@@ -239,7 +239,7 @@ pub struct CtxLayout {
     pub memory64: bool,
     /// `true` iff linear memory 0 reserves an `8 GiB + 64 KiB` `PROT_NONE` guard region with
     /// a `SIGSEGV` handler for `memory32` (default on standalone `ET_EXEC`; opt-in via
-    /// `--guard-pages` on `--blot-cdylib`).
+    /// `--guard-pages` on `--cdylib`).
     pub use_guard_pages: bool,
     /// Emit hardware speculation barriers after guest bounds and dispatch checks.
     pub spectre_mitigations: bool,

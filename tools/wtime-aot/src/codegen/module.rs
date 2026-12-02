@@ -63,7 +63,7 @@ pub(crate) struct Module {
     pub(crate) ci_reg_globals: Vec<Vec<u32>>,
     /// Whether each import never returns (`goose.abort`, `goose.exit`, `proc_exit`).
     pub(crate) noreturn_imports: Vec<bool>,
-    /// Whether each import can re-enter guest functions (`goose.reserve` or Blot arena hooks).
+    /// Whether each import can re-enter guest functions (`goose.reserve` or cdylib arena hooks).
     pub(crate) reserve_imports: Vec<bool>,
     /// Transitive non-const global reads per function.
     pub(crate) fn_reads: Vec<BitSet>,
@@ -109,7 +109,7 @@ pub(crate) struct Module {
     /// Per-defined-function cold hint mask from the optional `"squid:cold"` v1 custom section.
     pub(crate) squid_cold_funcs: Vec<bool>,
     /// Static `table 0` length and `(slot, func_idx, is64)` entries eligible for
-    /// `blot_aot_call_pure_worker` (`(i32×4)->i32` or `(i64×4)->i64`, defined functions only).
+    /// `wtime_aot_call_pure_worker` (`(i32×4)->i32` or `(i64×4)->i64`, defined functions only).
     pub(crate) pure_worker_table_len: u32,
     pub(crate) pure_workers: Vec<(u32, usize, bool)>,
 }
@@ -162,7 +162,7 @@ impl Module {
             return Err("host view must target extra memory >= 1".into());
         }
         if m.memories.len() > 1 {
-            if target != Target::BlotCdylib {
+            if target != Target::Cdylib {
                 return Err("more than one memory is not supported".into());
             }
             for (mi, mt) in m.memories.iter().enumerate().skip(1) {
@@ -307,13 +307,13 @@ impl Module {
             if matches!(
                 (module.as_str(), name.as_str()),
                 ("env", "gs_os_read_file") | ("env", "gs_os_arg") | ("env", "gs_os_getenv")
-            ) || module == "blot:host/1"
+            ) || module == "wtime:host/1"
             {
                 reserve_imports[k] = true;
             }
         }
 
-        // Exported functions and globals (for root preservation and Blot cdylib).
+        // Exported functions and globals (for root preservation and cdylib).
         let mut exported_funcs = BTreeSet::new();
         let mut exported_globals = Vec::new();
         let mut exported_mut_globals = BTreeSet::new();
@@ -379,11 +379,11 @@ impl Module {
 
         // Evaluate effectively constant globals: unwritten globals AND globals
         // whose every reachable `global.set` writes back their own value.
-        // In Blot cdylib mode, exported mutable globals stay mutable in `Ctx`
+        // In cdylib mode, exported mutable globals stay mutable in `Ctx`
         // so `Guest::restore` can update them.
         let mut global_consts: Vec<Option<ConstVal>> = vec![None; n_globals];
         for (k, g) in m.globals.iter().enumerate() {
-            if target == Target::BlotCdylib && exported_mut_globals.contains(&k) {
+            if target == Target::Cdylib && exported_mut_globals.contains(&k) {
                 continue;
             }
             let Some(init_val) = eval_constant(&g.init, &global_consts) else {
@@ -432,7 +432,7 @@ impl Module {
             let ti_u32 = ti as u32;
             let used_by_ci = ci_set.iter().any(|&(t, _)| t == ti_u32);
             let used_by_rw = read_tables.contains(&ti_u32) || mutated_tables.contains(&ti_u32);
-            let keep_for_pure_workers = target == Target::BlotCdylib
+            let keep_for_pure_workers = target == Target::Cdylib
                 && ti_u32 == 0
                 && !used_by_rw
                 && tbl.index_type == wtime_types::IndexType::I32
@@ -575,13 +575,13 @@ impl Module {
 
         for (k, (module, _)) in imports.iter().enumerate() {
             if reserve_imports[k] {
-                if module == "blot:host/1" {
+                if module == "wtime:host/1" {
                     for hook in [
-                        "blot:allocate",
-                        "blot:reset",
-                        "blot:finish_invocation",
-                        "blot:ownership_enter",
-                        "blot:ownership_leave",
+                        "wtime:allocate",
+                        "wtime:reset",
+                        "wtime:finish_invocation",
+                        "wtime:ownership_enter",
+                        "wtime:ownership_leave",
                     ] {
                         if let Some(h) = export(hook) {
                             let h = h as usize;
@@ -734,7 +734,7 @@ impl Module {
             let total_l = own_locals.saturating_add(max_l);
             let total_i = own_insns.saturating_add(max_i);
             let total_d = 1usize.saturating_add(max_d);
-            let leaf_locals_cap = if target == Target::BlotCdylib {
+            let leaf_locals_cap = if target == Target::Cdylib {
                 64
             } else {
                 LEAF_LOCALS
@@ -850,7 +850,7 @@ impl Module {
             }
             if all_preserve
                 && reg_globals.len() < MAX_REG_GLOBALS
-                && !(target == Target::BlotCdylib && exported_mut_globals.contains(&(g as usize)))
+                && !(target == Target::Cdylib && exported_mut_globals.contains(&(g as usize)))
             {
                 reg_globals.push(g);
             }
@@ -946,7 +946,7 @@ impl Module {
         let is_root = self.start == Some(f as u32)
             || self.entry == Some(f as u32)
             || self.reserve == Some(f as u32)
-            || (self.target == Target::BlotCdylib && self.exported_funcs.contains(&f));
+            || (self.target == Target::Cdylib && self.exported_funcs.contains(&f));
         f >= self.imports.len()
             && !is_root
             && !self.fn_in_cycle[f]

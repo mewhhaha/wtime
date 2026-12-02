@@ -61,7 +61,7 @@ fn verifiers_catch_invalid_ir_and_alloc() {
         raw_type_groups: Vec::new(),
         start: None,
         squid_cold_funcs: Vec::new(),
-        target: crate::x64::module::X64Target::BlotCdylib,
+        target: crate::x64::module::X64Target::Cdylib,
         standalone_start: None,
         standalone_goose_reserve: None,
     };
@@ -340,7 +340,7 @@ fn compile_admit_only(wasm: &[u8]) -> Result<Vec<u8>, X64CompileError> {
 #[test]
 fn admission_accepts_stage1_features_and_rejects_disallowed_ones() {
     // 1. Accepted: single-value blocks (-1..-5 | -17), default-null funcref & externref tables,
-    //    `blot:memory` export, equivalent plain final Func types in call_indirect, imported start.
+    //    `wtime:memory` export, equivalent plain final Func types in call_indirect, imported start.
     let mut imp_p = vec![1]; // 1 import: env::init () -> ()
     enc_str(&mut imp_p, "env");
     enc_str(&mut imp_p, "init");
@@ -375,7 +375,7 @@ fn admission_accepts_stage1_features_and_rejects_disallowed_ones() {
         func_sec(&[1]),
         section(4, &tbl_p),
         section(5, &mem_p),
-        export_sec(&[("blot:memory", 2, 0), ("run", 0, 1)]),
+        export_sec(&[("wtime:memory", 2, 0), ("run", 0, 1)]),
         section(8, &[0]), // start = imported func 0!
         section(9, &elem_p),
         code_sec(&[enc_body(&[], &b1)]),
@@ -502,9 +502,9 @@ fn admission_accepts_stage1_features_and_rejects_disallowed_ones() {
         Err(X64CompileError::AdmissionRejected(_))
     ));
 
-    // 12. Rejected: Blot import with unsupported signature (e.g. (i32, i32) -> (i32)).
+    // 12. Rejected: cdylib import with unsupported signature (e.g. (i32, i32) -> (i32)).
     let mut bad_imp = vec![1];
-    enc_str(&mut bad_imp, "blot:host/1");
+    enc_str(&mut bad_imp, "wtime:host/1");
     enc_str(&mut bad_imp, "bad");
     bad_imp.push(0x00);
     leb_u32(&mut bad_imp, 0);

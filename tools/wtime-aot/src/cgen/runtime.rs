@@ -1,4 +1,4 @@
-//! C runtime preamble, instance setup, and Blot ABI exports.
+//! C runtime preamble, instance setup, and wtime-aot cdylib ABI exports.
 
 use super::Res;
 use super::abi::{
@@ -156,7 +156,7 @@ typedef struct {
     uint64_t max_pages;
 } Mem32Meta;
 
-typedef int32_t (*BlotHostFn)(void *user_ctx, void *active_call, uint32_t import_idx, uint64_t token, uint64_t arg_bits, uint64_t *res_out);
+typedef int32_t (*WtimeHostFn)(void *user_ctx, void *active_call, uint32_t import_idx, uint64_t token, uint64_t arg_bits, uint64_t *res_out);
 
 static inline float wt_f32_bits(uint32_t bits) {
     float f;
@@ -587,7 +587,7 @@ fn emit_host_bindings(s: &mut String, module: &Module) {
         ("ro", &module.host_ro_mems, "const "),
         ("rw", &module.host_rw_mems, ""),
     ] {
-        writeln!(s, "WT_EXPORT int32_t blot_aot_bind_{role}_memory(BlotHandle *h, uint32_t mem_index, {qualifier}uint8_t *ptr, size_t byte_len) {{").unwrap();
+        writeln!(s, "WT_EXPORT int32_t wtime_aot_bind_{role}_memory(WtimeHandle *h, uint32_t mem_index, {qualifier}uint8_t *ptr, size_t byte_len) {{").unwrap();
         if !slots.is_empty() {
             s.push_str("  if (!h || h->ctx.in_call) return 1;\n  switch (mem_index) {\n");
             for (m, limit) in slots {
@@ -619,7 +619,7 @@ fn emit_host_bindings(s: &mut String, module: &Module) {
         s.push_str("  return 1;\n}\n");
         writeln!(
             s,
-            "WT_EXPORT int32_t blot_aot_unbind_{role}_memory(BlotHandle *h, uint32_t mem_index) {{"
+            "WT_EXPORT int32_t wtime_aot_unbind_{role}_memory(WtimeHandle *h, uint32_t mem_index) {{"
         )
         .unwrap();
         s.push_str("  if (!h || h->ctx.in_call) return 1;\n");
@@ -799,7 +799,7 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
             [ValType::Ref(_), ValType::Ref(_)] => ("p0".to_string(), "p1".to_string()),
             _ => {
                 return Err(format!(
-                    "Blot import {mod_name:?}.{name:?} has unsupported params"
+                    "cdylib import {mod_name:?}.{name:?} has unsupported params"
                 ));
             }
         };
@@ -812,7 +812,7 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
             [ValType::Ref(_)] => "return (R_u64){r.v, 0};".to_string(),
             _ => {
                 return Err(format!(
-                    "Blot import {mod_name:?}.{name:?} has unsupported results"
+                    "cdylib import {mod_name:?}.{name:?} has unsupported results"
                 ));
             }
         };
@@ -1048,8 +1048,8 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          \x20 default: return NULL;\n\
          \x20 }\n\
          }\n\n\
-         WT_EXPORT uint32_t blot_aot_abi_version(void) { return 1u; }\n\n\
-         WT_EXPORT int32_t blot_aot_trap_message(uint8_t code, const uint8_t **ptr_out, size_t *len_out) {\n\
+         WT_EXPORT uint32_t wtime_aot_abi_version(void) { return 1u; }\n\n\
+         WT_EXPORT int32_t wtime_aot_trap_message(uint8_t code, const uint8_t **ptr_out, size_t *len_out) {\n\
          \x20 const char *m = wt_trap_str(code);\n\
          \x20 if (!m) return 1;\n\
          \x20 if (ptr_out) *ptr_out = (const uint8_t *)m;\n\
@@ -1115,8 +1115,8 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
     }
     writeln!(
         s,
-        "}};\nWT_EXPORT uint32_t blot_aot_import_count(void) {{ return {}u; }}\n\
-         WT_EXPORT int32_t blot_aot_import_name(uint32_t idx, const uint8_t **mp, size_t *ml, const uint8_t **np, size_t *nl) {{\n\
+        "}};\nWT_EXPORT uint32_t wtime_aot_import_count(void) {{ return {}u; }}\n\
+         WT_EXPORT int32_t wtime_aot_import_name(uint32_t idx, const uint8_t **mp, size_t *ml, const uint8_t **np, size_t *nl) {{\n\
          \x20 if (idx >= {}u) return 1;\n\
          \x20 if (mp) *mp = (const uint8_t *)WT_IMP_MOD[idx];\n\
          \x20 if (ml) *ml = WT_IMP_MOD_LEN[idx];\n\
@@ -1145,16 +1145,16 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
         ),
         None => (0, 0, 1u64 << 20),
     };
-    s.push_str("typedef struct { Ctx ctx; uint8_t *mem; } BlotHandle;\n\n");
+    s.push_str("typedef struct { Ctx ctx; uint8_t *mem; } WtimeHandle;\n\n");
     writeln!(
         s,
-        "WT_EXPORT BlotHandle *blot_aot_new(void *user_ctx, BlotHostFn host_fn, uint64_t mem_limit_pages, uint8_t *trap_out) {{\n\
+        "WT_EXPORT WtimeHandle *wtime_aot_new(void *user_ctx, WtimeHostFn host_fn, uint64_t mem_limit_pages, uint8_t *trap_out) {{\n\
          \x20 uint64_t limit = mem_limit_pages == 0 ? {default_limit_expr}ULL : mem_limit_pages;\n\
          \x20 if ({mem_min}ULL > limit) {{ if (trap_out) *trap_out = TRAP_MEM_LIMIT; return NULL; }}\n\
          \x20 uint64_t max_p = {mem_max_expr}ULL;\n\
          \x20 if (max_p > limit) max_p = limit;\n\
          \x20 if ({mem_min}ULL > max_p) {{ if (trap_out) *trap_out = TRAP_MEM_TOO_LARGE; return NULL; }}\n\
-         \x20 BlotHandle *h = (BlotHandle *)calloc(1, sizeof(BlotHandle));\n\
+         \x20 WtimeHandle *h = (WtimeHandle *)calloc(1, sizeof(WtimeHandle));\n\
          \x20 if (!h) {{ if (trap_out) *trap_out = TRAP_ALLOC_FAILED; return NULL; }}\n\
          \x20 size_t alloc_sz = wt_linear_memory_size(max_p);\n\
          \x20 h->mem = wt_linear_memory_alloc(alloc_sz);\n\
@@ -1192,7 +1192,7 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          \x20 }\n\
          \x20 return h;\n\
          }\n\n\
-         WT_EXPORT void blot_aot_drop(BlotHandle *h) {\n\
+         WT_EXPORT void wtime_aot_drop(WtimeHandle *h) {\n\
          \x20 if (!h || h->ctx.in_call) return;\n\
          \x20 size_t alloc_sz = wt_linear_memory_size(h->ctx.mem.max_pages);\n\
          #ifdef WT_SPECTRE_MITIGATIONS\n\
@@ -1214,7 +1214,7 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
         let param = if active {
             "ActiveCall *ac"
         } else {
-            "BlotHandle *h"
+            "WtimeHandle *h"
         };
         if let Some(f) = export_idx(export_name)
             && module.types[f].params.as_slice() == [ValType::I32]
@@ -1274,12 +1274,12 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
             .unwrap();
         }
     };
-    emit_fast_i32_i32(&mut s, "blot_aot_call_allocate", "blot:allocate", false);
-    emit_fast_i32_i32(&mut s, "blot_aot_call_reset", "blot:reset", false);
-    emit_fast_i32_i32(&mut s, "blot_aot_active_allocate", "blot:allocate", true);
-    emit_fast_i32_i32(&mut s, "blot_aot_active_reset", "blot:reset", true);
+    emit_fast_i32_i32(&mut s, "wtime_aot_call_allocate", "wtime:allocate", false);
+    emit_fast_i32_i32(&mut s, "wtime_aot_call_reset", "wtime:reset", false);
+    emit_fast_i32_i32(&mut s, "wtime_aot_active_allocate", "wtime:allocate", true);
+    emit_fast_i32_i32(&mut s, "wtime_aot_active_reset", "wtime:reset", true);
 
-    if let Some(f) = export_idx("blot:finish_invocation")
+    if let Some(f) = export_idx("wtime:finish_invocation")
         && module.types[f].params.is_empty()
         && module.types[f].results.as_slice() == [ValType::I32]
     {
@@ -1289,7 +1289,7 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
             "static __attribute__((noinline)) R_i32 wt_thunk_finish_invocation(Ctx *ctx, uint8_t *mb) {{ return {call}; }}"
         )
         .unwrap();
-        s.push_str("WT_EXPORT int32_t blot_aot_call_finish_invocation(BlotHandle *h, int32_t *res_out, uint8_t *trap_out) {\n");
+        s.push_str("WT_EXPORT int32_t wtime_aot_call_finish_invocation(WtimeHandle *h, int32_t *res_out, uint8_t *trap_out) {\n");
         writeln!(
             s,
             "  if (!h || h->ctx.in_call) {{ if (trap_out) *trap_out = TRAP_HOST; return 2; }}\n\
@@ -1310,10 +1310,10 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
         )
         .unwrap();
     } else {
-        s.push_str("WT_EXPORT int32_t blot_aot_call_finish_invocation(BlotHandle *h, int32_t *res_out, uint8_t *trap_out) {\n  (void)h; (void)res_out; (void)trap_out; return 3;\n}\n\n");
+        s.push_str("WT_EXPORT int32_t wtime_aot_call_finish_invocation(WtimeHandle *h, int32_t *res_out, uint8_t *trap_out) {\n  (void)h; (void)res_out; (void)trap_out; return 3;\n}\n\n");
     }
 
-    // Emit noinline opaque thunks for every Blot-compatible export so LLVM cannot hoist/sink
+    // Emit noinline opaque thunks for every wtime-aot cdylib-compatible export so LLVM cannot hoist/sink
     // floating-point operations across wt_set_fp_mode even under -O2 / -fno-trapping-math.
     let mut export_thunks: Vec<(String, usize)> = Vec::new();
     for (ei, exp) in m.exports.iter().enumerate() {
@@ -1359,7 +1359,7 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
     }
 
     s.push_str(
-        "WT_EXPORT int32_t blot_aot_call_export(BlotHandle *h, const uint8_t *name_ptr, size_t name_len, uint64_t arg_bits, uint64_t *res_out, uint8_t *trap_out) {\n\
+        "WT_EXPORT int32_t wtime_aot_call_export(WtimeHandle *h, const uint8_t *name_ptr, size_t name_len, uint64_t arg_bits, uint64_t *res_out, uint8_t *trap_out) {\n\
          \x20 if (!h) return 3;\n\
          \x20 if (h->ctx.in_call) { if (trap_out) *trap_out = TRAP_HOST; return 2; }\n\
          \x20 Ctx *ctx = &h->ctx; uint8_t *mb = h->mem;\n\
@@ -1376,24 +1376,24 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
     s.push_str("  return 3;\n}\n\n");
 
     s.push_str(
-        "WT_EXPORT void blot_aot_mem_data(BlotHandle *h, uint8_t **ptr_out, size_t *len_out) {\n\
+        "WT_EXPORT void wtime_aot_mem_data(WtimeHandle *h, uint8_t **ptr_out, size_t *len_out) {\n\
          \x20 if (!h || h->ctx.in_call) { if (ptr_out) *ptr_out = NULL; if (len_out) *len_out = 0; return; }\n\
          \x20 if (ptr_out) *ptr_out = h->mem;\n\
          \x20 if (len_out) *len_out = h->ctx.mem.len;\n\
          }\n\
-         WT_EXPORT void blot_aot_active_mem_data(ActiveCall *ac, uint8_t **ptr_out, size_t *len_out) {\n\
+         WT_EXPORT void wtime_aot_active_mem_data(ActiveCall *ac, uint8_t **ptr_out, size_t *len_out) {\n\
          \x20 if (!ac || !ac->ctx) { if (ptr_out) *ptr_out = NULL; if (len_out) *len_out = 0; return; }\n\
          \x20 if (ptr_out) *ptr_out = ac->mem;\n\
          \x20 if (len_out) *len_out = ac->ctx->mem.len;\n\
          }\n\
-         WT_EXPORT int64_t blot_aot_mem_grow(BlotHandle *h, uint64_t delta) {\n\
+         WT_EXPORT int64_t wtime_aot_mem_grow(WtimeHandle *h, uint64_t delta) {\n\
          \x20 if (!h || h->ctx.in_call) return -1;\n\
          \x20 return wt_mem_grow(&h->ctx.mem, delta);\n\
          }\n\n",
     );
     emit_host_bindings(&mut s, module);
     s.push_str(
-        "WT_EXPORT int32_t blot_aot_call_pure_worker(const ActiveCall *ac, uint32_t table_slot, const uint64_t *args4, uint64_t *res_out, uint8_t *trap_out) {\n\
+        "WT_EXPORT int32_t wtime_aot_call_pure_worker(const ActiveCall *ac, uint32_t table_slot, const uint64_t *args4, uint64_t *res_out, uint8_t *trap_out) {\n\
          \x20 if (!ac || !ac->ctx || !ac->ctx->in_call || !args4) { if (trap_out) *trap_out = TRAP_HOST; return 2; }\n",
     );
     for m in module.host_rw_mems.keys() {
@@ -1501,15 +1501,15 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
     }
     s.push_str(
         "  return 1;\n}\n\n\
-         WT_EXPORT int32_t blot_aot_get_global(BlotHandle *h, const uint8_t *np, size_t nl, uint64_t *vo, uint8_t *ko) {\n\
+         WT_EXPORT int32_t wtime_aot_get_global(WtimeHandle *h, const uint8_t *np, size_t nl, uint64_t *vo, uint8_t *ko) {\n\
          \x20 if (!h || h->ctx.in_call) return 1;\n\
          \x20 return wt_read_global(&h->ctx, np, nl, vo, ko);\n\
          }\n\
-         WT_EXPORT int32_t blot_aot_active_get_global(ActiveCall *ac, const uint8_t *np, size_t nl, uint64_t *vo, uint8_t *ko) {\n\
+         WT_EXPORT int32_t wtime_aot_active_get_global(ActiveCall *ac, const uint8_t *np, size_t nl, uint64_t *vo, uint8_t *ko) {\n\
          \x20 if (!ac || !ac->ctx) return 1;\n\
          \x20 return wt_read_global(ac->ctx, np, nl, vo, ko);\n\
          }\n\
-         WT_EXPORT int32_t blot_aot_set_global(BlotHandle *h, const uint8_t *name_ptr, size_t name_len, uint64_t val) {\n\
+         WT_EXPORT int32_t wtime_aot_set_global(WtimeHandle *h, const uint8_t *name_ptr, size_t name_len, uint64_t val) {\n\
          \x20 if (!h || h->ctx.in_call) return 1;\n\
          \x20 Ctx *ctx = &h->ctx;\n",
     );

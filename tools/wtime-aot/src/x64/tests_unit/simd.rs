@@ -1433,7 +1433,7 @@ fn x64_wave_b_mul_wide_widen_reduce_and_spill_cache_parity() {
         }
     };
 
-    // Helper emitting exact Blot schoolbook 64x64->128 `(lo, hi)` using locals `[a, b, alo, ahi, blo, bhi, p1, p2]`:
+    // Helper emitting exact schoolbook 64x64->128 `(lo, hi)` using locals `[a, b, alo, ahi, blo, bhi, p1, p2]`:
     // Leaves `(lo, hi)` on the stack (actually stores `lo` into `lo_loc`, `hi` into `hi_loc`).
     let emit_schoolbook_mul_wide = |out: &mut Vec<u8>,
                                     a: u8,

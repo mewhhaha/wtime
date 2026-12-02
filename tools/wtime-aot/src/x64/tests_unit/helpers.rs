@@ -404,7 +404,7 @@ pub(crate) fn build_relaxed_simd_test_wasm() -> Vec<u8> {
         type_sec(&[(&[0x7f], &[0x7f])]),
         func_sec(&[0]),
         section(5, &[1, 0x01, 1, 1]),
-        export_sec(&[("blot:memory", 2, 0), ("test_relaxed", 0, 0)]),
+        export_sec(&[("wtime:memory", 2, 0), ("test_relaxed", 0, 0)]),
         code_sec(&[enc_body(&[(3, 0x7b), (2, 0x7f), (1, 0x7b)], &b)]),
     ])
 }
@@ -715,7 +715,7 @@ pub(crate) fn build_axpy_edge_test_wasm() -> Vec<u8> {
         type_sec(&[(&[0x7f, 0x7f, 0x7f, 0x7c], &[]), (&[0x7f], &[0x7e])]),
         func_sec(&[0, 0, 1]),
         section(5, &[1, 0x01, 1, 2]),
-        export_sec(&[("blot:memory", 2, 0), ("run_case", 0, 2)]),
+        export_sec(&[("wtime:memory", 2, 0), ("run_case", 0, 2)]),
         code_sec(&[
             enc_body(&[(2, 0x7f)], &f0),
             enc_body(&[(2, 0x7f)], &f1),
@@ -747,7 +747,7 @@ pub(crate) fn build_mem64_1branch_test_wasm() -> Vec<u8> {
         func_sec(&[0, 0, 0, 0]),
         section(5, &mem_p),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("load_off0", 0, 0),
             ("store_load_off8", 0, 1),
             ("grow_store_load_off8", 0, 2),

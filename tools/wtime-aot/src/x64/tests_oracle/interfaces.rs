@@ -149,7 +149,7 @@ fn oracle_multivalue_v128_cfg_and_live_xmm_across_helpers() {
         func_sec(&[1, 0, 2, 0, 3, 0, 4]),
         section(5, &[1, 0x01, 1, 4]), // memory min=1 max=4
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("mv24", 0, 1),
             ("v128_10", 0, 3),
             ("cfg_mv", 0, 5),
@@ -242,7 +242,7 @@ fn oracle_standalone_x64_cli_parse_u64_rejects_invalid_and_overflow() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn oracle_x64_bound_host_views() {
-    // The interpreter has no Blot binding ABI. Give its two corresponding Wasm
+    // The interpreter has no cdylib binding ABI. Give its two corresponding Wasm
     // memories one page each, with the same initial bytes and bounds as the views.
     let build = |view_min| {
         let mut simd = vec![0x20, 0];
@@ -255,7 +255,7 @@ fn oracle_x64_bound_host_views() {
             func_sec(&[0; 10]),
             section(5, &[3, 1, 1, 1, 1, view_min, 1, 1, view_min, 1]),
             export_sec(&[
-                ("blot:memory", 2, 0),
+                ("wtime:memory", 2, 0),
                 ("squid:host_ro", 2, 1),
                 ("squid:host_rw", 2, 2),
                 ("match", 0, 0),

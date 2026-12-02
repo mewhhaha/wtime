@@ -245,7 +245,7 @@ pub(in crate::x64) fn build_shared_rodata(
     let imp_count =
         u32::try_from(module.imports.len()).map_err(|_| "x64: import count exceeds u32")?;
 
-    // 4. `blot_aot_call_export` table (16 B entries, BlotCdylib/StandaloneExec only):
+    // 4. `wtime_aot_call_export` table (16 B entries, Cdylib/StandaloneExec only):
     //    +0: name_rel: i32, +4: name_len: u32, +8: fn_rel: i32 (patched), +12: arg_kind: u8, +13: ret_kind: u8
     let is_store = module.target == X64Target::StoreCdylib;
     let mut call_export_items = Vec::new();
@@ -284,7 +284,7 @@ pub(in crate::x64) fn build_shared_rodata(
     let call_export_count =
         u32::try_from(call_export_items.len()).map_err(|_| "x64: export count exceeds u32")?;
 
-    // 5. `blot_aot_get_global` / `blot_aot_active_get_global` table (24 B entries, 8-byte aligned):
+    // 5. `wtime_aot_get_global` / `wtime_aot_active_get_global` table (24 B entries, 8-byte aligned):
     //    +0: name_rel: i32, +4: name_len: u32, +8: kind: u8, +9: is_const: u8, +10..12: pad,
     //    +12: ctx_off: i32, +16: const_bits: u64
     let mut get_global_items = Vec::new();
@@ -338,7 +338,7 @@ pub(in crate::x64) fn build_shared_rodata(
     let get_global_count = u32::try_from(get_global_items.len())
         .map_err(|_| "x64: global export count exceeds u32")?;
 
-    // 6. `blot_aot_set_global` table (16 B entries):
+    // 6. `wtime_aot_set_global` table (16 B entries):
     //    +0: name_rel: i32, +4: name_len: u32, +8: ctx_off: i32, +12: is64: u8
     let set_global_table_off = rb.align(4)?;
     for &(noff, nlen, ctx_off, is64) in &set_global_items {
@@ -772,10 +772,8 @@ pub(super) fn prepare_module(
         None
     };
     let export_asms = match opts.target {
-        X64Target::BlotCdylib => {
-            emit_all_exports(module, &layout, &ro, &tables, opts.isa, opts.hooks)
-                .map_err(X64CompileError::Failed)?
-        }
+        X64Target::Cdylib => emit_all_exports(module, &layout, &ro, &tables, opts.isa, opts.hooks)
+            .map_err(X64CompileError::Failed)?,
         X64Target::StandaloneExec => vec![
             emit_standalone_entry(module, &layout, &ro, &tables, opts.isa, opts.hooks)
                 .map_err(X64CompileError::Failed)?,
@@ -790,7 +788,7 @@ pub(super) fn prepare_module(
             store_rt::emit_store_helpers(module, &layout, &ro, &tables, opts.isa.has_avx512)
                 .map_err(X64CompileError::Failed)?
         }
-        X64Target::BlotCdylib | X64Target::StandaloneExec => {
+        X64Target::Cdylib | X64Target::StandaloneExec => {
             emit_all_helpers(module, &layout, &ro, &tables, opts.hooks)
                 .map_err(X64CompileError::Failed)?
         }
@@ -805,11 +803,11 @@ pub(super) fn prepare_module(
     let mut store_host_tramp_asms = Vec::new();
     let mut store_export_tramp_asms = Vec::new();
     match opts.target {
-        X64Target::BlotCdylib | X64Target::StandaloneExec => {
+        X64Target::Cdylib | X64Target::StandaloneExec => {
             import_asms.reserve(module.imports.len());
             for k in 0..module.imports.len() {
                 let imp = match opts.target {
-                    X64Target::BlotCdylib => emit_import_trampoline(module, &layout, k),
+                    X64Target::Cdylib => emit_import_trampoline(module, &layout, k),
                     X64Target::StandaloneExec => emit_standalone_import_trampoline(module, k),
                     X64Target::StoreCdylib => unreachable!(),
                 }

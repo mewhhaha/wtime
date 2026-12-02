@@ -7,17 +7,17 @@ validator and compiles it ahead of time through one of four backends:
 - **`--backend rust`** (default): translates admitted Wasm into safe-Rust crates
   (`#![forbid(unsafe_code)]` for all generated Wasm code and `wtime-aot-rt`)
   compiled by `rustc`/LLVM — supports standalone Goose executables and
-  `--blot-cdylib` shared libraries (the latter adds a thin C-ABI FFI boundary
+  `--cdylib` shared libraries (the latter adds a thin C-ABI FFI boundary
   for opaque instance/active-call handles, MXCSR isolation, and calling-thread
   stack-floor checks).
-- **`--backend c`** (`--blot-cdylib`, `--c-opt auto|O2|O1|O0`): emits sharded
+- **`--backend c`** (`--cdylib`, `--c-opt auto|O2|O1|O0`): emits sharded
   C99 with a content-addressed, SHA-256-verified per-shard object cache
   (`c-obj/`) compiled by Clang/GCC and linked with `ld.lld`/`ld` (with
   `-fcf-protection=return` CET shadow-stack hardening, `-fstack-clash-protection`,
   and calling-thread stack checks on Linux x86-64). Supports all 236 fixed-width
   Wasm SIMD opcodes, with guest floating-point control isolated from the host
   on x86-64 (MXCSR) and AArch64 (FPCR).
-- **`--backend x64`** (`--blot-cdylib` or standalone static Linux x86-64
+- **`--backend x64`** (`--cdylib` or standalone static Linux x86-64
   `ET_EXEC`): a self-contained pure-Rust (`#![forbid(unsafe_code)]`) SSA
   optimizer, register allocator, independent IR/allocation verifier (enabled by
   default in `X64CompileOptions`, single-shot CLI, and debug builds; opt-in via
@@ -40,10 +40,10 @@ validator and compiles it ahead of time through one of four backends:
   opcodes, `.delta` incremental cache sidecars, and standalone `ET_EXEC`
   `8 GiB + 64 KiB` guard-page BCE + Goose Ryū float/OS/search sandbox imports
   (`env::gs_os_*`, `env::gs_find_*`, `--allow-files`, `--allow-env`, `openat2`
-  + `RESOLVE_BENEATH` + `O_NOFOLLOW`, zero signal handlers in `--blot-cdylib`).
+  + `RESOLVE_BENEATH` + `O_NOFOLLOW`, zero signal handlers in `--cdylib`).
   See [docs/wtime-aot/x64-abi.md](../../docs/wtime-aot/x64-abi.md) for the
   exact admission, ABI, stack, signal, and CET `rdsspq` contract.
-- **`--backend aarch64`** (`--blot-cdylib` or standalone static Linux AArch64
+- **`--backend aarch64`** (`--cdylib` or standalone static Linux AArch64
   `ET_EXEC`): a self-contained pure-Rust (`#![forbid(unsafe_code)]`) multi-core
   ARMv8-A backend (`--jobs`) with full 236+20 NEON SIMD, `table64`,
   `function-references`, passive/declarative bulk memory & table ops,
@@ -54,11 +54,11 @@ validator and compiles it ahead of time through one of four backends:
   elision, per-function incremental caching (`<cache>/a64-inc/` + companion
   `.vidx` incremental validation, byte-for-byte ELF identical to cold builds),
   standalone `ET_EXEC` `8 GiB + 64 KiB` guard-page BCE (`memory32` only, zero
-  signal handlers in `--blot-cdylib`) + WASI/Goose/Ryū/OS-sandbox runtime
+  signal handlers in `--cdylib`) + WASI/Goose/Ryū/OS-sandbox runtime
   parity, paired `stp`/`ldp` frames, `[mem_base, addr, uxtw]` addressing,
   `val_upper32_zero` redundant-`uxtw` elision, shifted-`ADD`/`SUB` multiply
   strength reduction, and `madd`/`msub` fusion, emitting Linux AArch64 ELF64
-  shared libraries (Blot ABI 8) and static executables with zero external
+  shared libraries (wtime-aot cdylib ABI 8) and static executables with zero external
   compilers or cross-toolchains (tested natively on `ubuntu-24.04-arm` in CI).
 
 Nothing is JIT-compiled at run time.
@@ -104,15 +104,15 @@ For untrusted modules, use `wtime-aot build` (see [Uploaded modules](#uploaded-m
 program=$(tools/wtime-aot/target/release/wtime-aot build upload.wasm --cache /srv/aot)
 $program --allow-files /srv/job/42 --time-limit 10 -- program arguments < input
 
-# Blot shared library with the direct pure-Rust x86-64 or AArch64 backend (zero external compiler deps)
-lib=$(tools/wtime-aot/target/release/wtime-aot build game.wasm --cache /srv/aot --blot-cdylib --backend x64)
-lib_arm64=$(tools/wtime-aot/target/release/wtime-aot build game.wasm --cache /srv/aot --blot-cdylib --backend aarch64)
+# Shared library (cdylib) with the direct pure-Rust x86-64 or AArch64 backend (zero external compiler deps)
+lib=$(tools/wtime-aot/target/release/wtime-aot build game.wasm --cache /srv/aot --cdylib --backend x64)
+lib_arm64=$(tools/wtime-aot/target/release/wtime-aot build game.wasm --cache /srv/aot --cdylib --backend aarch64)
 
 # Standalone static Linux executable with pure-Rust x86-64 or AArch64 backend
 bin=$(tools/wtime-aot/target/release/wtime-aot build prog.wasm --cache /srv/aot --backend x64)
 
-# Blot shared library with the sharded C99/Clang backend
-lib=$(tools/wtime-aot/target/release/wtime-aot build game.wasm --cache /srv/aot --blot-cdylib --backend c --c-opt auto)
+# Shared library (cdylib) with the sharded C99/Clang backend
+lib=$(tools/wtime-aot/target/release/wtime-aot build game.wasm --cache /srv/aot --cdylib --backend c --c-opt auto)
 ```
 
 To generate a Rust crate by hand:
@@ -124,12 +124,12 @@ cd out && cargo build --release
 out/target/release/aot-module [--timing-json path] [-- program arguments]
 ```
 
-When linking C sources emitted by `--backend c --blot-cdylib` on Linux,
+When linking C sources emitted by `--backend c --cdylib` on Linux,
 `-DWT_LINEAR_MEMORY_NO_THP` gives each guest's linear memory its own mapping
 and requests base pages with `MADV_NOHUGEPAGE`. This can reduce peak RSS for
 guests that touch a small part of their reservation on hosts with transparent
 huge pages enabled. The advice is best effort. The Wasm memory limits and
-Blot ABI stay the same.
+wtime-aot cdylib ABI stay the same.
 
 ## Supported Features by Target
 
@@ -140,7 +140,7 @@ Blot ABI stay the same.
     (no table instructions or `call_indirect`), sign extension, saturating
     truncations, `memory.copy`/`memory.fill`, and 16-byte `v128` load/store/const
     + `i64x2` splat/extract/replace.
-- **Blot ABI 8 shared libraries (`--blot-cdylib` across `x64`, `aarch64`, `c`, `rust`)** and **pure-Rust static Linux executables (`--backend x64` / `--backend aarch64`)**:
+- **wtime-aot cdylib ABI 8 shared libraries (`--cdylib` across `x64`, `aarch64`, `c`, `rust`)** and **pure-Rust static Linux executables (`--backend x64` / `--backend aarch64`)**:
   - One non-shared Wasm32 memory (`max <= 65_536` pages; plus `memory64`,
     `multi-memory` up to 64 extra memories, `table64`, `function-references`
     `call_ref`/`return_call_ref`/`ref.as_non_null`/`br_on_null`/
@@ -150,15 +150,15 @@ Blot ABI stay the same.
     `return_call_ref`, all 236 fixed-width 128-bit Wasm SIMD opcodes, and all
     20 `relaxed_simd` opcodes on both `--backend x64` and `--backend aarch64`),
     static and dynamic `funcref`/`(ref $t)`/`externref`/`exnref` tables,
-    `br_table`, multi-value blocks/functions, Blot host function imports
+    `br_table`, multi-value blocks/functions, cdylib host function imports
     (including byte-exact embedded NUL names), exported globals (including
-    `externref`), and all 18 Blot ABI 8 C exports with identical MXCSR
+    `externref`), and all 18 wtime-aot cdylib ABI 8 C exports with identical MXCSR
     (`0x1f80`) isolation, `in_call` reentry/drop guards, and null-handle
     defensive behavior. Standalone `--backend x64` and `--backend aarch64`
     `ET_EXEC` binaries also support direct-syscall WASI Preview 1, Goose
     stdout/Ryū shortest round-trip float formatting (`goose::*`),
     `env::bench_input*`, and `8 GiB + 64 KiB` guard-page `memory32` bounds
-    checks (zero signal handlers in `--blot-cdylib`).
+    checks (zero signal handlers in `--cdylib`).
   The standalone x64 Goose host also supports atomic file replacement,
   directory creation and sorted listing through `--allow-files`, plus
   `getcwd` with a file grant and the `frexp` / `ldexp` math imports.
@@ -221,5 +221,5 @@ Per-backend input and build bounds:
     SSE4.1/POPCNT (or ABM/BMI1 for `x64-v3`) or on threads with active Linux
     CET hardware shadow stacks (`rdsspq != 0`).
   - `--backend aarch64` likewise invokes no external compilers or linkers and
-    emits Linux AArch64 ELF64 Blot ABI 8 `.so` libraries and static `ET_EXEC`
+    emits Linux AArch64 ELF64 wtime-aot cdylib ABI 8 `.so` libraries and static `ET_EXEC`
     executables directly in pure safe Rust.

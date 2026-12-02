@@ -422,7 +422,7 @@ fn aarch64_oracle_all_236_simd_opcodes_madd_msub_and_parallel_determinism() {
         func_sec(&[0, 0, 0, 0]),
         section(5, &[1, 0x01, 1, 1]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("simd_misc", 0, 0),
             ("simd_un_shift", 0, 1),
             ("simd_bin", 0, 2),
@@ -476,7 +476,7 @@ fn aarch64_oracle_all_236_simd_opcodes_madd_msub_and_parallel_determinism() {
         let j1 = compile_wasm_to_aarch64_for_test(
             bytes,
             &A64CompileOptions {
-                target: X64Target::BlotCdylib,
+                target: X64Target::Cdylib,
                 optimize: true,
                 jobs: 1,
                 deadline: None,
@@ -487,7 +487,7 @@ fn aarch64_oracle_all_236_simd_opcodes_madd_msub_and_parallel_determinism() {
         let j8 = compile_wasm_to_aarch64_for_test(
             bytes,
             &A64CompileOptions {
-                target: X64Target::BlotCdylib,
+                target: X64Target::Cdylib,
                 optimize: true,
                 jobs: 8,
                 deadline: None,
@@ -599,7 +599,7 @@ fn aarch64_oracle_step3_blur3_magic_hoist_and_f64x4() {
         type_sec(&[(&[0x7f], &[0x7f])]),
         func_sec(&[0, 0]),
         section(5, &[1, 0x01, 1, 1]),
-        export_sec(&[("blot:memory", 2, 0), ("blur3", 0, 0), ("f64x4", 0, 1)]),
+        export_sec(&[("wtime:memory", 2, 0), ("blur3", 0, 0), ("f64x4", 0, 1)]),
         code_sec(&[
             enc_body(&[(3, 0x7f)], &b0),
             enc_body(&[(1, 0x7f), (9, 0x7c), (2, 0x7f)], &b1),

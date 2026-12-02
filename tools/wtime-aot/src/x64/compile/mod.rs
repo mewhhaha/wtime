@@ -48,7 +48,7 @@ pub struct X64CompileOptions {
     pub jobs: usize,
     pub deadline: Option<Instant>,
     /// Opt-in `8 GiB + 64 KiB` `PROT_NONE` guard pages + chained `SIGSEGV` handler for
-    /// `--blot-cdylib` `memory32` modules (mutually exclusive with `spectre_mitigations`).
+    /// `--cdylib` `memory32` modules (mutually exclusive with `spectre_mitigations`).
     pub guard_pages: bool,
     /// Emit speculation barriers and keep software bounds checks through lowering.
     pub spectre_mitigations: bool,
@@ -76,7 +76,7 @@ pub struct X64CompileOptions {
 impl Default for X64CompileOptions {
     fn default() -> Self {
         Self {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             store_context_restore: StoreContextRestore::Inline,
             isa: TargetIsa {
                 has_abm_bmi1: false,
@@ -102,8 +102,7 @@ impl Default for X64CompileOptions {
     }
 }
 
-/// Validates `--target-cpu` syntax independently of host OS/architecture, matching Pen's
-/// `blot-host::wtime_aot::parse_x64_target_cpu_syntax` 1:1.
+/// Validates `--target-cpu` syntax independently of host OS/architecture.
 pub fn parse_x64_target_cpu_syntax(target_cpu: &str) -> Result<Option<&'static str>, String> {
     match target_cpu {
         "native" => Ok(None),

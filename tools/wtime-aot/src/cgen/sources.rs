@@ -59,7 +59,7 @@ pub(super) fn generate_c_sources(
     check_dl("cgen module analysis")?;
     let m = validated.decoded();
     let t1 = Instant::now();
-    let module = Module::new(m, false, Target::BlotCdylib)?;
+    let module = Module::new(m, false, Target::Cdylib)?;
     let t_mod = t1.elapsed();
     check_dl("cgen function emission")?;
 
@@ -206,7 +206,7 @@ pub(super) fn generate_c_sources(
     for (&tbl, &len) in &module.mut_extern_tables {
         writeln!(types_h, "  uint64_t t{tbl}[{len}];").unwrap();
     }
-    types_h.push_str("  void *host_user_ctx;\n  BlotHostFn host_fn;\n  uint8_t in_call;\n  wt_fp_mode host_fp_mode;\n} Ctx;\n\n");
+    types_h.push_str("  void *host_user_ctx;\n  WtimeHostFn host_fn;\n  uint8_t in_call;\n  wt_fp_mode host_fp_mode;\n} Ctx;\n\n");
     types_h.push_str("typedef struct { Ctx *ctx; uint8_t *mem; } ActiveCall;\n\n");
 
     for ci_id in 0..module.ci_sigs.len() {

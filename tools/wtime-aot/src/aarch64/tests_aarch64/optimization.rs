@@ -49,7 +49,7 @@ fn aarch64_incremental_cache_1fn_edit_byte_exact() {
             func_sec(&[0; 8]),
             section(5, &[1, 0x01, 1, 2]),
             export_sec(&[
-                ("blot:memory", 2, 0),
+                ("wtime:memory", 2, 0),
                 ("f1", 0, 1),
                 ("f2", 0, 2),
                 ("f7", 0, 7),
@@ -70,7 +70,7 @@ fn aarch64_incremental_cache_1fn_edit_byte_exact() {
     let cold_w1_nocache = compile_wasm_to_aarch64_for_test(
         &w1,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 4,
             ..Default::default()
@@ -80,7 +80,7 @@ fn aarch64_incremental_cache_1fn_edit_byte_exact() {
     let cold_w1_cache = compile_wasm_to_aarch64_for_test(
         &w1,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 4,
             inc_cache_dir: Some(inc_dir.clone()),
@@ -96,7 +96,7 @@ fn aarch64_incremental_cache_1fn_edit_byte_exact() {
     let cold_w2 = compile_wasm_to_aarch64_for_test(
         &w2,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 4,
             ..Default::default()
@@ -106,7 +106,7 @@ fn aarch64_incremental_cache_1fn_edit_byte_exact() {
     let warm_w2 = compile_wasm_to_aarch64_for_test(
         &w2,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 4,
             inc_cache_dir: Some(inc_dir.clone()),
@@ -128,7 +128,7 @@ fn aarch64_incremental_cache_1fn_edit_byte_exact() {
     let cold_w3 = compile_wasm_to_aarch64_for_test(
         &w3,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 4,
             ..Default::default()
@@ -138,7 +138,7 @@ fn aarch64_incremental_cache_1fn_edit_byte_exact() {
     let warm_w3 = compile_wasm_to_aarch64_for_test(
         &w3,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 4,
             inc_cache_dir: Some(inc_dir.clone()),
@@ -195,7 +195,7 @@ fn aarch64_incremental_cache_1fn_edit_byte_exact() {
     let after_corrupt = compile_wasm_to_aarch64_for_test(
         &w3,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 2,
             inc_cache_dir: Some(inc_dir),
@@ -670,7 +670,7 @@ fn aarch64_optimize_for_size_suppresses_stage2_expansion_and_matches_oracle() {
     let speed_loop = compile_wasm_to_aarch64_for_test(
         &loop_wasm,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             optimize_for_size: false,
             jobs: 1,
@@ -681,7 +681,7 @@ fn aarch64_optimize_for_size_suppresses_stage2_expansion_and_matches_oracle() {
     let size_loop = compile_wasm_to_aarch64_for_test(
         &loop_wasm,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             optimize_for_size: true,
             jobs: 1,

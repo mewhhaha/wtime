@@ -7,13 +7,13 @@
 | Boundary | What It Guarantees | What It Does **Not** Guarantee |
 | --- | --- | --- |
 | **`wtime-runtime::Store`** | Architectural Wasm memory/table/GC/type safety in `#![forbid(unsafe_code)]` Rust, zero external production deps, source-level fuel, cancellation, and explicit `ResourceLimits`. No ambient filesystem, network, or clock access unless linked by the host. | Separate OS virtual address space or CPU transient-execution (Spectre) isolation between mutually hostile tenants in the same process. |
-| **`wtime-aot` `BlotHandle` (`--blot-cdylib`)** | Separate `mmap`'d linear memories, guarded guest stack, tables, globals, and exception slab per handle. | Cross-tenant transient-execution isolation inside one process (unless compiled with `--spectre-mitigations` and paired with strict host policy), or state scrubbing on `blot_aot_call_reset`. |
-| **`wtime-aot-host` (`StoreCdylib`)** | The Engine enforces its Wasm features at validation and compilation. Native artifacts require a trusted producer and a compatible Engine. Stores own private memories and GC heaps and can explicitly share memory. Fuel charges one unit per guest entry or initialization. Use `InterruptHandle` for execution preemption. Pooling limits concurrent Stores starting at first instantiation. | Instruction-level fuel (available in `wtime-runtime`), a separate address space, reusable cross-Store memory or stack pools, or MPK isolation. The `--spectre-mitigations` option applies only to standalone and `BlotCdylib` targets. |
+| **`wtime-aot` `WtimeHandle` (`--cdylib`)** | Separate `mmap`'d linear memories, guarded guest stack, tables, globals, and exception slab per handle. | Cross-tenant transient-execution isolation inside one process (unless compiled with `--spectre-mitigations` and paired with strict host policy), or state scrubbing on `wtime_aot_call_reset`. |
+| **`wtime-aot-host` (`StoreCdylib`)** | The Engine enforces its Wasm features at validation and compilation. Native artifacts require a trusted producer and a compatible Engine. Stores own private memories and GC heaps and can explicitly share memory. Fuel charges one unit per guest entry or initialization. Use `InterruptHandle` for execution preemption. Pooling limits concurrent Stores starting at first instantiation. | Instruction-level fuel (available in `wtime-runtime`), a separate address space, reusable cross-Store memory or stack pools, or MPK isolation. The `--spectre-mitigations` option applies only to standalone and `Cdylib` targets. |
 | **OS process per worker** | Separate virtual address spaces, distinct Linux UIDs, namespaces, Landlock, `seccomp-bpf`, and cgroups v2 limits. | Hardware cache/SMT partitioning across sibling cores on the same physical CPU. |
 | **MicroVM per trust domain** (Firecracker / Cloud Hypervisor) | Separate guest kernel + address space + reduced host attack surface. | Physical LLC or SMT partitioning unless SMT is disabled or core scheduling (`PR_SCHED_CORE`) is configured on the host. |
 
-> **Critical lifecycle rule — never pool handles across tenants via `blot_aot_call_reset`:**
-> `blot_aot_call_reset` invokes the guest module's own `blot:reset` export. It is **not** a host-enforced tenant memory scrub and does not zero linear memories, extra memories, tables, globals, the exception slab, or the guest stack. Between tenants, always destroy the process or call `blot_aot_drop` and instantiate a fresh handle.
+> **Critical lifecycle rule — never pool handles across tenants via `wtime_aot_call_reset`:**
+> `wtime_aot_call_reset` invokes the guest module's own `wtime:reset` export. It is **not** a host-enforced tenant memory scrub and does not zero linear memories, extra memories, tables, globals, the exception slab, or the guest stack. Between tenants, always destroy the process or call `wtime_aot_drop` and instantiate a fresh handle.
 
 ---
 
@@ -39,13 +39,13 @@ Default behavior is unchanged (full nanosecond monotonic and wall clocks for loc
 ### Opt-In Spectre v1 Hardening (`wtime-aot --spectre-mitigations`)
 Default is off (zero performance cost for normal local builds). Passing `--spectre-mitigations` to `wtime-aot` or `wtime-aot build`:
 - Binds the flag into all build and incremental cache keys so hardened and unhardened artifacts never collide.
-- **`--backend x64`**: Disables unchecked guard-page bounds elision (`use_guard_pages = false`) and Stage 2 loop BCE/vectorization, emits `lfence` (`0x0f 0xae 0xe8`) on the in-bounds path after linear memory (`memory32`, `memory64`, extra memories), table (`table.get`/`set`), indirect call (`call_indirect`/`call_ref`), `br_table`, and all shared bulk memory/table runtime helper bounds checks (`memory.copy`/`fill`/`init`, extra-memory `copy`/`fill`, `table.init`/`copy`/`grow`/`fill`), and zeroes the usable guest stack, committed linear memory, extra memories, active dynamic tables, used exception-slab bytes, mapped GC allocations, and `Ctx` before `munmap` in `blot_aot_drop` and failing `blot_aot_new` cleanup.
-- **`--backend aarch64`**: Disables unchecked guard-page bounds elision and Stage 2 loop BCE/vectorization, emits `dsb nsh; isb` (`0xd503379f; 0xd5033fdf`) after linear memory, table, indirect call, `br_table`, and all shared bulk memory/table runtime helper checks, and scrubs the usable guest stack, committed linear memory, extra memories, active dynamic tables, used exception-slab bytes, and `Ctx` before `munmap` in `blot_aot_drop` and failing `blot_aot_new` cleanup.
-- **`--backend c`**: Defines `WT_SPECTRE_MITIGATIONS`, inserts `WT_SPEC_BARRIER()` (`lfence` on x86-64, `dsb nsh; isb` on AArch64; fails compilation with `#error` on unsupported architectures) after memory, table, `call_indirect`, and `br_table` checks, and volatile-scrubs committed `mem` and `ctx` before freeing in `blot_aot_drop` and failing `blot_aot_new` cleanup.
+- **`--backend x64`**: Disables unchecked guard-page bounds elision (`use_guard_pages = false`) and Stage 2 loop BCE/vectorization, emits `lfence` (`0x0f 0xae 0xe8`) on the in-bounds path after linear memory (`memory32`, `memory64`, extra memories), table (`table.get`/`set`), indirect call (`call_indirect`/`call_ref`), `br_table`, and all shared bulk memory/table runtime helper bounds checks (`memory.copy`/`fill`/`init`, extra-memory `copy`/`fill`, `table.init`/`copy`/`grow`/`fill`), and zeroes the usable guest stack, committed linear memory, extra memories, active dynamic tables, used exception-slab bytes, mapped GC allocations, and `Ctx` before `munmap` in `wtime_aot_drop` and failing `wtime_aot_new` cleanup.
+- **`--backend aarch64`**: Disables unchecked guard-page bounds elision and Stage 2 loop BCE/vectorization, emits `dsb nsh; isb` (`0xd503379f; 0xd5033fdf`) after linear memory, table, indirect call, `br_table`, and all shared bulk memory/table runtime helper checks, and scrubs the usable guest stack, committed linear memory, extra memories, active dynamic tables, used exception-slab bytes, and `Ctx` before `munmap` in `wtime_aot_drop` and failing `wtime_aot_new` cleanup.
+- **`--backend c`**: Defines `WT_SPECTRE_MITIGATIONS`, inserts `WT_SPEC_BARRIER()` (`lfence` on x86-64, `dsb nsh; isb` on AArch64; fails compilation with `#error` on unsupported architectures) after memory, table, `call_indirect`, and `br_table` checks, and volatile-scrubs committed `mem` and `ctx` before freeing in `wtime_aot_drop` and failing `wtime_aot_new` cleanup.
 - **`--backend rust`**: Fails closed (safe `#![forbid(unsafe_code)]` Rust cannot emit hardware speculation barriers; use `--backend x64`, `aarch64`, or `c` when `--spectre-mitigations` is required).
 
 #### Measured `--spectre-mitigations` Overhead (`x86_64`)
-Measured on AMD Ryzen 7 7800X3D (Linux `x86_64`, pinned CPU 0, median of 7 alternating rounds, `--blot-cdylib --target-cpu native`, bit-exact checksum parity verified between default and hardened builds):
+Measured on AMD Ryzen 7 7800X3D (Linux `x86_64`, pinned CPU 0, median of 7 alternating rounds, `--cdylib --target-cpu native`, bit-exact checksum parity verified between default and hardened builds):
 
 | Kernel | `x64` Default (ms) | `x64` Spectre (ms) | `x64` Ratio | `c -O2` Default (ms) | `c -O2` Spectre (ms) | `c` Ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -73,7 +73,7 @@ Because standalone `--backend x64` and `--backend aarch64` ELFs have zero `libc`
 
 *(Add `clock_gettime` (`228` on x86-64 / `113` on AArch64) if clocks or `--timing-json` are enabled. Add `openat`, `openat2`, `close`, `fstat`, `getcwd`, `readlinkat` only when `--allow-files` or `--timing-json` is granted.)*
 
-### In-Process `BlotCdylib` (`.so`) Runtime Syscalls
+### In-Process `Cdylib` (`.so`) Runtime Syscalls
 | Architecture | Required Syscalls |
 | --- | --- |
 | **`x86_64`** | `mmap` (9), `mprotect` (10), `munmap` (11) — **3 syscalls** |

@@ -6,15 +6,15 @@
 #include <string.h>
 
 typedef int32_t (*HostFn)(void *, void *, uint32_t, uint64_t, uint64_t, uint64_t *);
-extern void *blot_aot_new(void *, HostFn, uint64_t, uint8_t *);
-extern void blot_aot_drop(void *);
-extern void blot_aot_mem_data(void *, uint8_t **, size_t *);
-extern int32_t blot_aot_bind_ro_memory(void *, uint32_t, const uint8_t *, size_t);
-extern int32_t blot_aot_bind_rw_memory(void *, uint32_t, uint8_t *, size_t);
-extern int32_t blot_aot_unbind_ro_memory(void *, uint32_t);
-extern int32_t blot_aot_unbind_rw_memory(void *, uint32_t);
-extern int32_t blot_aot_call_export(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
-extern int32_t blot_aot_call_pure_worker(void *, uint32_t, const uint64_t *, uint64_t *, uint8_t *);
+extern void *wtime_aot_new(void *, HostFn, uint64_t, uint8_t *);
+extern void wtime_aot_drop(void *);
+extern void wtime_aot_mem_data(void *, uint8_t **, size_t *);
+extern int32_t wtime_aot_bind_ro_memory(void *, uint32_t, const uint8_t *, size_t);
+extern int32_t wtime_aot_bind_rw_memory(void *, uint32_t, uint8_t *, size_t);
+extern int32_t wtime_aot_unbind_ro_memory(void *, uint32_t);
+extern int32_t wtime_aot_unbind_rw_memory(void *, uint32_t);
+extern int32_t wtime_aot_call_export(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+extern int32_t wtime_aot_call_pure_worker(void *, uint32_t, const uint64_t *, uint64_t *, uint8_t *);
 
 struct job {
     void *active;
@@ -26,7 +26,7 @@ static void *run(void *arg) {
     struct job *job = arg;
     uint64_t args[4] = {job->offset, 16 + job->offset, 0, 0}, result = 0;
     uint8_t trap = 0;
-    assert(blot_aot_call_pure_worker(job->active, 1, args, &result, &trap) == 0);
+    assert(wtime_aot_call_pure_worker(job->active, 1, args, &result, &trap) == 0);
     assert(result == job->expected);
     return NULL;
 }
@@ -48,13 +48,13 @@ int main(void) {
     uint8_t ro[16], rw[16], trap = 0;
     for (unsigned i = 0; i < sizeof ro; ++i)
         ro[i] = (uint8_t)(0x80 + i);
-    void *h = blot_aot_new(ro, dispatch, 3, &trap);
+    void *h = wtime_aot_new(ro, dispatch, 3, &trap);
     assert(h);
     uint64_t result, args[4] = {0};
     void *inactive[2] = {h, NULL};
-    assert(blot_aot_call_pure_worker(inactive, 0, args, &result, &trap) == 2 && trap == 19);
-    assert(blot_aot_bind_ro_memory(h, 1, ro, sizeof ro) == 0);
-    assert(blot_aot_bind_rw_memory(h, 2, rw, sizeof rw) == 0);
+    assert(wtime_aot_call_pure_worker(inactive, 0, args, &result, &trap) == 2 && trap == 19);
+    assert(wtime_aot_bind_ro_memory(h, 1, ro, sizeof ro) == 0);
+    assert(wtime_aot_bind_rw_memory(h, 2, rw, sizeof rw) == 0);
     for (unsigned op = 1; op <= 0x5d; ++op) {
         if (op > 10 && op < 0x5c)
             continue;
@@ -76,19 +76,19 @@ int main(void) {
         }
         // The instruction adds one to the dynamic address.
         unsigned last = sizeof ro - n - 1;
-        assert(blot_aot_call_export(h, (uint8_t *)name, strlen(name), last, &result, &trap) == 0);
+        assert(wtime_aot_call_export(h, (uint8_t *)name, strlen(name), last, &result, &trap) == 0);
         assert(memcmp(expected, rw, 16) == 0);
-        assert(blot_aot_call_export(h, (uint8_t *)name, strlen(name), last + 1, &result, &trap) == 1);
+        assert(wtime_aot_call_export(h, (uint8_t *)name, strlen(name), last + 1, &result, &trap) == 1);
         assert(trap == 2 && memcmp(expected, rw, 16) == 0);
     }
-    assert(blot_aot_unbind_rw_memory(h, 2) == 0);
-    assert(blot_aot_call_export(h, (const uint8_t *)"dispatch", 8, 0, &result, &trap) == 0);
+    assert(wtime_aot_unbind_rw_memory(h, 2) == 0);
+    assert(wtime_aot_call_export(h, (const uint8_t *)"dispatch", 8, 0, &result, &trap) == 0);
     uint8_t *mem;
     size_t len;
-    blot_aot_mem_data(h, &mem, &len);
+    wtime_aot_mem_data(h, &mem, &len);
     assert(len == 65536 && memcmp(mem + 16, ro, 2) == 0);
-    assert(blot_aot_unbind_ro_memory(h, 1) == 0);
-    assert(blot_aot_bind_rw_memory(h, 2, ro, sizeof ro) == 0);
-    blot_aot_drop(h);
+    assert(wtime_aot_unbind_ro_memory(h, 1) == 0);
+    assert(wtime_aot_bind_rw_memory(h, 2, ro, sizeof ro) == 0);
+    wtime_aot_drop(h);
     return 0;
 }

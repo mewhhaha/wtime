@@ -1,8 +1,8 @@
-# `wtime-aot --backend x64` Architecture & Blot ABI 8 Contract
+# `wtime-aot --backend x64` Architecture & wtime-aot cdylib ABI 8 Contract
 
 This document specifies the target envelope, admission rules, internal ABI,
 runtime stack/memory model, and security/CET guarantees of `tools/wtime-aot`'s
-direct Linux x86-64 backend (`--backend x64`, emitting both `--blot-cdylib`
+direct Linux x86-64 backend (`--backend x64`, emitting both `--cdylib`
 shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
 
 ## 1. Target Platform & ISA Policy
@@ -45,7 +45,7 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
   - Cache keys bind the resolved profile (`x64-v2` vs `x64-v3`), never raw
     `"native"`.
 - **Mandatory runtime CPUID, OSXSAVE/XCR0 & CET shadow-stack (`SHSTK`) gate**:
-  - `blot_aot_new` (and standalone `_start`) probes CPUID leaves `0`, `1`
+  - `wtime_aot_new` (and standalone `_start`) probes CPUID leaves `0`, `1`
     (`ECX[27]` OSXSAVE, `ECX[28]` AVX), `0x8000_0000`/`0x8000_0001` (unsigned
     comparison), and `7` (`EBX[3]` BMI1, `EBX[5]` AVX2, `EBX[8]` BMI2,
     `ECX[7]` `CET_SS`) to verify baseline/optional ISA features and records
@@ -54,8 +54,8 @@ shared libraries and standalone static Linux x86-64 `ET_EXEC` executables).
     before running any AVX2 code, failing closed with `TRAP_UNSUPPORTED_ISA (22)`
     if the CPU or OS lacks AVX2 support.
   - Because generated `.so` code switches `rsp` to a dedicated 8 MiB guest stack
-    without emitting `GNU_PROPERTY_X86_FEATURE_1_SHSTK`, **both `blot_aot_new`
-    and every top-level `blot_aot_call_*` wrapper** check `rdsspq rax` whenever
+    without emitting `GNU_PROPERTY_X86_FEATURE_1_SHSTK`, **both `wtime_aot_new`
+    and every top-level `wtime_aot_call_*` wrapper** check `rdsspq rax` whenever
     `cpu_has_cet_ss != 0`. If hardware shadow stacks are active on the calling
     thread (`rax != 0`), the call fails closed with `TRAP_UNSUPPORTED_ISA (22)`
     (`"Unsupported CPU ISA"`) without switching `rsp`. (Callers on CET-active
@@ -81,7 +81,7 @@ Admitted constructs:
   per-memory descriptors in `Ctx` with zero overhead when unused; Wasm32
   `max <= 65_536`; `memory64` validated up to `2^48` pages and bounded at
   runtime by `mem_limit_pages` / 8 GiB default reservation ceiling in
-  `--blot-cdylib` and 256 GiB `MAP_NORESERVE` default ceiling in standalone
+  `--cdylib` and 256 GiB `MAP_NORESERVE` default ceiling in standalone
   `ET_EXEC` executables).
 - 32-bit and 64-bit (`table64`) tables with optional explicit table initializers
   (`0x40 0x00`): static nullable/typed `funcref` tables (`min <= 1_048_576`,
@@ -96,8 +96,8 @@ Admitted constructs:
   `data.drop`, `table.init`, `elem.drop`, `DataCountSection`) targeting memory
   `0` or extra memories `1..=64` (and 32-bit or 64-bit tables) with constant
   `i32` or `i64` (`memory64`/`table64`) offsets.
-- Plain function imports with Blot ABI-compatible signatures (for
-  `--blot-cdylib`) or direct-syscall WASI Preview 1 / Goose (`goose::*`
+- Plain function imports with wtime-aot cdylib ABI-compatible signatures (for
+  `--cdylib`) or direct-syscall WASI Preview 1 / Goose (`goose::*`
   including pure-assembly Ryū shortest round-trip `print_f64`/`print_f32`/
   `format_f64`/`format_f32`) / standalone Goose compiler OS & search imports
   (`env::gs_os_{arg_count,arg,getenv,file_exists,is_dir,read_file,write_file,
@@ -127,7 +127,7 @@ its canonical name.
   `i64.mul_wide_u`), `exception_handling` (`TagSection`, `try_table` with
   `catch`/`catch_ref`/`catch_all`/`catch_all_ref`, `throw`, `throw_ref`, `exnref`
   backed by a demand-paged 4 MiB RW exception slab; guest-only
-  `INTERNAL_EXN_SIGNAL (0xff)` maps to `TRAP_UNREACHABLE (1)` at outer Blot
+  `INTERNAL_EXN_SIGNAL (0xff)` maps to `TRAP_UNREACHABLE (1)` at outer cdylib
   ABI 8 boundaries so external trap codes `1..=22` remain unchanged, and
   `throw_ref(null)` traps with `TRAP_INDIRECT_CALL (4)` matching
   `TrapCode::NullReference`), `tail_call` (`return_call` / `return_call_indirect`
@@ -168,7 +168,7 @@ budget/deadline, or internal errors. Compiler bounds enforce `MAX_EXPORTS = 65_5
 `256 MiB` concurrent across workers, `MAX_TOTAL_CODE_BYTES = 512 MiB`,
 `MAX_TOTAL_RODATA_BYTES = 128 MiB`, and full IR + register-allocation
 verification (`verify: true` by default in `X64CompileOptions::default()`,
-direct single-shot `wtime-aot --backend x64 --blot-cdylib module.wasm -o out.so`,
+direct single-shot `wtime-aot --backend x64 --cdylib module.wasm -o out.so`,
 and debug builds; deliberately disabled by default in release cached
 `wtime-aot build --cache` invocations unless `WTIME_AOT_VERIFY=1` or `true` is
 set, which binds its own cache key so unverified hits never bypass verification;
@@ -180,7 +180,7 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
   `--backend aarch64`) that preserves bit-for-bit ELF parity with cold builds,
   plus parallel 256 KiB Merkle payload digests for artifact sidecars.
 
-## 3. Runtime Stack, Memory & Blot ABI 8 Contract
+## 3. Runtime Stack, Memory & wtime-aot cdylib ABI 8 Contract
 
 ### Register Convention
 - Pinned: `Rsp` (16-byte aligned guest stack), `R15` (`Ctx*`), `R14` (`mem_base`,
@@ -193,7 +193,7 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
   (callee-saved); XMM `Xmm0..Xmm7` (caller-saved) + `Xmm8..Xmm13` (callee-saved).
 
 ### Dedicated Guest Stack & Signals
-- `blot_aot_new` reserves a dedicated `64 KiB PROT_NONE guard + 8 MiB RW` guest
+- `wtime_aot_new` reserves a dedicated `64 KiB PROT_NONE guard + 8 MiB RW` guest
   stack via `mmap`/`mprotect` with `stack_floor = guard_end + 128 KiB`.
 - Every non-elided function executes a wrap-proof prospective stack check before
   frame allocation; elided acyclic subtrees (`<= 8 KiB`) have their worst-case
@@ -202,10 +202,10 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
   (`<= 16 KiB` kernel xstate + `<= 32 KiB` handler frame each). Embedders with
   deeper/larger async signal handlers or CPUs where `AT_MINSIGSTKSZ > 16 KiB`
   must configure `SA_ONSTACK` + `sigaltstack`.
-- **Zero signal handlers in `--blot-cdylib` by default; opt-in `--guard-pages` (`--backend x64` / `--backend aarch64`)**:
-  - Default `--blot-cdylib` `.so` shared libraries NEVER install process-wide
+- **Zero signal handlers in `--cdylib` by default; opt-in `--guard-pages` (`--backend x64` / `--backend aarch64`)**:
+  - Default `--cdylib` `.so` shared libraries NEVER install process-wide
     signal handlers and always enforce explicit software memory bounds checks.
-  - Passing `--guard-pages` with `--blot-cdylib` on `--backend x64` or
+  - Passing `--guard-pages` with `--cdylib` on `--backend x64` or
     `--backend aarch64` (mutually exclusive with `--spectre-mitigations`,
     rejected with exit code `2` on `--backend rust`/`--backend c`, and bound
     into build and incremental cache keys) enables `8 GiB + 64 KiB` `PROT_NONE`
@@ -213,7 +213,7 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
     `max_pages == 0`), emits `DT_FLAGS_1 = DF_1_NODELETE` in `.dynamic` so
     `dlclose` never unmaps `.text`, and installs a thread-safe one-time chained
     `rt_sigaction(SIGSEGV, SA_SIGINFO | SA_ONSTACK | SA_NODEFER)` handler on
-    first `blot_aot_new`. The handler checks that the faulting PC lies strictly
+    first `wtime_aot_new`. The handler checks that the faulting PC lies strictly
     within compiled guest Wasm code, `Ctx` has an active per-invocation
     recovery target (cleared around `host_fn` callbacks), and `si_addr` lies
     within `[mem_base, mem_base + 8 GiB + 64 KiB)`, unwinding cleanly to
@@ -228,20 +228,20 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
     out-of-bounds exit-1 landing pad and re-raises any fault outside that window
     with `SIG_DFL`.
 
-### Blot ABI 8 Exports (23 Symbols)
-All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 5 additive symbols (RO and RW host view bind/unbind and parallel worker dispatch):
-- Metadata: `blot_aot_abi_version` (returns `1`), `blot_aot_trap_message`,
-  `blot_aot_import_count`, `blot_aot_import_name` (exact byte lengths, preserving
+### wtime-aot cdylib ABI 8 Exports (23 Symbols)
+All four cdylib backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 5 additive symbols (RO and RW host view bind/unbind and parallel worker dispatch):
+- Metadata: `wtime_aot_abi_version` (returns `1`), `wtime_aot_trap_message`,
+  `wtime_aot_import_count`, `wtime_aot_import_name` (exact byte lengths, preserving
   embedded NULs).
-- Lifecycle: `blot_aot_new`, `blot_aot_drop` (no-op on `NULL` or while `in_call != 0`).
-- Calls: `blot_aot_call_export`, `blot_aot_call_allocate`, `blot_aot_call_reset`,
-  `blot_aot_call_finish_invocation` (return `0` ok, `1` Wasm trap, `2` host error /
+- Lifecycle: `wtime_aot_new`, `wtime_aot_drop` (no-op on `NULL` or while `in_call != 0`).
+- Calls: `wtime_aot_call_export`, `wtime_aot_call_allocate`, `wtime_aot_call_reset`,
+  `wtime_aot_call_finish_invocation` (return `0` ok, `1` Wasm trap, `2` host error /
   invalid reentry with `*trap_out = 19`, `3` missing/incompatible export or `NULL`
   handle on `call_export`).
-- Memory & globals: `blot_aot_mem_data` (zeroes outputs on `NULL` handle or
-  while `in_call != 0`), `blot_aot_mem_grow` (returns `-1` on `NULL` handle,
-  `in_call != 0`, or limit failure), `blot_aot_get_global` (returns `1` on
-  `NULL` handle or while `in_call != 0`), `blot_aot_set_global` (returns `1` on
+- Memory & globals: `wtime_aot_mem_data` (zeroes outputs on `NULL` handle or
+  while `in_call != 0`), `wtime_aot_mem_grow` (returns `-1` on `NULL` handle,
+  `in_call != 0`, or limit failure), `wtime_aot_get_global` (returns `1` on
+  `NULL` handle or while `in_call != 0`), `wtime_aot_set_global` (returns `1` on
   `NULL` handle or while `in_call != 0`).
 - **Host memories.** C, Rust, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
   pages, minimum zero and an explicit maximum. A memory export named
@@ -251,10 +251,10 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   and `memory.grow`. Writes to RO are rejected during compilation.
   Store rejects RW modules.
   ```c
-  int32_t blot_aot_bind_ro_memory(BlotHandle *, uint32_t mem_index, const uint8_t *ptr, size_t byte_len);
-  int32_t blot_aot_bind_rw_memory(BlotHandle *, uint32_t mem_index, uint8_t *ptr, size_t byte_len);
-  int32_t blot_aot_unbind_ro_memory(BlotHandle *, uint32_t mem_index);
-  int32_t blot_aot_unbind_rw_memory(BlotHandle *, uint32_t mem_index);
+  int32_t wtime_aot_bind_ro_memory(WtimeHandle *, uint32_t mem_index, const uint8_t *ptr, size_t byte_len);
+  int32_t wtime_aot_bind_rw_memory(WtimeHandle *, uint32_t mem_index, uint8_t *ptr, size_t byte_len);
+  int32_t wtime_aot_unbind_ro_memory(WtimeHandle *, uint32_t mem_index);
+  int32_t wtime_aot_unbind_rw_memory(WtimeHandle *, uint32_t mem_index);
   ```
   Bind and unbind require an idle handle and a matching role. Binding checks
   the declared maximum, permits a null pointer only for an empty slice, and
@@ -268,7 +268,7 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   `memory.size` returns the live byte length divided by 65536, rounded down.
   All accesses use the live byte length. Bulk operations check the complete
   range of each operand before writing. A zero-byte access permits the end offset.
-- **Parallel pure worker dispatch**: `blot_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
+- **Parallel pure worker dispatch**: `wtime_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
   invokes a static `table 0` defined function matching `(i32×4) -> i32` or `(i64×4) -> i64`
   on any host worker thread while the parent thread is synchronously inside a `host_fn`
   callback (`ac->ctx->in_call != 0`). On C, Rust, AArch64 and x64 any bound RW slot, including
@@ -278,20 +278,20 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   `memory.grow` (`-1`), and shares read/write `ac->mem` and bound `squid:host_ro*` views
   zero-copy across concurrent threads. Rust checks byte ranges explicitly and synchronizes
   worker accesses to memory 0. Guard-page backends recover traps independently on each thread.
-- **Handle lifetime & serialization**: a `BlotHandle` is single-threaded and
+- **Handle lifetime & serialization**: a `WtimeHandle` is single-threaded and
   must not be called concurrently from multiple host threads. During a
   synchronous `host_fn` callback, the handle is marked `in_call != 0`; all
   handle-taking APIs fail closed before borrowing guest state, and callbacks
   must access guest memory, globals, or re-entrant exports exclusively through
   the `ActiveCall*` pointer supplied to `host_fn` (valid only until `host_fn`
-  returns). Any pointer returned by `blot_aot_mem_data` or
-  `blot_aot_active_mem_data` is valid only until the next `blot_aot_mem_grow`,
-  guest call, or `blot_aot_drop`.
-- Active callback APIs (valid only inside `host_fn`): `blot_aot_active_mem_data`,
-  `blot_aot_active_allocate`, `blot_aot_active_reset`,
-  `blot_aot_active_get_global`. Synchronous callback reentry is capped at
+  returns). Any pointer returned by `wtime_aot_mem_data` or
+  `wtime_aot_active_mem_data` is valid only until the next `wtime_aot_mem_grow`,
+  guest call, or `wtime_aot_drop`.
+- Active callback APIs (valid only inside `host_fn`): `wtime_aot_active_mem_data`,
+  `wtime_aot_active_allocate`, `wtime_aot_active_reset`,
+  `wtime_aot_active_get_global`. Synchronous callback reentry is capped at
   `MAX_ACTIVE_REENTRY_DEPTH = 16` on `--backend x64` (`TRAP_CALL_STACK = 8`).
-- **MXCSR isolation**: all three x86-64 Blot backends (`x64`, `c`, `rust`) save host MXCSR on entry, execute Wasm
+- **MXCSR isolation**: all three x86-64 cdylib backends (`x64`, `c`, `rust`) save host MXCSR on entry, execute Wasm
   under canonical `0x1f80` (subnormals preserved, round-to-nearest-even), restore
   host MXCSR around `host_fn` callbacks, and restore host MXCSR on normal or
   trapping return.
@@ -303,10 +303,10 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
 See [`docs/architecture/security-model.md`](../architecture/security-model.md) for the full dual-use
 (local vs. multi-tenant worker platform) threat model and exact Linux `seccomp-bpf` syscall tables.
 
-- **Tenant lifecycle (`blot_aot_call_reset` is not a scrub)**: `blot_aot_call_reset` invokes the
-  guest module's `blot:reset` export and does not wipe linear memories, extra memories, tables,
+- **Tenant lifecycle (`wtime_aot_call_reset` is not a scrub)**: `wtime_aot_call_reset` invokes the
+  guest module's `wtime:reset` export and does not wipe linear memories, extra memories, tables,
   globals, exception slabs, or the guest stack. Between distinct tenants, always destroy the
-  process or call `blot_aot_drop` and instantiate a fresh handle.
+  process or call `wtime_aot_drop` and instantiate a fresh handle.
 - **Opt-in `--spectre-mitigations`** (off by default; bound into all build and incremental cache
   keys):
   - `--backend x64`: disables unchecked guard-page bounds elision (`use_guard_pages = false`) and
@@ -316,16 +316,16 @@ See [`docs/architecture/security-model.md`](../architecture/security-model.md) f
     (`memory.copy`/`fill`/`init`, extra-memory `copy`/`fill`, `table.init`/`copy`/`grow`/`fill`),
     and zeroes the usable guest stack, committed linear memory, extra memories, active dynamic
     tables, used exception-slab bytes, mapped GC allocations, and `Ctx` before `munmap` in
-    `blot_aot_drop` and failing `blot_aot_new` cleanup.
+    `wtime_aot_drop` and failing `wtime_aot_new` cleanup.
   - `--backend aarch64`: disables guard-page bounds elision and Stage 2 loop BCE/vectorization,
     emits `dsb nsh; isb` after memory, table, indirect call, `br_table`, and all shared bulk
     memory/table helper bounds checks, and scrubs the usable guest stack, committed linear memory,
     extra memories, active dynamic tables, used exception-slab bytes, and `Ctx` before `munmap` in
-    `blot_aot_drop` and failing `blot_aot_new` cleanup.
+    `wtime_aot_drop` and failing `wtime_aot_new` cleanup.
   - `--backend c`: defines `WT_SPECTRE_MITIGATIONS`, inserts `WT_SPEC_BARRIER()` on memory, table,
     `call_indirect`, and `br_table` checks (failing compilation with `#error` on unsupported
-    architectures), and volatile-zeroes committed memory and `Ctx` in `blot_aot_drop` and failing
-    `blot_aot_new` cleanup.
+    architectures), and volatile-zeroes committed memory and `Ctx` in `wtime_aot_drop` and failing
+    `wtime_aot_new` cleanup.
   - `--backend rust`: rejects `--spectre-mitigations` fail-closed (safe Rust cannot emit hardware
     speculation barriers).
 - **Standalone clock controls**: standalone `x64`, `aarch64`, and Goose (`wtime-aot-rt`) runners

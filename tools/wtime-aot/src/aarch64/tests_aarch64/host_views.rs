@@ -141,12 +141,12 @@ fn aarch64_host_view_bind_access_and_dispatch() {
         stub.movz(false, super::asm::Reg::X0, 0, 0);
         stub.ret();
         vm.write_bytes(callback, &stub.code).unwrap();
-        let ctx = call(&mut vm, "blot_aot_new", &[0, callback, 0, trap]);
+        let ctx = call(&mut vm, "wtime_aot_new", &[0, callback, 0, trap]);
         assert_ne!(ctx, 0);
         let mem = vm.read_u64(ctx + OFF_MEM_BASE as u64).unwrap();
         let buf = vm.alloc_seg(128);
-        let ro = "blot_aot_bind_ro_memory";
-        let rw = "blot_aot_bind_rw_memory";
+        let ro = "wtime_aot_bind_ro_memory";
+        let rw = "wtime_aot_bind_rw_memory";
         for (api, i) in [(ro, 1), (rw, 2)] {
             assert_eq!(call(&mut vm, api, &[ctx, i, mem + 65536, 1]), 1);
             assert_eq!(call(&mut vm, api, &[ctx, i, u64::MAX - 1, 4]), 1);
@@ -161,7 +161,7 @@ fn aarch64_host_view_bind_access_and_dispatch() {
         let guest = |vm: &mut A64Vm, name: &str, arg| {
             vm.write_bytes(name_buf, name.as_bytes()).unwrap();
             vm.x[..6].copy_from_slice(&[ctx, name_buf, name.len() as u64, arg, result, trap]);
-            vm.run_until_ret(exp["blot_aot_call_export"], 500_000)
+            vm.run_until_ret(exp["wtime_aot_call_export"], 500_000)
                 .unwrap();
             (vm.x[0], vm.read_u64(result).unwrap())
         };
@@ -194,33 +194,33 @@ fn aarch64_host_view_bind_access_and_dispatch() {
         assert_eq!(guest(&mut vm, "dispatch", 0).0, 2);
         assert_eq!(vm.read_bytes(trap, 1).unwrap(), [TRAP_HOST]);
         for i in [2, 3] {
-            assert_eq!(call(&mut vm, "blot_aot_unbind_rw_memory", &[ctx, i]), 0);
+            assert_eq!(call(&mut vm, "wtime_aot_unbind_rw_memory", &[ctx, i]), 0);
         }
         assert_eq!(call(&mut vm, rw, &[ctx, 2, 0, 0]), 0);
         vm.write_bytes(ctx + OFF_IN_CALL as u64, &[1]).unwrap();
         assert_eq!(
             call(
                 &mut vm,
-                "blot_aot_call_pure_worker",
+                "wtime_aot_call_pure_worker",
                 &[ac, 0, buf, result, trap]
             ),
             2
         );
         assert_eq!(vm.read_bytes(trap, 1).unwrap(), [TRAP_HOST]);
-        assert_eq!(call(&mut vm, "blot_aot_unbind_rw_memory", &[ctx, 2]), 1);
+        assert_eq!(call(&mut vm, "wtime_aot_unbind_rw_memory", &[ctx, 2]), 1);
         vm.write_bytes(ctx + OFF_IN_CALL as u64, &[0]).unwrap();
-        assert_eq!(call(&mut vm, "blot_aot_unbind_rw_memory", &[ctx, 2]), 0);
+        assert_eq!(call(&mut vm, "wtime_aot_unbind_rw_memory", &[ctx, 2]), 0);
         vm.write_bytes(ctx + OFF_IN_CALL as u64, &[1]).unwrap();
         assert_eq!(
             call(
                 &mut vm,
-                "blot_aot_call_pure_worker",
+                "wtime_aot_call_pure_worker",
                 &[ac, 0, buf, result, trap]
             ),
             0
         );
         vm.write_bytes(ctx + OFF_IN_CALL as u64, &[0]).unwrap();
-        assert_eq!(call(&mut vm, "blot_aot_unbind_ro_memory", &[ctx, 1]), 0);
+        assert_eq!(call(&mut vm, "wtime_aot_unbind_ro_memory", &[ctx, 1]), 0);
         assert_eq!(guest(&mut vm, "dispatch", 0).0, 0);
         assert_eq!(guest(&mut vm, "sum", 1).0, 1);
     }

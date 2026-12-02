@@ -650,7 +650,7 @@ fn oracle_stage2_magic_div_inline_copy_fill_cmpselect_callee_xmm_and_wrap() {
         func_sec(&[0, 0, 1, 0, 2, 3, 3, 0]), // f1..f8
         section(5, &[1, 0x00, 1]),           // unbounded 4 GiB max memory!
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("magic32", 0, 2),
             ("magic64", 0, 3),
             ("copyfill", 0, 4),
@@ -849,7 +849,7 @@ fn oracle_stage6_narrow_eq_loops_mul_strength_and_upper32_zero() {
         func_sec(&[0, 0, 0, 0, 0, 1]),
         section(5, &[1, 0x01, 1, 1]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("narrow_1k", 0, 0),
             ("narrow_2k", 0, 1),
             ("dowhile_1k", 0, 2),

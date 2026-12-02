@@ -733,7 +733,7 @@ impl Function<'_> {
         let is_root = self.module.start == Some(self.index as u32)
             || self.module.entry == Some(self.index as u32)
             || self.module.reserve == Some(self.index as u32)
-            || (self.module.target == Target::BlotCdylib
+            || (self.module.target == Target::Cdylib
                 && self.module.exported_funcs.contains(&self.index));
         let need_stack_check = !self.module.fn_no_stack_check[self.index];
         // Conservative frame-size bound (per-type locals + expression spills + call overhead).
@@ -825,7 +825,7 @@ impl Function<'_> {
                 }
             } else {
                 writeln!(out, "    let mut ml: usize = ctx.mem.len;").unwrap();
-                let max_expr = if self.module.target == Target::BlotCdylib {
+                let max_expr = if self.module.target == Target::Cdylib {
                     "mb.len()"
                 } else {
                     "CAP32"

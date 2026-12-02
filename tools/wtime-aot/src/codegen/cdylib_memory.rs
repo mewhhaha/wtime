@@ -1,11 +1,11 @@
-// Compiled into the generated Blot core crate. No references to the entire
+// Compiled into the generated cdylib core crate. No references to the entire
 // reservation are formed: concurrent workers may access disjoint byte ranges.
 use super::{R, Trap};
 use std::ptr;
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Copy, Default)]
-pub struct BlotMemory<const WRITABLE: bool = true> {
+pub struct WtimeMemory<const WRITABLE: bool = true> {
     ptr: *mut u8,
     len: usize,
     // Workers may address the same bytes. Only worker mem0 accesses take
@@ -13,7 +13,7 @@ pub struct BlotMemory<const WRITABLE: bool = true> {
     worker_lock: *const Mutex<()>,
 }
 
-impl<const W: bool> BlotMemory<W> {
+impl<const W: bool> WtimeMemory<W> {
     /// # Safety
     /// The caller keeps the span allocated and readable (and writable for W)
     /// for every access through this descriptor or a copy. Distinct writable
@@ -84,14 +84,14 @@ impl<const W: bool> BlotMemory<W> {
         if N == 0 {
             return Ok([0; N]);
         }
-        if super::BLOT_MAY_HAVE_WORKERS && W && !self.worker_lock.is_null() {
+        if super::WTIME_MAY_HAVE_WORKERS && W && !self.worker_lock.is_null() {
             return Ok(unsafe { self.load_locked::<N>(ptr) });
         }
         Ok(unsafe { ptr.cast::<[u8; N]>().read_unaligned() })
     }
 }
 
-impl BlotMemory<true> {
+impl WtimeMemory<true> {
     #[cold]
     #[inline(never)]
     unsafe fn store_locked<const N: usize>(self, dst: *mut u8, bytes: [u8; N]) {
@@ -103,7 +103,7 @@ impl BlotMemory<true> {
     pub fn store<const N: usize>(self, address: u32, offset: u64, bytes: [u8; N]) -> R<()> {
         let dst = self.range(address, offset, N)?;
         if N != 0 {
-            if super::BLOT_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
+            if super::WTIME_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
                 unsafe { self.store_locked::<N>(dst, bytes) };
             } else {
                 unsafe { dst.cast::<[u8; N]>().write_unaligned(bytes) };
@@ -123,7 +123,7 @@ impl BlotMemory<true> {
     pub fn fill(self, address: u32, value: u8, count: u32) -> R<()> {
         let dst = self.range(address, 0, count as usize)?;
         if count != 0 {
-            if super::BLOT_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
+            if super::WTIME_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
                 unsafe { self.fill_locked(dst, value, count as usize) };
             } else {
                 unsafe { dst.write_bytes(value, count as usize) };
@@ -136,7 +136,7 @@ impl BlotMemory<true> {
     #[inline(never)]
     unsafe fn copy_from_locked<const W: bool>(
         self,
-        source: BlotMemory<W>,
+        source: WtimeMemory<W>,
         from: *mut u8,
         to: *mut u8,
         n: usize,
@@ -158,7 +158,7 @@ impl BlotMemory<true> {
     pub fn copy_from<const W: bool>(
         self,
         dst: u32,
-        source: BlotMemory<W>,
+        source: WtimeMemory<W>,
         src: u32,
         count: u32,
     ) -> R<()> {
@@ -166,7 +166,7 @@ impl BlotMemory<true> {
         let to = self.range(dst, 0, n)?;
         let from = source.range(src, 0, n)?;
         if n != 0 {
-            if super::BLOT_MAY_HAVE_WORKERS
+            if super::WTIME_MAY_HAVE_WORKERS
                 && (!self.worker_lock.is_null() || (W && !source.worker_lock.is_null()))
             {
                 unsafe { self.copy_from_locked(source, from, to, n) };
@@ -190,7 +190,7 @@ impl BlotMemory<true> {
     pub fn init(self, address: u64, data: &[u8]) -> R<()> {
         let dst = self.range(0, address, data.len())?;
         if !data.is_empty() {
-            if super::BLOT_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
+            if super::WTIME_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
                 unsafe { self.init_locked(dst, data) };
             } else {
                 unsafe { ptr::copy(data.as_ptr(), dst, data.len()) };

@@ -1,7 +1,7 @@
 use super::get_oracle_driver;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use super::helpers::assert_oracle_matrix;
-use super::helpers::{ArgSpec, c, run_blot_so, run_wtime_oracle};
+use super::helpers::{ArgSpec, c, run_cdylib_so, run_wtime_oracle};
 use crate::x64::tests_unit::{
     code_sec, enc_body, export_sec, func_sec, leb_i32, leb_u32, section, type_sec, wasm_module,
 };
@@ -440,7 +440,7 @@ fn oracle_hill1_all_236_simd_opcodes() {
         func_sec(&[0, 0, 0, 0]),
         section(5, &[1, 0x01, 1, 2]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("simd_misc", 0, 0),
             ("simd_un_shift", 0, 1),
             ("simd_bin", 0, 2),
@@ -496,7 +496,7 @@ fn oracle_hill1_all_236_simd_opcodes() {
             }
             Err(_) => return,
         }
-        crate::cgen::build_c_blot_cdylib(
+        crate::cgen::build_c_cdylib(
             &wasm,
             &root.0.join("cache"),
             cpu,
@@ -518,7 +518,7 @@ fn oracle_hill1_all_236_simd_opcodes() {
         for shift in [0, 1, 7, 8, 15, 31, 63, 65, -1] {
             let mut case_calls = calls[..4].to_vec();
             case_calls.push(c("simd_un_shift", ArgSpec::I32(shift)));
-            let actual = run_blot_so(driver, &so, &case_calls, &[], &check_mem, true);
+            let actual = run_cdylib_so(driver, &so, &case_calls, &[], &check_mem, true);
             let expected = run_wtime_oracle(&wasm, &case_calls, &[], &check_mem);
             assert_eq!(
                 actual.outcomes, expected.outcomes,

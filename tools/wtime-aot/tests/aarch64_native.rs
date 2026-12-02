@@ -7,7 +7,7 @@
 //! Native Linux AArch64 integration tests for `wtime-aot --backend aarch64`.
 //!
 //! Runs directly on ARM64 hardware (e.g. `ubuntu-24.04-arm` in CI) to verify:
-//! 1. Blot ABI 8 `.so` compilation, immutable cache publication, `dlopen` loading,
+//! 1. wtime-aot cdylib ABI 8 `.so` compilation, immutable cache publication, `dlopen` loading,
 //!    host callback dispatch, globals, linear memory, bulk memory/table ops, SIMD,
 //!    exceptions, and trap isolation on real AArch64 silicon.
 //! 2. Standalone static `ET_EXEC` compilation and direct kernel execution covering
@@ -154,12 +154,12 @@ fn detect_host_cc() -> Option<&'static str> {
 }
 
 #[test]
-fn native_aarch64_blot_cdylib_abi8_dlopen_and_cache() {
+fn native_aarch64_cdylib_abi8_dlopen_and_cache() {
     let bin = Path::new(env!("CARGO_BIN_EXE_wtime-aot"));
     let root = TempRoot::new("wtime-aot-a64-cdylib");
     let cache = root.path("cache");
 
-    // Rich Blot ABI 8 module:
+    // Rich wtime-aot cdylib ABI 8 module:
     // - import 0: env::cb(i32) -> i32
     // - memory 0: min=1, max=2
     // - table 0: funcref min=2, max=4
@@ -193,7 +193,7 @@ fn native_aarch64_blot_cdylib_abi8_dlopen_and_cache() {
         ("compute", 0u8, 2u32),
         ("div_trap", 0, 3),
         ("g", 3, 0),
-        ("blot:memory", 2, 0),
+        ("wtime:memory", 2, 0),
     ] {
         enc_str(&mut exps, name);
         exps.push(kind);
@@ -278,19 +278,13 @@ fn native_aarch64_blot_cdylib_abi8_dlopen_and_cache() {
     fs::write(&rej_path, &rej_wasm).unwrap();
     fs::write(&bad_path, b"corrupt-not-wasm").unwrap();
 
-    // Cold build via CLI `--backend aarch64 --blot-cdylib`.
+    // Cold build via CLI `--backend aarch64 --cdylib`.
     let cold = Command::new(bin)
         .arg("build")
         .arg(&wasm_path)
         .args(["--cache"])
         .arg(&cache)
-        .args([
-            "--blot-cdylib",
-            "--backend",
-            "aarch64",
-            "--time-limit",
-            "60",
-        ])
+        .args(["--cdylib", "--backend", "aarch64", "--time-limit", "60"])
         .output()
         .unwrap();
     assert!(
@@ -321,13 +315,7 @@ fn native_aarch64_blot_cdylib_abi8_dlopen_and_cache() {
         .arg(&wasm_path)
         .args(["--cache"])
         .arg(&cache)
-        .args([
-            "--blot-cdylib",
-            "--backend",
-            "aarch64",
-            "--time-limit",
-            "60",
-        ])
+        .args(["--cdylib", "--backend", "aarch64", "--time-limit", "60"])
         .output()
         .unwrap();
     assert!(warm.status.success());
@@ -342,7 +330,7 @@ fn native_aarch64_blot_cdylib_abi8_dlopen_and_cache() {
         .arg(&rej_path)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "aarch64"])
+        .args(["--cdylib", "--backend", "aarch64"])
         .output()
         .unwrap();
     assert_eq!(
@@ -354,7 +342,7 @@ fn native_aarch64_blot_cdylib_abi8_dlopen_and_cache() {
         .arg(&bad_path)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "aarch64"])
+        .args(["--cdylib", "--backend", "aarch64"])
         .output()
         .unwrap();
     assert_eq!(bad.status.code(), Some(1));
@@ -411,18 +399,18 @@ int main(int argc, char **argv) {
     CHECK(argc == 2, "expected .so path");
     void *dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     CHECK(dl != NULL, dlerror());
-    fn_u32 abi_ver = (fn_u32)dlsym(dl, "blot_aot_abi_version");
-    fn_u32 imp_cnt = (fn_u32)dlsym(dl, "blot_aot_import_count");
-    fn_imp_name imp_name = (fn_imp_name)dlsym(dl, "blot_aot_import_name");
-    fn_new aot_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop aot_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call aot_call = (fn_call)dlsym(dl, "blot_aot_call_export");
-    fn_get_g aot_get_g = (fn_get_g)dlsym(dl, "blot_aot_get_global");
-    fn_set_g aot_set_g = (fn_set_g)dlsym(dl, "blot_aot_set_global");
-    fn_mem_data mem_data = (fn_mem_data)dlsym(dl, "blot_aot_mem_data");
-    fn_mem_grow mem_grow = (fn_mem_grow)dlsym(dl, "blot_aot_mem_grow");
-    fn_mem_data active_mem_data = (fn_mem_data)dlsym(dl, "blot_aot_active_mem_data");
-    fn_get_g active_get_g = (fn_get_g)dlsym(dl, "blot_aot_active_get_global");
+    fn_u32 abi_ver = (fn_u32)dlsym(dl, "wtime_aot_abi_version");
+    fn_u32 imp_cnt = (fn_u32)dlsym(dl, "wtime_aot_import_count");
+    fn_imp_name imp_name = (fn_imp_name)dlsym(dl, "wtime_aot_import_name");
+    fn_new aot_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop aot_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call aot_call = (fn_call)dlsym(dl, "wtime_aot_call_export");
+    fn_get_g aot_get_g = (fn_get_g)dlsym(dl, "wtime_aot_get_global");
+    fn_set_g aot_set_g = (fn_set_g)dlsym(dl, "wtime_aot_set_global");
+    fn_mem_data mem_data = (fn_mem_data)dlsym(dl, "wtime_aot_mem_data");
+    fn_mem_grow mem_grow = (fn_mem_grow)dlsym(dl, "wtime_aot_mem_grow");
+    fn_mem_data active_mem_data = (fn_mem_data)dlsym(dl, "wtime_aot_active_mem_data");
+    fn_get_g active_get_g = (fn_get_g)dlsym(dl, "wtime_aot_active_get_global");
     CHECK(abi_ver && imp_cnt && imp_name && aot_new && aot_drop && aot_call && aot_get_g && aot_set_g && mem_data && mem_grow && active_mem_data && active_get_g, "missing symbol");
 
     CHECK(abi_ver() == 1, "abi_version != 1");
@@ -435,7 +423,7 @@ int main(int argc, char **argv) {
     HostCtx hc = { active_mem_data, active_get_g, 0 };
     uint8_t trap = 0;
     void *h = aot_new(&hc, my_host, 0, &trap);
-    CHECK(h != NULL && trap == 0, "blot_aot_new failed");
+    CHECK(h != NULL && trap == 0, "wtime_aot_new failed");
     uint8_t *m = NULL; size_t mlen = 0;
     mem_data(h, &m, &mlen);
     CHECK(m != NULL && mlen == 65536, "initial memory len != 65536");

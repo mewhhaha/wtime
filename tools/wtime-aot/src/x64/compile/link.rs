@@ -245,7 +245,7 @@ impl ImageSections {
             let off = reserve_text_off(&mut planned_text_len, asm.code.len(), optimize_for_size)?;
             export_text_offs.push(off);
             match opts.target {
-                X64Target::BlotCdylib => {
+                X64Target::Cdylib => {
                     export_defs.push(ExportDef {
                         name: EXPORT_NAMES[i],
                         text_off: off,
@@ -456,7 +456,7 @@ impl ImageSections {
             Exec(ElfExecLayout),
         }
         let (planned_elf, ro_vaddr, tx_vaddr) = match opts.target {
-            X64Target::BlotCdylib => {
+            X64Target::Cdylib => {
                 let lay = ElfLayout::plan(&EXPORT_NAMES, planned_rodata_len)
                     .map_err(X64CompileError::Failed)?;
                 let (rv, tv) = (lay.rodata_vaddr as u64, lay.text_vaddr as u64);

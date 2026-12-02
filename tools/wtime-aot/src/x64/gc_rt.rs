@@ -2941,7 +2941,7 @@ pub fn emit_gc_const_inits(
     Ok(())
 }
 
-/// Emits GC heap `mmap` initialization inside `blot_aot_new` and `emit_standalone_entry`.
+/// Emits GC heap `mmap` initialization inside `wtime_aot_new` and `emit_standalone_entry`.
 /// Clobbers caller-saved GP regs; on `mmap` failure jumps to `lbl_fail_alloc`.
 pub fn emit_gc_heap_init(a: &mut Asm, layout: &CtxLayout, lbl_fail_alloc: Label) {
     let Some(ref gc) = layout.gc else {

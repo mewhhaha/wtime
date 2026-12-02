@@ -188,7 +188,7 @@ pub(crate) fn build_multi_memory_test_wasm() -> Vec<u8> {
         func_sec(&[0, 0, 0, 1, 1]),
         mem_sec,
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("check_init", 0, 0),
             ("rw_and_simd", 0, 1),
             ("grow_and_bulk", 0, 2),
@@ -767,7 +767,7 @@ pub(crate) fn build_bulk_memory_and_table_ops_test_wasm() -> Vec<u8> {
         func_sec(&[0, 0, 0, 1, 0]),
         tbl_sec,
         mem_sec,
-        export_sec(&[("blot:memory", 2, 0), ("dispatch", 0, 4)]),
+        export_sec(&[("wtime:memory", 2, 0), ("dispatch", 0, 4)]),
         elem_sec,
         datacount_sec,
         code_sec(&[

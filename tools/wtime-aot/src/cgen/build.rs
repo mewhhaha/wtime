@@ -107,10 +107,10 @@ fn run_cmd_with_deadline(mut cmd: Command, label: &str, deadline: Option<Instant
     Ok(())
 }
 
-/// Compiles `wasm` to a Blot ABI 8 `library.so` via parallel `clang` + `ld.lld`
+/// Compiles `wasm` to a wtime-aot cdylib ABI 8 `library.so` via parallel `clang` + `ld.lld`
 /// with owner-private, immutable, SHA-256-verified per-shard `.o` caching under `cache/c-obj`.
 #[allow(dead_code)]
-pub fn build_c_blot_cdylib(
+pub fn build_c_cdylib(
     wasm: &[u8],
     cache: &Path,
     target_cpu: &str,
@@ -123,13 +123,13 @@ pub fn build_c_blot_cdylib(
     let cache = crate::build::ensure_private_dir(cache)?;
     let cc_info = detect_cc_with_deadline(target_cpu, Some(&cache), deadline)?;
     let cc_target = cc_target_fingerprint_with_deadline(&cc_info, target_cpu, deadline)?;
-    build_c_blot_cdylib_with_info(
+    build_c_cdylib_with_info(
         wasm, &cache, target_cpu, jobs, opt, false, &cc_info, &cc_target, deadline, out_so,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn build_c_blot_cdylib_with_info(
+pub fn build_c_cdylib_with_info(
     wasm: &[u8],
     cache: &Path,
     target_cpu: &str,

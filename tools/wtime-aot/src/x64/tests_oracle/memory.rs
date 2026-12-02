@@ -116,7 +116,7 @@ fn oracle_memory_tables_indirect_and_post_trap_parity() {
         section(5, &mem_p),
         section(6, &glob_p),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("g0", 3, 0),
             ("g1", 3, 1),
             ("ci", 0, 4),
@@ -192,7 +192,7 @@ fn oracle_zero_capacity_memory_null_base_safety() {
         type_sec(&[(&[0x7f], &[0x7f])]),
         func_sec(&[0]),
         section(5, &mem_p),
-        export_sec(&[("blot:memory", 2, 0), ("zcap", 0, 0)]),
+        export_sec(&[("wtime:memory", 2, 0), ("zcap", 0, 0)]),
         code_sec(&[enc_body(&[], &b0)]),
         section(11, &data_p),
     ]);
@@ -383,7 +383,7 @@ fn oracle_stage25_remat_fixed_mem_r13_self_nan_and_dynamic_memcopy_fill() {
         // 1 mutable global with only 2 accesses -> below pin threshold -> frees R12!
         section(6, &[1, 0x7f, 1, 0x41, 7, 0x0b]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("mem_dyn", 0, 0),
             ("remat_sel", 0, 1),
             ("self_nan", 0, 2),
@@ -458,7 +458,7 @@ fn oracle_hill1_memory64() {
         // memory64 with min=1, max=3 (flags = 0x05)
         section(5, &[1, 0x05, 1, 3]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("load64", 0, 0),
             ("load_hi_off", 0, 1),
             ("grow64", 0, 2),

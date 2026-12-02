@@ -888,7 +888,7 @@ fn x64_pgo_gen_use_speculative_devirt_and_inlining() {
             acc
         };
 
-        // 1. Run instrumented training binary (`blot_aot_drop` flushes `train.wtpgo1`).
+        // 1. Run instrumented training binary (`wtime_aot_drop` flushes `train.wtpgo1`).
         let gen_path = root.0.join("gen.so");
         std::fs::write(&gen_path, &gen_so).unwrap();
         let mut child = Command::new(driver)

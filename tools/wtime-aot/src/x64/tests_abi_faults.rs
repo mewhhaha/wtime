@@ -51,9 +51,9 @@ fn compile_c_test_bin(
     Some(bin)
 }
 
-/// Builds a rich Blot ABI 8 Wasm module exercising all 18 exports, tricky names (`\x01a`, `\x017`,
+/// Builds a rich wtime-aot cdylib ABI 8 Wasm module exercising all 18 exports, tricky names (`\x01a`, `\x017`,
 /// `a??=b`, `""`), re-exported imports, folded negative I32, folded RefNull, mutable I32/I64/F32/F64,
-/// `blot:allocate`, `blot:reset`, `blot:finish_invocation`, recursion, large frame, and callbacks.
+/// `wtime:allocate`, `wtime:reset`, `wtime:finish_invocation`, recursion, large frame, and callbacks.
 fn build_abi18_wasm() -> Vec<u8> {
     // Types:
     // 0: (i32) -> (i32)
@@ -106,7 +106,7 @@ fn build_abi18_wasm() -> Vec<u8> {
     glob_p.extend_from_slice(&2.25f64.to_bits().to_le_bytes());
     glob_p.push(0x0b);
 
-    // f3 (type 0): blot:allocate(arg): if arg == -99 trap unreachable; if arg == -50 call imp 1 (reentrant callback!);
+    // f3 (type 0): wtime:allocate(arg): if arg == -99 trap unreachable; if arg == -50 call imp 1 (reentrant callback!);
     //              else g0 += arg; return g0
     let mut b3 = Vec::new();
     b3.extend_from_slice(&[0x20, 0, 0x41]);
@@ -118,10 +118,10 @@ fn build_abi18_wasm() -> Vec<u8> {
         0x46, 0x04, 0x7f, 0x41, 7, 0x10, 1, 0x05, 0x23, 0, 0x20, 0, 0x6a, 0x24, 0, 0x23, 0, 0x0b,
     ]);
 
-    // f4 (type 0): blot:reset(arg): g0 = arg; return arg + 1
+    // f4 (type 0): wtime:reset(arg): g0 = arg; return arg + 1
     let b4 = vec![0x20, 0, 0x24, 0, 0x20, 0, 0x41, 1, 0x6a];
 
-    // f5 (type 1): blot:finish_invocation() -> g0
+    // f5 (type 1): wtime:finish_invocation() -> g0
     let b5 = vec![0x23, 0];
 
     // f6 (type 0): call_cb(arg) -> calls imp 1(arg), also touches g0 so g0 is hottest & pinned in R12!
@@ -183,10 +183,10 @@ fn build_abi18_wasm() -> Vec<u8> {
         section(5, &[1, 0x01, 1, 4]),                 // memory min=1 max=4
         section(6, &glob_p),
         export_sec(&[
-            ("blot:memory", 2, 0),
-            ("blot:allocate", 0, 3),
-            ("blot:reset", 0, 4),
-            ("blot:finish_invocation", 0, 5),
+            ("wtime:memory", 2, 0),
+            ("wtime:allocate", 0, 3),
+            ("wtime:reset", 0, 4),
+            ("wtime:finish_invocation", 0, 5),
             ("call_cb", 0, 6),
             ("recurse", 0, 7),
             ("mxcsr_check", 0, 8),
@@ -264,7 +264,7 @@ fn abi18_full_behavioral_parity_reentry_mxcsr_pthread_and_c_deviations() {
     let zero_mem_wasm = wasm_module(&[
         section(5, &[1, 0x01, 0, 0]),
         section(6, &z_glob),
-        export_sec(&[("blot:memory", 2, 0), ("", 3, 0)]),
+        export_sec(&[("wtime:memory", 2, 0), ("", 3, 0)]),
     ]);
     let zero_x64_so = root.0.join("zero_x64.so");
     fs::write(
@@ -277,7 +277,7 @@ fn abi18_full_behavioral_parity_reentry_mxcsr_pthread_and_c_deviations() {
     let c_cache = root.0.join("c-cache");
     let c_so = root.0.join("abi18_c.so");
     let zero_c_so = root.0.join("zero_c.so");
-    let has_c = crate::cgen::build_c_blot_cdylib(
+    let has_c = crate::cgen::build_c_cdylib(
         &wasm,
         &c_cache,
         "native",
@@ -287,7 +287,7 @@ fn abi18_full_behavioral_parity_reentry_mxcsr_pthread_and_c_deviations() {
         &c_so,
     )
     .is_ok()
-        && crate::cgen::build_c_blot_cdylib(
+        && crate::cgen::build_c_cdylib(
             &zero_mem_wasm,
             &c_cache,
             "native",
@@ -367,9 +367,9 @@ typedef struct {
 } CbCtx;
 
 // Pure SysV ABI assembly helpers (avoiding inline-asm red-zone / stack-alignment hazards):
-// 1. Deliberately clobbers R14 and R15 before calling blot_aot_active_allocate.
+// 1. Deliberately clobbers R14 and R15 before calling wtime_aot_active_allocate.
 extern int32_t call_active_with_clobbered_r14_r15(fn_call_i32 fn, void *ac, int32_t arg, int32_t *res, uint8_t *tr);
-// 2. Verifies blot_aot_mem_grow preserves caller's R13, R14, R15.
+// 2. Verifies wtime_aot_mem_grow preserves caller's R13, R14, R15.
 extern int64_t call_mem_grow_check_callee_regs(fn_mem_grow fn, void *h, uint64_t delta, int *ok_out);
 
 __asm__(
@@ -444,11 +444,11 @@ static int32_t test_cb(void *u, void *ac, uint32_t idx, uint64_t tok, uint64_t a
         uint64_t r = 0xaaaa; uint8_t tr = 0;
         CHECK(c->call_export(c->h, (const uint8_t *)"void_fn", 7, 0, &r, &tr) == 2 && tr == 19 && r == 0xaaaa,
               "in_call reentry guard failed");
-        // (b) blot_aot_mem_grow during in_call -> -1
+        // (b) wtime_aot_mem_grow during in_call -> -1
         CHECK(c->mem_grow(c->h, 0) == -1, "mem_grow during in_call must return -1");
-        // (c) blot_aot_set_global during in_call -> 1
+        // (c) wtime_aot_set_global during in_call -> 1
         CHECK(c->set_global(c->h, (const uint8_t *)"g_mut_i32", 9, 999) == 1, "set_global during in_call must return 1");
-        // (d) blot_aot_drop during in_call -> must be a safe no-op!
+        // (d) wtime_aot_drop during in_call -> must be a safe no-op!
         c->drop(c->h);
         // (e) active_mem_data & active_get_global work & observe synced pinned global!
         uint8_t *mp = NULL; size_t ml = 0;
@@ -545,24 +545,24 @@ int main(int argc, char **argv) {
     CHECK(dl != NULL, "dlopen x64: %s", dlerror());
     check_maps_perms(argv[1]);
 
-    fn_u32 abi_ver = (fn_u32)dlsym(dl, "blot_aot_abi_version");
-    fn_trap_msg trap_msg = (fn_trap_msg)dlsym(dl, "blot_aot_trap_message");
-    fn_u32 imp_cnt = (fn_u32)dlsym(dl, "blot_aot_import_count");
-    fn_imp_name imp_name = (fn_imp_name)dlsym(dl, "blot_aot_import_name");
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call_export call_export = (fn_call_export)dlsym(dl, "blot_aot_call_export");
-    fn_call_i32 call_alloc = (fn_call_i32)dlsym(dl, "blot_aot_call_allocate");
-    fn_call_i32 call_reset = (fn_call_i32)dlsym(dl, "blot_aot_call_reset");
-    fn_call_void call_fin = (fn_call_void)dlsym(dl, "blot_aot_call_finish_invocation");
-    fn_mem_data mem_data = (fn_mem_data)dlsym(dl, "blot_aot_mem_data");
-    fn_mem_grow mem_grow = (fn_mem_grow)dlsym(dl, "blot_aot_mem_grow");
-    fn_get_global get_global = (fn_get_global)dlsym(dl, "blot_aot_get_global");
-    fn_set_global set_global = (fn_set_global)dlsym(dl, "blot_aot_set_global");
-    fn_mem_data active_mem_data = (fn_mem_data)dlsym(dl, "blot_aot_active_mem_data");
-    fn_call_i32 active_alloc = (fn_call_i32)dlsym(dl, "blot_aot_active_allocate");
-    fn_call_i32 active_reset = (fn_call_i32)dlsym(dl, "blot_aot_active_reset");
-    fn_get_global active_get_global = (fn_get_global)dlsym(dl, "blot_aot_active_get_global");
+    fn_u32 abi_ver = (fn_u32)dlsym(dl, "wtime_aot_abi_version");
+    fn_trap_msg trap_msg = (fn_trap_msg)dlsym(dl, "wtime_aot_trap_message");
+    fn_u32 imp_cnt = (fn_u32)dlsym(dl, "wtime_aot_import_count");
+    fn_imp_name imp_name = (fn_imp_name)dlsym(dl, "wtime_aot_import_name");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop b_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call_export call_export = (fn_call_export)dlsym(dl, "wtime_aot_call_export");
+    fn_call_i32 call_alloc = (fn_call_i32)dlsym(dl, "wtime_aot_call_allocate");
+    fn_call_i32 call_reset = (fn_call_i32)dlsym(dl, "wtime_aot_call_reset");
+    fn_call_void call_fin = (fn_call_void)dlsym(dl, "wtime_aot_call_finish_invocation");
+    fn_mem_data mem_data = (fn_mem_data)dlsym(dl, "wtime_aot_mem_data");
+    fn_mem_grow mem_grow = (fn_mem_grow)dlsym(dl, "wtime_aot_mem_grow");
+    fn_get_global get_global = (fn_get_global)dlsym(dl, "wtime_aot_get_global");
+    fn_set_global set_global = (fn_set_global)dlsym(dl, "wtime_aot_set_global");
+    fn_mem_data active_mem_data = (fn_mem_data)dlsym(dl, "wtime_aot_active_mem_data");
+    fn_call_i32 active_alloc = (fn_call_i32)dlsym(dl, "wtime_aot_active_allocate");
+    fn_call_i32 active_reset = (fn_call_i32)dlsym(dl, "wtime_aot_active_reset");
+    fn_get_global active_get_global = (fn_get_global)dlsym(dl, "wtime_aot_active_get_global");
     CHECK(abi_ver && trap_msg && imp_cnt && imp_name && b_new && b_drop && call_export &&
           call_alloc && call_reset && call_fin && mem_data && mem_grow && get_global && set_global &&
           active_mem_data && active_alloc && active_reset && active_get_global,
@@ -657,7 +657,7 @@ int main(int argc, char **argv) {
           "dirty set_global f32 must read back 32-bit zero-ext: %016llx", (unsigned long long)gv);
     CHECK(set_global(h, (const uint8_t *)"g_neg_i32", 9, 1) == 1, "set_global immutable must return 1");
 
-    // 8. blot_aot_mem_grow preserving R13/R14/R15!
+    // 8. wtime_aot_mem_grow preserving R13/R14/R15!
     int regs_ok = 0;
     int64_t oldp = call_mem_grow_check_callee_regs(mem_grow, h, 2, &regs_ok);
     CHECK(oldp == 1 && regs_ok == 1, "mem_grow failed: oldp=%lld regs_ok=%d", (long long)oldp, regs_ok);
@@ -700,7 +700,7 @@ int main(int argc, char **argv) {
     // 13. wt_initialize 0-len active data OOB -> TRAP_OOB (2)
     void *dl_oob = dlopen(argv[2], RTLD_NOW);
     CHECK(dl_oob != NULL, "dlopen oob_init: %s", dlerror());
-    fn_new oob_new = (fn_new)dlsym(dl_oob, "blot_aot_new");
+    fn_new oob_new = (fn_new)dlsym(dl_oob, "wtime_aot_new");
     tr = 0;
     CHECK(oob_new(NULL, NULL, 0, &tr) == NULL && tr == 2, "wt_initialize 0-len OOB must fail with trap 2, got %u", tr);
     dlclose(dl_oob);
@@ -709,10 +709,10 @@ int main(int argc, char **argv) {
     CHECK(argc >= 4, "need zero_x64_so");
     void *dl_z = dlopen(argv[3], RTLD_NOW);
     CHECK(dl_z != NULL, "dlopen zero_x64: %s", dlerror());
-    fn_new z_new = (fn_new)dlsym(dl_z, "blot_aot_new");
-    fn_drop z_drop = (fn_drop)dlsym(dl_z, "blot_aot_drop");
-    fn_mem_data z_mem = (fn_mem_data)dlsym(dl_z, "blot_aot_mem_data");
-    fn_get_global z_getg = (fn_get_global)dlsym(dl_z, "blot_aot_get_global");
+    fn_new z_new = (fn_new)dlsym(dl_z, "wtime_aot_new");
+    fn_drop z_drop = (fn_drop)dlsym(dl_z, "wtime_aot_drop");
+    fn_mem_data z_mem = (fn_mem_data)dlsym(dl_z, "wtime_aot_mem_data");
+    fn_get_global z_getg = (fn_get_global)dlsym(dl_z, "wtime_aot_get_global");
     void *hz = z_new(NULL, NULL, 0, &tr);
     CHECK(hz != NULL, "zero_x64 new failed");
     uint8_t *zptr = (uint8_t *)0x1; size_t zlen = 99;
@@ -727,14 +727,14 @@ int main(int argc, char **argv) {
     if (argc >= 6) {
         void *dlc = dlopen(argv[4], RTLD_NOW);
         CHECK(dlc != NULL, "dlopen c_so: %s", dlerror());
-        fn_trap_msg c_tm = (fn_trap_msg)dlsym(dlc, "blot_aot_trap_message");
-        fn_new c_new = (fn_new)dlsym(dlc, "blot_aot_new");
-        fn_drop c_drop = (fn_drop)dlsym(dlc, "blot_aot_drop");
-        fn_call_export c_call = (fn_call_export)dlsym(dlc, "blot_aot_call_export");
-        fn_get_global c_getg = (fn_get_global)dlsym(dlc, "blot_aot_get_global");
+        fn_trap_msg c_tm = (fn_trap_msg)dlsym(dlc, "wtime_aot_trap_message");
+        fn_new c_new = (fn_new)dlsym(dlc, "wtime_aot_new");
+        fn_drop c_drop = (fn_drop)dlsym(dlc, "wtime_aot_drop");
+        fn_call_export c_call = (fn_call_export)dlsym(dlc, "wtime_aot_call_export");
+        fn_get_global c_getg = (fn_get_global)dlsym(dlc, "wtime_aot_get_global");
         // Verify verbatim parity of all trap messages 1..=22 between C and x64!
         void *dlx = dlopen(argv[1], RTLD_NOW);
-        fn_trap_msg x_tm = (fn_trap_msg)dlsym(dlx, "blot_aot_trap_message");
+        fn_trap_msg x_tm = (fn_trap_msg)dlsym(dlx, "wtime_aot_trap_message");
         for (uint32_t code = 1; code <= 22; code++) {
             const uint8_t *xp = NULL, *cp = NULL; size_t xl = 0, cl = 0;
             CHECK(x_tm(code, &xp, &xl) == 0 && c_tm(code, &cp, &cl) == 0, "trap_msg(%u) status", code);
@@ -765,9 +765,9 @@ int main(int argc, char **argv) {
         // Deviation 2: C backend 0-cap memory has non-null 1-byte static dummy vs x64 NULL base!
         void *dlzc = dlopen(argv[5], RTLD_NOW);
         CHECK(dlzc != NULL, "dlopen zero_c: %s", dlerror());
-        fn_new zc_new = (fn_new)dlsym(dlzc, "blot_aot_new");
-        fn_drop zc_drop = (fn_drop)dlsym(dlzc, "blot_aot_drop");
-        fn_mem_data zc_mem = (fn_mem_data)dlsym(dlzc, "blot_aot_mem_data");
+        fn_new zc_new = (fn_new)dlsym(dlzc, "wtime_aot_new");
+        fn_drop zc_drop = (fn_drop)dlsym(dlzc, "wtime_aot_drop");
+        fn_mem_data zc_mem = (fn_mem_data)dlsym(dlzc, "wtime_aot_mem_data");
         void *hzc = zc_new(NULL, NULL, 0, &tr);
         CHECK(hzc != NULL, "zero_c new");
         uint8_t *zcptr = NULL; size_t zclen = 99;
@@ -788,7 +788,7 @@ fn fault_injection_cpuid_and_cet_shstk() {
     let wasm = wasm_module(&[
         type_sec(&[(&[0x7f], &[0x7f])]),
         func_sec(&[0]),
-        export_sec(&[("blot:allocate", 0, 0), ("inc", 0, 0)]),
+        export_sec(&[("wtime:allocate", 0, 0), ("inc", 0, 0)]),
         code_sec(&[enc_body(&[], &[0x20, 0, 0x41, 1, 0x6a])]),
     ]);
     let Some(driver) = compile_c_test_bin(&root.0, "cpuid_driver", CPUID_DRIVER_C, &["-ldl"])
@@ -1139,9 +1139,9 @@ fn fault_injection_cpuid_and_cet_shstk() {
         );
     }
 
-    // Also test top-level `blot_aot_call_export` & `blot_aot_call_allocate` when `cpu_has_cet_ss == 1`
+    // Also test top-level `wtime_aot_call_export` & `wtime_aot_call_allocate` when `cpu_has_cet_ss == 1`
     // and calling thread later migrates onto a CET-active thread (mock `rdsspq != 0` inside call wrappers):
-    // Here `blot_aot_new` succeeds with `cet_ss == 0`, then test flips `ctx->cpu_has_cet_ss = 1` (offset 113)
+    // Here `wtime_aot_new` succeeds with `cet_ss == 0`, then test flips `ctx->cpu_has_cet_ss = 1` (offset 113)
     // on a `.so` compiled with `RdsspSource::Mock { ssp: 0x7fff_2000 }`!
     // Verify: (a) unknown export STILL returns `3` (precedence step 3 before step 4!),
     //         (b) known export returns `1` with `*trap_out == 22`, leaving `*res_out` untouched!
@@ -1196,7 +1196,7 @@ typedef void (*fn_drop)(void *);
 typedef int32_t (*fn_call_export)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
 typedef int32_t (*fn_call_i32)(void *, int32_t, int32_t *, uint8_t *);
 
-// Verify blot_aot_new preserves RBX across CPUID failure & success paths (pure SysV ABI stub).
+// Verify wtime_aot_new preserves RBX across CPUID failure & success paths (pure SysV ABI stub).
 extern void *call_new_check_rbx(fn_new fn, void *u, void *cb, uint64_t lim, uint8_t *tr, int *rbx_ok);
 
 __asm__(
@@ -1234,15 +1234,15 @@ int main(int argc, char **argv) {
     if (argc < 3) return 2;
     void *dl = dlopen(argv[1], RTLD_NOW);
     if (!dl) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call_export call_export = (fn_call_export)dlsym(dl, "blot_aot_call_export");
-    fn_call_i32 call_alloc = (fn_call_i32)dlsym(dl, "blot_aot_call_allocate");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop b_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call_export call_export = (fn_call_export)dlsym(dl, "wtime_aot_call_export");
+    fn_call_i32 call_alloc = (fn_call_i32)dlsym(dl, "wtime_aot_call_allocate");
 
     uint8_t tr = 0;
     int rbx_ok = 0;
     void *h = call_new_check_rbx(b_new, NULL, NULL, 0, &tr, &rbx_ok);
-    if (!rbx_ok) { fprintf(stderr, "RBX clobbered in blot_aot_new!\n"); return 4; }
+    if (!rbx_ok) { fprintf(stderr, "RBX clobbered in wtime_aot_new!\n"); return 4; }
 
     if (strcmp(argv[2], "expect_fail22") == 0) {
         if (h != NULL || tr != 22) {
@@ -1294,7 +1294,7 @@ fn fault_injection_rlimit_as_and_per_site_mprotect() {
         type_sec(&[(&[0x7f], &[0x7f])]),
         func_sec(&[0]),
         section(5, &[1, 0x01, 1, 4]),
-        export_sec(&[("blot:memory", 2, 0), ("grow", 0, 0)]),
+        export_sec(&[("wtime:memory", 2, 0), ("grow", 0, 0)]),
         code_sec(&[enc_body(&[], &[0x20, 0, 0x40, 0x00])]),
     ]);
     let Some(driver) = compile_c_test_bin(
@@ -1401,7 +1401,7 @@ static int count_anon_maps(void) {
 static void check_new_fail_no_leak(const char *so_path, const char *label) {
     void *dl = dlopen(so_path, RTLD_NOW);
     if (!dl) { fprintf(stderr, "%s dlopen: %s\n", label, dlerror()); exit(1); }
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
     // Warm up libc stdio/maps counting once, then measure before & after 10 failed calls.
     int before = count_anon_maps();
     for (int i = 0; i < 10; i++) {
@@ -1423,18 +1423,18 @@ static void check_new_fail_no_leak(const char *so_path, const char *label) {
 int main(int argc, char **argv) {
     if (argc < 5) return 10;
 
-    // 1. Per-site mprotect failures in blot_aot_new (guest stack & initial memory): trap 12, zero leaks!
+    // 1. Per-site mprotect failures in wtime_aot_new (guest stack & initial memory): trap 12, zero leaks!
     check_new_fail_no_leak(argv[2], "FailMprotectAt(GuestStack)");
     check_new_fail_no_leak(argv[3], "FailMprotectAt(InitialMemory)");
 
     // 2. Per-site mprotect failure in grow_core: returns -1 and leaves mem_len unchanged!
     void *dlg = dlopen(argv[4], RTLD_NOW);
     if (!dlg) { fprintf(stderr, "dlopen fail_grow: %s\n", dlerror()); return 11; }
-    fn_new g_new = (fn_new)dlsym(dlg, "blot_aot_new");
-    fn_drop g_drop = (fn_drop)dlsym(dlg, "blot_aot_drop");
-    fn_call_export g_call = (fn_call_export)dlsym(dlg, "blot_aot_call_export");
-    fn_mem_data g_mem = (fn_mem_data)dlsym(dlg, "blot_aot_mem_data");
-    fn_mem_grow g_grow = (fn_mem_grow)dlsym(dlg, "blot_aot_mem_grow");
+    fn_new g_new = (fn_new)dlsym(dlg, "wtime_aot_new");
+    fn_drop g_drop = (fn_drop)dlsym(dlg, "wtime_aot_drop");
+    fn_call_export g_call = (fn_call_export)dlsym(dlg, "wtime_aot_call_export");
+    fn_mem_data g_mem = (fn_mem_data)dlsym(dlg, "wtime_aot_mem_data");
+    fn_mem_grow g_grow = (fn_mem_grow)dlsym(dlg, "wtime_aot_mem_grow");
     uint8_t tr = 0;
     void *hg = g_new(NULL, NULL, 0, &tr);
     if (!hg) { fprintf(stderr, "fail_grow new failed tr=%u\n", tr); return 12; }
@@ -1443,7 +1443,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Wasm memory.grow on mprotect failure expected 0xffffffff, got %016llx tr=%u\n", (unsigned long long)res, tr);
         return 13;
     }
-    if (g_grow(hg, 1) != -1) { fprintf(stderr, "blot_aot_mem_grow on mprotect failure expected -1\n"); return 14; }
+    if (g_grow(hg, 1) != -1) { fprintf(stderr, "wtime_aot_mem_grow on mprotect failure expected -1\n"); return 14; }
     uint8_t *mp = NULL; size_t ml = 0;
     g_mem(hg, &mp, &ml);
     if (ml != 65536) { fprintf(stderr, "mem_len mutated after failed grow: %zu\n", ml); return 15; }
@@ -1455,7 +1455,7 @@ int main(int argc, char **argv) {
     if (pid == 0) {
         void *dl = dlopen(argv[1], RTLD_NOW);
         if (!dl) _exit(20);
-        fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
+        fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
         // Current VM size + 2 MiB: enough for 4 KiB Ctx mmap, TOO SMALL for 8 MiB guest stack mmap!
         FILE *sf = fopen("/proc/self/statm", "r");
         unsigned long vm_pages = 0;
@@ -1541,7 +1541,7 @@ fn fault_injection_signal_at_floor_watchdog() {
         func_sec(&[0, 1, 1]),
         section(5, &[1, 0x01, 1, 1]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("floor_spin", 0, 1),
             ("probe_depth", 0, 2),
         ]),
@@ -1661,10 +1661,10 @@ static int run_child(const char *so_path) {
         fprintf(stderr, "could not locate .text in /proc/self/maps\n");
         return 2;
     }
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call_export call_export = (fn_call_export)dlsym(dl, "blot_aot_call_export");
-    fn_mem_data mem_data = (fn_mem_data)dlsym(dl, "blot_aot_mem_data");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop b_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call_export call_export = (fn_call_export)dlsym(dl, "wtime_aot_call_export");
+    fn_mem_data mem_data = (fn_mem_data)dlsym(dl, "wtime_aot_mem_data");
 
     uint8_t tr = 0;
     void *h = b_new(NULL, NULL, 0, &tr);
@@ -1791,7 +1791,7 @@ fn stage2_host_callback_xmm8_13_clobber_preservation() {
     imp_p.push(0);
     leb_u32(&mut imp_p, 0);
 
-    // f1 (type 0): blot:allocate(n) -> n + 100 (also touches XMM0..XMM15 inside guest reentry!)
+    // f1 (type 0): wtime:allocate(n) -> n + 100 (also touches XMM0..XMM15 inside guest reentry!)
     let mut b1 = Vec::new();
     for i in 1..=10u32 {
         b1.push(0x44);
@@ -1831,7 +1831,7 @@ fn stage2_host_callback_xmm8_13_clobber_preservation() {
         type_sec(&[(&[0x7f], &[0x7f]), (&[0x7c], &[0x7c])]),
         section(2, &imp_p),
         func_sec(&[0, 1]),
-        export_sec(&[("blot:allocate", 0, 1), ("test_xmm", 0, 2)]),
+        export_sec(&[("wtime:allocate", 0, 1), ("test_xmm", 0, 2)]),
         code_sec(&[enc_body(&[(10, 0x7c)], &b1), enc_body(&[(11, 0x7c)], &b2)]),
     ]);
     let so_path = root.0.join("xmm_clobber.so");
@@ -1881,7 +1881,7 @@ static int32_t clobber_cb(void *u, void *ac, uint32_t idx, uint64_t tok, uint64_
         : "xmm0","xmm1","xmm2","xmm3","xmm4","xmm5","xmm6","xmm7",
           "xmm8","xmm9","xmm10","xmm11","xmm12","xmm13","xmm14","xmm15"
     );
-    // Also reenter guest via blot_aot_active_allocate (which uses XMM regs internally)!
+    // Also reenter guest via wtime_aot_active_allocate (which uses XMM regs internally)!
     int32_t out = 0; uint8_t tr = 0;
     if (g_active_alloc(ac, (int32_t)arg, &out, &tr) != 0) return 1;
     // Trash all 16 XMM regs AGAIN right before returning to HELPER_HOST_CALL!
@@ -1900,10 +1900,10 @@ int main(int argc, char **argv) {
     if (argc < 2) return 1;
     void *dl = dlopen(argv[1], RTLD_NOW);
     if (!dl) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call_export call_export = (fn_call_export)dlsym(dl, "blot_aot_call_export");
-    g_active_alloc = (fn_active_alloc)dlsym(dl, "blot_aot_active_allocate");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop b_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call_export call_export = (fn_call_export)dlsym(dl, "wtime_aot_call_export");
+    g_active_alloc = (fn_active_alloc)dlsym(dl, "wtime_aot_active_allocate");
     uint8_t tr = 0;
     void *h = b_new(NULL, clobber_cb, 0, &tr);
     if (!h) { fprintf(stderr, "b_new failed tr=%u\n", tr); return 3; }
@@ -1945,7 +1945,7 @@ int main(int argc, char **argv) {
 }
 
 #[test]
-fn rust_c_x64_blot_abi_parity_and_safety() {
+fn rust_c_x64_cdylib_abi_parity_and_safety() {
     let root = crate::build::create_fresh_test_root("wtime-aot-3backend-abi");
 
     // Module exercising:
@@ -1953,7 +1953,7 @@ fn rust_c_x64_blot_abi_parity_and_safety() {
     // - memory min=1 max=64 (to test mem_limit_pages=2)
     // - mutable i32 global "g0" + immut externref null global "g_ref"
     // - empty export "" () -> ()
-    // - blot:allocate (i32) -> (i32)
+    // - wtime:allocate (i32) -> (i32)
     // - call_imp (i32) -> (i32)
     // - mxcsr_subnormal (f64) -> (f64)
     // - div_bool (i32) -> (i32): 1 iff (0.0 / ((x == 5) as f64)) is NaN
@@ -1972,7 +1972,7 @@ fn rust_c_x64_blot_abi_parity_and_safety() {
 
     // f1: "" () -> ()
     let b1: Vec<u8> = vec![];
-    // f2: blot:allocate(a) -> g0 += a; return g0
+    // f2: wtime:allocate(a) -> g0 += a; return g0
     let b2: Vec<u8> = vec![0x23, 0, 0x20, 0, 0x6a, 0x24, 0, 0x23, 0];
     // f3: call_imp(a) -> call 0 (a)
     let b3: Vec<u8> = vec![0x20, 0, 0x10, 0];
@@ -2005,9 +2005,9 @@ fn rust_c_x64_blot_abi_parity_and_safety() {
         section(5, &[1, 0x00, 1]),
         section(6, &glob_p),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("", 0, 1),
-            ("blot:allocate", 0, 2),
+            ("wtime:allocate", 0, 2),
             ("call_imp", 0, 3),
             ("mxcsr_subnormal", 0, 4),
             ("div_bool", 0, 5),
@@ -2038,7 +2038,7 @@ fn rust_c_x64_blot_abi_parity_and_safety() {
     // 2. C backend
     let c_cache = root.0.join("c_cache");
     let c_so = root.0.join("parity3_c.so");
-    crate::cgen::build_c_blot_cdylib(
+    crate::cgen::build_c_cdylib(
         &wasm,
         &c_cache,
         "native",
@@ -2049,7 +2049,7 @@ fn rust_c_x64_blot_abi_parity_and_safety() {
     )
     .unwrap();
 
-    // 3. Rust backend (--blot-cdylib, 1.99.0)
+    // 3. Rust backend (--cdylib, 1.99.0)
     let rust_cache = root.0.join("rust_cache");
     let rt_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rt");
     let rust_opts = crate::build::Options {
@@ -2057,7 +2057,7 @@ fn rust_c_x64_blot_abi_parity_and_safety() {
         target_cpu: "native",
         jobs: Some(2),
         time_limit: Duration::from_secs(180),
-        target: crate::codegen::Target::BlotCdylib,
+        target: crate::codegen::Target::Cdylib,
         backend: crate::build::Backend::Rust,
         c_opt: crate::cgen::COpt::Auto,
     };
@@ -2068,7 +2068,7 @@ fn rust_c_x64_blot_abi_parity_and_safety() {
         &rt_path,
         &rust_opts,
     )
-    .expect("rust --blot-cdylib build must succeed on 1.99.0");
+    .expect("rust --cdylib build must succeed on 1.99.0");
 
     const DRIVER_3_C: &str = r#"
 #define _GNU_SOURCE
@@ -2167,20 +2167,20 @@ static void *small_th(void *p) {
 static int test_one(const char *tag, const char *so_path) {
     void *dl = dlopen(so_path, RTLD_NOW);
     CHECK(dl != NULL, "dlopen: %s", dlerror());
-    fn_u32 imp_cnt = (fn_u32)dlsym(dl, "blot_aot_import_count");
-    fn_trap_msg trap_msg = (fn_trap_msg)dlsym(dl, "blot_aot_trap_message");
-    fn_imp_name imp_name = (fn_imp_name)dlsym(dl, "blot_aot_import_name");
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call_export call_export = (fn_call_export)dlsym(dl, "blot_aot_call_export");
-    fn_call_i32 call_alloc = (fn_call_i32)dlsym(dl, "blot_aot_call_allocate");
-    fn_call_i32 active_alloc = (fn_call_i32)dlsym(dl, "blot_aot_active_allocate");
-    fn_mem_data mem_data = (fn_mem_data)dlsym(dl, "blot_aot_mem_data");
-    fn_mem_data active_mem_data = (fn_mem_data)dlsym(dl, "blot_aot_active_mem_data");
-    fn_mem_grow mem_grow = (fn_mem_grow)dlsym(dl, "blot_aot_mem_grow");
-    fn_get_global getg = (fn_get_global)dlsym(dl, "blot_aot_get_global");
-    fn_get_global active_getg = (fn_get_global)dlsym(dl, "blot_aot_active_get_global");
-    fn_set_global setg = (fn_set_global)dlsym(dl, "blot_aot_set_global");
+    fn_u32 imp_cnt = (fn_u32)dlsym(dl, "wtime_aot_import_count");
+    fn_trap_msg trap_msg = (fn_trap_msg)dlsym(dl, "wtime_aot_trap_message");
+    fn_imp_name imp_name = (fn_imp_name)dlsym(dl, "wtime_aot_import_name");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop b_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call_export call_export = (fn_call_export)dlsym(dl, "wtime_aot_call_export");
+    fn_call_i32 call_alloc = (fn_call_i32)dlsym(dl, "wtime_aot_call_allocate");
+    fn_call_i32 active_alloc = (fn_call_i32)dlsym(dl, "wtime_aot_active_allocate");
+    fn_mem_data mem_data = (fn_mem_data)dlsym(dl, "wtime_aot_mem_data");
+    fn_mem_data active_mem_data = (fn_mem_data)dlsym(dl, "wtime_aot_active_mem_data");
+    fn_mem_grow mem_grow = (fn_mem_grow)dlsym(dl, "wtime_aot_mem_grow");
+    fn_get_global getg = (fn_get_global)dlsym(dl, "wtime_aot_get_global");
+    fn_get_global active_getg = (fn_get_global)dlsym(dl, "wtime_aot_active_get_global");
+    fn_set_global setg = (fn_set_global)dlsym(dl, "wtime_aot_set_global");
 
     // 0. Trap message parity for code 22 across all 3 backends
     const uint8_t *tm_ptr = NULL; size_t tm_len = 0;
@@ -2336,7 +2336,7 @@ fn rust_c_x64_small_stack_ctx_heap_and_long_export_parity() {
     // Build a module exercising:
     // 1. A 65,537-byte valid export name returning 42 (must succeed on all 3 backends).
     // 2. 16 mutable externref tables x 4,096 entries (512 KiB > 256 KiB thread stack)
-    //    proving blot_aot_new initializes Ctx/tables on the heap without stack overflow.
+    //    proving wtime_aot_new initializes Ctx/tables on the heap without stack overflow.
     // 3. A large-frame function `big_frame` with 4,096 live i64 locals loaded from memory
     //    across an opaque host call so LLVM must spill ~32 KiB+; invoking it on a padded
     //    256 KiB pthread stack must trap cleanly with TRAP_CALL_STACK (8), never SIGSEGV.
@@ -2419,7 +2419,7 @@ fn rust_c_x64_small_stack_ctx_heap_and_long_export_parity() {
     // 2. C backend
     let c_cache = root.0.join("c_cache");
     let c_so = root.0.join("c.so");
-    crate::cgen::build_c_blot_cdylib(
+    crate::cgen::build_c_cdylib(
         &wasm,
         &c_cache,
         "native",
@@ -2430,7 +2430,7 @@ fn rust_c_x64_small_stack_ctx_heap_and_long_export_parity() {
     )
     .expect("c compile");
 
-    // 3. Rust backend (--blot-cdylib, 1.99.0)
+    // 3. Rust backend (--cdylib, 1.99.0)
     let rust_cache = root.0.join("rust_cache");
     let rt_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rt");
     let rust_opts = crate::build::Options {
@@ -2438,7 +2438,7 @@ fn rust_c_x64_small_stack_ctx_heap_and_long_export_parity() {
         target_cpu: "native",
         jobs: Some(2),
         time_limit: Duration::from_secs(180),
-        target: crate::codegen::Target::BlotCdylib,
+        target: crate::codegen::Target::Cdylib,
         backend: crate::build::Backend::Rust,
         c_opt: crate::cgen::COpt::O1,
     };
@@ -2510,13 +2510,13 @@ static void *worker(void *arg) {
     Job *j = (Job *)arg;
     void *dl = dlopen(j->so_path, RTLD_NOW);
     if (!dl) { fprintf(stderr, "[%s] dlopen: %s\n", j->label, dlerror()); j->rc = 1; return NULL; }
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call_export b_call = (fn_call_export)dlsym(dl, "blot_aot_call_export");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop b_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call_export b_call = (fn_call_export)dlsym(dl, "wtime_aot_call_export");
     uint8_t tr = 0;
     // 1. Instantiate 512 KiB of externref tables on a 256 KiB thread stack!
     void *h = b_new(NULL, tick_cb, 2, &tr);
-    if (!h) { fprintf(stderr, "[%s] blot_aot_new failed tr=%u\n", j->label, tr); dlclose(dl); j->rc = 2; return NULL; }
+    if (!h) { fprintf(stderr, "[%s] wtime_aot_new failed tr=%u\n", j->label, tr); dlclose(dl); j->rc = 2; return NULL; }
 
     // 2. Call 65,537-byte export name (must return 42 on all 3 backends).
     char *long_name = (char *)malloc(65537);
@@ -2665,7 +2665,7 @@ fn x64_cdylib_guard_pages_oob_grow_start_reentry_dead_load_and_sigsegv_chaining(
 
     // Module A: 1..4 pages, pinned mut global g0 = 10, host import `env::cb(i32) -> i32`,
     // exports: `load32`, `load_max_off`, `store32`, `dead_oob`, `grow1`, `call_cb`,
-    // `blot:allocate` (traps OOB when arg >= 65536, else returns arg + 1), `set_g_then_oob`, `g0`.
+    // `wtime:allocate` (traps OOB when arg >= 65536, else returns arg + 1), `set_g_then_oob`, `g0`.
     let mut imp_a = vec![1];
     enc_str(&mut imp_a, "env");
     enc_str(&mut imp_a, "cb");
@@ -2693,7 +2693,7 @@ fn x64_cdylib_guard_pages_oob_grow_start_reentry_dead_load_and_sigsegv_chaining(
     let mut f_call_cb = vec![0x20, 0, 0x10, 0, 0x41];
     leb_i32(&mut f_call_cb, 100);
     f_call_cb.push(0x6a);
-    // 7: blot:allocate(addr) -> i32  (loads [addr], returns loaded + 7)
+    // 7: wtime:allocate(addr) -> i32  (loads [addr], returns loaded + 7)
     let f_alloc = vec![0x20, 0, 0x28, 0x02, 0x00, 0x41, 7, 0x6a];
     // 8: set_g_then_oob(addr) -> i32  (g0 = 777; load(addr))
     let mut f_set_g_oob = vec![0x41];
@@ -2713,7 +2713,7 @@ fn x64_cdylib_guard_pages_oob_grow_start_reentry_dead_load_and_sigsegv_chaining(
             ("dead_oob", 0, 4),
             ("grow", 0, 5),
             ("call_cb", 0, 6),
-            ("blot:allocate", 0, 7),
+            ("wtime:allocate", 0, 7),
             ("set_g_then_oob", 0, 8),
             ("g0", 3, 0),
         ]),
@@ -2747,7 +2747,7 @@ fn x64_cdylib_guard_pages_oob_grow_start_reentry_dead_load_and_sigsegv_chaining(
         code_sec(&[enc_body(&[], &[0x20, 0, 0x28, 0x02, 0x00])]),
     ]);
 
-    // Module StartOob: `start` function executes OOB load at 100000 -> `blot_aot_new` must return NULL + TRAP_OOB!
+    // Module StartOob: `start` function executes OOB load at 100000 -> `wtime_aot_new` must return NULL + TRAP_OOB!
     let mut f_start_oob = vec![0x41];
     leb_i32(&mut f_start_oob, 100_000);
     f_start_oob.extend_from_slice(&[0x28, 0x02, 0x00, 0x1a]);
@@ -2807,11 +2807,11 @@ fn x64_cdylib_guard_pages_oob_grow_start_reentry_dead_load_and_sigsegv_chaining(
 
     assert!(
         !elf64_has_dt_flags_1_nodelete(&so_a_default),
-        "default --blot-cdylib must NOT set DF_1_NODELETE"
+        "default --cdylib must NOT set DF_1_NODELETE"
     );
     assert!(
         elf64_has_dt_flags_1_nodelete(&so_a),
-        "--blot-cdylib --guard-pages MUST set DT_FLAGS_1 = DF_1_NODELETE"
+        "--cdylib --guard-pages MUST set DT_FLAGS_1 = DF_1_NODELETE"
     );
 
     let path_a = root.0.join("libA.so");
@@ -2897,7 +2897,7 @@ static int test_host_cb(void *uctx, void *ac, uint32_t idx, uint64_t tok, uint64
     trigger_host_fault();
     if (g_host_hits == before + 1) c->host_fault_in_cb_ok = 1;
 
-    // 2. Reenter blot_aot_active_allocate with an OOB address -> must trap TRAP_OOB (2)!
+    // 2. Reenter wtime_aot_active_allocate with an OOB address -> must trap TRAP_OOB (2)!
     uint32_t r32 = 0xdeadbeef;
     uint8_t tr = 0;
     int rc = c->active_alloc(ac, 65536 * 2, &r32, &tr);
@@ -2932,8 +2932,8 @@ int main(int argc, char **argv) {
             signal(SIGSEGV, SIG_IGN);
             void *dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
             if (!dl) _exit(41);
-            NewFn nf = (NewFn)dlsym(dl, "blot_aot_new");
-            CallExportFn cf = (CallExportFn)dlsym(dl, "blot_aot_call_export");
+            NewFn nf = (NewFn)dlsym(dl, "wtime_aot_new");
+            CallExportFn cf = (CallExportFn)dlsym(dl, "wtime_aot_call_export");
             uint8_t tr = 0;
             void *h = nf(NULL, NULL, 0, &tr);
             if (!h || tr != 0) _exit(42);
@@ -2959,7 +2959,7 @@ int main(int argc, char **argv) {
             signal(SIGSEGV, SIG_DFL);
             void *dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
             if (!dl) _exit(51);
-            NewFn nf = (NewFn)dlsym(dl, "blot_aot_new");
+            NewFn nf = (NewFn)dlsym(dl, "wtime_aot_new");
             uint8_t tr = 0;
             void *h = nf(NULL, NULL, 0, &tr);
             if (!h || tr != 0) _exit(52);
@@ -2991,23 +2991,23 @@ int main(int argc, char **argv) {
         return 5;
     }
 
-    NewFn a_new = (NewFn)dlsym(dl_a, "blot_aot_new");
-    DropFn a_drop = (DropFn)dlsym(dl_a, "blot_aot_drop");
-    CallExportFn a_call = (CallExportFn)dlsym(dl_a, "blot_aot_call_export");
-    GetGlobalFn a_getg = (GetGlobalFn)dlsym(dl_a, "blot_aot_get_global");
-    ActiveAllocFn a_act_alloc = (ActiveAllocFn)dlsym(dl_a, "blot_aot_active_allocate");
+    NewFn a_new = (NewFn)dlsym(dl_a, "wtime_aot_new");
+    DropFn a_drop = (DropFn)dlsym(dl_a, "wtime_aot_drop");
+    CallExportFn a_call = (CallExportFn)dlsym(dl_a, "wtime_aot_call_export");
+    GetGlobalFn a_getg = (GetGlobalFn)dlsym(dl_a, "wtime_aot_get_global");
+    ActiveAllocFn a_act_alloc = (ActiveAllocFn)dlsym(dl_a, "wtime_aot_active_allocate");
 
-    NewFn b_new = (NewFn)dlsym(dl_b, "blot_aot_new");
-    DropFn b_drop = (DropFn)dlsym(dl_b, "blot_aot_drop");
-    CallExportFn b_call = (CallExportFn)dlsym(dl_b, "blot_aot_call_export");
+    NewFn b_new = (NewFn)dlsym(dl_b, "wtime_aot_new");
+    DropFn b_drop = (DropFn)dlsym(dl_b, "wtime_aot_drop");
+    CallExportFn b_call = (CallExportFn)dlsym(dl_b, "wtime_aot_call_export");
 
-    NewFn z_new = (NewFn)dlsym(dl_z, "blot_aot_new");
-    DropFn z_drop = (DropFn)dlsym(dl_z, "blot_aot_drop");
-    CallExportFn z_call = (CallExportFn)dlsym(dl_z, "blot_aot_call_export");
-    MemDataFn z_mem = (MemDataFn)dlsym(dl_z, "blot_aot_mem_data");
-    MemGrowFn z_grow = (MemGrowFn)dlsym(dl_z, "blot_aot_mem_grow");
+    NewFn z_new = (NewFn)dlsym(dl_z, "wtime_aot_new");
+    DropFn z_drop = (DropFn)dlsym(dl_z, "wtime_aot_drop");
+    CallExportFn z_call = (CallExportFn)dlsym(dl_z, "wtime_aot_call_export");
+    MemDataFn z_mem = (MemDataFn)dlsym(dl_z, "wtime_aot_mem_data");
+    MemGrowFn z_grow = (MemGrowFn)dlsym(dl_z, "wtime_aot_mem_grow");
 
-    NewFn s_new = (NewFn)dlsym(dl_s, "blot_aot_new");
+    NewFn s_new = (NewFn)dlsym(dl_s, "wtime_aot_new");
 
     CbCtx cb_ctx = { a_act_alloc, 0, 0 };
     uint8_t tr = 0;
@@ -3092,7 +3092,7 @@ int main(int argc, char **argv) {
     tr = 0;
     if (z_call(hz, "z_load", 6, 0, &r64, &tr) != 1 || tr != 2) { fprintf(stderr, "z_load(0) failed tr=%u\n", tr); return 36; }
 
-    // 7. `start` function OOB during `blot_aot_new`!
+    // 7. `start` function OOB during `wtime_aot_new`!
     tr = 0;
     void *hs = s_new(NULL, NULL, 0, &tr);
     if (hs != NULL || tr != 2) { fprintf(stderr, "s_new expected NULL+TRAP_OOB, got %p tr=%u\n", hs, tr); return 37; }
@@ -3136,7 +3136,7 @@ int main(int argc, char **argv) {
 }
 
 #[test]
-fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
+fn cdylib_host_ro_memory_zero_copy_bounds_and_static_rejection() {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return;
     }
@@ -3257,7 +3257,7 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
     );
     let root = crate::build::create_fresh_test_root("wtime-aot-host-ro");
     let bad_c_so = root.0.join("bad_c.so");
-    let err_c = crate::cgen::build_c_blot_cdylib(
+    let err_c = crate::cgen::build_c_cdylib(
         &bad_store_wasm,
         &root.0.join("bad_c_cache"),
         "native",
@@ -3289,7 +3289,7 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
     fs::write(&hardened_so, hardened_elf).unwrap();
 
     let c_so = root.0.join("host_ro_c.so");
-    crate::cgen::build_c_blot_cdylib(
+    crate::cgen::build_c_cdylib(
         &wasm,
         &root.0.join("c_cache"),
         "native",
@@ -3335,12 +3335,12 @@ static int32_t test_cb(void *u, void *ac, uint32_t idx, uint64_t tok, uint64_t a
 static int run_one(const char *so_path, const char *label) {
     void *dl = dlopen(so_path, RTLD_NOW | RTLD_LOCAL);
     if (!dl) { fprintf(stderr, "[%s] dlopen: %s\n", label, dlerror()); return 1; }
-    NewFn f_new = (NewFn)dlsym(dl, "blot_aot_new");
-    DropFn f_drop = (DropFn)dlsym(dl, "blot_aot_drop");
-    CallFn f_call = (CallFn)dlsym(dl, "blot_aot_call_export");
-    BindRoFn f_bind = (BindRoFn)dlsym(dl, "blot_aot_bind_ro_memory");
-    UnbindRoFn f_unbind = (UnbindRoFn)dlsym(dl, "blot_aot_unbind_ro_memory");
-    MemDataFn f_mem = (MemDataFn)dlsym(dl, "blot_aot_mem_data");
+    NewFn f_new = (NewFn)dlsym(dl, "wtime_aot_new");
+    DropFn f_drop = (DropFn)dlsym(dl, "wtime_aot_drop");
+    CallFn f_call = (CallFn)dlsym(dl, "wtime_aot_call_export");
+    BindRoFn f_bind = (BindRoFn)dlsym(dl, "wtime_aot_bind_ro_memory");
+    UnbindRoFn f_unbind = (UnbindRoFn)dlsym(dl, "wtime_aot_unbind_ro_memory");
+    MemDataFn f_mem = (MemDataFn)dlsym(dl, "wtime_aot_mem_data");
     if (!f_new || !f_drop || !f_call || !f_bind || !f_unbind || !f_mem) {
         fprintf(stderr, "[%s] missing export symbol\n", label);
         return 2;
@@ -3475,11 +3475,11 @@ int main(int argc, char **argv) {
 }
 
 #[test]
-fn blot_memory64_x64_and_c_parity() {
+fn cdylib_memory64_x64_and_c_parity() {
     use super::tests_unit::{enc_body, export_sec, func_sec, leb_u32, section, wasm_module};
     use std::process::Command;
 
-    // Memory64 BlotCdylib module:
+    // Memory64 Cdylib module:
     //   memory 0: i64 min=1 max=4 (flags=0x05: has_max | memory64)
     //   active data segment at i64.const 16: [0x11, 0x22, 0x33, 0x44]
     //   f0 "read_u32"(addr: i64) -> i64: i64.extend_i32_u(i32.load offset=0 (addr))
@@ -3563,7 +3563,7 @@ fn blot_memory64_x64_and_c_parity() {
         section(11, &data),
     ]);
 
-    let root = crate::build::create_fresh_test_root("wtime-aot-blot-mem64");
+    let root = crate::build::create_fresh_test_root("wtime-aot-cdylib-mem64");
     let x64_so = root.0.join("x64_m64.so");
     let c_so = root.0.join("c_m64.so");
     let x64_bytes = super::compile_wasm_to_x64_so(
@@ -3573,10 +3573,10 @@ fn blot_memory64_x64_and_c_parity() {
             ..Default::default()
         },
     )
-    .expect("x64 memory64 BlotCdylib compile");
+    .expect("x64 memory64 Cdylib compile");
     std::fs::write(&x64_so, &x64_bytes).unwrap();
 
-    crate::cgen::build_c_blot_cdylib(
+    crate::cgen::build_c_cdylib(
         &wasm,
         &root.0.join("c_cache"),
         "native",
@@ -3585,7 +3585,7 @@ fn blot_memory64_x64_and_c_parity() {
         Some(Duration::from_secs(60)),
         &c_so,
     )
-    .expect("c backend memory64 BlotCdylib compile failed");
+    .expect("c backend memory64 Cdylib compile failed");
 
     const DRIVER_C: &str = r#"
 #include <dlfcn.h>
@@ -3599,9 +3599,9 @@ typedef int32_t (*FnCall)(void *, const uint8_t *, size_t, uint64_t, uint64_t *,
 static int run_one(const char *path, const char *label) {
     void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!dl) { fprintf(stderr, "[%s] dlopen: %s\n", label, dlerror()); return 1; }
-    FnNew f_new = (FnNew)dlsym(dl, "blot_aot_new");
-    FnDrop f_drop = (FnDrop)dlsym(dl, "blot_aot_drop");
-    FnCall f_call = (FnCall)dlsym(dl, "blot_aot_call_export");
+    FnNew f_new = (FnNew)dlsym(dl, "wtime_aot_new");
+    FnDrop f_drop = (FnDrop)dlsym(dl, "wtime_aot_drop");
+    FnCall f_call = (FnCall)dlsym(dl, "wtime_aot_call_export");
     if (!f_new || !f_drop || !f_call) return 2;
 
     uint8_t tr = 0;
@@ -3659,7 +3659,7 @@ int main(int argc, char **argv) {
         .unwrap();
     assert!(
         out.status.success(),
-        "blot_memory64 driver failed ({:?}):\nstdout: {}\nstderr: {}",
+        "cdylib_memory64 driver failed ({:?}):\nstdout: {}\nstderr: {}",
         out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
@@ -3667,7 +3667,7 @@ int main(int argc, char **argv) {
 }
 
 #[test]
-fn blot_call_pure_worker_multithreaded_x64_and_c_parity() {
+fn cdylib_call_pure_worker_multithreaded_x64_and_c_parity() {
     let root = crate::build::create_fresh_test_root("wtime-aot-pure-worker");
     let x64_so = root.0.join("pure_worker_x64.so");
     let c_so = root.0.join("pure_worker_c.so");
@@ -3723,7 +3723,7 @@ fn blot_call_pure_worker_multithreaded_x64_and_c_parity() {
 
     let wasm = wasm_module(&[
         type_sec(&[
-            (&[0x7f], &[0x7f]),                   // type 0: single-arg Blot import
+            (&[0x7f], &[0x7f]),                   // type 0: single-arg cdylib import
             (&[0x7f, 0x7f, 0x7f, 0x7f], &[0x7f]), // type 1: pure worker
             (&[0x7e], &[0x7e]),                   // type 2: run
         ]),
@@ -3745,16 +3745,16 @@ fn blot_call_pure_worker_multithreaded_x64_and_c_parity() {
     let x64_bytes = compile_wasm_to_x64_so(
         &wasm,
         &X64CompileOptions {
-            target: super::X64Target::BlotCdylib,
+            target: super::X64Target::Cdylib,
             guard_pages: true,
             verify: true,
             ..Default::default()
         },
     )
-    .expect("x64 pure worker BlotCdylib compile failed");
+    .expect("x64 pure worker Cdylib compile failed");
     std::fs::write(&x64_so, &x64_bytes).unwrap();
 
-    crate::cgen::build_c_blot_cdylib(
+    crate::cgen::build_c_cdylib(
         &wasm,
         &root.0.join("c_cache"),
         "native",
@@ -3763,7 +3763,7 @@ fn blot_call_pure_worker_multithreaded_x64_and_c_parity() {
         Some(Duration::from_secs(60)),
         &c_so,
     )
-    .expect("c backend pure worker BlotCdylib compile failed");
+    .expect("c backend pure worker Cdylib compile failed");
 
     const DRIVER_C: &str = r#"
 #include <dlfcn.h>
@@ -3952,15 +3952,15 @@ static int32_t host_cb(void *user_ctx, ActiveCall *ac, uint32_t imp_idx,
 static int run_one(const char *path, const char *label) {
     void *dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!dl) { fprintf(stderr, "[%s] dlopen: %s\n", label, dlerror()); return 1; }
-    FnNew f_new = (FnNew)dlsym(dl, "blot_aot_new");
-    FnDrop f_drop = (FnDrop)dlsym(dl, "blot_aot_drop");
-    FnCall f_call = (FnCall)dlsym(dl, "blot_aot_call_export");
-    FnBindRo f_bind = (FnBindRo)dlsym(dl, "blot_aot_bind_ro_memory");
-    FnUnbindRo f_unbind = (FnUnbindRo)dlsym(dl, "blot_aot_unbind_ro_memory");
-    FnCallPureWorker f_pw = (FnCallPureWorker)dlsym(dl, "blot_aot_call_pure_worker");
-    FnMemData f_mem = (FnMemData)dlsym(dl, "blot_aot_mem_data");
+    FnNew f_new = (FnNew)dlsym(dl, "wtime_aot_new");
+    FnDrop f_drop = (FnDrop)dlsym(dl, "wtime_aot_drop");
+    FnCall f_call = (FnCall)dlsym(dl, "wtime_aot_call_export");
+    FnBindRo f_bind = (FnBindRo)dlsym(dl, "wtime_aot_bind_ro_memory");
+    FnUnbindRo f_unbind = (FnUnbindRo)dlsym(dl, "wtime_aot_unbind_ro_memory");
+    FnCallPureWorker f_pw = (FnCallPureWorker)dlsym(dl, "wtime_aot_call_pure_worker");
+    FnMemData f_mem = (FnMemData)dlsym(dl, "wtime_aot_mem_data");
     if (!f_new || !f_drop || !f_call || !f_bind || !f_unbind || !f_pw || !f_mem) {
-        fprintf(stderr, "[%s] missing blot export symbol\n", label);
+        fprintf(stderr, "[%s] missing wtime_aot export symbol\n", label);
         return 2;
     }
 
@@ -3976,7 +3976,7 @@ static int run_one(const char *path, const char *label) {
     void *h = f_new(&st, host_cb, 0, &tr);
     if (!h || tr != 0) { fprintf(stderr, "[%s] new failed tr=%u\n", label, tr); return 3; }
 
-    // Calling blot_aot_call_pure_worker OUTSIDE an active host call must reject with rc=2, TRAP_HOST (19).
+    // Calling wtime_aot_call_pure_worker OUTSIDE an active host call must reject with rc=2, TRAP_HOST (19).
     uint8_t *mp = NULL; size_t ml = 0;
     f_mem(h, &mp, &ml);
     ActiveCall fake_ac = { h, mp };
@@ -4037,7 +4037,7 @@ int main(int argc, char **argv) {
         .unwrap();
     assert!(
         out.status.success(),
-        "blot_call_pure_worker driver failed ({:?}):\nstdout: {}\nstderr: {}",
+        "cdylib_call_pure_worker driver failed ({:?}):\nstdout: {}\nstderr: {}",
         out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)

@@ -253,7 +253,7 @@ pub fn compute_abi_hash(
         u8::from(layout.use_guard_pages),
         u8::from(module.memory64),
         match module.target {
-            super::module::X64Target::BlotCdylib => 0,
+            super::module::X64Target::Cdylib => 0,
             super::module::X64Target::StandaloneExec => 1,
             super::module::X64Target::StoreCdylib => 2,
         },
@@ -1905,7 +1905,7 @@ pub fn scan_wasm_shell_and_body_spans(
         u8::from(spectre_mitigations),
         u8::from(verify),
         match target {
-            super::module::X64Target::BlotCdylib => 0,
+            super::module::X64Target::Cdylib => 0,
             super::module::X64Target::StandaloneExec => 1,
             super::module::X64Target::StoreCdylib => 2,
         },

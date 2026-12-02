@@ -24,7 +24,7 @@ pub(super) enum DynProvenOp {
 /// Dynamic preheader-guarded counted-loop BCE versioning against runtime `Op::MemSize << 16`.
 ///
 /// Runs right after `rotate_counted_loops` so both originally bottom-tested loops (`body.len() == 1`,
-/// e.g. Blot / `rustc` `do { ... } while (i < limit)`) and rotated/multi-block counted loops are
+/// e.g. `rustc` `do { ... } while (i < limit)`) and rotated/multi-block counted loops are
 /// handled uniformly. Supports:
 /// - Preheaders ending in `Term::Jump`, `Term::CmpBranch`, or `Term::BranchIf` (inserting a
 ///   lightweight dispatch block on the unique `pre -> hdr` edge).

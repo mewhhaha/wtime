@@ -6,7 +6,7 @@ use crate::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_for_test};
 use crate::x64::module::X64Target;
 
 #[test]
-fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
+fn aarch64_cdylib_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     use super::asm::{A64Asm, Cond, Reg};
     use crate::x64::tests_unit::{
         code_sec, enc_body, enc_str, export_sec, func_sec, leb_i32, leb_u32, section, type_sec,
@@ -19,9 +19,9 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     // - global 0: mut i32 = 100 (exported "g_mut", pinned!)
     // - global 1: immut i32 = -5 (exported "g_neg", folded negative i32 -> 32-bit zero-ext!)
     // - global 2: mut i64 = 0x1122_3344_5566_7788 (exported "g_i64")
-    // - f1 ("blot:allocate"): g0 += arg; return g0
-    // - f2 ("blot:reset"): g0 = arg; return arg + 1
-    // - f3 ("blot:finish_invocation"): return g0
+    // - f1 ("wtime:allocate"): g0 += arg; return g0
+    // - f2 ("wtime:reset"): g0 = arg; return arg + 1
+    // - f3 ("wtime:finish_invocation"): return g0
     // - f4 ("call_cb"): g0 += 1; return env::cb(arg)
     // - f5 ("div_trap"): 100 / arg
     let mut imp = vec![1];
@@ -54,10 +54,10 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
         section(5, &[1, 0x01, 1, 4]),
         section(6, &globs),
         export_sec(&[
-            ("blot:memory", 2, 0),
-            ("blot:allocate", 0, 1),
-            ("blot:reset", 0, 2),
-            ("blot:finish_invocation", 0, 3),
+            ("wtime:memory", 2, 0),
+            ("wtime:allocate", 0, 1),
+            ("wtime:reset", 0, 2),
+            ("wtime:finish_invocation", 0, 3),
             ("call_cb", 0, 4),
             ("div_trap", 0, 5),
             ("g_mut", 3, 0),
@@ -76,21 +76,21 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     let img = compile_wasm_to_aarch64_for_test(
         &wasm,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             jobs: 2,
             deadline: None,
             ..Default::default()
         },
     )
-    .expect("aarch64 blot cdylib compile with host imports");
-    verify_disasm_aarch64("a64_blot_abi8_full", &img.elf);
+    .expect("aarch64 cdylib compile with host imports");
+    verify_disasm_aarch64("a64_cdylib_abi8_full", &img.elf);
 
     let exp: BTreeMap<String, u64> = img.export_vaddrs.iter().cloned().collect();
     assert_eq!(
         exp.len(),
         crate::x64::runtime::EXPORT_NAMES.len(),
-        "all Blot ABI 8 exports must be present"
+        "all wtime-aot cdylib ABI 8 exports must be present"
     );
 
     let mut vm = A64Vm::new(&img);
@@ -102,9 +102,10 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     let sbuf = page + 128;
 
     // 1. abi_version == 1, import_count == 1, import_name(0) == ("env", "cb"), import_name(1) == 1
-    vm.run_until_ret(exp["blot_aot_abi_version"], 100).unwrap();
+    vm.run_until_ret(exp["wtime_aot_abi_version"], 100).unwrap();
     assert_eq!(vm.x[0], 1);
-    vm.run_until_ret(exp["blot_aot_import_count"], 100).unwrap();
+    vm.run_until_ret(exp["wtime_aot_import_count"], 100)
+        .unwrap();
     assert_eq!(vm.x[0], 1);
 
     vm.x[0] = 0;
@@ -112,7 +113,8 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     vm.x[2] = p1;
     vm.x[3] = p2;
     vm.x[4] = p3;
-    vm.run_until_ret(exp["blot_aot_import_name"], 1000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_import_name"], 1000)
+        .unwrap();
     assert_eq!(vm.x[0], 0);
     let mod_ptr = vm.read_u64(p0).unwrap();
     let mod_len = vm.read_u64(p1).unwrap() as usize;
@@ -121,11 +123,12 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     assert_eq!(vm.read_bytes(mod_ptr, mod_len).unwrap(), b"env");
     assert_eq!(vm.read_bytes(name_ptr, name_len).unwrap(), b"cb");
     vm.x[0] = 1;
-    vm.run_until_ret(exp["blot_aot_import_name"], 1000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_import_name"], 1000)
+        .unwrap();
     assert_eq!(vm.x[0], 1);
 
     // 2. Build an executable AArch64 host callback in A64Vm that verifies `ActiveCall*` via
-    //    `blot_aot_active_mem_data`, `blot_aot_active_get_global`, and reentrant `blot_aot_active_allocate`!
+    //    `wtime_aot_active_mem_data`, `wtime_aot_active_get_global`, and reentrant `wtime_aot_active_allocate`!
     let cb_page = vm.alloc_seg(4096);
     let cb_scratch = page + 512;
     let gmut_name = page + 640;
@@ -144,7 +147,7 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     cb.mov_r(true, Reg::X0, Reg::X19);
     cb.mov_imm64(Reg::X1, cb_scratch);
     cb.mov_imm64(Reg::X2, cb_scratch + 8);
-    cb.mov_imm64(Reg::X9, exp["blot_aot_active_mem_data"]);
+    cb.mov_imm64(Reg::X9, exp["wtime_aot_active_mem_data"]);
     cb.blr(Reg::X9);
     cb.mov_imm64(Reg::X9, cb_scratch + 8);
     cb.ldr_uimm(true, Reg::X10, Reg::X9, 0);
@@ -157,7 +160,7 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     cb.mov_imm64(Reg::X2, 5);
     cb.mov_imm64(Reg::X3, cb_scratch + 16);
     cb.mov_imm64(Reg::X4, cb_scratch + 24);
-    cb.mov_imm64(Reg::X9, exp["blot_aot_active_get_global"]);
+    cb.mov_imm64(Reg::X9, exp["wtime_aot_active_get_global"]);
     cb.blr(Reg::X9);
     cb.cbnz(false, Reg::X0, cb_fail);
     cb.mov_imm64(Reg::X9, cb_scratch + 16);
@@ -167,7 +170,7 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     cb.mov_imm32(Reg::X1, 10);
     cb.mov_imm64(Reg::X2, cb_scratch + 32);
     cb.mov_imm64(Reg::X3, cb_scratch + 40);
-    cb.mov_imm64(Reg::X9, exp["blot_aot_active_allocate"]);
+    cb.mov_imm64(Reg::X9, exp["wtime_aot_active_allocate"]);
     cb.blr(Reg::X9);
     cb.cbnz(false, Reg::X0, cb_fail);
     cb.mov_imm64(Reg::X9, cb_scratch + 32);
@@ -189,44 +192,44 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     cb.finish().unwrap();
     vm.write_bytes(cb_page, &cb.code).unwrap();
 
-    // 3. blot_aot_new with mem_limit_pages = 2 (PAGES, not bytes!)
+    // 3. wtime_aot_new with mem_limit_pages = 2 (PAGES, not bytes!)
     vm.x[0] = 0;
     vm.x[1] = cb_page;
     vm.x[2] = 2; // mem_limit_pages = 2
     vm.x[3] = p0;
-    vm.run_until_ret(exp["blot_aot_new"], 10_000_000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_new"], 10_000_000).unwrap();
     let ctx = vm.x[0];
-    assert_ne!(ctx, 0, "blot_aot_new(limit=2 pages) failed");
+    assert_ne!(ctx, 0, "wtime_aot_new(limit=2 pages) failed");
 
-    // 4. blot_aot_mem_data & blot_aot_mem_grow (respects mem_limit_pages=2!)
+    // 4. wtime_aot_mem_data & wtime_aot_mem_grow (respects mem_limit_pages=2!)
     vm.x[0] = ctx;
     vm.x[1] = p0;
     vm.x[2] = p1;
-    vm.run_until_ret(exp["blot_aot_mem_data"], 1000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_mem_data"], 1000).unwrap();
     assert_ne!(vm.read_u64(p0).unwrap(), 0);
     assert_eq!(vm.read_u64(p1).unwrap(), 65536);
 
     vm.x[0] = ctx;
     vm.x[1] = 1;
-    vm.run_until_ret(exp["blot_aot_mem_grow"], 10_000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_mem_grow"], 10_000).unwrap();
     assert_eq!(vm.x[0], 1);
     vm.x[0] = ctx;
     vm.x[1] = 1;
-    vm.run_until_ret(exp["blot_aot_mem_grow"], 10_000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_mem_grow"], 10_000).unwrap();
     assert_eq!(
         vm.x[0],
         u64::MAX,
         "grow past mem_limit_pages=2 must return -1"
     );
 
-    // 5. blot_aot_get_global (folded negative i32 zero-ext, mutable i64) & blot_aot_set_global
+    // 5. wtime_aot_get_global (folded negative i32 zero-ext, mutable i64) & wtime_aot_set_global
     vm.write_bytes(sbuf, b"g_neg").unwrap();
     vm.x[0] = ctx;
     vm.x[1] = sbuf;
     vm.x[2] = 5;
     vm.x[3] = p0;
     vm.x[4] = p1;
-    vm.run_until_ret(exp["blot_aot_get_global"], 10_000)
+    vm.run_until_ret(exp["wtime_aot_get_global"], 10_000)
         .unwrap();
     assert_eq!(vm.x[0], 0);
     assert_eq!(vm.read_u64(p0).unwrap(), 0x0000_0000_ffff_fffb);
@@ -237,7 +240,7 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     vm.x[1] = sbuf;
     vm.x[2] = 5;
     vm.x[3] = 0xfeed_face_cafe_babe;
-    vm.run_until_ret(exp["blot_aot_set_global"], 10_000)
+    vm.run_until_ret(exp["wtime_aot_set_global"], 10_000)
         .unwrap();
     assert_eq!(vm.x[0], 0);
     vm.x[0] = ctx;
@@ -245,13 +248,13 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     vm.x[2] = 5;
     vm.x[3] = p0;
     vm.x[4] = p1;
-    vm.run_until_ret(exp["blot_aot_get_global"], 10_000)
+    vm.run_until_ret(exp["wtime_aot_get_global"], 10_000)
         .unwrap();
     assert_eq!(vm.x[0], 0);
     assert_eq!(vm.read_u64(p0).unwrap(), 0xfeed_face_cafe_babe);
     assert_eq!(vm.read_bytes(p1, 1).unwrap()[0], 1);
 
-    // 6. blot_aot_call_export("call_cb", 5) -> host cb sees g_mut=101, calls active_allocate(10)->111, returns 5*2+101+111=222!
+    // 6. wtime_aot_call_export("call_cb", 5) -> host cb sees g_mut=101, calls active_allocate(10)->111, returns 5*2+101+111=222!
     vm.write_bytes(sbuf, b"call_cb").unwrap();
     vm.x[0] = ctx;
     vm.x[1] = sbuf;
@@ -259,17 +262,17 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     vm.x[3] = 5;
     vm.x[4] = p0;
     vm.x[5] = p1;
-    vm.run_until_ret(exp["blot_aot_call_export"], 10_000_000)
+    vm.run_until_ret(exp["wtime_aot_call_export"], 10_000_000)
         .unwrap();
     assert_eq!(vm.x[0], 0, "call_cb failed");
     assert_eq!(vm.read_u64(p0).unwrap(), 222);
 
-    // 7. blot_aot_call_allocate(9) -> 111+9 = 120; blot_aot_call_reset(50) -> 51; blot_aot_call_finish_invocation() -> 50
+    // 7. wtime_aot_call_allocate(9) -> 111+9 = 120; wtime_aot_call_reset(50) -> 51; wtime_aot_call_finish_invocation() -> 50
     vm.x[0] = ctx;
     vm.x[1] = 9;
     vm.x[2] = p0;
     vm.x[3] = p1;
-    vm.run_until_ret(exp["blot_aot_call_allocate"], 10_000_000)
+    vm.run_until_ret(exp["wtime_aot_call_allocate"], 10_000_000)
         .unwrap();
     assert_eq!(vm.x[0], 0);
     assert_eq!(
@@ -281,7 +284,7 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     vm.x[1] = 50;
     vm.x[2] = p0;
     vm.x[3] = p1;
-    vm.run_until_ret(exp["blot_aot_call_reset"], 10_000_000)
+    vm.run_until_ret(exp["wtime_aot_call_reset"], 10_000_000)
         .unwrap();
     assert_eq!(vm.x[0], 0);
     assert_eq!(
@@ -292,7 +295,7 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     vm.x[0] = ctx;
     vm.x[1] = p0;
     vm.x[2] = p1;
-    vm.run_until_ret(exp["blot_aot_call_finish_invocation"], 10_000_000)
+    vm.run_until_ret(exp["wtime_aot_call_finish_invocation"], 10_000_000)
         .unwrap();
     assert_eq!(vm.x[0], 0);
     assert_eq!(
@@ -300,7 +303,7 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
         50
     );
 
-    // 8. Guest trap rc == 1, missing export rc == 3, blot_aot_drop succeeds cleanly.
+    // 8. Guest trap rc == 1, missing export rc == 3, wtime_aot_drop succeeds cleanly.
     vm.write_bytes(sbuf, b"div_trap").unwrap();
     vm.x[0] = ctx;
     vm.x[1] = sbuf;
@@ -308,7 +311,7 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     vm.x[3] = 0;
     vm.x[4] = p0;
     vm.x[5] = p1;
-    vm.run_until_ret(exp["blot_aot_call_export"], 10_000_000)
+    vm.run_until_ret(exp["wtime_aot_call_export"], 10_000_000)
         .unwrap();
     assert_eq!(vm.x[0], 1, "div_trap(0) must return rc=1");
     assert_ne!(vm.read_bytes(p1, 1).unwrap()[0], 0);
@@ -320,12 +323,12 @@ fn aarch64_blot_abi8_full_18_exports_callbacks_reentry_globals_and_mem_grow() {
     vm.x[3] = 0;
     vm.x[4] = p0;
     vm.x[5] = p1;
-    vm.run_until_ret(exp["blot_aot_call_export"], 10_000)
+    vm.run_until_ret(exp["wtime_aot_call_export"], 10_000)
         .unwrap();
     assert_eq!(vm.x[0], 3, "missing export must return rc=3");
 
     vm.x[0] = ctx;
-    vm.run_until_ret(exp["blot_aot_drop"], 10_000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_drop"], 10_000).unwrap();
 }
 
 #[test]
@@ -451,18 +454,18 @@ fn aarch64_cdylib_guard_pages_oob_grow_zero_mem_dead_load_and_chaining() {
     let res_ptr = scratch + 16;
     let name_buf = scratch + 64;
 
-    // blot_aot_new(0, 0, 0, trap_ptr)
+    // wtime_aot_new(0, 0, 0, trap_ptr)
     vm.x[0] = 0;
     vm.x[1] = 0;
     vm.x[2] = 0;
     vm.x[3] = trap_ptr;
-    vm.run_until_ret(exp["blot_aot_new"], 200_000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_new"], 200_000).unwrap();
     let ctx = vm.x[0];
-    assert_ne!(ctx, 0, "aarch64 guard-pages blot_aot_new must succeed");
+    assert_ne!(ctx, 0, "aarch64 guard-pages wtime_aot_new must succeed");
     assert_ne!(
         vm.sigsegv_handler,
         Some(mock_host_handler),
-        "blot_aot_new must install its SIGSEGV handler"
+        "wtime_aot_new must install its SIGSEGV handler"
     );
     // Verify GuardState saved `mock_host_handler` at `guard_state_vaddr + 8` and state == 2!
     let gs_seg = vm
@@ -489,7 +492,7 @@ fn aarch64_cdylib_guard_pages_oob_grow_zero_mem_dead_load_and_chaining() {
         vm.x[3] = arg;
         vm.x[4] = res_ptr;
         vm.x[5] = trap_ptr;
-        vm.run_until_ret(exp["blot_aot_call_export"], 500_000)
+        vm.run_until_ret(exp["wtime_aot_call_export"], 500_000)
             .unwrap();
         let rc = vm.x[0] as u32;
         let res = vm.read_u64(res_ptr).unwrap();
@@ -531,7 +534,7 @@ fn aarch64_cdylib_guard_pages_oob_grow_zero_mem_dead_load_and_chaining() {
     vm.x[2] = 2;
     vm.x[3] = res_ptr;
     vm.x[4] = trap_ptr;
-    vm.run_until_ret(exp["blot_aot_get_global"], 100_000)
+    vm.run_until_ret(exp["wtime_aot_get_global"], 100_000)
         .unwrap();
     assert_eq!(vm.x[0] as u32, 0);
     assert_eq!(vm.read_u64(res_ptr).unwrap(), 999);
@@ -542,9 +545,9 @@ fn aarch64_cdylib_guard_pages_oob_grow_zero_mem_dead_load_and_chaining() {
     assert_eq!(call(&mut vm, "load32", 65536), (0, 0x1234_5678, 0));
     assert_eq!(call(&mut vm, "load32", 131072).2, 2);
 
-    // blot_aot_drop
+    // wtime_aot_drop
     vm.x[0] = ctx;
-    vm.run_until_ret(exp["blot_aot_drop"], 200_000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_drop"], 200_000).unwrap();
 
     // 2. `(memory 0 0)` with `--guard-pages` on AArch64!
     let wasm_zero = wasm_module(&[
@@ -574,7 +577,7 @@ fn aarch64_cdylib_guard_pages_oob_grow_zero_mem_dead_load_and_chaining() {
     vmz.x[1] = 0;
     vmz.x[2] = 0;
     vmz.x[3] = sz;
-    vmz.run_until_ret(expz["blot_aot_new"], 200_000).unwrap();
+    vmz.run_until_ret(expz["wtime_aot_new"], 200_000).unwrap();
     let ctxz = vmz.x[0];
     assert_ne!(ctxz, 0);
     vmz.write_bytes(sz + 64, b"z_load").unwrap();
@@ -584,7 +587,7 @@ fn aarch64_cdylib_guard_pages_oob_grow_zero_mem_dead_load_and_chaining() {
     vmz.x[3] = 0;
     vmz.x[4] = sz + 16;
     vmz.x[5] = sz;
-    vmz.run_until_ret(expz["blot_aot_call_export"], 200_000)
+    vmz.run_until_ret(expz["wtime_aot_call_export"], 200_000)
         .unwrap();
     assert_eq!(vmz.x[0] as u32, 1);
     assert_eq!(vmz.read_bytes(sz, 1).unwrap()[0], 2);
@@ -617,7 +620,7 @@ fn aarch64_pure_worker_export_disasm_and_symbols() {
         let img = compile_wasm_to_aarch64_for_test(
             &wasm,
             &A64CompileOptions {
-                target: X64Target::BlotCdylib,
+                target: X64Target::Cdylib,
                 optimize: true,
                 guard_pages,
                 ..Default::default()
@@ -627,8 +630,8 @@ fn aarch64_pure_worker_export_disasm_and_symbols() {
         assert!(
             img.export_vaddrs
                 .iter()
-                .any(|(name, _)| name == "blot_aot_call_pure_worker"),
-            "missing blot_aot_call_pure_worker export (guard_pages={guard_pages})"
+                .any(|(name, _)| name == "wtime_aot_call_pure_worker"),
+            "missing wtime_aot_call_pure_worker export (guard_pages={guard_pages})"
         );
         verify_disasm_aarch64(
             if guard_pages {

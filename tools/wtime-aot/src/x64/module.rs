@@ -22,8 +22,8 @@ pub type Res<T> = Result<T, String>;
 /// Output artifact target for `--backend x64`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum X64Target {
-    /// Blot ABI 8 shared library (`ET_DYN`, `library.so`).
-    BlotCdylib,
+    /// wtime-aot cdylib ABI 8 shared library (`ET_DYN`, `library.so`).
+    Cdylib,
     /// Self-contained static Linux x86-64 executable (`ET_EXEC`).
     StandaloneExec,
     /// Multi-module Store-hosted shared library (`ET_DYN`) with arbitrary imports/exports,
@@ -508,9 +508,9 @@ pub struct ExtraMemMeta {
     pub memory64: bool,
     pub shared: bool,
     /// `true` iff exported as `"squid:host_ro"` / `"squid:host_ro_*"` (statically verified
-    /// read-only extra memory bound zero-copy by the host via `blot_aot_bind_ro_memory`).
+    /// read-only extra memory bound zero-copy by the host via `wtime_aot_bind_ro_memory`).
     pub host_ro: bool,
-    /// An exclusively writable Blot binding, disjoint from all other memories.
+    /// An exclusively writable host binding, disjoint from all other memories.
     pub host_rw: bool,
 }
 
@@ -526,7 +526,7 @@ impl ExtraMemMeta {
 }
 
 /// Returns `true` iff `name` marks an extra linear memory (`mem_index >= 1`) as a
-/// host-bound read-only view memory (`blot_aot_bind_ro_memory` / `blot_aot_unbind_ro_memory`).
+/// host-bound read-only view memory (`wtime_aot_bind_ro_memory` / `wtime_aot_unbind_ro_memory`).
 #[inline]
 pub fn is_host_ro_export_name(name: &str) -> bool {
     name == "squid:host_ro" || name.starts_with("squid:host_ro_")
@@ -663,7 +663,7 @@ pub struct X64Module {
     pub tags: Vec<u32>,
     /// `true` iff the module declares any exception tags or uses `try_table`/`throw`/`throw_ref`/`exnref`.
     pub uses_exceptions: bool,
-    /// Compilation target (`BlotCdylib` vs `StandaloneExec`).
+    /// Compilation target (`Cdylib` vs `StandaloneExec`).
     pub target: X64Target,
     /// Exported `_start` function for `StandaloneExec`: `Some((func_idx, returns_i32))`.
     pub standalone_start: Option<(u32, bool)>,
@@ -698,7 +698,7 @@ pub struct X64Module {
     pub runtime_global_inits: Vec<(usize, GcConstExpr)>,
     /// Runtime-evaluated GC explicit table initializers `(table_index, expr)` in declaration order.
     pub runtime_table_inits: Vec<(u32, GcConstExpr)>,
-    /// Multi-module StoreCdylib imported metadata (empty/zero for `BlotCdylib` and `StandaloneExec`).
+    /// Multi-module StoreCdylib imported metadata (empty/zero for `Cdylib` and `StandaloneExec`).
     pub imported_globals: Vec<(String, String, ValType, bool)>,
     pub imported_mems: Vec<ImportedMemMeta>,
     pub imported_tables: Vec<(String, String, wtime_types::TableType)>,
@@ -1412,7 +1412,7 @@ fn check_supported_opcode(
     }
 }
 
-fn check_blot_import_sig(mod_name: &str, name: &str, ty: &FuncType) -> Res<()> {
+fn check_cdylib_import_sig(mod_name: &str, name: &str, ty: &FuncType) -> Res<()> {
     let ok_params = matches!(
         ty.params.as_slice(),
         [] | [ValType::Ref(_)]
@@ -1432,7 +1432,7 @@ fn check_blot_import_sig(mod_name: &str, name: &str, ty: &FuncType) -> Res<()> {
     );
     if !ok_params || !ok_results {
         return Err(format!(
-            "x64: Blot import {mod_name:?}::{name:?} has unsupported signature {ty:?}"
+            "x64: cdylib import {mod_name:?}::{name:?} has unsupported signature {ty:?}"
         ));
     }
     Ok(())
@@ -1763,10 +1763,10 @@ fn ref_family_from_heap(ht: HeapType, type_kinds: &[u8]) -> Res<GcRefFamily> {
     })
 }
 
-/// Enforces the admission contract and builds lean `X64Module` metadata (Blot cdylib target).
+/// Enforces the admission contract and builds lean `X64Module` metadata (cdylib target).
 #[allow(dead_code)]
 pub fn admit_x64_module(decoded: &DecodedModule) -> Res<X64Module> {
-    admit_x64_module_for_target(decoded, X64Target::BlotCdylib, None)
+    admit_x64_module_for_target(decoded, X64Target::Cdylib, None)
 }
 
 /// Enforces the admission contract for `target` while cooperatively polling `budget`'s deadline.
@@ -2324,7 +2324,7 @@ pub fn admit_x64_module_for_target_with_summaries(
             ));
         }
         match target {
-            X64Target::BlotCdylib => check_blot_import_sig(&imp.module, &imp.name, fty)?,
+            X64Target::Cdylib => check_cdylib_import_sig(&imp.module, &imp.name, fty)?,
             X64Target::StandaloneExec => {
                 check_standalone_import_sig(&imp.module, &imp.name, fty, memory64)?;
             }
@@ -2620,8 +2620,8 @@ pub fn admit_x64_module_for_target_with_summaries(
                     ));
                 }
                 let rw = is_host_rw_export_name(&exp.name);
-                if rw && target != X64Target::BlotCdylib {
-                    return Err("squid:host_rw requires a Blot cdylib".into());
+                if rw && target != X64Target::Cdylib {
+                    return Err("squid:host_rw requires a cdylib".into());
                 }
                 if rw || (!is_store && is_host_ro_export_name(&exp.name)) {
                     let mi = exp.index as usize;

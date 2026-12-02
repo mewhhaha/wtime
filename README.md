@@ -83,7 +83,7 @@ For Rust embedding, see **[docs/embedding.md](docs/embedding.md)** and **[exampl
 cargo build --locked --release --manifest-path tools/wtime-aot/Cargo.toml
 
 # Pure-Rust x86-64 shared library (no LLVM/Clang)
-tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot --blot-cdylib --backend x64
+tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot --cdylib --backend x64
 
 # Standalone sandboxed binary via safe-Rust codegen
 tools/wtime-aot/target/release/wtime-aot build module.wasm --cache /tmp/aot

@@ -1,4 +1,4 @@
-//! AArch64 Blot ABI 8 runtime helpers, C-ABI export stubs, and Linux AArch64 static `_start`.
+//! AArch64 wtime-aot cdylib ABI 8 runtime helpers, C-ABI export stubs, and Linux AArch64 static `_start`.
 //!
 //! Uses direct Linux AArch64 syscalls (`svc #0` with syscall number in `X8`, args in `X0..X5`,
 //! return in `X0`):
@@ -1380,8 +1380,8 @@ pub fn emit_a64_helper_host_call(module: &X64Module, layout: &CtxLayout) -> Resu
     Ok(a)
 }
 
-/// Emits internal AArch64 Wasm ABI trampoline for Blot cdylib import `k`.
-pub fn emit_a64_blot_import_trampoline(
+/// Emits internal AArch64 Wasm ABI trampoline for cdylib import `k`.
+pub fn emit_a64_cdylib_import_trampoline(
     module: &X64Module,
     layout: &CtxLayout,
     k: usize,
@@ -1472,8 +1472,8 @@ pub fn emit_a64_blot_import_trampoline(
 }
 
 /// Shared leaf helper `HELPER_READ_GLOBAL(X0 = ctx, X1 = np, X2 = nl, X3 = val_out, X4 = kind_out) -> W0`.
-/// Clobbers ONLY caller-saved registers `X5..X14` so both `blot_aot_get_global` and
-/// `blot_aot_active_get_global` can tail-jump directly into it.
+/// Clobbers ONLY caller-saved registers `X5..X14` so both `wtime_aot_get_global` and
+/// `wtime_aot_active_get_global` can tail-jump directly into it.
 pub fn emit_a64_helper_read_global(tables: &RuntimeTables) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     if tables.get_global_count == 0 {
@@ -1566,7 +1566,7 @@ pub fn emit_a64_helper_read_global(tables: &RuntimeTables) -> Result<A64Asm, Str
     Ok(a)
 }
 
-/// Emits top-level `blot_aot_call_allocate`, `blot_aot_call_reset`, or `blot_aot_call_finish_invocation`.
+/// Emits top-level `wtime_aot_call_allocate`, `wtime_aot_call_reset`, or `wtime_aot_call_finish_invocation`.
 fn emit_a64_export_call_fixed(
     module: &X64Module,
     layout: &CtxLayout,
@@ -1788,7 +1788,7 @@ fn emit_a64_export_call_fixed(
     Ok(a)
 }
 
-/// Emits callback-reentrant `blot_aot_active_allocate` or `blot_aot_active_reset`.
+/// Emits callback-reentrant `wtime_aot_active_allocate` or `wtime_aot_active_reset`.
 fn emit_a64_export_active_fixed(
     module: &X64Module,
     layout: &CtxLayout,
@@ -2211,7 +2211,7 @@ fn emit_host_binding(
     Ok(a)
 }
 
-/// Emits Blot ABI 8 exported C functions on AArch64 (`EXPORT_NAMES` parity with x64/C/Rust).
+/// Emits wtime-aot cdylib ABI 8 exported C functions on AArch64 (`EXPORT_NAMES` parity with x64/C/Rust).
 pub fn emit_a64_exports(
     module: &X64Module,
     layout: &CtxLayout,
@@ -2219,15 +2219,15 @@ pub fn emit_a64_exports(
 ) -> Result<Vec<(&'static str, A64Asm)>, String> {
     let mut out = Vec::with_capacity(EXPORT_NAMES.len());
 
-    // 1. blot_aot_abi_version() -> 1 (Library Protocol v1 / Blot Guest ABI 8)
+    // 1. wtime_aot_abi_version() -> 1 (Library Protocol v1 / wtime-aot Guest ABI 8)
     {
         let mut a = A64Asm::new();
         a.mov_imm32(Reg::X0, 1);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_abi_version", a));
+        out.push(("wtime_aot_abi_version", a));
     }
-    // 2. blot_aot_trap_message(code: u8, out_ptr: *mut *const u8, out_len: *mut usize) -> i32
+    // 2. wtime_aot_trap_message(code: u8, out_ptr: *mut *const u8, out_len: *mut usize) -> i32
     {
         let mut a = A64Asm::new();
         let bad = a.new_label();
@@ -2260,17 +2260,17 @@ pub fn emit_a64_exports(
         a.mov_imm32(Reg::X0, 1);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_trap_message", a));
+        out.push(("wtime_aot_trap_message", a));
     }
-    // 3. blot_aot_import_count() -> u32
+    // 3. wtime_aot_import_count() -> u32
     {
         let mut a = A64Asm::new();
         a.mov_imm32(Reg::X0, tables.imp_count);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_import_count", a));
+        out.push(("wtime_aot_import_count", a));
     }
-    // 4. blot_aot_import_name(idx, mod_ptr, mod_len, name_ptr, name_len) -> i32
+    // 4. wtime_aot_import_name(idx, mod_ptr, mod_len, name_ptr, name_len) -> i32
     {
         let mut a = A64Asm::new();
         if tables.imp_count == 0 {
@@ -2319,9 +2319,9 @@ pub fn emit_a64_exports(
             a.ret();
         }
         a.finish()?;
-        out.push(("blot_aot_import_name", a));
+        out.push(("wtime_aot_import_name", a));
     }
-    // 5. blot_aot_new(host_ctx, host_fn, mem_limit_pages, out_trap) -> *mut Ctx
+    // 5. wtime_aot_new(host_ctx, host_fn, mem_limit_pages, out_trap) -> *mut Ctx
     {
         let mut a = A64Asm::new();
         let fail_mem_limit = a.new_label();
@@ -2952,7 +2952,7 @@ pub fn emit_a64_exports(
         a.b(fail_no_ctx);
 
         // Post-Ctx failure paths: save mapped trap byte in callee-saved `X25`, then unmap every
-        // allocated mapping (mirroring `blot_aot_drop`) before returning NULL.
+        // allocated mapping (mirroring `wtime_aot_drop`) before returning NULL.
         a.bind(fail_alloc_cleanup);
         a.mov_imm32(SGP1, u32::from(TRAP_ALLOC_FAILED));
         a.bind(fail_trap_cleanup);
@@ -3101,9 +3101,9 @@ pub fn emit_a64_exports(
             a.ret();
         }
         a.finish()?;
-        out.push(("blot_aot_new", a));
+        out.push(("wtime_aot_new", a));
     }
-    // 6. blot_aot_drop(ctx)
+    // 6. wtime_aot_drop(ctx)
     {
         let mut a = A64Asm::new();
         let ret_now = a.new_label();
@@ -3122,9 +3122,9 @@ pub fn emit_a64_exports(
         a.bind(ret_now);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_drop", a));
+        out.push(("wtime_aot_drop", a));
     }
-    // 7. blot_aot_mem_data(ctx, out_ptr, out_len)
+    // 7. wtime_aot_mem_data(ctx, out_ptr, out_len)
     {
         let mut a = A64Asm::new();
         let zero = a.new_label();
@@ -3167,9 +3167,9 @@ pub fn emit_a64_exports(
         a.bind(done);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_mem_data", a));
+        out.push(("wtime_aot_mem_data", a));
     }
-    // 8. blot_aot_call_export(ctx, name_ptr, name_len, arg0, out_res, out_trap) -> i32
+    // 8. wtime_aot_call_export(ctx, name_ptr, name_len, arg0, out_res, out_trap) -> i32
     {
         let mut a = A64Asm::new();
         let not_found = a.new_label();
@@ -3433,24 +3433,24 @@ pub fn emit_a64_exports(
         a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, frame_sz);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_call_export", a));
+        out.push(("wtime_aot_call_export", a));
     }
 
-    // 9-11. blot_aot_call_allocate, blot_aot_call_reset, blot_aot_call_finish_invocation
+    // 9-11. wtime_aot_call_allocate, wtime_aot_call_reset, wtime_aot_call_finish_invocation
     out.push((
-        "blot_aot_call_allocate",
-        emit_a64_export_call_fixed(module, layout, "blot:allocate", true)?,
+        "wtime_aot_call_allocate",
+        emit_a64_export_call_fixed(module, layout, "wtime:allocate", true)?,
     ));
     out.push((
-        "blot_aot_call_reset",
-        emit_a64_export_call_fixed(module, layout, "blot:reset", true)?,
+        "wtime_aot_call_reset",
+        emit_a64_export_call_fixed(module, layout, "wtime:reset", true)?,
     ));
     out.push((
-        "blot_aot_call_finish_invocation",
-        emit_a64_export_call_fixed(module, layout, "blot:finish_invocation", false)?,
+        "wtime_aot_call_finish_invocation",
+        emit_a64_export_call_fixed(module, layout, "wtime:finish_invocation", false)?,
     ));
 
-    // 12. blot_aot_mem_grow(ctx, delta_pages: u64) -> i64
+    // 12. wtime_aot_mem_grow(ctx, delta_pages: u64) -> i64
     {
         let mut a = A64Asm::new();
         let fail = a.new_label();
@@ -3491,10 +3491,10 @@ pub fn emit_a64_exports(
         a.mov_imm64(Reg::X0, u64::MAX);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_mem_grow", a));
+        out.push(("wtime_aot_mem_grow", a));
     }
 
-    // 13. blot_aot_get_global(ctx, name_ptr, name_len, val_out, kind_out) -> i32
+    // 13. wtime_aot_get_global(ctx, name_ptr, name_len, val_out, kind_out) -> i32
     {
         let mut a = A64Asm::new();
         let fail = a.new_label();
@@ -3506,10 +3506,10 @@ pub fn emit_a64_exports(
         a.mov_imm32(Reg::X0, 1);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_get_global", a));
+        out.push(("wtime_aot_get_global", a));
     }
 
-    // 14. blot_aot_set_global(ctx, name_ptr, name_len, val) -> i32
+    // 14. wtime_aot_set_global(ctx, name_ptr, name_len, val) -> i32
     {
         let mut a = A64Asm::new();
         if tables.set_global_count == 0 {
@@ -3578,10 +3578,10 @@ pub fn emit_a64_exports(
             a.ret();
         }
         a.finish()?;
-        out.push(("blot_aot_set_global", a));
+        out.push(("wtime_aot_set_global", a));
     }
 
-    // 15. blot_aot_active_mem_data(ac, ptr_out, len_out)
+    // 15. wtime_aot_active_mem_data(ac, ptr_out, len_out)
     {
         let mut a = A64Asm::new();
         let zero = a.new_label();
@@ -3616,20 +3616,20 @@ pub fn emit_a64_exports(
         a.bind(done);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_active_mem_data", a));
+        out.push(("wtime_aot_active_mem_data", a));
     }
 
-    // 16-17. blot_aot_active_allocate, blot_aot_active_reset
+    // 16-17. wtime_aot_active_allocate, wtime_aot_active_reset
     out.push((
-        "blot_aot_active_allocate",
-        emit_a64_export_active_fixed(module, layout, "blot:allocate")?,
+        "wtime_aot_active_allocate",
+        emit_a64_export_active_fixed(module, layout, "wtime:allocate")?,
     ));
     out.push((
-        "blot_aot_active_reset",
-        emit_a64_export_active_fixed(module, layout, "blot:reset")?,
+        "wtime_aot_active_reset",
+        emit_a64_export_active_fixed(module, layout, "wtime:reset")?,
     ));
 
-    // 18. blot_aot_active_get_global(ac, name_ptr, name_len, val_out, kind_out) -> i32
+    // 18. wtime_aot_active_get_global(ac, name_ptr, name_len, val_out, kind_out) -> i32
     {
         let mut a = A64Asm::new();
         let fail = a.new_label();
@@ -3641,19 +3641,19 @@ pub fn emit_a64_exports(
         a.mov_imm32(Reg::X0, 1);
         a.ret();
         a.finish()?;
-        out.push(("blot_aot_active_get_global", a));
+        out.push(("wtime_aot_active_get_global", a));
     }
 
     for (name, rw, bind) in [
-        ("blot_aot_bind_ro_memory", false, true),
-        ("blot_aot_unbind_ro_memory", false, false),
-        ("blot_aot_bind_rw_memory", true, true),
-        ("blot_aot_unbind_rw_memory", true, false),
+        ("wtime_aot_bind_ro_memory", false, true),
+        ("wtime_aot_unbind_ro_memory", false, false),
+        ("wtime_aot_bind_rw_memory", true, true),
+        ("wtime_aot_unbind_rw_memory", true, false),
     ] {
         out.push((name, emit_host_binding(module, layout, rw, bind)?));
     }
 
-    // 21. blot_aot_call_pure_worker(ac, table_slot: u32, args4: *const u64, res_out: *mut u64, trap_out: *mut u8) -> i32
+    // 21. wtime_aot_call_pure_worker(ac, table_slot: u32, args4: *const u64, res_out: *mut u64, trap_out: *mut u8) -> i32
     {
         let (tlen, workers) = collect_pure_worker_targets(module);
         let ctx_sz = (layout.total_bytes + 15) & !15;
@@ -3901,7 +3901,7 @@ pub fn emit_a64_exports(
             a.ret();
         }
         a.finish()?;
-        out.push(("blot_aot_call_pure_worker", a));
+        out.push(("wtime_aot_call_pure_worker", a));
     }
 
     // Reorder strictly to match `EXPORT_NAMES` order expected by `A64ElfSoLayout::plan`.
@@ -3910,7 +3910,7 @@ pub fn emit_a64_exports(
         let pos = out
             .iter()
             .position(|(n, _)| *n == name)
-            .ok_or_else(|| format!("aarch64: missing Blot export {name}"))?;
+            .ok_or_else(|| format!("aarch64: missing cdylib export {name}"))?;
         ordered.push(out.swap_remove(pos));
     }
     Ok(ordered)

@@ -69,7 +69,7 @@ int main(int argc, char **argv) {
     CHECK(dl);
 #define LOAD(f, suffix)                                                                            \
     do {                                                                                           \
-        f = dlsym(dl, "blot_aot_" suffix);                                                         \
+        f = dlsym(dl, "wtime_aot_" suffix);                                                         \
         CHECK(f);                                                                                  \
     } while (0)
     LOAD(create, "new");

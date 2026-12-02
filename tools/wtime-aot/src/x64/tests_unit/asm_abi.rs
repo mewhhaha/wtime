@@ -362,7 +362,7 @@ fn ctx_layout_enforces_16_mib_cap() {
         raw_type_groups: Vec::new(),
         start: None,
         squid_cold_funcs: Vec::new(),
-        target: crate::x64::module::X64Target::BlotCdylib,
+        target: crate::x64::module::X64Target::Cdylib,
         standalone_start: None,
         standalone_goose_reserve: None,
     };

@@ -176,12 +176,12 @@ int main(int argc, char **argv) {
     void *dl = dlopen(argv[1], RTLD_NOW);
     if (!dl) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 3; }
     if (store_mode) return run_store(dl);
-    fn_new b_new = (fn_new)dlsym(dl, "blot_aot_new");
-    fn_drop b_drop = (fn_drop)dlsym(dl, "blot_aot_drop");
-    fn_call_export b_call = (fn_call_export)dlsym(dl, "blot_aot_call_export");
-    fn_mem_data b_mem = (fn_mem_data)dlsym(dl, "blot_aot_mem_data");
-    fn_get_global b_getg = (fn_get_global)dlsym(dl, "blot_aot_get_global");
-    fn_set_global b_setg = (fn_set_global)dlsym(dl, "blot_aot_set_global");
+    fn_new b_new = (fn_new)dlsym(dl, "wtime_aot_new");
+    fn_drop b_drop = (fn_drop)dlsym(dl, "wtime_aot_drop");
+    fn_call_export b_call = (fn_call_export)dlsym(dl, "wtime_aot_call_export");
+    fn_mem_data b_mem = (fn_mem_data)dlsym(dl, "wtime_aot_mem_data");
+    fn_get_global b_getg = (fn_get_global)dlsym(dl, "wtime_aot_get_global");
+    fn_set_global b_setg = (fn_set_global)dlsym(dl, "wtime_aot_set_global");
     if (!b_new || !b_drop || !b_call || !b_mem || !b_getg || !b_setg) {
         fprintf(stderr, "missing export symbol\n");
         return 4;
@@ -204,8 +204,8 @@ int main(int argc, char **argv) {
         char cmd[32];
         if (sscanf(line, "%31s", cmd) != 1) continue;
         if (strcmp(cmd, "views") == 0) {
-            fn_bind_ro bind_ro = (fn_bind_ro)dlsym(dl, "blot_aot_bind_ro_memory");
-            fn_bind_rw bind_rw = (fn_bind_rw)dlsym(dl, "blot_aot_bind_rw_memory");
+            fn_bind_ro bind_ro = (fn_bind_ro)dlsym(dl, "wtime_aot_bind_ro_memory");
+            fn_bind_rw bind_rw = (fn_bind_rw)dlsym(dl, "wtime_aot_bind_rw_memory");
             for (size_t i = 0; i < sizeof(ro); i++) ro[i] = (uint8_t)(i * 13 + 19);
             if (!bind_ro || !bind_rw ||
                 bind_ro(h, 1, ro, sizeof(ro)) || bind_rw(h, 2, rw, sizeof(rw))) return 7;
@@ -470,8 +470,8 @@ fn run_wtime_oracle_with_views(
 
     let mut mem_slices = Vec::new();
     if !check_mem.is_empty() {
-        let External::Memory(m) = inst.export(&store, "blot:memory").unwrap() else {
-            panic!("missing blot:memory export");
+        let External::Memory(m) = inst.export(&store, "wtime:memory").unwrap() else {
+            panic!("missing wtime:memory export");
         };
         for &(off, len) in check_mem {
             let bytes = store.read_memory(m, off, len).unwrap();
@@ -486,7 +486,7 @@ fn run_wtime_oracle_with_views(
     }
 }
 
-pub(super) fn run_blot_so(
+pub(super) fn run_cdylib_so(
     driver: &Path,
     so_path: &Path,
     calls: &[OracleCall],
@@ -494,7 +494,7 @@ pub(super) fn run_blot_so(
     check_mem: &[(u64, usize)],
     host_round_down: bool,
 ) -> RunTrace {
-    run_blot_so_with_views(
+    run_cdylib_so_with_views(
         driver,
         so_path,
         calls,
@@ -505,7 +505,7 @@ pub(super) fn run_blot_so(
     )
 }
 
-fn run_blot_so_with_views(
+fn run_cdylib_so_with_views(
     driver: &Path,
     so_path: &Path,
     calls: &[OracleCall],
@@ -557,7 +557,7 @@ fn run_blot_so_with_views(
     assert_eq!(
         lines.next(),
         Some("NEW_OK"),
-        "blot_aot_new failed: {stdout}"
+        "wtime_aot_new failed: {stdout}"
     );
 
     let mut outcomes = Vec::with_capacity(calls.len());
@@ -723,7 +723,7 @@ pub(super) fn assert_oracle_matrix_with_options(
             sizes[usize::from(v3)][usize::from(optimize_for_size)] =
                 super::tests_unit::x64_elf_text(&so_bytes).len();
         }
-        let actual = run_blot_so_with_views(
+        let actual = run_cdylib_so_with_views(
             driver,
             &so_path,
             calls,

@@ -417,7 +417,7 @@ def build_all(data: dict, out_dir: Path) -> int:
     large_mib = f"{large_meta['wasm_bytes'] / (1024 * 1024):.2f} MiB" if large_meta else None
     large_fns = large_meta["functions"] if large_meta else None
 
-    # Optional: real Blot game runtime chart when present
+    # Optional: real AOT game runtime chart when present
     if "runtime_gdev" in data:
         gd = data["runtime_gdev"]
         gdev_mib = f"{gd['wasm_bytes'] / (1024 * 1024):.2f} MiB"
@@ -435,7 +435,7 @@ def build_all(data: dict, out_dir: Path) -> int:
 
         (out_dir / "runtime-gdev.svg").write_text(
             render_bar_chart(
-                title=f"Blot game runtime: gdev ({gdev_mib}, {gd['functions']:,} functions)",
+                title=f"AOT game runtime: gdev ({gdev_mib}, {gd['functions']:,} functions)",
                 subtitle=f"median ms per frame / snapshot over {gd['rounds']}×{gd['frames']} frames (CPU 0, lower is better; {cpu_short})",
                 series=[
                     ("x64", "wtime-aot x64"),

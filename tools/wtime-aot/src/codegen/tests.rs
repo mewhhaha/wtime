@@ -398,15 +398,15 @@ fn generate_emits_cap64_chunked_regions_and_global_analyses() {
     let _ = ValType::I32;
 }
 
-/// Minimal valid Blot-style 32-bit Wasm module exercising:
+/// Minimal valid wtime-aot cdylib-style 32-bit Wasm module exercising:
 /// - static funcref table (6 targets for `call_indirect` -> O(1) static table)
 /// - mutable externref table (`table.get` / `table.set` / `ref.null` / `ref.is_null`)
 /// - multi-value `(i32, i32)` return (`RetAbi::Pair32` -> `(u64, Option<Trap>)`)
 /// - `br_table`
 /// - global caching ROI + dirty-tracking spill elimination
-/// - `Target::BlotCdylib` C-ABI generation
+/// - `Target::Cdylib` C-ABI generation
 #[test]
-fn generate_blot_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
+fn generate_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
     fn section(id: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![id];
         leb_u32(&mut out, payload.len() as u32);
@@ -430,8 +430,8 @@ fn generate_blot_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
     // Type section:
     // t0: (externref) -> ()          [main]
     // t1: (i32) -> (i32, i32)        [pair32 indirect targets]
-    // t2: (i32) -> (i32)             [blot:allocate]
-    // t3: (externref, i32) -> (i32)  [blot:host/1 import]
+    // t2: (i32) -> (i32)             [wtime:allocate]
+    // t3: (externref, i32) -> (i32)  [wtime:host/1 import]
     wasm.extend(section(
         1,
         &[
@@ -441,10 +441,10 @@ fn generate_blot_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
             0x60, 2, 0x6f, 0x7f, 1, 0x7f, // t3
         ],
     ));
-    // Import section: 1 import "blot:host/1"."call_array_f32_array_f32" : t3
+    // Import section: 1 import "wtime:host/1"."call_array_f32_array_f32" : t3
     let mut imp = vec![1];
-    imp.push(11);
-    imp.extend_from_slice(b"blot:host/1");
+    imp.push(b"wtime:host/1".len() as u8);
+    imp.extend_from_slice(b"wtime:host/1");
     imp.push(24);
     imp.extend_from_slice(b"call_array_f32_array_f32");
     imp.extend_from_slice(&[0x00, 3]);
@@ -460,16 +460,16 @@ fn generate_blot_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
         6,
         &[2, 0x7f, 1, 0x41, 0, 0x0b, 0x7f, 1, 0x41, 0, 0x0b],
     ));
-    // Export section: "main" -> f1, "blot:allocate" -> f7, "blot:memory" -> mem 0
+    // Export section: "main" -> f1, "wtime:allocate" -> f7, "wtime:memory" -> mem 0
     let mut exp = vec![3];
     exp.push(4);
     exp.extend_from_slice(b"main");
     exp.extend_from_slice(&[0x00, 1]);
-    exp.push(13);
-    exp.extend_from_slice(b"blot:allocate");
+    exp.push(b"wtime:allocate".len() as u8);
+    exp.extend_from_slice(b"wtime:allocate");
     exp.extend_from_slice(&[0x00, 7]);
-    exp.push(11);
-    exp.extend_from_slice(b"blot:memory");
+    exp.push(b"wtime:memory".len() as u8);
+    exp.extend_from_slice(b"wtime:memory");
     exp.extend_from_slice(&[0x02, 0]);
     wasm.extend(section(7, &exp));
     // Element section: table 0 at offset 1 -> [f2, f3, f4, f5, f6] (5 targets => static table!)
@@ -500,7 +500,7 @@ fn generate_blot_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
             0x0b,
         ]
     };
-    // f7 (blot:allocate): return p0
+    // f7 (wtime:allocate): return p0
     let f7: Vec<u8> = vec![0, 0x20, 0, 0x0b];
     let bodies = [
         f1,
@@ -519,16 +519,16 @@ fn generate_blot_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
     wasm.extend(section(10, &code));
 
     let rt = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rt");
-    let root = std::env::temp_dir().join(format!("wtime-aot-blot-test-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("wtime-aot-cdylib-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     generate_target(
         &wasm,
         &root,
-        "test-blot",
+        "test-cdylib",
         &rt,
         "test.wasm",
         false,
-        Target::BlotCdylib,
+        Target::Cdylib,
     )
     .unwrap();
 
@@ -537,7 +537,7 @@ fn generate_blot_cdylib_emits_ci_table_scalarpair_and_dirty_tracking() {
     let fns_src = std::fs::read_to_string(root.join("p0/src/f0.rs")).unwrap();
     // O(1) static fn-pointer table emitted for 5-target call_indirect
     assert!(lib_src.contains("static CI0_TBL: [Option<Ci0Fn>; 5]"));
-    assert!(lib_src.contains("pub extern \"C\" fn blot_aot_call_export"));
+    assert!(lib_src.contains("pub extern \"C\" fn wtime_aot_call_export"));
     // Externref table field emitted in Ctx (heap-allocated Box<[u64]>)
     assert!(core_src.contains("pub t1: Box<[u64]>,"));
     // ScalarPair & Pair32 return ABIs used for void / 2x32-bit pairs, R<i32> for i32
@@ -675,7 +675,7 @@ fn rust_host_views_native() {
             .unwrap_err()
             .contains("more than one memory")
     );
-    generate(Target::BlotCdylib).unwrap();
+    generate(Target::Cdylib).unwrap();
 
     let run = |cmd: &mut Command| {
         let out = cmd.output().unwrap();
@@ -754,7 +754,7 @@ fn rust_host_view_admission() {
                 &root.0,
                 "bad.wasm",
                 false,
-                Target::BlotCdylib,
+                Target::Cdylib,
             )
             .unwrap_err();
             assert!(err.contains(error), "{err}: expected {error}");

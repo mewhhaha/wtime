@@ -1,5 +1,5 @@
 //! Zero-copy RO/RW host memory view bindings and thread-safe pure table-0
-//! parallel worker dispatch (`blot_aot_call_pure_worker`).
+//! parallel worker dispatch (`wtime_aot_call_pure_worker`).
 
 use wtime_types::ValType;
 
@@ -144,7 +144,7 @@ pub(super) fn emit_export_host_binding(
     Ok(a)
 }
 
-/// Collects static immutable `table 0` entries eligible for `blot_aot_call_pure_worker`:
+/// Collects static immutable `table 0` entries eligible for `wtime_aot_call_pure_worker`:
 /// defined (non-imported) functions with signature `(i32×4) -> i32` (`is64 = false`)
 /// or `(i64×4) -> i64` (`is64 = true`). Returns `(table0_len, Vec<(slot, func_idx, is64)>)`.
 pub(crate) fn collect_pure_worker_targets(module: &X64Module) -> (u32, Vec<(u32, u32, bool)>) {
@@ -200,7 +200,7 @@ pub(crate) fn collect_pure_worker_targets(module: &X64Module) -> (u32, Vec<(u32,
     (tlen, out)
 }
 
-/// `int32_t blot_aot_call_pure_worker(const ActiveCall *ac, uint32_t table_slot, const uint64_t *args4, uint64_t *res_out, uint8_t *trap_out)`
+/// `int32_t wtime_aot_call_pure_worker(const ActiveCall *ac, uint32_t table_slot, const uint64_t *args4, uint64_t *res_out, uint8_t *trap_out)`
 ///
 /// Thread-safe pure worker dispatch for scoped multi-core host fan-out during a host callback:
 /// copies `ac->ctx` onto the calling worker thread's own stack (clamping `stack_floor`,

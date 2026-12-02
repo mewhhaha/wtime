@@ -1,6 +1,6 @@
 //! Standalone Linux AArch64 (`ET_EXEC`) runtime:
 //! - Guard-page `8 GiB + 64 KiB` `PROT_NONE` reservation + `rt_sigaction(SIGSEGV)` handler
-//!   (`X64Target::StandaloneExec`, `memory32` ONLY — zero signal handlers in `--blot-cdylib` `.so`!)
+//!   (`X64Target::StandaloneExec`, `memory32` ONLY — zero signal handlers in `--cdylib` `.so`!)
 //! - Full WASI / Goose / `env` standalone direct-syscall import trampolines matching `x64/standalone_rt.rs`
 //! - Pure-AArch64 Ryū 128-bit shortest round-trip `f64`/`f32` formatter (`HELPER_GOOSE_FMT_FLOAT`).
 

@@ -401,7 +401,7 @@ fn memory64_max_min_pages_compiles_without_shift_overflow() {
     ]);
     for (label, wasm) in [("mem0_1shl48", &wasm_a), ("mem1_1shl48", &wasm_b)] {
         for target in [
-            crate::x64::module::X64Target::BlotCdylib,
+            crate::x64::module::X64Target::Cdylib,
             crate::x64::module::X64Target::StandaloneExec,
         ] {
             let x64_opts = X64CompileOptions {

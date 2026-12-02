@@ -43,7 +43,7 @@ use regalloc::{
     A64AllocConfig, A64AllocResult, A64RegAllocScratch, allocate_with_config_and_scratch,
 };
 use runtime::{
-    emit_a64_blot_import_trampoline, emit_a64_exports, emit_a64_helper_host_call,
+    emit_a64_cdylib_import_trampoline, emit_a64_exports, emit_a64_helper_host_call,
     emit_a64_helper_read_global, emit_a64_helpers,
 };
 use standalone_rt::{
@@ -102,7 +102,7 @@ pub struct A64CompileOptions {
     pub jobs: usize,
     pub deadline: Option<Instant>,
     /// Opt-in `8 GiB + 64 KiB` `PROT_NONE` guard pages + chained `SIGSEGV` handler for
-    /// `--blot-cdylib` `memory32` modules (mutually exclusive with `spectre_mitigations`).
+    /// `--cdylib` `memory32` modules (mutually exclusive with `spectre_mitigations`).
     pub guard_pages: bool,
     /// Emit speculation barriers and keep software bounds checks through lowering.
     pub spectre_mitigations: bool,
@@ -123,7 +123,7 @@ pub struct A64CompileOptions {
 impl Default for A64CompileOptions {
     fn default() -> Self {
         Self {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             optimize_for_size: false,
             verify: true,
@@ -210,7 +210,7 @@ fn append_rodata(rodata: &mut Vec<u8>, align: usize, bytes: &[u8]) -> Result<u32
     Ok(off)
 }
 
-/// Compiles a WebAssembly module directly to a Linux AArch64 ELF64 `.so` (`BlotCdylib` or
+/// Compiles a WebAssembly module directly to a Linux AArch64 ELF64 `.so` (`Cdylib` or
 /// `StoreCdylib`) or standalone static executable (`StandaloneExec`).
 pub fn compile_wasm_to_aarch64(
     wasm: &[u8],
@@ -220,7 +220,7 @@ pub fn compile_wasm_to_aarch64(
         .map(|d| d.elf)
 }
 
-/// Compiles a WebAssembly module directly to a Linux AArch64 ELF64 `.so` (`BlotCdylib` or
+/// Compiles a WebAssembly module directly to a Linux AArch64 ELF64 `.so` (`Cdylib` or
 /// `StoreCdylib`), returning the complete `.so` image bytes.
 pub fn compile_wasm_to_aarch64_so(
     wasm: &[u8],
@@ -1543,7 +1543,7 @@ fn compile_wasm_to_aarch64_detailed(
         get_global_count,
         set_global_table_off,
         set_global_count,
-    ) = if opts.target == X64Target::BlotCdylib {
+    ) = if opts.target == X64Target::Cdylib {
         let push_ro_str = |rodata: &mut Vec<u8>, s: &str| -> Result<(u32, u32), X64CompileError> {
             let len = u32::try_from(s.len()).map_err(|_| {
                 X64CompileError::Failed("aarch64: rodata string exceeds u32".into())
@@ -2400,7 +2400,7 @@ fn compile_wasm_to_aarch64_detailed(
         .map(|_| ColdPlacement::default())
         .collect();
 
-    // 3. Emit helpers, import/host/export trampolines, and target entry points (`StoreCdylib`, `BlotCdylib`, `_start`).
+    // 3. Emit helpers, import/host/export trampolines, and target entry points (`StoreCdylib`, `Cdylib`, `_start`).
     let mut store_ro_info = if opts.target == X64Target::StoreCdylib {
         Some(
             x64_store_rt::build_store_rodata(&mut rodata, &module, &layout, n_defs)
@@ -2499,7 +2499,7 @@ fn compile_wasm_to_aarch64_detailed(
         ));
     }
 
-    if opts.target == X64Target::BlotCdylib {
+    if opts.target == X64Target::Cdylib {
         helper_asms.push((
             HELPER_READ_GLOBAL,
             emit_a64_helper_read_global(&tables).map_err(X64CompileError::Failed)?,
@@ -2525,11 +2525,11 @@ fn compile_wasm_to_aarch64_detailed(
                 );
             }
         }
-        X64Target::BlotCdylib => {
+        X64Target::Cdylib => {
             import_asms.reserve(n_imports);
             for k in 0..n_imports {
                 import_asms.push(
-                    emit_a64_blot_import_trampoline(&module, &layout, k)
+                    emit_a64_cdylib_import_trampoline(&module, &layout, k)
                         .map_err(X64CompileError::AdmissionRejected)?,
                 );
             }
@@ -2554,7 +2554,7 @@ fn compile_wasm_to_aarch64_detailed(
     }
 
     let (mut export_asms, standalone_asm) = match opts.target {
-        X64Target::BlotCdylib => (
+        X64Target::Cdylib => (
             emit_a64_exports(&module, &layout, &tables).map_err(X64CompileError::Failed)?,
             None,
         ),
@@ -2672,7 +2672,7 @@ fn compile_wasm_to_aarch64_detailed(
         Exec(A64ElfExecLayout),
     }
     let planned = match opts.target {
-        X64Target::BlotCdylib => PlannedElf::So(
+        X64Target::Cdylib => PlannedElf::So(
             A64ElfSoLayout::plan(&EXPORT_NAMES, rodata.len()).map_err(X64CompileError::Failed)?,
         ),
         X64Target::StoreCdylib => PlannedElf::So(

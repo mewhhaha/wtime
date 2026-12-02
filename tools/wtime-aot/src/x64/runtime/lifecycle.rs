@@ -1,5 +1,5 @@
-//! Blot Guest ABI 8 metadata exports, instance construction (`blot_aot_new`),
-//! teardown/scrubbing (`blot_aot_drop`), and `--pgo-gen` profile flushing.
+//! wtime-aot Guest ABI 8 metadata exports, instance construction (`wtime_aot_new`),
+//! teardown/scrubbing (`wtime_aot_drop`), and `--pgo-gen` profile flushing.
 
 use super::super::asm::{Asm, Cond, Gp, Mem, RelocTarget};
 use super::super::lower::TargetIsa;
@@ -22,7 +22,7 @@ use super::{
     SYS_WRITE, TRAP_MESSAGES, emit_mprotect_syscall, emit_pinned_store, emit_rdsspq,
 };
 
-// ---- The 18 Library Protocol v1 (Blot Guest ABI 8) C ABI Exports ----
+// ---- The 18 Library Protocol v1 (wtime-aot Guest ABI 8) C ABI Exports ----
 
 pub(super) fn emit_export_abi_version() -> Result<Asm, String> {
     let mut a = Asm::with_capacity(16);

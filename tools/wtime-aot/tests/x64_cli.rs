@@ -96,14 +96,14 @@ fn cli_and_cached_build_x64_exit_codes_immutability_and_cache_keys() {
     fs::write(&rej_wasm, &rej_bytes).unwrap();
     fs::write(&bad_wasm, b"corrupt-not-wasm").unwrap();
 
-    // 1. Direct CLI `-o direct.so --blot-cdylib --backend x64` with WTIME_AOT_TIMINGS=1
+    // 1. Direct CLI `-o direct.so --cdylib --backend x64` with WTIME_AOT_TIMINGS=1
     let direct = Command::new(bin)
         .env("WTIME_AOT_TIMINGS", "1")
         .arg(&ok_wasm)
         .args(["-o"])
         .arg(&direct_so)
         .args([
-            "--blot-cdylib",
+            "--cdylib",
             "--backend",
             "x64",
             "--target-cpu",
@@ -145,7 +145,7 @@ fn cli_and_cached_build_x64_exit_codes_immutability_and_cache_keys() {
         .args(["--cache"])
         .arg(&cache)
         .args([
-            "--blot-cdylib",
+            "--cdylib",
             "--backend",
             "x64",
             "--target-cpu",
@@ -198,7 +198,7 @@ fn cli_and_cached_build_x64_exit_codes_immutability_and_cache_keys() {
         .args(["--cache"])
         .arg(&cache)
         .args([
-            "--blot-cdylib",
+            "--cdylib",
             "--backend",
             "x64",
             "--target-cpu",
@@ -221,7 +221,7 @@ fn cli_and_cached_build_x64_exit_codes_immutability_and_cache_keys() {
         .arg(&rej_wasm)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "x64"])
+        .args(["--cdylib", "--backend", "x64"])
         .output()
         .unwrap();
     assert_eq!(
@@ -235,7 +235,7 @@ fn cli_and_cached_build_x64_exit_codes_immutability_and_cache_keys() {
         .arg(&rej_wasm)
         .args(["-o"])
         .arg(root.path("rej.so"))
-        .args(["--blot-cdylib", "--backend", "x64"])
+        .args(["--cdylib", "--backend", "x64"])
         .output()
         .unwrap();
     assert_eq!(
@@ -249,7 +249,7 @@ fn cli_and_cached_build_x64_exit_codes_immutability_and_cache_keys() {
         .arg(&bad_wasm)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "x64"])
+        .args(["--cdylib", "--backend", "x64"])
         .output()
         .unwrap();
     assert_eq!(bad_build.status.code(), Some(1));
@@ -261,7 +261,7 @@ fn cli_and_cached_build_x64_exit_codes_immutability_and_cache_keys() {
         .args(["--cache"])
         .arg(&cache)
         .args([
-            "--blot-cdylib",
+            "--cdylib",
             "--backend",
             "x64",
             "--target-cpu",
@@ -276,7 +276,7 @@ fn cli_and_cached_build_x64_exit_codes_immutability_and_cache_keys() {
         .arg(&ok_wasm)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "x64", "--train", "echo"])
+        .args(["--cdylib", "--backend", "x64", "--train", "echo"])
         .output()
         .unwrap();
     assert_eq!(bad_train.status.code(), Some(1));
@@ -1047,12 +1047,12 @@ fn cli_and_cached_build_aarch64_cdylib_and_standalone_exec() {
     ]);
     fs::write(&ok_wasm, &ok_bytes).unwrap();
 
-    // 1. Direct Blot cdylib (--backend aarch64) -> ELF64 ET_DYN EM_AARCH64 (183)
+    // 1. Direct cdylib (--backend aarch64) -> ELF64 ET_DYN EM_AARCH64 (183)
     let st = Command::new(bin)
         .arg(&ok_wasm)
         .args(["-o"])
         .arg(&direct_so)
-        .args(["--blot-cdylib", "--backend", "aarch64"])
+        .args(["--cdylib", "--backend", "aarch64"])
         .output()
         .unwrap();
     assert!(
@@ -1065,13 +1065,13 @@ fn cli_and_cached_build_aarch64_cdylib_and_standalone_exec() {
     assert_eq!(u16::from_le_bytes([so_bytes[16], so_bytes[17]]), 3); // ET_DYN
     assert_eq!(u16::from_le_bytes([so_bytes[18], so_bytes[19]]), 183); // EM_AARCH64
 
-    // 2. Cached build (--backend aarch64 --blot-cdylib) -> immutable 0o555 + .sha256 + warm hit
+    // 2. Cached build (--backend aarch64 --cdylib) -> immutable 0o555 + .sha256 + warm hit
     let cold = Command::new(bin)
         .arg("build")
         .arg(&ok_wasm)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "aarch64"])
+        .args(["--cdylib", "--backend", "aarch64"])
         .output()
         .unwrap();
     assert!(
@@ -1093,7 +1093,7 @@ fn cli_and_cached_build_aarch64_cdylib_and_standalone_exec() {
         .arg(&ok_wasm)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "aarch64"])
+        .args(["--cdylib", "--backend", "aarch64"])
         .output()
         .unwrap();
     assert!(warm.status.success());
@@ -1728,17 +1728,17 @@ fn cli_guard_pages_validation_and_cache_keys() {
 
     // 1. Invalid combinations MUST exit with code 2 (both direct & `build`):
     for extra in [
-        vec!["--blot-cdylib", "--backend", "rust", "--guard-pages"],
-        vec!["--blot-cdylib", "--backend", "c", "--guard-pages"],
+        vec!["--cdylib", "--backend", "rust", "--guard-pages"],
+        vec!["--cdylib", "--backend", "c", "--guard-pages"],
         vec![
-            "--blot-cdylib",
+            "--cdylib",
             "--backend",
             "x64",
             "--guard-pages",
             "--spectre-mitigations",
         ],
         vec![
-            "--blot-cdylib",
+            "--cdylib",
             "--backend",
             "aarch64",
             "--guard-pages",
@@ -1783,7 +1783,7 @@ fn cli_guard_pages_validation_and_cache_keys() {
         .arg(&wasm_path)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "aarch64"])
+        .args(["--cdylib", "--backend", "aarch64"])
         .output()
         .unwrap();
     assert!(
@@ -1796,7 +1796,7 @@ fn cli_guard_pages_validation_and_cache_keys() {
         .arg(&wasm_path)
         .args(["--cache"])
         .arg(&cache)
-        .args(["--blot-cdylib", "--backend", "aarch64", "--guard-pages"])
+        .args(["--cdylib", "--backend", "aarch64", "--guard-pages"])
         .output()
         .unwrap();
     assert!(
@@ -1817,7 +1817,7 @@ fn cli_guard_pages_validation_and_cache_keys() {
             .arg(&wasm_path)
             .args(["--cache"])
             .arg(&cache)
-            .args(["--blot-cdylib", "--backend", "x64"])
+            .args(["--cdylib", "--backend", "x64"])
             .output()
             .unwrap();
         assert!(
@@ -1830,7 +1830,7 @@ fn cli_guard_pages_validation_and_cache_keys() {
             .arg(&wasm_path)
             .args(["--cache"])
             .arg(&cache)
-            .args(["--blot-cdylib", "--backend", "x64", "--guard-pages"])
+            .args(["--cdylib", "--backend", "x64", "--guard-pages"])
             .output()
             .unwrap();
         assert!(

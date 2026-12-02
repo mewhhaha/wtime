@@ -200,7 +200,7 @@ fn oracle_stage3_undo_if_forwarding_guarded_licm_bmi2_and_holes() {
         func_sec(&[0, 0, 0, 0]),
         section(5, &[1, 0x01, 1, 2]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("undo_if", 0, 0),
             ("mem_fwd", 0, 1),
             ("guarded_div", 0, 2),
@@ -293,7 +293,7 @@ fn oracle_stage3_council_round1_regressions() {
         func_sec(&[0, 1, 0, 0]),
         section(5, &[1, 0x01, 1, 2]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("spin_if", 0, 0),
             ("store32_load32", 0, 1),
             ("licm_exit_hdr", 0, 2),

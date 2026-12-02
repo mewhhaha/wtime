@@ -49,7 +49,7 @@ static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const MAX_WASM_BYTES_C_RUST: usize = 256 << 20;
 
-const USAGE: &str = "usage: wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--blot-cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
+const USAGE: &str = "usage: wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
 
 pub(crate) const SPECTRE_RUST_ERROR: &str = "--spectre-mitigations requires hardware speculation barriers, which safe Rust cannot emit; use --backend x64, --backend aarch64, or --backend c";
 
@@ -136,7 +136,7 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
                     format!("{USAGE}\n--time-limit takes a positive number of seconds")
                 })?;
             }
-            "--blot-cdylib" => target = crate::codegen::Target::BlotCdylib,
+            "--cdylib" => target = crate::codegen::Target::Cdylib,
             "--backend" => {
                 backend = match value()?.as_str() {
                     "rust" => Backend::Rust,
@@ -201,8 +201,8 @@ pub fn main(arguments: Vec<String>, default_rt: PathBuf) -> Result<(), BuildErro
     let (Some(module), Some(cache)) = (module, cache) else {
         return Err(USAGE.into());
     };
-    if backend == Backend::C && target != crate::codegen::Target::BlotCdylib {
-        return Err(format!("--backend {:?} currently requires --blot-cdylib", backend).into());
+    if backend == Backend::C && target != crate::codegen::Target::Cdylib {
+        return Err(format!("--backend {:?} currently requires --cdylib", backend).into());
     }
     if c_opt_explicit && backend != Backend::C {
         return Err(format!(
@@ -1389,7 +1389,7 @@ mod generator_fingerprint {
     include!(concat!(env!("OUT_DIR"), "/generator_fingerprint.rs"));
 }
 
-/// Fast C99 + parallel `clang` + `ld.lld` build path for Blot ABI 8 cdylibs.
+/// Fast C99 + parallel `clang` + `ld.lld` build path for wtime-aot cdylib ABI 8 cdylibs.
 fn build_c(
     module: &Path,
     cache: &Path,
@@ -1463,7 +1463,7 @@ fn build_c(
     check_deadline(deadline, options.time_limit)?;
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let staged = entry.join(format!("library.so.{}.{seq}", std::process::id()));
-    let res = crate::cgen::build_c_blot_cdylib_with_info(
+    let res = crate::cgen::build_c_cdylib_with_info(
         &wasm,
         &cache,
         options.target_cpu,
@@ -1478,7 +1478,7 @@ fn build_c(
     match res {
         Ok(()) => {
             check_deadline(deadline, options.time_limit)?;
-            // Note: `build_c_blot_cdylib_with_info` already ran `verify_cc_unchanged(&cc_info)`
+            // Note: `build_c_cdylib_with_info` already ran `verify_cc_unchanged(&cc_info)`
             // right after linking and before publishing `c-obj/` shards.
             let so_bytes = fs::read(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1549,15 +1549,15 @@ fn build_aarch64(
     let wasm_sha = crate::sha256::parallel_merkle_digest(&wasm)
         .unwrap_or_else(|| crate::sha256::digest(&wasm));
     let a64_target = match options.target {
-        crate::codegen::Target::BlotCdylib => crate::x64::module::X64Target::BlotCdylib,
+        crate::codegen::Target::Cdylib => crate::x64::module::X64Target::Cdylib,
         crate::codegen::Target::GooseBin => crate::x64::module::X64Target::StandaloneExec,
     };
     let artifact_name = match options.target {
-        crate::codegen::Target::BlotCdylib => "library.so",
+        crate::codegen::Target::Cdylib => "library.so",
         crate::codegen::Target::GooseBin => "program",
     };
     let digest_name = match options.target {
-        crate::codegen::Target::BlotCdylib => "library.so.sha256",
+        crate::codegen::Target::Cdylib => "library.so.sha256",
         crate::codegen::Target::GooseBin => "program.sha256",
     };
     let mut key = Sha256::new();
@@ -1690,15 +1690,15 @@ fn build_x64(
         });
 
     let x64_target = match options.target {
-        crate::codegen::Target::BlotCdylib => crate::x64::module::X64Target::BlotCdylib,
+        crate::codegen::Target::Cdylib => crate::x64::module::X64Target::Cdylib,
         crate::codegen::Target::GooseBin => crate::x64::module::X64Target::StandaloneExec,
     };
     let artifact_name = match options.target {
-        crate::codegen::Target::BlotCdylib => "library.so",
+        crate::codegen::Target::Cdylib => "library.so",
         crate::codegen::Target::GooseBin => "program",
     };
     let digest_name = match options.target {
-        crate::codegen::Target::BlotCdylib => "library.so.sha256",
+        crate::codegen::Target::Cdylib => "library.so.sha256",
         crate::codegen::Target::GooseBin => "program.sha256",
     };
 
@@ -2300,7 +2300,7 @@ fn prepare(
     field(&mut key, "flat memory64", &[flat64 as u8]);
     let target_tag = match options.target {
         crate::codegen::Target::GooseBin => "goose-bin",
-        crate::codegen::Target::BlotCdylib => "blot-cdylib",
+        crate::codegen::Target::Cdylib => "cdylib",
     };
     field(&mut key, "target", target_tag.as_bytes());
     let record = format!(
@@ -2339,7 +2339,7 @@ fn cached(
     check_deadline(deadline, options.time_limit)?;
     let artifact_name = match options.target {
         crate::codegen::Target::GooseBin => "program",
-        crate::codegen::Target::BlotCdylib => "library.so",
+        crate::codegen::Target::Cdylib => "library.so",
     };
     let program = entry.join(artifact_name);
     let digest_file = entry.join(format!("{artifact_name}.sha256"));
@@ -2620,7 +2620,7 @@ fn generate_and_compile(
     }
     let out_file = match target_kind {
         crate::codegen::Target::GooseBin => name.to_string(),
-        crate::codegen::Target::BlotCdylib => format!("lib{}.so", name.replace('-', "_")),
+        crate::codegen::Target::Cdylib => format!("lib{}.so", name.replace('-', "_")),
     };
     Ok(target.join("release").join(out_file))
 }

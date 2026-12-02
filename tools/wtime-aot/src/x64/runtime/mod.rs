@@ -1,5 +1,5 @@
 //! Shared runtime helpers, `wt_import{k}` trampolines, `wt_initialize`, and the
-//! Library Protocol v1 (Blot Guest ABI 8) C ABI wrappers.
+//! Library Protocol v1 (wtime-aot Guest ABI 8) C ABI wrappers.
 
 mod bindings;
 mod exports;
@@ -100,33 +100,33 @@ pub const TRAP_MESSAGES: [&str; 22] = [
     "Unsupported CPU ISA",
 ];
 
-/// Exact ordered list of exported Library Protocol v1 (Blot Guest ABI 8) symbols,
+/// Exact ordered list of exported Library Protocol v1 (wtime-aot Guest ABI 8) symbols,
 /// including additive zero-copy RO/RW host view bindings
 /// and thread-safe pure table-0 parallel worker dispatch (`call_pure_worker`).
 pub const EXPORT_NAMES: [&str; 23] = [
-    "blot_aot_abi_version",
-    "blot_aot_trap_message",
-    "blot_aot_import_count",
-    "blot_aot_import_name",
-    "blot_aot_new",
-    "blot_aot_drop",
-    "blot_aot_call_export",
-    "blot_aot_call_allocate",
-    "blot_aot_call_reset",
-    "blot_aot_call_finish_invocation",
-    "blot_aot_mem_data",
-    "blot_aot_mem_grow",
-    "blot_aot_get_global",
-    "blot_aot_set_global",
-    "blot_aot_active_mem_data",
-    "blot_aot_active_allocate",
-    "blot_aot_active_reset",
-    "blot_aot_active_get_global",
-    "blot_aot_bind_ro_memory",
-    "blot_aot_unbind_ro_memory",
-    "blot_aot_call_pure_worker",
-    "blot_aot_bind_rw_memory",
-    "blot_aot_unbind_rw_memory",
+    "wtime_aot_abi_version",
+    "wtime_aot_trap_message",
+    "wtime_aot_import_count",
+    "wtime_aot_import_name",
+    "wtime_aot_new",
+    "wtime_aot_drop",
+    "wtime_aot_call_export",
+    "wtime_aot_call_allocate",
+    "wtime_aot_call_reset",
+    "wtime_aot_call_finish_invocation",
+    "wtime_aot_mem_data",
+    "wtime_aot_mem_grow",
+    "wtime_aot_get_global",
+    "wtime_aot_set_global",
+    "wtime_aot_active_mem_data",
+    "wtime_aot_active_allocate",
+    "wtime_aot_active_reset",
+    "wtime_aot_active_get_global",
+    "wtime_aot_bind_ro_memory",
+    "wtime_aot_unbind_ro_memory",
+    "wtime_aot_call_pure_worker",
+    "wtime_aot_bind_rw_memory",
+    "wtime_aot_unbind_rw_memory",
 ];
 
 /// Fault-injection hooks for CPUID verification in tests.
@@ -229,7 +229,7 @@ pub struct RuntimeTables {
     pub func_addr_ro_off: u32,
 }
 
-/// Scalar/ref marshalling kind for `blot_aot_call_export` `.rodata` descriptors.
+/// Scalar/ref marshalling kind for `wtime_aot_call_export` `.rodata` descriptors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ExportValKind {
@@ -371,13 +371,13 @@ pub fn emit_all_exports(
         emit_export_new(module, layout, ro, isa, hooks)?,
         emit_export_drop(layout)?,
         emit_export_call_export(module, layout, ro, tables, isa, hooks)?,
-        emit_export_call_fixed(module, layout, ro, "blot:allocate", true, isa, hooks)?,
-        emit_export_call_fixed(module, layout, ro, "blot:reset", true, isa, hooks)?,
+        emit_export_call_fixed(module, layout, ro, "wtime:allocate", true, isa, hooks)?,
+        emit_export_call_fixed(module, layout, ro, "wtime:reset", true, isa, hooks)?,
         emit_export_call_fixed(
             module,
             layout,
             ro,
-            "blot:finish_invocation",
+            "wtime:finish_invocation",
             false,
             isa,
             hooks,
@@ -387,8 +387,8 @@ pub fn emit_all_exports(
         emit_export_get_global()?,
         emit_export_set_global(tables)?,
         emit_export_active_mem_data()?,
-        emit_export_active_fixed(module, layout, ro, "blot:allocate", isa)?,
-        emit_export_active_fixed(module, layout, ro, "blot:reset", isa)?,
+        emit_export_active_fixed(module, layout, ro, "wtime:allocate", isa)?,
+        emit_export_active_fixed(module, layout, ro, "wtime:reset", isa)?,
         emit_export_active_get_global()?,
         emit_export_host_binding(module, layout, false, true)?,
         emit_export_host_binding(module, layout, false, false)?,

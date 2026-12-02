@@ -463,7 +463,7 @@ impl Function<'_> {
             }
             0x28..=0x35 | 0xfd00 => self.load(e, i)?,
             0x36..=0x3e | 0xfd0b => self.store(e, i)?,
-            0xfd01..=0xfd0a | 0xfd54..=0xfd5d if self.module.target == Target::BlotCdylib => {
+            0xfd01..=0xfd0a | 0xfd54..=0xfd5d if self.module.target == Target::Cdylib => {
                 self.simd_memory(e, i)?
             }
             0x3f => {
@@ -536,12 +536,12 @@ impl Function<'_> {
                 let (n, _) = e.pop()?;
                 let (src, _) = e.pop()?;
                 let (dst, _) = e.pop()?;
-                if self.module.target == Target::BlotCdylib {
+                if self.module.target == Target::Cdylib {
                     let Immediate::Pair(dst_mem, src_mem) = i.immediate else {
                         return Err("memory.copy immediate".into());
                     };
-                    let dest = self.blot_memory(dst_mem);
-                    let source = self.blot_memory(src_mem);
+                    let dest = self.cdylib_memory(dst_mem);
+                    let source = self.cdylib_memory(src_mem);
                     e.line(&format!("t!({dest}.copy_from({dst} as u32, {source}, {src} as u32, {n} as u32){suf});"));
                     return Ok(());
                 }
@@ -577,8 +577,8 @@ impl Function<'_> {
                 let (n, _) = e.pop()?;
                 let (value, _) = e.pop()?;
                 let (dst, _) = e.pop()?;
-                if self.module.target == Target::BlotCdylib {
-                    let dest = self.blot_memory(index()?);
+                if self.module.target == Target::Cdylib {
+                    let dest = self.cdylib_memory(index()?);
                     e.line(&format!(
                         "t!({dest}.fill({dst} as u32, {value} as u8, {n} as u32){suf});"
                     ));

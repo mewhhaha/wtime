@@ -40,7 +40,7 @@ impl Emitter {
             }
         } else if module.fixed32.is_none() {
             self.line("ml = ctx.mem.len;");
-            let max_expr = if module.target == Target::BlotCdylib {
+            let max_expr = if module.target == Target::Cdylib {
                 "mb.len()"
             } else {
                 "CAP32"
@@ -82,7 +82,7 @@ impl Function<'_> {
         }
     }
 
-    pub(super) fn blot_memory(&self, memory: u32) -> String {
+    pub(super) fn cdylib_memory(&self, memory: u32) -> String {
         if memory == 0 {
             format!("mb.active({})", self.ml())
         } else {
@@ -97,8 +97,15 @@ impl Function<'_> {
         }
     }
 
-    fn blot_load(&self, memory: u32, bits: usize, address: &str, offset: u64, suf: &str) -> String {
-        let view = self.blot_memory(memory);
+    fn cdylib_load(
+        &self,
+        memory: u32,
+        bits: usize,
+        address: &str,
+        offset: u64,
+        suf: &str,
+    ) -> String {
+        let view = self.cdylib_memory(memory);
         format!("u{bits}::from_le_bytes(t!({view}.load({address} as u32, {offset}){suf}))")
     }
 
@@ -137,11 +144,11 @@ impl Function<'_> {
         let shift = usize::from(lane) * bits;
         let suf = try_suffix(e.ret_abi)?;
         if matches!(op, 0xfd58..=0xfd5b) {
-            let view = self.blot_memory(memory);
+            let view = self.cdylib_memory(memory);
             e.line(&format!("t!({view}.store({address} as u32, {offset}, (({vector} >> {shift}) as u{bits}).to_le_bytes()){suf});"));
             return Ok(());
         }
-        let raw = self.blot_load(memory, bits, &address, offset, &suf);
+        let raw = self.cdylib_load(memory, bits, &address, offset, &suf);
         let expr = match op {
             0xfd01..=0xfd06 => {
                 let width = 8 << ((op - 0xfd01) / 2);
@@ -192,8 +199,8 @@ impl Function<'_> {
             0xfd00 => (16, ValType::V128, "{}"),
             op => return Err(format!("load {op:#x}")),
         };
-        let loaded = if !self.module.memory64 && self.module.target == Target::BlotCdylib {
-            self.blot_load(memory, n * 8, &a, offset, &suf)
+        let loaded = if !self.module.memory64 && self.module.target == Target::Cdylib {
+            self.cdylib_load(memory, n * 8, &a, offset, &suf)
         } else if !self.module.memory64 {
             format!("t!(m32::l{}(mb, {ml}, {a} as u32, {offset}){suf})", n * 8)
         } else if self.module.cap64.is_some() {
@@ -236,8 +243,8 @@ impl Function<'_> {
             0xfd0b => (16, v.to_string()),
             op => return Err(format!("store {op:#x}")),
         };
-        let store = if !self.module.memory64 && self.module.target == Target::BlotCdylib {
-            let view = self.blot_memory(memory);
+        let store = if !self.module.memory64 && self.module.target == Target::Cdylib {
+            let view = self.cdylib_memory(memory);
             format!("t!({view}.store({a} as u32, {offset}, ({value}).to_le_bytes()){suf});")
         } else if !self.module.memory64 {
             format!(

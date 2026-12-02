@@ -57,7 +57,7 @@ fn aarch64_oracle_arith_fp_memory64_slp_traps_and_standalone_exec() {
     let mem = vec![1, 0x01, 1, 3]; // min=1 max=3 pages
     let mut exps = vec![6];
     for (name, kind, idx) in [
-        ("blot:memory", 2u8, 0u32),
+        ("wtime:memory", 2u8, 0u32),
         ("bits", 0, 0),
         ("div_s", 0, 1),
         ("fp_slp", 0, 2),
@@ -480,7 +480,7 @@ fn aarch64_oracle_stage6_narrow_eq_loops() {
         func_sec(&[0, 0]),
         section(5, &[1, 0x01, 1, 1]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("narrow_2k", 0, 0),
             ("dowhile_1k", 0, 1),
         ]),

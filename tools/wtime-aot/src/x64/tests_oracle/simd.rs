@@ -42,7 +42,7 @@ fn oracle_adjacent_f32_loads_keep_lane_bits_and_trap_before_store() {
         type_sec(&[(&[0x7f], &[0x7f])]),
         func_sec(&[0]),
         section(5, &[1, 1, 1, 1]),
-        export_sec(&[("blot:memory", 2, 0), ("pack", 0, 0)]),
+        export_sec(&[("wtime:memory", 2, 0), ("pack", 0, 0)]),
         code_sec(&[enc_body(&[(4, 0x7d)], &body)]),
         section(11, &data),
     ]);
@@ -170,7 +170,7 @@ fn oracle_hill3_autovec_psadbw_slp_f64x2_and_boundary_peel() {
         func_sec(&[0, 0, 1]),
         section(5, &[1, 0x01, 1, 1]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("bytesum", 0, 0),
             ("stencil", 0, 1),
             ("slp_f64", 0, 2),
@@ -404,7 +404,7 @@ fn oracle_step3_avx2_blur3_magic_hoist_and_f64x4() {
         func_sec(&[0, 0, 0, 0, 0, 1, 2]),
         section(5, &[1, 0x01, 1, 1]),
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("blur3_d3", 0, 0),
             ("blur3_shr2", 0, 1),
             ("blur3_d2", 0, 2),
@@ -858,7 +858,7 @@ fn oracle_paired_f64_roots_and_word_carry() {
         type_sec(&[(&[0x7c], &[0x7f]), (&[0x7e], &[0x7e])]),
         func_sec(&[0, 1]),
         section(5, &[1, 1, 1, 1]),
-        export_sec(&[("roots", 0, 0), ("add", 0, 1), ("blot:memory", 2, 0)]),
+        export_sec(&[("roots", 0, 0), ("add", 0, 1), ("wtime:memory", 2, 0)]),
         code_sec(&[enc_body(&[(3, 0x7b)], &roots), enc_body(&[(1, 0x7e)], &add)]),
     ]);
     let mut calls = vec![OracleCall {

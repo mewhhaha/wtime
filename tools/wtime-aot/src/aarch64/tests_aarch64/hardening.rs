@@ -73,7 +73,7 @@ fn aarch64_spectre_bulk_helpers_and_drop_scrub() {
         let exports = super::runtime::emit_a64_exports(&module, &layout, &tables).unwrap();
         let drop_asm = exports
             .iter()
-            .find(|(name, _)| *name == "blot_aot_drop")
+            .find(|(name, _)| *name == "wtime_aot_drop")
             .unwrap();
         assert_eq!(has_barrier(&drop_asm.1.code), spectre_mitigations);
 
@@ -96,7 +96,7 @@ fn aarch64_spectre_bulk_helpers_and_drop_scrub() {
         let calls = [0, 1, 2, 3, 4, 5, 6].map(|mode| ("run", Value::I32(mode)));
         assert_aarch64_image_matches_oracle("spectre bulk", &wasm, &calls, 96, &img);
 
-        // Directly verify that `blot_aot_drop` scrubs linear memory 0, extra memory 1,
+        // Directly verify that `wtime_aot_drop` scrubs linear memory 0, extra memory 1,
         // active dynamic table entries, and `Ctx` iff `spectre_mitigations == true`.
         let mut vm = A64Vm::new(&img);
         let exp: std::collections::BTreeMap<String, u64> =
@@ -110,7 +110,7 @@ fn aarch64_spectre_bulk_helpers_and_drop_scrub() {
         vm.x[1] = 0;
         vm.x[2] = 0;
         vm.x[3] = trap_slot;
-        vm.run_until_ret(exp["blot_aot_new"], 200_000).unwrap();
+        vm.run_until_ret(exp["wtime_aot_new"], 200_000).unwrap();
         let ctx = vm.x[0];
         assert_ne!(ctx, 0);
 
@@ -120,7 +120,7 @@ fn aarch64_spectre_bulk_helpers_and_drop_scrub() {
         vm.x[3] = 0;
         vm.x[4] = res_slot;
         vm.x[5] = trap_slot;
-        vm.run_until_ret(exp["blot_aot_call_export"], 500_000)
+        vm.run_until_ret(exp["wtime_aot_call_export"], 500_000)
             .unwrap();
         assert_eq!(vm.x[0], 0);
         assert_eq!(vm.read_u64(res_slot).unwrap(), 337);
@@ -170,7 +170,7 @@ fn aarch64_spectre_bulk_helpers_and_drop_scrub() {
         assert!(vm.read_bytes(ctx, ctx_len).unwrap().iter().any(|&b| b != 0));
 
         vm.x[0] = ctx;
-        vm.run_until_ret(exp["blot_aot_drop"], 200_000).unwrap();
+        vm.run_until_ret(exp["wtime_aot_drop"], 200_000).unwrap();
 
         let all_zero = |bytes: &[u8]| bytes.iter().all(|&b| b == 0);
         assert_eq!(
@@ -423,7 +423,7 @@ fn a64_hardening_large_spill_store_tableset_addscaled_and_simd_spills() {
     let img = compile_wasm_to_aarch64_for_test(
         &wasm,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             optimize: true,
             ..Default::default()
         },
@@ -443,7 +443,7 @@ fn a64_hardening_large_spill_store_tableset_addscaled_and_simd_spills() {
     vm.x[1] = 0;
     vm.x[2] = 0;
     vm.x[3] = p0;
-    vm.run_until_ret(exp["blot_aot_new"], 10_000_000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_new"], 10_000_000).unwrap();
     let ctx = vm.x[0];
     assert_ne!(ctx, 0);
 
@@ -454,7 +454,7 @@ fn a64_hardening_large_spill_store_tableset_addscaled_and_simd_spills() {
     vm.x[3] = 17;
     vm.x[4] = p0;
     vm.x[5] = p1;
-    vm.run_until_ret(exp["blot_aot_call_export"], 50_000_000)
+    vm.run_until_ret(exp["wtime_aot_call_export"], 50_000_000)
         .unwrap();
     assert_eq!(vm.x[0], 0, "large_spill trapped");
     assert_eq!(
@@ -470,7 +470,7 @@ fn a64_hardening_large_spill_store_tableset_addscaled_and_simd_spills() {
     vm.x[3] = 13;
     vm.x[4] = p0;
     vm.x[5] = p1;
-    vm.run_until_ret(exp["blot_aot_call_export"], 50_000_000)
+    vm.run_until_ret(exp["wtime_aot_call_export"], 50_000_000)
         .unwrap();
     assert_eq!(vm.x[0], 0, "simd_spills trapped");
     assert_eq!(
@@ -480,11 +480,11 @@ fn a64_hardening_large_spill_store_tableset_addscaled_and_simd_spills() {
     );
 
     vm.x[0] = ctx;
-    vm.run_until_ret(exp["blot_aot_drop"], 10_000).unwrap();
+    vm.run_until_ret(exp["wtime_aot_drop"], 10_000).unwrap();
 }
 
 #[test]
-fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
+fn a64_hardening_long_export_name_and_cdylib_new_cleanup_and_inc_cache_symlink() {
     use crate::x64::tests_unit::{
         code_sec, enc_body, export_sec, func_sec, leb_u32, section, type_sec, wasm_module,
     };
@@ -500,7 +500,7 @@ fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
     let img_long = compile_wasm_to_aarch64_for_test(
         &wasm_long,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             ..Default::default()
         },
     )
@@ -519,7 +519,8 @@ fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
     vm.x[1] = 0;
     vm.x[2] = 0;
     vm.x[3] = p0;
-    vm.run_until_ret(exp_l["blot_aot_new"], 10_000_000).unwrap();
+    vm.run_until_ret(exp_l["wtime_aot_new"], 10_000_000)
+        .unwrap();
     let ctx = vm.x[0];
     assert_ne!(ctx, 0);
     vm.x[0] = ctx;
@@ -528,14 +529,14 @@ fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
     vm.x[3] = 35;
     vm.x[4] = p0;
     vm.x[5] = p1;
-    vm.run_until_ret(exp_l["blot_aot_call_export"], 10_000_000)
+    vm.run_until_ret(exp_l["wtime_aot_call_export"], 10_000_000)
         .unwrap();
     assert_eq!(vm.x[0], 0);
     assert_eq!(vm.read_u64(p0).unwrap(), 42);
     vm.x[0] = ctx;
-    vm.run_until_ret(exp_l["blot_aot_drop"], 10_000).unwrap();
+    vm.run_until_ret(exp_l["wtime_aot_drop"], 10_000).unwrap();
 
-    // 2. `blot_aot_new` trapping start fn + extra memory + dyn table must unmap EVERY mmap!
+    // 2. `wtime_aot_new` trapping start fn + extra memory + dyn table must unmap EVERY mmap!
     let mut tbl = vec![1, 0x70, 0x00];
     leb_u32(&mut tbl, 2);
     let wasm_trap_start = wasm_module(&[
@@ -549,7 +550,7 @@ fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
     let img_tr = compile_wasm_to_aarch64_for_test(
         &wasm_trap_start,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             ..Default::default()
         },
     )
@@ -566,7 +567,7 @@ fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
     vm_tr.x[2] = 0;
     vm_tr.x[3] = trap_out;
     vm_tr
-        .run_until_ret(exp_tr["blot_aot_new"], 10_000_000)
+        .run_until_ret(exp_tr["wtime_aot_new"], 10_000_000)
         .unwrap();
     assert_eq!(vm_tr.x[0], 0, "trapping start must return NULL");
     assert_eq!(
@@ -580,10 +581,10 @@ fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
     assert!(!mapped.is_empty());
     assert_eq!(
         mapped, unmapped,
-        "every mmap during failing blot_aot_new must be munmap'd"
+        "every mmap during failing wtime_aot_new must be munmap'd"
     );
 
-    // 3. `blot_aot_new` must check `SYS_MPROTECT` failure (guest stack = 1, mem0 = 2) and clean up!
+    // 3. `wtime_aot_new` must check `SYS_MPROTECT` failure (guest stack = 1, mem0 = 2) and clean up!
     let wasm_ok = wasm_module(&[
         type_sec(&[(&[], &[])]),
         func_sec(&[0]),
@@ -594,7 +595,7 @@ fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
     let img_ok = compile_wasm_to_aarch64_for_test(
         &wasm_ok,
         &A64CompileOptions {
-            target: X64Target::BlotCdylib,
+            target: X64Target::Cdylib,
             ..Default::default()
         },
     )
@@ -613,7 +614,7 @@ fn a64_hardening_long_export_name_and_blot_new_cleanup_and_inc_cache_symlink() {
         vm_mp.x[2] = 0;
         vm_mp.x[3] = tr;
         vm_mp
-            .run_until_ret(exp_ok["blot_aot_new"], 10_000_000)
+            .run_until_ret(exp_ok["wtime_aot_new"], 10_000_000)
             .unwrap();
         assert_eq!(
             vm_mp.x[0], 0,

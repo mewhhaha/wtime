@@ -461,7 +461,7 @@ fn x64_dynamic_bce_and_slp_wide_zmm_ymm_overlap_and_trap_parity() {
         0x0b,
     ]);
 
-    // Wrapper `run(case_id: i32) -> i32` (1-arg Blot ABI export) calling `init` + `kernel` across
+    // Wrapper `run(case_id: i32) -> i32` (1-arg wtime-aot cdylib ABI export) calling `init` + `kernel` across
     // 5 distinct call sites (preventing single-caller inlining so `dst`/`px`/`vx`/`n` stay dynamic!):
     //   0: Disjoint: dst=0x3000, px=0x1000, vx=0x2000, n=32
     //   1: Exact in-place: dst=0x1000, px=0x1000, vx=0x2000, n=32

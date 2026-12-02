@@ -24,7 +24,7 @@ compiler tooling**:
      process/cgroup limits and `--time-limit` / `--memory-limit-pages` /
      `--output-limit` / `--stack-limit-mib`.
    - `--backend rust` generates `#![forbid(unsafe_code)]` Rust for all Wasm
-     functions and `wtime-aot-rt`; `--blot-cdylib` adds a thin C-ABI FFI wrapper
+     functions and `wtime-aot-rt`; `--cdylib` adds a thin C-ABI FFI wrapper
      for opaque handles and MXCSR/stack-floor guards.
    - `--backend c` invokes the operator's host C compiler (`clang`/`gcc`) and
      linker (`ld.lld`/`ld`) on generated C99; compiler bugs and operator-owned
@@ -34,7 +34,7 @@ compiler tooling**:
      `libc`. Generated `.so` modules run on a dedicated `mmap`ed guest stack
      with a `PROT_NONE` guard page and enforce CPUID + `rdsspq` CET
      shadow-stack checks at runtime.
-   - `--backend aarch64` emits Linux AArch64 ELF64 machine code (Blot ABI 8
+   - `--backend aarch64` emits Linux AArch64 ELF64 machine code (wtime-aot cdylib ABI 8
      `.so` and static `ET_EXEC`) directly in pure safe Rust with zero external
      compilers or `libc`.
    - Run `wtime-aot build` on untrusted modules with `--time-limit` and an OS

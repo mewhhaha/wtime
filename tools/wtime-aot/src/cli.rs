@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 static NEXT_OUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const USAGE: &str = "usage: wtime-aot module.wasm -o out [--name NAME] [--rt PATH] [--module-path PATH] [--flat-memory64] [--blot-cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--opt-size] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--blot-cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
+const USAGE: &str = "usage: wtime-aot module.wasm -o out [--name NAME] [--rt PATH] [--module-path PATH] [--flat-memory64] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--opt-size] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
 
 pub fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -63,7 +63,7 @@ pub fn main() {
             "--rt" => rt = args.next().map(PathBuf::from),
             "--module-path" => module_path = args.next(),
             "--flat-memory64" => flat64 = true,
-            "--blot-cdylib" => target = codegen::Target::BlotCdylib,
+            "--cdylib" => target = codegen::Target::Cdylib,
             "--backend" => match args.next().as_deref() {
                 Some("rust") => backend = build::Backend::Rust,
                 Some("c") => backend = build::Backend::C,
@@ -215,7 +215,7 @@ pub fn main() {
     let deadline = start_time + time_limit;
     if backend == build::Backend::X64 {
         let x64_target = match target {
-            codegen::Target::BlotCdylib => x64::module::X64Target::BlotCdylib,
+            codegen::Target::Cdylib => x64::module::X64Target::Cdylib,
             codegen::Target::GooseBin => x64::module::X64Target::StandaloneExec,
         };
         let (_profile, isa) = match x64::resolve_x64_isa(&target_cpu) {
@@ -283,7 +283,7 @@ pub fn main() {
     }
     if backend == build::Backend::Aarch64 {
         let a64_target = match target {
-            codegen::Target::BlotCdylib => x64::module::X64Target::BlotCdylib,
+            codegen::Target::Cdylib => x64::module::X64Target::Cdylib,
             codegen::Target::GooseBin => x64::module::X64Target::StandaloneExec,
         };
         let bytes = match build::read_bounded_wasm_for_x64(&module, Some(deadline)) {
@@ -343,8 +343,8 @@ pub fn main() {
             }
         };
     if backend == build::Backend::C {
-        if target != codegen::Target::BlotCdylib {
-            eprintln!("wtime-aot: --backend c currently requires --blot-cdylib");
+        if target != codegen::Target::Cdylib {
+            eprintln!("wtime-aot: --backend c currently requires --cdylib");
             exit(2);
         }
         if let Err(error) =

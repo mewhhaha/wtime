@@ -1,4 +1,4 @@
-//! Fast C99 + parallel `clang` + `ld.lld` backend for `wtime-aot --blot-cdylib`.
+//! Fast C99 + parallel `clang` + `ld.lld` backend for `wtime-aot --cdylib`.
 //!
 //! Shares all Wasm validation and static analyses (`Module`) with `codegen`,
 //! translates each function to flat, zero-UB C99 (labels + `goto`, `memcpy`
@@ -6,7 +6,7 @@
 //! cold traps, reused per-slot scratch variables, shared trap labels, static
 //! `call_indirect` jump tables), shards functions across all CPU cores with
 //! adaptive opt-levels and per-shard content-addressed `.o` caching, and links
-//! with `ld.lld` into a Blot ABI 8 `library.so`.
+//! with `ld.lld` into a wtime-aot cdylib ABI 8 `library.so`.
 
 mod abi;
 mod arith;
@@ -23,7 +23,7 @@ mod sources;
 mod tests;
 mod toolchain;
 
-pub use build::{build_c_blot_cdylib, build_c_blot_cdylib_with_info};
+pub use build::{build_c_cdylib, build_c_cdylib_with_info};
 pub use sources::{generate_c, generate_c_with_deadline};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use toolchain::elf64_has_x86_shstk_property;

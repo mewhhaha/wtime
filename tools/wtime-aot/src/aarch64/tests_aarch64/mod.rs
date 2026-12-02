@@ -20,7 +20,7 @@ use super::{
     patch_fragment_branch, regalloc, runtime,
 };
 
-mod blot_abi;
+mod cdylib_abi;
 mod emulator;
 mod hardening;
 mod helpers;

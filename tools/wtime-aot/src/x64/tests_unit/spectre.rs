@@ -82,7 +82,7 @@ fn x64_spectre_bulk_helpers_and_drop_scrub() {
         assert_eq!(has_lfence(&mf.code), spectre);
     }
 
-    // Check full module helpers + blot_aot_drop scrub codegen + native Linux x86_64 execution.
+    // Check full module helpers + wtime_aot_drop scrub codegen + native Linux x86_64 execution.
     let validated =
         wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
     let module = admit_x64_module(validated.decoded()).unwrap();
@@ -126,7 +126,7 @@ fn x64_spectre_bulk_helpers_and_drop_scrub() {
             crate::x64::runtime::RuntimeTestHooks::default(),
         )
         .unwrap();
-        // EXPORT_NAMES[5] == "blot_aot_drop", EXPORT_NAMES[4] == "blot_aot_new"
+        // EXPORT_NAMES[5] == "wtime_aot_drop", EXPORT_NAMES[4] == "wtime_aot_new"
         let drop_code = &exports[5].code;
         assert_eq!(has_lfence(drop_code), spectre);
         assert_eq!(has_rep_stosb(drop_code), spectre);
@@ -495,7 +495,7 @@ fn x64_vidx_shell_hash_isolates_spectre_and_size_modes_and_stack_scrub_survives_
         false,
         false,
         true,
-        crate::x64::module::X64Target::BlotCdylib,
+        crate::x64::module::X64Target::Cdylib,
     )
     .expect("default vidx shell scan");
     let (h_spectre, _) = crate::x64::inc_cache::scan_wasm_shell_and_body_spans(
@@ -506,7 +506,7 @@ fn x64_vidx_shell_hash_isolates_spectre_and_size_modes_and_stack_scrub_survives_
         false,
         true,
         true,
-        crate::x64::module::X64Target::BlotCdylib,
+        crate::x64::module::X64Target::Cdylib,
     )
     .expect("spectre vidx shell scan");
     let (h_size, _) = crate::x64::inc_cache::scan_wasm_shell_and_body_spans(
@@ -517,7 +517,7 @@ fn x64_vidx_shell_hash_isolates_spectre_and_size_modes_and_stack_scrub_survives_
         true,
         false,
         true,
-        crate::x64::module::X64Target::BlotCdylib,
+        crate::x64::module::X64Target::Cdylib,
     )
     .expect("size vidx shell scan");
     assert_ne!(h_default, h_spectre, ".vidx must isolate spectre mode");
@@ -540,7 +540,7 @@ fn x64_vidx_shell_hash_isolates_spectre_and_size_modes_and_stack_scrub_survives_
         },
     )
     .expect("compile spectre guest-stack fault test");
-    // Also verify AArch64 BlotCdylib compilation with guest-stack scrubbing emits cleanly.
+    // Also verify AArch64 Cdylib compilation with guest-stack scrubbing emits cleanly.
     let a64_spectre = crate::aarch64::compile_wasm_to_aarch64_so(
         &wasm,
         &crate::aarch64::A64CompileOptions {
@@ -577,7 +577,7 @@ fn x64_vidx_shell_hash_isolates_spectre_and_size_modes_and_stack_scrub_survives_
         let stdout = std::str::from_utf8(&out.stdout).unwrap();
         assert!(
             stdout.contains("NEW_FAIL") || !out.status.success(),
-            "expected blot_aot_new failure on injected guest-stack mprotect fault, got:\n{stdout}"
+            "expected wtime_aot_new failure on injected guest-stack mprotect fault, got:\n{stdout}"
         );
         // Must exit cleanly with an error code (not killed by SIGSEGV / signal).
         assert!(

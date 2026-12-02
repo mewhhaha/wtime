@@ -92,7 +92,7 @@ fn host_rw_native_binding_copy_and_dispatch() {
     for mode in ["c", "x64", "x64-hardened", "x64-guard"] {
         let path = root.0.join(format!("{mode}.so"));
         if mode == "c" {
-            crate::cgen::build_c_blot_cdylib(
+            crate::cgen::build_c_cdylib(
                 &wasm,
                 &root.0.join("cache"),
                 "native",
@@ -162,7 +162,7 @@ fn host_rw_admission_cold_and_warm() {
             let e = compile_wasm_to_x64_so(&bad, opts).unwrap_err();
             assert!(e.to_string().contains(reason), "{e} (wanted {reason})");
         }
-        let e = crate::cgen::build_c_blot_cdylib(
+        let e = crate::cgen::build_c_cdylib(
             &bad,
             &root.0.join("c"),
             "native",
@@ -261,7 +261,7 @@ fn host_rw_admission_cold_and_warm() {
     };
     assert!(
         crate::aarch64::compile_wasm_to_aarch64_so(&ok, &Default::default()).is_ok(),
-        "aarch64 BlotCdylib should compile valid squid:host_rw modules"
+        "aarch64 Cdylib should compile valid squid:host_rw modules"
     );
     assert!(
         crate::aarch64::compile_wasm_to_aarch64_so(&ok, &a64_store)
@@ -269,7 +269,7 @@ fn host_rw_admission_cold_and_warm() {
             .to_string()
             .contains("host_rw")
     );
-    let rust_out = root.0.join("rust_rw_blot");
+    let rust_out = root.0.join("rust_rw_cdylib");
     assert!(
         crate::codegen::generate_target(
             &bindings_module(),
@@ -278,10 +278,10 @@ fn host_rw_admission_cold_and_warm() {
             &root.0,
             "rw",
             false,
-            crate::codegen::Target::BlotCdylib
+            crate::codegen::Target::Cdylib
         )
         .is_ok(),
-        "Rust BlotCdylib backend should generate valid squid:host_rw modules"
+        "Rust Cdylib backend should generate valid squid:host_rw modules"
     );
     let rust_goose = root.0.join("rust_rw_goose");
     assert!(
@@ -295,6 +295,6 @@ fn host_rw_admission_cold_and_warm() {
             crate::codegen::Target::GooseBin
         )
         .is_err(),
-        "Rust non-Blot targets must reject squid:host_rw modules"
+        "Rust non-cdylib targets must reject squid:host_rw modules"
     );
 }

@@ -1,5 +1,5 @@
 //! Pure-Rust Linux AArch64 (`EM_AARCH64 = 183`) ELF64 writer supporting both
-//! Blot ABI 8 shared libraries (`ET_DYN`, zero `DT_NEEDED`, zero dynamic relocations)
+//! wtime-aot cdylib ABI 8 shared libraries (`ET_DYN`, zero `DT_NEEDED`, zero dynamic relocations)
 //! and standalone static Linux AArch64 executables (`ET_EXEC`, zero `PT_INTERP`).
 //!
 //! Uses 64 KiB (`0x10000`) segment alignment so emitted binaries run cleanly across

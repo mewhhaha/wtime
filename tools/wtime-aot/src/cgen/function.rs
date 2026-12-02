@@ -18,7 +18,7 @@ use wtime_types::ValType;
 use wtime_validate::{Immediate, Instruction};
 
 /// Selective small helper thresholds for per-shard `static inline` emission.
-/// Keeps hot Blot runtime helpers (e.g. handle checks, array indexing, vec push)
+/// Keeps hot cdylib runtime helpers (e.g. handle checks, array indexing, vec push)
 /// inlined everywhere without duplicating hundreds of rarely-called helpers.
 const INLINE_TINY_MAX_INSNS: usize = 16;
 const INLINE_SMALL_MAX_INSNS: usize = 42;

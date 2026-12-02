@@ -221,7 +221,7 @@ fn oracle_stage4_hills_minmax_short_circuit_and_loop_bce() {
         func_sec(&[0, 1, 1, 1, 1]),
         section(5, &[1, 0x01, 1, 1]), // fixed 64 KiB memory
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("fp_minmax", 0, 0),
             ("sc_or_and", 0, 1),
             ("loop_ver_u32", 0, 2),
@@ -373,7 +373,7 @@ fn oracle_stage5_wave2_rotation_memcopy_forward_and_layout() {
         func_sec(&[0, 0, 0, 1, 2]),
         section(5, &[1, 0x01, 1, 1]), // fixed 64 KiB memory
         export_sec(&[
-            ("blot:memory", 2, 0),
+            ("wtime:memory", 2, 0),
             ("rot_acc", 0, 0),
             ("rot_swap", 0, 1),
             ("rot_trap", 0, 2),
@@ -502,7 +502,7 @@ fn oracle_x64_size_gc_simd_module() {
             if speed != 0 {
                 assert!(
                     size * 100 < speed * 90,
-                    "Blot .text Speed={speed}, Size={size}"
+                    "Cdylib .text Speed={speed}, Size={size}"
                 );
             }
         }

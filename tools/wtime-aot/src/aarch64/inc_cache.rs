@@ -11,7 +11,7 @@
 //! - Strictly `#![forbid(unsafe_code)]`, fallible allocations, bounded 128 MiB reads.
 //! - Any missing, truncated, corrupted, or ABI-mismatched cache file silently falls back
 //!   to cold compilation.
-//! - Produces 100% byte-identical ELF64 `.so` (`BlotCdylib` / `StoreCdylib` including WasmGC)
+//! - Produces 100% byte-identical ELF64 `.so` (`Cdylib` / `StoreCdylib` including WasmGC)
 //!   and static executable output on 1-function edits compared to a cold compile.
 
 use std::fs;

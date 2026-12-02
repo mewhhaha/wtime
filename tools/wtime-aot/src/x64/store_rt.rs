@@ -1340,7 +1340,7 @@ fn emit_ud2_stub() -> Asm {
     a
 }
 
-// Slot 22 is private to the generated module. The Blot target uses its own
+// Slot 22 is private to the generated module. The cdylib target uses its own
 // implementation for global reflection; Store has no such entry point.
 pub(super) const HELPER_MARK_CARD: u32 = super::HELPER_READ_GLOBAL;
 

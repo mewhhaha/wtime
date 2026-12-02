@@ -1,4 +1,4 @@
-//! Blot Guest ABI 8 call dispatch, fixed exports, memory/global accessors,
+//! wtime-aot Guest ABI 8 call dispatch, fixed exports, memory/global accessors,
 //! and re-entrant `ActiveCall` exports.
 
 use wtime_types::ValType;
@@ -360,7 +360,7 @@ fn find_fixed_export(module: &X64Module, name: &str, expect_param: Option<ValTyp
     }
 }
 
-/// Emits top-level `blot_aot_call_allocate`, `blot_aot_call_reset`, or `blot_aot_call_finish_invocation`.
+/// Emits top-level `wtime_aot_call_allocate`, `wtime_aot_call_reset`, or `wtime_aot_call_finish_invocation`.
 pub(super) fn emit_export_call_fixed(
     module: &X64Module,
     layout: &CtxLayout,

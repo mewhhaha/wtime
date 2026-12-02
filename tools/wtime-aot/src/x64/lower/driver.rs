@@ -23,7 +23,7 @@ use crate::x64::{
 };
 use std::collections::HashMap;
 
-/// Resolved CPU ISA feature flags enforced by both lowering and `blot_aot_new`'s CPUID gate.
+/// Resolved CPU ISA feature flags enforced by both lowering and `wtime_aot_new`'s CPUID gate.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TargetIsa {
     /// Emit `lzcnt`/`tzcnt` when true; emit branchless portable `bsr`/`bsf` + `cmovz` when false.
