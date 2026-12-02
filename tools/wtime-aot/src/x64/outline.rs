@@ -22,12 +22,12 @@ pub struct NativeOutlineFunction {
     pub sites: Vec<NativeOutlineSite>,
 }
 
-pub(super) const MAX_INSTRUCTIONS: usize = 24;
+pub(crate) const MAX_INSTRUCTIONS: usize = 24;
 const MAX_GROUP: u32 = 65_535;
 const MAX_SITES: usize = 1 << 20;
 
 #[derive(Clone, Debug)]
-pub(super) struct FunctionPlan {
+pub(crate) struct FunctionPlan {
     pub ordinal: u32,
     pub digest: [u8; 32],
     pub sites: Arc<[NativeOutlineSite]>,
@@ -85,7 +85,7 @@ impl NativeOutlinePlan {
         self.functions.is_empty()
     }
 
-    pub(super) fn check_definitions(&self, count: usize) -> Result<(), String> {
+    pub(crate) fn check_definitions(&self, count: usize) -> Result<(), String> {
         if self
             .functions
             .last()
@@ -96,7 +96,7 @@ impl NativeOutlinePlan {
         Ok(())
     }
 
-    pub(super) fn function(&self, index: usize) -> Option<&FunctionPlan> {
+    pub(crate) fn function(&self, index: usize) -> Option<&FunctionPlan> {
         let i = self
             .functions
             .binary_search_by_key(&index, |f| f.ordinal as usize)

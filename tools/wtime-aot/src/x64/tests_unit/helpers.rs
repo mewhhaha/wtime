@@ -831,6 +831,7 @@ pub(in crate::x64) fn spill_gc_wasm() -> Vec<u8> {
     ])
 }
 
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(in crate::x64) fn size_gc_simd_wasm(functions: u32, loops: u8) -> Vec<u8> {
     let push_const = |body: &mut Vec<u8>, value| {
         body.push(0x41);

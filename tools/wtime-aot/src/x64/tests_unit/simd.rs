@@ -2078,6 +2078,7 @@ fn avx2_byte_mask32_fusion_disasm_vzeroupper_and_native_parity() {
         },
     )
     .unwrap();
+    assert!(!so_v2.is_empty());
     let so_v3 = compile_wasm_to_x64_so(
         &wasm,
         &X64CompileOptions {
