@@ -656,3 +656,928 @@ fn aarch64_fp_linear_density_avoids_spilling_short_fp_chains() {
         }
     }
 }
+
+#[test]
+fn aarch64_optimize_for_size_suppresses_stage2_expansion_and_matches_oracle() {
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, section, type_sec, wasm_module,
+    };
+
+    // 1. Counted-trip loop unrolling fixture (`stage9_loop_opt`):
+    //    `optimize_for_size: true` must suppress Stage 2 loop unrolling, shrink `.text`,
+    //    disassemble cleanly, and match the `wtime-runtime` oracle bit-for-bit.
+    let loop_wasm = crate::x64::tests_oracle::build_stage9_loop_opt_test_wasm();
+    let speed_loop = compile_wasm_to_aarch64_for_test(
+        &loop_wasm,
+        &A64CompileOptions {
+            target: X64Target::BlotCdylib,
+            optimize: true,
+            optimize_for_size: false,
+            jobs: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let size_loop = compile_wasm_to_aarch64_for_test(
+        &loop_wasm,
+        &A64CompileOptions {
+            target: X64Target::BlotCdylib,
+            optimize: true,
+            optimize_for_size: true,
+            jobs: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    eprintln!(
+        "aarch64 loop fixture .text: speed={} B, size={} B (delta={} B)",
+        speed_loop.text.len(),
+        size_loop.text.len(),
+        speed_loop.text.len() as isize - size_loop.text.len() as isize
+    );
+    assert!(
+        size_loop.text.len() < speed_loop.text.len(),
+        "optimize_for_size must shrink AArch64 loop .text (speed={} B, size={} B)",
+        speed_loop.text.len(),
+        size_loop.text.len()
+    );
+    verify_disasm_aarch64("a64_opt_size_loop_speed", &speed_loop.elf);
+    verify_disasm_aarch64("a64_opt_size_loop_size", &size_loop.elf);
+    let loop_calls = [
+        ("euclid32", Value::I32(-13)),
+        ("euclid32", Value::I32(7)),
+        ("euclid64", Value::I64(-100)),
+        ("stencil3x3", Value::I32(19)),
+        ("unroll_edge", Value::I32(2)),
+        ("unroll_edge", Value::I32(9)),
+    ];
+    assert_aarch64_image_matches_oracle(
+        "a64_size_loop_speed",
+        &loop_wasm,
+        &loop_calls,
+        0,
+        &speed_loop,
+    );
+    assert_aarch64_image_matches_oracle(
+        "a64_size_loop_size",
+        &loop_wasm,
+        &loop_calls,
+        0,
+        &size_loop,
+    );
+
+    // 2. SLP 4-lane f64 load/add/mul/store fixture: verify Stage 2 SLP packing (`pack_slp_loads` /
+    //    `slp_fuse_f64x4`) is active in Speed mode and suppressed in Size mode while preserving
+    //    exact oracle output.
+    let mut slp_body = Vec::new();
+    // Seed 8 f64s at [0..64] and [64..128], then do 4 contiguous f64 lanes: dst[i] = a[i] * b[i] + a[i].
+    for i in 0..8u32 {
+        // mem[i*8] = f64(seed + i + 1)
+        slp_body.extend_from_slice(&[0x41]);
+        crate::x64::tests_unit::leb_i32(&mut slp_body, (i * 8) as i32);
+        slp_body.extend_from_slice(&[0x20, 0, 0x41]);
+        crate::x64::tests_unit::leb_i32(&mut slp_body, (i + 1) as i32);
+        slp_body.extend_from_slice(&[0x6a, 0xb7, 0x39, 3, 0]);
+        // mem[64 + i*8] = f64(seed * 3 + i + 2)
+        slp_body.extend_from_slice(&[0x41]);
+        crate::x64::tests_unit::leb_i32(&mut slp_body, (64 + i * 8) as i32);
+        slp_body.extend_from_slice(&[0x20, 0, 0x41, 3, 0x6c, 0x41]);
+        crate::x64::tests_unit::leb_i32(&mut slp_body, (i + 2) as i32);
+        slp_body.extend_from_slice(&[0x6a, 0xb7, 0x39, 3, 0]);
+    }
+    // Loop 0..2 over 4-lane f64 blocks:
+    //   for k in 0..2: base = k * 32; for lane in 0..4: mem[128+base+lane*8] = mem[base+lane*8]*mem[64+base+lane*8] + mem[base+lane*8]
+    slp_body.extend_from_slice(&[0x41, 0, 0x21, 1, 0x03, 0x40]); // k=0; loop
+    slp_body.extend_from_slice(&[0x20, 1, 0x41, 5, 0x74, 0x21, 2]); // base = k << 5
+    for lane in 0..4u32 {
+        let off = lane * 8;
+        slp_body.extend_from_slice(&[0x20, 2, 0x20, 2, 0x2b, 3]);
+        crate::x64::tests_unit::leb_u32(&mut slp_body, off);
+        slp_body.extend_from_slice(&[0x20, 2, 0x2b, 3]);
+        crate::x64::tests_unit::leb_u32(&mut slp_body, 64 + off);
+        slp_body.extend_from_slice(&[0xa2, 0x20, 2, 0x2b, 3]);
+        crate::x64::tests_unit::leb_u32(&mut slp_body, off);
+        slp_body.extend_from_slice(&[0xa0, 0x39, 3]);
+        crate::x64::tests_unit::leb_u32(&mut slp_body, 128 + off);
+    }
+    slp_body.extend_from_slice(&[
+        0x20, 1, 0x41, 1, 0x6a, 0x22, 1, 0x41, 2, 0x48, 0x0d, 0, 0x0b,
+    ]);
+    // Return trunc_s(mem[128] + mem[152] + mem[184])
+    for (idx, off) in [128u32, 152, 184].into_iter().enumerate() {
+        slp_body.extend_from_slice(&[0x41, 0, 0x2b, 3]);
+        crate::x64::tests_unit::leb_u32(&mut slp_body, off);
+        if idx > 0 {
+            slp_body.push(0xa0); // f64.add
+        }
+    }
+    slp_body.push(0xaa); // i32.trunc_f64_s
+    let slp_wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        section(5, &[1, 0x01, 1, 1]),
+        export_sec(&[("run_slp", 0, 0), ("memory", 2, 0)]),
+        code_sec(&[enc_body(&[(2, 0x7f)], &slp_body)]),
+    ]);
+
+    // Check IR directly to prove Stage 2 suppresses SLP packing and loop unrolling in Size mode.
+    let val = wtime_validate::validate(&slp_wasm, &x64_validate_features(), &x64_validate_limits())
+        .unwrap();
+    let module = crate::x64::module::admit_x64_module(val.decoded()).unwrap();
+    let mut ir_speed = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, 0).unwrap();
+    let mut ir_size = ir_speed.try_clone().unwrap();
+    let eff =
+        crate::x64::opt::compute_module_effects(std::slice::from_ref(&ir_speed), &module, None)
+            .unwrap();
+    let mut sc = crate::x64::opt::Stage2Scratch::default();
+    crate::x64::opt::optimize_func_stage2_with_size(
+        &mut ir_speed,
+        &module,
+        &eff,
+        false,
+        false,
+        None,
+        &mut sc,
+    )
+    .unwrap();
+    crate::x64::opt::optimize_func_stage2_with_size(
+        &mut ir_size,
+        &module,
+        &eff,
+        false,
+        true,
+        None,
+        &mut sc,
+    )
+    .unwrap();
+    let has_slp = |ir: &crate::x64::ir::IrFunc| {
+        ir.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i.op,
+                crate::x64::ir::Op::F64x4BinMem { .. }
+                    | crate::x64::ir::Op::SlpWideChain { .. }
+                    | crate::x64::ir::Op::Load {
+                        kind: crate::x64::ir::LoadKind::V128,
+                        ..
+                    }
+                    | crate::x64::ir::Op::Store {
+                        kind: crate::x64::ir::StoreKind::V128,
+                        ..
+                    }
+            )
+        })
+    };
+    assert!(
+        has_slp(&ir_speed) || ir_speed.blocks.len() != ir_size.blocks.len(),
+        "expected Speed mode to apply SLP/unroll expansion on slp_wasm"
+    );
+    assert!(
+        !has_slp(&ir_size),
+        "Size mode must suppress Stage 2 SLP vector packing on slp_wasm"
+    );
+
+    let speed_slp = compile_wasm_to_aarch64_for_test(
+        &slp_wasm,
+        &A64CompileOptions {
+            optimize_for_size: false,
+            jobs: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let size_slp = compile_wasm_to_aarch64_for_test(
+        &slp_wasm,
+        &A64CompileOptions {
+            optimize_for_size: true,
+            jobs: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    eprintln!(
+        "aarch64 slp/loop fixture .text: speed={} B, size={} B",
+        speed_slp.text.len(),
+        size_slp.text.len()
+    );
+    verify_disasm_aarch64("a64_opt_size_slp_speed", &speed_slp.elf);
+    verify_disasm_aarch64("a64_opt_size_slp_size", &size_slp.elf);
+    let slp_calls = [("run_slp", Value::I32(3)), ("run_slp", Value::I32(11))];
+    assert_aarch64_image_matches_oracle(
+        "a64_size_slp_speed",
+        &slp_wasm,
+        &slp_calls,
+        256,
+        &speed_slp,
+    );
+    assert_aarch64_image_matches_oracle("a64_size_slp_size", &slp_wasm, &slp_calls, 256, &size_slp);
+}
+
+#[test]
+fn aarch64_store_cdylib_incremental_cache_parity_delta_vidx_gc_and_isolation() {
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, enc_str, export_sec, func_sec, leb_i32, leb_u32, section, type_sec,
+        wasm_module,
+    };
+    use crate::x64::{
+        NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite, NativeStartupFunction,
+        NativeStartupPlan, StoreContextRestore,
+    };
+
+    let count_ext = |dir: &std::path::Path, ext: &str| -> usize {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some(ext))
+            .count()
+    };
+
+    // --- Part A: Non-GC StoreCdylib with import, call_indirect, local calls, br_table,
+    //     and a context-switch tail-call transition across Speed/Size x Inline/Shared ---
+    let make_store_mod = |leaf_k: i32, helper_k: i32, tail_switch_indirect: bool| -> Vec<u8> {
+        // Import 0: env.bump (i32) -> i32
+        let mut imp = vec![1u8];
+        enc_str(&mut imp, "env");
+        enc_str(&mut imp, "bump");
+        imp.extend_from_slice(&[0x00, 0]);
+
+        // Defined functions (indices 1..=8, def ordinals 0..=7):
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        // d0 (f1): local callee; switches to return_call_indirect when `tail_switch_indirect`!
+        if tail_switch_indirect {
+            bodies.push(enc_body(&[], &[0x20, 0, 0x41, 0, 0x13, 0, 0]));
+        } else {
+            let mut b = vec![0x20, 0, 0x41];
+            leb_i32(&mut b, helper_k);
+            b.push(0x6a);
+            bodies.push(enc_body(&[], &b));
+        }
+        // d1 (f2): calls local f1 directly + calls import f0 + reads global 0
+        bodies.push(enc_body(
+            &[],
+            &[0x20, 0, 0x10, 1, 0x20, 0, 0x10, 0, 0x6a, 0x23, 0, 0x6a],
+        ));
+        // d2 (f3): br_table switch (tests cached jump tables in StoreCdylib)
+        bodies.push(enc_body(
+            &[],
+            &[
+                0x02, 0x7f, 0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x20, 0, 0x0e, 3, 0, 1, 2, 2, 0x0b,
+                0x41, 13, 0x0c, 2, 0x0b, 0x41, 27, 0x0c, 1, 0x0b, 0x41, 41, 0x0b,
+            ],
+        ));
+        // d3 (f4): calls f1 directly (no import/indirect of its own -> sensitive to f1's ctx-switch!)
+        bodies.push(enc_body(&[], &[0x20, 0, 0x10, 1, 0x41, 7, 0x6a]));
+        // d4..d6 (f5..f7): untouched sibling functions
+        for k in 0..3i32 {
+            let mut bk = vec![0x20, 0, 0x41];
+            leb_i32(&mut bk, 50 + k * 11);
+            bk.extend_from_slice(&[0x6a, 0x41, 3, 0x6c]);
+            bodies.push(enc_body(&[], &bk));
+        }
+        // d7 (f8): edited leaf function + call_indirect
+        let mut b7 = vec![0x20, 0, 0x41, 0, 0x11, 0, 0, 0x41];
+        leb_i32(&mut b7, leaf_k);
+        b7.push(0x73);
+        bodies.push(enc_body(&[], &b7));
+
+        let tbl = vec![1, 0x70, 0x00, 2]; // table 0 funcref min=2
+        let elem = vec![1, 0x00, 0x41, 0, 0x0b, 2, 5, 6]; // slots 0=f5, 1=f6
+        let glob = vec![1, 0x7f, 1, 0x41, 10, 0x0b]; // mut i32 global 0
+        wasm_module(&[
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            section(2, &imp),
+            func_sec(&[0; 8]),
+            section(4, &tbl),
+            section(5, &[1, 0x01, 1, 2]),
+            section(6, &glob),
+            export_sec(&[
+                ("memory", 2, 0),
+                ("run", 0, 2),
+                ("sw", 0, 3),
+                ("local_call", 0, 4),
+                ("leaf", 0, 8),
+            ]),
+            section(9, &elem),
+            code_sec(&bodies),
+        ])
+    };
+
+    let root = crate::build::create_fresh_test_root("wtime-aot-a64-store-inc");
+    let inc_dir = root.0.join("a64-inc");
+    let gen_fp = [0x99u8; 32];
+
+    let s_v1 = make_store_mod(17, 5, false);
+    let s_v2 = make_store_mod(42, 5, false); // 1-fn leaf edit (d7)
+    let s_v3 = make_store_mod(99, 5, false); // 2nd 1-fn edit on top of .delta!
+    let s_v4 = make_store_mod(99, 5, true); // d0 flips to return_call_indirect -> invalidates d1 & d3!
+
+    for optimize_for_size in [false, true] {
+        for restore in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
+            let base_opts = A64CompileOptions {
+                target: X64Target::StoreCdylib,
+                optimize: true,
+                optimize_for_size,
+                store_context_restore: restore,
+                verify: true,
+                jobs: 4,
+                inc_cache_dir: Some(inc_dir.clone()),
+                gen_fingerprint: gen_fp,
+                ..Default::default()
+            };
+            let cold_opts = A64CompileOptions {
+                inc_cache_dir: None,
+                ..base_opts.clone()
+            };
+
+            // 1. Cold build populates .bin + .vidx and matches uncached cold build byte-for-byte.
+            let cold_v1 = compile_wasm_to_aarch64_for_test(&s_v1, &cold_opts).unwrap();
+            let pop_v1 = compile_wasm_to_aarch64_for_test(&s_v1, &base_opts).unwrap();
+            assert_eq!(pop_v1.inc_reused_funcs, 0);
+            assert_eq!(
+                pop_v1.elf, cold_v1.elf,
+                "StoreCdylib cold cached vs uncached mismatch (size={optimize_for_size}, restore={restore:?})"
+            );
+            verify_disasm_aarch64("a64_store_inc_v1", &pop_v1.elf);
+
+            // 2. Identical rebuild hits 100% cache reuse fast path (8/8).
+            let hit_v1 = compile_wasm_to_aarch64_for_test(&s_v1, &base_opts).unwrap();
+            assert_eq!(hit_v1.inc_reused_funcs, 8);
+            assert_eq!(hit_v1.elf, cold_v1.elf);
+
+            // 3. 1-fn leaf edit -> reuses 7/8, writes compact .delta, 100% byte-identical ELF!
+            let cold_v2 = compile_wasm_to_aarch64_for_test(&s_v2, &cold_opts).unwrap();
+            let warm_v2 = compile_wasm_to_aarch64_for_test(&s_v2, &base_opts).unwrap();
+            assert_eq!(
+                warm_v2.inc_reused_funcs, 7,
+                "StoreCdylib 1-fn leaf edit must reuse 7/8 (size={optimize_for_size}, restore={restore:?})"
+            );
+            assert_eq!(
+                warm_v2.elf, cold_v2.elf,
+                "StoreCdylib 1-fn leaf edit must match cold ELF byte-for-byte (size={optimize_for_size}, restore={restore:?})"
+            );
+            assert!(
+                count_ext(&inc_dir, "delta") >= 1,
+                "expected compact .delta sidecar in a64-inc"
+            );
+            assert!(
+                count_ext(&inc_dir, "vidx") >= 1,
+                "expected .vidx index in a64-inc"
+            );
+
+            // 4. Second 1-fn edit on top of .delta -> overlays .delta, reuses 7/8, 100% byte-identical ELF!
+            let cold_v3 = compile_wasm_to_aarch64_for_test(&s_v3, &cold_opts).unwrap();
+            let warm_v3 = compile_wasm_to_aarch64_for_test(&s_v3, &base_opts).unwrap();
+            assert_eq!(warm_v3.inc_reused_funcs, 7);
+            assert_eq!(
+                warm_v3.elf, cold_v3.elf,
+                "StoreCdylib 2nd edit over .delta must match cold ELF byte-for-byte"
+            );
+
+            // 5. Context-switch transition: d0 becomes return_call_indirect -> callers MUST recompile!
+            let cold_v4 = compile_wasm_to_aarch64_for_test(&s_v4, &cold_opts).unwrap();
+            let warm_v4 = compile_wasm_to_aarch64_for_test(&s_v4, &base_opts).unwrap();
+            assert!(
+                warm_v4.inc_reused_funcs >= 4,
+                "untouched sibling functions must still be reused on ctx-switch edit (got {})",
+                warm_v4.inc_reused_funcs
+            );
+            assert_eq!(
+                warm_v4.elf, cold_v4.elf,
+                "StoreCdylib context-switch edit must match cold ELF byte-for-byte (size={optimize_for_size}, restore={restore:?})"
+            );
+            verify_disasm_aarch64("a64_store_inc_v4", &warm_v4.elf);
+        }
+    }
+
+    // Corrupt all `.delta` files and confirm clean fallback to base `.bin` + exact cold ELF parity!
+    let mut corrupted_deltas = 0usize;
+    for entry in std::fs::read_dir(&inc_dir).unwrap().flatten() {
+        if entry.path().extension().and_then(|s| s.to_str()) == Some("delta") {
+            let mut bytes = std::fs::read(entry.path()).unwrap();
+            bytes[10] ^= 0xff;
+            std::fs::write(entry.path(), bytes).unwrap();
+            corrupted_deltas += 1;
+        }
+    }
+    assert!(
+        corrupted_deltas >= 4,
+        "expected 4 distinct mode .delta files"
+    );
+    let recover_opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: true,
+        optimize_for_size: true,
+        store_context_restore: StoreContextRestore::Shared,
+        verify: true,
+        jobs: 2,
+        inc_cache_dir: Some(inc_dir.clone()),
+        gen_fingerprint: gen_fp,
+        ..Default::default()
+    };
+    let cold_recover = compile_wasm_to_aarch64_for_test(
+        &s_v4,
+        &A64CompileOptions {
+            inc_cache_dir: None,
+            ..recover_opts.clone()
+        },
+    )
+    .unwrap();
+    let warm_recover = compile_wasm_to_aarch64_for_test(&s_v4, &recover_opts).unwrap();
+    assert_eq!(warm_recover.elf, cold_recover.elf);
+
+    // --- Part B: Cache isolation for verify: true vs verify: false and GC heap sizing ---
+    let bins_before_verify_false = count_ext(&inc_dir, "bin");
+    let vidx_before_verify_false = count_ext(&inc_dir, "vidx");
+    let verify_false_opts = A64CompileOptions {
+        verify: false,
+        ..recover_opts.clone()
+    };
+    let vf_first = compile_wasm_to_aarch64_for_test(&s_v4, &verify_false_opts).unwrap();
+    assert_eq!(
+        vf_first.inc_reused_funcs, 0,
+        "verify:false must NOT reuse verify:true cache entry"
+    );
+    assert_eq!(vf_first.elf, cold_recover.elf);
+    assert_eq!(
+        count_ext(&inc_dir, "bin"),
+        bins_before_verify_false + 1,
+        "verify:false must create a separate .bin cache entry"
+    );
+    assert_eq!(
+        count_ext(&inc_dir, "vidx"),
+        vidx_before_verify_false + 1,
+        "verify:false must create a separate .vidx cache entry"
+    );
+    let vf_second = compile_wasm_to_aarch64_for_test(&s_v4, &verify_false_opts).unwrap();
+    assert_eq!(vf_second.inc_reused_funcs, 8);
+    assert_eq!(vf_second.elf, cold_recover.elf);
+
+    // --- Part C: WasmGC StoreCdylib with safepoints + HELPER_STORE_BUMP shared allocation ---
+    let make_gc_store_mod = |edited_field: i32| -> Vec<u8> {
+        // Type 0: struct { (mut i32), (ref null 0) }
+        // Type 1: array (mut i32)
+        // Type 2: func (i32) -> i32
+        let types = section(
+            1,
+            &[
+                3, 0x5f, 2, 0x7f, 1, 0x63, 0, 1, // struct 0
+                0x5e, 0x7f, 1, // array 1
+                0x60, 1, 0x7f, 1, 0x7f, // func (i32) -> i32
+            ],
+        );
+        // Helper to build a GC-allocating function with live traced refs across multiple safepoints
+        // (hits HELPER_STORE_BUMP in Size mode and with >= 8 fixed allocs in Speed mode!).
+        let make_gc_body = |seed: i32| -> Vec<u8> {
+            let mut b = vec![
+                1, 1, 0x63, 0, // 1 local of (ref null 0)
+            ];
+            // Create initial struct -> local 1
+            b.push(0x41);
+            leb_i32(&mut b, seed);
+            b.extend_from_slice(&[0xd0, 0, 0xfb, 0, 0, 0x21, 1]); // struct.new 0 (seed, null)
+            // Chain 8 more struct.new allocations keeping local 1 live across each safepoint!
+            for k in 1..=8i32 {
+                b.push(0x20);
+                b.push(0);
+                b.push(0x41);
+                leb_i32(&mut b, seed + k);
+                b.extend_from_slice(&[0x6a, 0x20, 1, 0xfb, 0, 0, 0x21, 1]);
+            }
+            // Also allocate an array and read its len + struct field 0
+            b.extend_from_slice(&[
+                0x41, 7, 0x41, 4, 0xfb, 6, 1, 0xfb, 0x0f, // array.new 1 (7, 4); array.len
+                0x20, 1, 0xfb, 2, 0, 0, // struct.get 0 0
+                0x6a, 0x0b, // add; end
+            ]);
+            let mut enc = Vec::new();
+            leb_u32(&mut enc, b.len() as u32);
+            enc.extend_from_slice(&b);
+            enc
+        };
+        let mut bodies = Vec::new();
+        // d0..d4: 5 untouched GC functions with safepoints & HELPER_STORE_BUMP relocs
+        for k in 0..5i32 {
+            bodies.push(make_gc_body(10 + k * 13));
+        }
+        // d5: edited GC function
+        bodies.push(make_gc_body(edited_field));
+        wasm_module(&[
+            types,
+            func_sec(&[2; 6]),
+            export_sec(&[("g0", 0, 0), ("g5", 0, 5)]),
+            code_sec(&bodies),
+        ])
+    };
+
+    let gc_v1 = make_gc_store_mod(100);
+    let gc_v2 = make_gc_store_mod(250);
+    let gc_inc_dir = root.0.join("a64-gc-inc");
+    for optimize_for_size in [false, true] {
+        for restore in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
+            let gc_opts = A64CompileOptions {
+                target: X64Target::StoreCdylib,
+                optimize: true,
+                optimize_for_size,
+                store_context_restore: restore,
+                verify: false,
+                jobs: 4,
+                inc_cache_dir: Some(gc_inc_dir.clone()),
+                gen_fingerprint: gen_fp,
+                gc_initial_heap_bytes: 64 * 1024,
+                gc_max_heap_bytes: 1024 * 1024,
+                ..Default::default()
+            };
+            let gc_cold_opts = A64CompileOptions {
+                inc_cache_dir: None,
+                ..gc_opts.clone()
+            };
+            let cold_gc1 = compile_wasm_to_aarch64_for_test(&gc_v1, &gc_cold_opts).unwrap();
+            let pop_gc1 = compile_wasm_to_aarch64_for_test(&gc_v1, &gc_opts).unwrap();
+            assert_eq!(pop_gc1.inc_reused_funcs, 0);
+            assert_eq!(pop_gc1.elf, cold_gc1.elf);
+
+            let cold_gc2 = compile_wasm_to_aarch64_for_test(&gc_v2, &gc_cold_opts).unwrap();
+            let warm_gc2 = compile_wasm_to_aarch64_for_test(&gc_v2, &gc_opts).unwrap();
+            assert_eq!(
+                warm_gc2.inc_reused_funcs, 5,
+                "WasmGC 1-fn edit must reuse 5/6 functions (size={optimize_for_size}, restore={restore:?})"
+            );
+            assert_eq!(
+                warm_gc2.elf, cold_gc2.elf,
+                "WasmGC 1-fn edit must match cold ELF byte-for-byte including safepoint table! (size={optimize_for_size}, restore={restore:?})"
+            );
+            verify_disasm_aarch64("a64_store_gc_inc_v2", &warm_gc2.elf);
+        }
+    }
+    // Verify changing GC heap sizing isolates cache entries!
+    let gc_other_heap = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: true,
+        optimize_for_size: false,
+        store_context_restore: StoreContextRestore::Inline,
+        verify: false,
+        jobs: 2,
+        inc_cache_dir: Some(gc_inc_dir.clone()),
+        gen_fingerprint: gen_fp,
+        gc_initial_heap_bytes: 128 * 1024,
+        gc_max_heap_bytes: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    let heap_miss = compile_wasm_to_aarch64_for_test(&gc_v2, &gc_other_heap).unwrap();
+    assert_eq!(
+        heap_miss.inc_reused_funcs, 0,
+        "different gc_initial_heap_bytes/gc_max_heap_bytes must not collide in cache"
+    );
+
+    // --- Part D: startup layout and outline plans bypass incremental cache safely ---
+    // Build a StoreCdylib GC module where d0 & d1 have non-trivial calls + arithmetic chains
+    // (`has_calls == true` even with `optimize: true`) so both startup splitting AND real outlining run!
+    // Keep `leaf` un-inlinable via a small loop so d0 & d1 retain real `bl` calls and saved LR.
+    let mut leaf_ops = vec![0x41, 0, 0x21, 1, 0x03, 0x40];
+    leaf_ops.extend_from_slice(&[0x20, 0, 0x20, 1, 0x6a, 0x21, 0]);
+    leaf_ops.extend_from_slice(&[
+        0x20, 1, 0x41, 1, 0x6a, 0x22, 1, 0x41, 4, 0x48, 0x0d, 0, 0x0b, 0x20, 0,
+    ]);
+    let leaf_b = enc_body(&[(1, 0x7f)], &leaf_ops);
+    let mut gc_ops = vec![0x20, 0, 0x10, 2]; // call leaf -> saves LR!
+    // Alternating add/xor with param 0 is non-foldable and emits whitelisted outlineable words.
+    for k in 0..12 {
+        gc_ops.extend_from_slice(&[0x20, 0, if k % 2 == 0 { 0x6a } else { 0x73 }]);
+    }
+    // Keep a struct allocation escaping via global 0 so GC safepoints are also present!
+    gc_ops.extend_from_slice(&[0xfb, 0, 0, 0x24, 0, 0x23, 0, 0xfb, 2, 0, 0]);
+    let gc_b = enc_body(&[], &gc_ops);
+    let startup_wasm = wasm_module(&[
+        section(1, &[2, 0x5f, 1, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]),
+        func_sec(&[1, 1, 1]),
+        section(6, &[1, 0x63, 0, 1, 0xd0, 0, 0x0b]), // mut (ref null 0) global 0
+        export_sec(&[("a", 0, 0), ("b", 0, 1), ("leaf", 0, 2)]),
+        code_sec(&[gc_b.clone(), gc_b, leaf_b]),
+    ]);
+    let st_cache_dir = root.0.join("a64-startup-bypass");
+    let st_opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: true,
+        jobs: 2,
+        inc_cache_dir: Some(st_cache_dir.clone()),
+        gen_fingerprint: gen_fp,
+        ..Default::default()
+    };
+    let st_uncached = A64CompileOptions {
+        inc_cache_dir: None,
+        ..st_opts.clone()
+    };
+    // Populate normal cache first.
+    let normal_cold = compile_wasm_to_aarch64_for_test(&startup_wasm, &st_uncached).unwrap();
+    let normal_pop = compile_wasm_to_aarch64_for_test(&startup_wasm, &st_opts).unwrap();
+    assert_eq!(normal_pop.elf, normal_cold.elf);
+    let snapshot_dir = |dir: &std::path::Path| -> Vec<(String, Vec<u8>)> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    };
+    let before_bypass = snapshot_dir(&st_cache_dir);
+    assert!(!before_bypass.is_empty());
+
+    // 1. Startup capture (`startup: None`) with `inc_cache_dir: Some(...)` must bypass cache cleanly.
+    let (st_cap_cached, layout_cached) =
+        super::compile_wasm_to_aarch64_so_with_startup_layout(&startup_wasm, &st_opts, &[], None)
+            .unwrap();
+    let (st_cap_cold, _) = super::compile_wasm_to_aarch64_so_with_startup_layout(
+        &startup_wasm,
+        &st_uncached,
+        &[],
+        None,
+    )
+    .unwrap();
+    assert_eq!(st_cap_cached, st_cap_cold);
+
+    // 2. Active `NativeStartupPlan` with `inc_cache_dir: Some(...)` must bypass cache cleanly.
+    let st_plan = NativeStartupPlan::new(
+        crate::sha256::digest(&startup_wasm),
+        vec![NativeStartupFunction {
+            defined_ordinal: 0,
+            block_count: layout_cached.functions[0].blocks.len() as u32,
+            hot_blocks: vec![0],
+        }],
+        false,
+    )
+    .unwrap();
+    let (st_split_cached, _) = super::compile_wasm_to_aarch64_so_with_startup_layout(
+        &startup_wasm,
+        &st_opts,
+        &[],
+        Some(&st_plan),
+    )
+    .unwrap();
+    let (st_split_cold, _) = super::compile_wasm_to_aarch64_so_with_startup_layout(
+        &startup_wasm,
+        &st_uncached,
+        &[],
+        Some(&st_plan),
+    )
+    .unwrap();
+    assert_eq!(st_split_cached, st_split_cold);
+
+    // 3. Non-empty `NativeOutlinePlan` with `inc_cache_dir: Some(...)` must bypass cache cleanly
+    //    (both a rejected digest and a real successful outline plan must match uncached compile
+    //    without touching cached entries).
+    let bad_outline = NativeOutlinePlan::new(vec![NativeOutlineFunction {
+        defined_ordinal: 0,
+        body_sha256: [0u8; 32],
+        sites: vec![NativeOutlineSite {
+            start: 0,
+            end: 16,
+            group: 0,
+        }],
+    }])
+    .unwrap();
+    assert!(
+        super::compile_wasm_to_aarch64_so_with_layout_and_outline(
+            &startup_wasm,
+            &st_opts,
+            &[],
+            &bad_outline,
+        )
+        .is_err()
+    );
+    // Construct a real outline plan matching the exact pre-link arithmetic sequence of d0 & d1.
+    let mut outline_funcs = Vec::new();
+    for di in 0..2usize {
+        let range = layout_cached.functions[di].entry.clone();
+        let mut raw: Vec<u32> = st_cap_cold[range]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        for w in &mut raw {
+            if *w >> 26 == 0b100101 {
+                *w = 0x9400_0000;
+            }
+        }
+        let mut raw_bytes = Vec::with_capacity(raw.len() * 4);
+        for w in &raw {
+            raw_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        // Locate the first 6-word alternating add/eor chain emitted inside the body.
+        if let Some(start) = raw.windows(6).position(|w| {
+            w.iter()
+                .all(|&x| (x & 0xff20_0000) == 0x0b00_0000 || (x & 0xff20_0000) == 0x4a00_0000)
+        }) {
+            outline_funcs.push(NativeOutlineFunction {
+                defined_ordinal: di as u32,
+                body_sha256: crate::sha256::digest(&raw_bytes),
+                sites: vec![NativeOutlineSite {
+                    start: (start * 4) as u32,
+                    end: ((start + 6) * 4) as u32,
+                    group: 0,
+                }],
+            });
+        }
+    }
+    assert_eq!(
+        outline_funcs.len(),
+        2,
+        "expected both d0 and d1 to yield a real NativeOutlinePlan"
+    );
+    let real_outline = NativeOutlinePlan::new(outline_funcs).unwrap();
+    let outlined_cached = super::compile_wasm_to_aarch64_so_with_layout_and_outline(
+        &startup_wasm,
+        &st_opts,
+        &[],
+        &real_outline,
+    )
+    .unwrap();
+    let outlined_cold = super::compile_wasm_to_aarch64_so_with_layout_and_outline(
+        &startup_wasm,
+        &st_uncached,
+        &[],
+        &real_outline,
+    )
+    .unwrap();
+    assert_eq!(outlined_cached, outlined_cold);
+    assert_ne!(
+        outlined_cached, normal_cold.elf,
+        "real outline plan must transform the emitted ELF"
+    );
+
+    // Verify cache files on disk were NOT corrupted or mutated, and normal warm build still hits 3/3!
+    assert_eq!(snapshot_dir(&st_cache_dir), before_bypass);
+    let normal_warm = compile_wasm_to_aarch64_for_test(&startup_wasm, &st_opts).unwrap();
+    assert_eq!(normal_warm.inc_reused_funcs, 3);
+    assert_eq!(normal_warm.elf, normal_cold.elf);
+
+    let _ = std::fs::remove_dir_all(&root.0);
+}
+
+#[test]
+fn aarch64_regalloc_scratch_reuse_and_parallel_batch_determinism() {
+    use super::regalloc::{
+        A64AllocConfig, A64RegAllocScratch, allocate_with_config, allocate_with_config_and_scratch,
+    };
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_i32, section, type_sec, wasm_module,
+    };
+
+    // Build a 160-function StoreCdylib module mixing many tiny (`<= 96` SSA vals, hitting batch
+    // draining) and several larger multi-block functions to verify:
+    // 1. `allocate_with_config_and_scratch` matches fresh `allocate_with_config` on every function.
+    // 2. Parallel batched compilation (`jobs: 4`) is 100% byte-identical to `jobs: 1`.
+    // 3. Warm 1-fn edit reuses 159/160 functions and writes a compact `.delta` much smaller than `.bin`.
+    let make_many = |edited_val: i32| -> Vec<u8> {
+        let mut bodies = Vec::with_capacity(160);
+        for i in 0..160i32 {
+            if i == 159 {
+                let mut b = vec![0x20, 0, 0x41];
+                leb_i32(&mut b, edited_val);
+                b.push(0x6a);
+                bodies.push(enc_body(&[], &b));
+            } else if i % 20 == 0 {
+                // Larger multi-block loop function (> 96 SSA values after unroll)
+                let mut b = vec![0x41, 0, 0x21, 1, 0x41, 0, 0x21, 2, 0x03, 0x40];
+                for s in 0..6i32 {
+                    b.extend_from_slice(&[0x20, 1, 0x20, 2, 0x41]);
+                    leb_i32(&mut b, i + s + 3);
+                    b.extend_from_slice(&[0x6c, 0x6a, 0x21, 1]);
+                }
+                b.extend_from_slice(&[
+                    0x20, 2, 0x41, 1, 0x6a, 0x22, 2, 0x41, 8, 0x48, 0x0d, 0, 0x0b, 0x20, 1, 0x20,
+                    0, 0x6a,
+                ]);
+                bodies.push(enc_body(&[(2, 0x7f)], &b));
+            } else {
+                // Tiny leaf function (<= 96 SSA vals)
+                let mut b = vec![0x20, 0, 0x41];
+                leb_i32(&mut b, i * 7 + 1);
+                b.extend_from_slice(&[0x6a, 0x41, 3, 0x6c]);
+                bodies.push(enc_body(&[], &b));
+            }
+        }
+        wasm_module(&[
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            func_sec(&vec![0u32; 160]),
+            section(5, &[1, 0x01, 1, 1]),
+            export_sec(&[("f0", 0, 0), ("last", 0, 159)]),
+            code_sec(&bodies),
+        ])
+    };
+
+    let w1 = make_many(111);
+    let w2 = make_many(222);
+
+    // 1. Direct scratch-reuse exact equivalence test across all 160 functions.
+    let val =
+        wtime_validate::validate(&w1, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = crate::x64::module::admit_x64_module_for_target(
+        val.decoded(),
+        X64Target::StoreCdylib,
+        None,
+    )
+    .unwrap();
+    let cfg = A64AllocConfig {
+        is_store: true,
+        ..Default::default()
+    };
+    let mut shared_scratch = A64RegAllocScratch::default();
+    for fi in 0..160usize {
+        let ir = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, fi).unwrap();
+        let fresh = allocate_with_config(&ir, cfg, None).unwrap();
+        let reused = allocate_with_config_and_scratch(&ir, cfg, None, &mut shared_scratch).unwrap();
+        assert_eq!(fresh.locs, reused.locs, "locs mismatch on fn {fi}");
+        assert_eq!(fresh.block_order, reused.block_order);
+        assert_eq!(fresh.frame_size, reused.frame_size);
+        assert_eq!(fresh.used_callee_gp, reused.used_callee_gp);
+        assert_eq!(fresh.used_callee_fp, reused.used_callee_fp);
+        assert_eq!(fresh.saved_fp_lr_off, reused.saved_fp_lr_off);
+        assert_eq!(fresh.store_saved_ctx_off, reused.store_saved_ctx_off);
+    }
+
+    // 2. Parallel batching (`jobs: 4`) vs single-threaded (`jobs: 1`) determinism + `.delta` size.
+    let root = crate::build::create_fresh_test_root("wtime-aot-a64-batch-delta");
+    let inc_dir = root.0.join("a64-inc");
+    let j1 = compile_wasm_to_aarch64_for_test(
+        &w1,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            jobs: 1,
+            verify: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let j4 = compile_wasm_to_aarch64_for_test(
+        &w1,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            jobs: 4,
+            verify: false,
+            inc_cache_dir: Some(inc_dir.clone()),
+            gen_fingerprint: [0x55u8; 32],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        j1.elf, j4.elf,
+        "parallel batch compile must match jobs=1 byte-for-byte"
+    );
+
+    let cold_w2 = compile_wasm_to_aarch64_for_test(
+        &w2,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            jobs: 4,
+            verify: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let warm_w2 = compile_wasm_to_aarch64_for_test(
+        &w2,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            jobs: 4,
+            verify: false,
+            inc_cache_dir: Some(inc_dir.clone()),
+            gen_fingerprint: [0x55u8; 32],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(warm_w2.inc_reused_funcs, 159);
+    assert_eq!(warm_w2.elf, cold_w2.elf);
+
+    let bin_bytes: u64 = std::fs::read_dir(&inc_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("bin"))
+        .map(|e| e.metadata().unwrap().len())
+        .sum();
+    let delta_bytes: u64 = std::fs::read_dir(&inc_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("delta"))
+        .map(|e| e.metadata().unwrap().len())
+        .sum();
+    eprintln!(
+        "aarch64 160-fn StoreCdylib cache sizes: base .bin={bin_bytes} B, 1-fn .delta={delta_bytes} B"
+    );
+    assert!(
+        delta_bytes > 0 && delta_bytes * 10 < bin_bytes,
+        "1-fn .delta ({delta_bytes} B) should be >10x smaller than base .bin ({bin_bytes} B)"
+    );
+
+    let _ = std::fs::remove_dir_all(&root.0);
+}

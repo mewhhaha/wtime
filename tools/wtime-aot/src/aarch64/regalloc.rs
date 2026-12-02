@@ -194,6 +194,49 @@ pub fn layout_args(tys: &[Ty]) -> Result<A64AbiLayout, String> {
     })
 }
 
+fn layout_tys_stack_bytes(tys: &[Ty]) -> Result<i32, String> {
+    let (mut ng, mut nf, mut off) = (0usize, 0usize, 0i32);
+    for &ty in tys {
+        if ty.is_fp() {
+            if nf < CALL_FP_ARGS.len() {
+                nf += 1;
+            } else {
+                let (sz, al) = if ty == Ty::V128 { (16, 16) } else { (8, 8) };
+                off = align_i32(off, al)?;
+                off = off.checked_add(sz).ok_or("aarch64: arg stack overflow")?;
+            }
+        } else if ng < CALL_GP_ARGS.len() {
+            ng += 1;
+        } else {
+            off = align_i32(off, 8)?;
+            off = off.checked_add(8).ok_or("aarch64: arg stack overflow")?;
+        }
+    }
+    align_i32(off, 16)
+}
+
+fn layout_vals_stack_bytes(ir: &IrFunc, vals: &[Val]) -> Result<i32, String> {
+    let (mut ng, mut nf, mut off) = (0usize, 0usize, 0i32);
+    for &v in vals {
+        let ty = ir.val_tys[v.0 as usize];
+        if ty.is_fp() {
+            if nf < CALL_FP_ARGS.len() {
+                nf += 1;
+            } else {
+                let (sz, al) = if ty == Ty::V128 { (16, 16) } else { (8, 8) };
+                off = align_i32(off, al)?;
+                off = off.checked_add(sz).ok_or("aarch64: arg stack overflow")?;
+            }
+        } else if ng < CALL_GP_ARGS.len() {
+            ng += 1;
+        } else {
+            off = align_i32(off, 8)?;
+            off = off.checked_add(8).ok_or("aarch64: arg stack overflow")?;
+        }
+    }
+    align_i32(off, 16)
+}
+
 pub fn layout_rets(tys: &[Ty]) -> Result<A64AbiLayout, String> {
     layout_args(tys)
 }
@@ -511,6 +554,90 @@ fn pack_spill_slots(
     Ok(end)
 }
 
+/// Reusable per-worker scratch buffers for [`allocate_with_config_and_scratch`], eliminating
+/// per-function CFG, liveness, interval, and hint heap allocations across functions.
+#[derive(Default)]
+pub struct A64RegAllocScratch {
+    succ_offs: Vec<u32>,
+    succ_data: Vec<u32>,
+    succ_seen: Vec<u32>,
+    visited: Vec<bool>,
+    post: Vec<u32>,
+    dfs: Vec<(u32, usize)>,
+    rpo_pos: Vec<u32>,
+    is_trap_blk: Vec<bool>,
+    has_call_blk: Vec<bool>,
+    has_store_blk: Vec<bool>,
+    has_unchecked_mem_blk: Vec<bool>,
+    placed: Vec<bool>,
+    ord_of: Vec<u32>,
+    block_start: Vec<u32>,
+    block_end: Vec<u32>,
+    def_pos: Vec<u32>,
+    def_block: Vec<u32>,
+    cross_block: Vec<bool>,
+    last_use: Vec<u32>,
+    val_remat: Vec<Option<A64RematConst>>,
+    val_remat_addr: Vec<Option<(u32, i32, bool)>>,
+    clobbers: Vec<(u32, u32, u32)>,
+    slp_bcast_avoid_v0: Vec<u32>,
+    gc_safepoint_pos: Vec<u32>,
+    gc_safepoint_blocks: Vec<bool>,
+    used_by_gc_alloc: Vec<bool>,
+    cb_id: Vec<u32>,
+    cb_vals: Vec<u32>,
+    iv_start: Vec<u32>,
+    cb_segments: Vec<Vec<(u32, u32)>>,
+    block_last: Vec<u32>,
+    live_use: Vec<u64>,
+    live_def: Vec<u64>,
+    live_in: Vec<u64>,
+    live_out: Vec<u64>,
+    loop_depth: Vec<u8>,
+    rpo_pred_counts: Vec<u32>,
+    rpo_pred_offs: Vec<u32>,
+    rpo_pred_data: Vec<u32>,
+    backedges: Vec<(u32, u32)>,
+    rpo_depth: Vec<u8>,
+    loop_seen: Vec<u32>,
+    loop_wl: Vec<u32>,
+    val_weight: Vec<u32>,
+    max_use_loop_depth: Vec<u8>,
+    hint_gp: Vec<Option<Reg>>,
+    hint_fp: Vec<Option<VReg>>,
+    hint_peers: Vec<[u32; 4]>,
+    first_edge_arg: Vec<u32>,
+    val_clob_gp: Vec<u32>,
+    val_clob_fp: Vec<u32>,
+    segs_pool: Vec<(u32, u32)>,
+    gp_ivs: Vec<Interval>,
+    fp_ivs: Vec<Interval>,
+    assigned: Vec<bool>,
+    active_gp: Vec<ActiveEntry>,
+    active_fp: Vec<ActiveEntry>,
+    gc_live_stamp: Vec<u32>,
+    gc_live_vals: Vec<u32>,
+}
+
+const SCRATCH_RECYCLE_CAP: usize = 4096;
+
+#[inline]
+fn reset_fill<T: Copy>(v: &mut Vec<T>, len: usize, fill: T) {
+    v.clear();
+    if v.capacity() > 16_384 && len <= SCRATCH_RECYCLE_CAP {
+        v.shrink_to(SCRATCH_RECYCLE_CAP);
+    }
+    v.resize(len, fill);
+}
+
+#[inline]
+fn reset_clear<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > 16_384 {
+        v.shrink_to(SCRATCH_RECYCLE_CAP);
+    }
+}
+
 pub fn allocate(ir: &IrFunc, budget: Option<&CompileBudget>) -> Result<A64AllocResult, String> {
     allocate_with_config(ir, A64AllocConfig::default(), budget)
 }
@@ -520,31 +647,52 @@ pub fn allocate_with_config(
     cfg: A64AllocConfig,
     budget: Option<&CompileBudget>,
 ) -> Result<A64AllocResult, String> {
+    let mut scratch = A64RegAllocScratch::default();
+    allocate_with_config_and_scratch(ir, cfg, budget, &mut scratch)
+}
+
+/// Same as [`allocate_with_config`], reusing worker-local [`A64RegAllocScratch`] buffers
+/// across functions.
+pub fn allocate_with_config_and_scratch(
+    ir: &IrFunc,
+    cfg: A64AllocConfig,
+    budget: Option<&CompileBudget>,
+    scratch: &mut A64RegAllocScratch,
+) -> Result<A64AllocResult, String> {
     let n_blocks = ir.blocks.len();
     let n_vals = ir.val_tys.len();
 
     // 1. RPO over reachable blocks + 2-pass hot-fallthrough trace layout (sinking cold trap/abort
-    //    blocks to the tail and linearizing single-pred triangle `if` diamonds).
-    let mut succs: Vec<Vec<u32>> = vec![Vec::new(); n_blocks];
+    //    blocks to the tail and linearizing single-pred triangle `if` diamonds) using flat CSR
+    //    successor arrays in `scratch`.
+    reset_fill(&mut scratch.succ_seen, n_blocks, u32::MAX);
+    reset_clear(&mut scratch.succ_offs);
+    reset_clear(&mut scratch.succ_data);
+    scratch.succ_offs.reserve(n_blocks + 1);
+    scratch.succ_offs.push(0);
     for (bi, bb) in ir.blocks.iter().enumerate() {
+        let stamp = bi as u32;
+        let mut push_succ = |sid: u32| {
+            let su = sid as usize;
+            if scratch.succ_seen[su] != stamp {
+                scratch.succ_seen[su] = stamp;
+                scratch.succ_data.push(sid);
+            }
+        };
         match bb.term {
-            Term::Jump { target, .. } => succs[bi].push(target.0),
+            Term::Jump { target, .. } => push_succ(target.0),
             Term::BranchIf {
                 then_bb, else_bb, ..
             }
             | Term::CmpBranch {
                 then_bb, else_bb, ..
             } => {
-                succs[bi].push(then_bb.0);
-                if else_bb != then_bb {
-                    succs[bi].push(else_bb.0);
-                }
+                push_succ(then_bb.0);
+                push_succ(else_bb.0);
             }
             Term::BrTable { table_idx, .. } => {
                 for &(t, _) in &ir.br_tables[table_idx as usize].unique_edges {
-                    if !succs[bi].contains(&t.0) {
-                        succs[bi].push(t.0);
-                    }
+                    push_succ(t.0);
                 }
             }
             Term::CallCatch {
@@ -553,10 +701,8 @@ pub fn allocate_with_config(
             | Term::CallIndirectCatch {
                 ok_bb, catch_bb, ..
             } => {
-                succs[bi].push(ok_bb.0);
-                if catch_bb != ok_bb {
-                    succs[bi].push(catch_bb.0);
-                }
+                push_succ(ok_bb.0);
+                push_succ(catch_bb.0);
             }
             Term::Return { .. }
             | Term::ReturnCall { .. }
@@ -564,37 +710,55 @@ pub fn allocate_with_config(
             | Term::ThrowActive
             | Term::Unreachable => {}
         }
+        scratch.succ_offs.push(scratch.succ_data.len() as u32);
     }
-    let mut visited = vec![false; n_blocks];
-    let mut post = Vec::with_capacity(n_blocks);
-    let mut dfs = vec![(0u32, 0usize)];
-    visited[0] = true;
-    while let Some((b, si)) = dfs.last_mut() {
+    let succ_offs = &scratch.succ_offs;
+    let succ_data = &scratch.succ_data;
+    let succs_of = |b: usize| -> &[u32] {
+        let s = succ_offs[b] as usize;
+        let e = succ_offs[b + 1] as usize;
+        &succ_data[s..e]
+    };
+
+    reset_fill(&mut scratch.visited, n_blocks, false);
+    reset_clear(&mut scratch.post);
+    scratch.post.reserve(n_blocks);
+    reset_clear(&mut scratch.dfs);
+    scratch.dfs.push((0u32, 0usize));
+    scratch.visited[0] = true;
+    while let Some((b, si)) = scratch.dfs.last_mut() {
         let cur = *b as usize;
-        if *si < succs[cur].len() {
-            let nxt = succs[cur][*si];
+        let row = succs_of(cur);
+        if *si < row.len() {
+            let nxt = row[*si];
             *si += 1;
-            if !visited[nxt as usize] {
-                visited[nxt as usize] = true;
-                dfs.push((nxt, 0));
+            if !scratch.visited[nxt as usize] {
+                scratch.visited[nxt as usize] = true;
+                scratch.dfs.push((nxt, 0));
             }
         } else {
-            post.push(*b);
-            dfs.pop();
+            scratch.post.push(*b);
+            scratch.dfs.pop();
         }
     }
-    post.reverse();
-    let mut rpo_pos = vec![u32::MAX; n_blocks];
+    scratch.post.reverse();
+    let post = &scratch.post;
+    reset_fill(&mut scratch.rpo_pos, n_blocks, u32::MAX);
+    let rpo_pos = &mut scratch.rpo_pos;
     for (ri, &b) in post.iter().enumerate() {
         rpo_pos[b as usize] = ri as u32;
     }
 
     // Cold trap/unreachable block identification + hotness metadata for trace layout.
-    let mut is_trap_blk = vec![false; n_blocks];
-    let mut has_call_blk = vec![false; n_blocks];
-    let mut has_store_blk = vec![false; n_blocks];
-    let mut has_unchecked_mem_blk = vec![false; n_blocks];
-    for &b in &post {
+    reset_fill(&mut scratch.is_trap_blk, n_blocks, false);
+    reset_fill(&mut scratch.has_call_blk, n_blocks, false);
+    reset_fill(&mut scratch.has_store_blk, n_blocks, false);
+    reset_fill(&mut scratch.has_unchecked_mem_blk, n_blocks, false);
+    let is_trap_blk = &mut scratch.is_trap_blk;
+    let has_call_blk = &mut scratch.has_call_blk;
+    let has_store_blk = &mut scratch.has_store_blk;
+    let has_unchecked_mem_blk = &mut scratch.has_unchecked_mem_blk;
+    for &b in post {
         let bu = b as usize;
         let bb = &ir.blocks[bu];
         let mut trap = matches!(bb.term, Term::Unreachable | Term::ThrowActive);
@@ -634,7 +798,8 @@ pub fn allocate_with_config(
         if b == 0 || is_trap_blk[bu] {
             continue;
         }
-        if !succs[bu].is_empty() && succs[bu].iter().all(|&s| is_trap_blk[s as usize]) {
+        let row = succs_of(bu);
+        if !row.is_empty() && row.iter().all(|&s| is_trap_blk[s as usize]) {
             is_trap_blk[bu] = true;
         }
     }
@@ -646,7 +811,7 @@ pub fn allocate_with_config(
             s += 1000;
         }
         let cbb = &ir.blocks[cu];
-        let backedges_to_placed_hdr = succs[cu]
+        let backedges_to_placed_hdr = succs_of(cu)
             .iter()
             .any(|&x| placed[x as usize] && ir.blocks[x as usize].is_loop_header);
         if cbb.is_loop_header || backedges_to_placed_hdr {
@@ -675,9 +840,10 @@ pub fn allocate_with_config(
     };
 
     let mut block_order = Vec::with_capacity(post.len());
-    let mut placed = vec![false; n_blocks];
+    reset_fill(&mut scratch.placed, n_blocks, false);
+    let placed = &mut scratch.placed;
     for pass in 0..2 {
-        for &seed in &post {
+        for &seed in post {
             if placed[seed as usize] {
                 continue;
             }
@@ -702,8 +868,8 @@ pub fn allocate_with_config(
                         let e_ok = !placed[else_bb.0 as usize] && else_bb != then_bb;
                         match (t_ok, e_ok) {
                             (true, true) => {
-                                let mut ts = cand_score(then_bb.0, &placed);
-                                let mut es = cand_score(else_bb.0, &placed);
+                                let mut ts = cand_score(then_bb.0, placed);
+                                let mut es = cand_score(else_bb.0, placed);
                                 let resolve_merge = |b: u32| -> u32 {
                                     let bb = &ir.blocks[b as usize];
                                     if bb.params.is_empty()
@@ -769,43 +935,49 @@ pub fn allocate_with_config(
         }
     }
     let n_ord = block_order.len();
-    let mut ord_of = vec![u32::MAX; n_blocks];
+    reset_fill(&mut scratch.ord_of, n_blocks, u32::MAX);
+    let ord_of = &mut scratch.ord_of;
     for (oi, &b) in block_order.iter().enumerate() {
         ord_of[b as usize] = oi as u32;
     }
 
     // 2. Linear program points, call/helper clobbers, remat constants, and outgoing stack-arg/return-buffer sizes.
-    let mut block_start = vec![0u32; n_ord];
-    let mut block_end = vec![0u32; n_ord];
-    let mut def_pos = vec![u32::MAX; n_vals];
-    let mut def_block = vec![u32::MAX; n_vals];
-    let mut cross_block = vec![false; n_vals];
-    let mut last_use = vec![0u32; n_vals];
-    let mut val_remat: Vec<Option<A64RematConst>> = vec![None; n_vals];
-    let mut val_remat_addr: Vec<Option<(u32, i32, bool)>> = vec![None; n_vals];
-    let mut clobbers: Vec<(u32, u32, u32)> = Vec::new();
-    let mut slp_bcast_avoid_v0: Vec<u32> = Vec::new();
-    let mut gc_safepoint_pos: Vec<u32> = Vec::new();
-    let mut gc_safepoint_blocks: Vec<bool> = if ir.uses_gc {
-        vec![false; n_ord]
+    reset_fill(&mut scratch.block_start, n_ord, 0u32);
+    reset_fill(&mut scratch.block_end, n_ord, 0u32);
+    reset_fill(&mut scratch.def_pos, n_vals, u32::MAX);
+    reset_fill(&mut scratch.def_block, n_vals, u32::MAX);
+    reset_fill(&mut scratch.cross_block, n_vals, false);
+    reset_fill(&mut scratch.last_use, n_vals, 0u32);
+    reset_fill(&mut scratch.val_remat, n_vals, None);
+    reset_fill(&mut scratch.val_remat_addr, n_vals, None);
+    reset_clear(&mut scratch.clobbers);
+    reset_clear(&mut scratch.slp_bcast_avoid_v0);
+    reset_clear(&mut scratch.gc_safepoint_pos);
+    if ir.uses_gc {
+        reset_fill(&mut scratch.gc_safepoint_blocks, n_ord, false);
+        reset_fill(&mut scratch.used_by_gc_alloc, n_vals, false);
     } else {
-        Vec::new()
-    };
-    let mut used_by_gc_alloc: Vec<bool> = if ir.uses_gc {
-        vec![false; n_vals]
-    } else {
-        Vec::new()
-    };
+        reset_clear(&mut scratch.gc_safepoint_blocks);
+        reset_clear(&mut scratch.used_by_gc_alloc);
+    }
+    let block_start = &mut scratch.block_start;
+    let block_end = &mut scratch.block_end;
+    let def_pos = &mut scratch.def_pos;
+    let def_block = &mut scratch.def_block;
+    let cross_block = &mut scratch.cross_block;
+    let last_use = &mut scratch.last_use;
+    let val_remat = &mut scratch.val_remat;
+    let val_remat_addr = &mut scratch.val_remat_addr;
+    let clobbers = &mut scratch.clobbers;
+    let slp_bcast_avoid_v0 = &mut scratch.slp_bcast_avoid_v0;
+    let gc_safepoint_pos = &mut scratch.gc_safepoint_pos;
+    let gc_safepoint_blocks = &mut scratch.gc_safepoint_blocks;
+    let used_by_gc_alloc = &mut scratch.used_by_gc_alloc;
     let mut max_out_args = 0i32;
     let mut max_ret_buf = 0i32;
     let mut has_calls = false;
     let mut needs_store_saved_ctx = false;
-    let self_param_tys: Vec<Ty> = ir
-        .params
-        .iter()
-        .map(|&pv| ir.val_tys[pv.0 as usize])
-        .collect();
-    let self_param_stack = layout_args(&self_param_tys)?.stack_bytes;
+    let self_param_stack = layout_vals_stack_bytes(ir, &ir.params)?;
     let mut pos = 0u32;
 
     for (oi, &bid) in block_order.iter().enumerate() {
@@ -851,18 +1023,10 @@ pub fn allocate_with_config(
                     }
                     has_calls = true;
                     clobbers.push((pos, MASK_GP_CALLER, MASK_FP_CALLER));
-                    let arg_tys: Vec<Ty> = ir
-                        .pool_slice(args)
-                        .iter()
-                        .map(|&v| ir.val_tys[v.0 as usize])
-                        .collect();
-                    let ret_tys: Vec<Ty> = ir
-                        .pool_slice(rets)
-                        .iter()
-                        .map(|&v| ir.val_tys[v.0 as usize])
-                        .collect();
-                    max_out_args = max_out_args.max(layout_args(&arg_tys)?.stack_bytes);
-                    max_ret_buf = max_ret_buf.max(layout_rets(&ret_tys)?.stack_bytes);
+                    max_out_args =
+                        max_out_args.max(layout_vals_stack_bytes(ir, ir.pool_slice(args))?);
+                    max_ret_buf =
+                        max_ret_buf.max(layout_vals_stack_bytes(ir, ir.pool_slice(rets))?);
                     for &rv in ir.pool_slice(rets) {
                         def_pos[rv.0 as usize] = pos + 1;
                         def_block[rv.0 as usize] = oi as u32;
@@ -984,18 +1148,11 @@ pub fn allocate_with_config(
                     gc_safepoint_pos.push(pos);
                     gc_safepoint_blocks[oi] = true;
                 }
-                let arg_tys: Vec<Ty> = ir
-                    .pool_slice(args)
-                    .iter()
-                    .map(|&v| ir.val_tys[v.0 as usize])
-                    .collect();
-                let ret_tys: Vec<Ty> = ir.blocks[ok_bb.0 as usize]
-                    .params
-                    .iter()
-                    .map(|&v| ir.val_tys[v.0 as usize])
-                    .collect();
-                max_out_args = max_out_args.max(layout_args(&arg_tys)?.stack_bytes);
-                max_ret_buf = max_ret_buf.max(layout_rets(&ret_tys)?.stack_bytes);
+                max_out_args = max_out_args.max(layout_vals_stack_bytes(ir, ir.pool_slice(args))?);
+                max_ret_buf = max_ret_buf.max(layout_vals_stack_bytes(
+                    ir,
+                    &ir.blocks[ok_bb.0 as usize].params,
+                )?);
             }
             Term::CallIndirectCatch {
                 idx,
@@ -1032,18 +1189,11 @@ pub fn allocate_with_config(
                     gc_safepoint_pos.push(pos);
                     gc_safepoint_blocks[oi] = true;
                 }
-                let arg_tys: Vec<Ty> = ir
-                    .pool_slice(args)
-                    .iter()
-                    .map(|&v| ir.val_tys[v.0 as usize])
-                    .collect();
-                let ret_tys: Vec<Ty> = ir.blocks[ok_bb.0 as usize]
-                    .params
-                    .iter()
-                    .map(|&v| ir.val_tys[v.0 as usize])
-                    .collect();
-                max_out_args = max_out_args.max(layout_args(&arg_tys)?.stack_bytes);
-                max_ret_buf = max_ret_buf.max(layout_rets(&ret_tys)?.stack_bytes);
+                max_out_args = max_out_args.max(layout_vals_stack_bytes(ir, ir.pool_slice(args))?);
+                max_ret_buf = max_ret_buf.max(layout_vals_stack_bytes(
+                    ir,
+                    &ir.blocks[ok_bb.0 as usize].params,
+                )?);
             }
             Term::ReturnCall { args, .. } | Term::ReturnCallIndirect { args, .. } => {
                 bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
@@ -1053,12 +1203,7 @@ pub fn allocate_with_config(
                         cross_block[vi] = true;
                     }
                 });
-                let arg_tys: Vec<Ty> = ir
-                    .pool_slice(args)
-                    .iter()
-                    .map(|&v| ir.val_tys[v.0 as usize])
-                    .collect();
-                let arg_stack = layout_args(&arg_tys)?.stack_bytes;
+                let arg_stack = layout_vals_stack_bytes(ir, ir.pool_slice(args))?;
                 if cfg.is_store {
                     max_out_args = max_out_args.max(arg_stack);
                 } else if arg_stack > self_param_stack {
@@ -1087,18 +1232,39 @@ pub fn allocate_with_config(
 
     // 3. Exact backward dataflow liveness over cross-block values, bounded by
     //    `MAX_LIVENESS_BYTES`, `MAX_LIVENESS_WORK_UNITS`, and `CompileBudget`.
-    let mut cb_id = vec![u32::MAX; n_vals];
-    let mut cb_vals: Vec<u32> = Vec::new();
+    reset_fill(&mut scratch.cb_id, n_vals, u32::MAX);
+    reset_clear(&mut scratch.cb_vals);
+    let cb_id = &mut scratch.cb_id;
+    let cb_vals = &mut scratch.cb_vals;
     for vi in 0..n_vals {
         if cross_block[vi] && def_pos[vi] != u32::MAX {
             cb_id[vi] = cb_vals.len() as u32;
             cb_vals.push(vi as u32);
         }
     }
-    let mut iv_start = def_pos.clone();
-    let mut iv_end = last_use;
+    scratch.iv_start.clear();
+    if scratch.iv_start.capacity() > 16_384 && n_vals <= SCRATCH_RECYCLE_CAP {
+        scratch.iv_start.shrink_to(SCRATCH_RECYCLE_CAP);
+    }
+    scratch.iv_start.extend_from_slice(def_pos);
+    let iv_start = &mut scratch.iv_start;
+    let iv_end = last_use;
     let n_cb = cb_vals.len();
-    let mut cb_segments = vec![Vec::<(u32, u32)>::new(); n_cb];
+    if scratch.cb_segments.len() > SCRATCH_RECYCLE_CAP && n_cb <= SCRATCH_RECYCLE_CAP {
+        scratch.cb_segments.truncate(SCRATCH_RECYCLE_CAP);
+        scratch.cb_segments.shrink_to(SCRATCH_RECYCLE_CAP);
+    }
+    for segs in scratch.cb_segments.iter_mut().take(n_cb) {
+        segs.clear();
+        if segs.capacity() > 256 {
+            segs.shrink_to(64);
+        }
+    }
+    if scratch.cb_segments.len() < n_cb {
+        scratch.cb_segments.resize_with(n_cb, Vec::new);
+    }
+    let cb_segments = &mut scratch.cb_segments;
+    let mut retain_segments = n_cb > 0;
     let mut saved_live_out: Vec<u64> = Vec::new();
     let mut saved_live_words = 0usize;
     if n_cb > 0 {
@@ -1121,17 +1287,19 @@ pub fn allocate_with_config(
             Some(b) => Some(b.reserve_liveness(matrix_bytes)?),
             None => None,
         };
-        let alloc_zero_u64 = |len: usize| -> Result<Vec<u64>, String> {
-            let mut v = Vec::new();
-            v.try_reserve_exact(len)
-                .map_err(|_| "aarch64: liveness table allocation failed".to_string())?;
+        let prepare_zero_u64 = |mut v: Vec<u64>, len: usize| -> Result<Vec<u64>, String> {
+            v.clear();
+            if v.capacity() < len {
+                v.try_reserve_exact(len)
+                    .map_err(|_| "aarch64: liveness table allocation failed".to_string())?;
+            }
             v.resize(len, 0u64);
             Ok(v)
         };
-        let mut live_use = alloc_zero_u64(matrix_words)?;
-        let mut live_def = alloc_zero_u64(matrix_words)?;
-        let mut live_in = alloc_zero_u64(matrix_words)?;
-        let mut live_out = alloc_zero_u64(matrix_words)?;
+        let mut live_use = prepare_zero_u64(std::mem::take(&mut scratch.live_use), matrix_words)?;
+        let mut live_def = prepare_zero_u64(std::mem::take(&mut scratch.live_def), matrix_words)?;
+        let mut live_in = prepare_zero_u64(std::mem::take(&mut scratch.live_in), matrix_words)?;
+        let mut live_out = prepare_zero_u64(std::mem::take(&mut scratch.live_out), matrix_words)?;
         for (oi, &bid) in block_order.iter().enumerate() {
             let bb = &ir.blocks[bid as usize];
             let base = oi * words;
@@ -1192,7 +1360,7 @@ pub fn allocate_with_config(
             for oi in (0..n_ord).rev() {
                 let bid = block_order[oi] as usize;
                 let base = oi * words;
-                for &sid in &succs[bid] {
+                for &sid in succs_of(bid) {
                     let soi = ord_of[sid as usize];
                     if soi == u32::MAX {
                         continue;
@@ -1232,8 +1400,8 @@ pub fn allocate_with_config(
         // Preserve holes between live blocks. Bound auxiliary segment storage
         // independently of the dataflow matrices on highly fragmented CFGs.
         let mut segment_count = 0usize;
-        let mut retain_segments = true;
-        let mut block_last = vec![0; n_cb];
+        reset_fill(&mut scratch.block_last, n_cb, 0u32);
+        let block_last = &mut scratch.block_last;
         for oi in 0..n_ord {
             let base = oi * words;
             let bs = block_start[oi];
@@ -1280,7 +1448,6 @@ pub fn allocate_with_config(
                                 segment_count += 1;
                                 if segment_count >= MAX_LIVENESS_BYTES / 32 {
                                     retain_segments = false;
-                                    cb_segments.clear();
                                 }
                             }
                         }
@@ -1297,45 +1464,84 @@ pub fn allocate_with_config(
         if ir.uses_gc && !gc_safepoint_pos.is_empty() {
             saved_live_out = live_out;
             saved_live_words = words;
+        } else if live_out.capacity() <= SCRATCH_RECYCLE_CAP {
+            scratch.live_out = live_out;
+        }
+        if live_use.capacity() <= SCRATCH_RECYCLE_CAP {
+            scratch.live_use = live_use;
+        }
+        if live_def.capacity() <= SCRATCH_RECYCLE_CAP {
+            scratch.live_def = live_def;
+        }
+        if live_in.capacity() <= SCRATCH_RECYCLE_CAP {
+            scratch.live_in = live_in;
         }
     }
 
     // 3b. Loop depth, spill-weight estimation, ABI register hints, and coalescing peer hints.
-    let mut loop_depth = vec![0u8; n_ord];
+    reset_fill(&mut scratch.loop_depth, n_ord, 0u8);
+    let loop_depth = &mut scratch.loop_depth;
     if n_ord > 1 {
-        let mut preds_rpo: Vec<Vec<u32>> = vec![Vec::new(); post.len()];
-        let mut backedges: Vec<(u32, u32)> = Vec::new();
+        let n_rpo = post.len();
+        reset_fill(&mut scratch.rpo_pred_counts, n_rpo, 0u32);
+        reset_clear(&mut scratch.backedges);
         for (ri, &bid) in post.iter().enumerate() {
-            for &sid in &succs[bid as usize] {
+            for &sid in succs_of(bid as usize) {
                 let sri = rpo_pos[sid as usize];
                 if sri != u32::MAX {
-                    preds_rpo[sri as usize].push(ri as u32);
+                    scratch.rpo_pred_counts[sri as usize] += 1;
                     if sri <= ri as u32 {
-                        backedges.push((ri as u32, sri));
+                        scratch.backedges.push((ri as u32, sri));
                     }
                 }
             }
         }
-        if !backedges.is_empty() {
-            let mut rpo_depth = vec![0u8; post.len()];
-            let mut seen = vec![0u32; post.len()];
-            let mut wl = Vec::new();
+        if !scratch.backedges.is_empty() {
+            reset_clear(&mut scratch.rpo_pred_offs);
+            scratch.rpo_pred_offs.reserve(n_rpo + 1);
+            let mut total_preds = 0u32;
+            scratch.rpo_pred_offs.push(0);
+            for &cnt in &scratch.rpo_pred_counts {
+                total_preds += cnt;
+                scratch.rpo_pred_offs.push(total_preds);
+            }
+            reset_fill(&mut scratch.rpo_pred_data, total_preds as usize, 0u32);
+            scratch.rpo_pred_counts.fill(0);
+            for (ri, &bid) in post.iter().enumerate() {
+                for &sid in succs_of(bid as usize) {
+                    let sri = rpo_pos[sid as usize];
+                    if sri != u32::MAX {
+                        let su = sri as usize;
+                        let pos =
+                            (scratch.rpo_pred_offs[su] + scratch.rpo_pred_counts[su]) as usize;
+                        scratch.rpo_pred_counts[su] += 1;
+                        scratch.rpo_pred_data[pos] = ri as u32;
+                    }
+                }
+            }
+            reset_fill(&mut scratch.rpo_depth, n_rpo, 0u8);
+            reset_fill(&mut scratch.loop_seen, n_rpo, 0u32);
+            reset_clear(&mut scratch.loop_wl);
             let mut stamp = 0u32;
-            for (latch, header) in backedges {
+            for &(latch, header) in &scratch.backedges {
                 stamp = stamp.wrapping_add(1);
-                seen[header as usize] = stamp;
-                rpo_depth[header as usize] = rpo_depth[header as usize].saturating_add(1).min(4);
+                scratch.loop_seen[header as usize] = stamp;
+                scratch.rpo_depth[header as usize] =
+                    scratch.rpo_depth[header as usize].saturating_add(1).min(4);
                 if latch != header {
-                    seen[latch as usize] = stamp;
-                    rpo_depth[latch as usize] = rpo_depth[latch as usize].saturating_add(1).min(4);
-                    wl.push(latch);
-                    while let Some(u) = wl.pop() {
-                        for &p in &preds_rpo[u as usize] {
-                            if p > header && seen[p as usize] != stamp {
-                                seen[p as usize] = stamp;
-                                rpo_depth[p as usize] =
-                                    rpo_depth[p as usize].saturating_add(1).min(4);
-                                wl.push(p);
+                    scratch.loop_seen[latch as usize] = stamp;
+                    scratch.rpo_depth[latch as usize] =
+                        scratch.rpo_depth[latch as usize].saturating_add(1).min(4);
+                    scratch.loop_wl.push(latch);
+                    while let Some(u) = scratch.loop_wl.pop() {
+                        let ps = scratch.rpo_pred_offs[u as usize] as usize;
+                        let pe = scratch.rpo_pred_offs[u as usize + 1] as usize;
+                        for &p in &scratch.rpo_pred_data[ps..pe] {
+                            if p > header && scratch.loop_seen[p as usize] != stamp {
+                                scratch.loop_seen[p as usize] = stamp;
+                                scratch.rpo_depth[p as usize] =
+                                    scratch.rpo_depth[p as usize].saturating_add(1).min(4);
+                                scratch.loop_wl.push(p);
                             }
                         }
                     }
@@ -1344,7 +1550,7 @@ pub fn allocate_with_config(
             for (ri, &bid) in post.iter().enumerate() {
                 let oi = ord_of[bid as usize] as usize;
                 if oi < n_ord {
-                    loop_depth[oi] = rpo_depth[ri];
+                    loop_depth[oi] = scratch.rpo_depth[ri];
                 }
             }
         }
@@ -1354,7 +1560,7 @@ pub fn allocate_with_config(
     // memory with the most loop reads, weighting nested loops more heavily.
     let cached_host_ro = if cfg.host_ro_mask != 0 {
         let mut weights = [0u32; 64];
-        for (&bid, &depth) in block_order.iter().zip(&loop_depth) {
+        for (&bid, &depth) in block_order.iter().zip(loop_depth.iter()) {
             if depth == 0 {
                 continue;
             }
@@ -1384,13 +1590,19 @@ pub fn allocate_with_config(
         0
     };
 
-    let mut val_weight = vec![0u32; n_vals];
-    let mut max_use_loop_depth = vec![0u8; n_vals];
-    let mut hint_gp: Vec<Option<Reg>> = vec![None; n_vals];
-    let mut hint_fp: Vec<Option<VReg>> = vec![None; n_vals];
-    let mut hint_peers: Vec<[u32; 4]> = vec![[u32::MAX; 4]; n_vals];
-    let mut first_edge_arg = vec![u32::MAX; n_vals];
-    let add_peer = |peers: &mut Vec<[u32; 4]>, a: u32, b: u32| {
+    reset_fill(&mut scratch.val_weight, n_vals, 0u32);
+    reset_fill(&mut scratch.max_use_loop_depth, n_vals, 0u8);
+    reset_fill(&mut scratch.hint_gp, n_vals, None);
+    reset_fill(&mut scratch.hint_fp, n_vals, None);
+    reset_fill(&mut scratch.hint_peers, n_vals, [u32::MAX; 4]);
+    reset_fill(&mut scratch.first_edge_arg, n_vals, u32::MAX);
+    let val_weight = &mut scratch.val_weight;
+    let max_use_loop_depth = &mut scratch.max_use_loop_depth;
+    let hint_gp = &mut scratch.hint_gp;
+    let hint_fp = &mut scratch.hint_fp;
+    let hint_peers = &mut scratch.hint_peers;
+    let first_edge_arg = &mut scratch.first_edge_arg;
+    let add_peer = |peers: &mut [[u32; 4]], a: u32, b: u32| {
         if a == b {
             return;
         }
@@ -1407,12 +1619,17 @@ pub fn allocate_with_config(
     };
 
     if !ir.params.is_empty() {
-        let p_layout = layout_args(&self_param_tys)?;
-        for (&pv, slot) in ir.params.iter().zip(p_layout.slots) {
-            match slot {
-                A64AbiSlot::Gp(g) => hint_gp[pv.0 as usize] = Some(g),
-                A64AbiSlot::Fp(f) => hint_fp[pv.0 as usize] = Some(f),
-                A64AbiSlot::Stack(_) => {}
+        let (mut ng, mut nf) = (0usize, 0usize);
+        for &pv in &ir.params {
+            let ty = ir.val_tys[pv.0 as usize];
+            if ty.is_fp() {
+                if nf < CALL_FP_ARGS.len() {
+                    hint_fp[pv.0 as usize] = Some(CALL_FP_ARGS[nf]);
+                    nf += 1;
+                }
+            } else if ng < CALL_GP_ARGS.len() {
+                hint_gp[pv.0 as usize] = Some(CALL_GP_ARGS[ng]);
+                ng += 1;
             }
         }
     }
@@ -1486,11 +1703,11 @@ pub fn allocate_with_config(
                 val_weight[r.0 as usize] = val_weight[r.0 as usize].saturating_add(w);
                 match inst.op {
                     Op::Copy(a) => {
-                        add_peer(&mut hint_peers, r.0, a.0);
-                        add_peer(&mut hint_peers, a.0, r.0);
+                        add_peer(hint_peers, r.0, a.0);
+                        add_peer(hint_peers, a.0, r.0);
                     }
                     Op::I32Bin(bop, a, b) | Op::I64Bin(bop, a, b) => {
-                        add_peer(&mut hint_peers, r.0, a.0);
+                        add_peer(hint_peers, r.0, a.0);
                         if matches!(
                             bop,
                             IntBinOp::Add
@@ -1499,47 +1716,47 @@ pub fn allocate_with_config(
                                 | IntBinOp::Or
                                 | IntBinOp::Xor
                         ) {
-                            add_peer(&mut hint_peers, r.0, b.0);
+                            add_peer(hint_peers, r.0, b.0);
                         }
                     }
                     Op::I32BinImm(_, a, _)
                     | Op::I64BinImm(_, a, _)
                     | Op::I32WrapI64(a)
                     | Op::I64ExtendI32U(a) => {
-                        add_peer(&mut hint_peers, r.0, a.0);
+                        add_peer(hint_peers, r.0, a.0);
                     }
                     Op::V128ExtractLane {
                         kind: SimdLaneKind::F64x2 | SimdLaneKind::F32x4,
                         v,
                         lane: 0,
                     } => {
-                        add_peer(&mut hint_peers, r.0, v.0);
+                        add_peer(hint_peers, r.0, v.0);
                     }
                     Op::F32Bin(bop, a, b) | Op::F64Bin(bop, a, b) => {
-                        add_peer(&mut hint_peers, r.0, a.0);
+                        add_peer(hint_peers, r.0, a.0);
                         if matches!(bop, FloatBinOp::Add | FloatBinOp::Mul) {
-                            add_peer(&mut hint_peers, r.0, b.0);
+                            add_peer(hint_peers, r.0, b.0);
                         }
                     }
                     Op::Select { a, b, .. } => {
-                        add_peer(&mut hint_peers, r.0, a.0);
-                        add_peer(&mut hint_peers, r.0, b.0);
+                        add_peer(hint_peers, r.0, a.0);
+                        add_peer(hint_peers, r.0, b.0);
                     }
                     Op::CmpSelect { tv, fv, .. } => {
-                        add_peer(&mut hint_peers, r.0, fv.0);
-                        add_peer(&mut hint_peers, r.0, tv.0);
+                        add_peer(hint_peers, r.0, fv.0);
+                        add_peer(hint_peers, r.0, tv.0);
                     }
                     _ => {}
                 }
             }
             match inst.op {
                 Op::Call { args, rets, .. } | Op::CallIndirect { args, rets, .. } => {
-                    hint_arg_slice(ir.pool_slice(args), &mut hint_gp, &mut hint_fp);
+                    hint_arg_slice(ir.pool_slice(args), hint_gp, hint_fp);
                     let ret_slice = ir.pool_slice(rets);
                     for &rv in ret_slice {
                         val_weight[rv.0 as usize] = val_weight[rv.0 as usize].saturating_add(w);
                     }
-                    hint_ret_def_slice(ret_slice, &mut hint_gp, &mut hint_fp);
+                    hint_ret_def_slice(ret_slice, hint_gp, hint_fp);
                 }
                 _ => {}
             }
@@ -1555,15 +1772,15 @@ pub fn allocate_with_config(
             let params = &ir.blocks[target_bb as usize].params;
             let avals = ir.pool_slice(args);
             for (&p, &a) in params.iter().zip(avals) {
-                add_peer(&mut hint_peers, p.0, a.0);
-                add_peer(&mut hint_peers, a.0, p.0);
+                add_peer(hint_peers, p.0, a.0);
+                add_peer(hint_peers, a.0, p.0);
                 if a != p {
                     let prev = first_edge_arg[p.0 as usize];
                     if prev == u32::MAX {
                         first_edge_arg[p.0 as usize] = a.0;
                     } else if prev != a.0 {
-                        add_peer(&mut hint_peers, a.0, prev);
-                        add_peer(&mut hint_peers, prev, a.0);
+                        add_peer(hint_peers, a.0, prev);
+                        add_peer(hint_peers, prev, a.0);
                     }
                 }
             }
@@ -1595,7 +1812,7 @@ pub fn allocate_with_config(
             Term::Return { vals }
             | Term::ReturnCall { args: vals, .. }
             | Term::ReturnCallIndirect { args: vals, .. } => {
-                hint_arg_slice(ir.pool_slice(vals), &mut hint_gp, &mut hint_fp);
+                hint_arg_slice(ir.pool_slice(vals), hint_gp, hint_fp);
             }
             Term::CallCatch {
                 args,
@@ -1612,21 +1829,19 @@ pub fn allocate_with_config(
                 ..
             } => {
                 wire_edge(catch_bb.0, catch_args);
-                hint_arg_slice(ir.pool_slice(args), &mut hint_gp, &mut hint_fp);
-                hint_ret_def_slice(
-                    &ir.blocks[ok_bb.0 as usize].params,
-                    &mut hint_gp,
-                    &mut hint_fp,
-                );
+                hint_arg_slice(ir.pool_slice(args), hint_gp, hint_fp);
+                hint_ret_def_slice(&ir.blocks[ok_bb.0 as usize].params, hint_gp, hint_fp);
             }
             Term::ThrowActive | Term::Unreachable => {}
         }
     }
 
     // 4. Build GP and FP intervals with exact clobber masks, spill weights, and remat metadata.
-    let mut val_clob_gp = vec![0u32; n_vals];
-    let mut val_clob_fp = vec![0u32; n_vals];
-    for &bv in &slp_bcast_avoid_v0 {
+    reset_fill(&mut scratch.val_clob_gp, n_vals, 0u32);
+    reset_fill(&mut scratch.val_clob_fp, n_vals, 0u32);
+    let val_clob_gp = &mut scratch.val_clob_gp;
+    let val_clob_fp = &mut scratch.val_clob_fp;
+    for &bv in slp_bcast_avoid_v0.iter() {
         val_clob_fp[bv as usize] |= 1 << 0;
     }
     let has_gc_safepoints = ir.uses_gc && !gc_safepoint_pos.is_empty();
@@ -1635,9 +1850,12 @@ pub fn allocate_with_config(
         let hi = gc_safepoint_pos.partition_point(|&p| p < e);
         lo < hi
     };
-    let mut segs_pool = Vec::new();
-    let mut gp_ivs = Vec::new();
-    let mut fp_ivs = Vec::new();
+    reset_clear(&mut scratch.segs_pool);
+    reset_clear(&mut scratch.gp_ivs);
+    reset_clear(&mut scratch.fp_ivs);
+    let segs_pool = &mut scratch.segs_pool;
+    let gp_ivs = &mut scratch.gp_ivs;
+    let fp_ivs = &mut scratch.fp_ivs;
     for vi in 0..n_vals {
         let s = iv_start[vi];
         if s == u32::MAX {
@@ -1670,10 +1888,14 @@ pub fn allocate_with_config(
         let ty = ir.val_tys[vi];
         let len = u64::from((e - s).max(1));
         let depth_tier = u64::from(max_use_loop_depth[vi].min(7));
-        let ranges = cb_segments
-            .get(cb_id[vi] as usize)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let ranges: &[(u32, u32)] = if retain_segments {
+            cb_segments
+                .get(cb_id[vi] as usize)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+        } else {
+            &[]
+        };
         let seg_off = segs_pool.len() as u32;
         let seg_len = if ranges.len() > 1 {
             segs_pool.extend_from_slice(ranges);
@@ -1727,13 +1949,15 @@ pub fn allocate_with_config(
 
     // 5. Linear scan for GP and FP/V128 with vote-counted coalescing, ABI hints, remat, and weighted eviction.
     let mut locs = vec![A64Loc::Gp(Reg::X0); n_vals];
-    let mut assigned = vec![false; n_vals];
+    reset_fill(&mut scratch.assigned, n_vals, false);
+    let assigned = &mut scratch.assigned;
     // 5a. GP scan
-    let mut active_gp: Vec<ActiveEntry> = Vec::new();
-    for iv in &gp_ivs {
+    reset_clear(&mut scratch.active_gp);
+    let active_gp = &mut scratch.active_gp;
+    for iv in gp_ivs.iter() {
         active_gp.retain(|a| a.end > iv.start);
         let mut used = 0u32;
-        for a in &active_gp {
+        for a in active_gp.iter() {
             used |= 1u32 << GP_ALLOC[a.reg_idx].0;
         }
         let forbid = used | iv.clob_gp | reserved_gp;
@@ -1897,8 +2121,8 @@ pub fn allocate_with_config(
                     iv.clob_gp,
                     iv.remat_addr,
                     &locs,
-                    &assigned,
-                    &mut active_gp,
+                    assigned,
+                    active_gp,
                 )
             {
                 locs[iv.val as usize] = ra_loc;
@@ -1914,8 +2138,8 @@ pub fn allocate_with_config(
                     val_clob_gp[ev.val as usize],
                     ev.remat_addr,
                     &locs,
-                    &assigned,
-                    &mut active_gp,
+                    assigned,
+                    active_gp,
                 ) {
                     locs[ev.val as usize] = ra_loc;
                 } else {
@@ -1941,11 +2165,12 @@ pub fn allocate_with_config(
     }
 
     // 5b. FP / V128 scan
-    let mut active_fp: Vec<ActiveEntry> = Vec::new();
-    for iv in &fp_ivs {
+    reset_clear(&mut scratch.active_fp);
+    let active_fp = &mut scratch.active_fp;
+    for iv in fp_ivs.iter() {
         active_fp.retain(|a| a.end > iv.start);
         let mut used = 0u32;
-        for a in &active_fp {
+        for a in active_fp.iter() {
             used |= 1u32 << FP_ALLOC[a.reg_idx].0;
         }
         let forbid = used | iv.clob_fp;
@@ -2077,11 +2302,11 @@ pub fn allocate_with_config(
 
     let mut spills: Vec<_> = gp_ivs
         .iter()
-        .chain(&fp_ivs)
+        .chain(fp_ivs.iter())
         .filter(|iv| locs[iv.val as usize] == A64Loc::Spill(PENDING_SPILL))
         .collect();
-    let bytes = color_spills(&mut spills, &segs_pool, &hint_peers, &mut locs, budget)?;
-    let next_spill = pack_spill_slots(&spills, &mut locs, &val_weight, bytes, budget)?;
+    let bytes = color_spills(&mut spills, segs_pool, hint_peers, &mut locs, budget)?;
+    let next_spill = pack_spill_slots(&spills, &mut locs, val_weight, bytes, budget)?;
 
     // 6. Compute exact callee-saved GP/FP sets and 16-byte aligned stack frame layout:
     //   [sp + 0 .. max_out_args]                  : outgoing stack args
@@ -2137,8 +2362,8 @@ pub fn allocate_with_config(
         }
     }
     let mut cur = spill_base + next_spill;
-    let self_ret_layout = layout_rets(&ir.result_tys)?;
-    let saved_ret_ptr_off = if self_ret_layout.stack_bytes > 0 {
+    let self_ret_stack_bytes = layout_tys_stack_bytes(&ir.result_tys)?;
+    let saved_ret_ptr_off = if self_ret_stack_bytes > 0 {
         cur = align_i32(cur, 8)?;
         let off = cur;
         cur += 8;
@@ -2178,9 +2403,11 @@ pub fn allocate_with_config(
     // 6b. Build exact per-safepoint GC stack maps via reverse intra-block liveness from `saved_live_out`.
     let mut safepoints: Vec<SafepointPlan> = Vec::new();
     if has_gc_safepoints {
-        let mut live_stamp = vec![0u32; n_vals];
+        reset_fill(&mut scratch.gc_live_stamp, n_vals, 0u32);
+        reset_clear(&mut scratch.gc_live_vals);
+        let live_stamp = &mut scratch.gc_live_stamp;
         let mut stamp = 0u32;
-        let mut live_vals: Vec<u32> = Vec::new();
+        let live_vals = &mut scratch.gc_live_vals;
         let insert_traced =
             |v: Val, live_stamp: &mut [u32], cur_stamp: u32, live_vals: &mut Vec<u32>| {
                 let vi = v.0 as usize;
@@ -2260,7 +2487,7 @@ pub fn allocate_with_config(
                         let c = (w << 6) + tz;
                         if c < n_cb {
                             let vi = cb_vals[c];
-                            insert_traced(Val(vi), &mut live_stamp, stamp, &mut live_vals);
+                            insert_traced(Val(vi), live_stamp, stamp, live_vals);
                         }
                     }
                 }
@@ -2271,19 +2498,19 @@ pub fn allocate_with_config(
                     args, catch_args, ..
                 } => {
                     for &v in ir.pool_slice(catch_args) {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     }
                     snapshot_plan(
                         bid,
                         u32::MAX,
-                        &mut live_vals,
-                        &live_stamp,
+                        live_vals,
+                        live_stamp,
                         stamp,
                         &locs,
                         &mut safepoints,
                     )?;
                     for &v in ir.pool_slice(args) {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     }
                 }
                 Term::CallIndirectCatch {
@@ -2293,29 +2520,24 @@ pub fn allocate_with_config(
                     ..
                 } => {
                     for &v in ir.pool_slice(catch_args) {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     }
                     snapshot_plan(
                         bid,
                         u32::MAX,
-                        &mut live_vals,
-                        &live_stamp,
+                        live_vals,
+                        live_stamp,
                         stamp,
                         &locs,
                         &mut safepoints,
                     )?;
-                    insert_traced(idx, &mut live_stamp, stamp, &mut live_vals);
+                    insert_traced(idx, live_stamp, stamp, live_vals);
                     for &v in ir.pool_slice(args) {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     }
                 }
                 Term::ReturnCall { args, .. } | Term::ReturnCallIndirect { args, .. } => {
-                    let arg_tys: Vec<Ty> = ir
-                        .pool_slice(args)
-                        .iter()
-                        .map(|&av| ir.val_tys[av.0 as usize])
-                        .collect();
-                    let arg_stack_bytes = layout_args(&arg_tys)?.stack_bytes;
+                    let arg_stack_bytes = layout_vals_stack_bytes(ir, ir.pool_slice(args))?;
                     if !cfg.is_store && arg_stack_bytes > self_param_stack {
                         safepoints.push(SafepointPlan {
                             block_id: bid,
@@ -2327,12 +2549,12 @@ pub fn allocate_with_config(
                         });
                     }
                     bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     });
                 }
                 _ => {
                     bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                        insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                        insert_traced(v, live_stamp, stamp, live_vals);
                     });
                 }
             }
@@ -2348,8 +2570,8 @@ pub fn allocate_with_config(
                         snapshot_plan(
                             bid,
                             ii as u32,
-                            &mut live_vals,
-                            &live_stamp,
+                            live_vals,
+                            live_stamp,
                             stamp,
                             &locs,
                             &mut safepoints,
@@ -2358,14 +2580,14 @@ pub fn allocate_with_config(
                     _ => {}
                 }
                 inst.op.for_each_use(&ir.val_pool, |v| {
-                    insert_traced(v, &mut live_stamp, stamp, &mut live_vals);
+                    insert_traced(v, live_stamp, stamp, live_vals);
                 });
                 if inst.op.is_gc_alloc() {
                     snapshot_plan(
                         bid,
                         ii as u32,
-                        &mut live_vals,
-                        &live_stamp,
+                        live_vals,
+                        live_stamp,
                         stamp,
                         &locs,
                         &mut safepoints,
@@ -2374,6 +2596,9 @@ pub fn allocate_with_config(
             }
         }
         safepoints.sort_unstable_by_key(|sp| (sp.block_id, sp.inst_idx));
+        if saved_live_out.capacity() <= SCRATCH_RECYCLE_CAP {
+            scratch.live_out = saved_live_out;
+        }
     }
 
     Ok(A64AllocResult {

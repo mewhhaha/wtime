@@ -912,7 +912,7 @@ impl Module {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn host_cache_salt() -> [u8; 32] {
     static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     *SALT.get_or_init(|| {
@@ -976,12 +976,24 @@ fn aarch64_store_options(engine: &Engine, policy: crate::StoreContextRestore) ->
     let max_gc_bytes = cfg
         .gc_heap_reservation
         .min(crate::gc::SEMI_SPACE_RESERVE_BYTES as u64);
+    let inc_cache_dir = cfg
+        .cache
+        .as_ref()
+        .and_then(|c| c.config().directory().map(|p| p.join("a64-inc")));
+    let gen_fingerprint = if inc_cache_dir.is_some() {
+        host_cache_salt()
+    } else {
+        [0u8; 32]
+    };
     A64CompileOptions {
         target: X64Target::StoreCdylib,
         store_context_restore: policy,
         optimize: cfg.opt_level != OptLevel::None,
         optimize_for_size: cfg.opt_level == OptLevel::SpeedAndSize,
+        verify: false,
         jobs: if cfg.parallel_compilation { 0 } else { 1 },
+        inc_cache_dir,
+        gen_fingerprint,
         gc_initial_heap_bytes: cfg.gc_heap_initial_size,
         gc_max_heap_bytes: max_gc_bytes,
         ..A64CompileOptions::default()

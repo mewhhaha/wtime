@@ -22,6 +22,7 @@ pub mod store_rt;
 #[cfg(test)]
 mod tests_aarch64;
 
+use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -30,14 +31,17 @@ use std::time::Instant;
 use asm::{A64Asm, A64RelocTarget, patch_a64_relocs};
 use elf::{A64ElfExecLayout, A64ElfSoLayout};
 use inc_cache::{
-    A64IncCacheData, CachedA64Fn, compute_a64_abi_hash, load_a64_inc_cache, save_a64_inc_cache,
+    A64IncCacheData, CachedA64Fn, compute_a64_abi_hash, compute_a64_shell_salt, has_a64_val_index,
+    load_a64_inc_cache_checked, load_a64_val_index, save_a64_inc_cache, save_a64_val_index,
     try_build_cached_a64_fn,
 };
 use lower::{
     Fragment, FragmentOffset, SGP3, StartupCode, lower_ir_to_aarch64_with_budget,
     lower_ir_to_aarch64_with_startup,
 };
-use regalloc::{A64AllocConfig, A64AllocResult, allocate_with_config};
+use regalloc::{
+    A64AllocConfig, A64AllocResult, A64RegAllocScratch, allocate_with_config_and_scratch,
+};
 use runtime::{
     emit_a64_blot_import_trampoline, emit_a64_exports, emit_a64_helper_host_call,
     emit_a64_helper_read_global, emit_a64_helpers,
@@ -51,10 +55,12 @@ use standalone_rt::{
 use crate::x64::elf::ExportDef;
 use crate::x64::gc_rt;
 use crate::x64::inc_cache::{
-    self as x64_inc, ValBodyEntry, ValIndexData, has_val_index, hash_callee_effects,
-    load_val_index, save_val_index, scan_wasm_shell_and_body_spans,
+    self as x64_inc, ValBodyEntry, ValIndexData, hash_callee_effects,
+    scan_wasm_shell_and_body_spans,
 };
-use crate::x64::ir::{IrFunc, OptIrScratch, lower_wasm_to_ir_with_budget_and_scratch};
+use crate::x64::ir::{
+    CTX_FLAG_TAIL_SWITCH, IrFunc, OptIrScratch, Term, lower_wasm_to_ir_with_budget_and_scratch,
+};
 use crate::x64::lower::TargetIsa;
 use crate::x64::module::{
     self as x64_mod, BodyAdmitSummary, CompileBudget, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_RODATA_BYTES,
@@ -62,8 +68,9 @@ use crate::x64::module::{
     x64_validate_limits,
 };
 use crate::x64::opt::{
-    self, FnOwnEffects, InlineMode, Stage2Scratch, compute_module_effects_from_summaries,
-    inline_small_helpers, optimize_func_stage2_with_options, try_compute_fn_own_effects,
+    self, FnOwnEffects, InlineMode, ModuleEffects, Stage2Scratch,
+    compute_module_effects_from_summaries, inline_small_helpers, optimize_func_stage2_with_size,
+    try_compute_fn_own_effects,
 };
 use crate::x64::runtime::{EXPORT_NAMES, RuntimeTables, TRAP_MESSAGES, global_kind_code};
 use crate::x64::store_rt as x64_store_rt;
@@ -87,6 +94,8 @@ pub struct A64CompileOptions {
     pub optimize: bool,
     /// Limit inlining and share non-loop fixed allocation sequences.
     pub optimize_for_size: bool,
+    /// Run SSA IR verification (`verify_ir`) after Stage 2 optimization (default `true`).
+    pub verify: bool,
     /// Store cross-instance call context restoration strategy.
     pub store_context_restore: crate::x64::StoreContextRestore,
     /// Worker thread count (`0` = automatic up to available CPU cores).
@@ -117,6 +126,7 @@ impl Default for A64CompileOptions {
             target: X64Target::BlotCdylib,
             optimize: true,
             optimize_for_size: false,
+            verify: true,
             store_context_restore: crate::x64::StoreContextRestore::Inline,
             jobs: 0,
             deadline: None,
@@ -462,6 +472,101 @@ fn build_val_body_entry(raw_body_hash: [u8; 32], admit: BodyAdmitSummary) -> Val
     }
 }
 
+fn extract_a64_tail_info(ir: &IrFunc, n_total: usize) -> Option<(bool, Vec<u32>)> {
+    let mut has_rci = false;
+    let mut tail_callees: Vec<u32> = Vec::new();
+    for bb in &ir.blocks {
+        match bb.term {
+            Term::ReturnCall { func, .. } if (func as usize) < n_total => {
+                if tail_callees.len() == tail_callees.capacity() {
+                    tail_callees.try_reserve(1).ok()?;
+                }
+                tail_callees.push(func);
+            }
+            Term::ReturnCallIndirect { .. } => {
+                has_rci = true;
+            }
+            _ => {}
+        }
+    }
+    tail_callees.sort_unstable();
+    tail_callees.dedup();
+    Some((has_rci, tail_callees))
+}
+
+fn compute_a64_ctx_switch_flags<'a>(
+    n_imports: usize,
+    n_defs: usize,
+    tail_info: impl Fn(usize) -> (bool, &'a [u32]),
+) -> Option<std::sync::Arc<[u8]>> {
+    let n_total = n_imports + n_defs;
+    let mut flags = x64_inc::try_vec_with_capacity::<u8>(n_total)?;
+    flags.resize(n_total, 0u8);
+    flags[..n_imports].fill(CTX_FLAG_TAIL_SWITCH);
+    let mut tail_callers = x64_inc::try_vec_with_capacity::<Vec<usize>>(n_total)?;
+    for _ in 0..n_total {
+        tail_callers.push(Vec::new());
+    }
+    let mut tail_work = x64_inc::try_vec_with_capacity::<usize>(n_imports)?;
+    for i in 0..n_imports {
+        tail_work.push(i);
+    }
+    for bi in 0..n_defs {
+        let fi = n_imports + bi;
+        let (has_rci, tcs) = tail_info(bi);
+        if has_rci && (flags[fi] & CTX_FLAG_TAIL_SWITCH) == 0 {
+            flags[fi] |= CTX_FLAG_TAIL_SWITCH;
+            if tail_work.len() == tail_work.capacity() {
+                tail_work.try_reserve(1).ok()?;
+            }
+            tail_work.push(fi);
+        }
+        for &callee in tcs {
+            let cu = callee as usize;
+            if cu < n_total {
+                let row = &mut tail_callers[cu];
+                if row.len() == row.capacity() {
+                    row.try_reserve(1).ok()?;
+                }
+                row.push(fi);
+            }
+        }
+    }
+    while let Some(f) = tail_work.pop() {
+        for &caller in &tail_callers[f] {
+            if (flags[caller] & CTX_FLAG_TAIL_SWITCH) == 0 {
+                flags[caller] |= CTX_FLAG_TAIL_SWITCH;
+                if tail_work.len() == tail_work.capacity() {
+                    tail_work.try_reserve(1).ok()?;
+                }
+                tail_work.push(caller);
+            }
+        }
+    }
+    Some(flags.into())
+}
+
+fn hash_a64_callee_deps(
+    direct_callees: &[u32],
+    effects: &ModuleEffects,
+    ctx_switch_flags: Option<&[u8]>,
+) -> [u8; 32] {
+    let eff_h = hash_callee_effects(direct_callees, effects);
+    let Some(flags) = ctx_switch_flags else {
+        return eff_h;
+    };
+    let mut h = crate::sha256::Sha256::new();
+    h.update(b"WTA64-STORE-CALLEE-DEPS-V1\0");
+    h.update(&eff_h);
+    for &fi in direct_callees {
+        let sw = flags
+            .get(fi as usize)
+            .map_or(1u8, |&f| u8::from((f & CTX_FLAG_TAIL_SWITCH) != 0));
+        h.update(&[sw]);
+    }
+    h.finish()
+}
+
 /// Attempts incremental compilation against `prev_cache`; returns `Ok(None)` to fall back to cold compile.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn try_compile_a64_incremental(
@@ -473,8 +578,18 @@ fn try_compile_a64_incremental(
     abi_hash: [u8; 32],
     body_hashes: &[[u8; 32]],
     prev_cache: A64IncCacheData,
+    prev_topo_cycle: Option<(&[usize], &[bool])>,
     budget: &CompileBudget,
-) -> Result<Option<(Vec<A64Asm>, A64IncCacheData, usize, Vec<usize>, Vec<bool>)>, X64CompileError> {
+) -> Result<
+    Option<(
+        Vec<A64Asm>,
+        Option<A64IncCacheData>,
+        usize,
+        Vec<usize>,
+        Vec<bool>,
+    )>,
+    X64CompileError,
+> {
     let n_defs = body_hashes.len();
     let n_imports = module.imports.len();
     let n_total = n_imports + n_defs;
@@ -491,14 +606,40 @@ fn try_compile_a64_incremental(
             n_direct_dirty += 1;
         }
     }
-    if n_direct_dirty > n_defs / 2 && n_defs > 8 {
+    if n_direct_dirty > n_defs / 2 && (n_defs > 8 || n_direct_dirty == n_defs) {
         return Ok(None);
+    }
+
+    // Fast path: 100% cache hit (zero edited bodies with identical ABI hash).
+    if n_direct_dirty == 0 {
+        let (in_cycle, topo) = if let Some((pt, pc)) = prev_topo_cycle {
+            (pc.to_vec(), pt.to_vec())
+        } else {
+            let edges: Vec<Vec<usize>> = prev_cache
+                .funcs
+                .iter()
+                .map(|f| {
+                    f.pre_inline_callees
+                        .iter()
+                        .map(|&(c, _)| c as usize)
+                        .collect()
+                })
+                .collect();
+            opt::call_graph_sccs_from_edges(&edges)
+        };
+        let backing = prev_cache.backing.as_deref().map(Vec::as_slice);
+        let mut fn_asms = Vec::with_capacity(n_defs);
+        for prev_fn in prev_cache.funcs {
+            fn_asms.push(prev_fn.into_asm(backing));
+        }
+        return Ok(Some((fn_asms, None, n_defs, topo, in_cycle)));
     }
 
     // 1. Lower `direct_dirty` bodies to compute their new `pre_inline_callees` and inlinability.
     let mut lowered_irs: Vec<Option<IrFunc>> = (0..n_defs).map(|_| None).collect();
     let mut new_pre_callees: Vec<Option<Vec<(u32, u32)>>> = vec![None; n_defs];
     let mut new_inlinable: Vec<bool> = prev_cache.funcs.iter().map(|f| f.was_inlinable).collect();
+    let mut any_callees_changed = false;
     {
         for (bi, &is_dirty) in direct_dirty.iter().enumerate() {
             if is_dirty {
@@ -528,6 +669,9 @@ fn try_compile_a64_incremental(
             else {
                 return Ok(None);
             };
+            if callees != prev_cache.funcs[bi].pre_inline_callees {
+                any_callees_changed = true;
+            }
             new_inlinable[bi] = inl && (!opts.optimize_for_size || ic <= 4);
             new_pre_callees[bi] = Some(callees);
             lowered_irs[bi] = Some(ir);
@@ -537,7 +681,6 @@ fn try_compile_a64_incremental(
     // 2. Build updated call graph, call counts, SCCs, and transitive `inline_dirty` set.
     let mut old_counts = vec![0u32; n_defs];
     let mut new_counts = vec![0u32; n_defs];
-    let mut edges: Vec<Vec<usize>> = Vec::with_capacity(n_defs);
     let mut rev_callers: Vec<Vec<usize>> = vec![Vec::new(); n_defs];
     for (bi, prev_fn) in prev_cache.funcs.iter().enumerate() {
         for &(c, cnt) in &prev_fn.pre_inline_callees {
@@ -546,23 +689,45 @@ fn try_compile_a64_incremental(
         let cs: &[(u32, u32)] = new_pre_callees[bi]
             .as_deref()
             .unwrap_or(&prev_fn.pre_inline_callees);
-        let mut e = Vec::with_capacity(cs.len());
         for &(c, cnt) in cs {
             let cu = c as usize;
             new_counts[cu] = new_counts[cu].saturating_add(cnt);
-            e.push(cu);
             rev_callers[cu].push(bi);
         }
-        edges.push(e);
     }
-    let (in_cycle, topo) = opt::call_graph_sccs_from_edges(&edges);
+    let (in_cycle, topo) =
+        if !any_callees_changed && let Some((prev_topo, prev_cyc)) = prev_topo_cycle {
+            (prev_cyc.to_vec(), prev_topo.to_vec())
+        } else {
+            let Some(pair) = opt::try_call_graph_sccs_from_pair_lookup(n_defs, |bi| {
+                new_pre_callees[bi]
+                    .as_deref()
+                    .unwrap_or(&prev_cache.funcs[bi].pre_inline_callees)
+            }) else {
+                return Ok(None);
+            };
+            pair
+        };
+    let prev_in_cycle: Option<Vec<bool>> = if any_callees_changed {
+        let Some((prev_cyc, _)) = opt::try_call_graph_sccs_from_pair_lookup(n_defs, |bi| {
+            prev_cache.funcs[bi].pre_inline_callees.as_slice()
+        }) else {
+            return Ok(None);
+        };
+        Some(prev_cyc)
+    } else {
+        None
+    };
 
     // Seed `inline_dirty` with direct edits, call-count threshold changes, or cycle membership changes.
     let mut inline_dirty = direct_dirty.clone();
     let mut wl: Vec<usize> = Vec::new();
     for bi in 0..n_defs {
         let count_changed = old_counts[bi] != new_counts[bi];
-        if direct_dirty[bi] || count_changed {
+        let cycle_changed = prev_in_cycle
+            .as_ref()
+            .is_some_and(|prev| prev[bi] != in_cycle[bi]);
+        if direct_dirty[bi] || count_changed || cycle_changed {
             for &caller in &rev_callers[bi] {
                 if !inline_dirty[caller] {
                     inline_dirty[caller] = true;
@@ -572,7 +737,12 @@ fn try_compile_a64_incremental(
         }
         if !inline_dirty[bi]
             && prev_cache.funcs[bi].inlined_callees.iter().any(|&c| {
-                direct_dirty[c as usize] || old_counts[c as usize] != new_counts[c as usize]
+                let cu = c as usize;
+                direct_dirty[cu]
+                    || old_counts[cu] != new_counts[cu]
+                    || prev_in_cycle
+                        .as_ref()
+                        .is_some_and(|prev| prev[cu] != in_cycle[cu])
             })
         {
             inline_dirty[bi] = true;
@@ -659,28 +829,54 @@ fn try_compile_a64_incremental(
         return Ok(None);
     }
 
-    // 5. Recompute `FnOwnEffects` for `inline_dirty` functions, merge with cached summaries, and run fixpoint.
+    // 5. Recompute `FnOwnEffects` and Store tail-call context-switch summaries for `inline_dirty`
+    //    functions, merge with cached summaries, and run exact module-wide fixpoints.
     let mut own_effects: Vec<FnOwnEffects> = Vec::with_capacity(n_defs);
+    let mut new_has_rci: Vec<bool> = Vec::with_capacity(n_defs);
+    let mut new_tail_callees: Vec<Option<Vec<u32>>> = vec![None; n_defs];
     for bi in 0..n_defs {
         if inline_dirty[bi] {
             let ir = lowered_irs[bi].as_ref().unwrap();
             let Some(eff) = try_compute_fn_own_effects(ir, module, n_total) else {
                 return Ok(None);
             };
+            let Some((has_rci, tcs)) = extract_a64_tail_info(ir, n_total) else {
+                return Ok(None);
+            };
             own_effects.push(eff);
+            new_has_rci.push(has_rci);
+            new_tail_callees[bi] = Some(tcs);
         } else {
             own_effects.push(prev_cache.funcs[bi].own_effects.clone());
+            new_has_rci.push(prev_cache.funcs[bi].has_return_call_indirect);
         }
     }
     let effects = compute_module_effects_from_summaries(&own_effects, module, Some(budget))
         .map_err(X64CompileError::Failed)?;
+    let ctx_switch_flags: Option<std::sync::Arc<[u8]>> = if layout.is_store {
+        let Some(flags) = compute_a64_ctx_switch_flags(n_imports, n_defs, |bi| {
+            let tcs: &[u32] = new_tail_callees[bi]
+                .as_deref()
+                .unwrap_or(&prev_cache.funcs[bi].tail_callees);
+            (new_has_rci[bi], tcs)
+        }) else {
+            return Ok(None);
+        };
+        Some(flags)
+    } else {
+        None
+    };
 
-    // 6. Determine exact `stage2_dirty` set (inlined-dirty OR callee transitive effects changed).
+    // 6. Determine exact `stage2_dirty` set (inlined-dirty OR callee transitive effects / ctx-switch changed).
     let mut new_callee_eff_hashes = Vec::with_capacity(n_defs);
     let mut stage2_dirty = vec![false; n_defs];
     let mut dirty_list = Vec::new();
     for bi in 0..n_defs {
-        let h = hash_callee_effects(&own_effects[bi].direct_callees, &effects);
+        let h = hash_a64_callee_deps(
+            &own_effects[bi].direct_callees,
+            &effects,
+            ctx_switch_flags.as_deref(),
+        );
         new_callee_eff_hashes.push(h);
         if inline_dirty[bi] || h != prev_cache.funcs[bi].callee_effects_hash {
             if !inline_dirty[bi] && !prev_cache.funcs[bi].inlined_callees.is_empty() {
@@ -692,7 +888,8 @@ fn try_compile_a64_incremental(
         }
     }
 
-    // Ensure any newly `stage2_dirty` function (not previously lowered) is lowered + inlined.
+    // Ensure any newly `stage2_dirty` function (not previously lowered) is lowered, and attach
+    // Store context-switch flags to every dirty function before Stage 2 / regalloc / lowering.
     for &bi in &dirty_list {
         if lowered_irs[bi].is_none() {
             validated.ensure_body_decoded(bi)?;
@@ -711,98 +908,136 @@ fn try_compile_a64_incremental(
                 .map_err(X64CompileError::Failed)?;
             lowered_irs[bi] = Some(ir);
         }
+        if let Some(ref flags) = ctx_switch_flags {
+            lowered_irs[bi].as_mut().unwrap().context_switching_funcs =
+                Some(std::sync::Arc::clone(flags));
+        }
     }
 
-    // 7. Compile ONLY `dirty_list` through Stage 2 -> verify_ir -> regalloc -> AArch64 lower!
+    // 7. Compile ONLY `dirty_list` through Stage 2 -> optional verify_ir -> regalloc -> AArch64 lower!
     let mut dirty_asms: Vec<Option<A64Asm>> = (0..n_defs).map(|_| None).collect();
     if !dirty_list.is_empty() {
+        let alloc_cfg = A64AllocConfig {
+            host_ro_mask: host_ro_mask(layout, opts.optimize),
+            optimize_for_size: opts.optimize_for_size,
+            is_store: layout.is_store,
+            n_imports,
+        };
         let workers = n_workers.min(dirty_list.len());
         if workers <= 1 {
             let mut scratch = Stage2Scratch::default();
+            let mut ra_scratch = A64RegAllocScratch::default();
             for &bi in &dirty_list {
                 let mut ir = lowered_irs[bi].take().unwrap();
-                optimize_func_stage2_with_options(
+                optimize_func_stage2_with_size(
                     &mut ir,
                     module,
                     &effects,
                     opts.spectre_mitigations,
+                    opts.optimize_for_size,
                     Some(budget),
                     &mut scratch,
                 )
                 .map_err(X64CompileError::Failed)?;
-                verify_ir(&ir, module).map_err(X64CompileError::Failed)?;
-                let alloc_cfg = A64AllocConfig {
-                    host_ro_mask: host_ro_mask(layout, opts.optimize),
-                    optimize_for_size: opts.optimize_for_size,
-                    is_store: layout.is_store,
-                    n_imports,
-                };
-                let alloc = allocate_with_config(&ir, alloc_cfg, Some(budget))
-                    .map_err(X64CompileError::AdmissionRejected)?;
+                if opts.verify {
+                    verify_ir(&ir, module).map_err(X64CompileError::Failed)?;
+                }
+                let alloc =
+                    allocate_with_config_and_scratch(&ir, alloc_cfg, Some(budget), &mut ra_scratch)
+                        .map_err(X64CompileError::AdmissionRejected)?;
                 let fa = lower_ir_to_aarch64_with_budget(&ir, &alloc, layout, module, Some(budget))
                     .map_err(X64CompileError::AdmissionRejected)?;
                 dirty_asms[bi] = Some(fa);
             }
         } else {
-            let ir_slots: Vec<Mutex<Option<IrFunc>>> =
-                lowered_irs.into_iter().map(Mutex::new).collect();
-            let asm_slots: Vec<Mutex<Option<A64Asm>>> =
-                (0..n_defs).map(|_| Mutex::new(None)).collect();
-            let next_pos = AtomicUsize::new(0);
+            let mut queue_vec: Vec<(usize, IrFunc)> = dirty_list
+                .iter()
+                .map(|&bi| (bi, lowered_irs[bi].take().unwrap()))
+                .collect();
+            queue_vec.sort_unstable_by(|(a_bi, a_ir), (b_bi, b_ir)| {
+                a_ir.val_tys
+                    .len()
+                    .cmp(&b_ir.val_tys.len())
+                    .then_with(|| Reverse(*a_bi).cmp(&Reverse(*b_bi)))
+            });
+            let work_queue: Mutex<Vec<(usize, IrFunc)>> = Mutex::new(queue_vec);
+            let worker_asms: Mutex<Vec<Vec<(usize, A64Asm)>>> =
+                Mutex::new(Vec::with_capacity(workers));
             let failed = AtomicBool::new(false);
             let first_err: Mutex<Option<(usize, X64CompileError)>> = Mutex::new(None);
             let run_w = || {
+                let mut local_out: Vec<(usize, A64Asm)> = Vec::new();
+                let mut local_batch: Vec<(usize, IrFunc)> = Vec::with_capacity(16);
                 let mut scratch = Stage2Scratch::default();
-                let alloc_cfg = A64AllocConfig {
-                    host_ro_mask: host_ro_mask(layout, opts.optimize),
-                    optimize_for_size: opts.optimize_for_size,
-                    is_store: layout.is_store,
-                    n_imports,
-                };
-                loop {
+                let mut ra_scratch = A64RegAllocScratch::default();
+                'outer: loop {
                     if failed.load(Ordering::Acquire) {
                         break;
                     }
-                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
-                    if pos >= dirty_list.len() {
-                        break;
-                    }
-                    let bi = dirty_list[pos];
-                    let mut ir = ir_slots[bi]
-                        .lock()
-                        .unwrap_or_else(|g| g.into_inner())
-                        .take()
-                        .unwrap();
-                    let res = (|| -> Result<A64Asm, X64CompileError> {
-                        optimize_func_stage2_with_options(
-                            &mut ir,
-                            module,
-                            &effects,
-                            opts.spectre_mitigations,
-                            Some(budget),
-                            &mut scratch,
-                        )
-                        .map_err(X64CompileError::Failed)?;
-                        verify_ir(&ir, module).map_err(X64CompileError::Failed)?;
-                        let alloc = allocate_with_config(&ir, alloc_cfg, Some(budget))
-                            .map_err(X64CompileError::AdmissionRejected)?;
-                        lower_ir_to_aarch64_with_budget(&ir, &alloc, layout, module, Some(budget))
-                            .map_err(X64CompileError::AdmissionRejected)
-                    })();
-                    match res {
-                        Ok(fa) => {
-                            *asm_slots[bi].lock().unwrap_or_else(|g| g.into_inner()) = Some(fa);
-                        }
-                        Err(err) => {
-                            failed.store(true, Ordering::Release);
-                            let mut g = first_err.lock().unwrap_or_else(|g| g.into_inner());
-                            if g.as_ref().is_none_or(|(prev, _)| bi < *prev) {
-                                *g = Some((bi, err));
-                            }
+                    {
+                        let mut q = work_queue.lock().unwrap_or_else(|g| g.into_inner());
+                        let Some((bi, ir)) = q.pop() else {
                             break;
+                        };
+                        let small = ir.val_tys.len() <= 96;
+                        local_batch.push((bi, ir));
+                        if small {
+                            let take = q.len().min(15);
+                            let split = q.len() - take;
+                            local_batch.extend(q.drain(split..));
+                        }
+                    }
+                    for (bi, mut ir) in local_batch.drain(..) {
+                        if failed.load(Ordering::Acquire) {
+                            break 'outer;
+                        }
+                        let res = (|| -> Result<A64Asm, X64CompileError> {
+                            optimize_func_stage2_with_size(
+                                &mut ir,
+                                module,
+                                &effects,
+                                opts.spectre_mitigations,
+                                opts.optimize_for_size,
+                                Some(budget),
+                                &mut scratch,
+                            )
+                            .map_err(X64CompileError::Failed)?;
+                            if opts.verify {
+                                verify_ir(&ir, module).map_err(X64CompileError::Failed)?;
+                            }
+                            let alloc = allocate_with_config_and_scratch(
+                                &ir,
+                                alloc_cfg,
+                                Some(budget),
+                                &mut ra_scratch,
+                            )
+                            .map_err(X64CompileError::AdmissionRejected)?;
+                            lower_ir_to_aarch64_with_budget(
+                                &ir,
+                                &alloc,
+                                layout,
+                                module,
+                                Some(budget),
+                            )
+                            .map_err(X64CompileError::AdmissionRejected)
+                        })();
+                        match res {
+                            Ok(fa) => local_out.push((bi, fa)),
+                            Err(err) => {
+                                failed.store(true, Ordering::Release);
+                                let mut g = first_err.lock().unwrap_or_else(|g| g.into_inner());
+                                if g.as_ref().is_none_or(|(prev, _)| bi < *prev) {
+                                    *g = Some((bi, err));
+                                }
+                                break 'outer;
+                            }
                         }
                     }
                 }
+                worker_asms
+                    .lock()
+                    .unwrap_or_else(|g| g.into_inner())
+                    .push(local_out);
             };
             std::thread::scope(|sc| {
                 for _ in 1..workers {
@@ -813,17 +1048,18 @@ fn try_compile_a64_incremental(
             if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|g| g.into_inner()) {
                 return Err(err);
             }
-            for &bi in &dirty_list {
-                dirty_asms[bi] = asm_slots[bi]
-                    .lock()
-                    .unwrap_or_else(|g| g.into_inner())
-                    .take();
+            for batch in worker_asms.into_inner().unwrap_or_else(|g| g.into_inner()) {
+                for (bi, fa) in batch {
+                    dirty_asms[bi] = Some(fa);
+                }
             }
         }
     }
 
     // 8. Assemble final `fn_asms` and updated `A64IncCacheData` preserving exact `0..n_defs` order.
     let backing = prev_cache.backing.as_deref().map(Vec::as_slice);
+    let prev_base_checksum = prev_cache.base_checksum;
+    let mut merged_delta_dirty = prev_cache.delta_dirty;
     let mut fn_asms = Vec::with_capacity(n_defs);
     let mut new_funcs: Vec<CachedA64Fn> = Vec::with_capacity(n_defs);
     let mut reused = 0usize;
@@ -843,13 +1079,16 @@ fn try_compile_a64_incremental(
             } else {
                 prev_fn.inline_added_insts
             };
+            let tail_c = new_tail_callees[bi].take().unwrap_or(prev_fn.tail_callees);
             let cf = try_build_cached_a64_fn(
                 body_hashes[bi],
                 new_inlinable[bi],
+                new_has_rci[bi],
                 pre_c,
                 inl_c,
                 inl_add,
                 own_effects[bi].clone(),
+                tail_c,
                 new_callee_eff_hashes[bi],
                 &fa,
             );
@@ -867,12 +1106,34 @@ fn try_compile_a64_incremental(
         }
     }
 
-    let updated = A64IncCacheData {
-        abi_hash,
-        global_words,
-        hit_inline_cap: false,
-        funcs: new_funcs,
-        backing: prev_cache.backing,
+    if prev_base_checksum.is_some() {
+        if merged_delta_dirty.try_reserve(dirty_list.len()).is_ok() {
+            merged_delta_dirty.extend_from_slice(&dirty_list);
+            merged_delta_dirty.sort_unstable();
+            merged_delta_dirty.dedup();
+        } else {
+            merged_delta_dirty.clear();
+        }
+    } else {
+        merged_delta_dirty.clear();
+    }
+
+    let updated = if dirty_list.is_empty() {
+        None
+    } else {
+        Some(A64IncCacheData {
+            abi_hash,
+            global_words,
+            hit_inline_cap: false,
+            funcs: new_funcs,
+            backing: prev_cache.backing,
+            base_checksum: if prev_base_checksum.is_some() && !merged_delta_dirty.is_empty() {
+                prev_base_checksum
+            } else {
+                None
+            },
+            delta_dirty: merged_delta_dirty,
+        })
     };
     Ok(Some((fn_asms, updated, reused, topo, in_cycle)))
 }
@@ -890,7 +1151,7 @@ fn compile_wasm_to_aarch64_detailed(
         ));
     }
     let uncached;
-    let opts = if !outline.is_empty() && opts.inc_cache_dir.is_some() {
+    let opts = if (!outline.is_empty() || startup.is_some()) && opts.inc_cache_dir.is_some() {
         uncached = A64CompileOptions {
             inc_cache_dir: None,
             ..opts.clone()
@@ -926,8 +1187,7 @@ fn compile_wasm_to_aarch64_detailed(
     let inc_enabled = opts.inc_cache_dir.is_some()
         && opts.optimize
         && opts.pgo_gen_path.is_none()
-        && opts.pgo_use.is_none()
-        && opts.target != X64Target::StoreCdylib;
+        && opts.pgo_use.is_none();
     let mut vlimits = x64_validate_limits();
     vlimits.compile_threads = if wasm.len() >= 256 * 1024 {
         resolve_a64_jobs(opts.jobs).min(16)
@@ -935,38 +1195,38 @@ fn compile_wasm_to_aarch64_detailed(
         1
     };
 
-    // Optional `.vidx` incremental validation fast path (shares x64's exact `.vidx` format in `a64-inc`!).
+    // Optional `.vidx` incremental validation fast path inside `a64-inc/`.
     let mut shell_hash_opt: Option<[u8; 32]> = None;
     let mut pre_body_hashes: Option<Vec<[u8; 32]>> = None;
     let mut pre_vidx: Option<ValIndexData> = None;
     let mut pre_admit_skip: Vec<bool> = Vec::new();
 
-    if inc_enabled
-        && let Some(cache_dir) = opts.inc_cache_dir.as_deref()
-        && let Some((sh, spans)) = scan_wasm_shell_and_body_spans(
+    if inc_enabled && let Some(cache_dir) = opts.inc_cache_dir.as_deref() {
+        let shell_salt = compute_a64_shell_salt(opts);
+        if let Some((sh, spans)) = scan_wasm_shell_and_body_spans(
             wasm,
-            &opts.gen_fingerprint,
+            &shell_salt,
             TargetIsa::default(),
             opts.optimize,
-            true,
+            opts.verify,
             opts.target,
-        )
-    {
-        shell_hash_opt = Some(sh);
-        let n_hint = spans.len();
-        if n_hint > 0 && has_val_index(cache_dir, &sh) {
-            let hashes = hash_spans_parallel(wasm, &spans, resolve_a64_jobs(opts.jobs));
-            if let Some(vidx) = load_val_index(cache_dir, &sh, n_hint) {
-                let changed = hashes
-                    .iter()
-                    .zip(&vidx.bodies)
-                    .filter(|(bh, vb)| *bh != &vb.raw_body_hash)
-                    .count();
-                if changed <= n_hint / 2 {
-                    pre_vidx = Some(vidx);
+        ) {
+            shell_hash_opt = Some(sh);
+            let n_hint = spans.len();
+            if n_hint > 0 && has_a64_val_index(cache_dir, &sh) {
+                let hashes = hash_spans_parallel(wasm, &spans, resolve_a64_jobs(opts.jobs));
+                if let Some(vidx) = load_a64_val_index(cache_dir, &sh, n_hint) {
+                    let changed = hashes
+                        .iter()
+                        .zip(&vidx.bodies)
+                        .filter(|(bh, vb)| *bh != &vb.raw_body_hash)
+                        .count();
+                    if changed <= n_hint / 2 {
+                        pre_vidx = Some(vidx);
+                    }
                 }
+                pre_body_hashes = Some(hashes);
             }
-            pre_body_hashes = Some(hashes);
         }
     }
 
@@ -1026,7 +1286,6 @@ fn compile_wasm_to_aarch64_detailed(
             "aarch64: Wasm Threads / shared memory is only supported for StoreCdylib target".into(),
         ));
     }
-    let inc_enabled = inc_enabled && !module.uses_gc;
 
     // 1. Build shared `.rodata` tables (trap messages, call_indirect slots BEFORE data segments
     //    so edits to data segments do not shift `ci_tables` offsets).
@@ -1476,7 +1735,8 @@ fn compile_wasm_to_aarch64_detailed(
 
     let mut inc_reused_funcs = 0usize;
     let mut fn_asms_opt: Option<Vec<A64Asm>> = None;
-    let mut pending_cache_save: Option<(PathBuf, A64IncCacheData, Option<ValIndexData>)> = None;
+    type PendingA64CacheSave = (PathBuf, Option<A64IncCacheData>, Option<ValIndexData>);
+    let mut pending_cache_save: Option<PendingA64CacheSave> = None;
 
     let body_hashes_opt: Option<Vec<[u8; 32]>> = if inc_enabled && n_defs > 0 {
         if let Some(h) = pre_body_hashes.take() {
@@ -1498,9 +1758,21 @@ fn compile_wasm_to_aarch64_detailed(
         && n_defs > 0
         && let Some(cache_dir) = opts.inc_cache_dir.as_deref()
         && let Some(ref bhs) = body_hashes_opt
-        && let Some(prev_cache) =
-            load_a64_inc_cache(cache_dir, &abi_hash, n_defs, n_total, global_words)
-        && let Some((asms, updated_cache, reused, topo_bu, in_cyc)) = try_compile_a64_incremental(
+        && let Some(prev_cache) = load_a64_inc_cache_checked(
+            cache_dir,
+            &abi_hash,
+            n_defs,
+            n_total,
+            global_words,
+            rodata.len(),
+            Some(bhs.as_slice()),
+        )
+    {
+        let prev_topo_cycle = pre_vidx.as_ref().and_then(|v| {
+            (v.topo_bottom_up.len() == n_defs && v.in_cycle.len() == n_defs)
+                .then_some((v.topo_bottom_up.as_slice(), v.in_cycle.as_slice()))
+        });
+        if let Some((asms, updated_cache, reused, topo_bu, in_cyc)) = try_compile_a64_incremental(
             &mut validated,
             &module,
             &layout,
@@ -1509,58 +1781,64 @@ fn compile_wasm_to_aarch64_detailed(
             abi_hash,
             bhs,
             prev_cache,
+            prev_topo_cycle,
             &budget,
-        )?
-    {
-        inc_reused_funcs = reused;
-        fn_asms_opt = Some(asms);
-        let vidx_opt = if let Some(sh) = shell_hash_opt
-            && admit_summaries.len() == n_defs
-        {
-            let mut prev_bodies = pre_vidx.take().map(|v| v.bodies);
-            let mut v_bodies = Vec::with_capacity(n_defs);
-            for (bi, a) in admit_summaries.drain(..).enumerate() {
-                if let Some(ref mut pbs) = prev_bodies
-                    && pre_admit_skip.get(bi).copied().unwrap_or(false)
-                    && pbs[bi].raw_body_hash == bhs[bi]
-                {
-                    v_bodies.push(std::mem::replace(
-                        &mut pbs[bi],
-                        ValBodyEntry {
-                            raw_body_hash: [0u8; 32],
-                            total_locals: 0,
-                            insn_count: 0,
-                            imm_elems: 0,
-                            saw_data_count_op: false,
-                            uses_exceptions: false,
-                            uses_bulk_data: false,
-                            uses_bulk_elem: false,
-                            uses_gc: false,
-                            uses_threads: false,
-                            written_extra_mems: 0,
-                            dyn_table_ops: Vec::new(),
-                            sig_arity: 0,
-                            br_table_entries: 0,
-                            g_reads: Vec::new(),
-                            g_writes: Vec::new(),
-                            ci_pairs: Vec::new(),
-                        },
-                    ));
-                } else {
-                    v_bodies.push(build_val_body_entry(bhs[bi], a));
+        )? {
+            inc_reused_funcs = reused;
+            fn_asms_opt = Some(asms);
+            let need_vidx_save =
+                updated_cache.is_some() || pre_vidx.as_ref().is_none_or(|v| v.abi_hash != abi_hash);
+            let vidx_opt = if need_vidx_save
+                && let Some(sh) = shell_hash_opt
+                && admit_summaries.len() == n_defs
+            {
+                let mut prev_bodies = pre_vidx.take().map(|v| v.bodies);
+                let mut v_bodies = Vec::with_capacity(n_defs);
+                for (bi, a) in admit_summaries.drain(..).enumerate() {
+                    if let Some(ref mut pbs) = prev_bodies
+                        && pre_admit_skip.get(bi).copied().unwrap_or(false)
+                        && pbs[bi].raw_body_hash == bhs[bi]
+                    {
+                        v_bodies.push(std::mem::replace(
+                            &mut pbs[bi],
+                            ValBodyEntry {
+                                raw_body_hash: [0u8; 32],
+                                total_locals: 0,
+                                insn_count: 0,
+                                imm_elems: 0,
+                                saw_data_count_op: false,
+                                uses_exceptions: false,
+                                uses_bulk_data: false,
+                                uses_bulk_elem: false,
+                                uses_gc: false,
+                                uses_threads: false,
+                                written_extra_mems: 0,
+                                dyn_table_ops: Vec::new(),
+                                sig_arity: 0,
+                                br_table_entries: 0,
+                                g_reads: Vec::new(),
+                                g_writes: Vec::new(),
+                                ci_pairs: Vec::new(),
+                            },
+                        ));
+                    } else {
+                        v_bodies.push(build_val_body_entry(bhs[bi], a));
+                    }
                 }
+                Some(ValIndexData {
+                    shell_hash: sh,
+                    abi_hash,
+                    bodies: v_bodies,
+                    topo_bottom_up: topo_bu,
+                    in_cycle: in_cyc,
+                })
+            } else {
+                None
+            };
+            if updated_cache.is_some() || vidx_opt.is_some() {
+                pending_cache_save = Some((cache_dir.to_path_buf(), updated_cache, vidx_opt));
             }
-            Some(ValIndexData {
-                shell_hash: sh,
-                abi_hash,
-                bodies: v_bodies,
-                topo_bottom_up: topo_bu,
-                in_cycle: in_cyc,
-            })
-        } else {
-            None
-        };
-        pending_cache_save = Some((cache_dir.to_path_buf(), updated_cache, vidx_opt));
+        }
     }
 
     let startup_code: Option<Vec<OnceLock<StartupCode>>> = startup
@@ -1608,12 +1886,13 @@ fn compile_wasm_to_aarch64_detailed(
             }
             out
         } else {
-            let ir_slots: Vec<Mutex<Option<IrFunc>>> =
-                (0..n_defs).map(|_| Mutex::new(None)).collect();
+            let worker_irs: Mutex<Vec<Vec<(usize, IrFunc)>>> =
+                Mutex::new(Vec::with_capacity(n_workers));
             let next_pos = AtomicUsize::new(0);
             let failed = AtomicBool::new(false);
             let first_err: Mutex<Option<(usize, X64CompileError)>> = Mutex::new(None);
             let run_lower = || {
+                let mut local_out: Vec<(usize, IrFunc)> = Vec::new();
                 let mut opt_scratch = OptIrScratch::default();
                 loop {
                     if failed.load(Ordering::Acquire) {
@@ -1644,9 +1923,7 @@ fn compile_wasm_to_aarch64_detailed(
                             Ok(ir)
                         });
                     match res {
-                        Ok(ir) => {
-                            *ir_slots[di].lock().unwrap_or_else(|g| g.into_inner()) = Some(ir);
-                        }
+                        Ok(ir) => local_out.push((di, ir)),
                         Err(err) => {
                             failed.store(true, Ordering::Release);
                             let mut g = first_err.lock().unwrap_or_else(|g| g.into_inner());
@@ -1657,6 +1934,10 @@ fn compile_wasm_to_aarch64_detailed(
                         }
                     }
                 }
+                worker_irs
+                    .lock()
+                    .unwrap_or_else(|g| g.into_inner())
+                    .push(local_out);
             };
             std::thread::scope(|s| {
                 for _ in 1..n_workers {
@@ -1667,10 +1948,13 @@ fn compile_wasm_to_aarch64_detailed(
             if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|g| g.into_inner()) {
                 return Err(err);
             }
-            ir_slots
-                .into_iter()
-                .map(|m| m.into_inner().unwrap_or_else(|g| g.into_inner()).unwrap())
-                .collect()
+            let mut ir_slots: Vec<Option<IrFunc>> = (0..n_defs).map(|_| None).collect();
+            for batch in worker_irs.into_inner().unwrap_or_else(|g| g.into_inner()) {
+                for (di, ir) in batch {
+                    ir_slots[di] = Some(ir);
+                }
+            }
+            ir_slots.into_iter().map(Option::unwrap).collect()
         };
 
         let mut pre_callees_save: Vec<Vec<(u32, u32)>> = Vec::new();
@@ -1784,11 +2068,31 @@ fn compile_wasm_to_aarch64_detailed(
             (None, None)
         };
 
-        // Cached native functions must continue to preserve context when a different
-        // function is recompiled. The incremental path uses the conservative default.
-        if layout.is_store && (module.uses_gc || opts.inc_cache_dir.is_none()) {
+        if layout.is_store {
             opt::mark_context_switching_functions(&mut irs, n_imports, &budget)
                 .map_err(X64CompileError::Failed)?;
+        }
+        let ctx_switch_flags_save: Option<std::sync::Arc<[u8]>> = if layout.is_store {
+            irs.first()
+                .and_then(|ir| ir.context_switching_funcs.clone())
+        } else {
+            None
+        };
+        let mut tail_info_save: Vec<(bool, Vec<u32>)> = Vec::new();
+        if inc_enabled && tracking_ok && n_defs > 0 {
+            let mut infos = Vec::with_capacity(n_defs);
+            let mut ok = true;
+            for ir in &irs {
+                if let Some(info) = extract_a64_tail_info(ir, n_total) {
+                    infos.push(info);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                tail_info_save = infos;
+            }
         }
 
         let alloc_cfg = A64AllocConfig {
@@ -1851,80 +2155,117 @@ fn compile_wasm_to_aarch64_detailed(
         let compiled_asms: Vec<A64Asm> = if n_workers <= 1 || n_defs <= 1 {
             let mut out = Vec::with_capacity(n_defs);
             let mut scratch = Stage2Scratch::default();
+            let mut ra_scratch = A64RegAllocScratch::default();
             for mut ir in irs {
                 if let Some(ref eff) = effects {
-                    optimize_func_stage2_with_options(
+                    optimize_func_stage2_with_size(
                         &mut ir,
                         &module,
                         eff,
                         opts.spectre_mitigations,
+                        opts.optimize_for_size,
                         Some(&budget),
                         &mut scratch,
                     )
                     .map_err(X64CompileError::Failed)?;
                 }
-                verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
-                let alloc = allocate_with_config(&ir, alloc_cfg, Some(&budget))
-                    .map_err(X64CompileError::AdmissionRejected)?;
+                if opts.verify {
+                    verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
+                }
+                let alloc = allocate_with_config_and_scratch(
+                    &ir,
+                    alloc_cfg,
+                    Some(&budget),
+                    &mut ra_scratch,
+                )
+                .map_err(X64CompileError::AdmissionRejected)?;
                 out.push(lower_function(&ir, &alloc)?);
             }
             out
         } else {
-            let ir_slots: Vec<Mutex<Option<IrFunc>>> =
-                irs.into_iter().map(|ir| Mutex::new(Some(ir))).collect();
-            let asm_slots: Vec<Mutex<Option<A64Asm>>> =
-                (0..n_defs).map(|_| Mutex::new(None)).collect();
-            let next_pos = AtomicUsize::new(0);
+            // Sort ascending by SSA value count so `.pop()` pops largest functions first (LPT),
+            // and drain up to 15 small functions (`<= 96` vals) per lock to cut mutex contention.
+            let mut queue_vec: Vec<(usize, IrFunc)> = irs.into_iter().enumerate().collect();
+            queue_vec.sort_unstable_by(|(a_di, a_ir), (b_di, b_ir)| {
+                a_ir.val_tys
+                    .len()
+                    .cmp(&b_ir.val_tys.len())
+                    .then_with(|| Reverse(*a_di).cmp(&Reverse(*b_di)))
+            });
+            let work_queue: Mutex<Vec<(usize, IrFunc)>> = Mutex::new(queue_vec);
+            let worker_asms: Mutex<Vec<Vec<(usize, A64Asm)>>> =
+                Mutex::new(Vec::with_capacity(n_workers));
             let failed = AtomicBool::new(false);
             let first_err: Mutex<Option<(usize, X64CompileError)>> = Mutex::new(None);
             let eff_ref = effects.as_ref();
             let run_compile = || {
+                let mut local_out: Vec<(usize, A64Asm)> = Vec::new();
+                let mut local_batch: Vec<(usize, IrFunc)> = Vec::with_capacity(16);
                 let mut scratch = Stage2Scratch::default();
-                loop {
+                let mut ra_scratch = A64RegAllocScratch::default();
+                'outer: loop {
                     if failed.load(Ordering::Acquire) {
                         break;
                     }
-                    let pos = next_pos.fetch_add(1, Ordering::Relaxed);
-                    if pos >= n_defs {
-                        break;
-                    }
-                    let di = work_order[pos];
-                    let mut ir = ir_slots[di]
-                        .lock()
-                        .unwrap_or_else(|g| g.into_inner())
-                        .take()
-                        .unwrap();
-                    let res = (|| -> Result<A64Asm, X64CompileError> {
-                        if let Some(eff) = eff_ref {
-                            optimize_func_stage2_with_options(
-                                &mut ir,
-                                &module,
-                                eff,
-                                opts.spectre_mitigations,
-                                Some(&budget),
-                                &mut scratch,
-                            )
-                            .map_err(X64CompileError::Failed)?;
-                        }
-                        verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
-                        let alloc = allocate_with_config(&ir, alloc_cfg, Some(&budget))
-                            .map_err(X64CompileError::AdmissionRejected)?;
-                        lower_function(&ir, &alloc)
-                    })();
-                    match res {
-                        Ok(fa) => {
-                            *asm_slots[di].lock().unwrap_or_else(|g| g.into_inner()) = Some(fa);
-                        }
-                        Err(err) => {
-                            failed.store(true, Ordering::Release);
-                            let mut g = first_err.lock().unwrap_or_else(|g| g.into_inner());
-                            if g.as_ref().is_none_or(|(prev, _)| di < *prev) {
-                                *g = Some((di, err));
-                            }
+                    {
+                        let mut q = work_queue.lock().unwrap_or_else(|g| g.into_inner());
+                        let Some((di, ir)) = q.pop() else {
                             break;
+                        };
+                        let small = ir.val_tys.len() <= 96;
+                        local_batch.push((di, ir));
+                        if small {
+                            let take = q.len().min(15);
+                            let split = q.len() - take;
+                            local_batch.extend(q.drain(split..));
+                        }
+                    }
+                    for (di, mut ir) in local_batch.drain(..) {
+                        if failed.load(Ordering::Acquire) {
+                            break 'outer;
+                        }
+                        let res = (|| -> Result<A64Asm, X64CompileError> {
+                            if let Some(eff) = eff_ref {
+                                optimize_func_stage2_with_size(
+                                    &mut ir,
+                                    &module,
+                                    eff,
+                                    opts.spectre_mitigations,
+                                    opts.optimize_for_size,
+                                    Some(&budget),
+                                    &mut scratch,
+                                )
+                                .map_err(X64CompileError::Failed)?;
+                            }
+                            if opts.verify {
+                                verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
+                            }
+                            let alloc = allocate_with_config_and_scratch(
+                                &ir,
+                                alloc_cfg,
+                                Some(&budget),
+                                &mut ra_scratch,
+                            )
+                            .map_err(X64CompileError::AdmissionRejected)?;
+                            lower_function(&ir, &alloc)
+                        })();
+                        match res {
+                            Ok(fa) => local_out.push((di, fa)),
+                            Err(err) => {
+                                failed.store(true, Ordering::Release);
+                                let mut g = first_err.lock().unwrap_or_else(|g| g.into_inner());
+                                if g.as_ref().is_none_or(|(prev, _)| di < *prev) {
+                                    *g = Some((di, err));
+                                }
+                                break 'outer;
+                            }
                         }
                     }
                 }
+                worker_asms
+                    .lock()
+                    .unwrap_or_else(|g| g.into_inner())
+                    .push(local_out);
             };
             std::thread::scope(|s| {
                 for _ in 1..n_workers {
@@ -1935,10 +2276,13 @@ fn compile_wasm_to_aarch64_detailed(
             if let Some((_, err)) = first_err.into_inner().unwrap_or_else(|g| g.into_inner()) {
                 return Err(err);
             }
-            asm_slots
-                .into_iter()
-                .map(|m| m.into_inner().unwrap_or_else(|g| g.into_inner()).unwrap())
-                .collect()
+            let mut asm_slots: Vec<Option<A64Asm>> = (0..n_defs).map(|_| None).collect();
+            for batch in worker_asms.into_inner().unwrap_or_else(|g| g.into_inner()) {
+                for (di, fa) in batch {
+                    asm_slots[di] = Some(fa);
+                }
+            }
+            asm_slots.into_iter().map(Option::unwrap).collect()
         };
 
         // Snapshot cold build into `a64-inc` + `.vidx` so the next 1-fn edit hits warm cache!
@@ -1950,20 +2294,28 @@ fn compile_wasm_to_aarch64_detailed(
                 (body_hashes_opt.as_ref(), effects.as_ref(), own_effs_save)
             && pre_callees_save.len() == n_defs
             && pre_inlinable_save.len() == n_defs
+            && tail_info_save.len() == n_defs
         {
             let mut cached_funcs = Vec::with_capacity(n_defs);
             let mut all_ok = true;
             for bi in 0..n_defs {
-                let ch = hash_callee_effects(&own_effs[bi].direct_callees, eff);
+                let ch = hash_a64_callee_deps(
+                    &own_effs[bi].direct_callees,
+                    eff,
+                    ctx_switch_flags_save.as_deref(),
+                );
                 let inl_c = inl_callees_cap.get(bi).cloned().unwrap_or_default();
                 let inl_a = inl_added_cap.get(bi).copied().unwrap_or(0);
+                let (has_rci, tail_c) = std::mem::take(&mut tail_info_save[bi]);
                 if let Some(cf) = try_build_cached_a64_fn(
                     bhs[bi],
                     pre_inlinable_save[bi],
+                    has_rci,
                     std::mem::take(&mut pre_callees_save[bi]),
                     inl_c,
                     inl_a,
                     own_effs[bi].clone(),
+                    tail_c,
                     ch,
                     &compiled_asms[bi],
                 ) {
@@ -1980,6 +2332,8 @@ fn compile_wasm_to_aarch64_detailed(
                     hit_inline_cap,
                     funcs: cached_funcs,
                     backing: None,
+                    base_checksum: None,
+                    delta_dirty: Vec::new(),
                 };
                 let vidx_opt = if let (Some(sh), Some((topo_bu, in_cyc))) =
                     (shell_hash_opt, topo_cycle_save)
@@ -2028,7 +2382,7 @@ fn compile_wasm_to_aarch64_detailed(
                 } else {
                     None
                 };
-                pending_cache_save = Some((cache_dir.to_path_buf(), data, vidx_opt));
+                pending_cache_save = Some((cache_dir.to_path_buf(), Some(data), vidx_opt));
             }
         }
 
@@ -2725,10 +3079,12 @@ fn compile_wasm_to_aarch64_detailed(
             .map_err(X64CompileError::Failed)?,
     };
 
-    if let Some((dir, cache_data, vidx_opt)) = pending_cache_save {
-        save_a64_inc_cache(&dir, &cache_data);
+    if let Some((dir, cache_data_opt, vidx_opt)) = pending_cache_save {
+        if let Some(cache_data) = cache_data_opt {
+            save_a64_inc_cache(&dir, &cache_data);
+        }
         if let Some(vidx) = vidx_opt {
-            save_val_index(&dir, &vidx);
+            save_a64_val_index(&dir, &vidx);
         }
     }
 
