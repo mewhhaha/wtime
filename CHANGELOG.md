@@ -2,6 +2,91 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.1.21] - 2026-12-02
+
+Comprehensive safe-tenant security hardening across `wtime-aot` and
+`wtime-aot-host`, AArch64 `StoreCdylib` compile-time, size, incremental-cache,
+and WasmGC hot-loop parity, `wtime-aot` cdylib ABI 8 renaming to `wtime`-native
+flags/symbols/types, `--backend rust` `WtimeMemory` hot-path lock elision,
+standalone `register-executor`/`compact-executor` CI coverage, and macOS Apple
+Silicon (`aarch64-apple-darwin`) Hardened Runtime CI & release tarballs. Core
+crates (`wtime-types`, `wtime-decode`, `wtime-validate`, `wtime-runtime`) and
+`wtime-cli` remain `#![forbid(unsafe_code)]` with zero external production
+dependencies.
+
+### Security hardening (`tools/wtime-aot` & `tools/wtime-aot/host`)
+- **Safe-tenant AOT compiler hardening**:
+  - Fail C backend compilation with `#error` when `WT_SPECTRE_MITIGATIONS` is
+    requested on architectures without hardware speculation barriers instead of
+    falling back to an empty barrier.
+  - Track the guest-stack low-water mark (`OFF_GUEST_STACK_LOW_WATER = 248`)
+    under `--spectre-mitigations` on x64 and AArch64 and scrub touched guest
+    stack memory (clamped safely above the guard page) plus mapped x64 GC
+    semispaces and element buffers before `munmap`.
+  - Bind `spectre_mitigations` and `optimize_for_size` into `.vidx` shell
+    hashes so incremental validation indexes stay isolated across security and
+    size modes.
+- **Embedded native host (`wtime-aot-host`) GC, value, snapshot, and admission
+  hardening**:
+  - Enforce aggregate `old_used + nursery` GC heap budgets and reserve full
+    evacuation footprints up front so minor/major GC cannot fail mid-copy.
+  - Validate host `Val` kind, nullability, canonical subtype, and Store/Engine
+    ownership across `Table`, `Global`, GC struct/array writes, `Func::call`,
+    and directional `Func::typed`, and use unaligned `v128` reads/writes over
+    8-byte-aligned GC storage and globals.
+  - Validate snapshot `Immediate` root words, 8-byte relocation alignment,
+    object headers, and canonical reference graphs; expire pre-restore host
+    roots/weak handles on warm restore, clear destination table tails, guard
+    zero-length raw slices, and reject `SharedMemory` in safe snapshots.
+  - Enforce `StoreLimits.{instances,tables,table_elements}`, make
+    `Module::from_so_bytes` `unsafe`, enforce `Engine` feature flags and
+    `PoolingAllocationConfig` limits (failing closed on explicit MPK /
+    unsupported cross-Store pools), reject W^X or malformed ELF images without
+    `dlopen` fallthrough, publish signal code ranges via capacity-checked
+    per-slot seqlocks with `SIG_IGN`/`SIG_DFL` chaining, and document the
+    `StoreCdylib` boundary in `docs/architecture/security-model.md`.
+
+### Ahead-of-time compiler (`tools/wtime-aot`)
+- **Breaking rename to `wtime`-native cdylib ABI 8 names**:
+  - Renamed CLI flag `--blot-cdylib` to `--cdylib`, C ABI exports
+    `blot_aot_*` to `wtime_aot_*`, Wasm ABI namespace `blot:*` to `wtime:*`,
+    target enum `BlotCdylib` to `Cdylib`, and Rust types `BlotHandle` /
+    `BlotMemory` to `WtimeHandle` / `WtimeMemory`.
+- **AArch64 `StoreCdylib` compile-time, size, incremental cache, and GC/loop
+  parity**:
+  - Wired `optimize_for_size` into all four AArch64 Stage 2 optimization sites
+    (−47.1% `.text` on the 256-fn loop benchmark), gated IR verification behind
+    `A64CompileOptions::verify`, reused worker-local `A64RegAllocScratch`
+    buffers with small-function work-queue batching, and enabled `a64-inc` v24
+    per-function caching + `.vidx` + compact `.delta` sidecars for
+    `StoreCdylib` and WasmGC (`wtime-aot-host` wired + `tests/a64_inc_cache.rs`).
+  - Folded consecutive fixed GC allocations (`<= 1024 B`) into single
+    bump-pointer checks/safepoints/commits (4→1 and 8→1, −464 B `.text` on the
+    11-alloc nested GC fixture) and hoisted the Store interrupt pointer into a
+    free callee-saved register (`X19..X23`) with a shared cold trap stub
+    (loop polls 16 B → 8 B).
+- **`--backend rust` `WtimeMemory` lock elision**:
+  - Inlined `WtimeMemory` bounds checks, emitted compile-time
+    `WTIME_MAY_HAVE_WORKERS`, and moved worker-lock acquisition to
+    `#[cold] #[inline(never)]` slow paths, recovering 3.7×–14.0× on
+    single-threaded kernels (`matmul_f64` 4,058 → 289 µs, `image_filter`
+    123 → 13.1 µs).
+- **Modularization & test stability**:
+  - Modularized `x64/runtime`, `aarch64/standalone_rt`, and `x64/opt/{gvn,loop_versioning,loop_vector}`
+    with byte-identical ELF parity, recorded post-`v0.1.20` `--opt-size` /
+    `.delta` / AArch64 measurements in `docs/benchmarks.md`, and eliminated
+    `BrokenPipe` and `ETXTBSY` races under parallel native `wtime-aot` tests.
+
+### CI & release engineering
+- Added standalone `--features register-executor` and `--features compact-executor`
+  CI test lanes so the fast register tier is always tested independently of
+  `--all-features`.
+- Added live `macos-15` Hardened Runtime (`codesign --options runtime` with
+  `com.apple.security.cs.allow-jit`) testing for `jit_arena` and `store_suite`,
+  macOS ARM64 release binary validation in CI, and `aarch64-apple-darwin`
+  tarballs (with post-`strip` ad-hoc re-signing and portable SHA-256 checksums)
+  to `.github/workflows/release.yml`.
+
 ## [0.1.20] - 2026-12-02
 
 Full four-backend Blot ABI 8 host-view parity (`c`, `rust`, `x64`, `aarch64`),
