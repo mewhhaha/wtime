@@ -184,8 +184,8 @@ enum FixupKind {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Fixup {
-    off: usize,
+pub(super) struct Fixup {
+    pub(super) off: usize,
     lbl: Label,
     kind: FixupKind,
 }
@@ -203,7 +203,8 @@ pub struct A64Asm {
     pub local_rodata: Vec<u8>,
     pub jump_tables: Vec<A64JumpTable>,
     pub safepoints: Vec<crate::x64::asm::SafepointRecord>,
-    labels: Vec<Option<usize>>,
+    pub(super) labels: Vec<Option<usize>>,
+    pub(super) outline: Option<Box<super::outline::Recording>>,
     fixups: Vec<Fixup>,
     f32_pool: HashMap<u32, u32>,
     f64_pool: HashMap<u64, u32>,
@@ -224,6 +225,7 @@ impl A64Asm {
             local_rodata: Vec::new(),
             jump_tables: Vec::new(),
             safepoints: Vec::new(),
+            outline: super::outline::Recording::for_current_function(),
             labels: Vec::new(),
             fixups: Vec::new(),
             f32_pool: HashMap::new(),
@@ -259,6 +261,24 @@ impl A64Asm {
     #[inline]
     pub fn emit(&mut self, insn: u32) {
         self.code.extend_from_slice(&insn.to_le_bytes());
+    }
+
+    // Only typed encoders with fully checked operands may supply thunk words.
+    #[inline]
+    fn emit_outline_word(&mut self, eligible: bool, word: u32) {
+        let index = self.pos() / 4;
+        if let Some(record) = &mut self.outline
+            && eligible
+        {
+            record.words.resize(index + 1, 0);
+            record.words[index] = word;
+        }
+        self.emit(word);
+    }
+
+    pub(super) fn refinish(&mut self, fixups: Vec<Fixup>) -> Result<(), String> {
+        self.fixups = fixups;
+        self.finish()
     }
 
     pub fn new_label(&mut self) -> Label {
@@ -322,7 +342,8 @@ impl A64Asm {
     /// conditional branch (`±1 MiB`) ever exceeds `imm19`.
     pub fn finish(&mut self) -> Result<(), String> {
         let fixups = std::mem::take(&mut self.fixups);
-        for fx in fixups {
+        let original_len = self.pos();
+        for fx in &fixups {
             let target = self.labels[fx.lbl.0]
                 .ok_or_else(|| format!("aarch64: unbound label {}", fx.lbl.0))?;
             let diff = (target as isize) - (fx.off as isize);
@@ -371,6 +392,10 @@ impl A64Asm {
                     self.code[fx.off..fx.off + 4].copy_from_slice(&insn.to_le_bytes());
                 }
             }
+        }
+        if let Some(record) = &mut self.outline {
+            record.fixups = fixups;
+            record.original_len = original_len;
         }
         Ok(())
     }
@@ -444,6 +469,7 @@ impl A64Asm {
             jump_tables,
             safepoints: Vec::new(),
             labels,
+            outline: None,
             fixups: Vec::new(),
             f32_pool: HashMap::new(),
             f64_pool: HashMap::new(),
@@ -459,7 +485,8 @@ impl A64Asm {
     }
 
     pub fn add_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x0b00_0000
                 | ((rm.0 as u32) << 16)
@@ -487,7 +514,8 @@ impl A64Asm {
     }
 
     pub fn adds_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x2b00_0000
                 | ((rm.0 as u32) << 16)
@@ -497,7 +525,8 @@ impl A64Asm {
     }
 
     pub fn sub_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x4b00_0000
                 | ((rm.0 as u32) << 16)
@@ -520,7 +549,8 @@ impl A64Asm {
     }
 
     pub fn subs_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x6b00_0000
                 | ((rm.0 as u32) << 16)
@@ -535,7 +565,8 @@ impl A64Asm {
 
     pub fn add_imm(&mut self, is64: bool, rd: Reg, rn: Reg, imm12: u16) {
         assert!(imm12 < 4096);
-        self.emit(
+        self.emit_outline_word(
+            rd.id() < Reg::LR.id() && rn != Reg::LR,
             Self::sf(is64)
                 | 0x1100_0000
                 | ((imm12 as u32) << 10)
@@ -557,7 +588,8 @@ impl A64Asm {
 
     pub fn sub_imm(&mut self, is64: bool, rd: Reg, rn: Reg, imm12: u16) {
         assert!(imm12 < 4096);
-        self.emit(
+        self.emit_outline_word(
+            rd.id() < Reg::LR.id() && rn != Reg::LR,
             Self::sf(is64)
                 | 0x5100_0000
                 | ((imm12 as u32) << 10)
@@ -644,7 +676,8 @@ impl A64Asm {
     }
 
     pub fn and_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x0a00_0000
                 | ((rm.0 as u32) << 16)
@@ -654,7 +687,8 @@ impl A64Asm {
     }
 
     pub fn bic_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x0a20_0000
                 | ((rm.0 as u32) << 16)
@@ -664,7 +698,8 @@ impl A64Asm {
     }
 
     pub fn orr_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x2a00_0000
                 | ((rm.0 as u32) << 16)
@@ -674,7 +709,8 @@ impl A64Asm {
     }
 
     pub fn eor_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x4a00_0000
                 | ((rm.0 as u32) << 16)
@@ -684,7 +720,8 @@ impl A64Asm {
     }
 
     pub fn ands_r(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR,
             Self::sf(is64)
                 | 0x6a00_0000
                 | ((rm.0 as u32) << 16)
@@ -718,7 +755,8 @@ impl A64Asm {
 
     pub fn movz(&mut self, is64: bool, rd: Reg, imm16: u16, hw: u8) {
         assert!(hw < if is64 { 4 } else { 2 });
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR,
             Self::sf(is64)
                 | 0x5280_0000
                 | ((hw as u32) << 21)
@@ -729,7 +767,8 @@ impl A64Asm {
 
     pub fn movn(&mut self, is64: bool, rd: Reg, imm16: u16, hw: u8) {
         assert!(hw < if is64 { 4 } else { 2 });
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR,
             Self::sf(is64)
                 | 0x1280_0000
                 | ((hw as u32) << 21)
@@ -740,7 +779,8 @@ impl A64Asm {
 
     pub fn movk(&mut self, is64: bool, rd: Reg, imm16: u16, hw: u8) {
         assert!(hw < if is64 { 4 } else { 2 });
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR,
             Self::sf(is64)
                 | 0x7280_0000
                 | ((hw as u32) << 21)
@@ -815,7 +855,8 @@ impl A64Asm {
     }
 
     pub fn madd(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR && ra != Reg::LR,
             Self::sf(is64)
                 | 0x1b00_0000
                 | ((rm.0 as u32) << 16)
@@ -826,7 +867,8 @@ impl A64Asm {
     }
 
     pub fn msub(&mut self, is64: bool, rd: Reg, rn: Reg, rm: Reg, ra: Reg) {
-        self.emit(
+        self.emit_outline_word(
+            rd != Reg::LR && rn != Reg::LR && rm != Reg::LR && ra != Reg::LR,
             Self::sf(is64)
                 | 0x1b00_8000
                 | ((rm.0 as u32) << 16)
@@ -1349,7 +1391,8 @@ impl A64Asm {
             imm12 < 4096,
             "aarch64: unsigned offset {byte_off} exceeds imm12<<{shift}"
         );
-        self.emit(
+        self.emit_outline_word(
+            rn != Reg::LR && (is_fp || rt != Reg::LR.id()),
             (size << 30)
                 | 0x3900_0000
                 | (u32::from(is_fp) << 26)

@@ -13,6 +13,7 @@ pub mod asm;
 pub mod elf;
 pub mod inc_cache;
 pub mod lower;
+mod outline;
 pub mod regalloc;
 pub mod runtime;
 pub mod simd_lower;
@@ -70,11 +71,14 @@ use crate::x64::verify::verify_ir;
 use crate::x64::{
     CiTableLayout, CtxLayout, HELPER_GOOSE_FMT_FLOAT, HELPER_HOST_CALL, HELPER_READ_GLOBAL,
     HELPER_STANDALONE_FS, HELPER_STANDALONE_RESERVE_COPY, MAX_WASM_BYTES_X64, NUM_HELPERS,
-    NativeStartupFunctionRange, NativeStartupLayout, NativeStartupPlan, X64CompileError,
+    NativeOutlinePlan, NativeStartupFunctionRange, NativeStartupLayout, NativeStartupPlan,
+    X64CompileError,
 };
 
 const HELPER_STORE_BUMP: u32 = NUM_HELPERS as u32;
 const HELPER_STORE_COLLECT_COMMON: u32 = HELPER_STORE_BUMP + 1;
+
+const FIRST_OUTLINE_HELPER: u32 = HELPER_STORE_COLLECT_COMMON + 1;
 
 /// Compilation options for `--backend aarch64`.
 #[derive(Clone, Debug)]
@@ -202,7 +206,8 @@ pub fn compile_wasm_to_aarch64(
     wasm: &[u8],
     opts: &A64CompileOptions,
 ) -> Result<Vec<u8>, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, &[], None).map(|d| d.elf)
+    compile_wasm_to_aarch64_detailed(wasm, opts, &[], &NativeOutlinePlan::default(), None)
+        .map(|d| d.elf)
 }
 
 /// Compiles a WebAssembly module directly to a Linux AArch64 ELF64 `.so` (`BlotCdylib` or
@@ -222,7 +227,22 @@ pub fn compile_wasm_to_aarch64_so_with_layout(
     opts: &A64CompileOptions,
     defined_order: &[u32],
 ) -> Result<Vec<u8>, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, None).map(|d| d.elf)
+    compile_wasm_to_aarch64_so_with_layout_and_outline(
+        wasm,
+        opts,
+        defined_order,
+        &NativeOutlinePlan::default(),
+    )
+}
+
+/// Shares checked sequences from exact finalized, pre-link AArch64 Store bodies.
+pub fn compile_wasm_to_aarch64_so_with_layout_and_outline(
+    wasm: &[u8],
+    opts: &A64CompileOptions,
+    defined_order: &[u32],
+    outline: &NativeOutlinePlan,
+) -> Result<Vec<u8>, X64CompileError> {
+    compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, outline, None).map(|d| d.elf)
 }
 
 /// Compiles an AArch64 Store image and captures exact ELF file ranges for startup profiling.
@@ -235,6 +255,24 @@ pub fn compile_wasm_to_aarch64_so_with_startup_layout(
     defined_order: &[u32],
     startup: Option<&NativeStartupPlan>,
 ) -> Result<(Vec<u8>, NativeStartupLayout), X64CompileError> {
+    compile_wasm_to_aarch64_so_with_startup_layout_and_outline(
+        wasm,
+        opts,
+        defined_order,
+        &NativeOutlinePlan::default(),
+        startup,
+    )
+}
+
+/// Packs startup fragments and shares checked instruction sequences. Outline digests
+/// and offsets use the unoutlined entry followed by cold code, before module relocations.
+pub fn compile_wasm_to_aarch64_so_with_startup_layout_and_outline(
+    wasm: &[u8],
+    opts: &A64CompileOptions,
+    defined_order: &[u32],
+    outline: &NativeOutlinePlan,
+    startup: Option<&NativeStartupPlan>,
+) -> Result<(Vec<u8>, NativeStartupLayout), X64CompileError> {
     if opts.target != X64Target::StoreCdylib {
         return Err(X64CompileError::Failed(
             "startup layout requires StoreCdylib".into(),
@@ -244,8 +282,13 @@ pub fn compile_wasm_to_aarch64_so_with_startup_layout(
         plan.check_input(wasm).map_err(X64CompileError::Failed)?;
     }
     let mut ranges = NativeStartupLayout::default();
-    let output =
-        compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, Some((startup, &mut ranges)))?;
+    let output = compile_wasm_to_aarch64_detailed(
+        wasm,
+        opts,
+        defined_order,
+        outline,
+        Some((startup, &mut ranges)),
+    )?;
     Ok((output.elf, ranges))
 }
 
@@ -311,7 +354,8 @@ pub fn compile_wasm_to_aarch64_for_test(
     wasm: &[u8],
     opts: &A64CompileOptions,
 ) -> Result<A64CompiledImage, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, &[], None).map(Into::into)
+    compile_wasm_to_aarch64_detailed(wasm, opts, &[], &NativeOutlinePlan::default(), None)
+        .map(Into::into)
 }
 
 #[cfg(test)]
@@ -837,8 +881,24 @@ fn compile_wasm_to_aarch64_detailed(
     wasm: &[u8],
     opts: &A64CompileOptions,
     defined_order: &[u32],
+    outline: &NativeOutlinePlan,
     startup: Option<StartupBuild<'_>>,
 ) -> Result<A64BuildOutput, X64CompileError> {
+    if !outline.is_empty() && opts.target != X64Target::StoreCdylib {
+        return Err(X64CompileError::Failed(
+            "native outlines require StoreCdylib".into(),
+        ));
+    }
+    let uncached;
+    let opts = if !outline.is_empty() && opts.inc_cache_dir.is_some() {
+        uncached = A64CompileOptions {
+            inc_cache_dir: None,
+            ..opts.clone()
+        };
+        &uncached
+    } else {
+        opts
+    };
     if wasm.len() > MAX_WASM_BYTES_X64 {
         return Err(X64CompileError::AdmissionRejected(format!(
             "aarch64: module size ({} B) exceeds cap ({MAX_WASM_BYTES_X64} B)",
@@ -1381,6 +1441,10 @@ fn compile_wasm_to_aarch64_detailed(
 
     // 2. Try incremental compilation against `a64-inc`, falling back cleanly to full parallel cold compile.
     let n_defs = validated.decoded().code.len();
+    outline
+        .check_definitions(n_defs)
+        .map_err(X64CompileError::Failed)?;
+    let groups = Mutex::new(outline::Groups::new());
     let plan = startup.as_ref().and_then(|(plan, _)| *plan);
     if let Some(plan) = plan {
         plan.check_definitions(n_defs)
@@ -1736,12 +1800,49 @@ fn compile_wasm_to_aarch64_detailed(
         let lower_function = |ir: &IrFunc, alloc: &A64AllocResult| {
             let di = ir.func_index - n_imports;
             let mut receipt = StartupCode::default();
-            let build = startup_code
-                .as_ref()
-                .map(|_| (plan.and_then(|plan| plan.function(di)), &mut receipt));
-            let asm =
+            let request = outline.function(di);
+            let build = (startup_code.is_some() || request.is_some())
+                .then(|| (plan.and_then(|plan| plan.function(di)), &mut receipt));
+            let lower = || {
                 lower_ir_to_aarch64_with_startup(ir, alloc, &layout, &module, Some(&budget), build)
-                    .map_err(X64CompileError::AdmissionRejected)?;
+            };
+            let asm = if let Some(request) = request {
+                if !alloc.has_calls {
+                    return Err(X64CompileError::Failed(format!(
+                        "native outline definition {di} has unsaved LR"
+                    )));
+                }
+                let mut asm =
+                    outline::recording(lower).map_err(X64CompileError::AdmissionRejected)?;
+                // Ordinary blocks follow the FP/LR save. A tail-call terminator
+                // can restore LR inline before its final branch.
+                let framed: Vec<_> = alloc
+                    .block_order
+                    .iter()
+                    .map(|&id| {
+                        !matches!(
+                            ir.blocks[id as usize].term,
+                            crate::x64::ir::Term::ReturnCall { .. }
+                                | crate::x64::ir::Term::ReturnCallIndirect { .. }
+                        )
+                    })
+                    .collect();
+                let mut local = outline::Groups::new();
+                outline::apply(
+                    &mut asm,
+                    &mut receipt,
+                    request.digest,
+                    &request.sites,
+                    &framed,
+                    &mut local,
+                )
+                .map_err(X64CompileError::Failed)?;
+                outline::merge(&mut groups.lock().unwrap(), local)
+                    .map_err(X64CompileError::Failed)?;
+                asm
+            } else {
+                lower().map_err(X64CompileError::AdmissionRejected)?
+            };
             if let Some(slots) = &startup_code {
                 assert!(slots[di].set(receipt).is_ok(), "definition lowered twice");
             }
@@ -2304,21 +2405,26 @@ fn compile_wasm_to_aarch64_detailed(
     if let Some(plan) = plan {
         a64_text_order.sort_by_key(|&di| plan.function(di).is_none());
     }
+    let mut thunks = outline::Thunks::new(groups.into_inner().unwrap());
     let mut defs_start_off = text.len();
     for (pos, &di) in a64_text_order.iter().enumerate() {
+        thunks.before_fragment(&mut text, &mut helper_offs, fn_asms[di].pos());
         pad_text(&mut text);
         let off = text.len();
         if pos == 0 {
             defs_start_off = off;
         }
+        thunks.bind_calls(&mut fn_asms[di], off, &mut helper_offs);
         func_offs[n_imports + di] = off;
         text.extend_from_slice(&fn_asms[di].code);
     }
     for &di in &a64_text_order {
-        if let Some(cold) = startup_code.get(di).and_then(|code| code.cold.as_ref()) {
+        if let Some(cold) = startup_code.get_mut(di).and_then(|code| code.cold.as_mut()) {
+            thunks.before_fragment(&mut text, &mut helper_offs, cold.asm.pos());
             pad_text(&mut text);
             let placement = &mut cold_placement[di];
             placement.text = text.len();
+            thunks.bind_calls(&mut cold.asm, placement.text, &mut helper_offs);
             text.extend_from_slice(&cold.asm.code);
             let advance = placement.text - func_offs[n_imports + di];
             for sp in &mut fn_asms[di].safepoints[placement.first_safepoint..] {
@@ -2328,6 +2434,9 @@ fn compile_wasm_to_aarch64_detailed(
             }
         }
     }
+    thunks
+        .link(&mut text, &mut helper_offs)
+        .map_err(X64CompileError::Failed)?;
     if text.len() > MAX_TOTAL_CODE_BYTES {
         return Err(X64CompileError::AdmissionRejected(
             "aarch64: .text exceeds cap".into(),

@@ -6401,7 +6401,7 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
 
     for (order, expected_text_order) in [(&[][..], [1, 2, 0]), (&[0, 2][..], [0, 2, 1])] {
         let img: A64CompiledImage =
-            super::compile_wasm_to_aarch64_detailed(&wasm, &opts, order, None)
+            super::compile_wasm_to_aarch64_detailed(&wasm, &opts, order, &Default::default(), None)
                 .unwrap()
                 .into();
         let (elf, map) =
@@ -8177,4 +8177,414 @@ fn aarch64_fp_linear_density_avoids_spilling_short_fp_chains() {
             assert!(matches!(alloc.locs[v.0 as usize], A64Loc::Fp(_)));
         }
     }
+}
+
+#[test]
+fn aarch64_store_checked_outlines_execute_and_preserve_gc_pcs() {
+    use crate::x64::gc_rt::{GC_OFF_ALLOC_LIMIT, GC_OFF_ALLOC_PTR};
+    use crate::x64::tests_unit::{code_sec, enc_body, export_sec, func_sec, section, wasm_module};
+    use crate::x64::{
+        NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite, NativeStartupFunction,
+        NativeStartupPlan, OFF_STORE_CANON_MAP, OFF_STORE_PTR, STORE_OFF_GC_COLLECT_FN,
+    };
+    let mut ops = vec![0x20, 0, 0x45, 0x04, 0x40, 0x41, 7, 0x0f, 0x0b, 0x20, 0];
+    for i in 0..16 {
+        ops.extend_from_slice(&[0x20, 0, if i % 2 == 0 { 0x6a } else { 0x73 }]);
+    }
+    let leaf = enc_body(&[], &ops);
+    ops.extend_from_slice(&[0xfb, 0, 0, 0xfb, 2, 0, 0]);
+    let body = enc_body(&[], &ops);
+    let wasm = wasm_module(&[
+        section(1, &[2, 0x5f, 1, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]),
+        func_sec(&[1, 1, 1]),
+        export_sec(&[("a", 0, 0), ("b", 0, 1), ("leaf", 0, 2)]),
+        code_sec(&[body.clone(), body, leaf]),
+    ]);
+    let opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: false,
+        ..Default::default()
+    };
+    let order = [1, 2, 0];
+    let baseline = |plan| {
+        super::compile_wasm_to_aarch64_so_with_startup_layout(&wasm, &opts, &order, plan).unwrap()
+    };
+    let (_, original) = baseline(None);
+    let startup = NativeStartupPlan::new(
+        crate::sha256::digest(&wasm),
+        (0..2)
+            .map(|id| NativeStartupFunction {
+                defined_ordinal: id,
+                block_count: original.functions[id as usize].blocks.len() as u32,
+                hot_blocks: vec![0],
+            })
+            .collect(),
+        true,
+    )
+    .unwrap();
+    let engine = Engine::new(Config {
+        features: x64_validate_features(),
+        limits: x64_validate_limits(),
+    })
+    .unwrap();
+    let mut store = Store::new(&engine);
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &engine.compile(&wasm).unwrap())
+        .unwrap();
+    for plan in [None, Some(&startup)] {
+        let (base, before) = baseline(plan);
+        let mut functions = Vec::new();
+        let mut expected = Vec::new();
+        for f in &before.functions {
+            let mut raw = Vec::new();
+            for frag in std::iter::once(&f.entry).chain(&f.cold) {
+                raw.extend(
+                    base[frag.clone()]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|w| u32::from_le_bytes(*w)),
+                );
+            }
+            // Recover this fixture's pre-link BL and cross-fragment transfer placeholders.
+            for i in 0..raw.len() {
+                if raw[i] >> 26 == 0b100101 {
+                    raw[i] = 0x9400_0000;
+                }
+                if raw[i] >> 26 == 0b000101 && raw.get(i + 1..i + 3) == Some(&[0xd503201f; 2]) {
+                    raw[i..i + 3].copy_from_slice(&[0x90000018, 0x91000318, 0xd61f0300]);
+                }
+            }
+            let start = raw
+                .windows(12)
+                .position(|w| {
+                    w.iter()
+                        .all(|v| matches!(v & 0x7fe0_fc00, 0x0b00_0000 | 0x4a00_0000 | 0x2a00_0000))
+                })
+                .unwrap_or_else(|| panic!("missing arithmetic sequence: {raw:x?}"));
+            if f.defined_ordinal == 0 {
+                expected = raw[start..start + 12]
+                    .iter()
+                    .flat_map(|w| w.to_le_bytes())
+                    .collect();
+            }
+            functions.push(NativeOutlineFunction {
+                defined_ordinal: f.defined_ordinal,
+                body_sha256: crate::sha256::digest(
+                    &raw.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+                ),
+                sites: vec![NativeOutlineSite {
+                    start: (4 * start) as u32,
+                    end: (4 * (start + 12)) as u32,
+                    group: 17,
+                }],
+            });
+        }
+        let leaf = functions.pop().unwrap();
+        let outline = NativeOutlinePlan::new(functions.clone()).unwrap();
+        let compile = |o: &NativeOutlinePlan| {
+            super::compile_wasm_to_aarch64_so_with_startup_layout_and_outline(
+                &wasm, &opts, &order, o, plan,
+            )
+        };
+        let (elf, map) = compile(&outline).unwrap();
+        if plan.is_none() {
+            assert_eq!(
+                super::compile_wasm_to_aarch64_so_with_layout_and_outline(
+                    &wasm, &opts, &order, &outline
+                )
+                .unwrap(),
+                elf
+            );
+            for (edit, reason) in [
+                (0, "digest"),
+                (1, "aligned"),
+                (2, "unsaved LR"),
+                (3, "conflicting"),
+            ] {
+                let mut bad = functions.clone();
+                match edit {
+                    0 => bad[0].body_sha256[0] ^= 1,
+                    1 => bad[0].sites[0].start += 1,
+                    2 => bad[1] = leaf.clone(),
+                    _ => {
+                        bad[1].sites[0].start += 4;
+                        bad[1].sites[0].end += 4;
+                    }
+                }
+                assert!(
+                    compile(&NativeOutlinePlan::new(bad).unwrap())
+                        .unwrap_err()
+                        .to_string()
+                        .contains(reason)
+                );
+            }
+        }
+        let text = elf_section_range(&elf, b".text");
+        let text_before = elf_section_range(&base, b".text").len();
+        eprintln!(
+            "AArch64 outline split={} .text {} -> {} bytes",
+            plan.is_some(),
+            text_before,
+            text.len()
+        );
+        assert!(text.len() < text_before);
+        let thunk = text.end - expected.len() - 4;
+        assert_eq!(elf[thunk..text.end - 4], expected);
+        assert_eq!(elf[text.end - 4..text.end], 0xd65f03c0u32.to_le_bytes());
+        for (di, f) in map.functions[..2].iter().enumerate() {
+            let pc = functions[di].sites[0].start as usize;
+            let at = if let Some(cold) = &f.cold {
+                assert!(pc >= before.functions[di].entry.len());
+                cold.start + pc - before.functions[di].entry.len()
+            } else {
+                f.entry.start + pc
+            };
+            let word = u32::from_le_bytes(elf[at..at + 4].try_into().unwrap());
+            assert_eq!(word >> 26, 0b100101);
+            assert_eq!(at + ((word & 0x03ffffff) as usize) * 4, thunk);
+            assert!(f.blocks.iter().any(|r| r.contains(&at)));
+        }
+        let ro = elf_section_range(&elf, b".rodata");
+        let sym = elf_section_range(&elf, b".dynsym").start + 32;
+        let descriptor = u64::from_le_bytes(elf[sym..sym + 8].try_into().unwrap());
+        let img = A64CompiledImage {
+            text_vaddr: text.start as u64,
+            text: elf[text].to_vec(),
+            rodata_vaddr: ro.start as u64,
+            rodata: elf[ro].to_vec(),
+            elf,
+            export_vaddrs: vec![("wt_store_get_desc".into(), descriptor)],
+            entry_vaddr: None,
+            inc_reused_funcs: 0,
+        };
+        let (_, _, guest, end, header, _) =
+            verify_store_elf_and_desc("aarch64_checked_outlines", &img);
+        assert_eq!(end as usize, thunk + expected.len() + 4);
+        let mut vm = A64Vm::new(&img);
+        assert_eq!(vm.read_u32(header).unwrap(), 2);
+        let table = header + u64::from(vm.read_u32(header + 8).unwrap());
+        let ctx = vm.alloc_seg(4096);
+        let state = vm.alloc_seg(4096);
+        let heap = vm.alloc_seg(4096);
+        let canon = vm.alloc_seg(16);
+        let collect = vm.alloc_seg(4);
+        for (addr, v) in [
+            (ctx + OFF_STORE_PTR as u64, state),
+            (ctx + OFF_STORE_CANON_MAP as u64, canon),
+            (state + GC_OFF_ALLOC_PTR as u64, heap),
+            (state + STORE_OFF_GC_COLLECT_FN as u64, collect),
+        ] {
+            vm.write_bytes(addr, &v.to_le_bytes()).unwrap();
+        }
+        vm.x[28] = ctx;
+        for (di, name) in ["a", "b"].into_iter().enumerate() {
+            let expected_pc = guest + u64::from(vm.read_u32(table + 16 * (1 - di) as u64).unwrap());
+            let External::Func(fun) = inst.export(&store, name).unwrap() else {
+                panic!()
+            };
+            for key in [0, 5, -11] {
+                let RunOutcome::Returned(values) = store.invoke(fun, &[Value::I32(key)]).unwrap()
+                else {
+                    panic!()
+                };
+                vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &0u64.to_le_bytes())
+                    .unwrap();
+                vm.x[0] = key as u32 as u64;
+                vm.pc = map.functions[di].entry.start as u64;
+                vm.x[30] = RET_SENTINEL;
+                let mut visits = (0, 0);
+                for _ in 0..1000 {
+                    if vm.pc == RET_SENTINEL {
+                        break;
+                    }
+                    if vm.pc == thunk as u64 {
+                        visits.0 += 1;
+                    }
+                    if vm.pc == collect {
+                        visits.1 += 1;
+                        assert_eq!(vm.read_u64(vm.x[2]).unwrap(), expected_pc);
+                        vm.write_bytes(
+                            state + GC_OFF_ALLOC_LIMIT as u64,
+                            &(heap + 4096).to_le_bytes(),
+                        )
+                        .unwrap();
+                        vm.x[0] = 0;
+                        vm.pc = vm.x[30];
+                    } else {
+                        vm.step().unwrap();
+                    }
+                }
+                assert_eq!(vm.pc, RET_SENTINEL);
+                assert_eq!(visits, (i32::from(key != 0), i32::from(key != 0)));
+                assert_eq!(vm.x[16], 0);
+                assert_eq!(values, [Value::I32(vm.x[0] as i32)]);
+            }
+        }
+    }
+}
+
+#[test]
+fn aarch64_outline_rejects_unproved_sites_even_with_exact_digest() {
+    use super::{
+        asm::{A64Asm, A64RelocTarget, Reg},
+        lower::{Fragment, StartupCode},
+        outline,
+    };
+    use crate::x64::NativeOutlineSite;
+    fn check(name: &str, emit: impl FnOnce(&mut A64Asm), start: u32, end: u32) {
+        let mut a = outline::recording(A64Asm::new);
+        a.movz(true, Reg::X0, 7, 0);
+        emit(&mut a);
+        a.movz(true, Reg::X1, 8, 0);
+        a.finish().unwrap();
+        let digest = crate::sha256::digest(&a.code);
+        let mut receipt = StartupCode {
+            blocks: vec![(Fragment::Entry, 0..a.pos())],
+            cold: None,
+        };
+        let site = NativeOutlineSite {
+            start,
+            end,
+            group: 0,
+        };
+        assert!(
+            outline::apply(
+                &mut a,
+                &mut receipt,
+                digest,
+                &[site],
+                &[true],
+                &mut Default::default()
+            )
+            .is_err(),
+            "{name}"
+        );
+    }
+    check("SP write", |a| a.sub_imm(true, Reg::SP, Reg::SP, 16), 0, 8);
+    check(
+        "LR read",
+        |a| a.add_r(true, Reg::X0, Reg::LR, Reg::X1),
+        0,
+        8,
+    );
+    check("LR write", |a| a.ldr_uimm(true, Reg::LR, Reg::SP, 0), 0, 8);
+    check(
+        "opaque encoding of an eligible move",
+        |a| a.emit(0xd28000e0),
+        0,
+        8,
+    );
+    check("return", |a| a.ret(), 0, 8);
+    check(
+        "relocated call",
+        |a| a.bl_reloc(A64RelocTarget::Func(0)),
+        0,
+        8,
+    );
+    check(
+        "ADRP pair straddling start",
+        |a| a.adr_reloc(Reg::X0, A64RelocTarget::LocalRodata(0)),
+        8,
+        16,
+    );
+    check(
+        "PC relative",
+        |a| {
+            let l = a.new_label();
+            a.adr(Reg::X0, l);
+            a.bind(l);
+        },
+        0,
+        8,
+    );
+    check(
+        "local branch",
+        |a| {
+            let l = a.new_label();
+            a.b(l);
+            a.bind(l);
+        },
+        0,
+        8,
+    );
+    check(
+        "internal label",
+        |a| {
+            let l = a.new_label();
+            a.bind(l);
+        },
+        0,
+        8,
+    );
+    check(
+        "GC safepoint",
+        |a| a.record_safepoint(8, vec![4], vec![], 0, 0),
+        0,
+        8,
+    );
+    check("partial instruction", |_| {}, 0, 7);
+    check("outside body", |_| {}, 4, 12);
+    check(
+        "instruction limit",
+        |a| {
+            for _ in 0..24 {
+                a.movz(true, Reg::X1, 8, 0);
+            }
+        },
+        0,
+        100,
+    );
+}
+
+#[test]
+fn aarch64_outline_far_calls_keep_lr_across_veneers() {
+    use super::{
+        asm::{A64Asm, A64RelocTarget, Reg, patch_a64_relocs},
+        outline::Thunks,
+    };
+    let mut body = A64Asm::new();
+    body.add_imm(true, Reg::X0, Reg::X0, 1);
+    body.add_imm(true, Reg::X0, Reg::X0, 2);
+    let words = body
+        .code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let mut thunks = Thunks::new([(9, words)].into());
+    let mut helpers = vec![None; super::FIRST_OUTLINE_HELPER as usize];
+    let mut caller = A64Asm::new();
+    caller.mov_r(true, Reg::X2, Reg::LR);
+    caller.bl_reloc(A64RelocTarget::Helper(super::FIRST_OUTLINE_HELPER + 9));
+    caller.br(Reg::X2);
+    thunks.bind_calls(&mut caller, 0, &mut helpers);
+    let mut text = caller.code;
+    // Forecast large fragments to force two islands, without allocating 256 MiB.
+    for _ in 0..2 {
+        thunks.before_fragment(&mut text, &mut helpers, 1 << 27);
+    }
+    thunks.link(&mut text, &mut helpers).unwrap();
+    patch_a64_relocs(&mut text, 0, 0, &caller.relocs, |target| {
+        let A64RelocTarget::Helper(h) = target else {
+            panic!()
+        };
+        Ok(helpers[h as usize].unwrap() as u64)
+    })
+    .unwrap();
+    let img = A64CompiledImage {
+        elf: vec![],
+        text_vaddr: 4096,
+        rodata_vaddr: 0,
+        rodata: vec![],
+        text,
+        export_vaddrs: vec![],
+        entry_vaddr: None,
+        inc_reused_funcs: 0,
+    };
+    let mut vm = A64Vm::new(&img);
+    assert_eq!(vm.run_until_ret(4096, 10).unwrap(), 8);
+    assert_eq!(vm.x[0], 3);
+    assert_eq!(vm.x[30], 4096 + 8);
 }
