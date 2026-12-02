@@ -37,14 +37,17 @@ impl<const W: bool> BlotMemory<W> {
         unsafe { self.worker_lock.as_ref() }.map(|lock| lock.lock().unwrap())
     }
 
+    #[inline(always)]
     pub fn len(self) -> usize {
         self.len
     }
 
+    #[inline(always)]
     pub fn as_mut_ptr(self) -> *mut u8 {
         self.ptr
     }
 
+    #[inline(always)]
     pub fn active(self, len: usize) -> Self {
         Self {
             len: len.min(self.len),
@@ -52,11 +55,13 @@ impl<const W: bool> BlotMemory<W> {
         }
     }
 
+    #[inline(always)]
     pub fn overlaps(self, start: usize, end: usize) -> bool {
         let base = self.ptr.addr();
         self.len != 0 && start != end && base < end && start < base + self.len
     }
 
+    #[inline(always)]
     fn range(self, address: u32, offset: u64, count: usize) -> R<*mut u8> {
         let at = usize::try_from(offset)
             .ok()
@@ -66,35 +71,90 @@ impl<const W: bool> BlotMemory<W> {
         Ok(self.ptr.wrapping_add(at))
     }
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn load_locked<const N: usize>(self, ptr: *mut u8) -> [u8; N] {
+        let _guard = self.lock();
+        unsafe { ptr.cast::<[u8; N]>().read_unaligned() }
+    }
+
+    #[inline(always)]
     pub fn load<const N: usize>(self, address: u32, offset: u64) -> R<[u8; N]> {
         let ptr = self.range(address, offset, N)?;
         if N == 0 {
             return Ok([0; N]);
         }
-        let _guard = self.lock();
+        if super::BLOT_MAY_HAVE_WORKERS && W && !self.worker_lock.is_null() {
+            return Ok(unsafe { self.load_locked::<N>(ptr) });
+        }
         Ok(unsafe { ptr.cast::<[u8; N]>().read_unaligned() })
     }
 }
 
 impl BlotMemory<true> {
+    #[cold]
+    #[inline(never)]
+    unsafe fn store_locked<const N: usize>(self, dst: *mut u8, bytes: [u8; N]) {
+        let _guard = self.lock();
+        unsafe { dst.cast::<[u8; N]>().write_unaligned(bytes) };
+    }
+
+    #[inline(always)]
     pub fn store<const N: usize>(self, address: u32, offset: u64, bytes: [u8; N]) -> R<()> {
         let dst = self.range(address, offset, N)?;
         if N != 0 {
-            let _guard = self.lock();
-            unsafe { dst.cast::<[u8; N]>().write_unaligned(bytes) };
+            if super::BLOT_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
+                unsafe { self.store_locked::<N>(dst, bytes) };
+            } else {
+                unsafe { dst.cast::<[u8; N]>().write_unaligned(bytes) };
+            }
         }
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn fill_locked(self, dst: *mut u8, value: u8, count: usize) {
+        let _guard = self.lock();
+        unsafe { dst.write_bytes(value, count) };
+    }
+
+    #[inline(always)]
     pub fn fill(self, address: u32, value: u8, count: u32) -> R<()> {
         let dst = self.range(address, 0, count as usize)?;
         if count != 0 {
-            let _guard = self.lock();
-            unsafe { dst.write_bytes(value, count as usize) };
+            if super::BLOT_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
+                unsafe { self.fill_locked(dst, value, count as usize) };
+            } else {
+                unsafe { dst.write_bytes(value, count as usize) };
+            }
         }
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn copy_from_locked<const W: bool>(
+        self,
+        source: BlotMemory<W>,
+        from: *mut u8,
+        to: *mut u8,
+        n: usize,
+    ) {
+        // A guest has only one worker-shared reservation, memory zero.
+        let _guard = if self.worker_lock.is_null() {
+            source.lock()
+        } else {
+            self.lock()
+        };
+        if self.ptr == source.ptr {
+            unsafe { ptr::copy(from, to, n) };
+        } else {
+            unsafe { ptr::copy_nonoverlapping(from, to, n) };
+        }
+    }
+
+    #[inline(always)]
     pub fn copy_from<const W: bool>(
         self,
         dst: u32,
@@ -106,13 +166,11 @@ impl BlotMemory<true> {
         let to = self.range(dst, 0, n)?;
         let from = source.range(src, 0, n)?;
         if n != 0 {
-            // A guest has only one worker-shared reservation, memory zero.
-            let _guard = if self.worker_lock.is_null() {
-                source.lock()
-            } else {
-                self.lock()
-            };
-            if self.ptr == source.ptr {
+            if super::BLOT_MAY_HAVE_WORKERS
+                && (!self.worker_lock.is_null() || (W && !source.worker_lock.is_null()))
+            {
+                unsafe { self.copy_from_locked(source, from, to, n) };
+            } else if self.ptr == source.ptr {
                 unsafe { ptr::copy(from, to, n) };
             } else {
                 unsafe { ptr::copy_nonoverlapping(from, to, n) };
@@ -121,11 +179,22 @@ impl BlotMemory<true> {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn init_locked(self, dst: *mut u8, data: &[u8]) {
+        let _guard = self.lock();
+        unsafe { ptr::copy(data.as_ptr(), dst, data.len()) };
+    }
+
+    #[inline(always)]
     pub fn init(self, address: u64, data: &[u8]) -> R<()> {
         let dst = self.range(0, address, data.len())?;
         if !data.is_empty() {
-            let _guard = self.lock();
-            unsafe { ptr::copy(data.as_ptr(), dst, data.len()) };
+            if super::BLOT_MAY_HAVE_WORKERS && !self.worker_lock.is_null() {
+                unsafe { self.init_locked(dst, data) };
+            } else {
+                unsafe { ptr::copy(data.as_ptr(), dst, data.len()) };
+            }
         }
         Ok(())
     }

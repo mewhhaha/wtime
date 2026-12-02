@@ -109,6 +109,12 @@ impl Module {
         }
         writeln!(s, "pub const MIN_BYTES: usize = {};\n", self.min_bytes).unwrap();
         if self.target == Target::BlotCdylib {
+            writeln!(
+                s,
+                "pub(crate) const BLOT_MAY_HAVE_WORKERS: bool = {};",
+                self.pure_worker_table_len > 0
+            )
+            .unwrap();
             s.push_str(
                 "#[allow(unsafe_code)] mod blot_memory;\npub use blot_memory::BlotMemory;\n",
             );
