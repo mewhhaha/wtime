@@ -85,6 +85,27 @@ On `--backend aarch64` (2,000-function module, 16T), multi-core cold builds comp
 
 ---
 
+## 3b. Post-`v0.1.20` Native `--opt-size`, Incremental `.delta`, and AArch64 Parity
+
+Measured `2026-12-02` on the same host (`AMD Ryzen 7 7800X3D`, Linux `7.3.5`, `rustc 1.99.0`, `clang 23.1.5`, `Node v26.13.1`, median of 5 rounds, `--jobs 0`, **100% byte-for-byte ELF parity** verified between incremental and fresh cold builds):
+
+### Speed vs. `--opt-size` & 1-Function Incremental `.delta` Rebuilds (256-fn counted-loop module)
+
+| Backend / Mode | `.text` size | ELF size | Direct compile | `build --cache` cold | 1-fn `.delta` rebuild | Warm cache hit | Base `.bin` / `.delta` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `x64` Speed | 33,272 B | 41,624 B | 5.43 ms | 3.96 ms | **1.84 ms** | **0.87 ms** | 67,936 B / **397 B** *(171× smaller)* |
+| `x64` `--opt-size` | **14,163 B** *(−57.4%)* | **21,144 B** *(−49.2%)* | **2.92 ms** *(−46.2%)* | — | — | — | — |
+| `aarch64` Speed | 34,764 B | 131,736 B | 2.75 ms | 3.55 ms | **2.30 ms** | **0.95 ms** | 61,785 B / **366 B** *(169× smaller)* |
+| `aarch64` `--opt-size` | **18,384 B** *(−47.1%)* | 131,736 B *(64 KiB aligned)* | **2.64 ms** | — | — | — | — |
+
+### Additional Post-`v0.1.20` Codegen Wins Verified
+
+- **AArch64 `StoreCdylib` incremental cache (`a64-inc` v24 + `.vidx` + `.delta`)**: 160-function `StoreCdylib` module reuses **159 / 160** functions on a 1-function edit with a **258 B** `.delta` sidecar vs. **24,645 B** base `.bin` (~95× smaller write) and 100% byte-identical ELF parity across `{Speed, Size} × {Inline, Shared}` and WasmGC safepoints.
+- **AArch64 WasmGC allocation batching & loop-interrupt hoisting**: folding consecutive fixed allocations reduces bump-pointer stores and safepoints from **4→1** and **8→1** (shrinking inline `.text` on the 11-allocation nested GC fixture from **4,848 B → 4,384 B**, **−464 B**), while hoisting the Store interrupt pointer into a free callee-saved GP register cuts loop-header interrupt polls from **16 B → 8 B** (**−50%**) and **16 B → 12 B** under full register pressure.
+- **`--backend rust` `BlotMemory` lock-elision fast path**: inlining `BlotMemory` bounds checks and gating worker locks behind compile-time `BLOT_MAY_HAVE_WORKERS` + `#[cold]` slow paths recovered **3.7×–14.0×** on the 6 self-contained kernels (`matmul_f64` `4,058 → 289 µs`, `image_filter` `123 → 13.1 µs`, `parser_hash` `28.9 → 5.4 µs`, `ecs_kernel` `84.9 → 23.1 µs`) with 6/6 byte-exact parity hashes.
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).
