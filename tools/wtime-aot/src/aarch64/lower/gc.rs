@@ -24,6 +24,25 @@ use crate::x64::{
     TRAP_INDIRECT_CALL, TRAP_OOB,
 };
 
+pub(super) const MIN_NON_LOOP_FIXED_SITES: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GcAllocBatchAction {
+    /// Standard individual bump-pointer check + slow-path GC collect safepoint.
+    Normal,
+    /// First allocation in a folded batch: reserve and commit `total_bytes` in one
+    /// check/safepoint/store, returning `batch_base` for this first object.
+    ReserveAndAlloc(u32),
+    /// Subsequent allocation in a folded batch whose space was already committed by the
+    /// leading `ReserveAndAlloc`. When `anchor` is `Some((reg, delta))`, `reg` holds an
+    /// earlier live object from the same batch so `new_obj = add x17, reg, #delta` with
+    /// zero memory traffic; otherwise `new_obj = gc_alloc_ptr - tail_offset` with zero stores.
+    PreReserved {
+        tail_offset: u32,
+        anchor: Option<(Reg, u32)>,
+    },
+}
+
 impl<'a> LowerA64<'a> {
     fn needs_gc_null_check(&self) -> bool {
         !self
@@ -42,7 +61,7 @@ impl<'a> LowerA64<'a> {
     #[inline]
     fn frame_caller_ret_off(&self) -> u32 {
         debug_assert!(self.alloc.has_calls);
-        (self.alloc.saved_fp_lr_off + 8) as u32
+        (self.saved_fp_lr_off + 8) as u32
     }
 
     /// Records a machine-code GC safepoint at the current `asm.pos()` (immediately after a `bl`/`blr`).
@@ -59,13 +78,21 @@ impl<'a> LowerA64<'a> {
                     self.ir.func_index, self.cur_bb
                 )
             })?;
+        if let Some(reg) = self.hoisted_int_reg {
+            debug_assert!((19..=23).contains(&reg.0));
+            debug_assert_eq!(
+                plan.live_callee_mask & (1u8 << (reg.0 - 19)),
+                0,
+                "aarch64: hoisted interrupt pointer register must not be marked live as a GC root"
+            );
+        }
         let frame_caller_ret_off = self.frame_caller_ret_off();
         self.asm.record_safepoint(
             frame_caller_ret_off,
             plan.gc_slots.clone(),
             plan.ext_slots.clone(),
             plan.live_callee_mask,
-            plan.pushed_callee_mask,
+            self.pushed_callee_mask,
         );
         Ok(())
     }
@@ -107,8 +134,65 @@ impl<'a> LowerA64<'a> {
     /// with a cold preserve-all `HELPER_GC_COLLECT` safepoint.
     /// Returns the new object pointer in `SGP2 (X17)` while preserving all allocatable GP/FP regs.
     fn emit_gc_alloc_fixed(&mut self, size_bytes: u32) -> Result<(), String> {
-        if self.outline_blocks.get(self.cur_bb as usize) == Some(&true) {
-            self.asm.mov_imm64(SGP2, u64::from(size_bytes));
+        let action = std::mem::replace(&mut self.cur_gc_alloc_action, GcAllocBatchAction::Normal);
+        if let GcAllocBatchAction::PreReserved {
+            tail_offset,
+            anchor,
+        } = action
+        {
+            // Guaranteed sufficient contiguous nursery space already committed by the
+            // leading folded `ReserveAndAlloc`; no GC can trigger here and zero
+            // bump-pointer stores are needed.
+            if let Some((anchor_reg, delta)) = anchor {
+                let delta_i32 = i32::try_from(delta)
+                    .map_err(|_| "aarch64: folded GC alloc anchor delta exceeds i32")?;
+                self.asm
+                    .add_i32_checked(true, SGP2, anchor_reg, delta_i32, SGP3);
+                return Ok(());
+            }
+            let tail_i32 = i32::try_from(tail_offset)
+                .map_err(|_| "aarch64: folded GC alloc tail offset exceeds i32")?;
+            if self.layout.is_store {
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    CTX_REG,
+                    OFF_STORE_PTR,
+                    SGP3,
+                );
+                self.asm.ldr_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
+            } else {
+                let gc_off = self
+                    .layout
+                    .gc
+                    .as_ref()
+                    .ok_or("aarch64: GC alloc without GcCtxLayout")?
+                    .gc_state_off;
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP2),
+                    None,
+                    CTX_REG,
+                    gc_off + GC_OFF_ALLOC_PTR,
+                    SGP3,
+                );
+            }
+            self.asm.add_i32_checked(true, SGP2, SGP2, -tail_i32, SGP3);
+            return Ok(());
+        }
+        let reserve_bytes = match action {
+            GcAllocBatchAction::ReserveAndAlloc(total) if total > size_bytes => total,
+            _ => size_bytes,
+        };
+        if self.outline_blocks.get(self.cur_bb as usize) == Some(&true)
+            && (self.alloc.optimize_for_size
+                || self.is_cold
+                || action == GcAllocBatchAction::Normal)
+        {
+            self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
             self.asm
                 .bl_reloc(A64RelocTarget::Helper(crate::aarch64::HELPER_STORE_BUMP));
             self.record_gc_safepoint(self.cur_inst)?;
@@ -124,8 +208,8 @@ impl<'a> LowerA64<'a> {
             .gc_state_off;
         let lbl_have = self.asm.new_label();
         let trap_alloc = self.trap_label(TRAP_ALLOC_FAILED);
-        let sz_i32 =
-            i32::try_from(size_bytes).map_err(|_| "aarch64: fixed GC alloc size exceeds i32")?;
+        let res_i32 =
+            i32::try_from(reserve_bytes).map_err(|_| "aarch64: fixed GC alloc size exceeds i32")?;
         if self.layout.is_store {
             emit_load_off(
                 &mut self.asm,
@@ -137,12 +221,12 @@ impl<'a> LowerA64<'a> {
                 SGP3,
             );
             self.asm.ldr_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
-            self.asm.add_i32_checked(true, SGP2, SGP2, sz_i32, SGP3);
+            self.asm.add_i32_checked(true, SGP2, SGP2, res_i32, SGP3);
             self.asm
                 .ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_LIMIT as u32);
             self.asm.cmp_r(true, SGP2, SGP3);
             self.asm.b_cond(Cond::Ls, lbl_have);
-            self.asm.mov_imm64(SGP2, u64::from(size_bytes));
+            self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
             self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
             self.record_gc_safepoint(self.cur_inst)?;
             self.asm.cbnz(false, SGP1, trap_alloc);
@@ -156,10 +240,10 @@ impl<'a> LowerA64<'a> {
                 SGP3,
             );
             self.asm.ldr_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
-            self.asm.add_i32_checked(true, SGP2, SGP2, sz_i32, SGP3);
+            self.asm.add_i32_checked(true, SGP2, SGP2, res_i32, SGP3);
             self.asm.bind(lbl_have);
             self.asm.str_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
-            self.asm.add_i32_checked(true, SGP2, SGP2, -sz_i32, SGP3);
+            self.asm.add_i32_checked(true, SGP2, SGP2, -res_i32, SGP3);
             return Ok(());
         }
         emit_load_off(
@@ -171,7 +255,7 @@ impl<'a> LowerA64<'a> {
             gc_off + GC_OFF_ALLOC_PTR,
             SGP3,
         );
-        self.asm.add_i32_checked(true, SGP1, SGP2, sz_i32, SGP3);
+        self.asm.add_i32_checked(true, SGP1, SGP2, res_i32, SGP3);
         emit_load_off(
             &mut self.asm,
             Ty::I64,
@@ -183,7 +267,7 @@ impl<'a> LowerA64<'a> {
         );
         self.asm.cmp_r(true, SGP1, SGP3);
         self.asm.b_cond(Cond::Ls, lbl_have);
-        self.asm.mov_imm64(SGP2, u64::from(size_bytes));
+        self.asm.mov_imm64(SGP2, u64::from(reserve_bytes));
         self.asm.bl_reloc(A64RelocTarget::Helper(HELPER_GC_COLLECT));
         self.record_gc_safepoint(self.cur_inst)?;
         self.asm.cbnz(false, SGP1, trap_alloc);
@@ -196,7 +280,7 @@ impl<'a> LowerA64<'a> {
             gc_off + GC_OFF_ALLOC_PTR,
             SGP3,
         );
-        self.asm.add_i32_checked(true, SGP1, SGP2, sz_i32, SGP3);
+        self.asm.add_i32_checked(true, SGP1, SGP2, res_i32, SGP3);
         self.asm.bind(lbl_have);
         emit_store_off(
             &mut self.asm,
@@ -1855,6 +1939,24 @@ pub(super) fn elided_gc_null_checks(
     Ok(elided)
 }
 
+/// Returns the fixed 8-byte-aligned allocation size for a foldable fixed GC allocation op.
+fn fixed_gc_alloc_bytes(op: Op, module: &X64Module) -> Option<u32> {
+    match op {
+        Op::StructNew { ty, .. } | Op::StructNewDefault(ty) => match module.gc_type(ty).composite {
+            GcCompositeInfo::Struct { total_bytes, .. } => Some(total_bytes),
+            _ => None,
+        },
+        Op::ArrayNewFixed { ty, elems } => match module.gc_type(ty).composite {
+            GcCompositeInfo::Array { elem, .. } => {
+                let sz = (8usize + (elems.len as usize) * (elem.byte_size() as usize) + 7) & !7;
+                u32::try_from(sz).ok()
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn constant_array_bytes(len: A64Loc, elem_bytes: u32) -> Option<u32> {
     let A64Loc::Remat(A64RematConst::I32(n)) = len else {
         return None;
@@ -1863,11 +1965,14 @@ fn constant_array_bytes(len: A64Loc, elem_bytes: u32) -> Option<u32> {
     (bytes <= 65536).then_some(bytes)
 }
 
+/// Count only unbatched fixed sites. SCC membership protects all loop body
+/// blocks, including latches and conditionals without a loop-header marker.
 pub(super) fn outline_fixed_alloc_blocks(
     ir: &IrFunc,
     alloc: &A64AllocResult,
     layout: &CtxLayout,
     module: &X64Module,
+    batches: &[Vec<GcAllocBatchAction>],
 ) -> Vec<bool> {
     if !layout.is_store || !ir.uses_gc {
         return Vec::new();
@@ -1876,8 +1981,7 @@ pub(super) fn outline_fixed_alloc_blocks(
         return vec![true; ir.blocks.len()];
     }
 
-    const MIN_SITES: usize = 8;
-    if !alloc.optimize_for_size && alloc.safepoints.len() < MIN_SITES {
+    if !alloc.optimize_for_size && alloc.safepoints.len() < MIN_NON_LOOP_FIXED_SITES {
         return Vec::new();
     }
     let edges: Vec<_> = ir
@@ -1894,18 +1998,15 @@ pub(super) fn outline_fixed_alloc_blocks(
         return Vec::new();
     };
     let fixed = |inst: &Inst| match inst.op {
-        Op::StructNew { .. }
-        | Op::StructNewDefault(_)
-        | Op::ArrayNewFixed { .. }
-        | Op::AnyConvertExtern(_) => true,
+        Op::AnyConvertExtern(_) => true,
         Op::ArrayNew { ty, len, .. }
         | Op::ArrayNewDefault { ty, len }
         | Op::ArrayNewData { ty, len, .. }
         | Op::ArrayNewElem { ty, len, .. } => {
             matches!(module.gc_type(ty).composite, GcCompositeInfo::Array { elem, .. }
-                if constant_array_bytes(alloc.locs[len.0 as usize],elem.byte_size()).is_some())
+                if constant_array_bytes(alloc.locs[len.0 as usize], elem.byte_size()).is_some())
         }
-        _ => false,
+        op => fixed_gc_alloc_bytes(op, module).is_some(),
     };
     if !alloc.optimize_for_size
         && alloc
@@ -1913,13 +2014,124 @@ pub(super) fn outline_fixed_alloc_blocks(
             .iter()
             .copied()
             .filter(|&b| !cyclic[b as usize])
-            .flat_map(|b| &ir.blocks[b as usize].insts)
+            .flat_map(|b| {
+                let bb_batches = batches.get(b as usize).map(Vec::as_slice).unwrap_or(&[]);
+                ir.blocks[b as usize]
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter(move |(ii, _)| {
+                        bb_batches
+                            .get(*ii)
+                            .copied()
+                            .unwrap_or(GcAllocBatchAction::Normal)
+                            == GcAllocBatchAction::Normal
+                    })
+                    .map(|(_, inst)| inst)
+            })
             .filter(|i| fixed(i))
-            .take(MIN_SITES)
+            .take(MIN_NON_LOOP_FIXED_SITES)
             .count()
-            < MIN_SITES
+            < MIN_NON_LOOP_FIXED_SITES
     {
         return Vec::new();
     }
     cyclic.into_iter().map(|c| !c).collect()
+}
+
+/// Precomputes bump-pointer allocation folding batches within one basic block: consecutive
+/// fixed GC allocations separated only by pure (trap-free, side-effect-free) instructions and
+/// totaling `<= 1024` bytes share a single `alloc_ptr + total <= alloc_limit` check, collect
+/// safepoint, and bump-pointer store. Subsequent objects in the batch derive their pointers via
+/// a single `add x17, anchor_reg, #delta` from an earlier live in-register object in the batch
+/// (zero memory traffic), or fall back to `gc_alloc_ptr - tail_offset` (zero stores).
+pub(super) fn compute_gc_alloc_batches(
+    bb: &crate::x64::ir::Block,
+    bid: u32,
+    module: &X64Module,
+    alloc: &A64AllocResult,
+) -> Vec<GcAllocBatchAction> {
+    const MAX_FOLDED_ALLOC_BYTES: u32 = 1024;
+    let n = bb.insts.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let mut actions: Vec<GcAllocBatchAction> = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        let Some(first_sz) = fixed_gc_alloc_bytes(bb.insts[i].op, module) else {
+            i += 1;
+            continue;
+        };
+        if first_sz == 0 || first_sz > MAX_FOLDED_ALLOC_BYTES {
+            i += 1;
+            continue;
+        }
+        let mut total = first_sz;
+        let mut batch: Vec<(usize, u32)> = vec![(i, 0)];
+        let mut j = i + 1;
+        while j < n {
+            if let Some(sz) = fixed_gc_alloc_bytes(bb.insts[j].op, module) {
+                if sz > 0 && total.saturating_add(sz) <= MAX_FOLDED_ALLOC_BYTES {
+                    batch.push((j, total));
+                    total += sz;
+                    j += 1;
+                    continue;
+                }
+                break;
+            }
+            if bb.insts[j].op.has_side_effect() || matches!(bb.insts[j].op, Op::MemByteSum { .. }) {
+                break;
+            }
+            j += 1;
+        }
+        if batch.len() >= 2 {
+            if actions.is_empty() {
+                actions.resize(n, GcAllocBatchAction::Normal);
+            }
+            actions[i] = GcAllocBatchAction::ReserveAndAlloc(total);
+            let last_idx = batch.last().unwrap().0;
+            for m in 1..batch.len() {
+                let (idx_m, off_m) = batch[m];
+                let tail_offset = total - off_m;
+                let sp_m = alloc.safepoint_for(bid, idx_m as u32);
+                let mut anchor: Option<(Reg, u32)> = None;
+                if let Some(sp) = sp_m {
+                    for &(idx_p, off_p) in batch[..m].iter().rev() {
+                        let Some(anchor_val) = bb.insts[idx_p].res else {
+                            continue;
+                        };
+                        let A64Loc::Gp(anchor_reg) = alloc.locs[anchor_val.0 as usize] else {
+                            continue;
+                        };
+                        if !(19..=23).contains(&anchor_reg.0)
+                            || (sp.live_callee_mask & (1u8 << (anchor_reg.0 - 19))) == 0
+                        {
+                            continue;
+                        }
+                        let clobbered = bb.insts[idx_p + 1..idx_m].iter().any(|mid| {
+                            mid.res.is_some_and(|rv| {
+                                matches!(alloc.locs[rv.0 as usize], A64Loc::Gp(g) if g == anchor_reg)
+                            })
+                        });
+                        if !clobbered {
+                            let delta = off_m - off_p;
+                            if delta < 4096 {
+                                anchor = Some((anchor_reg, delta));
+                                break;
+                            }
+                        }
+                    }
+                }
+                actions[idx_m] = GcAllocBatchAction::PreReserved {
+                    tail_offset,
+                    anchor,
+                };
+            }
+            i = last_idx + 1;
+        } else {
+            i += 1;
+        }
+    }
+    actions
 }

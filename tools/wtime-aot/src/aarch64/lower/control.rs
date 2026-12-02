@@ -32,6 +32,13 @@ impl<'a> LowerA64<'a> {
             .trap_prop
             .get_or_insert_with(|| self.asm.label_in(Fragment::Cold))
     }
+
+    pub(super) fn trap_interrupt_lbl(&mut self) -> Label {
+        *self
+            .trap_interrupt
+            .get_or_insert_with(|| self.asm.label_in(Fragment::Cold))
+    }
+
     pub(super) fn epilogue_ok_lbl(&mut self) -> Label {
         *self
             .epilogue_ok
@@ -230,8 +237,8 @@ impl<'a> LowerA64<'a> {
                 fi += 1;
             }
         }
-        let mut gp_off = self.alloc.saved_gp_base;
-        let mut regs = self.alloc.used_callee_gp.iter().rev().copied();
+        let mut gp_off = self.saved_gp_base;
+        let mut regs = self.used_callee_gp.iter().rev().copied();
         while let Some(low) = regs.next() {
             if gp_off <= 504
                 && let Some(high) = regs.next()
@@ -252,7 +259,7 @@ impl<'a> LowerA64<'a> {
             }
         }
         if self.alloc.has_calls {
-            let fp_lr_off = self.alloc.saved_fp_lr_off;
+            let fp_lr_off = self.saved_fp_lr_off;
             if (fp_lr_off & 7) == 0 && (-512..=504).contains(&fp_lr_off) {
                 self.asm.ldp_x(Reg::FP, Reg::LR, Reg::SP, fp_lr_off);
             } else {
@@ -276,9 +283,9 @@ impl<'a> LowerA64<'a> {
                 );
             }
         }
-        if self.alloc.frame_size > 0 {
+        if self.frame_size > 0 {
             self.asm
-                .add_i32_checked(true, Reg::SP, Reg::SP, self.alloc.frame_size, SGP3);
+                .add_i32_checked(true, Reg::SP, Reg::SP, self.frame_size, SGP3);
         }
     }
 
@@ -847,7 +854,7 @@ impl<'a> LowerA64<'a> {
                         A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
                         A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
                         A64AbiSlot::Stack(off) if self.layout.is_store => MoveLoc::Stack(off),
-                        A64AbiSlot::Stack(off) => MoveLoc::Stack(self.alloc.frame_size + off),
+                        A64AbiSlot::Stack(off) => MoveLoc::Stack(self.frame_size + off),
                     };
                     moves.push((dst, MoveLoc::from(self.loc(av)), ty));
                 }

@@ -236,14 +236,20 @@ fn aarch64_nested_forwarding_allocation_size_and_context_restore() {
         OFF_MEM_RESERVE_BYTES, OFF_STORE_CANON_MAP, OFF_STORE_FUNC_REFS, OFF_STORE_PTR,
         STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, StoreContextRestore,
     };
-    fn body(n: u8, target: u8, calls: usize) -> Vec<u8> {
+    fn body(n: u8, target: u8, calls: usize, interleave: bool) -> Vec<u8> {
         let mut b = vec![1, n, 0x63, 0]; // n locals of type (ref null 0)
+        b.extend([0x41, 0]);
+        let mut emitted_calls = 0usize;
         for i in 0..n {
             b.extend([0x41, i + 1, 0xfb, 0, 0, 0x21, i]); // local[i] = struct.new(i+1)
+            if interleave && emitted_calls < calls {
+                b.extend([0x10, target, 0x6a]);
+                emitted_calls += 1;
+            }
         }
-        b.extend([0x41, 0]);
-        for _ in 0..calls {
+        while emitted_calls < calls {
             b.extend([0x10, target, 0x6a]);
+            emitted_calls += 1;
         }
         for i in 0..n {
             b.extend([0x20, i, 0xfb, 2, 0, 0, 0x6a]);
@@ -264,7 +270,7 @@ fn aarch64_nested_forwarding_allocation_size_and_context_restore() {
         func_sec(&[1, 1]),
         section(5, &[1, 1, 1, 1]),
         export_sec(&[("run", 0, 1)]),
-        code_sec(&[body(6, 2, 1), body(5, 0, 8)]),
+        code_sec(&[body(6, 2, 1, false), body(5, 0, 8, true)]),
     ];
     let wasm = wasm_module(&secs);
     let mut hint = Vec::new();

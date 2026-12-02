@@ -14,6 +14,7 @@ use crate::x64::CtxLayout;
 use crate::x64::ir::{IrFunc, Val, ValRange};
 use crate::x64::module::X64Module;
 use driver::FunctionAssembly;
+use gc::GcAllocBatchAction;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -84,6 +85,7 @@ struct LowerA64<'a> {
     trap_stubs: Vec<(u8, Label)>,
     stack_check_trap: Option<Label>,
     trap_prop: Option<Label>,
+    trap_interrupt: Option<Label>,
     epilogue_ok: Option<Label>,
     epilogue_trap: Option<Label>,
     restore_ctx_stub: Option<Label>,
@@ -91,7 +93,15 @@ struct LowerA64<'a> {
     edge_tramp_cache: HashMap<(u32, u32, u32), Label>,
     cur_bb: u32,
     cur_inst: u32,
+    is_cold: bool,
     outline_blocks: Vec<bool>,
+    cur_gc_alloc_action: GcAllocBatchAction,
+    used_callee_gp: Vec<Reg>,
+    saved_gp_base: i32,
+    saved_fp_lr_off: i32,
+    frame_size: i32,
+    pushed_callee_mask: u8,
+    hoisted_int_reg: Option<Reg>,
     elided_gc_null_checks: Vec<Vec<u32>>,
     /// Lazily populated map of SSA `Val`s whose AArch64 defining write guarantees bits `32..63 == 0`,
     /// allowing redundant `uxtw` on `I32WrapI64`/`I64ExtendI32U` to be elided.

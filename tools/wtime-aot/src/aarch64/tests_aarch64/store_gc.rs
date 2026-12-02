@@ -781,3 +781,1335 @@ fn aarch64_store_cdylib_imports_exports_tables_mems_globals_eh() {
     assert!(meta.host_tramp_sigs.len() >= 3);
     assert_eq!(meta.host_tramp_sigs.len(), meta.export_tramp_sigs.len());
 }
+
+fn encode_single_a64(emit: impl FnOnce(&mut super::asm::A64Asm)) -> u32 {
+    let mut a = super::asm::A64Asm::new();
+    emit(&mut a);
+    assert_eq!(a.code.len(), 4);
+    u32::from_le_bytes(a.code[0..4].try_into().unwrap())
+}
+
+fn a64_def_ranges(
+    vm: &mut A64Vm,
+    img: &A64CompiledImage,
+    n_defs: usize,
+) -> (u64, u64, u64, Vec<u64>, Vec<std::ops::Range<usize>>) {
+    let desc = vm.alloc_seg(96);
+    vm.x[0] = desc;
+    vm.run_until_ret(img.export_vaddrs[0].1, 1000).unwrap();
+    let code_start = vm.read_u64(desc + 16).unwrap();
+    let code_end = vm.read_u64(desc + 24).unwrap();
+    let sp_hdr = vm.read_u64(desc + 32).unwrap();
+    let def_tbl = vm.read_u64(desc + 72).unwrap();
+    let defs: Vec<u64> = (0..n_defs)
+        .map(|i| {
+            let rel = vm.read_u32(def_tbl + (i as u64) * 4).unwrap() as i32;
+            def_tbl.wrapping_add_signed(i64::from(rel))
+        })
+        .collect();
+    let mut sorted = defs.clone();
+    sorted.sort_unstable();
+    let ranges = defs
+        .iter()
+        .map(|&start| {
+            let pos = sorted.binary_search(&start).unwrap();
+            let end = sorted.get(pos + 1).copied().unwrap_or(code_end);
+            (start - img.text_vaddr) as usize..(end - img.text_vaddr) as usize
+        })
+        .collect();
+    (code_start, code_end, sp_hdr, defs, ranges)
+}
+
+fn decode_a64_safepoint_map(
+    vm: &A64Vm,
+    code_start: u64,
+    sp_hdr: u64,
+) -> (std::collections::BTreeMap<u64, (u32, u32, u32)>, u64) {
+    assert_ne!(sp_hdr, 0);
+    assert_eq!(
+        vm.read_u32(sp_hdr + 4).unwrap(),
+        crate::x64::gc_rt::STORE_WIDE_SAFEPOINTS_V2
+    );
+    let count = vm.read_u32(sp_hdr).unwrap();
+    let entries = sp_hdr + u64::from(vm.read_u32(sp_hdr + 8).unwrap());
+    let slots = sp_hdr + u64::from(vm.read_u32(sp_hdr + 12).unwrap());
+    let mut maps = std::collections::BTreeMap::new();
+    for i in 0..count {
+        let at = entries + 16 * u64::from(i);
+        let pc = code_start + u64::from(vm.read_u32(at).unwrap());
+        maps.insert(
+            pc,
+            (
+                vm.read_u32(at + 4).unwrap(),
+                vm.read_u32(at + 8).unwrap(),
+                vm.read_u32(at + 12).unwrap(),
+            ),
+        );
+    }
+    (maps, slots)
+}
+
+#[test]
+fn aarch64_store_gc_alloc_batching_fast_slow_roots_and_barriers() {
+    use super::asm::Reg;
+    use crate::x64::gc_rt::{GC_OFF_ALLOC_LIMIT, GC_OFF_ALLOC_PTR, GC_OFF_STACK_CHAIN};
+    use crate::x64::tests_unit::{
+        code_sec, enc_str, export_sec, func_sec, leb_u32, section, wasm_module,
+    };
+    use crate::x64::{
+        OFF_MEM_RESERVE_BYTES, OFF_STORE_CANON_MAP, OFF_STORE_FUNC_REFS, OFF_STORE_INTERRUPT_WORD,
+        OFF_STORE_PTR, STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, TRAP_ALLOC_FAILED,
+    };
+    use std::collections::BTreeMap;
+
+    // Types:
+    //   0: (struct (field (mut i32)) (field (mut i32)))               -> 16 bytes
+    //   1: (array (mut i32))                                          -> array.new_fixed 3 = 24 bytes
+    //   2: (struct (field (ref 0)) (field (ref 1)) (field (ref 0)) (field i32)) -> 40 bytes
+    //   3: (func (param i32) (result i32))                            -> env.barrier / interleaved / spilled_batch
+    //   4: (func (param i32 (ref null 0)) (result i32))               -> batched
+    //   5: (array (mut (ref null 0)))                                 -> escape sink for spilled_batch (64 B for 7 elems)
+    let mut ty_body = Vec::new();
+    leb_u32(&mut ty_body, 6);
+    ty_body.extend_from_slice(&[0x5f, 2, 0x7f, 1, 0x7f, 1]); // type 0
+    ty_body.extend_from_slice(&[0x5e, 0x7f, 1]); // type 1
+    ty_body.extend_from_slice(&[0x5f, 4, 0x64, 0, 0, 0x64, 1, 0, 0x64, 0, 0, 0x7f, 0]); // type 2
+    ty_body.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // type 3
+    ty_body.extend_from_slice(&[0x60, 2, 0x7f, 0x63, 0, 1, 0x7f]); // type 4
+    ty_body.extend_from_slice(&[0x5e, 0x63, 0, 1]); // type 5
+
+    // Import 0: env.barrier (i32) -> i32 (cannot be inlined; acts as a true call barrier)
+    let mut imp_body = vec![1];
+    enc_str(&mut imp_body, "env");
+    enc_str(&mut imp_body, "barrier");
+    imp_body.extend_from_slice(&[0x00, 0x03]);
+
+    // Globals:
+    //   0: (mut (ref null 2)) = ref.null 2
+    //   1: (mut (ref null 0)) = ref.null 0
+    //   2: (mut (ref null 1)) = ref.null 1
+    //   3: (mut (ref null 5)) = ref.null 5
+    let glob_body = vec![
+        4, 0x63, 2, 1, 0xd0, 2, 0x0b, // global 0
+        0x63, 0, 1, 0xd0, 0, 0x0b, // global 1
+        0x63, 1, 1, 0xd0, 1, 0x0b, // global 2
+        0x63, 5, 1, 0xd0, 5, 0x0b, // global 3
+    ];
+
+    let encode_raw = |locals: &[u8], body: &[u8]| -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(locals);
+        raw.extend_from_slice(body);
+        raw.push(0x0b);
+        let mut out = Vec::new();
+        leb_u32(&mut out, raw.len() as u32);
+        out.extend_from_slice(&raw);
+        out
+    };
+
+    // def 0 (`batched(x: i32, prev: (ref null 0)) -> i32`):
+    //   4 consecutive fixed allocations in one basic block totaling 16 + 24 + 16 + 40 = 96 bytes:
+    //     s0 = struct.new 0 (x, x + 1)
+    //     a0 = array.new_fixed 1 3 (x + 2, x + 3, x + 4)
+    //     s1 = struct.new_default 0
+    //     outer = struct.new 2 (s0, a0, s1, x + 5)
+    //   Escapes `outer` to global 0 so SRA cannot eliminate the batch, then sums all fields + `prev`.
+    let mut b_batched = Vec::new();
+    b_batched.extend_from_slice(&[
+        0x20, 0, 0x20, 0, 0x41, 1, 0x6a, 0xfb, 0x00, 0, // s0 = struct.new 0 (x, x + 1)
+        0x20, 0, 0x41, 2, 0x6a, 0x20, 0, 0x41, 3, 0x6a, 0x20, 0, 0x41, 4, 0x6a, 0xfb, 0x08, 1,
+        3, // a0 = array.new_fixed 1 3 (x + 2, x + 3, x + 4)
+        0xfb, 0x01, 0, // s1 = struct.new_default 0
+        0x20, 0, 0x41, 5, 0x6a, // x + 5
+        0xfb, 0x00, 2, // outer = struct.new 2 (s0, a0, s1, x + 5)
+        0x22, 2, 0x24, 0, // local.tee 2; global.set 0 (outer)
+    ]);
+    // Sum all fields of outer + prev (live GC root across ReserveAndAlloc(96)!)
+    b_batched.extend_from_slice(&[
+        0x20, 2, 0xfb, 0x02, 2, 0, 0xfb, 0x02, 0, 0, // s0.0
+        0x20, 2, 0xfb, 0x02, 2, 0, 0xfb, 0x02, 0, 1, 0x6a, // + s0.1
+        0x20, 2, 0xfb, 0x02, 2, 1, 0x41, 0, 0xfb, 0x0b, 1, 0x6a, // + a0[0]
+        0x20, 2, 0xfb, 0x02, 2, 1, 0x41, 1, 0xfb, 0x0b, 1, 0x6a, // + a0[1]
+        0x20, 2, 0xfb, 0x02, 2, 1, 0x41, 2, 0xfb, 0x0b, 1, 0x6a, // + a0[2]
+        0x20, 2, 0xfb, 0x02, 2, 2, 0xfb, 0x02, 0, 0, 0x6a, // + s1.0 (0)
+        0x20, 2, 0xfb, 0x02, 2, 2, 0xfb, 0x02, 0, 1, 0x6a, // + s1.1 (0)
+        0x20, 2, 0xfb, 0x02, 2, 3, 0x6a, // + outer.3
+        0x20, 1, 0xfb, 0x02, 0, 0, 0x6a, // + prev.0
+        0x20, 1, 0xfb, 0x02, 0, 1, 0x6a, // + prev.1
+    ]);
+    let f_batched = encode_raw(&[1, 1, 0x63, 2], &b_batched);
+
+    // def 1 (`interleaved(x: i32) -> i32`):
+    //   3 allocations separated by `call 0` (env.barrier) -> MUST NOT merge across calls!
+    let mut b_inter = Vec::new();
+    // local 1 = struct.new 0 (x, 1); global.set 1
+    b_inter.extend_from_slice(&[0x20, 0, 0x41, 1, 0xfb, 0x00, 0, 0x22, 1, 0x24, 1]);
+    // local 4 = call env.barrier(x)
+    b_inter.extend_from_slice(&[0x20, 0, 0x10, 0, 0x21, 4]);
+    // local 2 = struct.new 0 (x + 1, 2); global.set 1
+    b_inter.extend_from_slice(&[
+        0x20, 0, 0x41, 1, 0x6a, 0x41, 2, 0xfb, 0x00, 0, 0x22, 2, 0x24, 1,
+    ]);
+    // local 5 = call env.barrier(x + 1)
+    b_inter.extend_from_slice(&[0x20, 0, 0x41, 1, 0x6a, 0x10, 0, 0x21, 5]);
+    // local 3 = array.new_fixed 1 2 (x + 2, x + 3); global.set 2 (prevent SRA under opt=true)
+    b_inter.extend_from_slice(&[
+        0x20, 0, 0x41, 2, 0x6a, 0x20, 0, 0x41, 3, 0x6a, 0xfb, 0x08, 1, 2, 0x22, 3, 0x24, 2,
+    ]);
+    b_inter.extend_from_slice(&[
+        0x20, 1, 0xfb, 0x02, 0, 0, 0x20, 2, 0xfb, 0x02, 0, 1, 0x6a, 0x20, 3, 0x41, 0, 0xfb, 0x0b,
+        1, 0x6a, 0x20, 3, 0x41, 1, 0xfb, 0x0b, 1, 0x6a, 0x20, 4, 0x6a, 0x20, 5, 0x6a,
+    ]);
+    let f_inter = encode_raw(&[3, 2, 0x63, 0, 1, 0x63, 1, 2, 0x7f], &b_inter);
+
+    // def 2 (`spilled_batch(x: i32) -> i32`):
+    //   7 consecutive `struct.new 0` (7 * 16 = 112 B) + 1 `array.new_fixed 5 7` (64 B) = 176 B
+    //   escaped to global 3 (preventing SRA even under opt=true), with all 7 structs kept live
+    //   across `call env.barrier(x)` — exercising both X19..X23 anchor folding AND spilled
+    //   tail-offset fallback!
+    let mut b_spilled = Vec::new();
+    for i in 0..7u8 {
+        b_spilled.extend_from_slice(&[
+            0x20,
+            0,
+            0x41,
+            i + 1,
+            0x6a,
+            0x41,
+            (i + 1) * 5,
+            0xfb,
+            0x00,
+            0,
+            0x22,
+            1 + i, // local.tee (leaves ref on stack for array.new_fixed 5 7!)
+        ]);
+    }
+    b_spilled.extend_from_slice(&[0xfb, 0x08, 5, 7, 0x24, 3]); // array.new_fixed 5 7; global.set 3
+    b_spilled.extend_from_slice(&[0x20, 0, 0x10, 0]); // call env.barrier(x) with all 7 structs live!
+    for i in 0..7u8 {
+        b_spilled.extend_from_slice(&[
+            0x20,
+            1 + i,
+            0xfb,
+            0x02,
+            0,
+            0,
+            0x6a,
+            0x20,
+            1 + i,
+            0xfb,
+            0x02,
+            0,
+            1,
+            0x6a,
+        ]);
+    }
+    let f_spilled = encode_raw(&[1, 7, 0x63, 0], &b_spilled);
+
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        section(2, &imp_body),
+        func_sec(&[4, 3, 3]),
+        section(6, &glob_body),
+        export_sec(&[
+            ("batched", 0, 1),
+            ("interleaved", 0, 2),
+            ("spilled_batch", 0, 3),
+        ]),
+        code_sec(&[f_batched, f_inter, f_spilled]),
+    ]);
+
+    let bump_store_word = encode_single_a64(|a| {
+        a.str_uimm(true, Reg::X17, Reg::X16, GC_OFF_ALLOC_PTR as u32);
+    });
+
+    for opt in [false, true] {
+        let img = compile_wasm_to_aarch64_for_test(
+            &wasm,
+            &A64CompileOptions {
+                target: X64Target::StoreCdylib,
+                optimize: opt,
+                ..Default::default()
+            },
+        )
+        .expect("aarch64 StoreCdylib batching compile must succeed");
+        verify_store_elf_and_desc(
+            if opt {
+                "a64_batch_opt"
+            } else {
+                "a64_batch_noopt"
+            },
+            &img,
+        );
+
+        let mut vm = A64Vm::new(&img);
+        let (code_start, _code_end, sp_hdr, defs, ranges) = a64_def_ranges(&mut vm, &img, 3);
+        let (sp_maps, sp_slots) = decode_a64_safepoint_map(&vm, code_start, sp_hdr);
+
+        let count_bump_stores = |r: &std::ops::Range<usize>| {
+            img.text[r.clone()]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|&&w| u32::from_le_bytes(w) == bump_store_word)
+                .count()
+        };
+        let count_anchor_adds = |r: &std::ops::Range<usize>| {
+            img.text[r.clone()]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|&&w| {
+                    let insn = u32::from_le_bytes(w);
+                    let rn = (insn >> 5) & 31;
+                    let imm12 = (insn >> 10) & 0xfff;
+                    (insn & 0xffc0_001f) == 0x9100_0011 && (19..=23).contains(&rn) && imm12 > 0
+                })
+                .count()
+        };
+        let count_safepoints = |r: &std::ops::Range<usize>| {
+            let start_va = img.text_vaddr + r.start as u64;
+            let end_va = img.text_vaddr + r.end as u64;
+            sp_maps
+                .keys()
+                .filter(|&&pc| (start_va..end_va).contains(&pc))
+                .count()
+        };
+
+        // 1. Machine-code verification: 4-object batch folds to 1 bump store + 1 safepoint + anchor ADDs!
+        assert_eq!(
+            count_bump_stores(&ranges[0]),
+            1,
+            "opt={opt}: 4 consecutive fixed allocs must emit exactly 1 bump-pointer store"
+        );
+        assert_eq!(
+            count_safepoints(&ranges[0]),
+            1,
+            "opt={opt}: 4 consecutive fixed allocs must fold to 1 GC safepoint"
+        );
+        assert!(
+            count_anchor_adds(&ranges[0]) >= 2,
+            "opt={opt}: expected in-register `add x17, x_anchor, #delta` derivations in batched fn"
+        );
+
+        // 2. Interleaved allocations across calls MUST NOT merge!
+        assert_eq!(
+            count_bump_stores(&ranges[1]),
+            3,
+            "opt={opt}: allocations separated by calls must NOT fold"
+        );
+        assert_eq!(
+            count_safepoints(&ranges[1]),
+            5,
+            "opt={opt}: 3 unbatched allocs + 2 calls must emit 5 safepoints"
+        );
+
+        // 3. 7-object spilled batch folds to 1 bump store + 2 safepoints (1 batch + 1 call)!
+        assert_eq!(
+            count_bump_stores(&ranges[2]),
+            1,
+            "opt={opt}: 7 consecutive fixed allocs must fold to 1 bump-pointer store"
+        );
+        assert_eq!(
+            count_safepoints(&ranges[2]),
+            2,
+            "opt={opt}: 7 folded allocs + 1 call must emit 2 safepoints"
+        );
+
+        // Set up Store runtime state in A64Vm.
+        let desc = vm.alloc_seg(96);
+        vm.x[0] = desc;
+        vm.run_until_ret(img.export_vaddrs[0].1, 1000).unwrap();
+        let host_tramp_tbl = vm.read_u64(desc + 80).unwrap();
+        let host_tramp = host_tramp_tbl
+            .wrapping_add_signed(i64::from(vm.read_u32(host_tramp_tbl).unwrap() as i32));
+
+        let ctx = vm.alloc_seg(4096);
+        let state = vm.alloc_seg(4096);
+        let canon = vm.alloc_seg(64);
+        let refs = vm.alloc_seg(32);
+        let funcref = vm.alloc_seg(32);
+        let host_ctx = vm.alloc_seg(64);
+        let mem_desc = vm.alloc_seg(32);
+        let int_word = vm.alloc_seg(16);
+        let gc_hook = vm.alloc_seg(8);
+        let host_hook = vm.alloc_seg(8);
+        let heap1 = vm.alloc_seg(4096);
+        let heap2 = vm.alloc_seg(4096);
+        // Populate canonical header words at `canon + (n_types + cid) * 4`:
+        // 6 types total -> header words start at offset 24.
+        for i in 0..6u32 {
+            let hdr = (i << 3) | if i == 1 || i == 5 { 4 } else { 2 };
+            vm.write_bytes(canon + 24 + u64::from(i) * 4, &hdr.to_le_bytes())
+                .unwrap();
+        }
+        for (addr, v) in [
+            (ctx + OFF_STORE_PTR as u64, state),
+            (ctx + OFF_STORE_CANON_MAP as u64, canon),
+            (ctx + OFF_STORE_FUNC_REFS as u64, refs),
+            (ctx + OFF_MEM_RESERVE_BYTES as u64, mem_desc),
+            (ctx + OFF_STORE_INTERRUPT_WORD as u64, int_word),
+            (refs, funcref),
+            (funcref, host_tramp),
+            (funcref + 8, host_ctx),
+            (host_ctx + 16, state),
+            (host_ctx + 24, mem_desc),
+            (state + STORE_OFF_GC_COLLECT_FN as u64, gc_hook),
+            (state + STORE_OFF_HOST_CALL_FN as u64, host_hook),
+        ] {
+            vm.write_bytes(addr, &v.to_le_bytes()).unwrap();
+        }
+
+        // Pre-allocate live `prev` struct (16 bytes: hdr + field0=100 + field1=200).
+        let prev_orig = vm.alloc_seg(16);
+        vm.write_bytes(prev_orig, &2u64.to_le_bytes()).unwrap();
+        vm.write_bytes(prev_orig + 8, &100i32.to_le_bytes())
+            .unwrap();
+        vm.write_bytes(prev_orig + 12, &200i32.to_le_bytes())
+            .unwrap();
+
+        // (a) Fast path for `batched(10, prev)`: plenty of nursery space -> 0 collects!
+        vm.write_bytes(state + GC_OFF_ALLOC_PTR as u64, &heap1.to_le_bytes())
+            .unwrap();
+        vm.write_bytes(
+            state + GC_OFF_ALLOC_LIMIT as u64,
+            &(heap1 + 4096).to_le_bytes(),
+        )
+        .unwrap();
+        vm.x[28] = ctx;
+        vm.x[0] = 10;
+        vm.x[1] = prev_orig;
+        vm.run_until_ret(defs[0], 50_000).unwrap();
+        assert_eq!(vm.x[16], 0, "opt={opt}: fast path must not trap");
+        // 10 + 11 + (12 + 13 + 14) + 0 + 0 + 15 + 100 + 200 = 375
+        assert_eq!(vm.x[0] as i32, 375);
+        assert_eq!(
+            vm.read_u64(state + GC_OFF_ALLOC_PTR as u64).unwrap(),
+            heap1 + 96,
+            "opt={opt}: 4-object batch must advance alloc_ptr by exactly 96 bytes"
+        );
+        // Verify all 4 objects in `[heap1 .. heap1 + 96]` were initialized cleanly!
+        assert_eq!(vm.read_u32(heap1 + 8).unwrap() as i32, 10);
+        assert_eq!(vm.read_u32(heap1 + 12).unwrap() as i32, 11);
+        assert_eq!(vm.read_u32(heap1 + 16 + 4).unwrap(), 3); // array len
+        assert_eq!(vm.read_u32(heap1 + 16 + 8).unwrap() as i32, 12);
+        assert_eq!(vm.read_u32(heap1 + 16 + 12).unwrap() as i32, 13);
+        assert_eq!(vm.read_u32(heap1 + 16 + 16).unwrap() as i32, 14);
+        assert_eq!(vm.read_u64(heap1 + 40 + 8).unwrap(), 0); // struct.new_default zeroed!
+        assert_eq!(vm.read_u64(heap1 + 56 + 8).unwrap(), heap1); // outer.0 == s0
+        assert_eq!(vm.read_u64(heap1 + 56 + 16).unwrap(), heap1 + 16); // outer.1 == a0
+        assert_eq!(vm.read_u64(heap1 + 56 + 24).unwrap(), heap1 + 40); // outer.2 == s1
+        assert_eq!(vm.read_u32(heap1 + 56 + 32).unwrap() as i32, 15); // outer.3 == x + 5
+
+        // (b) Forced-GC slow path for `batched(20, prev)`:
+        //     Limit has room for object 0 (16 B) + extra (32 B total), NOT for full 96 B batch!
+        //     Must trigger GC ONCE requesting 96 B, relocate `prev`, poison old `prev`, and fit all 4
+        //     objects inside tight `heap2 .. heap2 + 96`.
+        let prev_gc = vm.alloc_seg(16);
+        vm.write_bytes(prev_gc, &2u64.to_le_bytes()).unwrap();
+        vm.write_bytes(prev_gc + 8, &100i32.to_le_bytes()).unwrap();
+        vm.write_bytes(prev_gc + 12, &200i32.to_le_bytes()).unwrap();
+        vm.write_bytes(state + GC_OFF_ALLOC_PTR as u64, &heap1.to_le_bytes())
+            .unwrap();
+        vm.write_bytes(
+            state + GC_OFF_ALLOC_LIMIT as u64,
+            &(heap1 + 32).to_le_bytes(),
+        )
+        .unwrap();
+        vm.x[28] = ctx;
+        vm.x[0] = 20;
+        vm.x[1] = prev_gc;
+        vm.x[30] = RET_SENTINEL;
+        vm.pc = defs[0];
+        let mut collects = 0usize;
+        let mut relocated_prev = false;
+        for _ in 0..50_000 {
+            if vm.pc == RET_SENTINEL {
+                break;
+            }
+            if vm.pc == gc_hook {
+                collects += 1;
+                assert_eq!(
+                    vm.x[1], 96,
+                    "opt={opt}: ReserveAndAlloc slow path must request full batch size 96 B"
+                );
+                let ret = vm.x[2];
+                let ret_pc = vm.read_u64(ret).unwrap();
+                let &(frame, first, packed) = sp_maps
+                    .get(&ret_pc)
+                    .expect("missing safepoint at ReserveAndAlloc");
+                let sp = ret + 8;
+                let live = (packed >> 22) & 31;
+                let count = packed & 0x3f_ffff;
+                let mut root_addrs = Vec::new();
+                for i in 0..count {
+                    root_addrs.push(
+                        sp + u64::from(vm.read_u32(sp_slots + 4 * u64::from(first + i)).unwrap()),
+                    );
+                }
+                for i in 0..5u64 {
+                    if (live & (1 << i)) != 0 {
+                        root_addrs.push(ret - 16 - 8 * i);
+                    }
+                }
+                assert_eq!(frame & 15, 8);
+                for addr in root_addrs {
+                    if vm.read_u64(addr).unwrap() == prev_gc {
+                        let moved = vm.alloc_seg(16);
+                        let bytes = vm.read_bytes(prev_gc, 16).unwrap().to_vec();
+                        vm.write_bytes(moved, &bytes).unwrap();
+                        vm.write_bytes(prev_gc, &[0xde; 16]).unwrap(); // poison old copy!
+                        vm.write_bytes(addr, &moved.to_le_bytes()).unwrap();
+                        relocated_prev = true;
+                    }
+                }
+                vm.write_bytes(state + GC_OFF_ALLOC_PTR as u64, &heap2.to_le_bytes())
+                    .unwrap();
+                vm.write_bytes(
+                    state + GC_OFF_ALLOC_LIMIT as u64,
+                    &(heap2 + 96).to_le_bytes(),
+                )
+                .unwrap();
+                vm.x[0] = 0;
+                vm.pc = vm.x[30];
+            } else {
+                vm.step().unwrap();
+            }
+        }
+        assert_eq!(vm.pc, RET_SENTINEL);
+        assert_eq!(vm.x[16], 0);
+        assert_eq!(collects, 1, "opt={opt}: batch must collect exactly once");
+        assert!(
+            relocated_prev,
+            "opt={opt}: live `prev` GC root must be present at ReserveAndAlloc safepoint"
+        );
+        // 20 + 21 + (22 + 23 + 24) + 0 + 0 + 25 + 100 + 200 = 435
+        assert_eq!(vm.x[0] as i32, 435);
+        assert_eq!(
+            vm.read_u64(state + GC_OFF_ALLOC_PTR as u64).unwrap(),
+            heap2 + 96
+        );
+
+        // (c) OOM slow path cleanly traps with TRAP_ALLOC_FAILED.
+        vm.write_bytes(state + GC_OFF_ALLOC_PTR as u64, &heap1.to_le_bytes())
+            .unwrap();
+        vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &heap1.to_le_bytes())
+            .unwrap();
+        vm.x[28] = ctx;
+        vm.x[0] = 5;
+        vm.x[1] = prev_orig;
+        vm.x[30] = RET_SENTINEL;
+        vm.pc = defs[0];
+        for _ in 0..50_000 {
+            if vm.pc == RET_SENTINEL {
+                break;
+            }
+            if vm.pc == gc_hook {
+                assert_eq!(vm.x[1], 96);
+                vm.x[0] = u64::from(TRAP_ALLOC_FAILED);
+                vm.pc = vm.x[30];
+            } else {
+                vm.step().unwrap();
+            }
+        }
+        assert_eq!(vm.pc, RET_SENTINEL);
+        assert_eq!(vm.x[16], u64::from(TRAP_ALLOC_FAILED));
+
+        // (d) Spilled 7-object batch (`spilled_batch(10)`) with forced GC at batch start AND
+        //     copying GC inside `env.barrier` relocating all 7 live structs (5 regs + 2 spill slots)!
+        let heap3 = vm.alloc_seg(4096);
+        vm.write_bytes(state + GC_OFF_ALLOC_PTR as u64, &heap3.to_le_bytes())
+            .unwrap();
+        vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &heap3.to_le_bytes())
+            .unwrap();
+        vm.x[28] = ctx;
+        vm.x[0] = 10;
+        vm.x[30] = RET_SENTINEL;
+        vm.pc = defs[2];
+        let mut spilled_collects = 0usize;
+        let mut barrier_calls = 0usize;
+        let mut moved_ptrs = Vec::new();
+        for _ in 0..50_000 {
+            if vm.pc == RET_SENTINEL {
+                break;
+            }
+            if vm.pc == gc_hook {
+                spilled_collects += 1;
+                assert_eq!(
+                    vm.x[1], 176,
+                    "opt={opt}: 7-struct + 7-elem-array batch must request 176 B"
+                );
+                vm.write_bytes(
+                    state + GC_OFF_ALLOC_LIMIT as u64,
+                    &(heap3 + 176).to_le_bytes(),
+                )
+                .unwrap();
+                vm.x[0] = 0;
+                vm.pc = vm.x[30];
+            } else if vm.pc == host_hook {
+                barrier_calls += 1;
+                let chain = vm.read_u64(state + GC_OFF_STACK_CHAIN as u64).unwrap();
+                let ret = vm.read_u64(chain + 16).unwrap();
+                let &(frame, first, packed) = sp_maps
+                    .get(&vm.read_u64(ret).unwrap())
+                    .expect("missing safepoint at barrier call");
+                assert_eq!(frame & 15, 8);
+                let sp = ret + 8;
+                let live = (packed >> 22) & 31;
+                let count = packed & 0x3f_ffff;
+                assert_eq!(
+                    live, 0b11111,
+                    "opt={opt}: all 5 X19..X23 roots must be live"
+                );
+                assert!(
+                    count >= 2,
+                    "opt={opt}: at least 2 spilled roots must be live"
+                );
+                let mut root_addrs = Vec::new();
+                for i in 0..count {
+                    root_addrs.push(
+                        sp + u64::from(vm.read_u32(sp_slots + 4 * u64::from(first + i)).unwrap()),
+                    );
+                }
+                for i in 0..5u64 {
+                    if (live & (1 << i)) != 0 {
+                        root_addrs.push(ret - 16 - 8 * i);
+                    }
+                }
+                let mut fwd = BTreeMap::new();
+                for addr in root_addrs {
+                    let old = vm.read_u64(addr).unwrap();
+                    if old == 0 {
+                        continue;
+                    }
+                    let new = *fwd.entry(old).or_insert_with(|| {
+                        assert!(!moved_ptrs.contains(&old));
+                        let bytes = vm.read_bytes(old, 16).unwrap().to_vec();
+                        let new = vm.alloc_seg(16);
+                        vm.write_bytes(new, &bytes).unwrap();
+                        vm.write_bytes(old, &[0xcc; 16]).unwrap();
+                        moved_ptrs.push(old);
+                        new
+                    });
+                    vm.write_bytes(addr, &new.to_le_bytes()).unwrap();
+                }
+                // Return `77` from env.barrier(10) into `rets_ptr` (`X3`).
+                vm.write_bytes(vm.x[3], &77u64.to_le_bytes()).unwrap();
+                vm.x[0] = 0;
+                vm.pc = vm.x[30];
+            } else {
+                vm.step().unwrap();
+            }
+        }
+        assert_eq!(vm.pc, RET_SENTINEL);
+        assert_eq!(vm.x[16], 0);
+        assert_eq!(spilled_collects, 1);
+        assert_eq!(barrier_calls, 1);
+        assert_eq!(moved_ptrs.len(), 7, "all 7 batched structs must relocate");
+        // barrier(77) + sum_{i=1..=7} ((10 + i) + 5*i) = 77 + 70 + 28 + 140 = 315
+        assert_eq!(vm.x[0] as i32, 315);
+    }
+}
+
+#[test]
+fn aarch64_store_loop_interrupt_hoist_cold_stub_and_pressure_fallback() {
+    use super::asm::Reg;
+    use crate::x64::tests_unit::{code_sec, enc_body, export_sec, func_sec, type_sec, wasm_module};
+    use crate::x64::{
+        NativeStartupFunction, NativeStartupPlan, OFF_STORE_INTERRUPT_WORD, TRAP_STOP_ITER,
+    };
+
+    // f0 = bump(x: i32) -> i32: x + 1
+    let f0 = enc_body(&[], &[0x20, 0, 0x41, 1, 0x6a]);
+
+    // f1 = multi_loop_hoisted(n: i32) -> i32:
+    //   Two consecutive counted loops (2 loop headers!), low register pressure -> X23 is free!
+    let mut b1 = Vec::new();
+    // Loop 1: acc += i * 3 + 1 for i in 0..n
+    b1.extend_from_slice(&[
+        0x41, 0, 0x21, 1, // i = 0
+        0x41, 0, 0x21, 2, // acc = 0
+        0x03, 0x40, // loop 1
+        0x20, 1, 0x20, 0, 0x48, // i <s n
+        0x04, 0x40, // if
+        0x20, 2, 0x20, 1, 0x41, 3, 0x6c, 0x41, 1, 0x6a, 0x6a, 0x21, 2, // acc += i*3 + 1
+        0x20, 1, 0x41, 1, 0x6a, 0x21, 1, // i += 1
+        0x0c, 1, // br loop 1
+        0x0b, 0x0b, // end if, end loop 1
+    ]);
+    // Loop 2: acc += i * 5 + 2 for i in 0..n
+    b1.extend_from_slice(&[
+        0x41, 0, 0x21, 1, // i = 0
+        0x03, 0x40, // loop 2
+        0x20, 1, 0x20, 0, 0x48, // i <s n
+        0x04, 0x40, // if
+        0x20, 2, 0x20, 1, 0x41, 5, 0x6c, 0x41, 2, 0x6a, 0x6a, 0x21, 2, // acc += i*5 + 2
+        0x20, 1, 0x41, 1, 0x6a, 0x21, 1, // i += 1
+        0x0c, 1, // br loop 2
+        0x0b, 0x0b, // end if, end loop 2
+        0x20, 2, // return acc
+    ]);
+    let f1 = enc_body(&[(2, 0x7f)], &b1);
+
+    // f2 = multi_loop_high_pressure(a0, a1, a2, a3, a4, a5, n: i32) -> i32:
+    //   Two loops calling `f0` inside each loop while keeping all 6 params + n + i + acc live
+    //   across every call -> saturates all 5 callee-saved GP regs X19..X23 (forcing fallback!).
+    let mut b2 = Vec::new();
+    // Loop 1: acc = 0; i = 0; while i < n { acc += call f0(i) + a0 + a1 + a2; i += 1 }
+    b2.extend_from_slice(&[
+        0x41, 0, 0x21, 7, // i = 0
+        0x41, 0, 0x21, 8, // acc = 0
+        0x03, 0x40, // loop 1
+        0x20, 7, 0x20, 6, 0x48, // i <s n
+        0x04, 0x40, // if
+        0x20, 8, 0x20, 7, 0x10, 0, 0x6a, // acc + bump(i)
+        0x20, 0, 0x6a, 0x20, 1, 0x6a, 0x20, 2, 0x6a, 0x21, 8, // + a0 + a1 + a2
+        0x20, 7, 0x41, 1, 0x6a, 0x21, 7, // i += 1
+        0x0c, 1, // br loop 1
+        0x0b, 0x0b,
+    ]);
+    // Loop 2: i = 0; while i < n { acc += call f0(i) + a3 + a4 + a5; i += 1 }
+    b2.extend_from_slice(&[
+        0x41, 0, 0x21, 7, // i = 0
+        0x03, 0x40, // loop 2
+        0x20, 7, 0x20, 6, 0x48, // i <s n
+        0x04, 0x40, // if
+        0x20, 8, 0x20, 7, 0x10, 0, 0x6a, // acc + bump(i)
+        0x20, 3, 0x6a, 0x20, 4, 0x6a, 0x20, 5, 0x6a, 0x21, 8, // + a3 + a4 + a5
+        0x20, 7, 0x41, 1, 0x6a, 0x21, 7, // i += 1
+        0x0c, 1, // br loop 2
+        0x0b, 0x0b, // end if, end loop 2
+        0x20, 8, 0x20, 0, 0x6a, 0x20, 1, 0x6a, 0x20, 2, 0x6a, 0x20, 3, 0x6a, 0x20, 4, 0x6a, 0x20,
+        5, 0x6a,
+    ]);
+    let f2 = enc_body(&[(2, 0x7f)], &b2);
+
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[0x7f; 7], &[0x7f])]),
+        func_sec(&[0, 0, 1]),
+        export_sec(&[("hoisted", 0, 1), ("high_pressure", 0, 2)]),
+        code_sec(&[f0, f1, f2]),
+    ]);
+
+    let opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: false,
+        ..Default::default()
+    };
+    let img = compile_wasm_to_aarch64_for_test(&wasm, &opts).unwrap();
+    verify_store_elf_and_desc("a64_loop_int_hoist", &img);
+
+    let mut vm = A64Vm::new(&img);
+    let (_code_start, _code_end, _sp_hdr, defs, ranges) = a64_def_ranges(&mut vm, &img, 3);
+
+    // 1. Machine-code inspection on `multi_loop_hoisted` (def 1):
+    //    - Must load `[x28, #OFF_STORE_INTERRUPT_WORD]` ONCE into a callee-saved reg X19..=X23!
+    //    - Must emit 2 `ldr w16, [x_hoist, #0]` polls and 2 `cbnz w16, target` branches targeting
+    //      the EXACT SAME shared cold interrupt trap stub!
+    let ldr_int_word_into = |r: Reg| {
+        encode_single_a64(|a| {
+            a.ldr_uimm(true, r, Reg::X28, OFF_STORE_INTERRUPT_WORD as u32);
+        })
+    };
+    let f1_words: Vec<u32> = img.text[ranges[1].clone()]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let f1_int_loads: Vec<Reg> = f1_words
+        .iter()
+        .filter_map(|&w| {
+            [Reg::X16, Reg::X19, Reg::X20, Reg::X21, Reg::X22, Reg::X23]
+                .into_iter()
+                .find(|&r| w == ldr_int_word_into(r))
+        })
+        .collect();
+    assert_eq!(
+        f1_int_loads.len(),
+        1,
+        "hoisted multi-loop function must load OFF_STORE_INTERRUPT_WORD once in prologue, got {f1_int_loads:?}"
+    );
+    let hoist_reg = f1_int_loads[0];
+    assert!(
+        (19..=23).contains(&hoist_reg.id()),
+        "hoisted interrupt pointer must live in callee-saved X19..=X23, got {hoist_reg:?}"
+    );
+    let poll_ldr = encode_single_a64(|a| a.ldr_uimm(false, Reg::X16, hoist_reg, 0));
+    assert_eq!(
+        f1_words.iter().filter(|&&w| w == poll_ldr).count(),
+        2,
+        "expected 2 hoisted `ldr w16, [{hoist_reg:?}]` polls for 2 loop headers"
+    );
+    let cbnz_w16_targets = |words: &[u32]| -> Vec<usize> {
+        words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &w)| {
+                if (w & 0xff00_001f) == 0x3500_0010 {
+                    let delta = ((w << 8) as i32) >> 13;
+                    Some(i.wrapping_add_signed(delta as isize))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let f1_trap_targets = cbnz_w16_targets(&f1_words);
+    assert_eq!(f1_trap_targets.len(), 2);
+    assert_eq!(
+        f1_trap_targets[0], f1_trap_targets[1],
+        "both loop headers must share one cold interrupt trap stub"
+    );
+
+    // 2. Machine-code inspection on `multi_loop_high_pressure` (def 2):
+    //    - All X19..=X23 are busy -> must cleanly fall back to loading into X16 at each loop header!
+    let f2_words: Vec<u32> = img.text[ranges[2].clone()]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    for r in [Reg::X19, Reg::X20, Reg::X21, Reg::X22, Reg::X23] {
+        assert!(
+            !f2_words.contains(&ldr_int_word_into(r)),
+            "high-pressure function must not hoist into busy callee-saved reg {r:?}"
+        );
+    }
+    assert_eq!(
+        f2_words
+            .iter()
+            .filter(|&&w| w == ldr_int_word_into(Reg::X16))
+            .count(),
+        2,
+        "high-pressure function must fall back to loading OFF_STORE_INTERRUPT_WORD at both loop headers"
+    );
+    let f2_trap_targets = cbnz_w16_targets(&f2_words);
+    // f2 has 2 loop-header `cbnz w16, trap_interrupt` plus 2 call-trap `cbnz w16, trap_prop` -> all share the trap epilogue!
+    assert!(f2_trap_targets.len() >= 2);
+    assert!(
+        f2_trap_targets.windows(2).all(|p| p[0] == p[1]),
+        "all interrupt/propagation cbnz branches in f2 must target the single shared cold trap epilogue"
+    );
+
+    // 3. Reference `wtime-runtime` oracle + A64Vm execution for flag=0, flag=1, flag=TRAP_STOP_ITER, and mid-loop flip!
+    let engine = Engine::new(Config {
+        features: x64_validate_features(),
+        limits: x64_validate_limits(),
+    })
+    .unwrap();
+    let mut store = Store::new(&engine);
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &engine.compile(&wasm).unwrap())
+        .unwrap();
+    let ctx = vm.alloc_seg(4096);
+    let int_word = vm.alloc_seg(16);
+    vm.write_bytes(
+        ctx + OFF_STORE_INTERRUPT_WORD as u64,
+        &int_word.to_le_bytes(),
+    )
+    .unwrap();
+    let sentinels = [
+        0x1919_0000_0000_0019u64,
+        0x2020_0000_0000_0020,
+        0x2121_0000_0000_0021,
+        0x2222_0000_0000_0022,
+        0x2323_0000_0000_0023,
+    ];
+
+    let RunOutcome::Returned(ref_hoisted) = store
+        .invoke(
+            match inst.export(&store, "hoisted").unwrap() {
+                External::Func(f) => f,
+                _ => unreachable!(),
+            },
+            &[Value::I32(12)],
+        )
+        .unwrap()
+    else {
+        panic!("expected return");
+    };
+    let RunOutcome::Returned(ref_pressure) = store
+        .invoke(
+            match inst.export(&store, "high_pressure").unwrap() {
+                External::Func(f) => f,
+                _ => unreachable!(),
+            },
+            &[
+                Value::I32(1),
+                Value::I32(2),
+                Value::I32(3),
+                Value::I32(4),
+                Value::I32(5),
+                Value::I32(6),
+                Value::I32(10),
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("expected return");
+    };
+
+    for flag in [0u32, 1, u32::from(TRAP_STOP_ITER)] {
+        vm.write_bytes(int_word, &flag.to_le_bytes()).unwrap();
+        // Run `multi_loop_hoisted(12)`
+        vm.x[28] = ctx;
+        vm.x[0] = 12;
+        for (i, &s) in sentinels.iter().enumerate() {
+            vm.x[19 + i] = s;
+        }
+        vm.run_until_ret(defs[1], 50_000).unwrap();
+        assert_eq!(vm.x[16], u64::from(flag), "hoisted flag={flag}");
+        if flag == 0 {
+            assert_eq!(ref_hoisted, &[Value::I32(vm.x[0] as i32)]);
+        }
+        for (i, &s) in sentinels.iter().enumerate() {
+            assert_eq!(vm.x[19 + i], s, "hoisted clobbered X{}", 19 + i);
+        }
+
+        // Run `multi_loop_high_pressure(1, 2, 3, 4, 5, 6, 10)`
+        vm.x[28] = ctx;
+        for i in 0..6u64 {
+            vm.x[i as usize] = i + 1;
+        }
+        vm.x[6] = 10;
+        for (i, &s) in sentinels.iter().enumerate() {
+            vm.x[19 + i] = s;
+        }
+        vm.run_until_ret(defs[2], 50_000).unwrap();
+        assert_eq!(vm.x[16], u64::from(flag), "high_pressure flag={flag}");
+        if flag == 0 {
+            assert_eq!(ref_pressure, &[Value::I32(vm.x[0] as i32)]);
+        }
+        for (i, &s) in sentinels.iter().enumerate() {
+            assert_eq!(vm.x[19 + i], s, "high_pressure clobbered X{}", 19 + i);
+        }
+    }
+
+    // Mid-loop interrupt flip: start with 0, flip to TRAP_STOP_ITER after 40 steps!
+    vm.write_bytes(int_word, &0u32.to_le_bytes()).unwrap();
+    vm.x[28] = ctx;
+    vm.x[0] = 1000;
+    for (i, &s) in sentinels.iter().enumerate() {
+        vm.x[19 + i] = s;
+    }
+    vm.x[30] = RET_SENTINEL;
+    vm.pc = defs[1];
+    for step in 0..5000 {
+        if vm.pc == RET_SENTINEL {
+            break;
+        }
+        if step == 40 {
+            vm.write_bytes(int_word, &u32::from(TRAP_STOP_ITER).to_le_bytes())
+                .unwrap();
+        }
+        vm.step().unwrap();
+    }
+    assert_eq!(vm.pc, RET_SENTINEL);
+    assert_eq!(vm.x[16], u64::from(TRAP_STOP_ITER));
+    for (i, &s) in sentinels.iter().enumerate() {
+        assert_eq!(vm.x[19 + i], s, "mid-loop trap clobbered X{}", 19 + i);
+    }
+
+    // 4. Verify NativeStartupPlan splitting places the shared cold interrupt trap stub in Cold!
+    let (_base_elf, base_map) =
+        super::compile_wasm_to_aarch64_so_with_startup_layout(&wasm, &opts, &[], None).unwrap();
+    let f1_blocks = base_map.functions[1].blocks.len() as u32;
+    let plan = NativeStartupPlan::new(
+        crate::sha256::digest(&wasm),
+        vec![NativeStartupFunction {
+            defined_ordinal: 1,
+            block_count: f1_blocks,
+            hot_blocks: vec![0, 1],
+        }],
+        true,
+    )
+    .unwrap();
+    let (split_elf, split_map) =
+        super::compile_wasm_to_aarch64_so_with_startup_layout(&wasm, &opts, &[], Some(&plan))
+            .unwrap();
+    verify_disasm_aarch64("a64_loop_int_hoist_split", &split_elf);
+    assert!(
+        split_map.functions[1].cold.is_some(),
+        "split function must emit a Cold fragment containing the shared interrupt trap stub"
+    );
+    let text = elf_section_range(&split_elf, b".text");
+    let ro = elf_section_range(&split_elf, b".rodata");
+    let dynsym = elf_section_range(&split_elf, b".dynsym");
+    let descriptor = u64::from_le_bytes(
+        split_elf[dynsym.start + 32..dynsym.start + 40]
+            .try_into()
+            .unwrap(),
+    );
+    let split_img = A64CompiledImage {
+        text_vaddr: text.start as u64,
+        rodata_vaddr: ro.start as u64,
+        text: split_elf[text].to_vec(),
+        rodata: split_elf[ro].to_vec(),
+        elf: split_elf,
+        export_vaddrs: vec![("wt_store_get_desc".into(), descriptor)],
+        entry_vaddr: None,
+        inc_reused_funcs: 0,
+    };
+    let mut split_vm = A64Vm::new(&split_img);
+    let split_ctx = split_vm.alloc_seg(4096);
+    let split_int = split_vm.alloc_seg(16);
+    split_vm
+        .write_bytes(
+            split_ctx + OFF_STORE_INTERRUPT_WORD as u64,
+            &split_int.to_le_bytes(),
+        )
+        .unwrap();
+    let split_f1_entry = split_map.functions[1].entry.start as u64;
+    for flag in [0u32, u32::from(TRAP_STOP_ITER)] {
+        split_vm
+            .write_bytes(split_int, &flag.to_le_bytes())
+            .unwrap();
+        split_vm.x[28] = split_ctx;
+        split_vm.x[0] = 12;
+        for (i, &s) in sentinels.iter().enumerate() {
+            split_vm.x[19 + i] = s;
+        }
+        split_vm.run_until_ret(split_f1_entry, 50_000).unwrap();
+        assert_eq!(split_vm.x[16], u64::from(flag));
+        if flag == 0 {
+            assert_eq!(ref_hoisted, &[Value::I32(split_vm.x[0] as i32)]);
+        }
+        for (i, &s) in sentinels.iter().enumerate() {
+            assert_eq!(split_vm.x[19 + i], s);
+        }
+    }
+}
+
+#[test]
+fn aarch64_store_loop_interrupt_hoist_preserves_gc_safepoint_root_walking() {
+    use super::asm::Reg;
+    use crate::x64::gc_rt::{GC_OFF_ALLOC_LIMIT, GC_OFF_ALLOC_PTR};
+    use crate::x64::tests_unit::{code_sec, export_sec, func_sec, leb_u32, section, wasm_module};
+    use crate::x64::{
+        OFF_STORE_CANON_MAP, OFF_STORE_INTERRUPT_WORD, OFF_STORE_PTR, STORE_OFF_GC_COLLECT_FN,
+        TRAP_STOP_ITER,
+    };
+    use std::collections::BTreeMap;
+
+    // Types:
+    //   0: (struct (field (mut i32)))               -> 16 bytes
+    //   1: (func (param i32) (result (ref 0)))      -> leaf_alloc
+    //   2: (func (param i32) (result i32))          -> loop_gc_worker / outer_caller
+    let mut ty_body = Vec::new();
+    leb_u32(&mut ty_body, 3);
+    ty_body.extend_from_slice(&[0x5f, 1, 0x7f, 1]); // type 0
+    ty_body.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x64, 0]); // type 1
+    ty_body.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // type 2
+
+    let encode_raw = |locals: &[u8], body: &[u8]| -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(locals);
+        raw.extend_from_slice(body);
+        raw.push(0x0b);
+        let mut out = Vec::new();
+        leb_u32(&mut out, raw.len() as u32);
+        out.extend_from_slice(&raw);
+        out
+    };
+
+    // def 0: leaf_alloc(v: i32) -> (ref 0)
+    let f_leaf = encode_raw(&[0], &[0x20, 0, 0xfb, 0x00, 0]);
+
+    // def 1: loop_gc_worker(n: i32) -> i32
+    //   Counts `n` down while executing a folded 2-struct batch AND calling `leaf_alloc` each
+    //   iteration with `s_a` live across the call. Storing `tmp.0 + s_a.0` into `s_a.0` before the
+    //   call keeps only `(n, acc, s_a)` = 3 values live across `call leaf_alloc`, leaving `X23`
+    //   FREE to hoist `interrupt_ptr` across BOTH GC allocations AND calls!
+    let mut b_worker = Vec::new();
+    // acc (local 2) = 0
+    b_worker.extend_from_slice(&[0x41, 0, 0x21, 2]);
+    b_worker.extend_from_slice(&[
+        0x03, 0x40, // loop
+        0x20, 0, 0x41, 0, 0x4a, // n >s 0
+        0x04, 0x40, // if
+        // Folded 2-struct batch inside the loop:
+        //   s_a (local 1) = struct.new 0 (n + 1)
+        //   tmp           = struct.new 0 (n + 2)
+        0x20, 0, 0x41, 1, 0x6a, 0xfb, 0x00, 0, 0x22, 1, // push s_a (also local.tee 1)
+        0x20, 0, 0x41, 2, 0x6a, 0xfb, 0x00, 0, // push tmp
+        0xfb, 0x02, 0, 0, // tmp.0
+        0x20, 1, 0xfb, 0x02, 0, 0, 0x6a, // tmp.0 + s_a.0
+        0xfb, 0x05, 0, 0, // struct.set 0 0 (s_a, tmp.0 + s_a.0)
+        // Call leaf_alloc(n + 10) while only (n, acc, s_a) are live!
+        0x20, 0, 0x41, 10, 0x6a, 0x10, 0, // returns (ref 0)
+        0xfb, 0x02, 0, 0, // leaf.0
+        0x20, 1, 0xfb, 0x02, 0, 0, 0x6a, // + s_a.0 (live across call!)
+        0x20, 2, 0x6a, 0x21, 2, // acc += leaf.0 + s_a.0
+        0x20, 0, 0x41, 1, 0x6b, 0x21, 0, // n -= 1
+        0x0c, 1, // br loop
+        0x0b, 0x0b, // end if, end loop
+        0x20, 2, // return acc
+    ]);
+    let f_worker = encode_raw(&[2, 1, 0x63, 0, 1, 0x7f], &b_worker);
+
+    // def 2: outer_caller(n: i32) -> i32
+    //   Allocates 5 live GC structs occupying ALL FIVE X19..=X23 (including X23, which
+    //   `loop_gc_worker` saves in its prologue and reuses for the hoisted interrupt pointer!),
+    //   calls `loop_gc_worker(n)`, and reads all 5 structs after return!
+    let mut b_outer = Vec::new();
+    for i in 0..5u8 {
+        b_outer.extend_from_slice(&[0x41, (i + 1) * 10, 0xfb, 0x00, 0, 0x21, 1 + i]);
+    }
+    b_outer.extend_from_slice(&[0x20, 0, 0x10, 1]); // call loop_gc_worker(n)
+    for i in 0..5u8 {
+        b_outer.extend_from_slice(&[0x20, 1 + i, 0xfb, 0x02, 0, 0, 0x6a]);
+    }
+    let f_outer = encode_raw(&[1, 5, 0x63, 0], &b_outer);
+
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        func_sec(&[1, 2, 2]),
+        export_sec(&[("outer", 0, 2)]),
+        code_sec(&[f_leaf, f_worker, f_outer]),
+    ]);
+
+    let img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_store_elf_and_desc("a64_loop_int_gc_roots", &img);
+
+    let mut vm = A64Vm::new(&img);
+    let (code_start, _code_end, sp_hdr, defs, ranges) = a64_def_ranges(&mut vm, &img, 3);
+    let (sp_maps, sp_slots) = decode_a64_safepoint_map(&vm, code_start, sp_hdr);
+
+    // Confirm `loop_gc_worker` (def 1) hoisted `[x28, #OFF_STORE_INTERRUPT_WORD]` into a callee-saved reg,
+    // AND every safepoint in `loop_gc_worker` has `pushed_callee_mask` bit set & `live_callee_mask` bit CLEAR!
+    let ldr_int_word_into = |r: Reg| {
+        encode_single_a64(|a| {
+            a.ldr_uimm(true, r, Reg::X28, OFF_STORE_INTERRUPT_WORD as u32);
+        })
+    };
+    let worker_words: Vec<u32> = img.text[ranges[1].clone()]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect();
+    let hoist_reg = [Reg::X19, Reg::X20, Reg::X21, Reg::X22, Reg::X23]
+        .into_iter()
+        .find(|&r| worker_words.contains(&ldr_int_word_into(r)))
+        .expect("loop_gc_worker must hoist interrupt_ptr into a free X19..=X23 register");
+    let hoist_bit = 1u32 << (hoist_reg.id() - 19);
+    let worker_start = img.text_vaddr + ranges[1].start as u64;
+    let worker_end = img.text_vaddr + ranges[1].end as u64;
+    let mut worker_sps = 0usize;
+    for (&pc, &(frame, _first, packed)) in &sp_maps {
+        if (worker_start..worker_end).contains(&pc) {
+            worker_sps += 1;
+            let live = (packed >> 22) & 31;
+            let pushed = (packed >> 27) & 31;
+            assert_eq!(frame & 15, 8);
+            assert_ne!(
+                pushed & hoist_bit,
+                0,
+                "loop_gc_worker safepoint must record hoisted {hoist_reg:?} in pushed_callee_mask"
+            );
+            assert_eq!(
+                live & hoist_bit,
+                0,
+                "loop_gc_worker safepoint MUST NOT mark hoisted {hoist_reg:?} as a live GC root"
+            );
+        }
+    }
+    assert!(
+        worker_sps >= 2,
+        "expected >= 2 safepoints in loop_gc_worker (loop batch + call), got {worker_sps}"
+    );
+
+    // Reference `wtime-runtime` oracle.
+    let engine = Engine::new(Config {
+        features: x64_validate_features(),
+        limits: x64_validate_limits(),
+    })
+    .unwrap();
+    let mut store = Store::new(&engine);
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &engine.compile(&wasm).unwrap())
+        .unwrap();
+    let External::Func(outer_fn) = inst.export(&store, "outer").unwrap() else {
+        panic!("expected func");
+    };
+    let RunOutcome::Returned(expected) = store.invoke(outer_fn, &[Value::I32(6)]).unwrap() else {
+        panic!("expected return");
+    };
+
+    let ctx = vm.alloc_seg(4096);
+    let state = vm.alloc_seg(4096);
+    let canon = vm.alloc_seg(32);
+    let heap = vm.alloc_seg(8192);
+    let int_word = vm.alloc_seg(16);
+    let gc_hook = vm.alloc_seg(8);
+    vm.write_bytes(canon + 12, &2u32.to_le_bytes()).unwrap();
+    for (addr, v) in [
+        (ctx + OFF_STORE_PTR as u64, state),
+        (ctx + OFF_STORE_CANON_MAP as u64, canon),
+        (ctx + OFF_STORE_INTERRUPT_WORD as u64, int_word),
+        (state + STORE_OFF_GC_COLLECT_FN as u64, gc_hook),
+    ] {
+        vm.write_bytes(addr, &v.to_le_bytes()).unwrap();
+    }
+
+    let sentinels = [
+        0xaa19_0000_0000_0001u64,
+        0xaa20_0000_0000_0002,
+        0xaa21_0000_0000_0003,
+        0xaa22_0000_0000_0004,
+        0xaa23_0000_0000_0005,
+    ];
+
+    // Run `outer(6)` forcing copying GC on EVERY allocation, walking full 3-deep stack!
+    vm.write_bytes(int_word, &0u32.to_le_bytes()).unwrap();
+    vm.write_bytes(state + GC_OFF_ALLOC_PTR as u64, &heap.to_le_bytes())
+        .unwrap();
+    vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &heap.to_le_bytes())
+        .unwrap();
+    vm.x[28] = ctx;
+    vm.x[0] = 6;
+    for (i, &s) in sentinels.iter().enumerate() {
+        vm.x[19 + i] = s;
+    }
+    vm.x[30] = RET_SENTINEL;
+    vm.pc = defs[2];
+    let mut moved = Vec::new();
+    let mut collects = 0usize;
+    let mut max_depth = 0usize;
+    let mut saw_outer_all5_live = false;
+    for _ in 0..200_000 {
+        if vm.pc == RET_SENTINEL {
+            break;
+        }
+        if vm.pc == gc_hook {
+            collects += 1;
+            let mut ret = vm.x[2];
+            let mut save: [u64; 5] = std::array::from_fn(|i| ret - 16 - 8 * i as u64);
+            let mut roots = Vec::new();
+            let mut depth = 0usize;
+            while let Some(&(frame, first, packed)) = sp_maps.get(&vm.read_u64(ret).unwrap()) {
+                let sp = ret + 8;
+                let live = (packed >> 22) & 31;
+                let pushed = (packed >> 27) & 31;
+                if depth >= 1 && live == 0b11111 {
+                    saw_outer_all5_live = true;
+                }
+                let count = packed & 0x3f_ffff;
+                for i in 0..count {
+                    roots.push(
+                        sp + u64::from(vm.read_u32(sp_slots + 4 * u64::from(first + i)).unwrap()),
+                    );
+                }
+                ret = sp + u64::from(frame);
+                let mut pos = 0u64;
+                for (i, addr) in save.iter_mut().enumerate() {
+                    if (live & (1 << i)) != 0 {
+                        roots.push(*addr);
+                    }
+                    if (pushed & (1 << i)) != 0 {
+                        *addr = ret - 16 - 8 * pos;
+                        pos += 1;
+                    }
+                }
+                depth += 1;
+            }
+            max_depth = max_depth.max(depth);
+            let mut fwd = BTreeMap::new();
+            for addr in roots {
+                let old = vm.read_u64(addr).unwrap();
+                assert_ne!(
+                    old, int_word,
+                    "GC walker MUST NEVER treat hoisted interrupt_ptr as a GC root!"
+                );
+                if old == 0 {
+                    continue;
+                }
+                let new = *fwd.entry(old).or_insert_with(|| {
+                    assert!(!moved.contains(&old), "observed an unforwarded pointer");
+                    let bytes = vm.read_bytes(old, 16).unwrap().to_vec();
+                    let new = vm.alloc_seg(16);
+                    vm.write_bytes(new, &bytes).unwrap();
+                    vm.write_bytes(old, &[0; 16]).unwrap();
+                    moved.push(old);
+                    new
+                });
+                vm.write_bytes(addr, &new.to_le_bytes()).unwrap();
+            }
+            let limit = vm.read_u64(state + GC_OFF_ALLOC_PTR as u64).unwrap() + vm.x[1];
+            vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &limit.to_le_bytes())
+                .unwrap();
+            vm.x[0] = 0;
+            vm.pc = vm.x[30];
+        } else {
+            vm.step().unwrap();
+        }
+    }
+    assert_eq!(vm.pc, RET_SENTINEL);
+    assert_eq!(vm.x[16], 0);
+    assert_eq!(expected, &[Value::I32(vm.x[0] as i32)]);
+    assert!(collects >= 13, "expected >= 13 forced GCs, got {collects}");
+    assert_eq!(
+        max_depth, 3,
+        "expected 3-deep stack walk (leaf_alloc -> loop_gc_worker -> outer_caller)"
+    );
+    assert!(
+        saw_outer_all5_live,
+        "outer_caller's 5 X19..=X23 roots (including hoisted {hoist_reg:?}) must be walked and forwarded"
+    );
+    for (i, &s) in sentinels.iter().enumerate() {
+        assert_eq!(vm.x[19 + i], s, "caller X{} not restored", 19 + i);
+    }
+
+    // Also verify flipping interrupt_word to TRAP_STOP_ITER mid-loop after 4 GCs unwinds cleanly!
+    vm.write_bytes(int_word, &0u32.to_le_bytes()).unwrap();
+    vm.write_bytes(state + GC_OFF_ALLOC_PTR as u64, &heap.to_le_bytes())
+        .unwrap();
+    vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &heap.to_le_bytes())
+        .unwrap();
+    vm.x[28] = ctx;
+    vm.x[0] = 100;
+    for (i, &s) in sentinels.iter().enumerate() {
+        vm.x[19 + i] = s;
+    }
+    vm.x[30] = RET_SENTINEL;
+    vm.pc = defs[2];
+    let mut trap_collects = 0usize;
+    for _ in 0..200_000 {
+        if vm.pc == RET_SENTINEL {
+            break;
+        }
+        if vm.pc == gc_hook {
+            trap_collects += 1;
+            if trap_collects == 4 {
+                vm.write_bytes(int_word, &u32::from(TRAP_STOP_ITER).to_le_bytes())
+                    .unwrap();
+            }
+            let limit = vm.read_u64(state + GC_OFF_ALLOC_PTR as u64).unwrap() + vm.x[1];
+            vm.write_bytes(state + GC_OFF_ALLOC_LIMIT as u64, &limit.to_le_bytes())
+                .unwrap();
+            vm.x[0] = 0;
+            vm.pc = vm.x[30];
+        } else {
+            vm.step().unwrap();
+        }
+    }
+    assert_eq!(vm.pc, RET_SENTINEL);
+    assert_eq!(vm.x[16], u64::from(TRAP_STOP_ITER));
+    for (i, &s) in sentinels.iter().enumerate() {
+        assert_eq!(
+            vm.x[19 + i],
+            s,
+            "mid-loop interrupt trap clobbered X{}",
+            19 + i
+        );
+    }
+}

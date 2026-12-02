@@ -1,6 +1,9 @@
 //! Function lowering, frame setup, and startup code placement.
 
-use super::gc::{elided_gc_null_checks, outline_fixed_alloc_blocks};
+use super::gc::{
+    GcAllocBatchAction, MIN_NON_LOOP_FIXED_SITES, compute_gc_alloc_batches, elided_gc_null_checks,
+    outline_fixed_alloc_blocks,
+};
 use super::moves::{MoveLoc, emit_parallel_moves};
 use super::{
     CTX_REG, ColdCode, Fragment, FragmentOffset, LowerA64, SFP1, SGP1, SGP2, SGP3, StartupCode,
@@ -300,8 +303,85 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
             _ => None,
         })
         .collect();
+    let is_cold =
+        layout.is_store && ir.uses_gc && module.is_squid_cold(ir.func_index - module.imports.len());
+    let mut batches = Vec::new();
+    if layout.is_store
+        && ir.uses_gc
+        && !is_cold
+        && !alloc.optimize_for_size
+        && alloc.safepoints.len() >= MIN_NON_LOOP_FIXED_SITES
+    {
+        batches.resize_with(ir.blocks.len(), Vec::new);
+        for (i, &bid) in alloc.block_order.iter().enumerate() {
+            if let Some(b) = budget
+                && (i & 63) == 0
+            {
+                b.check_deadline()?;
+            }
+            batches[bid as usize] =
+                compute_gc_alloc_batches(&ir.blocks[bid as usize], bid, module, alloc);
+        }
+    }
+    let outline_blocks = outline_fixed_alloc_blocks(ir, alloc, layout, module, &batches);
+    let mut used_callee_gp = alloc.used_callee_gp.clone();
+    let mut saved_gp_base = alloc.saved_gp_base;
+    let mut saved_fp_lr_off = alloc.saved_fp_lr_off;
+    let mut frame_size = alloc.frame_size;
+    let mut hoisted_int_reg = None;
+    if let Some(cand) = pick_hoisted_interrupt_ptr_reg(ir, layout, alloc) {
+        let saved_fp_end = alloc.saved_fp_base + (alloc.used_callee_fp.len() as i32) * 16;
+        debug_assert_eq!(saved_fp_end & 15, 0);
+        let prev_gp_bytes = (used_callee_gp.len() as i32) * 8;
+        let prev_gp_end = (saved_fp_end + prev_gp_bytes + 15) & !15;
+        debug_assert_eq!(alloc.saved_gp_base, prev_gp_end - prev_gp_bytes);
+        debug_assert_eq!(
+            alloc.saved_fp_lr_off,
+            if alloc.has_calls { prev_gp_end } else { 0 }
+        );
+        debug_assert_eq!(
+            alloc.frame_size,
+            if alloc.has_calls {
+                prev_gp_end + 16
+            } else {
+                prev_gp_end
+            }
+        );
+
+        let mut next_gp = used_callee_gp.clone();
+        next_gp.push(cand);
+        next_gp.sort_unstable_by_key(|r| r.0);
+        let gp_bytes = (next_gp.len() as i32) * 8;
+        let next_gp_end = (saved_fp_end + gp_bytes + 15) & !15;
+        let next_gp_base = next_gp_end - gp_bytes;
+        let (next_fp_lr_off, next_frame_size) = if alloc.has_calls {
+            (next_gp_end, next_gp_end + 16)
+        } else {
+            (0, next_gp_end)
+        };
+        if next_frame_size <= crate::x64::module::MAX_FRAME_BYTES {
+            used_callee_gp = next_gp;
+            saved_gp_base = next_gp_base;
+            saved_fp_lr_off = next_fp_lr_off;
+            frame_size = next_frame_size;
+            hoisted_int_reg = Some(cand);
+        }
+    }
+    let mut pushed_callee_mask = 0u8;
+    for &r in &used_callee_gp {
+        debug_assert!((19..=23).contains(&r.0));
+        pushed_callee_mask |= 1u8 << (r.0 - 19);
+    }
     let mut l = LowerA64 {
-        outline_blocks: outline_fixed_alloc_blocks(ir, alloc, layout, module),
+        is_cold,
+        outline_blocks,
+        cur_gc_alloc_action: GcAllocBatchAction::Normal,
+        used_callee_gp,
+        saved_gp_base,
+        saved_fp_lr_off,
+        frame_size,
+        pushed_callee_mask,
+        hoisted_int_reg,
         ir,
         alloc,
         layout,
@@ -312,6 +392,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         trap_stubs: Vec::new(),
         stack_check_trap: None,
         trap_prop: None,
+        trap_interrupt: None,
         epilogue_ok: None,
         epilogue_trap: None,
         restore_ctx_stub: None,
@@ -332,7 +413,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
 
     // 1. Prologue: wrap-proof prospective stack overflow floor check (elided for zero-frame leaf
     //    functions that make no calls and never adjust SP) + allocate frame + save FP/LR + callee-saved regs.
-    if l.alloc.has_calls || l.alloc.frame_size > 0 {
+    if l.alloc.has_calls || l.frame_size > 0 {
         let stack_lbl = l.asm.label_in(Fragment::Cold);
         l.stack_check_trap = Some(stack_lbl);
         emit_load_off(
@@ -344,21 +425,20 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
             OFF_STACK_FLOOR,
             SGP3,
         );
-        if l.alloc.frame_size > 0 {
-            l.asm
-                .add_i32_checked(true, SGP1, SGP1, l.alloc.frame_size, SGP3);
+        if l.frame_size > 0 {
+            l.asm.add_i32_checked(true, SGP1, SGP1, l.frame_size, SGP3);
         }
         l.asm.mov_r(true, SGP2, Reg::SP);
         l.asm.cmp_r(true, SGP2, SGP1);
         l.asm.b_cond(Cond::Lo, stack_lbl);
     }
 
-    if l.alloc.frame_size > 0 {
+    if l.frame_size > 0 {
         l.asm
-            .add_i32_checked(true, Reg::SP, Reg::SP, -l.alloc.frame_size, SGP3);
+            .add_i32_checked(true, Reg::SP, Reg::SP, -l.frame_size, SGP3);
     }
     if l.alloc.has_calls {
-        let fp_lr_off = l.alloc.saved_fp_lr_off;
+        let fp_lr_off = l.saved_fp_lr_off;
         if (fp_lr_off & 7) == 0 && (-512..=504).contains(&fp_lr_off) {
             l.asm.stp_x(Reg::FP, Reg::LR, Reg::SP, fp_lr_off);
         } else {
@@ -385,8 +465,8 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
             .add_i32_checked(true, Reg::FP, Reg::SP, fp_lr_off, SGP3);
     }
     {
-        let mut gp_off = l.alloc.saved_gp_base;
-        let mut regs = l.alloc.used_callee_gp.iter().rev().copied();
+        let mut gp_off = l.saved_gp_base;
+        let mut regs = l.used_callee_gp.iter().rev().copied();
         while let Some(low) = regs.next() {
             if gp_off <= 504
                 && let Some(high) = regs.next()
@@ -438,6 +518,14 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
             CTX_REG,
             off + 8,
             SGP3,
+        );
+    }
+    if let Some(reg) = l.hoisted_int_reg {
+        l.asm.ldr_uimm(
+            true,
+            reg,
+            CTX_REG,
+            crate::x64::OFF_STORE_INTERRUPT_WORD as u32,
         );
     }
     if layout.store_context_restore == crate::x64::StoreContextRestore::Shared
@@ -504,7 +592,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
                 overflow.push((pv, ty, off));
                 continue;
             }
-            A64AbiSlot::Stack(off) => MoveLoc::Stack(l.alloc.frame_size + off),
+            A64AbiSlot::Stack(off) => MoveLoc::Stack(l.frame_size + off),
         };
         param_moves.push((MoveLoc::from(l.loc(pv)), src, ty));
     }
@@ -579,19 +667,27 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         let block_start = l.asm.pos();
         l.asm.bind(l.bb_labels[bid as usize]);
         if l.layout.is_store && l.ir.blocks[bid as usize].is_loop_header {
-            let resume = l.asm.new_label();
-            let trap = l.epilogue_trap_lbl();
-            l.asm.ldr_uimm(
-                true,
-                SGP1,
-                CTX_REG,
-                crate::x64::OFF_STORE_INTERRUPT_WORD as u32,
-            );
-            l.asm.ldr_uimm(false, SGP1, SGP1, 0);
-            l.asm.cbz(false, SGP1, resume);
-            l.asm.b(trap);
-            l.asm.bind(resume);
+            let trap_int = l.trap_interrupt_lbl();
+            if let Some(reg) = l.hoisted_int_reg {
+                l.asm.ldr_uimm(false, SGP1, reg, 0);
+            } else {
+                l.asm.ldr_uimm(
+                    true,
+                    SGP1,
+                    CTX_REG,
+                    crate::x64::OFF_STORE_INTERRUPT_WORD as u32,
+                );
+                l.asm.ldr_uimm(false, SGP1, SGP1, 0);
+            }
+            l.asm.cbnz(false, SGP1, trap_int);
         }
+        let gc_alloc_batch = if let Some(batch) = batches.get_mut(bid as usize) {
+            std::mem::take(batch)
+        } else if l.ir.uses_gc {
+            compute_gc_alloc_batches(&l.ir.blocks[bid as usize], bid, l.module, l.alloc)
+        } else {
+            Vec::new()
+        };
         l.cur_bb = bid;
         l.live_flags = None;
         let bb = &l.ir.blocks[bid as usize];
@@ -670,7 +766,12 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
                 }
                 _ => false,
             };
+            l.cur_gc_alloc_action = gc_alloc_batch
+                .get(ii)
+                .copied()
+                .unwrap_or(GcAllocBatchAction::Normal);
             l.emit_inst(inst.res, inst.op, bc_guard_covered)?;
+            l.cur_gc_alloc_action = GcAllocBatchAction::Normal;
             if matches!(inst.op, Op::Trap(_)) {
                 break;
             }
@@ -698,12 +799,19 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         l.asm.bind(ep);
         l.emit_epilogue_body();
     }
-    if l.epilogue_trap.is_some() || l.trap_prop.is_some() || !l.trap_stubs.is_empty() {
+    if l.epilogue_trap.is_some()
+        || l.trap_prop.is_some()
+        || l.trap_interrupt.is_some()
+        || !l.trap_stubs.is_empty()
+    {
         let ep_trap = l.epilogue_trap_lbl();
         for (code, lbl) in l.trap_stubs.iter().copied() {
             l.asm.bind(lbl);
             l.asm.mov_imm32(SGP1, u32::from(code));
             l.asm.b(ep_trap);
+        }
+        if let Some(lbl) = l.trap_interrupt {
+            l.asm.bind(lbl);
         }
         if let Some(lbl) = l.trap_prop {
             l.asm.bind(lbl);
@@ -730,4 +838,45 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         output.cold = cold;
     }
     Ok(asm)
+}
+
+/// Picks an unused callee-saved GP register from `X23..=X19` to hold
+/// `[CTX_REG + OFF_STORE_INTERRUPT_WORD]` across all loop headers in a
+/// `StoreCdylib` function, reducing each loop cancellation poll to a single
+/// `ldr w16, [x_int_ptr]; cbnz w16, trap_interrupt`.
+///
+/// Because `X19..=X23` are preserved across all Wasm calls, host trampolines,
+/// and runtime/GC helpers (and saved/restored in the function prologue/epilogue
+/// without being marked live in `SafepointPlan.live_callee_mask`), this remains
+/// sound even when the function contains calls and GC safepoints.
+fn pick_hoisted_interrupt_ptr_reg(
+    ir: &IrFunc,
+    layout: &CtxLayout,
+    alloc: &A64AllocResult,
+) -> Option<Reg> {
+    if !layout.is_store
+        || !alloc
+            .block_order
+            .iter()
+            .any(|&bid| ir.blocks[bid as usize].is_loop_header)
+    {
+        return None;
+    }
+    let mut used_mask = 0u32;
+    for &r in &alloc.used_callee_gp {
+        used_mask |= 1u32 << r.id();
+    }
+    if alloc.cached_host_ro.is_some() {
+        used_mask |= (1u32 << Reg::X22.id()) | (1u32 << Reg::X23.id());
+    }
+    for loc in &alloc.locs {
+        match *loc {
+            A64Loc::Gp(r) => used_mask |= 1u32 << r.id(),
+            A64Loc::RematAddr { base_reg, .. } => used_mask |= 1u32 << base_reg.id(),
+            _ => {}
+        }
+    }
+    [Reg::X23, Reg::X22, Reg::X21, Reg::X20, Reg::X19]
+        .into_iter()
+        .find(|&cand| (used_mask & (1u32 << cand.id())) == 0)
 }
