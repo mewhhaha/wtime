@@ -3268,11 +3268,17 @@ pub fn allocate_with_config_and_scratch(
             1
         } else {
             // Tier strictly by deepest non-trap loop depth so short outer-loop or straight-line
-            // temporaries can never evict inner-loop-carried accumulators or hoisted pointers,
-            // and dampen interval length by `isqrt(active_len) + 16` within each tier so multi-use
-            // loop variables are not evicted by single-use 2-instruction temporaries.
+            // temporaries can never evict inner-loop-carried accumulators or hoisted pointers.
+            // Within each tier, keep GP dampened by `isqrt(active_len) + 16` so reused GP values
+            // resist eviction by short temporaries, while scoring FP/XMM linearly by `active_len`
+            // so short-lived scalar/vector arithmetic chains stay in XMM registers instead of
+            // spilling partial sums across dependent operations.
             let depth_tier = u64::from(max_use_loop_depth[vi].min(7));
-            let dampened_len = active_len.isqrt().saturating_add(16);
+            let dampened_len = if ty.is_fp() {
+                active_len.max(1)
+            } else {
+                active_len.isqrt().saturating_add(16)
+            };
             let density = ((u64::from(val_weight[vi].max(1)) << 12) / dampened_len)
                 .clamp(2, (1u64 << 52) - 1);
             (depth_tier << 52) | density

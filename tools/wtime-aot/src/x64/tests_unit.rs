@@ -11908,6 +11908,83 @@ fn regalloc_loop_depth_tier_and_isqrt_protects_loop_accumulators() {
 }
 
 #[test]
+fn regalloc_fp_linear_density_avoids_spilling_short_fp_chains() {
+    use super::regalloc::{AllocConfig, Loc, allocate_with_config};
+    // 16 live F32 values spanning an affine transform chain (mirrors `scene.sq` `compose`),
+    // competing for 14 allocatable XMM registers. With linear FP density, short-lived
+    // mul/add temporaries stay in XMM registers instead of spilling every partial sum while
+    // long-lived single-use inputs wait in memory.
+    let mut body: Vec<u8> = Vec::new();
+    // Params: l0..l15 = 16 f32 values. Compute 3 dot-product sums using l0..l11 against l12..l15,
+    // then add all 16 original params at the end so every param stays live across the chain.
+    // sum0 = l0*l12 + l1*l13 + l2*l14 + l3*l15
+    // sum1 = l4*l12 + l5*l13 + l6*l14 + l7*l15
+    // sum2 = l8*l12 + l9*l13 + l10*l14 + l11*l15
+    for base in [0u8, 4, 8] {
+        body.extend_from_slice(&[
+            0x20, base, 0x20, 12, 0x94, // f32.mul
+            0x20, base + 1, 0x20, 13, 0x94, 0x92, // f32.add
+            0x20, base + 2, 0x20, 14, 0x94, 0x92,
+            0x20, base + 3, 0x20, 15, 0x94, 0x92,
+            0x21, 16 + (base / 4), // local.set sum_k
+        ]);
+    }
+    // Keep all 16 params live past the chains by folding them into the return value.
+    body.extend_from_slice(&[0x20, 16, 0x20, 17, 0x92, 0x20, 18, 0x92]);
+    for p in 0..16u8 {
+        body.extend_from_slice(&[0x20, p, 0x92]);
+    }
+
+    let mut ty_body = vec![1u8, 0x60, 16];
+    ty_body.extend(std::iter::repeat_n(0x7du8, 16));
+    ty_body.extend_from_slice(&[1, 0x7d]);
+    let mut code = vec![1u8];
+    code.extend_from_slice(&enc_body(&[(3, 0x7d)], &body));
+    let wasm = wasm_module(&[
+        section(1, &ty_body),
+        func_sec(&[0]),
+        export_sec(&[("compose", 0, 0)]),
+        section(10, &code),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let mut ir = lower_wasm_to_ir(val.decoded(), &module, 0).unwrap();
+    let effects =
+        super::opt::compute_module_effects(std::slice::from_ref(&ir), &module, None).unwrap();
+    super::opt::optimize_func_stage2(&mut ir, &module, &effects, None).unwrap();
+    verify_ir(&ir, &module).unwrap();
+
+    let cfg = AllocConfig {
+        allow_r12: true,
+        allow_r13: true,
+        allow_r14: true,
+        has_bmi2: true,
+        allow_xmm16_31: false,
+        is_store: false,
+        n_imports: 0,
+        coalesce_joins: false,
+        host_ro_mem_mask: 0,
+    };
+    let alloc = allocate_with_config(&ir, cfg, None).unwrap();
+    // Every short-lived F32 mul/add intermediate (defined inside the body, not a block param)
+    // should stay in an XMM register rather than spilling to the stack.
+    let body_fp_spills: usize = ir
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|inst| inst.res)
+        .filter(|&v| ir.val_tys[v.0 as usize].is_fp())
+        .filter(|&v| matches!(alloc.locs[v.0 as usize], Loc::Spill(_)))
+        .count();
+    assert_eq!(
+        body_fp_spills, 0,
+        "linear FP scoring must keep short F32 mul/add intermediates in XMM registers (got {body_fp_spills} spills)"
+    );
+}
+
+#[test]
 fn avx2_byte_mask32_fusion_disasm_vzeroupper_and_native_parity() {
     // Helper to encode a SIMD prefix opcode `0xfd <uleb>`
     let push_simd = |out: &mut Vec<u8>, op: u32| {
