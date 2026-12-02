@@ -1,0 +1,15 @@
+[package]
+name = "wtime-wasi"
+version = "0.1.21"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Standalone WASI Preview 1 (wasi_snapshot_preview1) host implementation for wtime-runtime"
+
+# Isolated from the zero-dependency core workspace, like tools/wtime-goose and tools/wtime-aot.
+[workspace]
+
+[dependencies]
+wtime-runtime = { path = "../../crates/wtime-runtime" }
+wtime-types = { path = "../../crates/wtime-types" }

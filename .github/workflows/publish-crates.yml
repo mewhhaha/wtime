@@ -1,0 +1,50 @@
+name: Publish Crates
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Validate packaging and run cargo publish --dry-run without uploading to crates.io'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+      - name: Verify production dependency budget
+        run: python3 -B tools/checks/dependency_budget.py
+      - name: Verify crates.io package tarballs and required metadata files
+        run: |
+          set -euo pipefail
+          cargo package --locked --workspace --exclude wtime-conformance
+          for crate in wtime-types wtime-decode wtime-validate wtime-runtime wtime-cli; do
+            listing="$(cargo package --locked --list -p "$crate")"
+            printf '%s\n' "$listing" | grep -qx 'LICENSE-MIT'
+            printf '%s\n' "$listing" | grep -qx 'LICENSE-APACHE'
+            printf '%s\n' "$listing" | grep -qx 'README.md'
+          done
+      - name: Dry-run crates.io workspace publish
+        run: cargo publish --locked --dry-run --workspace --exclude wtime-conformance
+      - name: Publish workspace crates in dependency order
+        if: ${{ !inputs.dry_run }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "error: CARGO_REGISTRY_TOKEN secret is not set; cannot publish with dry_run=false" >&2
+            exit 1
+          fi
+          for crate in wtime-types wtime-decode wtime-validate wtime-runtime wtime-cli; do
+            echo "Publishing ${crate}..."
+            cargo publish --locked -p "${crate}"
+          done
