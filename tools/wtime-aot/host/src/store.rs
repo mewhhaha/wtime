@@ -717,7 +717,7 @@ impl StoreInner {
 fn current_thread_stack_floor(max_wasm_stack: usize) -> u64 {
     let sp_approx = (&max_wasm_stack as *const usize) as usize;
     let max_span = max_wasm_stack.clamp(64 * 1024, 32 << 20);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         thread_local! {
             static OS_STACK_BOUNDS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
@@ -726,6 +726,14 @@ fn current_thread_stack_floor(max_wasm_stack: usize) -> u64 {
             if let Some(b) = cell.get() {
                 return Some(b);
             }
+            #[cfg(target_os = "macos")]
+            let queried = unsafe {
+                let thread = libc::pthread_self();
+                let hi = libc::pthread_get_stackaddr_np(thread) as usize;
+                let size = libc::pthread_get_stacksize_np(thread);
+                hi.checked_sub(size).map(|lo| (lo, hi))
+            };
+            #[cfg(target_os = "linux")]
             let queried = unsafe {
                 let mut attr: libc::pthread_attr_t = std::mem::zeroed();
                 if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) == 0 {

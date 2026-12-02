@@ -843,6 +843,10 @@ impl Engine {
             }
         }
         let mut h = Fnv(0xcbf2_9ce4_8422_2325);
+        // Existing artifacts use the Linux hash. Other hosts extend that key
+        // even for custom versions and ModuleVersionStrategy::None.
+        #[cfg(not(target_os = "linux"))]
+        std::env::consts::OS.as_bytes().hash(&mut h);
         std::env::consts::ARCH.as_bytes().hash(&mut h);
         wtime_aot::x64::store_rt::STORE_ABI_VERSION.hash(&mut h);
         let c = &self.inner.config;

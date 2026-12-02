@@ -2804,7 +2804,6 @@ fn aggregate_linear_memory_budget_tracks_guest_growth_and_last_owner() {
     assert_eq!(budget.used(), 0);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn restore_discards_initial_data_in_aliasable_private_pages() {
     let mut config = Config::new();
@@ -3016,7 +3015,7 @@ fn callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls() {
     );
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 #[test]
 fn compact_v3_large_frame_roots_survive_minor_and_major_gc() {
     use std::fmt::Write as _;
@@ -3115,7 +3114,7 @@ fn compact_v3_large_frame_roots_survive_minor_and_major_gc() {
     assert_eq!(store.gc_major_count(), major_before + 1);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 fn store_safepoint_table(module: &Module) -> &[u8] {
     use wtime_aot_host::abi::{StoreModuleDesc, WtStoreGetDescFn};
 

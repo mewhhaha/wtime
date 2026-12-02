@@ -1867,8 +1867,9 @@ where
     // Track any nursery pages touched by `instantiate_module`'s `init_instance_fn`, then reset Nursery.
     let nursery_base = store.gc.nursery_base();
     if store.state.gc_alloc_ptr > nursery_base {
-        let used_pages =
-            ((store.state.gc_alloc_ptr - store.gc.nursery_start() as u64) as usize + 4095) & !4095;
+        let used_pages = crate::gc::page_extent(
+            (store.state.gc_alloc_ptr - store.gc.nursery_start() as u64) as usize,
+        );
         store.gc.nursery_dirty = store
             .gc
             .nursery_dirty

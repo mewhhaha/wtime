@@ -11,6 +11,39 @@ use crate::error::{Error, Result};
 use crate::signal::InterruptHandle;
 use crate::types::MemoryType;
 
+pub(crate) fn host_page_size() -> usize {
+    static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        assert!(size > 0);
+        size as usize
+    })
+}
+
+/// Discard exclusive, page-aligned anonymous RW pages. A subsequent read must
+/// return zero even when the OS cannot satisfy a discard request.
+pub(crate) unsafe fn reset_private_pages(ptr: *mut libc::c_void, len: usize) {
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::madvise(ptr, len, libc::MADV_DONTNEED) } == 0 {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if unsafe {
+        libc::mmap(
+            ptr,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_FIXED | libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    } != libc::MAP_FAILED
+    {
+        return;
+    }
+    unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, len) };
+}
+
 pub const WASM_PAGE_BYTES: u64 = 65_536;
 /// Virtual address reservation for private Wasm32 memories (4 GiB + 32 MiB guard).
 const PRIVATE_RESERVE_BYTES: usize = (1usize << 32) + (32usize << 20);
@@ -134,6 +167,7 @@ pub(crate) struct PrivateMemoryData {
     pub(crate) committed_bytes: usize,
     /// Interrupt handle for unregistering on drop and updating committed range on grow.
     pub(crate) interrupt: InterruptHandle,
+    #[cfg(target_os = "linux")]
     aliasable: bool,
     account: MemoryAccount,
     view_generation: Option<Arc<AtomicBool>>,
@@ -238,6 +272,7 @@ impl PrivateMemoryData {
             reserve_bytes,
             committed_bytes: init_bytes as usize,
             interrupt,
+            #[cfg(target_os = "linux")]
             aliasable,
             view_generation: None,
         })
@@ -326,17 +361,20 @@ impl PrivateMemoryData {
         // DONTNEED drops private pages, but shared anonymous mappings retain
         // their backing contents. REMOVE punches holes in that Linux backing.
         #[cfg(target_os = "linux")]
-        let advice = if self.aliasable {
-            libc::MADV_REMOVE
-        } else {
-            libc::MADV_DONTNEED
-        };
-        #[cfg(not(target_os = "linux"))]
-        let advice = libc::MADV_DONTNEED;
-        // SAFETY: this Store owns the complete committed, writable mapping.
-        if unsafe { libc::madvise(self.desc.base.cast(), self.committed_bytes, advice) } != 0 {
-            self.data_mut().fill(0);
+        if self.aliasable {
+            if unsafe {
+                libc::madvise(
+                    self.desc.base.cast(),
+                    self.committed_bytes,
+                    libc::MADV_REMOVE,
+                )
+            } != 0
+            {
+                self.data_mut().fill(0);
+            }
+            return;
         }
+        unsafe { reset_private_pages(self.desc.base.cast(), self.committed_bytes) };
     }
 
     #[inline]
@@ -782,7 +820,9 @@ impl PrivateMemoryView {
 /// The source and destination reservations outlive the mapping.
 pub struct SharedMemoryView {
     _source_charge: MemoryAccount,
+    #[cfg(target_os = "linux")]
     destination: SharedMemory,
+    #[cfg(target_os = "linux")]
     offset: usize,
     length: usize,
     backup: usize,

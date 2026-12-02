@@ -53,6 +53,10 @@ pub(crate) const GC_ADDR_RANGE_BYTES: usize = CARD_TABLE_OFFSET; // 16 GiB (OLD_
 const ARENA_TOTAL_BYTES: usize = CARD_TABLE_OFFSET + OLD_SPACE_CARDS_BYTES * 2; // 16 GiB + 26 MiB
 const SPACE_START_PAD: usize = 64;
 
+pub(crate) fn page_extent(bytes: usize) -> usize {
+    bytes.next_multiple_of(crate::memory::host_page_size())
+}
+
 /// A 31-bit signed integer stored unboxed in Wasm GC `i31ref` slots (`(val << 1) | 1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct I31(u32);
@@ -346,9 +350,9 @@ impl GcHeap {
         }
 
         // Commit `OLD_A`, its 512-byte card table, and the Young Nursery.
-        let old_a_commit = (SPACE_START_PAD + init_cap + 4095) & !4095;
-        let old_a_card_commit = ((old_a_commit >> CARD_SHIFT) + 4095) & !4095;
-        let nursery_commit = (SPACE_START_PAD + nursery_init_cap + 4095) & !4095;
+        let old_a_commit = page_extent(SPACE_START_PAD + init_cap);
+        let old_a_card_commit = page_extent(old_a_commit >> CARD_SHIFT);
+        let nursery_commit = page_extent(SPACE_START_PAD + nursery_init_cap);
         let nursery_start = arena_base + NURSERY_OFFSET;
         let card_a_start = arena_base + CARD_TABLE_OFFSET;
 
@@ -511,7 +515,7 @@ impl GcHeap {
     /// Commits RW pages in Old Space `is_b` and its matching card table to cover `cap` bytes.
     pub(crate) fn ensure_old_committed(&mut self, is_b: bool, cap: usize) -> bool {
         let space_start = self.old_space_start(is_b);
-        let commit_needed = (SPACE_START_PAD + cap + 4095) & !4095;
+        let commit_needed = page_extent(SPACE_START_PAD + cap);
         let prev_commit = *self.old_commit_mut(is_b);
         if commit_needed > prev_commit {
             let delta_ptr = (space_start + prev_commit) as *mut libc::c_void;
@@ -524,7 +528,7 @@ impl GcHeap {
             *self.old_commit_mut(is_b) = commit_needed;
             self.interrupt.set_region(space_start, commit_needed);
         }
-        let card_needed = ((commit_needed >> CARD_SHIFT) + 4095) & !4095;
+        let card_needed = page_extent(commit_needed >> CARD_SHIFT);
         let prev_card = *self.old_card_commit_mut(is_b);
         if card_needed > prev_card {
             let card_start = self.card_table_start(is_b);
@@ -541,7 +545,7 @@ impl GcHeap {
     }
 
     /// Reclaims pages above `keep_commit` (or all pages if `keep_commit == 0`) from Old Space `is_b`
-    /// and its card table via `MADV_DONTNEED` + `PROT_NONE`.
+    /// and its card table by discarding and protecting their pages.
     pub(crate) fn shrink_old_space(&mut self, is_b: bool, keep_commit: usize) {
         let space_start = self.old_space_start(is_b);
         let cur_commit = *self.old_commit_mut(is_b);
@@ -552,7 +556,7 @@ impl GcHeap {
             let tail_ptr = (space_start + keep_commit) as *mut libc::c_void;
             let tail_len = cur_commit - keep_commit;
             unsafe {
-                let _ = libc::madvise(tail_ptr, tail_len, libc::MADV_DONTNEED);
+                crate::memory::reset_private_pages(tail_ptr, tail_len);
                 let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
             }
             *self.old_commit_mut(is_b) = keep_commit;
@@ -563,7 +567,7 @@ impl GcHeap {
         let keep_card = if keep_commit == 0 {
             0
         } else {
-            ((keep_commit >> CARD_SHIFT) + 4095) & !4095
+            page_extent(keep_commit >> CARD_SHIFT)
         };
         let cur_card = *self.old_card_commit_mut(is_b);
         let card_start = self.card_table_start(is_b);
@@ -571,7 +575,7 @@ impl GcHeap {
             let tail_ptr = (card_start + keep_card) as *mut libc::c_void;
             let tail_len = cur_card - keep_card;
             unsafe {
-                let _ = libc::madvise(tail_ptr, tail_len, libc::MADV_DONTNEED);
+                crate::memory::reset_private_pages(tail_ptr, tail_len);
                 let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
             }
             *self.old_card_commit_mut(is_b) = keep_card;
@@ -586,7 +590,7 @@ impl GcHeap {
     /// Commits RW pages in the Young Nursery to cover `cap` bytes.
     pub(crate) fn ensure_nursery_committed(&mut self, cap: usize) -> bool {
         let start = self.nursery_start();
-        let needed = (SPACE_START_PAD + cap + 4095) & !4095;
+        let needed = page_extent(SPACE_START_PAD + cap);
         if needed > self.nursery_commit {
             let delta_ptr = (start + self.nursery_commit) as *mut libc::c_void;
             let delta_len = needed - self.nursery_commit;
@@ -604,12 +608,12 @@ impl GcHeap {
     /// Shrinks the Young Nursery committed tail down to `cap` bytes (when Nursery is empty).
     pub(crate) fn shrink_nursery(&mut self, cap: usize) {
         let start = self.nursery_start();
-        let keep_commit = (SPACE_START_PAD + cap + 4095) & !4095;
+        let keep_commit = page_extent(SPACE_START_PAD + cap);
         if self.nursery_commit > keep_commit {
             let tail_ptr = (start + keep_commit) as *mut libc::c_void;
             let tail_len = self.nursery_commit - keep_commit;
             unsafe {
-                let _ = libc::madvise(tail_ptr, tail_len, libc::MADV_DONTNEED);
+                crate::memory::reset_private_pages(tail_ptr, tail_len);
                 let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
             }
             self.nursery_commit = keep_commit;
@@ -627,14 +631,12 @@ impl GcHeap {
         let active_is_b = self.old_active_is_b;
         let active_start = self.old_space_start(active_is_b);
         let active_commit = *self.old_commit_mut(active_is_b);
-        let used_aligned =
-            ((self.old_alloc_ptr as usize).saturating_sub(active_start) + 4095) & !4095;
+        let used_aligned = page_extent((self.old_alloc_ptr as usize).saturating_sub(active_start));
         if active_commit > used_aligned {
             unsafe {
-                let _ = libc::madvise(
+                crate::memory::reset_private_pages(
                     (active_start + used_aligned) as *mut libc::c_void,
                     active_commit - used_aligned,
-                    libc::MADV_DONTNEED,
                 );
             }
         }
@@ -644,10 +646,9 @@ impl GcHeap {
             if self.nursery_dirty > 0 {
                 let len = self.nursery_dirty.min(self.nursery_commit);
                 unsafe {
-                    let _ = libc::madvise(
+                    crate::memory::reset_private_pages(
                         self.nursery_start() as *mut libc::c_void,
                         len,
-                        libc::MADV_DONTNEED,
                     );
                 }
                 self.nursery_dirty = 0;
@@ -838,7 +839,7 @@ impl GcHeap {
 /// When `reclaim_old` is `true` (explicit host `Store::gc()`), ALWAYS runs a Major GC so that
 /// unreachable `ExternRef` payloads are swept, dead Old weak/ephemeron entries are retired,
 /// Old Space is compacted and flipped (`OLD_A <-> OLD_B`), and inactive Old + empty Nursery
-/// physical pages are immediately returned to Linux (`MADV_DONTNEED` + `PROT_NONE`).
+/// physical pages are immediately returned to the OS.
 ///
 /// When `reclaim_old` is `false` (automatic bump-alloc GC during active execution), runs a
 /// zero-syscall Minor GC whenever the Nursery can safely promote into already-committed active
@@ -1092,11 +1093,9 @@ impl<'a> Collector<'a> {
 
     /// Walks one contiguous Wasm call-stack segment from `start_ret_rsp` up to `stop_rsp`.
     ///
-    /// On x86-64, both `emit_store_gc_collect_stub` and `emit_store_host_trampoline` push the
-    /// 5 canonical callee-saved GP registers `[Rbx, Rbp, R12, R13, R14]` immediately below
-    /// `start_ret_rsp` (`start_ret_rsp - 8*(k+1)`), seeding `callee_saved_addrs`. As each
-    /// frame unwinds, any registers pushed in its prologue (`sp.pushed_callee_mask`, stored in
-    /// canonical order at `caller_ret_rsp - 8*(pos+1)`) update `callee_saved_addrs` for its caller.
+    /// Stubs save all five canonical registers below the return address. On AArch64,
+    /// the saved FP occupies the intervening word. Frame prologues save only the
+    /// registers in their pushed mask, packed in ascending register order.
     unsafe fn walk_stack_segment(
         &mut self,
         code_ranges: &[RegisteredCodeRange],
@@ -1108,13 +1107,11 @@ impl<'a> Collector<'a> {
             return;
         }
         #[cfg(target_arch = "x86_64")]
-        let mut callee_saved_addrs: [u64; 5] = [
-            cur_ret_rsp.wrapping_sub(8),
-            cur_ret_rsp.wrapping_sub(16),
-            cur_ret_rsp.wrapping_sub(24),
-            cur_ret_rsp.wrapping_sub(32),
-            cur_ret_rsp.wrapping_sub(40),
-        ];
+        const FIRST_SAVE: u64 = 8; // RBX, RBP, R12, R13, R14
+        #[cfg(target_arch = "aarch64")]
+        const FIRST_SAVE: u64 = 16; // X19..X23, below FP
+        let mut callee_saved_addrs = [0; 5];
+        update_callee_saved(&mut callee_saved_addrs, cur_ret_rsp, FIRST_SAVE, 0b11111);
         while cur_ret_rsp < stop_rsp {
             let ret_pc = unsafe { *(cur_ret_rsp as *const usize) };
             let Some(sp) = lookup_safepoint_cached(code_ranges, pc_cache, ret_pc) else {
@@ -1126,25 +1123,56 @@ impl<'a> Collector<'a> {
                 unsafe { self.trace_slot(addr) };
             }
             let caller_ret_rsp = frame_rsp + u64::from(sp.frame_caller_ret_off);
-            #[cfg(target_arch = "x86_64")]
-            {
-                let mut live = sp.live_callee_mask;
-                while live != 0 {
-                    let reg_idx = live.trailing_zeros() as usize;
-                    live &= live - 1;
-                    unsafe { self.trace_slot(callee_saved_addrs[reg_idx] as *mut u64) };
-                }
-                let mut pushed = sp.pushed_callee_mask;
-                let mut push_pos = 1u64;
-                while pushed != 0 {
-                    let reg_idx = pushed.trailing_zeros() as usize;
-                    pushed &= pushed - 1;
-                    callee_saved_addrs[reg_idx] = caller_ret_rsp.wrapping_sub(push_pos * 8);
-                    push_pos += 1;
-                }
+            let mut live = sp.live_callee_mask;
+            while live != 0 {
+                let reg_idx = live.trailing_zeros() as usize;
+                live &= live - 1;
+                unsafe { self.trace_slot(callee_saved_addrs[reg_idx] as *mut u64) };
             }
+            update_callee_saved(
+                &mut callee_saved_addrs,
+                caller_ret_rsp,
+                FIRST_SAVE,
+                sp.pushed_callee_mask,
+            );
             cur_ret_rsp = caller_ret_rsp;
         }
+    }
+}
+
+#[inline]
+fn update_callee_saved(addrs: &mut [u64; 5], ret_slot: u64, first_save: u64, mut pushed: u8) {
+    let mut slot = ret_slot.wrapping_sub(first_save);
+    while pushed != 0 {
+        addrs[pushed.trailing_zeros() as usize] = slot;
+        slot = slot.wrapping_sub(8);
+        pushed &= pushed - 1;
+    }
+}
+
+#[test]
+fn callee_saved_locations_follow_sparse_frame_chains() {
+    for (first_save, initial, middle, outer) in [
+        (
+            8,
+            [92, 84, 76, 68, 60],
+            [92, 192, 76, 68, 184],
+            [292, 192, 76, 284, 184],
+        ),
+        (
+            16,
+            [84, 76, 68, 60, 52],
+            [84, 184, 68, 60, 176],
+            [284, 184, 68, 276, 176],
+        ),
+    ] {
+        let mut addrs = [0; 5];
+        update_callee_saved(&mut addrs, 100, first_save, 0b11111);
+        assert_eq!(addrs, initial);
+        update_callee_saved(&mut addrs, 200, first_save, 0b10010);
+        assert_eq!(addrs, middle);
+        update_callee_saved(&mut addrs, 300, first_save, 0b01001);
+        assert_eq!(addrs, outer);
     }
 }
 
@@ -1565,7 +1593,7 @@ unsafe fn collect_minor_gc(store: &mut StoreInner, req_usize: usize, gc_call_ret
     let promoted_bytes = final_old_alloc.saturating_sub(old_alloc_before) as usize;
     let old_used_after = final_old_alloc.saturating_sub(old_base) as usize;
     let nursery_used_pages =
-        ((nursery_end.saturating_sub(store.gc.nursery_start() as u64) as usize + 4095) & !4095)
+        page_extent(nursery_end.saturating_sub(store.gc.nursery_start() as u64) as usize)
             .min(store.gc.nursery_commit);
     store.gc.nursery_dirty = store
         .gc
@@ -1880,7 +1908,7 @@ unsafe fn collect_major_gc(
 
     // ---- 6. Flip Old semi-spaces, reset Young Nursery, & return excess/reclaimed pages ----
     let old_commit = *store.gc.old_commit_mut(old_is_b);
-    let warm_commit = (SPACE_START_PAD + store.gc.init_cap.min(store.gc.heap_cap) + 4095) & !4095;
+    let warm_commit = page_extent(SPACE_START_PAD + store.gc.init_cap.min(store.gc.heap_cap));
     let keep_old_commit = if reclaim_old {
         0
     } else {
@@ -1893,8 +1921,7 @@ unsafe fn collect_major_gc(
     store.gc.old_cap = target_cap;
 
     let nursery_used_pages =
-        ((from_nursery_end.saturating_sub(store.gc.nursery_start() as u64) as usize + 4095)
-            & !4095)
+        page_extent(from_nursery_end.saturating_sub(store.gc.nursery_start() as u64) as usize)
             .min(store.gc.nursery_commit);
     store.gc.nursery_dirty = store
         .gc
@@ -1948,7 +1975,7 @@ unsafe fn collect_major_gc(
     {
         let shrunk_cap = ((old_goal + 4095) & !4095).min(cur_old_cap);
         if shrunk_cap < cur_old_cap {
-            let shrunk_commit = (SPACE_START_PAD + shrunk_cap + 4095) & !4095;
+            let shrunk_commit = page_extent(SPACE_START_PAD + shrunk_cap);
             store.gc.shrink_old_space(to_is_b, shrunk_commit);
             store.gc.old_cap = shrunk_cap;
         }
@@ -1972,11 +1999,7 @@ unsafe fn collect_major_gc(
     if reclaim_old && req_bytes == 0 && store.gc.nursery_dirty > 0 {
         let len = store.gc.nursery_dirty.min(store.gc.nursery_commit);
         unsafe {
-            let _ = libc::madvise(
-                store.gc.nursery_start() as *mut libc::c_void,
-                len,
-                libc::MADV_DONTNEED,
-            );
+            crate::memory::reset_private_pages(store.gc.nursery_start() as *mut libc::c_void, len);
         }
         store.gc.nursery_dirty = 0;
     }
@@ -2031,9 +2054,7 @@ impl Iterator for SafepointSlots<'_> {
 struct SafepointHit<'a> {
     frame_caller_ret_off: u32,
     slots: SafepointSlots<'a>,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     live_callee_mask: u8,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pushed_callee_mask: u8,
 }
 
@@ -3480,10 +3501,10 @@ impl ArrayRef {
                 let data_start = ptr + 8;
                 // Zero any bytes overlapping the current partial page OR this semi-space's
                 // warm-reuse dirty watermark; pages strictly beyond both are freshly committed /
-                // `MADV_DONTNEED`ed anonymous memory guaranteed OS-zeroed (avoiding faulting
+                // discarded anonymous memory guaranteed OS-zeroed (avoiding faulting
                 // multi-GiB zero arrays while remaining sound across warm semi-space reuse).
                 let active_dirty_addr = (inner.gc.nursery_start() + inner.gc.nursery_dirty) as u64;
-                let first_page_end = (data_start + 4095) & !4095;
+                let first_page_end = page_extent(data_start as usize) as u64;
                 let must_zero_end = first_page_end
                     .max(active_dirty_addr)
                     .min(data_start + data_bytes);

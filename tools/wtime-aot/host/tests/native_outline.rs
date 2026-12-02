@@ -1,6 +1,6 @@
 //! End-to-end x86-64 profile fixture. Its signed body offsets intentionally
 //! change if the instruction selector changes: stale profiles must be rejected.
-#![cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#![cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 use wtime_aot_host::{
     Config, Engine, Instance, Module, NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite,
     OptLevel, Store, StoreContextRestore, Trap,

@@ -21,18 +21,18 @@ use crate::abi::{StoreState, TRAP_INTERRUPT_CODE};
 #[derive(Clone, Copy)]
 pub(crate) struct SigJmpBuf {
     // Linux glibc `sigjmp_buf` is 200 bytes on x86_64 and 312 bytes on aarch64;
-    // reserve 320 bytes aligned to 16.
-    pub(crate) raw: [u64; 40],
+    // Darwin uses 152 and 196 bytes respectively (libplatform setjmp.h).
+    pub(crate) raw: [u64; 64],
 }
 
 impl Default for SigJmpBuf {
     fn default() -> Self {
-        Self { raw: [0; 40] }
+        Self { raw: [0; 64] }
     }
 }
 
 unsafe extern "C" {
-    #[link_name = "__sigsetjmp"]
+    #[cfg_attr(target_os = "linux", link_name = "__sigsetjmp")]
     pub(crate) fn sigsetjmp(env: *mut SigJmpBuf, savemask: libc::c_int) -> libc::c_int;
     pub(crate) fn siglongjmp(env: *mut SigJmpBuf, val: libc::c_int) -> !;
 }
@@ -391,8 +391,22 @@ unsafe fn ucontext_pc(ucontext: *const libc::c_void) -> usize {
     uc.uc_mcontext.pc as usize
 }
 
+#[cfg(target_os = "macos")]
+unsafe fn ucontext_pc(ucontext: *const libc::c_void) -> usize {
+    let uc = unsafe { &*ucontext.cast::<libc::ucontext_t>() };
+    let state = unsafe { &(*uc.uc_mcontext).__ss };
+    #[cfg(target_arch = "x86_64")]
+    {
+        state.__rip as usize
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        state.__pc as usize
+    }
+}
+
 #[cfg(all(
-    target_os = "linux",
+    any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 unsafe extern "C" fn trap_signal_handler(
@@ -408,8 +422,8 @@ unsafe extern "C" fn trap_signal_handler(
     };
     let in_wasm = is_in_wasm_code(pc);
 
-    // 1. Check if this SIGSEGV hit an `InterruptHandle`-protected region.
-    if sig == libc::SIGSEGV && fault_addr != 0 {
+    // 1. Check if this protection fault hit an `InterruptHandle`-protected region.
+    if matches!(sig, libc::SIGSEGV | libc::SIGBUS) && fault_addr != 0 {
         for slot in &INTERRUPT_SLOTS {
             if !slot.armed.load(Ordering::Acquire) {
                 continue;
