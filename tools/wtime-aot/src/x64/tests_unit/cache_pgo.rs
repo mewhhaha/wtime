@@ -1,0 +1,1383 @@
+use super::*;
+
+#[test]
+fn stage3_undo_log_if_nesting_and_inc_cache_parity() {
+    // 1. Deeply nested `if`s (40 levels) with 500 locals mutating only 1 local per level:
+    //    old full-locals snapshot cloning would exceed caps or blow up; undo-log handles it cleanly.
+    let mut deep_body = Vec::new();
+    for depth in 0..40u32 {
+        deep_body.extend_from_slice(&[0x20, 0, 0x41]);
+        leb_i32(&mut deep_body, depth as i32);
+        deep_body.extend_from_slice(&[0x4a, 0x04, 0x40]); // if (arg > depth)
+        deep_body.extend_from_slice(&[0x20, 1, 0x41, 1, 0x6a, 0x21, 1]); // local 1 += 1
+    }
+    deep_body.extend(std::iter::repeat_n(0x0b, 40)); // end
+    deep_body.extend_from_slice(&[0x20, 1]);
+    let deep_wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        export_sec(&[("deep_if", 0, 0)]),
+        code_sec(&[enc_body(&[(500, 0x7f)], &deep_body)]),
+    ]);
+    let deep_so = compile_wasm_to_x64_so(&deep_wasm, &X64CompileOptions::default()).unwrap();
+    assert!(!deep_so.is_empty());
+
+    // 2. Per-function incremental cache bit-for-bit parity across leaf edit, inlineable callee edit,
+    //    effect cascade, trap/elision cascade, single-caller flip, and corrupted cache recovery.
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-inc-parity");
+    let build_variant = |leaf_body: &[u8], caller_body: &[u8], helper_body: &[u8]| -> Vec<u8> {
+        wasm_module(&[
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            func_sec(&[0, 0, 0, 0]),
+            section(5, &[1, 0x01, 1, 2]),
+            section(6, &[1, 0x7f, 1, 0x41, 10, 0x0b]), // mut i32 global 0
+            export_sec(&[("entry", 0, 2), ("other", 0, 3)]),
+            code_sec(&[
+                enc_body(&[], leaf_body),                 // f0: internal leaf
+                enc_body(&[], helper_body),               // f1: internal helper
+                enc_body(&[], caller_body),               // f2: exported entry calling f0 & f1
+                enc_body(&[], &[0x20, 0, 0x41, 9, 0x6a]), // f3: untouched leaf
+            ]),
+        ])
+    };
+    let make_large_leaf = |k: i32, write_g: bool, add_trap: bool| -> Vec<u8> {
+        let mut b = vec![0x20, 0];
+        if write_g {
+            b.extend_from_slice(&[0x20, 0, 0x24, 0]);
+        }
+        if add_trap {
+            b.extend_from_slice(&[0x41, 100, 0x20, 0, 0x6e, 0x6a]); // div_u(100, x) -> traps!
+        }
+        for i in 1..=120i32 {
+            b.push(0x41);
+            leb_i32(&mut b, i + k);
+            b.push(if i % 2 == 0 { 0x6a } else { 0x73 });
+        }
+        b
+    };
+    let helper_v1 = vec![0x20, 0, 0x41, 3, 0x6c, 0x41, 1, 0x6a];
+    let helper_v2 = vec![0x20, 0, 0x41, 5, 0x6c, 0x41, 2, 0x6a];
+    let caller_1x = vec![
+        0x23, 0, 0x20, 0, 0x10, 0, 0x20, 0, 0x10, 1, 0x6a, 0x6a, 0x23, 0, 0x6a,
+    ];
+    let caller_2x = vec![
+        0x23, 0, 0x20, 0, 0x10, 0, 0x20, 0, 0x10, 1, 0x6a, 0x20, 0, 0x10, 1, 0x6a, 0x6a, 0x23, 0,
+        0x6a,
+    ];
+
+    let variants = [
+        (
+            "v0_base",
+            build_variant(&make_large_leaf(0, false, false), &caller_1x, &helper_v1),
+        ),
+        (
+            "v1_leaf_edit",
+            build_variant(&make_large_leaf(1, false, false), &caller_1x, &helper_v1),
+        ),
+        (
+            "v2_inline_callee_edit",
+            build_variant(&make_large_leaf(1, false, false), &caller_1x, &helper_v2),
+        ),
+        (
+            "v3_effect_cascade",
+            build_variant(&make_large_leaf(1, true, false), &caller_1x, &helper_v2),
+        ),
+        (
+            "v4_trap_elide_cascade",
+            build_variant(&make_large_leaf(1, true, true), &caller_1x, &helper_v2),
+        ),
+        (
+            "v5_single_caller_flip",
+            build_variant(&make_large_leaf(1, true, true), &caller_2x, &helper_v2),
+        ),
+    ];
+    let salt = [0x42u8; 32];
+    let inc_opts = X64CompileOptions {
+        isa: TargetIsa {
+            has_abm_bmi1: true,
+            has_bmi2: true,
+            has_avx2: true,
+            has_avx512: false,
+        },
+        jobs: 2,
+        opt: true,
+        verify: true,
+        inc_cache_dir: Some(root.0.clone()),
+        cache_key_salt: Some(salt),
+        ..Default::default()
+    };
+    let cold_opts = X64CompileOptions {
+        inc_cache_dir: None,
+        ..inc_opts.clone()
+    };
+
+    for (tag, wasm) in &variants {
+        let so_inc = compile_wasm_to_x64_so(wasm, &inc_opts).unwrap();
+        let so_cold = compile_wasm_to_x64_so(wasm, &cold_opts).unwrap();
+        assert_eq!(
+            so_inc, so_cold,
+            "incremental cache output diverged from cold build on {tag}"
+        );
+    }
+
+    // Corrupt the on-disk incremental cache file and verify silent fallback produces identical bytes.
+    let inc_dir = root.0.join("x64-inc");
+    let mut corrupted = 0usize;
+    for entry in std::fs::read_dir(&inc_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.extension().is_some_and(|e| e == "bin") {
+            let mut raw = std::fs::read(&p).unwrap();
+            let mid = raw.len() / 2;
+            raw[mid] ^= 0xff;
+            std::fs::write(&p, &raw).unwrap();
+            corrupted += 1;
+        }
+    }
+    assert!(corrupted >= 1, "expected at least one x64-inc cache file");
+    let so_recovered = compile_wasm_to_x64_so(&variants[5].1, &inc_opts).unwrap();
+    let so_cold = compile_wasm_to_x64_so(&variants[5].1, &cold_opts).unwrap();
+    assert_eq!(
+        so_recovered, so_cold,
+        "corrupted incremental cache must recover cleanly to exact cold bytes"
+    );
+}
+
+#[test]
+fn stage3_council_round1_regressions() {
+    use crate::x64::asm::Asm;
+    use crate::x64::build_shared_rodata;
+    use crate::x64::ir::{IntBinOp, LoadKind, Op};
+    use crate::x64::lower::lower_ir_to_x64;
+    use crate::x64::opt;
+
+    // 1. Self-loop (`L: jmp L`) and empty mutual jump cycle (`L1: jmp L2; L2: jmp L1`) must
+    //    NEVER be erased by 0-byte fallthrough `jmp` elimination.
+    {
+        let mut a = Asm::new();
+        let l = a.new_label();
+        a.bind(l);
+        a.jmp(l);
+        a.finish_labels().unwrap();
+        assert_eq!(a.code, vec![0xeb, 0xfe], "self-loop jmp must remain eb fe");
+
+        let mut b = Asm::new();
+        let l1 = b.new_label();
+        let l2 = b.new_label();
+        b.bind(l1);
+        b.jmp(l2);
+        b.bind(l2);
+        b.jmp(l1);
+        b.finish_labels().unwrap();
+        assert_eq!(
+            b.code,
+            vec![0xeb, 0xfe],
+            "empty mutual jump cycle must collapse to eb fe, not empty fallthrough"
+        );
+
+        // End-to-end Wasm `(if (local.get 0) (then (loop $l (br $l)))) (i32.const 42)`:
+        let spin_body = vec![
+            0x20, 0, 0x04, 0x40, 0x03, 0x40, 0x0c, 0, 0x0b, 0x0b, 0x41, 42,
+        ];
+        let spin_wasm = wasm_module(&[
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            func_sec(&[0]),
+            export_sec(&[("spin", 0, 0)]),
+            code_sec(&[enc_body(&[], &spin_body)]),
+        ]);
+        let val =
+            wtime_validate::validate(&spin_wasm, &x64_validate_features(), &x64_validate_limits())
+                .unwrap();
+        let dec = val.decoded();
+        let module = admit_x64_module(dec).unwrap();
+        let layout = CtxLayout::compute(&module, Vec::new()).unwrap();
+        let budget = CompileBudget::new(None);
+        let shared = build_shared_rodata(dec, &module, &layout, None, &budget).unwrap();
+        let mut ir = lower_wasm_to_ir(dec, &module, 0).unwrap();
+        let effects =
+            opt::compute_module_effects(std::slice::from_ref(&ir), &module, None).unwrap();
+        opt::optimize_func_stage2(&mut ir, &module, &effects, None).unwrap();
+        verify_ir(&ir, &module).unwrap();
+        let alloc = allocate(&ir).unwrap();
+        verify_alloc(&ir, &alloc).unwrap();
+        let asm = lower_ir_to_x64(
+            &ir,
+            &alloc,
+            &module,
+            &layout,
+            &shared.consts,
+            TargetIsa::default(),
+        )
+        .unwrap();
+        assert!(
+            asm.code.windows(2).any(|w| w == [0xeb, 0xfe]),
+            "emitted spin loop must preserve eb fe self-jump: {:02x?}",
+            asm.code
+        );
+    }
+
+    // 2. `i64.store32 -> i32.load` must NOT forward `Ty::I64` as `Ty::I32`, and
+    //    guarded-preheader LICM must preserve SSA dominance when `exit_bb` uses `hdr.params`
+    //    and never panic on nested loops.
+    {
+        // f0(addr: i32, v64: i64) -> i32: i64.store32 [addr], v64; i32.load [addr]
+        let f0 = vec![0x20, 0, 0x20, 1, 0x3e, 2, 0, 0x20, 0, 0x28, 2, 0];
+        // f1(d: i32) -> i32: x = d*7+3; i = 0x1234; while i <u d { x += 1000u / d; i += 1 }; return i*1000 + x
+        let mut f1 = vec![0x20, 0, 0x41, 7, 0x6c, 0x41, 3, 0x6a, 0x21, 2];
+        f1.push(0x41);
+        leb_i32(&mut f1, 0x1234);
+        f1.extend_from_slice(&[0x21, 1, 0x02, 0x40, 0x03, 0x40]);
+        f1.extend_from_slice(&[0x20, 1, 0x20, 0, 0x4f, 0x0d, 1]); // br_if(i >=u d) exit
+        f1.extend_from_slice(&[0x20, 2, 0x41]);
+        leb_i32(&mut f1, 1000);
+        f1.extend_from_slice(&[0x20, 0, 0x6e, 0x6a, 0x21, 2]);
+        f1.extend_from_slice(&[0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b]);
+        f1.extend_from_slice(&[0x20, 1, 0x41]);
+        leb_i32(&mut f1, 1000);
+        f1.extend_from_slice(&[0x6c, 0x20, 2, 0x6a]);
+        // f2(d1: i32, d2: i32) -> i32: nested unsigned-guarded loops where inner hoists `v1 = 10000u /u d1`
+        // and outer computes `v1 /u d2` inside the inner loop (triggers stale `dom` if unchecked!).
+        let mut f2 = Vec::new();
+        // local 2 = i2, local 3 = i1, local 4 = acc
+        f2.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // outer block/loop
+        f2.extend_from_slice(&[0x20, 2, 0x20, 1, 0x4f, 0x0d, 1]); // if i2 >=u d2 break outer
+        f2.extend_from_slice(&[0x41, 0, 0x21, 3]); // i1 = 0
+        f2.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // inner block/loop
+        f2.extend_from_slice(&[0x20, 3, 0x20, 0, 0x4f, 0x0d, 1]); // if i1 >=u d1 break inner
+        f2.extend_from_slice(&[0x20, 4, 0x41]);
+        leb_i32(&mut f2, 10000);
+        f2.extend_from_slice(&[0x20, 0, 0x6e, 0x20, 1, 0x6e, 0x6a, 0x21, 4]); // acc += (10000u / d1) / d2
+        f2.extend_from_slice(&[0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b]); // end inner
+        f2.extend_from_slice(&[0x20, 2, 0x41, 1, 0x6a, 0x21, 2, 0x0c, 0, 0x0b, 0x0b]); // end outer
+        f2.extend_from_slice(&[0x20, 4]);
+
+        let wasm = wasm_module(&[
+            type_sec(&[
+                (&[0x7f, 0x7e], &[0x7f]),
+                (&[0x7f], &[0x7f]),
+                (&[0x7f, 0x7f], &[0x7f]),
+            ]),
+            func_sec(&[0, 1, 2]),
+            section(5, &[1, 0x01, 1, 2]),
+            code_sec(&[
+                enc_body(&[], &f0),
+                enc_body(&[(2, 0x7f)], &f1),
+                enc_body(&[(3, 0x7f)], &f2),
+            ]),
+        ]);
+        let val = wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits())
+            .unwrap();
+        let dec = val.decoded();
+        let module = admit_x64_module(dec).unwrap();
+        let mut irs: Vec<IrFunc> = (0..dec.code.len())
+            .map(|bi| lower_wasm_to_ir(dec, &module, bi).unwrap())
+            .collect();
+        let effects = opt::compute_module_effects(&irs, &module, None).unwrap();
+        for ir in &mut irs {
+            opt::optimize_func_stage2(ir, &module, &effects, None).unwrap();
+            verify_ir(ir, &module).unwrap();
+        }
+        assert!(
+            irs[0]
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| matches!(
+                    i.op,
+                    Op::Load {
+                        kind: LoadKind::I32,
+                        ..
+                    }
+                ))),
+            "i64.store32 must NOT forward I64 Val to i32.load"
+        );
+        assert!(
+            irs[1].blocks.iter().any(|b| !b.is_loop_header
+                && b.preds == 1
+                && b.insts.iter().any(|i| {
+                    matches!(i.op, Op::I32Bin(IntBinOp::DivU | IntBinOp::DivUNz, _, _))
+                })),
+            "guarded LICM must still hoist DivU when exit_bb promotes escaping hdr.params"
+        );
+    }
+
+    // 3. Incremental cache parity on SCC cycle break + two-table `call_indirect` reorder +
+    //    hardened handling of symlinked cache directories/files and crafted out-of-range indices.
+    {
+        let root = crate::build::create_fresh_test_root("wtime-aot-x64-inc-r1-reg");
+        let opts_inc = X64CompileOptions {
+            isa: TargetIsa {
+                has_abm_bmi1: true,
+                has_bmi2: true,
+                has_avx2: true,
+                has_avx512: false,
+            },
+            jobs: 2,
+            opt: true,
+            verify: true,
+            inc_cache_dir: Some(root.0.clone()),
+            cache_key_salt: Some([0x77u8; 32]),
+            ..Default::default()
+        };
+        let opts_cold = X64CompileOptions {
+            inc_cache_dir: None,
+            ..opts_inc.clone()
+        };
+
+        // 3a. SCC cycle break: f0 (small) calls f1; f1 calls f0 in v1 (cycle!) and does not in v2 (breaks cycle!);
+        //     f2 (exported caller) calls f0. Build v1 then v2 incrementally and assert exact cold parity.
+        let build_cycle = |f1_calls_f0: bool| -> Vec<u8> {
+            let f0 = vec![0x20, 0, 0x41, 1, 0x6a, 0x10, 1]; // f1(x + 1)
+            let f1 = if f1_calls_f0 {
+                // if x > 0 { f0(x - 1) } else { 7 }
+                vec![
+                    0x20, 0, 0x41, 0, 0x4a, 0x04, 0x7f, 0x20, 0, 0x41, 1, 0x6b, 0x10, 0, 0x05,
+                    0x41, 7, 0x0b,
+                ]
+            } else {
+                // x * 3 + 7 (no call to f0 -> breaks cycle!)
+                vec![0x20, 0, 0x41, 3, 0x6c, 0x41, 7, 0x6a]
+            };
+            let f2 = vec![0x20, 0, 0x10, 0, 0x41, 5, 0x6a]; // f0(x) + 5
+            let f3 = vec![0x20, 0, 0x41, 9, 0x73]; // untouched padding fn
+            wasm_module(&[
+                type_sec(&[(&[0x7f], &[0x7f])]),
+                func_sec(&[0, 0, 0, 0]),
+                export_sec(&[("entry", 0, 2), ("other", 0, 3)]),
+                code_sec(&[
+                    enc_body(&[], &f0),
+                    enc_body(&[], &f1),
+                    enc_body(&[], &f2),
+                    enc_body(&[], &f3),
+                ]),
+            ])
+        };
+        let w_cyc = build_cycle(true);
+        let w_brk = build_cycle(false);
+        assert_eq!(
+            compile_wasm_to_x64_so(&w_cyc, &opts_inc).unwrap(),
+            compile_wasm_to_x64_so(&w_cyc, &opts_cold).unwrap(),
+            "cycle v1 inc vs cold"
+        );
+        assert_eq!(
+            compile_wasm_to_x64_so(&w_brk, &opts_inc).unwrap(),
+            compile_wasm_to_x64_so(&w_brk, &opts_cold).unwrap(),
+            "cycle-break v2 inc must match cold bit-for-bit"
+        );
+
+        // 3b. Two funcref tables with identical slots where encounter order of `(tbl, type)` swaps.
+        let build_two_tables = |swap_order: bool| -> Vec<u8> {
+            let (t_first, t_second) = if swap_order { (1u8, 0u8) } else { (0u8, 1u8) };
+            let f0 = vec![0x20, 0, 0x41, 1, 0x6a];
+            let f1 = vec![0x20, 0, 0x20, 0, 0x11, 0, t_first]; // call_indirect type 0 table t_first
+            let f2 = vec![0x20, 0, 0x20, 0, 0x11, 0, t_second]; // call_indirect type 0 table t_second
+            wasm_module(&[
+                type_sec(&[(&[0x7f], &[0x7f])]),
+                func_sec(&[0, 0, 0]),
+                // Table section: 2 funcref tables of min=1, max=1
+                section(4, &[2, 0x70, 0x01, 1, 1, 0x70, 0x01, 1, 1]),
+                export_sec(&[("a", 0, 1), ("b", 0, 2)]),
+                // Elem section: table 0 slot 0 = f0; table 1 slot 0 = f0
+                section(
+                    9,
+                    &[
+                        2, // 2 elem segments
+                        0x00, 0x41, 0, 0x0b, 1, 0, // active tbl 0 offset 0 -> [f0]
+                        0x02, 1, 0x41, 0, 0x0b, 0x00, 1, 0, // active tbl 1 offset 0 -> [f0]
+                    ],
+                ),
+                code_sec(&[enc_body(&[], &f0), enc_body(&[], &f1), enc_body(&[], &f2)]),
+            ])
+        };
+        let w_t1 = build_two_tables(false);
+        let w_t2 = build_two_tables(true);
+        assert_eq!(
+            compile_wasm_to_x64_so(&w_t1, &opts_inc).unwrap(),
+            compile_wasm_to_x64_so(&w_t1, &opts_cold).unwrap()
+        );
+        assert_eq!(
+            compile_wasm_to_x64_so(&w_t2, &opts_inc).unwrap(),
+            compile_wasm_to_x64_so(&w_t2, &opts_cold).unwrap(),
+            "swapped two-table ci_index must not collide in abi_hash"
+        );
+
+        // 3c. Crafted cache file with valid Merkle trailer + out-of-range `eff_callees` and huge
+        //     `n_relocs` must be rejected cleanly by `load_inc_cache` without panic or OOM.
+        let crafted_root = crate::build::create_fresh_test_root("wtime-aot-x64-inc-crafted");
+        let opts_crafted = X64CompileOptions {
+            inc_cache_dir: Some(crafted_root.0.clone()),
+            ..opts_inc.clone()
+        };
+        let expected_so = compile_wasm_to_x64_so(&w_brk, &opts_crafted).unwrap();
+        let inc_dir = crafted_root.0.join("x64-inc");
+        let bin_path = std::fs::read_dir(&inc_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "bin"))
+            .expect("inc cache file");
+        let orig = std::fs::read(&bin_path).unwrap();
+        let sign_payload = |p: &[u8]| -> Vec<u8> {
+            let mut v = p.to_vec();
+            let mut root_h = crate::sha256::Sha256::new();
+            root_h.update(b"WTX64INC-ROOT-1");
+            root_h.update(&(p.len() as u64).to_le_bytes());
+            root_h.update(&crate::sha256::digest(p));
+            v.extend_from_slice(&root_h.finish());
+            v
+        };
+        // Truncated payload with valid Merkle signature must fall back cleanly.
+        std::fs::write(&bin_path, sign_payload(&orig[..orig.len() - 40])).unwrap();
+        assert_eq!(
+            compile_wasm_to_x64_so(&w_brk, &opts_crafted).unwrap(),
+            expected_so,
+            "truncated signed cache file must fall back cleanly"
+        );
+
+        // Crafted signed cache file with out-of-range `inlined_callees` index (9999) and bogus huge
+        // `n_relocs` must return `None` from `load_inc_cache` without panicking or OOMing.
+        {
+            let mut entries = Vec::new();
+            let mut offsets = vec![0u32];
+            for fi in 0..4 {
+                entries.extend_from_slice(&[0u8; 32]); // raw_body_hash
+                entries.push(0); // flags
+                entries.extend_from_slice(&0u32.to_le_bytes()); // n_pre = 0
+                if fi == 0 {
+                    entries.extend_from_slice(&1u32.to_le_bytes()); // n_inlined = 1
+                    entries.extend_from_slice(&9999u32.to_le_bytes()); // OOB callee!
+                } else {
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // n_inlined = 0
+                }
+                entries.extend_from_slice(&[0u8; 160]); // padding >= min_fn_wire
+                offsets.push(entries.len() as u32);
+            }
+            let mut crafted = orig[..53].to_vec();
+            for off in offsets {
+                crafted.extend_from_slice(&off.to_le_bytes());
+            }
+            crafted.extend_from_slice(&entries);
+            let abi: [u8; 32] = crafted[12..44].try_into().unwrap();
+            let zero_hashes = [[0u8; 32]; 4];
+            std::fs::write(&bin_path, sign_payload(&crafted)).unwrap();
+            assert!(
+                crate::x64::inc_cache::load_inc_cache(
+                    &crafted_root.0,
+                    &abi,
+                    0,
+                    4,
+                    0,
+                    4096,
+                    &zero_hashes
+                )
+                .is_none(),
+                "OOB inlined_callees in signed cache file must be rejected"
+            );
+            // Also verify `save_inc_cache` + `compile_wasm_to_x64_so` recovers cleanly.
+            assert_eq!(
+                compile_wasm_to_x64_so(&w_brk, &opts_crafted).unwrap(),
+                expected_so
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            // Replace cache file with a symlink to a decoy file and confirm loader ignores it safely.
+            let decoy = crafted_root.0.join("decoy.bin");
+            std::fs::write(&decoy, &orig).unwrap();
+            std::fs::remove_file(&bin_path).unwrap();
+            std::os::unix::fs::symlink(&decoy, &bin_path).unwrap();
+            assert_eq!(
+                compile_wasm_to_x64_so(&w_brk, &opts_crafted).unwrap(),
+                expected_so,
+                "symlinked inc cache file must be rejected safely"
+            );
+        }
+
+        // 3d. Crafted cache file with `RelocTarget::LocalRodata(0)` when `ro_len == 0` must be
+        //     rejected by `load_inc_cache` rather than causing a link-time failure.
+        {
+            let mut entries = Vec::new();
+            let mut offsets = vec![0u32];
+            for _ in 0..4 {
+                entries.extend_from_slice(&[0u8; 32]); // raw_body_hash
+                entries.push(0); // flags
+                entries.extend_from_slice(&0u32.to_le_bytes()); // n_pre
+                entries.extend_from_slice(&0u32.to_le_bytes()); // n_inlined
+                entries.extend_from_slice(&0u32.to_le_bytes()); // inline_added_insts
+                entries.extend_from_slice(&0u32.to_le_bytes()); // n_eff
+                entries.extend_from_slice(&0u32.to_le_bytes()); // n_elide
+                entries.extend_from_slice(&0u64.to_le_bytes()); // written_tables
+                entries.extend_from_slice(&0i32.to_le_bytes()); // max_helper_bytes
+                entries.extend_from_slice(&0i32.to_le_bytes()); // own_stack_bytes
+                entries.extend_from_slice(&0i32.to_le_bytes()); // elided_callee_stack_bytes
+                entries.extend_from_slice(&[0u8; 32]); // callee_effects_hash
+                entries.extend_from_slice(&[0u8; 32]); // callee_trap_hash
+                entries.extend_from_slice(&8u32.to_le_bytes()); // pre_relax_code_len = 8
+                entries.extend_from_slice(&8u32.to_le_bytes()); // code_len = 8
+                entries.extend_from_slice(&[0x90u8; 8]); // code
+                entries.extend_from_slice(&1u32.to_le_bytes()); // n_relocs = 1
+                entries.extend_from_slice(&0u32.to_le_bytes()); // patch_off = 0
+                entries.extend_from_slice(&4u32.to_le_bytes()); // next_ip_off = 4
+                entries.push(3u8); // RelocTarget::LocalRodata
+                entries.extend_from_slice(&0u32.to_le_bytes()); // off = 0
+                entries.extend_from_slice(&0u32.to_le_bytes()); // ro_len = 0 (invalid with LocalRodata(0)!)
+                entries.extend_from_slice(&0u32.to_le_bytes()); // n_jt = 0
+                offsets.push(entries.len() as u32);
+            }
+            let mut crafted = orig[..53].to_vec();
+            for off in offsets {
+                crafted.extend_from_slice(&off.to_le_bytes());
+            }
+            crafted.extend_from_slice(&entries);
+            let abi: [u8; 32] = crafted[12..44].try_into().unwrap();
+            let zero_hashes = [[0u8; 32]; 4];
+            let _ = std::fs::remove_file(&bin_path);
+            std::fs::write(&bin_path, sign_payload(&crafted)).unwrap();
+            assert!(
+                crate::x64::inc_cache::load_inc_cache(
+                    &crafted_root.0,
+                    &abi,
+                    0,
+                    4,
+                    0,
+                    4096,
+                    &zero_hashes
+                )
+                .is_none(),
+                "LocalRodata(0) with ro_len == 0 must be rejected"
+            );
+        }
+
+        // 3e. Transitive post-compaction `was_inlinable` flip (`Outer -> Main -> Mid -> Leaf`):
+        //     In v1, `Mid` is not inlinable and `Outer` inlines `Main` (leaving `call Mid`).
+        //     In v2, `Mid` calls `Leaf` (which traps `unreachable`) before >16 dead `if` blocks,
+        //     so `Mid` has >16 raw blocks (`is_inlinable_ir(raw) == false`) yet compacts to <=16
+        //     blocks after inlining `Leaf` (`track.was_inlinable[Mid] == true`).
+        //     Transitive promotion MUST dirty BOTH `Main` and `Outer` for exact cold parity!
+        let build_transitive_flip = |mid_v2: bool| -> Vec<u8> {
+            let leaf = vec![0x00]; // unreachable
+            let mid = if !mid_v2 {
+                // > 64 insts -> not inlinable in v1
+                let mut m = vec![0x20, 0];
+                for i in 1..=80i32 {
+                    m.push(0x41);
+                    leb_i32(&mut m, i);
+                    m.push(0x6a);
+                }
+                m
+            } else {
+                // Calls `Leaf` (f0), followed by 9 `if (x) { x += 1 } else { x += 2 }` blocks
+                // (> 16 raw blocks so `is_inlinable_ir(raw) == false`, <= 64 insts, all dead after inlining `Leaf`!).
+                let mut m = vec![0x20, 0, 0x10, 0, 0x21, 0];
+                for _ in 0..9 {
+                    m.extend_from_slice(&[
+                        0x20, 0, 0x04, 0x7f, 0x20, 0, 0x41, 1, 0x6a, 0x05, 0x20, 0, 0x41, 2, 0x6a,
+                        0x0b, 0x21, 0,
+                    ]);
+                }
+                m.extend_from_slice(&[0x20, 0]);
+                m
+            };
+            let main_fn = vec![0x20, 0, 0x10, 1, 0x41, 1, 0x6a]; // Mid(x) + 1
+            let outer_fn = vec![0x20, 0, 0x10, 2, 0x41, 2, 0x6a]; // Main(x) + 2
+            let mut bodies = vec![
+                enc_body(&[], &leaf),
+                enc_body(&[], &mid),
+                enc_body(&[], &main_fn),
+                enc_body(&[], &outer_fn),
+            ];
+            let mut func_tys = vec![0u32; 10];
+            for k in 0..6i32 {
+                let pad = vec![0x20, 0, 0x41, (k + 1) as u8, 0x73];
+                bodies.push(enc_body(&[], &pad));
+                func_tys[4 + k as usize] = 0;
+            }
+            wasm_module(&[
+                type_sec(&[(&[0x7f], &[0x7f])]),
+                func_sec(&func_tys),
+                export_sec(&[("outer", 0, 3), ("pad", 0, 4)]),
+                code_sec(&bodies),
+            ])
+        };
+        let tr_root = crate::build::create_fresh_test_root("wtime-aot-x64-inc-trans-flip");
+        let opts_tr_inc = X64CompileOptions {
+            inc_cache_dir: Some(tr_root.0.clone()),
+            ..opts_inc.clone()
+        };
+        let w_tr1 = build_transitive_flip(false);
+        let w_tr2 = build_transitive_flip(true);
+        assert_eq!(
+            compile_wasm_to_x64_so(&w_tr1, &opts_tr_inc).unwrap(),
+            compile_wasm_to_x64_so(&w_tr1, &opts_cold).unwrap()
+        );
+        assert_eq!(
+            compile_wasm_to_x64_so(&w_tr2, &opts_tr_inc).unwrap(),
+            compile_wasm_to_x64_so(&w_tr2, &opts_cold).unwrap(),
+            "transitive post-compaction was_inlinable flip must match cold build bit-for-bit"
+        );
+
+        // 3f. Sequential equal-size guarded-LICM loops (with bb0 parameter numerators so guarded
+        //     LICM actually fires on loop 1 while loop 2's preheader collides with loop 1's exit!)
+        //     must compile deterministically across runs.
+        let mut seq_loops = Vec::new();
+        // Params: 0 = num1, 1 = num2, 2 = n; Locals: 3 = i, 4 = acc, 5 = j
+        // Loop 1: for i=0..n { acc += num1 /u n }
+        seq_loops.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        seq_loops.extend_from_slice(&[0x20, 3, 0x20, 2, 0x4f, 0x0d, 1]);
+        seq_loops.extend_from_slice(&[0x20, 4, 0x20, 0, 0x20, 2, 0x6e, 0x6a, 0x21, 4]);
+        seq_loops.extend_from_slice(&[0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b]);
+        // Loop 2 (same block count!): for j=0..n { acc += num2 /u n }
+        seq_loops.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        seq_loops.extend_from_slice(&[0x20, 5, 0x20, 2, 0x4f, 0x0d, 1]);
+        seq_loops.extend_from_slice(&[0x20, 4, 0x20, 1, 0x20, 2, 0x6e, 0x6a, 0x21, 4]);
+        seq_loops.extend_from_slice(&[0x20, 5, 0x41, 1, 0x6a, 0x21, 5, 0x0c, 0, 0x0b, 0x0b]);
+        seq_loops.extend_from_slice(&[0x20, 4]);
+        let w_seq = wasm_module(&[
+            type_sec(&[(&[0x7f, 0x7f, 0x7f], &[0x7f])]),
+            func_sec(&[0]),
+            export_sec(&[("seq", 0, 0)]),
+            code_sec(&[enc_body(&[(3, 0x7f)], &seq_loops)]),
+        ]);
+        let ref_so = compile_wasm_to_x64_so(&w_seq, &opts_cold).unwrap();
+        for _ in 0..8 {
+            assert_eq!(
+                compile_wasm_to_x64_so(&w_seq, &opts_cold).unwrap(),
+                ref_so,
+                "equal-size sequential guarded LICM loops must be 100% deterministic"
+            );
+        }
+
+        // 3g. Hardening invariants:
+        //     - `CfgDom::dominates` returns `false` on identical invalid/out-of-range IDs.
+        //     - `sweep_stale_tmp_files` never removes non-staging files like `tmp.notes`.
+        //     - High-alternation cross-block CFG triggering `MAX_SEGS_PER_VAL` fallback passes `verify_alloc`.
+        {
+            let val =
+                wtime_validate::validate(&w_seq, &x64_validate_features(), &x64_validate_limits())
+                    .unwrap();
+            let dec = val.decoded();
+            let module = admit_x64_module(dec).unwrap();
+            let mut ir = lower_wasm_to_ir(dec, &module, 0).unwrap();
+            let dom = opt::rebuild_cfg_and_prune(&mut ir, None).unwrap();
+            assert!(
+                !dom.dominates(9999, 9999),
+                "dominates must return false for identical OOB block IDs"
+            );
+
+            // Exercise `sweep_stale_tmp_files_with_cutoff` directly on both a non-staging file
+            // (`tmp.notes`, must survive) and a staging file (`tmp.<pid>.<seq>`, must be deleted).
+            let x64_inc = tr_root.0.join("x64-inc");
+            let notes = x64_inc.join("tmp.notes");
+            let stale = x64_inc.join("tmp.999999.0");
+            std::fs::write(&notes, b"keep").unwrap();
+            std::fs::write(&stale, b"stale").unwrap();
+            crate::x64::inc_cache::sweep_stale_tmp_files_with_cutoff(
+                &x64_inc,
+                std::time::Duration::ZERO,
+            );
+            assert!(
+                notes.exists(),
+                "sweep must not delete non-staging tmp.notes"
+            );
+            assert!(
+                !stale.exists(),
+                "sweep must delete stale staging tmp.<pid>.<seq> file"
+            );
+            let _ = std::fs::remove_file(&notes);
+
+            // Build a synthetic CFG whose RPO is `[0, 1, 2, 3, ..., 2*N]` where `Val(0)` is live
+            // only in even blocks (`0, 2, ..., 2*N`) and dead in every odd block (`1, 3, ..., 2*N-1`).
+            // Odd block `1` keeps 9 non-rematerializable GP values (`Val(1)` + `t0..t7`) live
+            // simultaneously (= all 9 default GP regs):
+            // - At `N = 10` (11 disjoint segments <= `MAX_SEGS_PER_VAL = 64`), exact live-range
+            //   holes let one of block `1`'s 9 values reuse `Val(0)`'s GP register.
+            // - At `N = 80` (81 disjoint segments > `MAX_SEGS_PER_VAL = 64`), `Val(0)` triggers
+            //   `cb_seg_overflow` and falls back to its conservative full hull, forcing `Val(0)`'s
+            //   location to stay disjoint from all 9 simultaneously live values in block `1`.
+            let build_alt_ir = |pairs: u32| -> (crate::x64::ir::IrFunc, Vec<crate::x64::ir::Val>) {
+                use crate::x64::ir::{
+                    Block, BlockId, Inst, IntBinOp, IrFunc, Op, Term, Ty, Val, ValRange,
+                };
+                let mut ir = IrFunc {
+                    func_index: 0,
+                    params: vec![Val(0), Val(1)],
+                    result_tys: vec![Ty::I32],
+                    val_tys: vec![Ty::I32, Ty::I32],
+                    blocks: Vec::with_capacity((2 * pairs + 1) as usize),
+                    val_pool: vec![Val(0), Val(1)],
+                    v128_consts: Vec::new(),
+                    br_tables: Vec::new(),
+                    needs_stack_check: false,
+                    elided_callee_stack_bytes: 0,
+                    memory64: false,
+                    context_switching_funcs: None,
+                    uses_gc: false,
+                    val_ref_kinds: Vec::new(),
+                    early_pruned: 0,
+                    wide_chains: Vec::new(),
+                    outer_simd_loops: Vec::new(),
+                };
+                let empty = ValRange { start: 0, len: 0 };
+                let ret_v0 = ValRange { start: 0, len: 1 };
+                let ret_v1 = ValRange { start: 1, len: 1 };
+                let mut hole_live = vec![Val(1)];
+                for i in 0..pairs {
+                    ir.blocks.push(Block {
+                        params: if i == 0 {
+                            vec![Val(0), Val(1)]
+                        } else {
+                            Vec::new()
+                        },
+                        insts: Vec::new(),
+                        term: Term::BranchIf {
+                            cond: Val(1),
+                            then_bb: BlockId(2 * i + 2),
+                            then_args: empty,
+                            else_bb: BlockId(2 * i + 1),
+                            else_args: empty,
+                        },
+                        is_loop_header: false,
+                        preds: if i == 0 { 0 } else { 1 },
+                    });
+                    if i == 0 {
+                        let mut insts = Vec::with_capacity(16);
+                        let mut prev = Val(1);
+                        let mut prev2 = Val(1);
+                        let mut temps = Vec::with_capacity(8);
+                        for _ in 0..8 {
+                            let t = ir.push_val(Ty::I32);
+                            insts.push(Inst {
+                                res: Some(t),
+                                op: Op::I32Bin(IntBinOp::Add, prev2, prev),
+                            });
+                            temps.push(t);
+                            hole_live.push(t);
+                            prev2 = prev;
+                            prev = t;
+                        }
+                        let mut acc = Val(1);
+                        for &t in &temps {
+                            let next = ir.push_val(Ty::I32);
+                            insts.push(Inst {
+                                res: Some(next),
+                                op: Op::I32Bin(IntBinOp::Xor, acc, t),
+                            });
+                            acc = next;
+                        }
+                        let ret_acc = ir.push_pool(&[acc]).unwrap();
+                        ir.blocks.push(Block {
+                            params: Vec::new(),
+                            insts,
+                            term: Term::Return { vals: ret_acc },
+                            is_loop_header: false,
+                            preds: 1,
+                        });
+                    } else {
+                        ir.blocks.push(Block {
+                            params: Vec::new(),
+                            insts: Vec::new(),
+                            term: Term::Return { vals: ret_v1 },
+                            is_loop_header: false,
+                            preds: 1,
+                        });
+                    }
+                }
+                ir.blocks.push(Block {
+                    params: Vec::new(),
+                    insts: Vec::new(),
+                    term: Term::Return { vals: ret_v0 },
+                    is_loop_header: false,
+                    preds: 1,
+                });
+                (ir, hole_live)
+            };
+
+            let (ir_holes, hole_live_small) = build_alt_ir(10);
+            let alloc_holes = crate::x64::regalloc::allocate(&ir_holes).unwrap();
+            crate::x64::verify::verify_alloc(&ir_holes, &alloc_holes).unwrap();
+            assert!(
+                hole_live_small
+                    .iter()
+                    .any(|&v| alloc_holes.locs[v.0 as usize] == alloc_holes.locs[0]),
+                "with 11 <= 64 segments, exact live-range hole in block 1 should allow reusing Val(0)'s register"
+            );
+
+            let (ir_overflow, hole_live_big) = build_alt_ir(80);
+            let alloc_overflow = crate::x64::regalloc::allocate(&ir_overflow).unwrap();
+            crate::x64::verify::verify_alloc(&ir_overflow, &alloc_overflow).unwrap();
+            assert!(
+                hole_live_big
+                    .iter()
+                    .all(|&v| alloc_overflow.locs[v.0 as usize] != alloc_overflow.locs[0]),
+                "with 81 > 64 segments, Val(0) must fall back to its conservative full hull across block 1"
+            );
+        }
+    }
+}
+
+#[test]
+fn x64_pgo_gen_use_speculative_devirt_and_inlining() {
+    // Module with 3 functions:
+    //   f0(x: i32) -> i32: cold helper `x * 13 + 7` (type 0)
+    //   f1(x: i32) -> i32: hot target `x * 3 + 5` (type 0)
+    //   f2(slot: i32) -> i32: `run(slot)` loops 500x calling `call_indirect type 0 table 0 (acc, slot)`
+    // Table 0: len 4, slots [f0, f1, null, f3(bad sig)]
+    // f3() -> () (type 1)
+    let f0 = vec![0x20, 0, 0x41, 13, 0x6c, 0x41, 7, 0x6a];
+    let f1 = vec![0x20, 0, 0x41, 3, 0x6c, 0x41, 5, 0x6a];
+    // f2(slot): acc=1, i=0; loop { if i >=u 500 break; acc = call_indirect(acc, slot); i += 1; br 0 }; return acc
+    let mut f2 = vec![
+        0x41, 1, 0x21, 1, // acc = 1
+        0x41, 0, 0x21, 2, // i = 0
+        0x02, 0x40, 0x03, 0x40, // block, loop
+        0x20, 2, 0x41,
+    ];
+    leb_i32(&mut f2, 500);
+    f2.extend_from_slice(&[
+        0x4f, 0x0d, 1, // br_if 1 (i >=u 500)
+        0x20, 1, 0x20, 0, 0x11, 0, 0, 0x21, 1, // acc = call_indirect(acc, slot)
+        0x20, 2, 0x41, 1, 0x6a, 0x21, 2, // i += 1
+        0x0c, 0, 0x0b, 0x0b, // br 0, end, end
+        0x20, 1,
+    ]);
+    let f3 = Vec::new();
+    let tbl = vec![1, 0x70, 0x00, 4]; // funcref min=4
+    // active elem at 0: [0, 1], active elem at 3: [3] (slot 2 stays null!)
+    let elem = vec![2, 0x00, 0x41, 0, 0x0b, 2, 0, 1, 0x00, 0x41, 3, 0x0b, 1, 3];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[], &[])]),
+        func_sec(&[0, 0, 0, 1]),
+        section(4, &tbl),
+        export_sec(&[("run", 0, 2)]),
+        section(9, &elem),
+        code_sec(&[
+            enc_body(&[], &f0),
+            enc_body(&[], &f1),
+            enc_body(&[(2, 0x7f)], &f2),
+            enc_body(&[], &f3),
+        ]),
+    ]);
+
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-pgo");
+    let prof_path = root.0.join("train.wtpgo1");
+    let gen_so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            verify: true,
+            pgo_gen_path: Some(prof_path.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = gen_so;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let expected = |slot: u32| -> u32 {
+            let mut acc = 1u32;
+            for _ in 0..500 {
+                acc = if slot == 0 {
+                    acc.wrapping_mul(13).wrapping_add(7)
+                } else {
+                    acc.wrapping_mul(3).wrapping_add(5)
+                };
+            }
+            acc
+        };
+
+        // 1. Run instrumented training binary (`blot_aot_drop` flushes `train.wtpgo1`).
+        let gen_path = root.0.join("gen.so");
+        std::fs::write(&gen_path, &gen_so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&gen_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"call run 1\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            std::str::from_utf8(&out.stdout).unwrap(),
+            format!("NEW_OK\nCALL 0 {:016x} 0 0\n", expected(1))
+        );
+
+        // 2. Verify exact `WTPGO1` profile contents!
+        let prof = crate::pgo::PgoProfile::load_file(&prof_path).unwrap();
+        assert_eq!(prof.n_defs, 4);
+        assert_eq!(prof.n_ci_sites, 1);
+        assert_eq!(prof.func_counts, vec![0, 500, 1, 0]);
+        assert_eq!(prof.ci_sites[0].total_hits, 500);
+        assert_eq!(prof.ci_sites[0].top_hits, 500);
+        assert_eq!(prof.ci_sites[0].top_target, 1);
+        assert_eq!(prof.hot_devirt_target(0), Some(1));
+        assert_eq!(prof.text_layout_order(), vec![1, 2, 0, 3]);
+
+        // 3. Verify IR devirtualization + inlining actually fires with `--pgo-use`!
+        let val = wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits())
+            .unwrap();
+        let module = admit_x64_module(val.decoded()).unwrap();
+        let mut irs: Vec<_> = (0..4)
+            .map(|bi| crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, bi).unwrap())
+            .collect();
+        let devirted =
+            crate::x64::opt::devirtualize_hot_indirect_calls(&mut irs, &module, &prof).unwrap();
+        assert_eq!(
+            devirted, 1,
+            "expected hot monomorphic CallIndirect to devirtualize"
+        );
+        crate::x64::opt::inline_small_helpers_with_pgo(&mut irs, &module, Some(&prof), None)
+            .unwrap();
+        verify_ir(&irs[2], &module).unwrap();
+        // `f1` (`x * 3 + 5`) must now be INLINED directly into `run` (zero direct `Op::Call` remaining!).
+        let has_direct_call = irs[2]
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .any(|ins| matches!(ins.op, Op::Call { .. }));
+        assert!(
+            !has_direct_call,
+            "devirtualized hot callee f1 must be inlined into run"
+        );
+
+        // 4. Compile & run `--pgo-use` `.so` across hot slot 1, cold fallback slot 0, null slot 2, bad sig slot 3, OOB slot 9!
+        let use_so = compile_wasm_to_x64_so(
+            &wasm,
+            &X64CompileOptions {
+                verify: true,
+                pgo_use: Some(prof),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let use_path = root.0.join("use.so");
+        std::fs::write(&use_path, &use_so).unwrap();
+        let mut child2 = Command::new(driver)
+            .arg(&use_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child2
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"call run 1\ncall run 0\ncall run 2\ncall run 3\ncall run 9\n")
+            .unwrap();
+        let out2 = child2.wait_with_output().unwrap();
+        assert!(out2.status.success());
+        assert_eq!(
+            std::str::from_utf8(&out2.stdout).unwrap(),
+            format!(
+                "NEW_OK\nCALL 0 {:016x} 0 0\nCALL 0 {:016x} 0 0\nCALL 1 deadbeefcafebabe 4 0\nCALL 1 deadbeefcafebabe 4 0\nCALL 1 deadbeefcafebabe 3 0\n",
+                expected(1),
+                expected(0),
+            )
+        );
+    }
+}
+
+#[test]
+fn x64_pgo_spilled_ci_check_target_preserves_mismatch_null_and_oob() {
+    // Regression for spilled `Op::CiCheckTarget` destination (`SCRATCH_GP1 = R11`):
+    //   - Table 0 (dynamic via `table.set`): [f0, f1, null, f3(bad sig)]
+    //   - Table 1 (static multi-slot: f1 at slots 1 & 2): [f0, f1, f1, null, f3(bad sig)]
+    //   - A 12-argument `call_indirect` keeps 12 distinct non-rematerializable GP values
+    //     live up to (but not across) the call, occupying all 11 allocatable GP registers
+    //     (callee-saved AND caller-saved) at `Op::CiCheckTarget` and forcing its result
+    //     into `Loc::Spill` (`d = SCRATCH_GP1`).
+    // f0(a0..a15) -> a0 * 13 + 7 + sum(a1..a15)
+    let mut f0 = vec![0x20, 0, 0x41, 13, 0x6c, 0x41, 7, 0x6a];
+    for k in 1u8..16 {
+        f0.extend_from_slice(&[0x20, k, 0x6a]);
+    }
+    // f1(a0..a15) -> a0 * 3 + 5 + sum(a1..a15)
+    let mut f1 = vec![0x20, 0, 0x41, 3, 0x6c, 0x41, 5, 0x6a];
+    for k in 1u8..16 {
+        f1.extend_from_slice(&[0x20, k, 0x6a]);
+    }
+    // `table.set 0` inside f3 forces table 0 to use a dynamic table descriptor (`dyn_table_desc_off >= 0`).
+    let f3 = vec![0x41, 1, 0xd2, 1, 0x26, 0];
+    let make_spilled_caller = |table_idx: u8| {
+        let mut body = Vec::new();
+        // Compute 16 distinct non-rematerializable GP args `(slot + 1) * (2*k + 1)`.
+        for k in 0u8..16 {
+            body.extend_from_slice(&[0x20, 0, 0x41, 1, 0x6a, 0x41, 2 * k + 1, 0x6c, 0x21, k + 1]);
+        }
+        // Cold 2-deep real loop (both loops have backedges -> loop_depth=2, w=1024) with real
+        // SSA uses of all 16 locals BEFORE the call so every local outscores `CiCheckTarget` (depth 0)
+        // while dying at `call_indirect`, forcing `CiCheckTarget` into `Loc::Spill`!
+        body.extend_from_slice(&[
+            0x20, 0, 0x41, 0x7f, 0x46, 0x04, 0x40, 0x03, 0x40, 0x03, 0x40,
+        ]);
+        body.extend_from_slice(&[0x20, 1]);
+        for _ in 0..4 {
+            for k in 1u8..=16 {
+                body.extend_from_slice(&[0x20, k, 0x73]);
+            }
+        }
+        body.extend_from_slice(&[
+            0x41, 0x7f, 0x46, 0x0d, 0, 0x0b, // inner loop backedge
+            0x20, 0, 0x41, 0x7f, 0x46, 0x0d, 0, 0x0b, // outer loop backedge
+            0x0b, // end if
+        ]);
+        // Push all 16 locals + `slot` and run `call_indirect` on `table_idx`.
+        for k in 1u8..=16 {
+            body.extend_from_slice(&[0x20, k]);
+        }
+        body.extend_from_slice(&[0x20, 0, 0x11, 0, table_idx]);
+        body
+    };
+    let f_dyn = make_spilled_caller(0);
+    let f_multi = make_spilled_caller(1);
+
+    let tbl = vec![2, 0x70, 0x00, 4, 0x70, 0x00, 5];
+    let elem = vec![
+        4, // table 0: [f0, f1] at 0, [f3] at 3 (slot 2 null)
+        0x02, 0, 0x41, 0, 0x0b, 0x00, 2, 0, 1, 0x02, 0, 0x41, 3, 0x0b, 0x00, 1, 3,
+        // table 1: [f0, f1, f1] at 0, [f3] at 4 (slot 3 null)
+        0x02, 1, 0x41, 0, 0x0b, 0x00, 3, 0, 1, 1, 0x02, 1, 0x41, 4, 0x0b, 0x00, 1, 3,
+    ];
+    let sixteen_i32 = [0x7f; 16];
+    let wasm = wasm_module(&[
+        type_sec(&[(&sixteen_i32, &[0x7f]), (&[], &[]), (&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0, 2, 1, 2]),
+        section(4, &tbl),
+        export_sec(&[("run_dyn", 0, 2), ("run_multi", 0, 4)]),
+        section(9, &elem),
+        code_sec(&[
+            enc_body(&[], &f0),
+            enc_body(&[], &f1),
+            enc_body(&[(16, 0x7f)], &f_dyn),
+            enc_body(&[], &f3),
+            enc_body(&[(16, 0x7f)], &f_multi),
+        ]),
+    ]);
+
+    // Build a synthetic PGO profile marking f1 (index 1) hot at BOTH CallIndirect sites (0 & 1).
+    let raw_prof = crate::pgo::PgoProfile {
+        n_defs: 5,
+        n_ci_sites: 2,
+        module_hash_lo: crate::pgo::module_hash_lo(&wasm),
+        func_counts: vec![1, 500, 500, 0, 500],
+        ci_sites: vec![
+            crate::pgo::CiSiteProfile {
+                total_hits: 500,
+                top_hits: 500,
+                top_target: 1,
+            },
+            crate::pgo::CiSiteProfile {
+                total_hits: 500,
+                top_hits: 500,
+                top_target: 1,
+            },
+        ],
+        total_func_calls: 1501,
+        hot_threshold: 64,
+        digest: [0u8; 32],
+    };
+    let prof = crate::pgo::PgoProfile::parse(&raw_prof.to_bytes()).unwrap();
+
+    // Confirm BOTH sites emit `Op::CiCheckTarget` AND that `CiCheckTarget`'s result is spilled!
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let mut irs: Vec<_> = (0..5)
+        .map(|bi| crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, bi).unwrap())
+        .collect();
+    let devirted =
+        crate::x64::opt::devirtualize_hot_indirect_calls(&mut irs, &module, &prof).unwrap();
+    assert_eq!(devirted, 2);
+    crate::x64::opt::inline_small_helpers_with_pgo(&mut irs, &module, Some(&prof), None).unwrap();
+    for bi in [2usize, 4usize] {
+        let mut ci_val = None;
+        for bb in &irs[bi].blocks {
+            for ins in &bb.insts {
+                if matches!(ins.op, Op::CiCheckTarget { .. }) {
+                    ci_val = ins.res;
+                }
+            }
+        }
+        let cv = ci_val.expect("expected Op::CiCheckTarget");
+        let alloc = allocate(&irs[bi]).unwrap();
+        verify_alloc(&irs[bi], &alloc).unwrap();
+        assert!(
+            matches!(
+                alloc.locs[cv.0 as usize],
+                crate::x64::regalloc::Loc::Spill(_)
+            ),
+            "body {bi} must spill Op::CiCheckTarget result to exercise SCRATCH_GP1 path, got {:?}",
+            alloc.locs[cv.0 as usize]
+        );
+    }
+
+    let use_so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            verify: true,
+            pgo_use: Some(prof),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = use_so;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let root = crate::build::create_fresh_test_root("wtime-aot-x64-pgo-spilled-ci");
+        let so_path = root.0.join("use.so");
+        std::fs::write(&so_path, &use_so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                b"call run_dyn 1\ncall run_dyn 0\ncall run_dyn 2\ncall run_dyn 3\ncall run_dyn 9\n\
+                  call run_multi 1\ncall run_multi 2\ncall run_multi 0\ncall run_multi 3\ncall run_multi 4\ncall run_multi 9\n",
+            )
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let expected_sum = |slot: i32, hot: bool| -> u64 {
+            let a = |k: i32| slot.wrapping_add(1).wrapping_mul(2 * k + 1);
+            let mut acc = if hot {
+                a(0).wrapping_mul(3).wrapping_add(5)
+            } else {
+                a(0).wrapping_mul(13).wrapping_add(7)
+            };
+            for k in 1i32..16 {
+                acc = acc.wrapping_add(a(k));
+            }
+            acc as u32 as u64
+        };
+        assert_eq!(
+            std::str::from_utf8(&out.stdout).unwrap(),
+            format!(
+                "NEW_OK\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 1 deadbeefcafebabe 4 0\n\
+                 CALL 1 deadbeefcafebabe 4 0\n\
+                 CALL 1 deadbeefcafebabe 3 0\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 1 deadbeefcafebabe 4 0\n\
+                 CALL 1 deadbeefcafebabe 4 0\n\
+                 CALL 1 deadbeefcafebabe 3 0\n",
+                expected_sum(1, true),
+                expected_sum(0, false),
+                expected_sum(1, true),
+                expected_sum(2, true),
+                expected_sum(0, false),
+            )
+        );
+    }
+}
+
+#[test]
+fn squid_cold_section_blocks_inlining_orders_text_and_annotates_c() {
+    let custom_sec = |name: &str, data: &[u8]| -> Vec<u8> {
+        let mut p = Vec::new();
+        leb_u32(&mut p, name.len() as u32);
+        p.extend_from_slice(name.as_bytes());
+        p.extend_from_slice(data);
+        section(0, &p)
+    };
+    let build_mod = |extra: Option<Vec<u8>>| -> Vec<u8> {
+        let ty_body = vec![1u8, 0x60, 1, 0x7f, 1, 0x7f]; // (i32) -> i32
+        // f0 (cold helper): x + 111
+        let f0 = [0x20, 0, 0x41, 0xef, 0x00, 0x6a];
+        // f1 (hot caller): call f0(x) + call f2(x)
+        let f1 = [0x20, 0, 0x10, 0, 0x20, 0, 0x10, 2, 0x6a];
+        // f2 (hot helper): x + 7
+        let f2 = [0x20, 0, 0x41, 7, 0x6a];
+        let mut code = vec![3u8];
+        code.extend_from_slice(&enc_body(&[], &f0));
+        code.extend_from_slice(&enc_body(&[], &f1));
+        code.extend_from_slice(&enc_body(&[], &f2));
+        let mut secs = vec![
+            section(1, &ty_body),
+            func_sec(&[0, 0, 0]),
+            export_sec(&[("hot", 0, 1)]),
+            section(10, &code),
+        ];
+        if let Some(c) = extra {
+            secs.push(c);
+        }
+        wasm_module(&secs)
+    };
+
+    // 1. Valid "squid:cold" v1 marking f0 cold.
+    let wasm_cold = build_mod(Some(custom_sec("squid:cold", &[1, 1, 0])));
+    let val =
+        wtime_validate::validate(&wasm_cold, &x64_validate_features(), &x64_validate_limits())
+            .unwrap();
+    let dec = val.decoded();
+    let module = admit_x64_module(dec).unwrap();
+    assert_eq!(module.squid_cold_funcs, vec![true, false, false]);
+
+    let mut irs: Vec<Option<IrFunc>> = (0..dec.code.len())
+        .map(|bi| Some(lower_wasm_to_ir(dec, &module, bi).unwrap()))
+        .collect();
+    let in_cycle = vec![false; 3];
+    let topo = vec![0, 2, 1];
+    let call_counts = vec![1u32, 0, 1];
+    let _ = crate::x64::opt::inline_small_helpers_subset_parallel_with_pre_and_pgo(
+        &mut irs,
+        &in_cycle,
+        &topo,
+        &call_counts,
+        &module,
+        0,
+        crate::x64::opt::InlineMode::ColdNoCache,
+        1,
+        None,
+        None,
+        None,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let hot_ir = irs[1].as_ref().unwrap();
+    let calls_f0 = hot_ir.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i.op, Op::Call { func: 0, .. }))
+    });
+    let calls_f2 = hot_ir.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i.op, Op::Call { func: 2, .. }))
+    });
+    assert!(
+        calls_f0,
+        "squid:cold callee f0 must NOT be inlined into hot caller"
+    );
+    assert!(
+        !calls_f2,
+        "non-cold tiny helper f2 SHOULD be inlined into hot caller"
+    );
+
+    // 2. Compiled x64 `.so` differs from unannotated build (cold tail + kept call) and matches
+    //    incremental cache bit-for-bit.
+    let wasm_plain = build_mod(None);
+    let so_plain = compile_wasm_to_x64_so(&wasm_plain, &X64CompileOptions::default()).unwrap();
+    let so_cold = compile_wasm_to_x64_so(&wasm_cold, &X64CompileOptions::default()).unwrap();
+    assert_ne!(
+        so_plain, so_cold,
+        "squid:cold metadata must affect x64 inlining and .text placement"
+    );
+
+    // 3. C backend: cold f0 must NOT become an inline helper and MUST carry WT_COLD.
+    let root = crate::build::create_fresh_test_root("wtime-aot-squid-cold-c");
+    crate::cgen::generate_c(&wasm_cold, &root.0, crate::cgen::COpt::O2).unwrap();
+    let mut all_c = String::new();
+    for ent in std::fs::read_dir(&root.0).unwrap() {
+        let p = ent.unwrap().path();
+        if p.extension().is_some_and(|e| e == "c" || e == "h") {
+            all_c.push_str(&std::fs::read_to_string(&p).unwrap());
+        }
+    }
+    assert!(
+        all_c.contains("WT_COLD ") && all_c.contains("f0("),
+        "C backend must annotate squid:cold function f0 with WT_COLD"
+    );
+    assert!(
+        !all_c.contains("f0_inl("),
+        "C backend must NOT emit squid:cold function f0 as static inline helper"
+    );
+
+    // 4. Unknown version or truncated squid:cold section is safely ignored.
+    for bad in [vec![2, 1, 0], vec![1, 5, 0], vec![]] {
+        let wasm_bad = build_mod(Some(custom_sec("squid:cold", &bad)));
+        let v =
+            wtime_validate::validate(&wasm_bad, &x64_validate_features(), &x64_validate_limits())
+                .unwrap();
+        let m = admit_x64_module(v.decoded()).unwrap();
+        assert!(
+            m.squid_cold_funcs.is_empty(),
+            "malformed/unknown squid:cold payload {bad:?} must be ignored"
+        );
+    }
+}
+
+#[test]
+fn x64_size_mode_separates_cache_entries_and_survives_warm_reuse() {
+    // The GC pipeline does not use function caching. Use a scalar/loop module
+    // here so this test exercises both the validation index and native bodies.
+    let wasm = crate::x64::tests_oracle::build_stage9_loop_opt_test_wasm();
+    let cache = crate::build::create_fresh_test_root("wtime-aot-size-cache");
+    let opts = X64CompileOptions {
+        jobs: 1,
+        verify: true,
+        ..Default::default()
+    };
+    let cached = |optimize_for_size| X64CompileOptions {
+        optimize_for_size,
+        inc_cache_dir: Some(cache.0.clone()),
+        cache_key_salt: Some([0x42; 32]),
+        ..opts.clone()
+    };
+    let speed = compile_wasm_to_x64_so(&wasm, &cached(false)).unwrap();
+    let size = compile_wasm_to_x64_so(&wasm, &cached(true)).unwrap();
+    assert!(x64_elf_text(&size).len() < x64_elf_text(&speed).len());
+    assert_eq!(
+        speed,
+        compile_wasm_to_x64_so(&wasm, &cached(false)).unwrap()
+    );
+    assert_eq!(size, compile_wasm_to_x64_so(&wasm, &cached(true)).unwrap());
+    let uncached = X64CompileOptions {
+        optimize_for_size: true,
+        ..opts.clone()
+    };
+    assert_eq!(size, compile_wasm_to_x64_so(&wasm, &uncached).unwrap());
+    // Change the multiplier in one loop while preserving the Wasm shell.
+    let mut changed = wasm.clone();
+    let mul = changed
+        .windows(9)
+        .position(|bytes| bytes == [0x20, 1, 0x41, 5, 0x6c, 0x20, 0, 0x20, 2])
+        .unwrap();
+    changed[mul + 3] = 7;
+    let rebuilt = compile_wasm_to_x64_so(&changed, &cached(true)).unwrap();
+    assert_ne!(rebuilt, size);
+    assert_eq!(
+        rebuilt,
+        compile_wasm_to_x64_so(&changed, &uncached).unwrap()
+    );
+    assert_eq!(
+        speed,
+        compile_wasm_to_x64_so(&wasm, &cached(false)).unwrap()
+    );
+    let unoptimized = X64CompileOptions { opt: false, ..opts };
+    assert_eq!(
+        compile_wasm_to_x64_so(&wasm, &unoptimized).unwrap(),
+        compile_wasm_to_x64_so(
+            &wasm,
+            &X64CompileOptions {
+                optimize_for_size: true,
+                ..unoptimized
+            }
+        )
+        .unwrap()
+    );
+}

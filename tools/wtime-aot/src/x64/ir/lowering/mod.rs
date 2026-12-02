@@ -1,0 +1,1578 @@
+mod builder;
+mod gc;
+mod memory;
+mod numeric;
+mod simd;
+
+use builder::Builder;
+
+use super::{
+    BlockId, BrTableData, CmpBranchKind, CmpOp, GcHeapTarget, IrFunc, Op, OptIrScratch, Res, Term,
+    Ty, Val, ValRange, ValRefKind, optimize_ir_with_budget_and_scratch,
+};
+use crate::x64::TRAP_INDIRECT_CALL;
+use crate::x64::module::{
+    CompileBudget, GcRefFamily, MAX_BLOCKS_PER_FN, MAX_FRAME_SCAN_WRITES, MAX_IF_SNAPSHOT_ENTRIES,
+    MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64ConstVal, X64Module,
+};
+use std::collections::HashMap;
+use wtime_validate::{DecodedModule, Immediate, Instruction};
+
+/// Pre-scanned per-frame modified live locals so structured Wasm lowers cleanly in one pass.
+struct FrameScan {
+    /// Dense map `pc -> index in `frame_locals`` (`u32::MAX` if no carried locals at `pc`).
+    pc_to_slot: Vec<u32>,
+    frame_locals: Vec<Vec<u32>>,
+}
+
+impl FrameScan {
+    #[inline]
+    fn take_locals(&mut self, pc: usize) -> Vec<u32> {
+        if let Some(&slot) = self.pc_to_slot.get(pc)
+            && slot != u32::MAX
+        {
+            std::mem::take(&mut self.frame_locals[slot as usize])
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn scan_frame_locals(
+    code: &[Instruction],
+    n_locals: usize,
+    budget: Option<&CompileBudget>,
+) -> Res<FrameScan> {
+    // Fast check: count structured control frames (`block`/`loop`/`if`/`try_table`); skip all allocations if none!
+    let mut n_frames = 0usize;
+    for insn in code {
+        if matches!(insn.opcode, 0x02..=0x04 | 0x1f) {
+            n_frames += 1;
+        }
+    }
+    if n_frames == 0 {
+        return Ok(FrameScan {
+            pc_to_slot: Vec::new(),
+            frame_locals: Vec::new(),
+        });
+    }
+
+    // Pass 1: assign dense `frame_id` (0..n_frames) and matching `end_pc` for every `block`/`loop`/`if`/`try_table`.
+    let mut pc_to_slot = vec![u32::MAX; code.len()];
+    let mut frame_open_pc = Vec::with_capacity(n_frames);
+    let mut frame_end_pc = vec![0usize; n_frames];
+    {
+        let mut stk: Vec<u32> = Vec::new();
+        for (pc, insn) in code.iter().enumerate() {
+            if let Some(bg) = budget
+                && (pc & 4095) == 4095
+            {
+                bg.check_deadline()?;
+            }
+            match insn.opcode {
+                0x02..=0x04 | 0x1f => {
+                    let fid = frame_open_pc.len() as u32;
+                    pc_to_slot[pc] = fid;
+                    frame_open_pc.push(pc);
+                    stk.push(fid);
+                }
+                0x0b => {
+                    if let Some(fid) = stk.pop() {
+                        frame_end_pc[fid as usize] = pc;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut open_frames: Vec<(u32, bool)> = Vec::new(); // (frame_id, is_loop)
+    let mut open_loops: Vec<u32> = Vec::new();
+    let mut frame_writes: Vec<Vec<u32>> = vec![Vec::new(); n_frames];
+    let mut last_read = vec![0usize; n_locals];
+    let mut total_marks = 0usize;
+
+    for (pc, insn) in code.iter().enumerate() {
+        if let Some(bg) = budget
+            && (pc & 4095) == 4095
+        {
+            bg.check_deadline()?;
+        }
+        match insn.opcode {
+            0x02 | 0x04 | 0x1f => open_frames.push((pc_to_slot[pc], false)),
+            0x03 => {
+                let fid = pc_to_slot[pc];
+                open_frames.push((fid, true));
+                open_loops.push(fid);
+            }
+            0x0b => {
+                if let Some((_, is_loop)) = open_frames.pop()
+                    && is_loop
+                {
+                    open_loops.pop();
+                }
+            }
+            0x20 => {
+                if let Immediate::Index(x) = insn.immediate {
+                    let xu = x as usize;
+                    if xu < n_locals {
+                        let eff_end = open_loops
+                            .first()
+                            .map_or(pc, |&outer| frame_end_pc[outer as usize].max(pc));
+                        if eff_end > last_read[xu] {
+                            last_read[xu] = eff_end;
+                        }
+                    }
+                }
+            }
+            0x21 | 0x22 => {
+                if let Immediate::Index(x) = insn.immediate {
+                    total_marks = total_marks.saturating_add(open_frames.len());
+                    if total_marks > MAX_FRAME_SCAN_WRITES {
+                        return Err(format!(
+                            "x64: nested frame local-write scan ({total_marks}) exceeds cap {MAX_FRAME_SCAN_WRITES}"
+                        ));
+                    }
+                    for &(fid, _) in &open_frames {
+                        frame_writes[fid as usize].push(x);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (fid, locals) in frame_writes.iter_mut().enumerate() {
+        if locals.is_empty() {
+            continue;
+        }
+        locals.sort_unstable();
+        locals.dedup();
+        let fpc = frame_open_pc[fid];
+        let is_loop = code[fpc].opcode == 0x03;
+        let epc = frame_end_pc[fid];
+        locals.retain(|&x| {
+            let lr = last_read[x as usize];
+            if is_loop { lr > fpc } else { lr > epc }
+        });
+    }
+    Ok(FrameScan {
+        pc_to_slot,
+        frame_locals: frame_writes,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameKind {
+    Function,
+    Block,
+    Loop,
+    If,
+    TryTable,
+}
+
+struct TryTableState {
+    catch_bb: BlockId,
+    catches: Vec<(u8, Option<u32>, u32)>,
+    entry_locals: Vec<Val>,
+}
+
+struct BuildFrame {
+    kind: FrameKind,
+    height: usize,
+    params_len: usize,
+    results: Vec<Ty>,
+    /// Target block for `br`: loop header (for Loop) or merge block (for Block/If/TryTable). Unused for Function.
+    target_bb: BlockId,
+    /// Locals carried into `target_bb` as trailing block params.
+    carried_locals: Vec<u32>,
+    /// For `If`: else block, entry operand values, undo-log mark into `local_undo`, whether `else` was seen.
+    else_bb: Option<BlockId>,
+    if_entry_params: Vec<Val>,
+    if_undo_mark: usize,
+    has_else: bool,
+    unreachable: bool,
+    /// For `TryTable`: catch dispatcher block, source-order catch clauses, and entry locals snapshot.
+    try_state: Option<Box<TryTableState>>,
+}
+
+fn block_type_tys(module: &X64Module, imm: &Immediate) -> Res<(Vec<Ty>, Vec<Ty>)> {
+    Ok(match imm {
+        Immediate::Block(-64) => (vec![], vec![]),
+        Immediate::Block(-1) => (vec![], vec![Ty::I32]),
+        Immediate::Block(-2) => (vec![], vec![Ty::I64]),
+        Immediate::Block(-3) => (vec![], vec![Ty::F32]),
+        Immediate::Block(-4) => (vec![], vec![Ty::F64]),
+        Immediate::Block(-5) => (vec![], vec![Ty::V128]),
+        Immediate::Block(-16)
+        | Immediate::Block(-17)
+        | Immediate::Block(-23)
+        | Immediate::Block(-22..=-18)
+        | Immediate::Block(-15..=-12) => (vec![], vec![Ty::I64]),
+        Immediate::BlockType(t) => (vec![], vec![Ty::from_val(*t)]),
+        Immediate::Block(i) if *i >= 0 => {
+            let t = module
+                .module_types
+                .get(*i as usize)
+                .ok_or("block type index")?;
+            (
+                t.params.iter().map(|&v| Ty::from_val(v)).collect(),
+                t.results.iter().map(|&v| Ty::from_val(v)).collect(),
+            )
+        }
+        _ => return Err("unexpected block type immediate".into()),
+    })
+}
+
+/// Lowers defined Wasm function `func_index` (`>= module.imports.len()`) into optimized SSA IR.
+pub fn lower_wasm_to_ir(
+    decoded: &DecodedModule,
+    module: &X64Module,
+    func_index: usize,
+) -> Res<IrFunc> {
+    lower_wasm_to_ir_with_budget(decoded, module, func_index, true, None)
+}
+
+/// Lowers defined Wasm function `func_index` (`>= module.imports.len()`) into raw unoptimized SSA IR
+/// (disabling construction-time constant/algebraic/select/fixed-memsize folding and skipping `optimize_ir`),
+/// enabling differential verification of unoptimized vs optimized lowering.
+pub fn lower_wasm_to_ir_unopt(
+    decoded: &DecodedModule,
+    module: &X64Module,
+    func_index: usize,
+) -> Res<IrFunc> {
+    lower_wasm_to_ir_with_budget(decoded, module, func_index, false, None)
+}
+
+/// Lowers defined Wasm function `func_index` into SSA IR with cooperative deadline checks and block caps.
+pub fn lower_wasm_to_ir_with_budget(
+    decoded: &DecodedModule,
+    module: &X64Module,
+    func_index: usize,
+    opt: bool,
+    budget: Option<&CompileBudget>,
+) -> Res<IrFunc> {
+    let mut opt_scratch = OptIrScratch::default();
+    lower_wasm_to_ir_with_budget_and_scratch(
+        decoded,
+        module,
+        func_index,
+        opt,
+        budget,
+        &mut opt_scratch,
+    )
+}
+
+/// Same as `lower_wasm_to_ir_with_budget`, reusing worker-local `OptIrScratch` buffers.
+pub fn lower_wasm_to_ir_with_budget_and_scratch(
+    decoded: &DecodedModule,
+    module: &X64Module,
+    func_index: usize,
+    opt: bool,
+    budget: Option<&CompileBudget>,
+    opt_scratch: &mut OptIrScratch,
+) -> Res<IrFunc> {
+    if let Some(bg) = budget {
+        bg.check_deadline()?;
+    }
+    let body_idx = func_index - module.imports.len();
+    let body = &decoded.code[body_idx];
+    let ty = module
+        .func_type(func_index)
+        .ok_or("function type index out of range")?;
+    let result_tys: Vec<Ty> = ty.results.iter().map(|&v| Ty::from_val(v)).collect();
+
+    let mut local_tys: Vec<Ty> = ty.params.iter().map(|&v| Ty::from_val(v)).collect();
+    for &vt in &body.locals {
+        local_tys.push(Ty::from_val(vt));
+    }
+
+    let mut scan = scan_frame_locals(&body.instructions, local_tys.len(), budget)?;
+    let mut local_undo: Vec<(u32, Val)> = Vec::new();
+    let mut active_if_then_depth: usize = 0;
+    let mut total_if_snapshot_entries: usize = 0;
+    // Stage 1 checks prospective stack depth on every frame; Stage 2 can elide only based on
+    // allocated native frame bytes and call depth.
+    let mut b = Builder::new(
+        func_index,
+        module.memory64,
+        module.uses_gc,
+        result_tys.clone(),
+        true,
+        opt,
+        body.instructions.len(),
+    );
+
+    // Initialize params and zero locals in entry block (bb0).
+    let mut locals: Vec<Val> = Vec::with_capacity(local_tys.len());
+    for &t in &local_tys[..ty.params.len()] {
+        let v = b.add_block_param(BlockId(0), t);
+        b.ir.params.push(v);
+        locals.push(v);
+    }
+    let mut cached_zeros: [Option<Val>; 7] = [None; 7];
+    for (&t, &vt) in local_tys[ty.params.len()..].iter().zip(&body.locals) {
+        let idx = match t {
+            Ty::I32 => 0,
+            Ty::I64 => match module.val_ref_kind(vt) {
+                ValRefKind::None => 1,
+                ValRefKind::GcRef => 5,
+                ValRefKind::ExternRef => 6,
+            },
+            Ty::F32 => 2,
+            Ty::F64 => 3,
+            Ty::V128 => 4,
+        };
+        let z = match cached_zeros[idx] {
+            Some(v) => v,
+            None => {
+                let v = match idx {
+                    5 => b.emit(Ty::I64, Op::GcNull),
+                    6 => b.emit(Ty::I64, Op::ExternNull),
+                    _ => b.const_zero(t),
+                };
+                cached_zeros[idx] = Some(v);
+                v
+            }
+        };
+        locals.push(z);
+    }
+
+    let mut stack: Vec<Val> = Vec::with_capacity(32);
+    let mut frames: Vec<BuildFrame> = vec![BuildFrame {
+        kind: FrameKind::Function,
+        height: 0,
+        params_len: 0,
+        results: result_tys,
+        target_bb: BlockId(0),
+        carried_locals: Vec::new(),
+        else_bb: None,
+        if_entry_params: Vec::new(),
+        if_undo_mark: 0,
+        has_else: false,
+        unreachable: false,
+        try_state: None,
+    }];
+    let mut dead: usize = 0;
+
+    let set_local = |locals: &mut [Val],
+                     local_undo: &mut Vec<(u32, Val)>,
+                     active_if_then_depth: usize,
+                     total_if_snapshot_entries: &mut usize,
+                     lx: usize,
+                     new_val: Val|
+     -> Res<()> {
+        let old = locals[lx];
+        if active_if_then_depth > 0 && old != new_val {
+            *total_if_snapshot_entries = total_if_snapshot_entries.saturating_add(1);
+            if *total_if_snapshot_entries > MAX_IF_SNAPSHOT_ENTRIES {
+                return Err(format!(
+                    "x64: function {func_index} if-nesting snapshot budget ({}) exceeds cap {MAX_IF_SNAPSHOT_ENTRIES}",
+                    *total_if_snapshot_entries
+                ));
+            }
+            local_undo.push((lx as u32, old));
+        }
+        locals[lx] = new_val;
+        Ok(())
+    };
+
+    let build_branch_args =
+        |b: &mut Builder, stack: &[Val], locals: &[Val], frame: &BuildFrame| -> Res<ValRange> {
+            let arity = if frame.kind == FrameKind::Loop {
+                frame.params_len
+            } else {
+                frame.results.len()
+            };
+            let count = arity + frame.carried_locals.len();
+            if count == 0 {
+                return Ok(ValRange::EMPTY);
+            }
+            let new_len = b.ir.val_pool.len().saturating_add(count);
+            if new_len > MAX_VAL_POOL_PER_FN {
+                return Err(format!(
+                    "x64: function {} val_pool ({new_len}) exceeds cap {MAX_VAL_POOL_PER_FN}",
+                    b.ir.func_index
+                ));
+            }
+            let start = u32::try_from(b.ir.val_pool.len())
+                .map_err(|_| "x64: val_pool exceeded u32::MAX")?;
+            let len = u32::try_from(count).map_err(|_| "x64: val range exceeded u32::MAX")?;
+            let _ = start.checked_add(len).ok_or("x64: val_pool overflow")?;
+            let base = stack.len() - arity;
+            b.ir.val_pool.reserve(count);
+            b.ir.val_pool.extend_from_slice(&stack[base..]);
+            for &lx in &frame.carried_locals {
+                b.ir.val_pool.push(locals[lx as usize]);
+            }
+            Ok(ValRange { start, len })
+        };
+
+    for (pc, insn) in body.instructions.iter().enumerate() {
+        if let Some(bg) = budget
+            && (pc & 4095) == 0
+        {
+            bg.check_deadline()?;
+        }
+        if b.ir.blocks.len() > MAX_BLOCKS_PER_FN {
+            return Err(format!(
+                "x64: function {func_index} blocks ({}) exceeds cap {MAX_BLOCKS_PER_FN}",
+                b.ir.blocks.len()
+            ));
+        }
+        if b.ir.val_tys.len() > MAX_IR_VALS_PER_FN {
+            return Err(format!(
+                "x64: function {func_index} SSA values ({}) exceeds cap {MAX_IR_VALS_PER_FN}",
+                b.ir.val_tys.len()
+            ));
+        }
+        let op = insn.opcode;
+        if frames.last().is_some_and(|f| f.unreachable) {
+            match op {
+                0x02..=0x04 | 0x1f => {
+                    dead += 1;
+                    continue;
+                }
+                0x05 if dead > 0 => continue,
+                0x0b if dead > 0 => {
+                    dead -= 1;
+                    continue;
+                }
+                0x05 | 0x0b => {}
+                _ => continue,
+            }
+        }
+
+        let imm_idx = || match insn.immediate {
+            Immediate::Index(x) => Ok(x),
+            _ => Err(format!("fn {func_index} pc {pc}: expected index")),
+        };
+
+        match op {
+            0x00 => {
+                // unreachable
+                b.terminate(Term::Unreachable);
+                frames.last_mut().unwrap().unreachable = true;
+            }
+            0x01 => {} // nop
+            0x02 => {
+                // block
+                let (params, results) = block_type_tys(module, &insn.immediate)?;
+                let height = stack.len() - params.len();
+                let merge_bb = b.new_block(false)?;
+                let carried = scan.take_locals(pc);
+                let n_new = results.len().saturating_add(carried.len());
+                if b.ir.val_tys.len().saturating_add(n_new) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                for &rt in &results {
+                    b.add_block_param(merge_bb, rt);
+                }
+                for &lx in &carried {
+                    b.add_block_param(merge_bb, local_tys[lx as usize]);
+                }
+                frames.push(BuildFrame {
+                    kind: FrameKind::Block,
+                    height,
+                    params_len: params.len(),
+                    results,
+                    target_bb: merge_bb,
+                    carried_locals: carried,
+                    else_bb: None,
+                    if_entry_params: Vec::new(),
+                    if_undo_mark: 0,
+                    has_else: false,
+                    unreachable: false,
+                    try_state: None,
+                });
+            }
+            0x03 => {
+                // loop
+                let (params, results) = block_type_tys(module, &insn.immediate)?;
+                let height = stack.len() - params.len();
+                let header_bb = b.new_block(true)?;
+                let carried = scan.take_locals(pc);
+                let n_new = params.len().saturating_add(carried.len());
+                if b.ir.val_tys.len().saturating_add(n_new) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                let mut entry_args = Vec::with_capacity(n_new);
+                let mut header_param_vals = Vec::with_capacity(params.len());
+                for (k, &pt) in params.iter().enumerate() {
+                    entry_args.push(stack[height + k]);
+                    header_param_vals.push(b.add_block_param(header_bb, pt));
+                }
+                let mut header_local_vals = Vec::with_capacity(carried.len());
+                for &lx in &carried {
+                    entry_args.push(locals[lx as usize]);
+                    header_local_vals.push(b.add_block_param(header_bb, local_tys[lx as usize]));
+                }
+                let args_r = b.ir.push_pool(&entry_args)?;
+                b.terminate(Term::Jump {
+                    target: header_bb,
+                    args: args_r,
+                });
+                b.add_pred(header_bb);
+                b.cur_bb = header_bb;
+                for (k, v) in header_param_vals.into_iter().enumerate() {
+                    stack[height + k] = v;
+                }
+                for (&lx, v) in carried.iter().zip(header_local_vals) {
+                    set_local(
+                        &mut locals,
+                        &mut local_undo,
+                        active_if_then_depth,
+                        &mut total_if_snapshot_entries,
+                        lx as usize,
+                        v,
+                    )?;
+                }
+                frames.push(BuildFrame {
+                    kind: FrameKind::Loop,
+                    height,
+                    params_len: params.len(),
+                    results,
+                    target_bb: header_bb,
+                    carried_locals: carried,
+                    else_bb: None,
+                    if_entry_params: Vec::new(),
+                    if_undo_mark: 0,
+                    has_else: false,
+                    unreachable: false,
+                    try_state: None,
+                });
+            }
+            0x04 => {
+                // if
+                let (params, results) = block_type_tys(module, &insn.immediate)?;
+                let cond = stack.pop().ok_or("if cond underflow")?;
+                let height = stack.len() - params.len();
+                let then_bb = b.new_block(false)?;
+                let else_bb = b.new_block(false)?;
+                let merge_bb = b.new_block(false)?;
+                let carried = scan.take_locals(pc);
+                let n_new = results.len().saturating_add(carried.len());
+                if b.ir.val_tys.len().saturating_add(n_new) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                for &rt in &results {
+                    b.add_block_param(merge_bb, rt);
+                }
+                for &lx in &carried {
+                    b.add_block_param(merge_bb, local_tys[lx as usize]);
+                }
+                b.terminate(Term::BranchIf {
+                    cond,
+                    then_bb,
+                    then_args: ValRange::EMPTY,
+                    else_bb,
+                    else_args: ValRange::EMPTY,
+                });
+                b.add_pred(then_bb);
+                b.add_pred(else_bb);
+                b.cur_bb = then_bb;
+                let param_entries = stack.len() - height;
+                total_if_snapshot_entries = total_if_snapshot_entries.saturating_add(param_entries);
+                if total_if_snapshot_entries > MAX_IF_SNAPSHOT_ENTRIES {
+                    return Err(format!(
+                        "x64: function {func_index} if-nesting snapshot budget ({total_if_snapshot_entries}) exceeds cap {MAX_IF_SNAPSHOT_ENTRIES}"
+                    ));
+                }
+                let if_entry_params = stack[height..].to_vec();
+                let if_undo_mark = local_undo.len();
+                active_if_then_depth += 1;
+                frames.push(BuildFrame {
+                    kind: FrameKind::If,
+                    height,
+                    params_len: params.len(),
+                    results,
+                    target_bb: merge_bb,
+                    carried_locals: carried,
+                    else_bb: Some(else_bb),
+                    if_entry_params,
+                    if_undo_mark,
+                    has_else: false,
+                    unreachable: false,
+                    try_state: None,
+                });
+            }
+            0x1f => {
+                // try_table
+                let Immediate::TryTable(ref tt) = insn.immediate else {
+                    return Err("try_table immediate".into());
+                };
+                let (params, results) = block_type_tys(module, &tt.block)?;
+                let height = stack.len() - params.len();
+                let merge_bb = b.new_block(false)?;
+                let catch_bb = b.new_block(false)?;
+                let carried = scan.take_locals(pc);
+                let n_new = results
+                    .len()
+                    .saturating_add(carried.len().saturating_mul(2));
+                if b.ir.val_tys.len().saturating_add(n_new) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                for &rt in &results {
+                    b.add_block_param(merge_bb, rt);
+                }
+                for &lx in &carried {
+                    b.add_block_param(merge_bb, local_tys[lx as usize]);
+                    b.add_block_param(catch_bb, local_tys[lx as usize]);
+                }
+                let catches = tt
+                    .catches
+                    .iter()
+                    .map(|c| (c.kind, c.tag, c.label))
+                    .collect();
+                frames.push(BuildFrame {
+                    kind: FrameKind::TryTable,
+                    height,
+                    params_len: params.len(),
+                    results,
+                    target_bb: merge_bb,
+                    carried_locals: carried,
+                    else_bb: None,
+                    if_entry_params: Vec::new(),
+                    if_undo_mark: 0,
+                    has_else: false,
+                    unreachable: false,
+                    try_state: Some(Box::new(TryTableState {
+                        catch_bb,
+                        catches,
+                        entry_locals: locals.clone(),
+                    })),
+                });
+            }
+            0x08 => {
+                // throw tag
+                let tag = imm_idx()?;
+                let fti = *module
+                    .tags
+                    .get(tag as usize)
+                    .ok_or("throw tag out of range")?;
+                let tag_ty = module
+                    .module_types
+                    .get(fti as usize)
+                    .ok_or("throw tag type")?;
+                let n = tag_ty.params.len();
+                let at = stack.len() - n;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+                let h = b.emit(Ty::I64, Op::ExnAlloc { tag, args });
+                b.emit_void(Op::ExnSetActive(h));
+                if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                    let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
+                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
+                    for &lx in &tf.carried_locals {
+                        cargs.push(locals[lx as usize]);
+                    }
+                    let vr = b.ir.push_pool(&cargs)?;
+                    b.terminate(Term::Jump {
+                        target: catch_bb,
+                        args: vr,
+                    });
+                    b.add_pred(catch_bb);
+                } else {
+                    b.terminate(Term::ThrowActive);
+                }
+                frames.last_mut().unwrap().unreachable = true;
+            }
+            0x0a => {
+                // throw_ref
+                let exn_val = stack.pop().ok_or("throw_ref val")?;
+                let trap_bb = b.new_block(false)?;
+                let throw_bb = b.new_block(false)?;
+                let is_null = b.emit(Ty::I32, Op::I64Eqz(exn_val));
+                b.terminate(Term::BranchIf {
+                    cond: is_null,
+                    then_bb: trap_bb,
+                    then_args: ValRange::EMPTY,
+                    else_bb: throw_bb,
+                    else_args: ValRange::EMPTY,
+                });
+                b.add_pred(trap_bb);
+                b.add_pred(throw_bb);
+                b.cur_bb = trap_bb;
+                b.emit_void(Op::Trap(TRAP_INDIRECT_CALL));
+                b.terminate(Term::Unreachable);
+                b.cur_bb = throw_bb;
+                b.emit_void(Op::ExnSetActive(exn_val));
+                if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                    let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
+                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
+                    for &lx in &tf.carried_locals {
+                        cargs.push(locals[lx as usize]);
+                    }
+                    let vr = b.ir.push_pool(&cargs)?;
+                    b.terminate(Term::Jump {
+                        target: catch_bb,
+                        args: vr,
+                    });
+                    b.add_pred(catch_bb);
+                } else {
+                    b.terminate(Term::ThrowActive);
+                }
+                frames.last_mut().unwrap().unreachable = true;
+            }
+            0x05 => {
+                // else
+                let f = frames.last().ok_or("else without if")?;
+                if !f.unreachable {
+                    let args_r = build_branch_args(&mut b, &stack, &locals, f)?;
+                    let target = f.target_bb;
+                    b.terminate(Term::Jump {
+                        target,
+                        args: args_r,
+                    });
+                    b.add_pred(target);
+                }
+                let f = frames.last_mut().unwrap();
+                debug_assert!(!f.has_else && active_if_then_depth > 0);
+                f.has_else = true;
+                f.unreachable = false;
+                dead = 0;
+                b.cur_bb = f.else_bb.unwrap();
+                stack.truncate(f.height);
+                stack.extend_from_slice(&f.if_entry_params);
+                active_if_then_depth -= 1;
+                while local_undo.len() > f.if_undo_mark {
+                    let (lx, old_val) = local_undo.pop().unwrap();
+                    locals[lx as usize] = old_val;
+                }
+            }
+            0x0b => {
+                // end
+                let f = frames.pop().ok_or("end without frame")?;
+                match f.kind {
+                    FrameKind::Function => {
+                        if !f.unreachable {
+                            let base = stack.len() - f.results.len();
+                            let vals = b.ir.push_pool(&stack[base..])?;
+                            b.terminate(Term::Return { vals });
+                        }
+                        break;
+                    }
+                    FrameKind::Loop => {
+                        if f.unreachable {
+                            frames.last_mut().unwrap().unreachable = true;
+                        } else {
+                            let res_vals = stack[stack.len() - f.results.len()..].to_vec();
+                            stack.truncate(f.height);
+                            stack.extend(res_vals);
+                        }
+                    }
+                    FrameKind::Block | FrameKind::If | FrameKind::TryTable => {
+                        if !f.unreachable {
+                            let args_r = build_branch_args(&mut b, &stack, &locals, &f)?;
+                            let target = f.target_bb;
+                            b.terminate(Term::Jump {
+                                target,
+                                args: args_r,
+                            });
+                            b.add_pred(target);
+                        }
+                        if let Some(ts) = f.try_state
+                            && b.ir.blocks[ts.catch_bb.0 as usize].preds > 0
+                        {
+                            // Build catch dispatcher using `catch_locals` without mutating `locals`/`local_undo`.
+                            let mut catch_locals = ts.entry_locals;
+                            let cparams = b.ir.blocks[ts.catch_bb.0 as usize].params.clone();
+                            for (&lx, &lv) in f.carried_locals.iter().zip(&cparams) {
+                                catch_locals[lx as usize] = lv;
+                            }
+                            b.cur_bb = ts.catch_bb;
+                            let exn = b.emit(Ty::I64, Op::ExnGetActive);
+                            let exn_tag = if ts.catches.iter().any(|(_, t, _)| t.is_some()) {
+                                Some(b.emit(Ty::I32, Op::ExnGetTag(exn)))
+                            } else {
+                                None
+                            };
+                            let mut matched_all = false;
+                            for &(kind, tag_opt, label) in &ts.catches {
+                                let match_bb = b.new_block(false)?;
+                                let next_bb = if let Some(tag_idx) = tag_opt {
+                                    let nbb = b.new_block(false)?;
+                                    let tc = if module.target
+                                        == crate::x64::module::X64Target::StoreCdylib
+                                    {
+                                        b.emit(Ty::I32, Op::TagId(tag_idx))
+                                    } else {
+                                        b.const_i32(tag_idx as i32)
+                                    };
+                                    let eq = b.emit_i32_cmp(CmpOp::Eq, exn_tag.unwrap(), tc);
+                                    b.terminate(Term::BranchIf {
+                                        cond: eq,
+                                        then_bb: match_bb,
+                                        then_args: ValRange::EMPTY,
+                                        else_bb: nbb,
+                                        else_args: ValRange::EMPTY,
+                                    });
+                                    b.add_pred(match_bb);
+                                    b.add_pred(nbb);
+                                    Some(nbb)
+                                } else {
+                                    b.terminate(Term::Jump {
+                                        target: match_bb,
+                                        args: ValRange::EMPTY,
+                                    });
+                                    b.add_pred(match_bb);
+                                    None
+                                };
+                                b.cur_bb = match_bb;
+                                b.emit_void(Op::ExnClearActive);
+                                let mut vals = Vec::new();
+                                if let Some(tag_idx) = tag_opt {
+                                    let fti = module.tags[tag_idx as usize] as usize;
+                                    for (field_i, &vt) in
+                                        module.module_types[fti].params.iter().enumerate()
+                                    {
+                                        let ty = Ty::from_val(vt);
+                                        vals.push(b.emit(
+                                            ty,
+                                            Op::ExnGetPayload {
+                                                handle: exn,
+                                                tag: tag_idx,
+                                                field: field_i as u32,
+                                                ty,
+                                            },
+                                        ));
+                                    }
+                                }
+                                if kind == 1 || kind == 3 {
+                                    vals.push(exn);
+                                }
+                                let tfi = frames.len() - 1 - label as usize;
+                                let tf = &frames[tfi];
+                                if tf.kind == FrameKind::Function {
+                                    let vr = b.ir.push_pool(&vals)?;
+                                    b.terminate(Term::Return { vals: vr });
+                                } else {
+                                    for &lx in &tf.carried_locals {
+                                        vals.push(catch_locals[lx as usize]);
+                                    }
+                                    let vr = b.ir.push_pool(&vals)?;
+                                    let tgt = tf.target_bb;
+                                    b.terminate(Term::Jump {
+                                        target: tgt,
+                                        args: vr,
+                                    });
+                                    b.add_pred(tgt);
+                                }
+                                if let Some(nbb) = next_bb {
+                                    b.cur_bb = nbb;
+                                } else {
+                                    matched_all = true;
+                                    break;
+                                }
+                            }
+                            if !matched_all {
+                                if let Some(enc) = frames
+                                    .iter()
+                                    .rev()
+                                    .find(|fr| fr.kind == FrameKind::TryTable)
+                                {
+                                    let enc_bb = enc.try_state.as_ref().unwrap().catch_bb;
+                                    let mut enc_args = Vec::with_capacity(enc.carried_locals.len());
+                                    for &lx in &enc.carried_locals {
+                                        enc_args.push(catch_locals[lx as usize]);
+                                    }
+                                    let vr = b.ir.push_pool(&enc_args)?;
+                                    b.terminate(Term::Jump {
+                                        target: enc_bb,
+                                        args: vr,
+                                    });
+                                    b.add_pred(enc_bb);
+                                } else {
+                                    b.terminate(Term::ThrowActive);
+                                }
+                            }
+                        }
+                        if f.kind == FrameKind::If && !f.has_else {
+                            // Unwind `then`-branch local mutations back to exact `if`-entry state,
+                            // then emit implicit else -> merge_bb edge carrying entry params & locals.
+                            debug_assert!(active_if_then_depth > 0);
+                            active_if_then_depth -= 1;
+                            while local_undo.len() > f.if_undo_mark {
+                                let (lx, old_val) = local_undo.pop().unwrap();
+                                locals[lx as usize] = old_val;
+                            }
+                            b.cur_bb = f.else_bb.unwrap();
+                            let mut args = Vec::with_capacity(
+                                f.if_entry_params.len() + f.carried_locals.len(),
+                            );
+                            args.extend_from_slice(&f.if_entry_params);
+                            for &lx in &f.carried_locals {
+                                args.push(locals[lx as usize]);
+                            }
+                            let args_r = b.ir.push_pool(&args)?;
+                            b.terminate(Term::Jump {
+                                target: f.target_bb,
+                                args: args_r,
+                            });
+                            b.add_pred(f.target_bb);
+                        }
+                        if b.ir.blocks[f.target_bb.0 as usize].preds == 0 {
+                            frames.last_mut().unwrap().unreachable = true;
+                        } else {
+                            b.cur_bb = f.target_bb;
+                            stack.truncate(f.height);
+                            let mparams = b.ir.blocks[f.target_bb.0 as usize].params.clone();
+                            let n_res = f.results.len();
+                            for &rv in &mparams[..n_res] {
+                                stack.push(rv);
+                            }
+                            for (&lx, &lv) in f.carried_locals.iter().zip(&mparams[n_res..]) {
+                                set_local(
+                                    &mut locals,
+                                    &mut local_undo,
+                                    active_if_then_depth,
+                                    &mut total_if_snapshot_entries,
+                                    lx as usize,
+                                    lv,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            0x0c => {
+                // br
+                let depth = imm_idx()? as usize;
+                let fi = frames.len() - 1 - depth;
+                let f = &frames[fi];
+                if f.kind == FrameKind::Function {
+                    let base = stack.len() - f.results.len();
+                    let vals = b.ir.push_pool(&stack[base..])?;
+                    b.terminate(Term::Return { vals });
+                } else {
+                    let args_r = build_branch_args(&mut b, &stack, &locals, f)?;
+                    let target = f.target_bb;
+                    b.terminate(Term::Jump {
+                        target,
+                        args: args_r,
+                    });
+                    b.add_pred(target);
+                }
+                frames.last_mut().unwrap().unreachable = true;
+            }
+            0x0d => {
+                // br_if
+                let depth = imm_idx()? as usize;
+                let cond = stack.pop().ok_or("br_if cond")?;
+                let fi = frames.len() - 1 - depth;
+                let fall_bb = b.new_block(false)?;
+                if frames[fi].kind == FrameKind::Function {
+                    let ret_bb = b.new_block(false)?;
+                    let n_res = frames[fi].results.len();
+                    let ret_vals = stack[stack.len() - n_res..].to_vec();
+                    b.terminate(Term::BranchIf {
+                        cond,
+                        then_bb: ret_bb,
+                        then_args: ValRange::EMPTY,
+                        else_bb: fall_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(ret_bb);
+                    b.add_pred(fall_bb);
+                    b.cur_bb = ret_bb;
+                    let vr = b.ir.push_pool(&ret_vals)?;
+                    b.terminate(Term::Return { vals: vr });
+                    b.cur_bb = fall_bb;
+                } else {
+                    let args_r = build_branch_args(&mut b, &stack, &locals, &frames[fi])?;
+                    let target = frames[fi].target_bb;
+                    b.terminate(Term::BranchIf {
+                        cond,
+                        then_bb: target,
+                        then_args: args_r,
+                        else_bb: fall_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(target);
+                    b.add_pred(fall_bb);
+                    b.cur_bb = fall_bb;
+                }
+            }
+            0x0e => {
+                // br_table
+                let Immediate::BrTable(ref raw_targets, raw_default) = insn.immediate else {
+                    return Err("br_table immediate".into());
+                };
+                let idx = stack.pop().ok_or("br_table idx")?;
+                let mut ret_bb_cache: Option<BlockId> = None;
+                let mut depth_cache: HashMap<u32, (BlockId, ValRange)> = HashMap::new();
+                let mut unique_edges: Vec<(BlockId, ValRange)> = Vec::new();
+                let mut resolve_depth = |b: &mut Builder, d: u32| -> Res<(BlockId, ValRange)> {
+                    if let Some(&cached) = depth_cache.get(&d) {
+                        return Ok(cached);
+                    }
+                    let fi = frames.len() - 1 - d as usize;
+                    let f = &frames[fi];
+                    let resolved = if f.kind == FrameKind::Function {
+                        let rbb = match ret_bb_cache {
+                            Some(bb) => bb,
+                            None => {
+                                let bb = b.new_block(false)?;
+                                let saved = b.cur_bb;
+                                b.cur_bb = bb;
+                                let base = stack.len() - f.results.len();
+                                let vr = b.ir.push_pool(&stack[base..])?;
+                                b.terminate(Term::Return { vals: vr });
+                                b.cur_bb = saved;
+                                ret_bb_cache = Some(bb);
+                                bb
+                            }
+                        };
+                        b.add_pred(rbb);
+                        (rbb, ValRange::EMPTY)
+                    } else {
+                        let args_r = build_branch_args(b, &stack, &locals, f)?;
+                        b.add_pred(f.target_bb);
+                        (f.target_bb, args_r)
+                    };
+                    depth_cache.insert(d, resolved);
+                    unique_edges.push(resolved);
+                    Ok(resolved)
+                };
+                let mut targets = Vec::with_capacity(raw_targets.len());
+                for &d in raw_targets.iter() {
+                    targets.push(resolve_depth(&mut b, d)?);
+                }
+                let default = resolve_depth(&mut b, raw_default)?;
+                let tid = b.ir.br_tables.len() as u32;
+                b.ir.br_tables.push(BrTableData {
+                    targets,
+                    default,
+                    unique_edges,
+                });
+                b.terminate(Term::BrTable {
+                    idx,
+                    table_idx: tid,
+                });
+                frames.last_mut().unwrap().unreachable = true;
+            }
+            0x0f => {
+                // return
+                let n_res = frames[0].results.len();
+                let base = stack.len() - n_res;
+                let vals = b.ir.push_pool(&stack[base..])?;
+                b.terminate(Term::Return { vals });
+                frames.last_mut().unwrap().unreachable = true;
+            }
+            0x10 => {
+                // call
+                let f = imm_idx()? as usize;
+                let fty = module.func_type(f).ok_or("call func index")?;
+                let n = fty.params.len();
+                let at = stack.len() - n;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+                if b.ir.val_tys.len().saturating_add(fty.results.len()) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                if let Some(tf) = frames
+                    .iter()
+                    .rev()
+                    .find(|fr| fr.kind == FrameKind::TryTable)
+                {
+                    let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
+                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
+                    for &lx in &tf.carried_locals {
+                        cargs.push(locals[lx as usize]);
+                    }
+                    let catch_args = b.ir.push_pool(&cargs)?;
+                    let ok_bb = b.new_block(false)?;
+                    let mut rets_vec = Vec::with_capacity(fty.results.len());
+                    for &rt in &fty.results {
+                        rets_vec.push(b.add_block_param(ok_bb, Ty::from_val(rt)));
+                    }
+                    b.terminate(Term::CallCatch {
+                        func: f as u32,
+                        args,
+                        ok_bb,
+                        catch_bb,
+                        catch_args,
+                    });
+                    b.add_pred(ok_bb);
+                    b.add_pred(catch_bb);
+                    b.cur_bb = ok_bb;
+                    stack.extend(rets_vec);
+                } else {
+                    let mut rets_vec = Vec::with_capacity(fty.results.len());
+                    for &rt in &fty.results {
+                        let v = b.ir.push_val(Ty::from_val(rt));
+                        b.consts.push(None);
+                        rets_vec.push(v);
+                    }
+                    let rets = b.ir.push_pool(&rets_vec)?;
+                    b.emit_void(Op::Call {
+                        func: f as u32,
+                        args,
+                        rets,
+                    });
+                    stack.extend(rets_vec);
+                }
+            }
+            0x11 | 0x14 => {
+                // call_indirect / call_ref
+                let (ti, tbl) = if op == 0x11 {
+                    let Immediate::Pair(ti, tbl) = insn.immediate else {
+                        return Err("call_indirect immediate".into());
+                    };
+                    (ti, tbl)
+                } else {
+                    (imm_idx()?, u32::MAX)
+                };
+                let &ci_id = module
+                    .ci_index
+                    .get(&(tbl, ti))
+                    .ok_or("call_indirect/call_ref not registered")?;
+                let fty = module
+                    .module_types
+                    .get(ti as usize)
+                    .ok_or("call_indirect/call_ref type")?;
+                let idx = stack.pop().ok_or("ci idx")?;
+                let n = fty.params.len();
+                let at = stack.len() - n;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+                if b.ir.val_tys.len().saturating_add(fty.results.len()) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                if let Some(tf) = frames
+                    .iter()
+                    .rev()
+                    .find(|fr| fr.kind == FrameKind::TryTable)
+                {
+                    let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
+                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
+                    for &lx in &tf.carried_locals {
+                        cargs.push(locals[lx as usize]);
+                    }
+                    let catch_args = b.ir.push_pool(&cargs)?;
+                    let ok_bb = b.new_block(false)?;
+                    let mut rets_vec = Vec::with_capacity(fty.results.len());
+                    for &rt in &fty.results {
+                        rets_vec.push(b.add_block_param(ok_bb, Ty::from_val(rt)));
+                    }
+                    b.terminate(Term::CallIndirectCatch {
+                        ci_id: ci_id as u32,
+                        idx,
+                        args,
+                        ok_bb,
+                        catch_bb,
+                        catch_args,
+                    });
+                    b.add_pred(ok_bb);
+                    b.add_pred(catch_bb);
+                    b.cur_bb = ok_bb;
+                    stack.extend(rets_vec);
+                } else {
+                    let mut rets_vec = Vec::with_capacity(fty.results.len());
+                    for &rt in &fty.results {
+                        let v = b.ir.push_val(Ty::from_val(rt));
+                        b.consts.push(None);
+                        rets_vec.push(v);
+                    }
+                    let rets = b.ir.push_pool(&rets_vec)?;
+                    b.emit_void(Op::CallIndirect {
+                        ci_id: ci_id as u32,
+                        idx,
+                        args,
+                        rets,
+                    });
+                    stack.extend(rets_vec);
+                }
+            }
+            0x12 => {
+                // return_call
+                let f = imm_idx()? as usize;
+                let fty = module.func_type(f).ok_or("return_call func index")?;
+                let n = fty.params.len();
+                let at = stack.len() - n;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+                b.terminate(Term::ReturnCall {
+                    func: f as u32,
+                    args,
+                });
+                frames.last_mut().unwrap().unreachable = true;
+            }
+            0x13 | 0x15 => {
+                // return_call_indirect / return_call_ref
+                let (ti, tbl) = if op == 0x13 {
+                    let Immediate::Pair(ti, tbl) = insn.immediate else {
+                        return Err("return_call_indirect immediate".into());
+                    };
+                    (ti, tbl)
+                } else {
+                    (imm_idx()?, u32::MAX)
+                };
+                let &ci_id = module
+                    .ci_index
+                    .get(&(tbl, ti))
+                    .ok_or("return_call_indirect/return_call_ref not registered")?;
+                let fty = module
+                    .module_types
+                    .get(ti as usize)
+                    .ok_or("return_call_indirect/return_call_ref type")?;
+                let idx = stack.pop().ok_or("return_ci idx")?;
+                let n = fty.params.len();
+                let at = stack.len() - n;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+                b.terminate(Term::ReturnCallIndirect {
+                    ci_id: ci_id as u32,
+                    idx,
+                    args,
+                });
+                frames.last_mut().unwrap().unreachable = true;
+            }
+            0x1a => {
+                stack.pop().ok_or("drop")?;
+            }
+            0x1b | 0x1c => {
+                let cond = stack.pop().ok_or("select c")?;
+                let bv = stack.pop().ok_or("select b")?;
+                let av = stack.pop().ok_or("select a")?;
+                if let Some(c) = b.as_i32(cond) {
+                    stack.push(if c != 0 { av } else { bv });
+                } else if b.const_fold && av == bv {
+                    stack.push(av);
+                } else {
+                    let t = b.ir.val_tys[av.0 as usize];
+                    let r = b.emit(t, Op::Select { cond, a: av, b: bv });
+                    stack.push(r);
+                }
+            }
+            0x20 => {
+                let x = imm_idx()? as usize;
+                stack.push(locals[x]);
+            }
+            0x21 => {
+                let x = imm_idx()? as usize;
+                let v = stack.pop().ok_or("local.set")?;
+                set_local(
+                    &mut locals,
+                    &mut local_undo,
+                    active_if_then_depth,
+                    &mut total_if_snapshot_entries,
+                    x,
+                    v,
+                )?;
+            }
+            0x22 => {
+                let x = imm_idx()? as usize;
+                let v = *stack.last().ok_or("local.tee")?;
+                set_local(
+                    &mut locals,
+                    &mut local_undo,
+                    active_if_then_depth,
+                    &mut total_if_snapshot_entries,
+                    x,
+                    v,
+                )?;
+            }
+            0x23 => {
+                let x = imm_idx()? as usize;
+                let (vt, _) = module.globals[x];
+                let v = if let Some(c) = module.global_consts[x] {
+                    match c {
+                        X64ConstVal::I32(k) => b.const_i32(k),
+                        X64ConstVal::I64(k) => b.const_i64(k),
+                        X64ConstVal::F32(bits) => b.emit(Ty::F32, Op::ConstF32(bits)),
+                        X64ConstVal::F64(bits) => b.emit(Ty::F64, Op::ConstF64(bits)),
+                        X64ConstVal::V128(bytes) => {
+                            let idx = b.ir.v128_consts.len() as u32;
+                            b.ir.v128_consts.push(bytes);
+                            b.emit(Ty::V128, Op::ConstV128(idx))
+                        }
+                        X64ConstVal::RefNull => match module.val_ref_kind(vt) {
+                            ValRefKind::GcRef => b.emit(Ty::I64, Op::GcNull),
+                            ValRefKind::ExternRef => b.emit(Ty::I64, Op::ExternNull),
+                            ValRefKind::None => b.const_i64(0),
+                        },
+                        X64ConstVal::FuncRef(f) => {
+                            if module.target == crate::x64::module::X64Target::StoreCdylib {
+                                b.emit(Ty::I64, Op::FuncRef(f))
+                            } else {
+                                b.const_i64(i64::from(f) + 1)
+                            }
+                        }
+                        X64ConstVal::I31(enc) => b.emit(Ty::I64, Op::GcConstI31(enc)),
+                        X64ConstVal::ExternI31(enc) => b.emit(Ty::I64, Op::ExternConstI31(enc)),
+                        X64ConstVal::RuntimeGc => {
+                            unreachable!("RuntimeGc globals are never folded")
+                        }
+                    }
+                } else {
+                    b.emit(Ty::from_val(vt), Op::GlobalGet(x as u32))
+                };
+                stack.push(v);
+            }
+            0x24 => {
+                let x = imm_idx()?;
+                let v = stack.pop().ok_or("global.set")?;
+                if module
+                    .global_consts
+                    .get(x as usize)
+                    .and_then(|c| *c)
+                    .is_none()
+                {
+                    b.emit_void(Op::GlobalSet(x, v));
+                }
+            }
+            0x25 => {
+                let t = imm_idx()?;
+                if !module.mut_extern_tables.contains_key(&t) && !module.dyn_tables.contains_key(&t)
+                {
+                    return Err(format!("table.get on unsupported table {t}"));
+                }
+                let idx = stack.pop().ok_or("table.get idx")?;
+                let r = b.emit(Ty::I64, Op::TableGet { table: t, idx });
+                stack.push(r);
+            }
+            0x26 => {
+                let t = imm_idx()?;
+                if !module.mut_extern_tables.contains_key(&t) && !module.dyn_tables.contains_key(&t)
+                {
+                    return Err(format!("table.set on unsupported table {t}"));
+                }
+                let val = stack.pop().ok_or("table.set val")?;
+                let idx = stack.pop().ok_or("table.set idx")?;
+                b.emit_void(Op::TableSet { table: t, idx, val });
+            }
+            0xd0 => {
+                let v = if module.uses_gc
+                    && let Immediate::Heap(ht) = insn.immediate
+                {
+                    match module.heap_ref_family(ht) {
+                        GcRefFamily::Any => b.emit(Ty::I64, Op::GcNull),
+                        GcRefFamily::Extern => b.emit(Ty::I64, Op::ExternNull),
+                        GcRefFamily::Func | GcRefFamily::Exn => b.const_i64(0),
+                    }
+                } else {
+                    b.const_i64(0)
+                };
+                stack.push(v);
+            }
+            0xd1 => {
+                let v = stack.pop().ok_or("ref.is_null")?;
+                let r = b.emit(Ty::I32, Op::I64Eqz(v));
+                stack.push(r);
+            }
+            0xd2 => {
+                let f = imm_idx()?;
+                let v = if module.target == crate::x64::module::X64Target::StoreCdylib {
+                    b.emit(Ty::I64, Op::FuncRef(f))
+                } else {
+                    b.const_i64(i64::from(f) + 1)
+                };
+                stack.push(v);
+            }
+            0xd3 => {
+                let bv = stack.pop().ok_or("ref.eq b")?;
+                let av = stack.pop().ok_or("ref.eq a")?;
+                let r = b.emit(Ty::I32, Op::RefEq(av, bv));
+                stack.push(r);
+            }
+            0xfb00..=0xfb17 | 0xfb1a..=0xfb1e => {
+                gc::lower(&mut b, &mut stack, insn, module, imm_idx)?
+            }
+            0xfb18 | 0xfb19 => {
+                // br_on_cast / br_on_cast_fail
+                let Immediate::Cast {
+                    flags,
+                    label,
+                    from: _,
+                    to,
+                } = insn.immediate
+                else {
+                    return Err("br_on_cast immediate".into());
+                };
+                let depth = label as usize;
+                let fi = frames.len() - 1 - depth;
+                let r = *stack.last().ok_or("br_on_cast ref")?;
+                let to_nullable = (flags & 0x02) != 0;
+                let heap = GcHeapTarget::from_heap(module, to);
+                let cond = b.emit(
+                    Ty::I32,
+                    Op::RefTest {
+                        val: r,
+                        nullable: to_nullable,
+                        heap,
+                    },
+                );
+                let cmp_op = if op == 0xfb18 { CmpOp::Ne } else { CmpOp::Eq };
+                let fall_bb = b.new_block(false)?;
+                if frames[fi].kind == FrameKind::Function {
+                    let n_res = frames[fi].results.len();
+                    let rv = stack[stack.len() - n_res..].to_vec();
+                    let ret_bb = b.new_block(false)?;
+                    b.terminate(Term::CmpBranch {
+                        kind: CmpBranchKind::I32Imm(cmp_op, 0),
+                        a: cond,
+                        b: cond,
+                        then_bb: ret_bb,
+                        then_args: ValRange::EMPTY,
+                        else_bb: fall_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(ret_bb);
+                    b.add_pred(fall_bb);
+                    b.cur_bb = ret_bb;
+                    let vr = b.ir.push_pool(&rv)?;
+                    b.terminate(Term::Return { vals: vr });
+                    b.cur_bb = fall_bb;
+                } else {
+                    let args_r = build_branch_args(&mut b, &stack, &locals, &frames[fi])?;
+                    let target = frames[fi].target_bb;
+                    b.terminate(Term::CmpBranch {
+                        kind: CmpBranchKind::I32Imm(cmp_op, 0),
+                        a: cond,
+                        b: cond,
+                        then_bb: target,
+                        then_args: args_r,
+                        else_bb: fall_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(target);
+                    b.add_pred(fall_bb);
+                    b.cur_bb = fall_bb;
+                }
+            }
+            0xd4 => {
+                // ref.as_non_null: traps with TRAP_INDIRECT_CALL (mapped to NullReference) if 0.
+                let r = *stack.last().ok_or("ref.as_non_null")?;
+                if b.as_i64(r) == Some(0) {
+                    b.emit_void(Op::Trap(TRAP_INDIRECT_CALL));
+                    b.terminate(Term::Unreachable);
+                    frames.last_mut().unwrap().unreachable = true;
+                } else {
+                    let trap_bb = b.new_block(false)?;
+                    let ok_bb = b.new_block(false)?;
+                    b.terminate(Term::CmpBranch {
+                        kind: CmpBranchKind::I64Imm(CmpOp::Eq, 0),
+                        a: r,
+                        b: r,
+                        then_bb: trap_bb,
+                        then_args: ValRange::EMPTY,
+                        else_bb: ok_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(trap_bb);
+                    b.add_pred(ok_bb);
+                    b.cur_bb = trap_bb;
+                    b.emit_void(Op::Trap(TRAP_INDIRECT_CALL));
+                    b.terminate(Term::Unreachable);
+                    b.cur_bb = ok_bb;
+                }
+            }
+            0xd5 | 0xd6 => {
+                // br_on_null / br_on_non_null
+                let depth = imm_idx()? as usize;
+                let fi = frames.len() - 1 - depth;
+                let fall_bb = b.new_block(false)?;
+                let (r, cmp_op, taken_ret_vals, taken_branch_args) = if op == 0xd5 {
+                    let r = stack.pop().ok_or("br_on_null ref")?;
+                    if frames[fi].kind == FrameKind::Function {
+                        let n_res = frames[fi].results.len();
+                        let rv = stack[stack.len() - n_res..].to_vec();
+                        (r, CmpOp::Eq, Some(rv), ValRange::EMPTY)
+                    } else {
+                        let args_r = build_branch_args(&mut b, &stack, &locals, &frames[fi])?;
+                        (r, CmpOp::Eq, None, args_r)
+                    }
+                } else {
+                    let r = *stack.last().ok_or("br_on_non_null ref")?;
+                    if frames[fi].kind == FrameKind::Function {
+                        let n_res = frames[fi].results.len();
+                        let rv = stack[stack.len() - n_res..].to_vec();
+                        stack.pop();
+                        (r, CmpOp::Ne, Some(rv), ValRange::EMPTY)
+                    } else {
+                        let args_r = build_branch_args(&mut b, &stack, &locals, &frames[fi])?;
+                        stack.pop();
+                        (r, CmpOp::Ne, None, args_r)
+                    }
+                };
+                if let Some(ret_vals) = taken_ret_vals {
+                    let ret_bb = b.new_block(false)?;
+                    b.terminate(Term::CmpBranch {
+                        kind: CmpBranchKind::I64Imm(cmp_op, 0),
+                        a: r,
+                        b: r,
+                        then_bb: ret_bb,
+                        then_args: ValRange::EMPTY,
+                        else_bb: fall_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(ret_bb);
+                    b.add_pred(fall_bb);
+                    b.cur_bb = ret_bb;
+                    let vr = b.ir.push_pool(&ret_vals)?;
+                    b.terminate(Term::Return { vals: vr });
+                    b.cur_bb = fall_bb;
+                } else {
+                    let target = frames[fi].target_bb;
+                    b.terminate(Term::CmpBranch {
+                        kind: CmpBranchKind::I64Imm(cmp_op, 0),
+                        a: r,
+                        b: r,
+                        then_bb: target,
+                        then_args: taken_branch_args,
+                        else_bb: fall_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(target);
+                    b.add_pred(fall_bb);
+                    b.cur_bb = fall_bb;
+                }
+                if op == 0xd5 {
+                    // br_on_null fallthrough keeps the non-null reference on the stack.
+                    stack.push(r);
+                }
+            }
+            0x28..=0x40
+            | 0xfc08..=0xfc11
+            | 0xfd00..=0xfd0b
+            | 0xfd54..=0xfd5d
+            | 0xfe00..=0xfe03
+            | 0xfe10..=0xfe4e => {
+                memory::lower(&mut b, &mut stack, insn, module, &mut frames, imm_idx)?
+            }
+            0x41..=0xc4 | 0xfc00..=0xfc07 | 0xfc13..=0xfc16 => {
+                numeric::lower(&mut b, &mut stack, insn)?
+            }
+            0xfa00..=0xfa13 | 0xfd0c..=0xfd53 | 0xfd5e..=0xfdff => {
+                simd::lower(&mut b, &mut stack, insn, imm_idx)?
+            }
+            _ => {
+                return Err(format!(
+                    "fn {func_index} pc {pc}: unsupported opcode {op:#x}"
+                ));
+            }
+        }
+    }
+
+    let mut ir = b.ir;
+    if opt {
+        optimize_ir_with_budget_and_scratch(&mut ir, budget, opt_scratch)?;
+    }
+    if ir.uses_gc {
+        ir.recompute_val_ref_kinds(module);
+    }
+    Ok(ir)
+}
