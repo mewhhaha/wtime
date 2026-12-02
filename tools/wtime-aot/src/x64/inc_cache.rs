@@ -1873,15 +1873,18 @@ fn read_uleb32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
 pub type WasmShellAndSpans = ([u8; 32], Vec<(usize, usize)>);
 
 /// Quickly scans Wasm section headers to compute `shell_hash` (cryptographic hash of every
-/// non-custom, non-code section + compiler salt + ISA/target/opt/verify + body count) and
-/// exact raw byte spans `(start, end)` of every function body in the code section.
+/// non-custom, non-code section + compiler salt + ISA/target/opt/size/spectre/verify + body count)
+/// and exact raw byte spans `(start, end)` of every function body in the code section.
 ///
 /// Returns `None` on any structural anomaly so callers fall back to full `wtime_validate::validate`.
+#[allow(clippy::too_many_arguments)]
 pub fn scan_wasm_shell_and_body_spans(
     wasm: &[u8],
     salt: &[u8; 32],
     isa: TargetIsa,
     opt: bool,
+    optimize_for_size: bool,
+    spectre_mitigations: bool,
     verify: bool,
     target: super::module::X64Target,
 ) -> Option<WasmShellAndSpans> {
@@ -1898,6 +1901,8 @@ pub fn scan_wasm_shell_and_body_spans(
         u8::from(isa.has_avx2),
         u8::from(isa.has_avx512),
         u8::from(opt),
+        u8::from(optimize_for_size),
+        u8::from(spectre_mitigations),
         u8::from(verify),
         match target {
             super::module::X64Target::BlotCdylib => 0,

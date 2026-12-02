@@ -703,3 +703,18 @@ fn c_escape_str_avoids_hex_absorption_and_trigraphs() {
     assert_eq!(c_escape_str("a??=b"), "\"a\\?\\?=b\"");
     assert_eq!(c_escape_str("\u{00e9}f"), "\"\\303\\251f\"");
 }
+
+#[test]
+fn c_spectre_header_fails_closed_on_unsupported_architectures() {
+    let hdr = super::runtime::WTIME_AOT_RT_H;
+    assert!(
+        hdr.contains(
+            "#error \"WT_SPECTRE_MITIGATIONS requires x86-64 or AArch64 hardware speculation barriers\""
+        ),
+        "expected fail-closed #error for unsupported architectures under WT_SPECTRE_MITIGATIONS"
+    );
+    assert!(
+        !hdr.contains("#define WT_SPEC_BARRIER() __asm__ __volatile__(\"\" ::: \"memory\")"),
+        "C header must not degrade WT_SPEC_BARRIER() to an empty compiler barrier"
+    );
+}

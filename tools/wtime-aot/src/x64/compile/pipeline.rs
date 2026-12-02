@@ -89,6 +89,8 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             &salt,
             opts.isa,
             opts.opt,
+            opts.optimize_for_size,
+            opts.spectre_mitigations,
             opts.verify,
             opts.target,
         )

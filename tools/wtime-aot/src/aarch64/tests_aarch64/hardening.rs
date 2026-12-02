@@ -136,6 +136,11 @@ fn aarch64_spectre_bulk_helpers_and_drop_scrub() {
         let ctx_len = vm
             .read_u64(ctx + crate::x64::OFF_HANDLE_ALLOC_BYTES as u64)
             .unwrap() as usize;
+        let stack_top = vm
+            .read_u64(ctx + crate::x64::OFF_GUEST_STACK_TOP as u64)
+            .unwrap();
+        let stack_sample_len = 256usize;
+        let stack_sample_base = stack_top - stack_sample_len as u64;
 
         // Every region contains non-zero data before drop.
         assert!(
@@ -156,6 +161,12 @@ fn aarch64_spectre_bulk_helpers_and_drop_scrub() {
                 .iter()
                 .any(|&b| b != 0)
         );
+        assert!(
+            vm.read_bytes(stack_sample_base, stack_sample_len)
+                .unwrap()
+                .iter()
+                .any(|&b| b != 0)
+        );
         assert!(vm.read_bytes(ctx, ctx_len).unwrap().iter().any(|&b| b != 0));
 
         vm.x[0] = ctx;
@@ -172,6 +183,10 @@ fn aarch64_spectre_bulk_helpers_and_drop_scrub() {
         );
         assert_eq!(
             all_zero(vm.read_bytes(tbl_base, tbl_len).unwrap()),
+            spectre_mitigations
+        );
+        assert_eq!(
+            all_zero(vm.read_bytes(stack_sample_base, stack_sample_len).unwrap()),
             spectre_mitigations
         );
         assert_eq!(

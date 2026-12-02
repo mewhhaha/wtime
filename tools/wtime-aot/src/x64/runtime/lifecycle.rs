@@ -6,12 +6,13 @@ use super::super::lower::TargetIsa;
 use super::super::module::X64Module;
 use super::super::{
     CtxLayout, EXN_SLAB_BYTES, GUARD_RESERVE_BYTES, GUEST_STACK_FLOOR_HEADROOM,
-    GUEST_STACK_GUARD_BYTES, GUEST_STACK_TOTAL_BYTES, GUEST_STACK_USABLE_BYTES, HELPER_INITIALIZE,
-    INTERNAL_EXN_SIGNAL, OFF_CPU_HAS_CET_SS, OFF_GUARD_RESUME_PC, OFF_GUARD_RESUME_SP,
-    OFF_GUEST_STACK_BASE, OFF_GUEST_STACK_TOP, OFF_HANDLE_ALLOC_BYTES, OFF_HOST_FN, OFF_HOST_RSP,
-    OFF_HOST_USER_CTX, OFF_IN_CALL, OFF_MEM_BASE, OFF_MEM_LEN, OFF_MEM_MAX_PAGES,
-    OFF_MEM_RESERVE_BYTES, OFF_STACK_FLOOR, RodataConsts, TRAP_ALLOC_FAILED, TRAP_MEM_LIMIT,
-    TRAP_MEM_TOO_LARGE, TRAP_OOB, TRAP_UNREACHABLE, TRAP_UNSUPPORTED_ISA, gc_rt,
+    GUEST_STACK_GUARD_BYTES, GUEST_STACK_SCRUB_HEADROOM, GUEST_STACK_TOTAL_BYTES,
+    GUEST_STACK_USABLE_BYTES, HELPER_INITIALIZE, INTERNAL_EXN_SIGNAL, OFF_CPU_HAS_CET_SS,
+    OFF_GUARD_RESUME_PC, OFF_GUARD_RESUME_SP, OFF_GUEST_STACK_BASE, OFF_GUEST_STACK_LOW_WATER,
+    OFF_GUEST_STACK_TOP, OFF_HANDLE_ALLOC_BYTES, OFF_HOST_FN, OFF_HOST_RSP, OFF_HOST_USER_CTX,
+    OFF_IN_CALL, OFF_MEM_BASE, OFF_MEM_LEN, OFF_MEM_MAX_PAGES, OFF_MEM_RESERVE_BYTES,
+    OFF_STACK_FLOOR, RodataConsts, TRAP_ALLOC_FAILED, TRAP_MEM_LIMIT, TRAP_MEM_TOO_LARGE, TRAP_OOB,
+    TRAP_UNREACHABLE, TRAP_UNSUPPORTED_ISA, gc_rt,
 };
 use super::{
     AT_FDCWD_I32, CpuidSource, MADV_NOHUGEPAGE, MAP_PRIVATE_ANON, MAP_PRIVATE_ANON_NORESERVE,
@@ -424,6 +425,13 @@ pub(super) fn emit_export_new(
         Mem::base_disp(Gp::Rbx, GUEST_STACK_TOTAL_BYTES as i32),
     );
     a.mov_mr(true, Mem::base_disp(Gp::R15, OFF_GUEST_STACK_TOP), Gp::Rax);
+    if layout.spectre_mitigations {
+        a.mov_mr(
+            true,
+            Mem::base_disp(Gp::R15, OFF_GUEST_STACK_LOW_WATER),
+            Gp::Rax,
+        );
+    }
     a.lea(
         true,
         Gp::Rax,
@@ -927,8 +935,9 @@ fn emit_x64_scrub_rdi_rcx(a: &mut Asm) {
     a.bind(lbl_done);
 }
 
-/// Unmaps all handle-owned allocations (and scrubs committed linear memory, active dynamic tables,
-/// used exception slab, and `Ctx` before `munmap` when `layout.spectre_mitigations` is enabled).
+/// Unmaps all handle-owned allocations (and scrubs the usable guest stack, committed linear
+/// memory, extra memories, active dynamic tables, used exception slab, GC allocations, and `Ctx`
+/// before `munmap` when `layout.spectre_mitigations` is enabled).
 fn emit_x64_cleanup_ctx(a: &mut Asm, ctx_reg: Gp, layout: &CtxLayout) {
     let spectre = layout.spectre_mitigations;
     let lbl_no_stack = a.new_label();
@@ -937,6 +946,40 @@ fn emit_x64_cleanup_ctx(a: &mut Asm, ctx_reg: Gp, layout: &CtxLayout) {
     a.mov_rm(true, Gp::Rdi, Mem::base_disp(ctx_reg, OFF_GUEST_STACK_BASE));
     a.test_rr(true, Gp::Rdi, Gp::Rdi);
     a.jcc(Cond::E, lbl_no_stack);
+    if spectre {
+        let lbl_skip_stack_scrub = a.new_label();
+        a.mov_rm(true, Gp::Rcx, Mem::base_disp(ctx_reg, OFF_GUEST_STACK_TOP));
+        a.mov_rm(
+            true,
+            Gp::Rdx,
+            Mem::base_disp(ctx_reg, OFF_GUEST_STACK_LOW_WATER),
+        );
+        a.test_rr(true, Gp::Rdx, Gp::Rdx);
+        a.jcc(Cond::E, lbl_skip_stack_scrub);
+        a.cmp_rr(true, Gp::Rdx, Gp::Rcx);
+        a.jcc(Cond::Ae, lbl_skip_stack_scrub);
+        a.lea(
+            true,
+            Gp::Rsi,
+            Mem::base_disp(Gp::Rdi, GUEST_STACK_GUARD_BYTES as i32),
+        );
+        a.lea(
+            true,
+            Gp::Rax,
+            Mem::base_disp(Gp::Rsi, GUEST_STACK_SCRUB_HEADROOM as i32),
+        );
+        a.cmp_rr(true, Gp::Rdx, Gp::Rax);
+        a.lea(
+            true,
+            Gp::Rdi,
+            Mem::base_disp(Gp::Rdx, -(GUEST_STACK_SCRUB_HEADROOM as i32)),
+        );
+        a.cmovcc(Cond::Be, true, Gp::Rdi, Gp::Rsi);
+        a.sub_rr(true, Gp::Rcx, Gp::Rdi);
+        emit_x64_scrub_rdi_rcx(a);
+        a.mov_rm(true, Gp::Rdi, Mem::base_disp(ctx_reg, OFF_GUEST_STACK_BASE));
+        a.bind(lbl_skip_stack_scrub);
+    }
     a.mov_ri64(Gp::Rsi, GUEST_STACK_TOTAL_BYTES as u64);
     a.mov_ri32(Gp::Rax, SYS_MUNMAP);
     a.syscall();

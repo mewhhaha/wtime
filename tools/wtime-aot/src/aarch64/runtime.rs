@@ -16,16 +16,16 @@ use crate::x64::module::{X64ConstVal, X64Module};
 use crate::x64::runtime::{EXPORT_NAMES, RuntimeTables, collect_pure_worker_targets};
 use crate::x64::{
     CtxLayout, EXN_SLAB_BYTES, GUEST_STACK_FLOOR_HEADROOM, GUEST_STACK_GUARD_BYTES,
-    GUEST_STACK_TOTAL_BYTES, GUEST_STACK_USABLE_BYTES, HELPER_EXTRA_MEM_COPY,
-    HELPER_EXTRA_MEM_FILL, HELPER_EXTRA_MEM_GROW, HELPER_HOST_CALL, HELPER_INITIALIZE,
-    HELPER_MEM_COPY, HELPER_MEM_FILL, HELPER_MEM_GROW, HELPER_MEM_INIT, HELPER_READ_GLOBAL,
-    HELPER_TABLE_COPY, HELPER_TABLE_FILL, HELPER_TABLE_GROW, HELPER_TABLE_INIT,
+    GUEST_STACK_SCRUB_HEADROOM, GUEST_STACK_TOTAL_BYTES, GUEST_STACK_USABLE_BYTES,
+    HELPER_EXTRA_MEM_COPY, HELPER_EXTRA_MEM_FILL, HELPER_EXTRA_MEM_GROW, HELPER_HOST_CALL,
+    HELPER_INITIALIZE, HELPER_MEM_COPY, HELPER_MEM_FILL, HELPER_MEM_GROW, HELPER_MEM_INIT,
+    HELPER_READ_GLOBAL, HELPER_TABLE_COPY, HELPER_TABLE_FILL, HELPER_TABLE_GROW, HELPER_TABLE_INIT,
     INTERNAL_EXN_SIGNAL, MAX_ACTIVE_REENTRY_DEPTH, OFF_ACTIVE_DEPTH, OFF_ACTIVE_GUEST_RSP,
-    OFF_GUARD_RESUME_PC, OFF_GUARD_RESUME_SP, OFF_GUEST_STACK_BASE, OFF_GUEST_STACK_TOP,
-    OFF_HANDLE_ALLOC_BYTES, OFF_HOST_FN, OFF_HOST_RSP, OFF_HOST_USER_CTX, OFF_IN_CALL,
-    OFF_MEM_BASE, OFF_MEM_LEN, OFF_MEM_MAX_PAGES, OFF_MEM_RESERVE_BYTES, OFF_STACK_FLOOR,
-    TRAP_ALLOC_FAILED, TRAP_CALL_STACK, TRAP_HOST, TRAP_INDIRECT_CALL, TRAP_MEM_LIMIT,
-    TRAP_MEM_TOO_LARGE, TRAP_OOB, TRAP_TABLE_OOB, TRAP_UNREACHABLE,
+    OFF_GUARD_RESUME_PC, OFF_GUARD_RESUME_SP, OFF_GUEST_STACK_BASE, OFF_GUEST_STACK_LOW_WATER,
+    OFF_GUEST_STACK_TOP, OFF_HANDLE_ALLOC_BYTES, OFF_HOST_FN, OFF_HOST_RSP, OFF_HOST_USER_CTX,
+    OFF_IN_CALL, OFF_MEM_BASE, OFF_MEM_LEN, OFF_MEM_MAX_PAGES, OFF_MEM_RESERVE_BYTES,
+    OFF_STACK_FLOOR, TRAP_ALLOC_FAILED, TRAP_CALL_STACK, TRAP_HOST, TRAP_INDIRECT_CALL,
+    TRAP_MEM_LIMIT, TRAP_MEM_TOO_LARGE, TRAP_OOB, TRAP_TABLE_OOB, TRAP_UNREACHABLE,
 };
 use wtime_types::ValType;
 
@@ -313,6 +313,40 @@ fn emit_a64_cleanup_ctx(a: &mut A64Asm, ctx_reg: Reg, layout: &CtxLayout) {
         Reg::X15,
     );
     a.cbz(true, Reg::X0, skip_s);
+    if spectre {
+        let skip_stack_scrub = a.new_label();
+        emit_load_off(
+            a,
+            Ty::I64,
+            Some(Reg::X3),
+            None,
+            ctx_reg,
+            OFF_GUEST_STACK_TOP,
+            Reg::X15,
+        );
+        emit_load_off(
+            a,
+            Ty::I64,
+            Some(Reg::X2),
+            None,
+            ctx_reg,
+            OFF_GUEST_STACK_LOW_WATER,
+            Reg::X15,
+        );
+        a.cbz(true, Reg::X2, skip_stack_scrub);
+        a.cmp_r(true, Reg::X2, Reg::X3);
+        a.b_cond(Cond::Hs, skip_stack_scrub);
+        a.mov_imm64(Reg::X4, GUEST_STACK_GUARD_BYTES as u64);
+        a.add_r(true, Reg::X4, Reg::X0, Reg::X4);
+        a.mov_imm64(Reg::X5, GUEST_STACK_SCRUB_HEADROOM as u64);
+        a.add_r(true, Reg::X6, Reg::X4, Reg::X5);
+        a.sub_r(true, Reg::X7, Reg::X2, Reg::X5);
+        a.cmp_r(true, Reg::X2, Reg::X6);
+        a.csel(true, Reg::X2, Reg::X7, Reg::X4, Cond::Hi);
+        a.sub_r(true, Reg::X3, Reg::X3, Reg::X2);
+        emit_a64_scrub(a);
+        a.bind(skip_stack_scrub);
+    }
     a.mov_imm64(Reg::X1, GUEST_STACK_TOTAL_BYTES as u64);
     emit_syscall(a, SYS_MUNMAP);
     a.bind(skip_s);
@@ -2450,6 +2484,17 @@ pub fn emit_a64_exports(
             OFF_GUEST_STACK_TOP,
             SGP3,
         );
+        if layout.spectre_mitigations {
+            emit_store_off(
+                &mut a,
+                Ty::I64,
+                Some(Reg::X4),
+                None,
+                CTX_REG,
+                OFF_GUEST_STACK_LOW_WATER,
+                SGP3,
+            );
+        }
         a.mov_imm64(
             Reg::X4,
             (GUEST_STACK_GUARD_BYTES + GUEST_STACK_FLOOR_HEADROOM) as u64,

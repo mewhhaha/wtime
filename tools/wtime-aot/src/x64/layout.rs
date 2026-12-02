@@ -66,6 +66,12 @@ pub const OFF_EXEC_POLICY_PTR: i32 = 232;
 /// Standalone clock policy quantum in nanoseconds (`0` = full resolution, `u64::MAX` = deny,
 /// `1..u64::MAX` = truncate timestamps down to multiples of this quantum).
 pub const OFF_EXEC_CLOCK_QUANTUM: i32 = 240;
+/// Lowest guest stack pointer observed during execution under `--spectre-mitigations`
+/// (initialized to `OFF_GUEST_STACK_TOP` after the usable stack is `mprotect`ed RW; `0` before).
+pub const OFF_GUEST_STACK_LOW_WATER: i32 = 248;
+/// Safety margin below `OFF_GUEST_STACK_LOW_WATER` scrubbed on `--spectre-mitigations` teardown
+/// (covers leaf runtime helpers and red-zone spills while clamped above the guard page).
+pub const GUEST_STACK_SCRUB_HEADROOM: usize = 16 << 10;
 // ---- Multi-module `StoreCdylib` `Ctx` header offsets (reusing `OFF_EXEC_*`, unused by StoreCdylib) ----
 /// Pointer to shared `StoreState` (`*mut StoreState`).
 pub const OFF_STORE_PTR: i32 = 144;

@@ -437,6 +437,29 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         l.asm
             .add_i32_checked(true, Reg::SP, Reg::SP, -l.frame_size, SGP3);
     }
+    if layout.spectre_mitigations && !layout.is_store {
+        l.asm.mov_r(true, SGP1, Reg::SP);
+        emit_load_off(
+            &mut l.asm,
+            Ty::I64,
+            Some(SGP2),
+            None,
+            CTX_REG,
+            crate::x64::OFF_GUEST_STACK_LOW_WATER,
+            SGP3,
+        );
+        l.asm.cmp_r(true, SGP1, SGP2);
+        l.asm.csel(true, SGP2, SGP1, SGP2, Cond::Lo);
+        emit_store_off(
+            &mut l.asm,
+            Ty::I64,
+            Some(SGP2),
+            None,
+            CTX_REG,
+            crate::x64::OFF_GUEST_STACK_LOW_WATER,
+            SGP3,
+        );
+    }
     if l.alloc.has_calls {
         let fp_lr_off = l.saved_fp_lr_off;
         if (fp_lr_off & 7) == 0 && (-512..=504).contains(&fp_lr_off) {

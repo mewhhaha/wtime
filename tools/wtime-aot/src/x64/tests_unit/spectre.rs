@@ -481,3 +481,109 @@ fn x64_audit_spectre_dropped_load_oob_and_remat_addr_select() {
         }
     }
 }
+
+#[test]
+fn x64_vidx_shell_hash_isolates_spectre_and_size_modes_and_stack_scrub_survives_fault() {
+    let wasm = spectre_mitigations_wasm();
+    let salt = [0x5au8; 32];
+    let isa = crate::x64::lower::TargetIsa::default();
+    let (h_default, _) = crate::x64::inc_cache::scan_wasm_shell_and_body_spans(
+        &wasm,
+        &salt,
+        isa,
+        true,
+        false,
+        false,
+        true,
+        crate::x64::module::X64Target::BlotCdylib,
+    )
+    .expect("default vidx shell scan");
+    let (h_spectre, _) = crate::x64::inc_cache::scan_wasm_shell_and_body_spans(
+        &wasm,
+        &salt,
+        isa,
+        true,
+        false,
+        true,
+        true,
+        crate::x64::module::X64Target::BlotCdylib,
+    )
+    .expect("spectre vidx shell scan");
+    let (h_size, _) = crate::x64::inc_cache::scan_wasm_shell_and_body_spans(
+        &wasm,
+        &salt,
+        isa,
+        true,
+        true,
+        false,
+        true,
+        crate::x64::module::X64Target::BlotCdylib,
+    )
+    .expect("size vidx shell scan");
+    assert_ne!(h_default, h_spectre, ".vidx must isolate spectre mode");
+    assert_ne!(h_default, h_size, ".vidx must isolate optimize_for_size");
+    assert_ne!(h_spectre, h_size, ".vidx must isolate spectre vs size");
+
+    // Verify guest-stack mprotect failure under --spectre-mitigations skips scrubbing PROT_NONE
+    // (because OFF_GUEST_STACK_TOP is still zero) and returns cleanly without SIGSEGV.
+    let fault_so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            spectre_mitigations: true,
+            hooks: crate::x64::runtime::RuntimeTestHooks {
+                syscall_fault: crate::x64::runtime::SyscallFault::FailMprotectAt(
+                    crate::x64::runtime::MprotectSite::GuestStack,
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("compile spectre guest-stack fault test");
+    // Also verify AArch64 BlotCdylib compilation with guest-stack scrubbing emits cleanly.
+    let a64_spectre = crate::aarch64::compile_wasm_to_aarch64_so(
+        &wasm,
+        &crate::aarch64::A64CompileOptions {
+            spectre_mitigations: true,
+            ..Default::default()
+        },
+    )
+    .expect("compile aarch64 spectre guest-stack scrub");
+    assert!(!a64_spectre.is_empty());
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = fault_so;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let root = crate::build::create_fresh_test_root("wtime-aot-x64-spectre-stack-fault");
+        let p = root.0.join("fault.so");
+        std::fs::write(&p, &fault_so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&p)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"call run 0\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let stdout = std::str::from_utf8(&out.stdout).unwrap();
+        assert!(
+            stdout.contains("NEW_FAIL") || !out.status.success(),
+            "expected blot_aot_new failure on injected guest-stack mprotect fault, got:\n{stdout}"
+        );
+        // Must exit cleanly with an error code (not killed by SIGSEGV / signal).
+        assert!(
+            out.status.code().is_some(),
+            "guest-stack mprotect fault under --spectre-mitigations crashed with signal: {:?}",
+            out.status
+        );
+    }
+}

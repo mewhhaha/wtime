@@ -300,6 +300,20 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         l.asm
             .mov_mr(true, Mem::base_disp(Gp::Rsp, ptr_slot), SCRATCH_GP1);
     }
+    if layout.spectre_mitigations && !layout.is_store {
+        l.asm.mov_rm(
+            true,
+            SCRATCH_GP1,
+            Mem::base_disp(Gp::R15, crate::x64::OFF_GUEST_STACK_LOW_WATER),
+        );
+        l.asm.cmp_rr(true, Gp::Rsp, SCRATCH_GP1);
+        l.asm.cmovcc(Cond::B, true, SCRATCH_GP1, Gp::Rsp);
+        l.asm.mov_mr(
+            true,
+            Mem::base_disp(Gp::R15, crate::x64::OFF_GUEST_STACK_LOW_WATER),
+            SCRATCH_GP1,
+        );
+    }
 
     // Move incoming Wasm parameters using the unified typed ABI layout shared with `regalloc`.
     if !ir.params.is_empty() {

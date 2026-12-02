@@ -94,12 +94,7 @@ static inline uint64_t wt_spec_clamp_u64(uint64_t idx, uint64_t limit) {
     return idx;
 }
 #else
-#define WT_SPEC_BARRIER() __asm__ __volatile__("" ::: "memory")
-static inline uint64_t wt_spec_clamp_u64(uint64_t idx, uint64_t limit) {
-    (void)limit;
-    WT_SPEC_BARRIER();
-    return idx;
-}
+#error "WT_SPECTRE_MITIGATIONS requires x86-64 or AArch64 hardware speculation barriers"
 #endif
 #if defined(WT_MEM0_MIN_BYTES) && (WT_MEM0_MIN_BYTES >= 16ULL)
 #define WT_SPEC_CLAMP_MEM(at, sz, ml) do { (at) = wt_spec_clamp_u64((at), (uint64_t)(ml) - (uint64_t)(sz) + 1ULL); } while (0)

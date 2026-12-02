@@ -314,16 +314,18 @@ See [`docs/architecture/security-model.md`](../architecture/security-model.md) f
     (`memory32`, `memory64`, extra memories), table (`table.get`/`set`), indirect call
     (`call_indirect`/`call_ref`), `br_table`, and all shared bulk memory/table helper bounds checks
     (`memory.copy`/`fill`/`init`, extra-memory `copy`/`fill`, `table.init`/`copy`/`grow`/`fill`),
-    and zeroes committed linear memory, extra memories, active dynamic tables, used exception-slab
-    bytes, and `Ctx` before `munmap` in `blot_aot_drop` and failing `blot_aot_new` cleanup.
+    and zeroes the usable guest stack, committed linear memory, extra memories, active dynamic
+    tables, used exception-slab bytes, mapped GC allocations, and `Ctx` before `munmap` in
+    `blot_aot_drop` and failing `blot_aot_new` cleanup.
   - `--backend aarch64`: disables guard-page bounds elision and Stage 2 loop BCE/vectorization,
     emits `dsb nsh; isb` after memory, table, indirect call, `br_table`, and all shared bulk
-    memory/table helper bounds checks, and scrubs committed linear memory, extra memories, active
-    dynamic tables, used exception-slab bytes, and `Ctx` before `munmap` in `blot_aot_drop` and
-    failing `blot_aot_new` cleanup.
-  - `--backend c`: defines `WT_SPECTRE_MITIGATIONS`, inserts `WT_SPEC_BARRIER()` on memory, table,
-    `call_indirect`, and `br_table` checks, and volatile-zeroes committed memory and `Ctx` in
+    memory/table helper bounds checks, and scrubs the usable guest stack, committed linear memory,
+    extra memories, active dynamic tables, used exception-slab bytes, and `Ctx` before `munmap` in
     `blot_aot_drop` and failing `blot_aot_new` cleanup.
+  - `--backend c`: defines `WT_SPECTRE_MITIGATIONS`, inserts `WT_SPEC_BARRIER()` on memory, table,
+    `call_indirect`, and `br_table` checks (failing compilation with `#error` on unsupported
+    architectures), and volatile-zeroes committed memory and `Ctx` in `blot_aot_drop` and failing
+    `blot_aot_new` cleanup.
   - `--backend rust`: rejects `--spectre-mitigations` fail-closed (safe Rust cannot emit hardware
     speculation barriers).
 - **Standalone clock controls**: standalone `x64`, `aarch64`, and Goose (`wtime-aot-rt`) runners

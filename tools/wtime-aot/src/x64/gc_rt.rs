@@ -3013,11 +3013,13 @@ pub fn emit_gc_heap_init(a: &mut Asm, layout: &CtxLayout, lbl_fail_alloc: Label)
     }
 }
 
-/// Emits GC heap + element buffer `munmap` cleanup inside `emit_x64_cleanup_ctx`.
+/// Emits GC heap + element buffer `munmap` cleanup inside `emit_x64_cleanup_ctx`
+/// (scrubbing mapped semispaces and element buffers first when `layout.spectre_mitigations` is enabled).
 pub fn emit_gc_heap_cleanup(a: &mut Asm, ctx_reg: Gp, layout: &CtxLayout) {
     let Some(ref gc) = layout.gc else {
         return;
     };
+    let spectre = layout.spectre_mitigations;
     let gc_off = gc.gc_state_off;
     for (ptr_off, cap_off) in [
         (GC_OFF_FROM_BASE, GC_OFF_FROM_CAP),
@@ -3031,6 +3033,13 @@ pub fn emit_gc_heap_cleanup(a: &mut Asm, ctx_reg: Gp, layout: &CtxLayout) {
         a.mov_rm(true, Gp::Rsi, Mem::base_disp(ctx_reg, gc_off + cap_off));
         a.test_rr(true, Gp::Rsi, Gp::Rsi);
         a.jcc(Cond::E, lbl_skip);
+        if spectre {
+            a.mov_rr(true, Gp::Rcx, Gp::Rsi);
+            a.xor_rr(false, Gp::Rax, Gp::Rax);
+            a.rep_stosb();
+            a.lfence();
+            a.mov_rm(true, Gp::Rdi, Mem::base_disp(ctx_reg, gc_off + ptr_off));
+        }
         a.mov_ri32(Gp::Rax, SYS_MUNMAP);
         a.syscall();
         a.bind(lbl_skip);

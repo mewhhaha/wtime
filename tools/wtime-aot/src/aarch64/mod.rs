@@ -1208,6 +1208,8 @@ fn compile_wasm_to_aarch64_detailed(
             &shell_salt,
             TargetIsa::default(),
             opts.optimize,
+            opts.optimize_for_size,
+            opts.spectre_mitigations,
             opts.verify,
             opts.target,
         ) {
