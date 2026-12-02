@@ -198,8 +198,8 @@ pub fn main() {
         eprintln!("{USAGE}");
         exit(2)
     };
-    if optimize_for_size && backend != build::Backend::X64 {
-        eprintln!("wtime-aot: --opt-size is only supported with --backend x64");
+    if optimize_for_size && !matches!(backend, build::Backend::X64 | build::Backend::Aarch64) {
+        eprintln!("wtime-aot: --opt-size is only supported with --backend x64 or --backend aarch64");
         exit(2);
     }
     if c_opt_explicit && backend != build::Backend::C {
@@ -302,6 +302,7 @@ pub fn main() {
         let opts = aarch64::A64CompileOptions {
             target: a64_target,
             optimize: true,
+            optimize_for_size,
             jobs: jobs.unwrap_or(0) as usize,
             deadline: Some(deadline),
             guard_pages,

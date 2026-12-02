@@ -343,13 +343,12 @@ impl Module {
         }
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
         {
-            let _ = policy;
             if !outline.is_empty() {
                 return Err(Error::msg(
                     "native outlining requires x86-64 on Linux or macOS",
                 ));
             }
-            let opts = aarch64_store_options(engine);
+            let opts = aarch64_store_options(engine, policy);
             let (bytes, ranges) =
                 wtime_aot::aarch64::compile_wasm_to_aarch64_so_with_startup_layout(
                     wasm,
@@ -970,6 +969,7 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
         store_context_restore: policy,
         isa,
         opt: cfg.opt_level != OptLevel::None,
+        optimize_for_size: cfg.opt_level == OptLevel::SpeedAndSize,
         verify: false,
         jobs: if cfg.parallel_compilation { 0 } else { 1 },
         inc_cache_dir,
@@ -981,14 +981,16 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
 }
 
 #[cfg(target_arch = "aarch64")]
-fn aarch64_store_options(engine: &Engine) -> A64CompileOptions {
+fn aarch64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> A64CompileOptions {
     let cfg = engine.config();
     let max_gc_bytes = cfg
         .gc_heap_reservation
         .min(crate::gc::SEMI_SPACE_RESERVE_BYTES as u64);
     A64CompileOptions {
         target: X64Target::StoreCdylib,
+        store_context_restore: policy,
         optimize: cfg.opt_level != OptLevel::None,
+        optimize_for_size: cfg.opt_level == OptLevel::SpeedAndSize,
         jobs: if cfg.parallel_compilation { 0 } else { 1 },
         gc_initial_heap_bytes: cfg.gc_heap_initial_size,
         gc_max_heap_bytes: max_gc_bytes,
@@ -1025,10 +1027,9 @@ pub(crate) fn compile_wasm_so(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        let _ = policy;
         compile_wasm_to_aarch64_so_with_layout(
             wasm_bytes,
-            &aarch64_store_options(engine),
+            &aarch64_store_options(engine, policy),
             defined_order,
         )
         .map_err(|e| Error::msg(format!("wtime-aot aarch64 compile failed: {e}")))

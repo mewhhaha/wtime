@@ -255,8 +255,16 @@ fn host_rw_admission_cold_and_warm() {
             .to_string()
             .contains("host_rw")
     );
+    let a64_store = crate::aarch64::A64CompileOptions {
+        target: crate::x64::X64Target::StoreCdylib,
+        ..Default::default()
+    };
     assert!(
-        crate::aarch64::compile_wasm_to_aarch64_so(&ok, &Default::default())
+        crate::aarch64::compile_wasm_to_aarch64_so(&ok, &Default::default()).is_ok(),
+        "aarch64 BlotCdylib should compile valid squid:host_rw modules"
+    );
+    assert!(
+        crate::aarch64::compile_wasm_to_aarch64_so(&ok, &a64_store)
             .unwrap_err()
             .to_string()
             .contains("host_rw")
