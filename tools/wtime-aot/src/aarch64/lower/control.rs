@@ -1,0 +1,1694 @@
+//! Branches, calls, exceptions, and function exits.
+
+use super::moves::{MoveLoc, emit_parallel_moves};
+use super::{
+    CTX_REG, Fragment, LowerA64, MEM_BASE_REG, MEM_LEN_REG, SFP1, SFP2, SGP1, SGP2, SGP3,
+    emit_load_off, emit_store_off,
+};
+use crate::aarch64::asm::{A64RelocTarget, Cond, Label, Reg};
+use crate::aarch64::regalloc::{A64AbiSlot, layout_args, layout_rets};
+use crate::x64::ir::{CmpBranchKind, Op, Term, Ty, Val, ValRange};
+use crate::x64::module::GC_DISPLAY_LEN;
+use crate::x64::{
+    HELPER_STORE_EXN_ALLOC, OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, OFF_RET_SPILL_PTR,
+    OFF_SCRATCH_TMP, OFF_STORE_CANON_MAP, OFF_STORE_FUNC_REFS, OFF_STORE_PTR,
+    OFF_STORE_TABLE_DESCS, OFF_STORE_TAG_IDS, STORE_OFF_EXN_ACTIVE, STORE_OFF_RET_SPILL_PTR,
+    STORE_OFF_TYPE_DESCS_PTR, TRAP_ALLOC_FAILED, TRAP_INDIRECT_CALL, TRAP_TABLE_OOB,
+    TRAP_UNREACHABLE,
+};
+
+impl<'a> LowerA64<'a> {
+    pub(super) fn trap_label(&mut self, code: u8) -> Label {
+        if let Some(&(_, label)) = self.trap_stubs.iter().find(|&&(c, _)| c == code) {
+            return label;
+        }
+        let label = self.asm.label_in(Fragment::Cold);
+        self.trap_stubs.push((code, label));
+        label
+    }
+
+    pub(super) fn trap_prop_lbl(&mut self) -> Label {
+        *self
+            .trap_prop
+            .get_or_insert_with(|| self.asm.label_in(Fragment::Cold))
+    }
+    pub(super) fn epilogue_ok_lbl(&mut self) -> Label {
+        *self
+            .epilogue_ok
+            .get_or_insert_with(|| self.asm.label_in(Fragment::Entry))
+    }
+
+    pub(super) fn epilogue_trap_lbl(&mut self) -> Label {
+        *self
+            .epilogue_trap
+            .get_or_insert_with(|| self.asm.label_in(Fragment::Cold))
+    }
+
+    /// Publishes caller's overflow return buffer pointer (`reg`, must not be `SGP3`).
+    fn emit_publish_ret_spill(&mut self, reg: Reg) {
+        if self.layout.is_store {
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP3),
+                None,
+                CTX_REG,
+                OFF_STORE_PTR,
+                SGP3,
+            );
+            emit_store_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(reg),
+                None,
+                SGP3,
+                STORE_OFF_RET_SPILL_PTR,
+                SGP3,
+            );
+        } else {
+            emit_store_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(reg),
+                None,
+                CTX_REG,
+                OFF_RET_SPILL_PTR,
+                SGP3,
+            );
+        }
+    }
+
+    /// Normal callees read overflow arguments from their caller's native frame.
+    /// Tail callees consume a Store-owned buffer before the next safepoint or call.
+    fn emit_store_overflow_args(&mut self, bytes: i32, tail: bool) {
+        if !self.layout.is_store || bytes == 0 {
+            return;
+        }
+        self.asm.ldr_uimm(true, SGP2, CTX_REG, OFF_STORE_PTR as u32);
+        if tail {
+            self.asm
+                .ldr_uimm(true, SGP1, SGP2, crate::x64::STORE_OFF_TAIL_ARG_BUF as u32);
+            self.asm
+                .str_uimm(true, SGP1, SGP2, crate::x64::STORE_OFF_ARG_SPILL_PTR as u32);
+            for off in (0..bytes).step_by(8) {
+                emit_load_off(&mut self.asm, Ty::I64, Some(SGP2), None, Reg::SP, off, SGP3);
+                emit_store_off(&mut self.asm, Ty::I64, Some(SGP2), None, SGP1, off, SGP3);
+            }
+        } else {
+            self.asm.add_i32_checked(true, SGP1, Reg::SP, 0, SGP3);
+            self.asm
+                .str_uimm(true, SGP1, SGP2, crate::x64::STORE_OFF_ARG_SPILL_PTR as u32);
+        }
+    }
+
+    fn emit_store_call_import(&mut self, f: u32, tail: bool) {
+        emit_load_off(
+            &mut self.asm,
+            Ty::I64,
+            Some(SGP2),
+            None,
+            CTX_REG,
+            OFF_STORE_FUNC_REFS,
+            SGP3,
+        );
+        emit_load_off(
+            &mut self.asm,
+            Ty::I64,
+            Some(SGP2),
+            None,
+            SGP2,
+            (f as i32) * 8,
+            SGP3,
+        );
+        self.emit_store_funcref_call(tail);
+    }
+
+    /// Dispatch the resolved StoreFuncRef in SGP2, preserving Wasm argument registers.
+    fn emit_store_funcref_call(&mut self, tail: bool) {
+        if !tail {
+            self.emit_store_save_ctx();
+        }
+        self.asm.ldr_uimm(true, SGP1, SGP2, 0);
+        self.asm.ldr_uimm(true, CTX_REG, SGP2, 8);
+        self.asm
+            .ldr_uimm(true, MEM_BASE_REG, CTX_REG, OFF_MEM_BASE as u32);
+        self.asm
+            .ldr_uimm(true, SGP2, CTX_REG, OFF_MEM_RESERVE_BYTES as u32);
+        self.asm.ldr_uimm(true, MEM_LEN_REG, SGP2, 8);
+        if !tail {
+            self.asm.blr(SGP1);
+        }
+    }
+
+    fn emit_store_save_ctx(&mut self) {
+        if self.layout.store_context_restore == crate::x64::StoreContextRestore::Shared {
+            return;
+        }
+        self.save_ctx_slot();
+    }
+
+    pub(super) fn save_ctx_slot(&mut self) {
+        let slot = self
+            .alloc
+            .store_saved_ctx_off
+            .expect("Store call context slot");
+        emit_store_off(
+            &mut self.asm,
+            Ty::I64,
+            Some(CTX_REG),
+            None,
+            Reg::SP,
+            slot,
+            SGP3,
+        );
+    }
+
+    /// Restores caller's `X28`, `X27`, and `X26` immediately after a cross-module or indirect call.
+    /// Uses ONLY `X28, X27, X26, SGP2, SGP3` — preserves `W16` (`SGP1` trap code) and all return regs!
+    fn emit_store_restore_ctx(&mut self) {
+        if self.layout.store_context_restore == crate::x64::StoreContextRestore::Shared {
+            // Fragment-local BL uses LR and leaves SP at the caller's frame base.
+            let stub = *self
+                .restore_ctx_stub
+                .get_or_insert_with(|| self.asm.active.new_label());
+            self.asm.active.bl_label(stub);
+        } else {
+            self.restore_ctx_from_slot();
+        }
+    }
+
+    pub(super) fn finish_restore_ctx_stub(&mut self) {
+        if let Some(label) = self.restore_ctx_stub.take() {
+            self.asm.active.bind(label);
+            self.restore_ctx_from_slot();
+            self.asm.ret();
+        }
+    }
+
+    fn restore_ctx_from_slot(&mut self) {
+        let slot = self
+            .alloc
+            .store_saved_ctx_off
+            .expect("store_saved_ctx_off missing");
+        emit_load_off(
+            &mut self.asm,
+            Ty::I64,
+            Some(CTX_REG),
+            None,
+            Reg::SP,
+            slot,
+            SGP3,
+        );
+        if self.module.memory.is_none() {
+            return;
+        }
+        self.asm
+            .ldr_uimm(true, MEM_BASE_REG, CTX_REG, OFF_MEM_BASE as u32);
+        self.asm
+            .ldr_uimm(true, SGP2, CTX_REG, OFF_MEM_RESERVE_BYTES as u32);
+        self.asm.ldr_uimm(true, MEM_LEN_REG, SGP2, 8);
+    }
+
+    fn emit_epilogue_teardown(&mut self) {
+        let mut fi = 0usize;
+        let fps = &self.alloc.used_callee_fp;
+        while fi < fps.len() {
+            let off = self.alloc.saved_fp_base + (fi as i32) * 16;
+            if fi + 1 < fps.len() && (off & 15) == 0 && (-1024..=1008).contains(&off) {
+                self.asm.ldp_q(fps[fi], fps[fi + 1], Reg::SP, off);
+                fi += 2;
+            } else {
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::V128,
+                    None,
+                    Some(fps[fi]),
+                    Reg::SP,
+                    off,
+                    SGP3,
+                );
+                fi += 1;
+            }
+        }
+        let mut gp_off = self.alloc.saved_gp_base;
+        let mut regs = self.alloc.used_callee_gp.iter().rev().copied();
+        while let Some(low) = regs.next() {
+            if gp_off <= 504
+                && let Some(high) = regs.next()
+            {
+                self.asm.ldp_x(low, high, Reg::SP, gp_off);
+                gp_off += 16;
+            } else {
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(low),
+                    None,
+                    Reg::SP,
+                    gp_off,
+                    SGP3,
+                );
+                gp_off += 8;
+            }
+        }
+        if self.alloc.has_calls {
+            let fp_lr_off = self.alloc.saved_fp_lr_off;
+            if (fp_lr_off & 7) == 0 && (-512..=504).contains(&fp_lr_off) {
+                self.asm.ldp_x(Reg::FP, Reg::LR, Reg::SP, fp_lr_off);
+            } else {
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(Reg::FP),
+                    None,
+                    Reg::SP,
+                    fp_lr_off,
+                    SGP3,
+                );
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(Reg::LR),
+                    None,
+                    Reg::SP,
+                    fp_lr_off + 8,
+                    SGP3,
+                );
+            }
+        }
+        if self.alloc.frame_size > 0 {
+            self.asm
+                .add_i32_checked(true, Reg::SP, Reg::SP, self.alloc.frame_size, SGP3);
+        }
+    }
+
+    pub(super) fn emit_epilogue_body(&mut self) {
+        self.emit_epilogue_teardown();
+        self.asm.ret();
+    }
+
+    pub(super) fn emit_edge_moves(&mut self, target_bb: u32, args: ValRange) {
+        let params = &self.ir.blocks[target_bb as usize].params;
+        let arg_vals = self.ir.pool_slice(args);
+        if params.is_empty() || self.trap_block_codes[target_bb as usize].is_some() {
+            return;
+        }
+        let mut moves = Vec::with_capacity(params.len());
+        for (&p, &a) in params.iter().zip(arg_vals) {
+            moves.push((
+                MoveLoc::from(self.loc(p)),
+                MoveLoc::from(self.loc(a)),
+                self.ty(p),
+            ));
+        }
+        emit_parallel_moves(&mut self.asm, &moves);
+    }
+
+    fn edge_has_moves(&self, target_bb: u32, args: ValRange) -> bool {
+        if args.len == 0 || self.trap_block_codes[target_bb as usize].is_some() {
+            return false;
+        }
+        let params = &self.ir.blocks[target_bb as usize].params;
+        let arg_vals = self.ir.pool_slice(args);
+        params
+            .iter()
+            .zip(arg_vals)
+            .any(|(&p, &a)| self.loc(p) != self.loc(a))
+    }
+
+    fn edge_target_label(&mut self, target_bb: u32, args: ValRange) -> Label {
+        if !self.edge_has_moves(target_bb, args) {
+            self.bb_labels[target_bb as usize]
+        } else {
+            let key = (target_bb, args.start, args.len);
+            if let Some(&lbl) = self.edge_tramp_cache.get(&key) {
+                return lbl;
+            }
+            let lbl = self.asm.label_in(Fragment::Cold);
+            self.edge_tramps.push((lbl, target_bb, args));
+            self.edge_tramp_cache.insert(key, lbl);
+            lbl
+        }
+    }
+
+    /// Resolves and dispatches `call_indirect` (static `.rodata`, dynamic `Ctx` table, 32-bit or
+    /// `table64`) or typed `call_ref` for `ci_id`.
+    /// On `is_tail_jump`, leaves resolved target PC in `SGP1` (`X16`); otherwise emits `blr SGP1`.
+    /// Returns `false` if a statically empty table branched unconditionally to `TRAP_INDIRECT_CALL`.
+    fn emit_ci_dispatch(&mut self, ci_id: u32, is_tail_jump: bool) -> bool {
+        let ci = self.layout.ci_tables[ci_id as usize];
+        let toob = self.trap_label(TRAP_TABLE_OOB);
+        let bad = self.trap_label(TRAP_INDIRECT_CALL);
+        if self.layout.is_store {
+            if ci.is_call_ref {
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP2),
+                    None,
+                    CTX_REG,
+                    OFF_SCRATCH_TMP,
+                    SGP3,
+                );
+                self.asm.cbz(true, SGP2, bad);
+                self.emit_speculation_barrier();
+                self.emit_store_funcref_call(is_tail_jump);
+                return true;
+            }
+            // `call_indirect` through `OFF_STORE_TABLE_DESCS[table_idx]` using ONLY SGP1/SGP2/SGP3!
+            let tbl = ci.dyn_table_desc_off;
+            emit_load_off(
+                &mut self.asm,
+                if ci.table_is64 { Ty::I64 } else { Ty::I32 },
+                Some(SGP2),
+                None,
+                CTX_REG,
+                OFF_SCRATCH_TMP,
+                SGP3,
+            );
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP1),
+                None,
+                CTX_REG,
+                OFF_STORE_TABLE_DESCS,
+                SGP3,
+            );
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP1),
+                None,
+                SGP1,
+                tbl * 8,
+                SGP3,
+            );
+            self.asm.ldr_uimm(false, SGP3, SGP1, 8); // cur_len zero-extended to u64
+            self.asm.cmp_r(ci.table_is64, SGP2, SGP3);
+            self.asm.b_cond(Cond::Hs, toob);
+            self.emit_speculation_barrier();
+            self.asm.ldr_uimm(true, SGP1, SGP1, 0); // table elements ptr
+            self.asm.ldr_reg_scaled(true, SGP2, SGP1, SGP2, true); // *const StoreFuncRef
+            self.asm.cbz(true, SGP2, bad);
+            self.emit_speculation_barrier();
+            // Verify `StoreFuncRef.canon_type_id <: exp_gt` keeping `SGP2` intact!
+            let exp_ty = self.module.ci_sigs[ci_id as usize].type_idx;
+            let exp_gt = self.module.gc_type(exp_ty);
+            self.asm.ldr_uimm(false, SGP3, SGP2, 16); // actual_cid
+            if exp_gt.is_final {
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    CTX_REG,
+                    OFF_STORE_CANON_MAP,
+                    SGP1,
+                );
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I32,
+                    Some(SGP1),
+                    None,
+                    SGP1,
+                    (exp_gt.canon_id as i32) * 4,
+                    SGP1,
+                );
+                self.asm.cmp_r(false, SGP3, SGP1);
+                self.asm.b_cond(Cond::Ne, bad);
+            } else {
+                self.asm.lsl_imm(true, SGP3, SGP3, 6); // actual_cid * 64
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    CTX_REG,
+                    OFF_STORE_PTR,
+                    SGP1,
+                );
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    SGP1,
+                    STORE_OFF_TYPE_DESCS_PTR,
+                    SGP1,
+                );
+                self.asm.add_r(true, SGP3, SGP1, SGP3); // &StoreTypeDesc[actual_cid]
+                if (exp_gt.depth as usize) < GC_DISPLAY_LEN {
+                    self.asm.ldr_uimm(false, SGP3, SGP3, 16 + exp_gt.depth * 4);
+                } else {
+                    self.asm.ldr_uimm(false, SGP1, SGP3, 8); // actual_depth
+                    if exp_gt.depth < 4096 {
+                        self.asm.cmp_imm(false, SGP1, exp_gt.depth as u16);
+                    } else {
+                        // Save SGP2 temporarily? Use OFF_SCRATCH_TMP (already consumed!).
+                        emit_store_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP2),
+                            None,
+                            CTX_REG,
+                            OFF_SCRATCH_TMP,
+                            SGP2,
+                        );
+                        self.asm.mov_imm32(SGP2, exp_gt.depth);
+                        self.asm.cmp_r(false, SGP1, SGP2);
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP2),
+                            None,
+                            CTX_REG,
+                            OFF_SCRATCH_TMP,
+                            SGP1,
+                        );
+                    }
+                    self.asm.b_cond(Cond::Lo, bad);
+                    self.asm.ldr_uimm(true, SGP3, SGP3, 56); // supertypes_all_ptr
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I32,
+                        Some(SGP3),
+                        None,
+                        SGP3,
+                        (exp_gt.depth as i32) * 4,
+                        SGP1,
+                    );
+                }
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    CTX_REG,
+                    OFF_STORE_CANON_MAP,
+                    SGP1,
+                );
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I32,
+                    Some(SGP1),
+                    None,
+                    SGP1,
+                    (exp_gt.canon_id as i32) * 4,
+                    SGP1,
+                );
+                self.asm.cmp_r(false, SGP3, SGP1);
+                self.asm.b_cond(Cond::Ne, bad);
+            }
+            self.emit_speculation_barrier();
+            self.emit_store_funcref_call(is_tail_jump);
+            return true;
+        }
+        if ci.is_call_ref {
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP2),
+                None,
+                CTX_REG,
+                OFF_SCRATCH_TMP,
+                SGP3,
+            );
+            self.asm.cbz(true, SGP2, bad);
+            self.emit_speculation_barrier();
+            self.asm.sub_imm(true, SGP2, SGP2, 1);
+            self.asm
+                .adr_reloc(SGP1, A64RelocTarget::Rodata(self.layout.func_addr_ro_off));
+            self.asm.ldrsw_reg_scaled(SGP3, SGP1, SGP2, true);
+            self.asm.add_r(true, SGP1, SGP1, SGP3);
+            if !is_tail_jump {
+                self.asm.blr(SGP1);
+            }
+            return true;
+        }
+        emit_load_off(
+            &mut self.asm,
+            if ci.table_is64 { Ty::I64 } else { Ty::I32 },
+            Some(SGP2),
+            None,
+            CTX_REG,
+            OFF_SCRATCH_TMP,
+            SGP3,
+        );
+        if ci.dyn_table_desc_off >= 0 {
+            emit_load_off(
+                &mut self.asm,
+                Ty::I32,
+                Some(SGP3),
+                None,
+                CTX_REG,
+                ci.dyn_table_desc_off + 8,
+                SGP1,
+            );
+            self.asm.cmp_r(ci.table_is64, SGP2, SGP3);
+            self.asm.b_cond(Cond::Hs, toob);
+            self.emit_speculation_barrier();
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP1),
+                None,
+                CTX_REG,
+                ci.dyn_table_desc_off,
+                SGP3,
+            );
+            self.asm.ldr_reg_scaled(true, SGP2, SGP1, SGP2, true);
+            self.asm.cbz(true, SGP2, bad);
+            self.emit_speculation_barrier();
+            self.asm.sub_imm(true, SGP2, SGP2, 1);
+            self.asm
+                .adr_reloc(SGP1, A64RelocTarget::Rodata(self.layout.func_sig_ro_off));
+            self.asm.ldr_reg_scaled(false, SGP3, SGP1, SGP2, true);
+            self.asm.mov_imm32(SGP1, ci.canon_sig);
+            self.asm.cmp_r(false, SGP3, SGP1);
+            self.asm.b_cond(Cond::Ne, bad);
+            self.emit_speculation_barrier();
+            self.asm
+                .adr_reloc(SGP1, A64RelocTarget::Rodata(self.layout.func_addr_ro_off));
+            self.asm.ldrsw_reg_scaled(SGP3, SGP1, SGP2, true);
+            self.asm.add_r(true, SGP1, SGP1, SGP3);
+            if !is_tail_jump {
+                self.asm.blr(SGP1);
+            }
+            return true;
+        }
+        self.asm.mov_imm32(SGP3, ci.table_len);
+        self.asm.cmp_r(ci.table_is64, SGP2, SGP3);
+        self.asm.b_cond(Cond::Hs, toob);
+        self.emit_speculation_barrier();
+        if ci.span == 0 {
+            self.asm.b(bad);
+            return false;
+        }
+        if ci.min_slot > 0 {
+            self.asm.mov_imm32(SGP3, ci.min_slot);
+            self.asm.sub_r(false, SGP2, SGP2, SGP3);
+        }
+        self.asm.mov_imm32(SGP3, ci.span);
+        self.asm.cmp_r(false, SGP2, SGP3);
+        self.asm.b_cond(Cond::Hs, bad);
+        self.emit_speculation_barrier();
+        self.asm
+            .adr_reloc(SGP1, A64RelocTarget::Rodata(ci.rodata_off));
+        self.asm.ldrsw_reg_scaled(SGP3, SGP1, SGP2, true);
+        self.asm.cbz(true, SGP3, bad);
+        self.emit_speculation_barrier();
+        self.asm.add_r(true, SGP1, SGP1, SGP3);
+        if !is_tail_jump {
+            self.asm.blr(SGP1);
+        }
+        true
+    }
+
+    fn emit_call_abi(
+        &mut self,
+        args: ValRange,
+        rets: ValRange,
+        ci_idx: Option<(u32, Val)>,
+        direct_func: Option<u32>,
+    ) -> Result<(), String> {
+        if let Some((ci_id, idx_val)) = ci_idx {
+            let ci = self.layout.ci_tables[ci_id as usize];
+            let ity = if ci.is_call_ref || ci.table_is64 {
+                Ty::I64
+            } else {
+                Ty::I32
+            };
+            let ir = self.gp_read(idx_val, SGP2);
+            emit_store_off(
+                &mut self.asm,
+                ity,
+                Some(ir),
+                None,
+                CTX_REG,
+                OFF_SCRATCH_TMP,
+                SGP3,
+            );
+        }
+        let arg_vals = self.ir.pool_slice(args);
+        if !arg_vals.is_empty() {
+            let arg_tys: Vec<Ty> = arg_vals.iter().map(|&v| self.ty(v)).collect();
+            let arg_layout = layout_args(&arg_tys)?;
+            let mut moves = Vec::with_capacity(arg_vals.len());
+            for ((&av, &ty), slot) in arg_vals.iter().zip(&arg_tys).zip(arg_layout.slots) {
+                let dst = match slot {
+                    A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
+                    A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
+                    A64AbiSlot::Stack(off) => MoveLoc::Stack(off),
+                };
+                moves.push((dst, MoveLoc::from(self.loc(av)), ty));
+            }
+            emit_parallel_moves(&mut self.asm, &moves);
+            self.emit_store_overflow_args(arg_layout.stack_bytes, false);
+        }
+
+        let ret_vals = self.ir.pool_slice(rets);
+        let ret_tys: Vec<Ty> = ret_vals.iter().map(|&v| self.ty(v)).collect();
+        let ret_layout = layout_rets(&ret_tys)?;
+        if ret_layout.stack_bytes > 0 {
+            self.asm
+                .add_i32_checked(true, SGP1, Reg::SP, self.alloc.ret_buf_off, SGP3);
+            self.emit_publish_ret_spill(SGP1);
+        }
+
+        let mut need_store_restore = false;
+        if let Some(f) = direct_func {
+            if self.layout.is_store && (f as usize) < self.module.imports.len() {
+                self.emit_store_call_import(f, false);
+                need_store_restore = true;
+            } else {
+                if self.layout.is_store && self.ir.callee_may_switch_context(f) {
+                    self.emit_store_save_ctx();
+                    need_store_restore = true;
+                }
+                self.asm.bl_reloc(A64RelocTarget::Func(f));
+            }
+        } else if let Some((ci_id, _)) = ci_idx {
+            if !self.emit_ci_dispatch(ci_id, false) {
+                return Ok(());
+            }
+            need_store_restore = self.layout.is_store;
+        }
+        self.record_gc_safepoint(self.cur_inst)?;
+        if need_store_restore {
+            self.emit_store_restore_ctx();
+        }
+
+        // Check trap in W16.
+        let prop = self.trap_prop_lbl();
+        self.asm.cbnz(false, SGP1, prop);
+
+        if !ret_vals.is_empty() {
+            let mut moves = Vec::with_capacity(ret_vals.len());
+            for ((&rv, &ty), slot) in ret_vals.iter().zip(&ret_tys).zip(ret_layout.slots) {
+                let src = match slot {
+                    A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
+                    A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
+                    A64AbiSlot::Stack(off) => MoveLoc::Stack(self.alloc.ret_buf_off + off),
+                };
+                moves.push((MoveLoc::from(self.loc(rv)), src, ty));
+            }
+            emit_parallel_moves(&mut self.asm, &moves);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_call_catch_abi(
+        &mut self,
+        args: ValRange,
+        ok_bb: crate::x64::ir::BlockId,
+        catch_bb: crate::x64::ir::BlockId,
+        catch_args: ValRange,
+        ci_idx: Option<(u32, Val)>,
+        direct_func: Option<u32>,
+        next_bb: Option<u32>,
+    ) -> Result<(), String> {
+        if let Some((ci_id, idx_val)) = ci_idx {
+            let ci = self.layout.ci_tables[ci_id as usize];
+            let ity = if ci.is_call_ref || ci.table_is64 {
+                Ty::I64
+            } else {
+                Ty::I32
+            };
+            let ir = self.gp_read(idx_val, SGP2);
+            emit_store_off(
+                &mut self.asm,
+                ity,
+                Some(ir),
+                None,
+                CTX_REG,
+                OFF_SCRATCH_TMP,
+                SGP3,
+            );
+        }
+        let arg_vals = self.ir.pool_slice(args);
+        if !arg_vals.is_empty() {
+            let arg_tys: Vec<Ty> = arg_vals.iter().map(|&v| self.ty(v)).collect();
+            let arg_layout = layout_args(&arg_tys)?;
+            let mut moves = Vec::with_capacity(arg_vals.len());
+            for ((&av, &ty), slot) in arg_vals.iter().zip(&arg_tys).zip(arg_layout.slots) {
+                let dst = match slot {
+                    A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
+                    A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
+                    A64AbiSlot::Stack(off) => MoveLoc::Stack(off),
+                };
+                moves.push((dst, MoveLoc::from(self.loc(av)), ty));
+            }
+            emit_parallel_moves(&mut self.asm, &moves);
+            self.emit_store_overflow_args(arg_layout.stack_bytes, false);
+        }
+
+        let ret_vals = self.ir.blocks[ok_bb.0 as usize].params.clone();
+        let ret_tys: Vec<Ty> = ret_vals.iter().map(|&v| self.ty(v)).collect();
+        let ret_layout = layout_rets(&ret_tys)?;
+        if ret_layout.stack_bytes > 0 {
+            self.asm
+                .add_i32_checked(true, SGP1, Reg::SP, self.alloc.ret_buf_off, SGP3);
+            self.emit_publish_ret_spill(SGP1);
+        }
+
+        let mut need_store_restore = false;
+        if let Some(f) = direct_func {
+            if self.layout.is_store && (f as usize) < self.module.imports.len() {
+                self.emit_store_call_import(f, false);
+                need_store_restore = true;
+            } else {
+                if self.layout.is_store && self.ir.callee_may_switch_context(f) {
+                    self.emit_store_save_ctx();
+                    need_store_restore = true;
+                }
+                self.asm.bl_reloc(A64RelocTarget::Func(f));
+            }
+        } else if let Some((ci_id, _)) = ci_idx {
+            if !self.emit_ci_dispatch(ci_id, false) {
+                return Ok(());
+            }
+            need_store_restore = self.layout.is_store;
+        }
+        self.record_gc_safepoint(self.cur_inst)?;
+        if need_store_restore {
+            self.emit_store_restore_ctx();
+        }
+
+        let lbl_ok = self.asm.new_label();
+        let prop = self.trap_prop_lbl();
+        let catch_lbl = self.edge_target_label(catch_bb.0, catch_args);
+        self.asm.cbz(false, SGP1, lbl_ok);
+        self.asm
+            .cmp_imm(false, SGP1, u16::from(crate::x64::INTERNAL_EXN_SIGNAL));
+        self.asm.b_cond(Cond::Eq, catch_lbl);
+        self.asm.b(prop);
+        self.asm.bind(lbl_ok);
+
+        if !ret_vals.is_empty() && self.trap_block_codes[ok_bb.0 as usize].is_none() {
+            let mut moves = Vec::with_capacity(ret_vals.len());
+            for ((&rv, &ty), slot) in ret_vals.iter().zip(&ret_tys).zip(ret_layout.slots) {
+                let src = match slot {
+                    A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
+                    A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
+                    A64AbiSlot::Stack(off) => MoveLoc::Stack(self.alloc.ret_buf_off + off),
+                };
+                moves.push((MoveLoc::from(self.loc(rv)), src, ty));
+            }
+            emit_parallel_moves(&mut self.asm, &moves);
+        }
+        if next_bb != Some(ok_bb.0) {
+            self.asm.b(self.bb_labels[ok_bb.0 as usize]);
+        }
+        Ok(())
+    }
+
+    fn emit_tail_call(
+        &mut self,
+        args: ValRange,
+        ci_idx: Option<(u32, Val)>,
+        direct_func: Option<u32>,
+    ) -> Result<(), String> {
+        let param_tys: Vec<Ty> = self.ir.params.iter().map(|&pv| self.ty(pv)).collect();
+        let self_param_stack = layout_args(&param_tys)?.stack_bytes;
+        let arg_vals = self.ir.pool_slice(args);
+        let arg_tys: Vec<Ty> = arg_vals.iter().map(|&v| self.ty(v)).collect();
+        let arg_layout = layout_args(&arg_tys)?;
+        let can_tail_jump = self.layout.is_store || arg_layout.stack_bytes <= self_param_stack;
+
+        if let Some((ci_id, idx_val)) = ci_idx {
+            let ci = self.layout.ci_tables[ci_id as usize];
+            let ity = if ci.is_call_ref || ci.table_is64 {
+                Ty::I64
+            } else {
+                Ty::I32
+            };
+            let ir = self.gp_read(idx_val, SGP2);
+            emit_store_off(
+                &mut self.asm,
+                ity,
+                Some(ir),
+                None,
+                CTX_REG,
+                OFF_SCRATCH_TMP,
+                SGP3,
+            );
+        }
+
+        if can_tail_jump {
+            // True O(1)-stack tail call: overwrite incoming stack-arg slots at `[sp + frame_size + off]`,
+            // resolve indirect target into SGP1 (X16, preserved across epilogue teardown), tear down
+            // our frame (restoring LR if saved), and branch directly with `b` / `br X16`!
+            if !arg_vals.is_empty() {
+                let mut moves = Vec::with_capacity(arg_vals.len());
+                for ((&av, &ty), slot) in arg_vals.iter().zip(&arg_tys).zip(arg_layout.slots) {
+                    let dst = match slot {
+                        A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
+                        A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
+                        A64AbiSlot::Stack(off) if self.layout.is_store => MoveLoc::Stack(off),
+                        A64AbiSlot::Stack(off) => MoveLoc::Stack(self.alloc.frame_size + off),
+                    };
+                    moves.push((dst, MoveLoc::from(self.loc(av)), ty));
+                }
+                emit_parallel_moves(&mut self.asm, &moves);
+                self.emit_store_overflow_args(arg_layout.stack_bytes, true);
+            }
+            let direct_local = direct_func
+                .filter(|&f| !self.layout.is_store || f as usize >= self.module.imports.len());
+            if let Some(f) = direct_func.filter(|_| direct_local.is_none()) {
+                self.emit_store_call_import(f, true);
+            }
+            if let Some((ci_id, _)) = ci_idx
+                && !self.emit_ci_dispatch(ci_id, true)
+            {
+                return Ok(());
+            }
+            if let Some(saved_off) = self.alloc.saved_ret_ptr_off {
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP2),
+                    None,
+                    Reg::SP,
+                    saved_off,
+                    SGP3,
+                );
+                self.emit_publish_ret_spill(SGP2);
+            }
+            self.emit_epilogue_teardown();
+            if let Some(f) = direct_local {
+                self.asm.b_reloc(A64RelocTarget::Func(f));
+            } else {
+                self.asm.br(SGP1);
+            }
+            return Ok(());
+        }
+
+        // Growing-arity or cross-module StoreCdylib fallback: emit normal `bl`/`blr`
+        // forwarding caller's overflow return buffer pointer, then jump to epilogue.
+        if !arg_vals.is_empty() {
+            let mut moves = Vec::with_capacity(arg_vals.len());
+            for ((&av, &ty), slot) in arg_vals.iter().zip(&arg_tys).zip(arg_layout.slots) {
+                let dst = match slot {
+                    A64AbiSlot::Gp(r) => MoveLoc::Gp(r),
+                    A64AbiSlot::Fp(v) => MoveLoc::Fp(v),
+                    A64AbiSlot::Stack(off) => MoveLoc::Stack(off),
+                };
+                moves.push((dst, MoveLoc::from(self.loc(av)), ty));
+            }
+            emit_parallel_moves(&mut self.asm, &moves);
+        }
+        if let Some(saved_off) = self.alloc.saved_ret_ptr_off {
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP2),
+                None,
+                Reg::SP,
+                saved_off,
+                SGP3,
+            );
+            self.emit_publish_ret_spill(SGP2);
+        }
+        let mut need_store_restore = false;
+        if let Some(f) = direct_func {
+            if self.layout.is_store && (f as usize) < self.module.imports.len() {
+                self.emit_store_call_import(f, false);
+                need_store_restore = true;
+            } else {
+                if self.layout.is_store && self.ir.callee_may_switch_context(f) {
+                    self.emit_store_save_ctx();
+                    need_store_restore = true;
+                }
+                self.asm.bl_reloc(A64RelocTarget::Func(f));
+            }
+        } else if let Some((ci_id, _)) = ci_idx {
+            if !self.emit_ci_dispatch(ci_id, false) {
+                return Ok(());
+            }
+            need_store_restore = self.layout.is_store;
+        }
+        self.record_gc_safepoint(u32::MAX)?;
+        if need_store_restore {
+            self.emit_store_restore_ctx();
+        }
+        // Return values & W16 trap status are already in exact ABI registers.
+        let ep = self.epilogue_ok_lbl();
+        self.asm.b(ep);
+        Ok(())
+    }
+
+    pub(super) fn emit_call_inst(&mut self, res: Option<Val>, op: Op) -> Result<(), String> {
+        match op {
+            Op::Call { func, args, rets } => self.emit_call_abi(args, rets, None, Some(func))?,
+            Op::CallIndirect {
+                ci_id,
+                idx,
+                args,
+                rets,
+            } => self.emit_call_abi(args, rets, Some((ci_id, idx)), None)?,
+            Op::ExnAlloc { tag, args } => {
+                let r = res.unwrap();
+                let (ref fields, rec_size) = self.layout.tag_layouts[tag as usize];
+                let arg_vals: Vec<Val> = self.ir.pool_slice(args).to_vec();
+                let field_specs: Vec<(Ty, i32)> = fields.clone();
+                if self.layout.is_store {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        OFF_STORE_TAG_IDS,
+                        SGP3,
+                    );
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I32,
+                        Some(SGP1),
+                        None,
+                        SGP1,
+                        (tag as i32) * 4,
+                        SGP3,
+                    );
+                    self.asm.mov_imm32(SGP2, rec_size);
+                    self.asm
+                        .bl_reloc(A64RelocTarget::Helper(HELPER_STORE_EXN_ALLOC));
+                    let prop = self.trap_prop_lbl();
+                    self.asm.cbnz(false, SGP1, prop);
+                    // `SGP2 (X17)` holds `exn_ptr` (with `global_tag_id` already written at `+0`).
+                    emit_store_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP2),
+                        None,
+                        CTX_REG,
+                        OFF_SCRATCH_TMP,
+                        SGP3,
+                    );
+                    for (av, (ty, foff)) in arg_vals.into_iter().zip(field_specs) {
+                        if ty.is_fp() {
+                            let vr = self.fp_read(av, SFP1);
+                            emit_store_off(&mut self.asm, ty, None, Some(vr), SGP2, foff, SGP3);
+                        } else {
+                            let gr = self.gp_read(av, SGP1);
+                            emit_store_off(&mut self.asm, ty, Some(gr), None, SGP2, foff, SGP3);
+                        }
+                    }
+                    let d = self.gp_write_reg(r);
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(d),
+                        None,
+                        CTX_REG,
+                        OFF_SCRATCH_TMP,
+                        SGP3,
+                    );
+                    self.gp_commit(r, d);
+                } else {
+                    let exn_off = self.layout.exn_state_off.expect("exn_state_off missing");
+                    let lbl_oom = self.asm.new_label();
+                    let lbl_ok = self.asm.new_label();
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        exn_off + 16,
+                        SGP3,
+                    );
+                    self.asm.mov_imm32(SGP3, rec_size);
+                    self.asm.add_r(true, SGP3, SGP1, SGP3);
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP2),
+                        None,
+                        CTX_REG,
+                        exn_off + 24,
+                        SGP2,
+                    );
+                    self.asm.cmp_r(true, SGP3, SGP2);
+                    self.asm.b_cond(Cond::Hi, lbl_oom);
+                    emit_store_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP3),
+                        None,
+                        CTX_REG,
+                        exn_off + 16,
+                        SGP2,
+                    );
+                    emit_store_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        OFF_SCRATCH_TMP,
+                        SGP2,
+                    );
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP2),
+                        None,
+                        CTX_REG,
+                        exn_off + 8,
+                        SGP3,
+                    );
+                    self.asm.add_r(true, SGP2, SGP2, SGP1); // SGP2 = record_ptr
+                    self.asm.mov_imm32(SGP1, tag);
+                    self.asm.str_uimm(false, SGP1, SGP2, 0);
+                    self.asm.str_uimm(false, Reg::XZR, SGP2, 4);
+                    for (av, (ty, foff)) in arg_vals.into_iter().zip(field_specs) {
+                        if ty.is_fp() {
+                            let vr = self.fp_read(av, SFP1);
+                            emit_store_off(&mut self.asm, ty, None, Some(vr), SGP2, foff, SGP3);
+                        } else {
+                            let gr = self.gp_read(av, SGP1);
+                            emit_store_off(&mut self.asm, ty, Some(gr), None, SGP2, foff, SGP3);
+                        }
+                    }
+                    let d = self.gp_write_reg(r);
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(d),
+                        None,
+                        CTX_REG,
+                        OFF_SCRATCH_TMP,
+                        SGP3,
+                    );
+                    self.gp_commit(r, d);
+                    self.asm.b(lbl_ok);
+                    self.asm.bind(lbl_oom);
+                    self.asm.mov_imm32(SGP1, u32::from(TRAP_ALLOC_FAILED));
+                    let ep = self.epilogue_trap_lbl();
+                    self.asm.b(ep);
+                    self.asm.bind(lbl_ok);
+                }
+            }
+            Op::ExnSetActive(h) => {
+                let hr = self.gp_read(h, SGP1);
+                if self.layout.is_store {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP2),
+                        None,
+                        CTX_REG,
+                        OFF_STORE_PTR,
+                        SGP3,
+                    );
+                    emit_store_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(hr),
+                        None,
+                        SGP2,
+                        STORE_OFF_EXN_ACTIVE,
+                        SGP3,
+                    );
+                } else {
+                    let exn_off = self.layout.exn_state_off.expect("exn_state_off missing");
+                    emit_store_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(hr),
+                        None,
+                        CTX_REG,
+                        exn_off,
+                        SGP3,
+                    );
+                }
+            }
+            Op::ExnGetActive => {
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                if self.layout.is_store {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        OFF_STORE_PTR,
+                        SGP3,
+                    );
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(d),
+                        None,
+                        SGP1,
+                        STORE_OFF_EXN_ACTIVE,
+                        SGP3,
+                    );
+                } else {
+                    let exn_off = self.layout.exn_state_off.expect("exn_state_off missing");
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(d),
+                        None,
+                        CTX_REG,
+                        exn_off,
+                        SGP3,
+                    );
+                }
+                self.gp_commit(r, d);
+            }
+            Op::ExnClearActive => {
+                if self.layout.is_store {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP2),
+                        None,
+                        CTX_REG,
+                        OFF_STORE_PTR,
+                        SGP3,
+                    );
+                    emit_store_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(Reg::XZR),
+                        None,
+                        SGP2,
+                        STORE_OFF_EXN_ACTIVE,
+                        SGP3,
+                    );
+                } else {
+                    let exn_off = self.layout.exn_state_off.expect("exn_state_off missing");
+                    emit_store_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(Reg::XZR),
+                        None,
+                        CTX_REG,
+                        exn_off,
+                        SGP3,
+                    );
+                }
+            }
+            Op::ExnGetTag(h) => {
+                let r = res.unwrap();
+                let hr = self.gp_read(h, SGP1);
+                let d = self.gp_write_reg(r);
+                if self.layout.is_store {
+                    self.asm.ldr_uimm(false, d, hr, 0);
+                } else {
+                    let exn_off = self.layout.exn_state_off.expect("exn_state_off missing");
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP2),
+                        None,
+                        CTX_REG,
+                        exn_off + 8,
+                        SGP3,
+                    );
+                    self.asm.add_r(true, SGP2, SGP2, hr);
+                    self.asm.ldr_uimm(false, d, SGP2, 0);
+                }
+                self.gp_commit(r, d);
+            }
+            Op::ExnGetPayload {
+                handle,
+                tag,
+                field,
+                ty,
+            } => {
+                let r = res.unwrap();
+                let foff = self.layout.tag_layouts[tag as usize].0[field as usize].1;
+                let hr = self.gp_read(handle, SGP1);
+                let base = if self.layout.is_store {
+                    hr
+                } else {
+                    let exn_off = self.layout.exn_state_off.expect("exn_state_off missing");
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP2),
+                        None,
+                        CTX_REG,
+                        exn_off + 8,
+                        SGP3,
+                    );
+                    self.asm.add_r(true, SGP2, SGP2, hr);
+                    SGP2
+                };
+                if ty.is_fp() {
+                    let d = self.fp_write_reg(r);
+                    emit_load_off(&mut self.asm, ty, None, Some(d), base, foff, SGP3);
+                    self.fp_commit(r, d);
+                } else {
+                    let d = self.gp_write_reg(r);
+                    emit_load_off(&mut self.asm, ty, Some(d), None, base, foff, SGP3);
+                    self.gp_commit(r, d);
+                }
+            }
+            Op::PgoFuncEnter(def_idx) => {
+                if let Some(ref pgo) = self.layout.pgo_gen {
+                    let off = (crate::pgo::WTPGO1_HEADER_BYTES as i32)
+                        .checked_add((def_idx as i32) * 8)
+                        .ok_or("aarch64: PgoFuncEnter offset overflow")?;
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        pgo.ctx_ptr_off,
+                        SGP3,
+                    );
+                    emit_load_off(&mut self.asm, Ty::I64, Some(SGP2), None, SGP1, off, SGP3);
+                    self.asm.add_imm(true, SGP2, SGP2, 1);
+                    emit_store_off(&mut self.asm, Ty::I64, Some(SGP2), None, SGP1, off, SGP3);
+                }
+            }
+            Op::PgoRecordCi { site, ci_id, idx } => {
+                if let Some(ref pgo) = self.layout.pgo_gen {
+                    let ci = self.layout.ci_tables[ci_id as usize];
+                    let is64 = ci.is_call_ref || ci.table_is64;
+                    let ir = self.gp_read(idx, SGP2);
+                    if ir != SGP2 {
+                        self.asm.mov_r(is64, SGP2, ir);
+                    }
+                    let lbl_done = self.asm.new_label();
+                    if ci.is_call_ref {
+                        self.asm.mov_r(true, Reg::X0, SGP2);
+                        self.asm.cbz(true, Reg::X0, lbl_done);
+                    } else if ci.dyn_table_desc_off >= 0 {
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I32,
+                            Some(SGP3),
+                            None,
+                            CTX_REG,
+                            ci.dyn_table_desc_off + 8,
+                            SGP1,
+                        );
+                        self.asm.cmp_r(ci.table_is64, SGP2, SGP3);
+                        self.asm.b_cond(Cond::Hs, lbl_done);
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            CTX_REG,
+                            ci.dyn_table_desc_off,
+                            SGP3,
+                        );
+                        self.asm.ldr_reg_scaled(true, Reg::X0, SGP1, SGP2, true);
+                        self.asm.cbz(true, Reg::X0, lbl_done);
+                    } else if ci.span == 0 || ci.pgo_func_id_ro_off == 0 {
+                        self.asm.b(lbl_done);
+                    } else {
+                        self.asm.mov_imm32(SGP3, ci.table_len);
+                        self.asm.cmp_r(ci.table_is64, SGP2, SGP3);
+                        self.asm.b_cond(Cond::Hs, lbl_done);
+                        if ci.min_slot > 0 {
+                            self.asm.mov_imm32(SGP3, ci.min_slot);
+                            self.asm.sub_r(false, SGP2, SGP2, SGP3);
+                        }
+                        self.asm.mov_imm32(SGP3, ci.span);
+                        self.asm.cmp_r(false, SGP2, SGP3);
+                        self.asm.b_cond(Cond::Hs, lbl_done);
+                        self.asm
+                            .adr_reloc(SGP1, A64RelocTarget::Rodata(ci.pgo_func_id_ro_off));
+                        self.asm.ldr_reg_scaled(false, Reg::X0, SGP1, SGP2, true);
+                        self.asm.cbz(false, Reg::X0, lbl_done);
+                    }
+                    // W0 = func_idx (0-based).
+                    self.asm.sub_imm(false, Reg::X0, Reg::X0, 1);
+                    let slot_off = (crate::pgo::WTPGO1_HEADER_BYTES as u64)
+                        .checked_add(u64::from(pgo.n_defs) * 8)
+                        .and_then(|v| {
+                            v.checked_add(
+                                u64::from(site) * (crate::pgo::WTPGO1_CI_SITE_BYTES as u64),
+                            )
+                        })
+                        .ok_or("aarch64: PgoRecordCi slot offset overflow")?;
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        pgo.ctx_ptr_off,
+                        SGP3,
+                    );
+                    self.asm.mov_imm64(SGP3, slot_off);
+                    self.asm.add_r(true, SGP1, SGP1, SGP3);
+                    // total_hits += 1
+                    self.asm.ldr_uimm(true, SGP2, SGP1, 0);
+                    self.asm.add_imm(true, SGP2, SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 0);
+                    // top_hits -> SGP2, top_target -> SGP3
+                    self.asm.ldr_uimm(true, SGP2, SGP1, 8);
+                    self.asm.ldr_uimm(false, SGP3, SGP1, 16);
+                    let lbl_miss = self.asm.new_label();
+                    let lbl_zero = self.asm.new_label();
+                    self.asm.cmp_r(false, Reg::X0, SGP3);
+                    self.asm.b_cond(Cond::Ne, lbl_miss);
+                    self.asm.add_imm(true, SGP2, SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 8);
+                    self.asm.b(lbl_done);
+                    self.asm.bind(lbl_miss);
+                    self.asm.cbz(true, SGP2, lbl_zero);
+                    self.asm.sub_imm(true, SGP2, SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 8);
+                    self.asm.b(lbl_done);
+                    self.asm.bind(lbl_zero);
+                    self.asm.str_uimm(false, Reg::X0, SGP1, 16);
+                    self.asm.mov_imm64(SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 8);
+                    self.asm.bind(lbl_done);
+                }
+            }
+            Op::CiCheckTarget {
+                ci_id,
+                idx,
+                expected_func,
+            } => {
+                let r = res.unwrap();
+                let ci = self.layout.ci_tables[ci_id as usize];
+                let is64 = ci.is_call_ref || ci.table_is64;
+                let ir = self.gp_read(idx, SGP2);
+                if ir != SGP2 {
+                    self.asm.mov_r(is64, SGP2, ir);
+                }
+                let d = self.gp_write_reg(r);
+                let lbl_false = self.asm.new_label();
+                let lbl_done = self.asm.new_label();
+                if ci.is_call_ref {
+                    self.asm.mov_imm64(SGP1, u64::from(expected_func) + 1);
+                    self.asm.cmp_r(true, SGP2, SGP1);
+                    self.asm.cset(false, d, Cond::Eq);
+                    self.asm.b(lbl_done);
+                } else if ci.dyn_table_desc_off >= 0 {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I32,
+                        Some(SGP3),
+                        None,
+                        CTX_REG,
+                        ci.dyn_table_desc_off + 8,
+                        SGP1,
+                    );
+                    self.asm.cmp_r(ci.table_is64, SGP2, SGP3);
+                    self.asm.b_cond(Cond::Hs, lbl_false);
+                    self.emit_speculation_barrier();
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        ci.dyn_table_desc_off,
+                        SGP3,
+                    );
+                    self.asm.ldr_reg_scaled(true, SGP2, SGP1, SGP2, true);
+                    self.asm.mov_imm64(SGP1, u64::from(expected_func) + 1);
+                    self.asm.cmp_r(true, SGP2, SGP1);
+                    self.asm.cset(false, d, Cond::Eq);
+                    self.asm.b(lbl_done);
+                } else if ci.span > 0 {
+                    self.asm.mov_imm32(SGP3, ci.table_len);
+                    self.asm.cmp_r(ci.table_is64, SGP2, SGP3);
+                    self.asm.b_cond(Cond::Hs, lbl_false);
+                    self.emit_speculation_barrier();
+                    if ci.min_slot > 0 {
+                        self.asm.mov_imm32(SGP3, ci.min_slot);
+                        self.asm.sub_r(false, SGP2, SGP2, SGP3);
+                    }
+                    self.asm.mov_imm32(SGP3, ci.span);
+                    self.asm.cmp_r(false, SGP2, SGP3);
+                    self.asm.b_cond(Cond::Hs, lbl_false);
+                    self.emit_speculation_barrier();
+                    self.asm
+                        .adr_reloc(SGP1, A64RelocTarget::Rodata(ci.rodata_off));
+                    self.asm.ldrsw_reg_scaled(SGP3, SGP1, SGP2, true);
+                    self.asm.add_r(true, SGP2, SGP1, SGP3);
+                    self.asm
+                        .adr_reloc(SGP1, A64RelocTarget::Func(expected_func));
+                    self.asm.cmp_r(true, SGP2, SGP1);
+                    self.asm.cset(false, d, Cond::Eq);
+                    self.asm.b(lbl_done);
+                }
+                self.asm.bind(lbl_false);
+                self.asm.movz(false, d, 0, 0);
+                self.asm.bind(lbl_done);
+                self.gp_commit(r, d);
+            }
+            Op::TagId(tag) => {
+                let r = res.unwrap();
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    CTX_REG,
+                    OFF_STORE_TAG_IDS,
+                    SGP3,
+                );
+                let d = self.gp_write_reg(r);
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I32,
+                    Some(d),
+                    None,
+                    SGP1,
+                    (tag as i32) * 4,
+                    SGP3,
+                );
+                self.gp_commit(r, d);
+            }
+            Op::FuncRef(func) => {
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                if self.layout.is_store {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        OFF_STORE_FUNC_REFS,
+                        SGP3,
+                    );
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(d),
+                        None,
+                        SGP1,
+                        (func as i32) * 8,
+                        SGP3,
+                    );
+                } else {
+                    self.asm.mov_imm64(d, u64::from(func) + 1);
+                }
+                self.gp_commit(r, d);
+            }
+            _ => unreachable!("expected call IR op"),
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_term(&mut self, term: Term, next_bb: Option<u32>) -> Result<(), String> {
+        let prev_flags = self.live_flags.take();
+        match term {
+            Term::Jump { target, args } => {
+                self.emit_edge_moves(target.0, args);
+                if next_bb != Some(target.0) {
+                    self.asm.b(self.bb_labels[target.0 as usize]);
+                }
+            }
+            Term::BranchIf {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                let cr = self.gp_read(cond, SGP1);
+                if next_bb == Some(then_bb.0) && then_bb != else_bb {
+                    let else_lbl = self.edge_target_label(else_bb.0, else_args);
+                    self.asm.cbz(false, cr, else_lbl);
+                    self.emit_edge_moves(then_bb.0, then_args);
+                } else {
+                    let then_lbl = self.edge_target_label(then_bb.0, then_args);
+                    self.asm.cbnz(false, cr, then_lbl);
+                    self.emit_edge_moves(else_bb.0, else_args);
+                    if next_bb != Some(else_bb.0) {
+                        self.asm.b(self.bb_labels[else_bb.0 as usize]);
+                    }
+                }
+            }
+            Term::CmpBranch {
+                kind,
+                a,
+                b,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                let cond = match kind {
+                    CmpBranchKind::I32(_)
+                    | CmpBranchKind::I64(_)
+                    | CmpBranchKind::I32Imm(..)
+                    | CmpBranchKind::I64Imm(..) => {
+                        self.emit_int_cmp_flags_reusing(prev_flags, kind, a, b).0
+                    }
+                    CmpBranchKind::F32(cop) | CmpBranchKind::F64(cop) => {
+                        let is64 = matches!(kind, CmpBranchKind::F64(_));
+                        let ar = self.fp_read(a, SFP1);
+                        let br = self.fp_read(b, SFP2);
+                        self.asm.fcmp(is64, ar, br);
+                        Self::fp_cmp_branch_cond(cop)
+                    }
+                };
+                if next_bb == Some(then_bb.0) && then_bb != else_bb {
+                    let else_lbl = self.edge_target_label(else_bb.0, else_args);
+                    self.asm.b_cond(cond.invert(), else_lbl);
+                    self.emit_edge_moves(then_bb.0, then_args);
+                } else {
+                    let then_lbl = self.edge_target_label(then_bb.0, then_args);
+                    self.asm.b_cond(cond, then_lbl);
+                    self.emit_edge_moves(else_bb.0, else_args);
+                    if next_bb != Some(else_bb.0) {
+                        self.asm.b(self.bb_labels[else_bb.0 as usize]);
+                    }
+                }
+            }
+            Term::BrTable { idx, table_idx } => {
+                let td = &self.ir.br_tables[table_idx as usize];
+                let ir = self.gp_read(idx, SGP1);
+                let def_lbl = self.edge_target_label(td.default.0.0, td.default.1);
+                if td.targets.is_empty() {
+                    self.asm.b(def_lbl);
+                    return Ok(());
+                }
+                let targets: Vec<Label> = td
+                    .targets
+                    .iter()
+                    .map(|&(t, a)| self.edge_target_label(t.0, a))
+                    .collect();
+                let n = targets.len() as u32;
+                self.asm.mov_imm32(SGP2, n);
+                self.asm.cmp_r(false, ir, SGP2);
+                self.asm.b_cond(Cond::Hs, def_lbl);
+                self.emit_speculation_barrier();
+                let jt_off = self.asm.add_jump_table(targets);
+                self.asm
+                    .adr_reloc(SGP2, A64RelocTarget::LocalRodata(jt_off));
+                self.asm.ldrsw_reg_scaled(SGP3, SGP2, ir, true);
+                self.asm.add_r(true, SGP2, SGP2, SGP3);
+                self.asm.br(SGP2);
+            }
+            Term::Return { vals } => {
+                let ret_vals = self.ir.pool_slice(vals);
+                let ret_tys: Vec<Ty> = ret_vals.iter().map(|&v| self.ty(v)).collect();
+                let ret_layout = layout_rets(&ret_tys)?;
+                if ret_layout.stack_bytes > 0 {
+                    let saved_off = self.alloc.saved_ret_ptr_off.unwrap();
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP2),
+                        None,
+                        Reg::SP,
+                        saved_off,
+                        SGP3,
+                    );
+                    for ((&rv, &ty), slot) in ret_vals.iter().zip(&ret_tys).zip(&ret_layout.slots) {
+                        if let A64AbiSlot::Stack(off) = *slot {
+                            if ty.is_fp() {
+                                let vr = self.fp_read(rv, SFP1);
+                                emit_store_off(&mut self.asm, ty, None, Some(vr), SGP2, off, SGP3);
+                            } else {
+                                let gr = self.gp_read(rv, SGP1);
+                                emit_store_off(&mut self.asm, ty, Some(gr), None, SGP2, off, SGP3);
+                            }
+                        }
+                    }
+                }
+                let mut reg_moves = Vec::new();
+                for ((&rv, &ty), slot) in ret_vals.iter().zip(&ret_tys).zip(&ret_layout.slots) {
+                    match *slot {
+                        A64AbiSlot::Gp(r) => {
+                            reg_moves.push((MoveLoc::Gp(r), MoveLoc::from(self.loc(rv)), ty));
+                        }
+                        A64AbiSlot::Fp(v) => {
+                            reg_moves.push((MoveLoc::Fp(v), MoveLoc::from(self.loc(rv)), ty));
+                        }
+                        A64AbiSlot::Stack(_) => {}
+                    }
+                }
+                emit_parallel_moves(&mut self.asm, &reg_moves);
+                self.asm.movz(false, SGP1, 0, 0); // trap = 0
+                let ep = self.epilogue_ok_lbl();
+                self.asm.b(ep);
+            }
+            Term::ReturnCall { func, args } => {
+                self.emit_tail_call(args, None, Some(func))?;
+            }
+            Term::ReturnCallIndirect { ci_id, idx, args } => {
+                self.emit_tail_call(args, Some((ci_id, idx)), None)?;
+            }
+            Term::CallCatch {
+                func,
+                args,
+                ok_bb,
+                catch_bb,
+                catch_args,
+            } => {
+                self.emit_call_catch_abi(
+                    args,
+                    ok_bb,
+                    catch_bb,
+                    catch_args,
+                    None,
+                    Some(func),
+                    next_bb,
+                )?;
+            }
+            Term::CallIndirectCatch {
+                ci_id,
+                idx,
+                args,
+                ok_bb,
+                catch_bb,
+                catch_args,
+            } => {
+                self.emit_call_catch_abi(
+                    args,
+                    ok_bb,
+                    catch_bb,
+                    catch_args,
+                    Some((ci_id, idx)),
+                    None,
+                    next_bb,
+                )?;
+            }
+            Term::ThrowActive => {
+                self.asm
+                    .mov_imm32(SGP1, u32::from(crate::x64::INTERNAL_EXN_SIGNAL));
+                let ep = self.epilogue_trap_lbl();
+                self.asm.b(ep);
+            }
+            Term::Unreachable => {
+                let lbl = self.trap_label(TRAP_UNREACHABLE);
+                self.asm.b(lbl);
+            }
+        }
+        Ok(())
+    }
+}
