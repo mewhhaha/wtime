@@ -417,11 +417,8 @@ fn stage3_council_round1_regressions() {
         let orig = std::fs::read(&bin_path).unwrap();
         let sign_payload = |p: &[u8]| -> Vec<u8> {
             let mut v = p.to_vec();
-            let mut root_h = crate::sha256::Sha256::new();
-            root_h.update(b"WTX64INC-ROOT-1");
-            root_h.update(&(p.len() as u64).to_le_bytes());
-            root_h.update(&crate::sha256::digest(p));
-            v.extend_from_slice(&root_h.finish());
+            let root = crate::x64::inc_cache::parallel_payload_digest(p).expect("merkle digest");
+            v.extend_from_slice(&root);
             v
         };
         // Truncated payload with valid Merkle signature must fall back cleanly.
@@ -440,6 +437,7 @@ fn stage3_council_round1_regressions() {
             for fi in 0..4 {
                 entries.extend_from_slice(&[0u8; 32]); // raw_body_hash
                 entries.push(0); // flags
+                entries.push(0); // ctx_local_flags
                 entries.extend_from_slice(&0u32.to_le_bytes()); // n_pre = 0
                 if fi == 0 {
                     entries.extend_from_slice(&1u32.to_le_bytes()); // n_inlined = 1
@@ -447,7 +445,7 @@ fn stage3_council_round1_regressions() {
                 } else {
                     entries.extend_from_slice(&0u32.to_le_bytes()); // n_inlined = 0
                 }
-                entries.extend_from_slice(&[0u8; 160]); // padding >= min_fn_wire
+                entries.extend_from_slice(&[0u8; 170]); // padding >= min_fn_wire (166)
                 offsets.push(entries.len() as u32);
             }
             let mut crafted = orig[..53].to_vec();
@@ -492,46 +490,84 @@ fn stage3_council_round1_regressions() {
             );
         }
 
-        // 3d. Crafted cache file with `RelocTarget::LocalRodata(0)` when `ro_len == 0` must be
-        //     rejected by `load_inc_cache` rather than causing a link-time failure.
+        // 3d. Crafted cache file with `RelocTarget::LocalRodata(0)` when `ro_len == 0` (or with an
+        //     invalid `SafepointRecord`) must be rejected by `load_inc_cache` rather than causing
+        //     a link-time failure. First prove the exact same v42 wire skeleton with a valid entry
+        //     is accepted so neither rejection can accidentally short-circuit on wire length!
         {
-            let mut entries = Vec::new();
-            let mut offsets = vec![0u32];
-            for _ in 0..4 {
-                entries.extend_from_slice(&[0u8; 32]); // raw_body_hash
-                entries.push(0); // flags
-                entries.extend_from_slice(&0u32.to_le_bytes()); // n_pre
-                entries.extend_from_slice(&0u32.to_le_bytes()); // n_inlined
-                entries.extend_from_slice(&0u32.to_le_bytes()); // inline_added_insts
-                entries.extend_from_slice(&0u32.to_le_bytes()); // n_eff
-                entries.extend_from_slice(&0u32.to_le_bytes()); // n_elide
-                entries.extend_from_slice(&0u64.to_le_bytes()); // written_tables
-                entries.extend_from_slice(&0i32.to_le_bytes()); // max_helper_bytes
-                entries.extend_from_slice(&0i32.to_le_bytes()); // own_stack_bytes
-                entries.extend_from_slice(&0i32.to_le_bytes()); // elided_callee_stack_bytes
-                entries.extend_from_slice(&[0u8; 32]); // callee_effects_hash
-                entries.extend_from_slice(&[0u8; 32]); // callee_trap_hash
-                entries.extend_from_slice(&8u32.to_le_bytes()); // pre_relax_code_len = 8
-                entries.extend_from_slice(&8u32.to_le_bytes()); // code_len = 8
-                entries.extend_from_slice(&[0x90u8; 8]); // code
-                entries.extend_from_slice(&1u32.to_le_bytes()); // n_relocs = 1
-                entries.extend_from_slice(&0u32.to_le_bytes()); // patch_off = 0
-                entries.extend_from_slice(&4u32.to_le_bytes()); // next_ip_off = 4
-                entries.push(3u8); // RelocTarget::LocalRodata
-                entries.extend_from_slice(&0u32.to_le_bytes()); // off = 0
-                entries.extend_from_slice(&0u32.to_le_bytes()); // ro_len = 0 (invalid with LocalRodata(0)!)
-                entries.extend_from_slice(&0u32.to_le_bytes()); // n_jt = 0
-                offsets.push(entries.len() as u32);
-            }
-            let mut crafted = orig[..53].to_vec();
-            for off in offsets {
-                crafted.extend_from_slice(&off.to_le_bytes());
-            }
-            crafted.extend_from_slice(&entries);
-            let abi: [u8; 32] = crafted[12..44].try_into().unwrap();
+            let build_v42_crafted = |bad_local_rodata: bool, bad_safepoint: bool| -> Vec<u8> {
+                let mut entries = Vec::new();
+                let mut offsets = vec![0u32];
+                for fi in 0..4 {
+                    entries.extend_from_slice(&[0u8; 32]); // raw_body_hash
+                    entries.push(0); // flags
+                    entries.push(0); // ctx_local_flags
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // n_pre
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // n_inlined
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // inline_added_insts
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // n_eff
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // n_elide
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // n_tail
+                    entries.extend_from_slice(&0u64.to_le_bytes()); // written_tables
+                    entries.extend_from_slice(&0i32.to_le_bytes()); // max_helper_bytes
+                    entries.extend_from_slice(&0i32.to_le_bytes()); // own_stack_bytes
+                    entries.extend_from_slice(&0i32.to_le_bytes()); // elided_callee_stack_bytes
+                    entries.extend_from_slice(&[0u8; 32]); // callee_effects_hash
+                    entries.extend_from_slice(&[0u8; 32]); // callee_trap_hash
+                    entries.extend_from_slice(&8u32.to_le_bytes()); // pre_relax_code_len = 8
+                    entries.extend_from_slice(&8u32.to_le_bytes()); // code_len = 8
+                    entries.extend_from_slice(&[0x90u8; 8]); // code
+                    if bad_local_rodata {
+                        entries.extend_from_slice(&1u32.to_le_bytes()); // n_relocs = 1
+                        entries.extend_from_slice(&0u32.to_le_bytes()); // patch_off = 0
+                        entries.extend_from_slice(&4u32.to_le_bytes()); // next_ip_off = 4
+                        entries.push(3u8); // RelocTarget::LocalRodata
+                        entries.extend_from_slice(&0u32.to_le_bytes()); // off = 0
+                    } else {
+                        entries.extend_from_slice(&0u32.to_le_bytes()); // n_relocs = 0
+                    }
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // ro_len = 0
+                    entries.extend_from_slice(&0u32.to_le_bytes()); // n_jt = 0
+                    if bad_safepoint && fi == 0 {
+                        entries.extend_from_slice(&1u32.to_le_bytes()); // n_sp = 1
+                        entries.extend_from_slice(&12u32.to_le_bytes()); // code_off = 12 > code_len (8)!
+                        entries.extend_from_slice(&16u32.to_le_bytes()); // frame_caller_ret_off
+                        entries.push(0); // live_callee_mask
+                        entries.push(0); // pushed_callee_mask
+                        entries.extend_from_slice(&0u32.to_le_bytes()); // n_gc
+                        entries.extend_from_slice(&0u32.to_le_bytes()); // n_ext
+                    } else {
+                        entries.extend_from_slice(&0u32.to_le_bytes()); // n_sp = 0
+                    }
+                    offsets.push(entries.len() as u32);
+                }
+                let mut crafted = orig[..53].to_vec();
+                for off in offsets {
+                    crafted.extend_from_slice(&off.to_le_bytes());
+                }
+                crafted.extend_from_slice(&entries);
+                crafted
+            };
             let zero_hashes = [[0u8; 32]; 4];
+            let valid = build_v42_crafted(false, false);
+            let abi: [u8; 32] = valid[12..44].try_into().unwrap();
             let _ = std::fs::remove_file(&bin_path);
-            std::fs::write(&bin_path, sign_payload(&crafted)).unwrap();
+            std::fs::write(&bin_path, sign_payload(&valid)).unwrap();
+            assert!(
+                crate::x64::inc_cache::load_inc_cache(
+                    &crafted_root.0,
+                    &abi,
+                    0,
+                    4,
+                    0,
+                    4096,
+                    &zero_hashes
+                )
+                .is_some(),
+                "valid v42 crafted baseline entry must load"
+            );
+            let bad_ro = build_v42_crafted(true, false);
+            std::fs::write(&bin_path, sign_payload(&bad_ro)).unwrap();
             assert!(
                 crate::x64::inc_cache::load_inc_cache(
                     &crafted_root.0,
@@ -544,6 +580,21 @@ fn stage3_council_round1_regressions() {
                 )
                 .is_none(),
                 "LocalRodata(0) with ro_len == 0 must be rejected"
+            );
+            let bad_sp = build_v42_crafted(false, true);
+            std::fs::write(&bin_path, sign_payload(&bad_sp)).unwrap();
+            assert!(
+                crate::x64::inc_cache::load_inc_cache(
+                    &crafted_root.0,
+                    &abi,
+                    0,
+                    4,
+                    0,
+                    4096,
+                    &zero_hashes
+                )
+                .is_none(),
+                "SafepointRecord with code_off > code_len must be rejected"
             );
         }
 
@@ -1380,4 +1431,270 @@ fn x64_size_mode_separates_cache_entries_and_survives_warm_reuse() {
         )
         .unwrap()
     );
+}
+
+#[test]
+fn x64_store_cdylib_wasm_gc_inc_cache_parity_and_key_isolation() {
+    use crate::x64::StoreContextRestore;
+    use crate::x64::module::X64Target;
+
+    // Multi-function StoreCdylib WasmGC module with:
+    // - 1 imported function (`env::bump`) so Store context-switch tracking is exercised
+    // - Type 0: struct { (mut i32), (ref null 0) }
+    // - Type 1: array (mut i32)
+    // - Type 2: func (i32) -> i32
+    // - 8 defined functions (d0..d7): live traced refs across safepoints, direct calls,
+    //   multiple fixed struct/array allocations (hitting HELPER_STORE_GC_TRY_BUMP in Size mode),
+    //   and an optional tail-call to import 0 on d6 to test CTX_FLAG_TAIL_SWITCH invalidation!
+    let make_gc_store_mod =
+        |edited_seed: i32, d6_tail_calls_import: bool, d7_seed: i32| -> Vec<u8> {
+            let types = section(
+                1,
+                &[
+                    3, 0x5f, 2, 0x7f, 1, 0x63, 0,
+                    1, // type 0: struct { mut i32, mut (ref null 0) }
+                    0x5e, 0x7f, 1, // type 1: array (mut i32)
+                    0x60, 1, 0x7f, 1, 0x7f, // type 2: func (i32) -> i32
+                ],
+            );
+            // Import 0: env::bump : type 2
+            let mut imp = vec![1u8];
+            imp.extend_from_slice(&[3, b'e', b'n', b'v', 4, b'b', b'u', b'm', b'p', 0x00, 2]);
+            let imports = section(2, &imp);
+
+            let make_gc_body = |seed: i32, call_target: Option<u32>| -> Vec<u8> {
+                let mut b = vec![
+                    1, 1, 0x63, 0, // 1 local of (ref null 0)
+                ];
+                b.push(0x41);
+                leb_i32(&mut b, seed);
+                b.extend_from_slice(&[0xd0, 0, 0xfb, 0, 0, 0x21, 1]); // struct.new 0 (seed, null) -> local 1
+                for k in 1..=8i32 {
+                    b.push(0x20);
+                    b.push(0);
+                    b.push(0x41);
+                    leb_i32(&mut b, seed + k);
+                    b.extend_from_slice(&[0x6a, 0x20, 1, 0xfb, 0, 0, 0x21, 1]);
+                }
+                // Keep local 1 live across an array.new + optional direct call safepoint!
+                b.extend_from_slice(&[
+                    0x41, 7, 0x41, 4, 0xfb, 6, 1, 0xfb, 0x0f, // array.new 1 (7, 4); array.len
+                ]);
+                if let Some(fi) = call_target {
+                    b.push(0x20);
+                    b.push(0);
+                    b.push(0x10);
+                    leb_u32(&mut b, fi);
+                    b.push(0x6a);
+                }
+                b.extend_from_slice(&[
+                    0x20, 1, 0xfb, 2, 0, 0, // struct.get 0 0
+                    0x6a, 0x0b, // add; end
+                ]);
+                let mut enc = Vec::new();
+                leb_u32(&mut enc, b.len() as u32);
+                enc.extend_from_slice(&b);
+                enc
+            };
+
+            let mut bodies = Vec::new();
+            // d0..d4 (func indices 1..=5): untouched GC functions with safepoints
+            for k in 0..5i32 {
+                bodies.push(make_gc_body(10 + k * 17, None));
+            }
+            // d5 (func index 6): edited GC function calling d6 (func index 7)
+            bodies.push(make_gc_body(edited_seed, Some(7)));
+            // d6 (func index 7): helper that optionally flips to `return_call 0` (import)
+            if d6_tail_calls_import {
+                let b = vec![0x00, 0x20, 0, 0x12, 0, 0x0b]; // 0 locals; local.get 0; return_call 0; end
+                let mut enc = Vec::new();
+                leb_u32(&mut enc, b.len() as u32);
+                enc.extend_from_slice(&b);
+                bodies.push(enc);
+            } else {
+                bodies.push(make_gc_body(99, None));
+            }
+            // d7 (func index 8): second editable GC function calling d6 (func index 7)
+            bodies.push(make_gc_body(d7_seed, Some(7)));
+
+            wasm_module(&[
+                types,
+                imports,
+                func_sec(&[2; 8]),
+                export_sec(&[("g0", 0, 1), ("g5", 0, 6), ("g7", 0, 8)]),
+                code_sec(&bodies),
+            ])
+        };
+
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-store-gc-inc");
+    let inc_dir = root.0.join("x64-inc");
+    let count_ext = |ext: &str| -> usize {
+        std::fs::read_dir(&inc_dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some(ext))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+
+    let gc_v1 = make_gc_store_mod(100, false, 300);
+    let gc_v2 = make_gc_store_mod(250, false, 300); // 1-fn edit (d5)
+    let gc_v3 = make_gc_store_mod(250, true, 300); // 1-fn edit (d6 flips CTX_FLAG_TAIL_SWITCH -> promotes d5 & d7!)
+    let gc_v4 = make_gc_store_mod(250, true, 444); // 1-fn edit (d7) on top of .delta!
+
+    let isa = TargetIsa {
+        has_abm_bmi1: true,
+        has_bmi2: true,
+        has_avx2: true,
+        has_avx512: false,
+    };
+    let salt = [0x5au8; 32];
+
+    let mut expected_bins = 0usize;
+    let mut expected_vidxs = 0usize;
+    for optimize_for_size in [false, true] {
+        for restore in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
+            let inc_opts = X64CompileOptions {
+                target: X64Target::StoreCdylib,
+                store_context_restore: restore,
+                isa,
+                jobs: 2,
+                opt: true,
+                optimize_for_size,
+                verify: true,
+                inc_cache_dir: Some(root.0.clone()),
+                cache_key_salt: Some(salt),
+                gc_initial_heap_bytes: 64 * 1024,
+                gc_max_heap_bytes: 1024 * 1024,
+                ..Default::default()
+            };
+            let cold_opts = X64CompileOptions {
+                inc_cache_dir: None,
+                ..inc_opts.clone()
+            };
+
+            let cold_1 = compile_wasm_to_x64_so(&gc_v1, &cold_opts).unwrap();
+            let pop_1 = compile_wasm_to_x64_so(&gc_v1, &inc_opts).unwrap();
+            assert_eq!(
+                pop_1, cold_1,
+                "cold-populate GC StoreCdylib must match cold ELF byte-for-byte (size={optimize_for_size}, restore={restore:?})"
+            );
+            expected_bins += 1;
+            expected_vidxs += 1;
+            assert_eq!(
+                count_ext("bin"),
+                expected_bins,
+                "each (size, restore) pair must occupy an isolated .bin cache key"
+            );
+            assert_eq!(
+                count_ext("vidx"),
+                expected_vidxs,
+                "each (size, restore) pair must occupy an isolated .vidx shell key"
+            );
+
+            for (tag, wasm) in [
+                ("v2_edit", &gc_v2),
+                ("v3_tail_flip", &gc_v3),
+                ("v4_delta2", &gc_v4),
+            ] {
+                let cold = compile_wasm_to_x64_so(wasm, &cold_opts).unwrap();
+                let warm = compile_wasm_to_x64_so(wasm, &inc_opts).unwrap();
+                assert_eq!(
+                    warm, cold,
+                    "warm GC StoreCdylib incremental build diverged on {tag} (size={optimize_for_size}, restore={restore:?})"
+                );
+            }
+            assert!(
+                count_ext("delta") >= 1,
+                "expected compact .delta sidecar for StoreCdylib WasmGC 1-fn edits"
+            );
+        }
+    }
+
+    // Key isolation check: changing GC heap sizing must produce distinct .bin AND .vidx entries!
+    let bins_before = count_ext("bin");
+    let vidxs_before = count_ext("vidx");
+    let other_heap_opts = X64CompileOptions {
+        target: X64Target::StoreCdylib,
+        store_context_restore: StoreContextRestore::Inline,
+        isa,
+        jobs: 2,
+        opt: true,
+        optimize_for_size: false,
+        verify: true,
+        inc_cache_dir: Some(root.0.clone()),
+        cache_key_salt: Some(salt),
+        gc_initial_heap_bytes: 128 * 1024,
+        gc_max_heap_bytes: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    let other_heap_cold = compile_wasm_to_x64_so(
+        &gc_v1,
+        &X64CompileOptions {
+            inc_cache_dir: None,
+            ..other_heap_opts.clone()
+        },
+    )
+    .unwrap();
+    let other_heap_inc = compile_wasm_to_x64_so(&gc_v1, &other_heap_opts).unwrap();
+    assert_eq!(other_heap_inc, other_heap_cold);
+    assert_eq!(
+        count_ext("bin"),
+        bins_before + 1,
+        "different gc_initial_heap_bytes/gc_max_heap_bytes must isolate .bin keys"
+    );
+    assert_eq!(
+        count_ext("vidx"),
+        vidxs_before + 1,
+        "different gc_initial_heap_bytes/gc_max_heap_bytes must isolate .vidx keys"
+    );
+
+    // Single-pass `scan_wasm_for_x64_build` parity & sensitivity checks:
+    let (dig1, scan1) = crate::x64::inc_cache::scan_wasm_for_x64_build(&gc_v1, 2).unwrap();
+    let (dig2, scan2) = crate::x64::inc_cache::scan_wasm_for_x64_build(&gc_v2, 2).unwrap();
+    assert_ne!(
+        dig1, dig2,
+        "edited function body must change structural wasm digest"
+    );
+    assert_eq!(
+        scan1.raw_shell_digest, scan2.raw_shell_digest,
+        "body-only edit must preserve raw_shell_digest"
+    );
+    let (direct_sh, direct_spans) = crate::x64::inc_cache::scan_wasm_shell_and_body_spans(
+        &gc_v1,
+        &salt,
+        isa,
+        true,
+        false,
+        false,
+        true,
+        X64Target::StoreCdylib,
+    )
+    .unwrap();
+    assert_eq!(scan1.spans, direct_spans);
+    assert_eq!(
+        crate::x64::inc_cache::finalize_shell_hash(
+            &scan1.raw_shell_digest,
+            &salt,
+            isa,
+            true,
+            false,
+            false,
+            true,
+            X64Target::StoreCdylib,
+        ),
+        direct_sh,
+        "precomputed shell_hash must match scan_wasm_shell_and_body_spans bit-for-bit"
+    );
+    // Appending a custom section must change the whole-module structural digest while preserving raw_shell_digest.
+    let mut gc_v1_custom = gc_v1.clone();
+    gc_v1_custom.extend_from_slice(&[0x00, 0x04, 0x01, b'x', 0xaa, 0xbb]);
+    let (dig_custom, scan_custom) =
+        crate::x64::inc_cache::scan_wasm_for_x64_build(&gc_v1_custom, 2).unwrap();
+    assert_ne!(
+        dig_custom, dig1,
+        "custom section addition must change structural wasm digest"
+    );
+    assert_eq!(scan_custom.raw_shell_digest, scan1.raw_shell_digest);
 }

@@ -933,9 +933,13 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
 
         // Consolidate checks: bases sharing the exact same `(scale, tail)` combine via `max_u32`.
         let mut grouped: Vec<(Vec<Val>, u64, u64)> = Vec::new();
-        let mut req_list: Vec<((Option<Val>, u64), u64)> = req_by_base_scale.into_iter().collect();
-        req_list.sort_by_key(|&((b, sc), tail)| (sc, tail, b.map_or(0, |v| v.0 + 1)));
-        for ((base_opt, scale), tail) in req_list {
+        let mut req_list: Vec<(u64, u64, u32)> = req_by_base_scale
+            .into_iter()
+            .map(|((b, sc), tail)| (sc, tail, b.map_or(0, |v| v.0 + 1)))
+            .collect();
+        crate::x64::sort::sort_u64_u64_u32(&mut req_list);
+        for (scale, tail, base_tag) in req_list {
+            let base_opt = (base_tag != 0).then(|| Val(base_tag - 1));
             match base_opt {
                 Some(bv) => {
                     if let Some(g) = grouped

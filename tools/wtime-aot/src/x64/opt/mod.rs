@@ -142,14 +142,16 @@ pub use inline::{
     try_collect_pre_inline_callees, try_collect_pre_inline_summary,
 };
 pub use interprocedural::{
-    ElideOutput, FnElideInput, FnOwnEffects, ModuleEffects, call_graph_sccs_from_edges,
-    compute_module_effects, compute_module_effects_from_summaries,
+    ElideOutput, FnElideInput, FnElideInputRef, FnOwnEffects, FnOwnEffectsRef, ModuleEffects,
+    call_graph_sccs_from_edges, compute_module_effects, compute_module_effects_from_summaries,
     mark_context_switching_functions, run_stack_and_trap_elision,
     run_stack_and_trap_elision_from_summaries, try_call_graph_sccs_from_edges,
     try_call_graph_sccs_from_pair_lookup, try_call_graph_sccs_from_u32_lookup,
-    try_compute_fn_elide_input, try_compute_fn_own_effects, try_compute_module_effects_from_lookup,
+    try_compute_context_switching_flags_from_lookup, try_compute_fn_elide_input,
+    try_compute_fn_own_effects, try_compute_module_effects_from_lookup,
     try_compute_module_effects_from_summaries, try_compute_module_effects_subset_from_lookup,
-    try_run_stack_and_trap_elision_from_lookup, try_run_stack_and_trap_elision_from_summaries,
+    try_extract_ctx_switch_info, try_run_stack_and_trap_elision_from_lookup,
+    try_run_stack_and_trap_elision_from_summaries,
 };
 pub use loop_scalar::run_licm;
 pub(super) use slp::schedule_paired_roots;

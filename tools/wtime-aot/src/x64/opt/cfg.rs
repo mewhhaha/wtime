@@ -295,8 +295,12 @@ impl CfgDom {
             let mut loops: Vec<_> = by_header
                 .into_iter()
                 .map(|(header, members)| {
-                    let mut body: Vec<_> = members.iter().copied().collect();
-                    body.sort_by_key(|&b| self.rpo_pos[b as usize]);
+                    let mut keyed: Vec<(u32, u32)> = members
+                        .iter()
+                        .map(|&b| (self.rpo_pos[b as usize], b))
+                        .collect();
+                    crate::x64::sort::sort_u32_pairs(&mut keyed);
+                    let body: Vec<_> = keyed.into_iter().map(|(_, b)| b).collect();
                     NaturalLoop {
                         header,
                         body,
@@ -304,7 +308,9 @@ impl CfgDom {
                     }
                 })
                 .collect();
-            loops.sort_by_key(|lp| (lp.body.len(), lp.header));
+            crate::x64::sort::sort_by_u64_u64_key(&mut loops, |lp| {
+                (lp.body.len() as u64, u64::from(lp.header))
+            });
             loops
         })
     }

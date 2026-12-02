@@ -530,7 +530,15 @@ pub(in crate::x64::opt) fn vectorize_byte_blur3_loops(ir: &mut IrFunc, module: &
             continue;
         }
         // Sort the 3 loads by offset and verify contiguous `s0, s0 + 1, s0 + 2`.
-        loads.sort_unstable_by_key(|&(_, _, off)| off);
+        if loads[0].2 > loads[1].2 {
+            loads.swap(0, 1);
+        }
+        if loads[1].2 > loads[2].2 {
+            loads.swap(1, 2);
+        }
+        if loads[0].2 > loads[1].2 {
+            loads.swap(0, 1);
+        }
         let s0 = loads[0].2;
         if loads[1].2 != s0.saturating_add(1)
             || loads[2].2 != s0.saturating_add(2)
@@ -573,10 +581,20 @@ pub(in crate::x64::opt) fn vectorize_byte_blur3_loops(ir: &mut IrFunc, module: &
         } else {
             continue;
         };
-        let mut summed = [first_x, first_y, third_load];
-        summed.sort_unstable_by_key(|v| v.0);
-        let mut expected = lvals;
-        expected.sort_unstable_by_key(|v| v.0);
+        let sort3_vals = |mut a: [Val; 3]| -> [Val; 3] {
+            if a[0].0 > a[1].0 {
+                a.swap(0, 1);
+            }
+            if a[1].0 > a[2].0 {
+                a.swap(1, 2);
+            }
+            if a[0].0 > a[1].0 {
+                a.swap(0, 1);
+            }
+            a
+        };
+        let summed = sort3_vals([first_x, first_y, third_load]);
+        let expected = sort3_vals(lvals);
         if summed != expected {
             continue;
         }

@@ -197,14 +197,16 @@ pub(super) fn try_compile_defs_incremental(
 
     let mut any_callees_changed = false;
     for bi in 0..n_defs {
-        let prev_cs = &prev_cache.funcs[bi].pre_inline_callees;
+        let prev_cs = prev_cache.funcs[bi]
+            .pre_inline_callees
+            .as_slice(&prev_cache.pools.pre_inline_callees);
         let cur_cs: &[(u32, u32)] = if changed[bi] {
             let ir = raw_irs[bi].as_deref().unwrap();
             new_inlinable[bi] = opt::is_inlinable_ir(ir);
             let Some(cs) = opt::try_collect_pre_inline_callees(ir, n_imports, n_defs) else {
                 return Ok(None);
             };
-            if cs != *prev_cs {
+            if cs.as_slice() != prev_cs {
                 any_callees_changed = true;
             }
             pre_callees_changed.push(Some(cs));
@@ -212,7 +214,7 @@ pub(super) fn try_compile_defs_incremental(
         } else {
             new_inlinable[bi] = prev_cache.funcs[bi].was_inlinable;
             pre_callees_changed.push(None);
-            prev_cs.as_slice()
+            prev_cs
         };
         for &(c, cnt) in cur_cs {
             cur_call_counts[c as usize] = cur_call_counts[c as usize].saturating_add(cnt);
@@ -223,6 +225,7 @@ pub(super) fn try_compile_defs_incremental(
     fn ensure_rev_callers<'a>(
         slot: &'a mut Option<Vec<Vec<usize>>>,
         prev_funcs: &[inc_cache::CachedFn],
+        pre_pool: &[(u32, u32)],
         changed_callees: &[Option<Vec<(u32, u32)>>],
     ) -> Option<&'a [Vec<usize>]> {
         if slot.is_none() {
@@ -234,7 +237,7 @@ pub(super) fn try_compile_defs_incremental(
             for bi in 0..n_defs {
                 let row: &[(u32, u32)] = changed_callees[bi]
                     .as_deref()
-                    .unwrap_or(&prev_funcs[bi].pre_inline_callees);
+                    .unwrap_or_else(|| prev_funcs[bi].pre_inline_callees.as_slice(pre_pool));
                 for &(c, _) in row {
                     let r = &mut rev[c as usize];
                     if r.len() == r.capacity() && r.try_reserve(1).is_err() {
@@ -259,9 +262,11 @@ pub(super) fn try_compile_defs_incremental(
             (c, t)
         } else {
             let Some(pair) = opt::try_call_graph_sccs_from_pair_lookup(n_defs, |bi| {
-                pre_callees_changed[bi]
-                    .as_deref()
-                    .unwrap_or(&prev_cache.funcs[bi].pre_inline_callees)
+                pre_callees_changed[bi].as_deref().unwrap_or_else(|| {
+                    prev_cache.funcs[bi]
+                        .pre_inline_callees
+                        .as_slice(&prev_cache.pools.pre_inline_callees)
+                })
             }) else {
                 return Ok(None);
             };
@@ -282,12 +287,17 @@ pub(super) fn try_compile_defs_incremental(
         };
         prev_call_counts.resize(n_defs, 0u32);
         for bi in 0..n_defs {
-            for &(c, cnt) in &prev_cache.funcs[bi].pre_inline_callees {
+            for &(c, cnt) in prev_cache.funcs[bi]
+                .pre_inline_callees
+                .as_slice(&prev_cache.pools.pre_inline_callees)
+            {
                 prev_call_counts[c as usize] = prev_call_counts[c as usize].saturating_add(cnt);
             }
         }
         let Some((prev_in_cycle, _)) = opt::try_call_graph_sccs_from_pair_lookup(n_defs, |bi| {
-            prev_cache.funcs[bi].pre_inline_callees.as_slice()
+            prev_cache.funcs[bi]
+                .pre_inline_callees
+                .as_slice(&prev_cache.pools.pre_inline_callees)
         }) else {
             return Ok(None);
         };
@@ -313,13 +323,18 @@ pub(super) fn try_compile_defs_incremental(
             let c_fn = &prev_cache.funcs[bi];
             let inline_dep_dirty = c_fn
                 .inlined_callees
+                .as_slice(&prev_cache.pools.inlined_callees)
                 .iter()
                 .any(|&c| cycle_or_body_changed[c as usize]);
-            let callee_inlinable_changed = c_fn.pre_inline_callees.iter().any(|&(c, _)| {
-                let cu = c as usize;
-                cycle_or_body_changed[cu]
-                    && (prev_cache.funcs[cu].was_inlinable || new_inlinable[cu])
-            });
+            let callee_inlinable_changed = c_fn
+                .pre_inline_callees
+                .as_slice(&prev_cache.pools.pre_inline_callees)
+                .iter()
+                .any(|&(c, _)| {
+                    let cu = c as usize;
+                    cycle_or_body_changed[cu]
+                        && (prev_cache.funcs[cu].was_inlinable || new_inlinable[cu])
+                });
             if inline_dep_dirty || callee_inlinable_changed {
                 *is_dirty = true;
             }
@@ -336,6 +351,7 @@ pub(super) fn try_compile_defs_incremental(
         let Some(rev_callers) = ensure_rev_callers(
             &mut rev_callers_opt,
             &prev_cache.funcs,
+            &prev_cache.pools.pre_inline_callees,
             &pre_callees_changed,
         ) else {
             return Ok(None);
@@ -364,6 +380,7 @@ pub(super) fn try_compile_defs_incremental(
         Some(mut opt_allocs),
         Some(mut inline_track_dirty),
         Some(mut own_effects_dirty),
+        Some(mut ctx_info_dirty),
         Some(mut elide_inputs_dirty),
         Some(mut compiled_dirty),
     ) = (
@@ -371,6 +388,7 @@ pub(super) fn try_compile_defs_incremental(
         inc_cache::try_vec_with_capacity::<Option<Box<AllocResult>>>(n_defs),
         inc_cache::try_vec_with_capacity::<Option<Box<(Vec<u32>, u32, bool)>>>(n_defs),
         inc_cache::try_vec_with_capacity::<Option<Box<opt::FnOwnEffects>>>(n_defs),
+        inc_cache::try_vec_with_capacity::<Option<(u8, Vec<u32>)>>(n_defs),
         inc_cache::try_vec_with_capacity::<Option<Box<opt::FnElideInput>>>(n_defs),
         inc_cache::try_vec_with_capacity::<bool>(n_defs),
     )
@@ -381,12 +399,13 @@ pub(super) fn try_compile_defs_incremental(
     opt_allocs.resize_with(n_defs, || None);
     inline_track_dirty.resize_with(n_defs, || None);
     own_effects_dirty.resize_with(n_defs, || None);
+    ctx_info_dirty.resize_with(n_defs, || None);
     elide_inputs_dirty.resize_with(n_defs, || None);
     compiled_dirty.resize(n_defs, false);
 
     // Fixed-point loop: compile dirty functions, check if transitive effects or stack/trap elision
     // changed for any clean caller, and promote those callers if so (almost always 1 iteration!).
-    let (effects, elide_out) = loop {
+    let (effects, ctx_switch_flags, elide_out) = loop {
         budget.check_deadline().map_err(X64CompileError::Failed)?;
         if dirty_count > n_defs / 2 {
             return Ok(None);
@@ -411,9 +430,11 @@ pub(super) fn try_compile_defs_incremental(
         // Pull transitive inlinable callees needed as read-only inputs for newly dirty callers.
         let mut any_inlinable_callee = false;
         while let Some(u) = cone_q.pop() {
-            let row: &[(u32, u32)] = pre_callees_changed[u]
-                .as_deref()
-                .unwrap_or(&prev_cache.funcs[u].pre_inline_callees);
+            let row: &[(u32, u32)] = pre_callees_changed[u].as_deref().unwrap_or_else(|| {
+                prev_cache.funcs[u]
+                    .pre_inline_callees
+                    .as_slice(&prev_cache.pools.pre_inline_callees)
+            });
             for &(c_u32, _) in row {
                 let c = c_u32 as usize;
                 if c != u && !in_cycle[c] && (prev_cache.funcs[c].was_inlinable || new_inlinable[c])
@@ -458,6 +479,12 @@ pub(super) fn try_compile_defs_incremental(
                     else {
                         return Ok(None);
                     };
+                    if layout.is_store {
+                        let Some(ci) = opt::try_extract_ctx_switch_info(&cloned, n_total) else {
+                            return Ok(None);
+                        };
+                        ctx_info_dirty[bi] = Some(ci);
+                    }
                     let was_inl = opt::is_inlinable_ir(&cloned);
                     own_effects_dirty[bi] = Some(Box::new(own_eff));
                     inline_track_dirty[bi] = Some(Box::new((Vec::new(), 0, was_inl)));
@@ -533,6 +560,12 @@ pub(super) fn try_compile_defs_incremental(
                     else {
                         return Ok(None);
                     };
+                    if layout.is_store {
+                        let Some(ci) = opt::try_extract_ctx_switch_info(&ir, n_total) else {
+                            return Ok(None);
+                        };
+                        ctx_info_dirty[bi] = Some(ci);
+                    }
                     own_effects_dirty[bi] = Some(Box::new(own_eff));
                     inline_track_dirty[bi] = Some(Box::new((
                         std::mem::take(&mut track.inlined_callees[bi]),
@@ -558,6 +591,7 @@ pub(super) fn try_compile_defs_incremental(
             let Some(rev_callers) = ensure_rev_callers(
                 &mut rev_callers_opt,
                 &prev_cache.funcs,
+                &prev_cache.pools.pre_inline_callees,
                 &pre_callees_changed,
             ) else {
                 return Ok(None);
@@ -594,24 +628,36 @@ pub(super) fn try_compile_defs_incremental(
         }
 
         let own_effects_changed = dirty.iter().enumerate().any(|(bi, &d)| {
-            d && own_effects_dirty[bi]
-                .as_deref()
-                .is_some_and(|e| *e != prev_cache.funcs[bi].own_effects)
+            d && own_effects_dirty[bi].as_deref().is_some_and(|e| {
+                e.as_ref() != prev_cache.funcs[bi].own_effects_ref(&prev_cache.pools)
+            })
         });
-        if !own_effects_changed && promoted {
+        let ctx_info_changed = layout.is_store
+            && dirty.iter().enumerate().any(|(bi, &d)| {
+                d && ctx_info_dirty[bi].as_ref().is_some_and(|(fl, tcs)| {
+                    *fl != prev_cache.funcs[bi].ctx_local_flags
+                        || tcs.as_slice()
+                            != prev_cache.funcs[bi]
+                                .tail_callees
+                                .as_slice(&prev_cache.pools.tail_callees)
+                })
+            });
+        let deps_changed = own_effects_changed || ctx_info_changed;
+        if !deps_changed && promoted {
             // Clean callers were promoted for inlining; recompute before computing effects.
             continue;
         }
-        // Recompute exact transitive effects: when `own_effects_changed == false`, no clean
-        // function's effects can change, so compute ONLY on the call-graph cone reachable from
-        // `dirty` functions (mathematically identical for all dirty functions & their callees!).
-        let Some(effects) = (if own_effects_changed {
+        // Recompute exact transitive effects: when `!deps_changed`, no clean function's effects
+        // or Store context-switch flags can change, so compute ONLY on the call-graph cone
+        // reachable from `dirty` functions (mathematically identical for all dirty functions!).
+        let Some(effects) = (if deps_changed {
             opt::try_compute_module_effects_from_lookup(
                 n_defs,
                 |bi| {
-                    own_effects_dirty[bi]
-                        .as_deref()
-                        .unwrap_or(&prev_cache.funcs[bi].own_effects)
+                    own_effects_dirty[bi].as_deref().map_or_else(
+                        || prev_cache.funcs[bi].own_effects_ref(&prev_cache.pools),
+                        opt::FnOwnEffects::as_ref,
+                    )
                 },
                 Some(&topo_bottom_up),
                 module,
@@ -631,9 +677,10 @@ pub(super) fn try_compile_defs_incremental(
                 n_defs,
                 &dirty_roots,
                 |bi| {
-                    own_effects_dirty[bi]
-                        .as_deref()
-                        .unwrap_or(&prev_cache.funcs[bi].own_effects)
+                    own_effects_dirty[bi].as_deref().map_or_else(
+                        || prev_cache.funcs[bi].own_effects_ref(&prev_cache.pools),
+                        opt::FnOwnEffects::as_ref,
+                    )
                 },
                 module,
                 Some(budget),
@@ -642,12 +689,45 @@ pub(super) fn try_compile_defs_incremental(
         }) else {
             return Ok(None);
         };
-        if own_effects_changed {
+        let ctx_switch_flags: Option<std::sync::Arc<[u8]>> = if layout.is_store {
+            let Some(flags) =
+                opt::try_compute_context_switching_flags_from_lookup(n_imports, n_defs, |bi| {
+                    let (fl, tcs): (u8, &[u32]) = if let Some((f, ref t)) = ctx_info_dirty[bi] {
+                        (f, t.as_slice())
+                    } else {
+                        (
+                            prev_cache.funcs[bi].ctx_local_flags,
+                            prev_cache.funcs[bi]
+                                .tail_callees
+                                .as_slice(&prev_cache.pools.tail_callees),
+                        )
+                    };
+                    let dcs: &[u32] = own_effects_dirty[bi].as_deref().map_or_else(
+                        || {
+                            prev_cache.funcs[bi]
+                                .direct_callees
+                                .as_slice(&prev_cache.pools.direct_callees)
+                        },
+                        |e| e.direct_callees.as_slice(),
+                    );
+                    (fl, tcs, dcs)
+                })
+            else {
+                return Ok(None);
+            };
+            Some(flags)
+        } else {
+            None
+        };
+        if deps_changed {
             for (bi, is_dirty) in dirty.iter_mut().enumerate() {
                 if !*is_dirty {
-                    let h = inc_cache::hash_callee_effects(
-                        &prev_cache.funcs[bi].own_effects.direct_callees,
+                    let h = inc_cache::hash_callee_effects_with_ctx(
+                        prev_cache.funcs[bi]
+                            .direct_callees
+                            .as_slice(&prev_cache.pools.direct_callees),
                         &effects,
+                        ctx_switch_flags.as_deref(),
                     );
                     if h != prev_cache.funcs[bi].callee_effects_hash {
                         *is_dirty = true;
@@ -661,6 +741,11 @@ pub(super) fn try_compile_defs_incremental(
             // Re-run loop to include promoted callers BEFORE running Stage 2 opt!
             continue;
         }
+        if let Some(ref flags) = ctx_switch_flags {
+            for (_, ir) in &mut work_q_vec {
+                ir.context_switching_funcs = Some(std::sync::Arc::clone(flags));
+            }
+        }
 
         // Run Stage 2 opt + regalloc ONLY on `newly_dirty_list` (parallel when >1),
         // reusing worker-local `Stage2Scratch`.
@@ -673,7 +758,9 @@ pub(super) fn try_compile_defs_incremental(
             for _ in 0..newly_dirty_list.len() {
                 out_slots_vec.push(None);
             }
-            work_q_vec.sort_unstable_by_key(|(_, ir)| ir.val_tys.len());
+            super::super::sort::sort_by_u32_key(&mut work_q_vec, |(_, ir)| {
+                ir.val_tys.len().min(u32::MAX as usize) as u32
+            });
             let work_q = Mutex::new(work_q_vec);
             let out_slots = Mutex::new(out_slots_vec);
             let next_out = AtomicUsize::new(0);
@@ -776,9 +863,10 @@ pub(super) fn try_compile_defs_incremental(
         let Some(elide_out) = opt::try_run_stack_and_trap_elision_from_lookup(
             n_defs,
             |bi| {
-                elide_inputs_dirty[bi]
-                    .as_deref()
-                    .unwrap_or(&prev_cache.funcs[bi].elide_input)
+                elide_inputs_dirty[bi].as_deref().map_or_else(
+                    || prev_cache.funcs[bi].elide_input_ref(&prev_cache.pools),
+                    opt::FnElideInput::as_ref,
+                )
             },
             module,
             Some(budget),
@@ -790,9 +878,9 @@ pub(super) fn try_compile_defs_incremental(
         *d_elide += te.elapsed();
 
         let elide_inputs_changed = dirty.iter().enumerate().any(|(bi, &d)| {
-            d && elide_inputs_dirty[bi]
-                .as_deref()
-                .is_some_and(|e| *e != prev_cache.funcs[bi].elide_input)
+            d && elide_inputs_dirty[bi].as_deref().is_some_and(|e| {
+                e.as_ref() != prev_cache.funcs[bi].elide_input_ref(&prev_cache.pools)
+            })
         });
         let mut promoted_elide = false;
         if elide_inputs_changed {
@@ -800,7 +888,8 @@ pub(super) fn try_compile_defs_incremental(
                 if !*is_dirty {
                     let c_fn = &prev_cache.funcs[bi];
                     let trap_h = inc_cache::hash_callee_traps(
-                        &c_fn.elide_input.direct_def_callees,
+                        c_fn.direct_def_callees
+                            .as_slice(&prev_cache.pools.elide_callees),
                         n_imports,
                         &elide_out.fn_can_trap,
                     );
@@ -818,7 +907,7 @@ pub(super) fn try_compile_defs_incremental(
         if promoted_elide {
             continue;
         }
-        break (effects, elide_out);
+        break (effects, ctx_switch_flags, elide_out);
     };
     *d_inline_effects += ti.elapsed();
 
@@ -937,6 +1026,7 @@ pub(super) fn try_compile_defs_incremental(
         }
     }
     let prev_backing = prev_cache.backing.take();
+    let prev_pools = std::mem::take(&mut prev_cache.pools);
     let prev_base_checksum = prev_cache.base_checksum;
     let mut merged_delta_dirty = std::mem::take(&mut prev_cache.delta_dirty);
     let prev_backing_slice = prev_backing.as_deref().map(Vec::as_slice);
@@ -946,7 +1036,7 @@ pub(super) fn try_compile_defs_incremental(
             if dirty[bi] {
                 final_asms.push(*dirty_asms[bi].take().unwrap());
             } else {
-                final_asms.push(prev_cached.into_asm(prev_backing_slice));
+                final_asms.push(prev_cached.into_asm(prev_backing_slice, &prev_pools));
             }
         }
         return Ok(Some((Some(final_asms), None, reused, None)));
@@ -958,49 +1048,130 @@ pub(super) fn try_compile_defs_incremental(
             if save_ok {
                 let (inlined_callees, inline_added_insts, was_inlinable) =
                     *inline_track_dirty[bi].take().unwrap();
-                let own_eff = own_effects_dirty[bi]
-                    .take()
-                    .map_or(prev_cached.own_effects, |b| *b);
-                let elide_in = elide_inputs_dirty[bi]
-                    .take()
-                    .map_or(prev_cached.elide_input, |b| *b);
-                let pre_inline = pre_callees_changed[bi]
-                    .take()
-                    .unwrap_or(prev_cached.pre_inline_callees);
+                let (
+                    writes_mem,
+                    grows_mem,
+                    writes_all_globals,
+                    written_globals,
+                    writes_all_tables,
+                    written_tables,
+                    direct_callees,
+                ) = if let Some(b) = own_effects_dirty[bi].take() {
+                    let e = *b;
+                    (
+                        e.writes_mem,
+                        e.grows_mem,
+                        e.writes_all_globals,
+                        inc_cache::CachedSlice::Owned(e.written_globals),
+                        e.writes_all_tables,
+                        e.written_tables,
+                        inc_cache::CachedSlice::Owned(e.direct_callees),
+                    )
+                } else {
+                    (
+                        prev_cached.writes_mem,
+                        prev_cached.grows_mem,
+                        prev_cached.writes_all_globals,
+                        prev_cached.written_globals,
+                        prev_cached.writes_all_tables,
+                        prev_cached.written_tables,
+                        prev_cached.direct_callees,
+                    )
+                };
+                let (
+                    own_stack_bytes,
+                    local_may_trap,
+                    calls_import_or_indirect,
+                    max_helper_bytes,
+                    direct_def_callees,
+                ) = if let Some(b) = elide_inputs_dirty[bi].take() {
+                    let e = *b;
+                    (
+                        e.own_stack_bytes,
+                        e.local_may_trap,
+                        e.calls_import_or_indirect,
+                        e.max_helper_bytes,
+                        inc_cache::CachedSlice::Owned(e.direct_def_callees),
+                    )
+                } else {
+                    (
+                        prev_cached.own_stack_bytes,
+                        prev_cached.local_may_trap,
+                        prev_cached.calls_import_or_indirect,
+                        prev_cached.max_helper_bytes,
+                        prev_cached.direct_def_callees,
+                    )
+                };
+                let (ctx_local_flags, tail_callees) =
+                    if let Some((fl, tcs)) = ctx_info_dirty[bi].take() {
+                        (fl, inc_cache::CachedSlice::Owned(tcs))
+                    } else {
+                        (prev_cached.ctx_local_flags, prev_cached.tail_callees)
+                    };
+                let pre_inline = pre_callees_changed[bi].take().map_or(
+                    prev_cached.pre_inline_callees,
+                    inc_cache::CachedSlice::Owned,
+                );
                 let Some(jt_entries) = asm.try_export_jt_entries() else {
                     save_ok = false;
                     // Recover already-moved clean/dirty entries into `final_asms`!
                     for prev_u in updated_funcs.drain(..) {
-                        final_asms.push(prev_u.into_asm(prev_backing_slice));
+                        final_asms.push(prev_u.into_asm(prev_backing_slice, &prev_pools));
                     }
                     final_asms.push(asm);
                     continue;
                 };
-                let callee_effects_hash =
-                    inc_cache::hash_callee_effects(&own_eff.direct_callees, &effects);
+                let callee_effects_hash = inc_cache::hash_callee_effects_with_ctx(
+                    direct_callees.as_slice(&prev_pools.direct_callees),
+                    &effects,
+                    ctx_switch_flags.as_deref(),
+                );
                 let callee_trap_hash = inc_cache::hash_callee_traps(
-                    &elide_in.direct_def_callees,
+                    direct_def_callees.as_slice(&prev_pools.elide_callees),
                     n_imports,
                     &elide_out.fn_can_trap,
                 );
                 let pre_relax_code_len = asm.pre_relax_code_len.max(asm.code.len() as u32);
+                let cached_safepoints = if asm.safepoints.is_empty() {
+                    inc_cache::CachedSlice::empty()
+                } else {
+                    inc_cache::CachedSlice::Owned(
+                        asm.safepoints
+                            .into_iter()
+                            .map(inc_cache::CachedSafepoint::from_record)
+                            .collect(),
+                    )
+                };
                 updated_funcs.push(inc_cache::CachedFn {
                     raw_body_hash: body_hashes[bi],
                     was_inlinable,
+                    ctx_local_flags,
                     pre_inline_callees: pre_inline,
-                    inlined_callees,
+                    inlined_callees: inc_cache::CachedSlice::Owned(inlined_callees),
                     inline_added_insts,
-                    own_effects: own_eff,
-                    elide_input: elide_in,
+                    writes_mem,
+                    grows_mem,
+                    writes_all_globals,
+                    written_globals,
+                    writes_all_tables,
+                    written_tables,
+                    direct_callees,
+                    own_stack_bytes,
+                    local_may_trap,
+                    calls_import_or_indirect,
+                    max_helper_bytes,
+                    direct_def_callees,
+                    tail_callees,
                     callee_effects_hash,
                     needs_stack_check: elide_out.needs_stack_check[bi],
                     elided_callee_stack_bytes: elide_out.elided_callee_stack_bytes[bi],
                     callee_trap_hash,
                     pre_relax_code_len,
                     code: inc_cache::CachedBytes::Owned(asm.code),
-                    relocs: asm.relocs,
+                    relocs: inc_cache::CachedSlice::Owned(asm.relocs),
                     local_rodata: inc_cache::CachedBytes::Owned(asm.local_rodata),
-                    jt_entries,
+                    jt_entries: inc_cache::CachedSlice::Owned(jt_entries),
+                    safepoints: cached_safepoints,
                     jt_labels: Vec::new(),
                     jt_patches: Vec::new(),
                 });
@@ -1010,7 +1181,7 @@ pub(super) fn try_compile_defs_incremental(
         } else if save_ok {
             updated_funcs.push(prev_cached);
         } else {
-            final_asms.push(prev_cached.into_asm(prev_backing_slice));
+            final_asms.push(prev_cached.into_asm(prev_backing_slice, &prev_pools));
         }
     }
 
@@ -1018,7 +1189,7 @@ pub(super) fn try_compile_defs_incremental(
         if prev_base_checksum.is_some() {
             if merged_delta_dirty.try_reserve(dirty_indices.len()).is_ok() {
                 merged_delta_dirty.extend_from_slice(&dirty_indices);
-                merged_delta_dirty.sort_unstable();
+                super::super::sort::sort_by_u32_key(&mut merged_delta_dirty, |&i| i as u32);
                 merged_delta_dirty.dedup();
             } else {
                 merged_delta_dirty.clear();
@@ -1031,6 +1202,7 @@ pub(super) fn try_compile_defs_incremental(
             global_words: module.globals.len().div_ceil(64),
             hit_inline_cap: false,
             funcs: updated_funcs,
+            pools: prev_pools,
             backing: prev_backing,
             base_checksum: if prev_base_checksum.is_some() && !merged_delta_dirty.is_empty() {
                 prev_base_checksum

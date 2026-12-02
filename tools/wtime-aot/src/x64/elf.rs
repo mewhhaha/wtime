@@ -175,13 +175,30 @@ impl ElfLayout {
     /// Emits the complete ELF64 `.so` image, optionally embedding `DT_FLAGS_1 = DF_1_NODELETE`
     /// and a zero-initialized 64-byte writable `GuardState` tail inside `PT_LOAD 2` when
     /// `use_guard_pages` is `true`.
+    #[allow(dead_code)]
     pub fn emit_with_guard_pages(
-        mut self,
+        self,
         rodata: &[u8],
         text: &[u8],
         exports: &[ExportDef<'_>],
         use_guard_pages: bool,
     ) -> Result<Vec<u8>, String> {
+        let (mut img, text_off) =
+            self.prepare_image_with_guard_pages(rodata, text.len(), exports, use_guard_pages)?;
+        img[text_off..text_off + text.len()].copy_from_slice(text);
+        Ok(img)
+    }
+
+    /// Allocates and populates all non-`.text` sections of the final ELF64 `.so` image, returning
+    /// `(img, text_off)` so callers can emit and relocate `.text` directly in-place inside
+    /// `&mut img[text_off..text_off + text_len]` without allocating a separate `.text` buffer.
+    pub fn prepare_image_with_guard_pages(
+        mut self,
+        rodata: &[u8],
+        text_len: usize,
+        exports: &[ExportDef<'_>],
+        use_guard_pages: bool,
+    ) -> Result<(Vec<u8>, usize), String> {
         if rodata.len() != self.planned_rodata_len {
             return Err(format!(
                 "ELF rodata length changed after plan: planned {} vs emitted {}",
@@ -189,7 +206,7 @@ impl ElfLayout {
                 rodata.len()
             ));
         }
-        if text.is_empty() {
+        if text_len == 0 {
             return Err("ELF .text section must be non-empty".into());
         }
         if exports.len() != self.export_names.len() {
@@ -213,11 +230,10 @@ impl ElfLayout {
                 .text_off
                 .checked_add(def.size)
                 .ok_or_else(|| format!("export {:?} overflow", def.name))?;
-            if end > text.len() as u64 {
+            if end > text_len as u64 {
                 return Err(format!(
-                    "export {:?} extent ({end}) exceeds .text ({})",
+                    "export {:?} extent ({end}) exceeds .text ({text_len})",
                     def.name,
-                    text.len()
                 ));
             }
         }
@@ -228,7 +244,7 @@ impl ElfLayout {
             .ok_or("rodata size overflow")?;
         let seg1_end = self
             .text_vaddr
-            .checked_add(text.len())
+            .checked_add(text_len)
             .ok_or("text size overflow")?;
         if seg1_end > i32::MAX as usize {
             return Err(format!(
@@ -343,7 +359,7 @@ impl ElfLayout {
             PF_R | PF_X,
             self.text_vaddr,
             self.text_vaddr,
-            text.len(),
+            text_len,
             PAGE,
         );
         ph(
@@ -405,9 +421,6 @@ impl ElfLayout {
         // ---- .dynstr & .rodata ----
         img[self.dynstr_off..self.dynstr_off + self.dynstr.len()].copy_from_slice(&self.dynstr);
         img[self.rodata_vaddr..self.rodata_vaddr + rodata.len()].copy_from_slice(rodata);
-
-        // ---- .text ----
-        img[self.text_vaddr..self.text_vaddr + text.len()].copy_from_slice(text);
 
         // ---- .dynamic ----
         let mut dpos = dyn_vaddr;
@@ -522,7 +535,7 @@ impl ElfLayout {
             SHF_ALLOC | SHF_EXECINSTR,
             self.text_vaddr,
             self.text_vaddr,
-            text.len(),
+            text_len,
             0,
             0,
             16,
@@ -555,7 +568,7 @@ impl ElfLayout {
             0,
         );
 
-        Ok(img)
+        Ok((img, self.text_vaddr))
     }
 }
 
@@ -604,7 +617,21 @@ impl ElfExecLayout {
     }
 
     /// Emits the complete static Linux x86-64 `ET_EXEC` image with entry point `text_vaddr + entry_off`.
+    #[allow(dead_code)]
     pub fn emit(self, rodata: &[u8], text: &[u8], entry_off: u64) -> Result<Vec<u8>, String> {
+        let (mut img, text_off) = self.prepare_image(rodata, text.len(), entry_off)?;
+        img[text_off..text_off + text.len()].copy_from_slice(text);
+        Ok(img)
+    }
+
+    /// Allocates and populates all non-`.text` sections of the static `ET_EXEC` image, returning
+    /// `(img, text_off)` so callers can write & relocate `.text` directly in-place.
+    pub fn prepare_image(
+        self,
+        rodata: &[u8],
+        text_len: usize,
+        entry_off: u64,
+    ) -> Result<(Vec<u8>, usize), String> {
         if rodata.len() != self.planned_rodata_len {
             return Err(format!(
                 "ELF exec rodata length changed after plan: planned {} vs emitted {}",
@@ -612,13 +639,12 @@ impl ElfExecLayout {
                 rodata.len()
             ));
         }
-        if text.is_empty() {
+        if text_len == 0 {
             return Err("ELF exec .text section must be non-empty".into());
         }
-        if entry_off >= text.len() as u64 {
+        if entry_off >= text_len as u64 {
             return Err(format!(
-                "ELF exec entry offset ({entry_off}) exceeds .text ({})",
-                text.len()
+                "ELF exec entry offset ({entry_off}) exceeds .text ({text_len})",
             ));
         }
         let seg0_end = self
@@ -627,7 +653,7 @@ impl ElfExecLayout {
             .ok_or("ELF exec rodata overflow")?;
         let seg1_end = self
             .text_off
-            .checked_add(text.len())
+            .checked_add(text_len)
             .ok_or("ELF exec text overflow")?;
         if seg1_end > i32::MAX as usize {
             return Err(format!(
@@ -715,13 +741,12 @@ impl ElfExecLayout {
             PF_R | PF_X,
             self.text_off,
             self.text_vaddr,
-            text.len(),
+            text_len,
             PAGE,
         );
         ph(&mut img, 2, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 16);
 
         img[self.rodata_off..self.rodata_off + rodata.len()].copy_from_slice(rodata);
-        img[self.text_off..self.text_off + text.len()].copy_from_slice(text);
         img[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(&shstrtab);
 
         #[allow(clippy::too_many_arguments)]
@@ -767,7 +792,7 @@ impl ElfExecLayout {
             SHF_ALLOC | SHF_EXECINSTR,
             self.text_vaddr,
             self.text_off,
-            text.len(),
+            text_len,
             16,
         );
         sh(
@@ -781,7 +806,7 @@ impl ElfExecLayout {
             1,
         );
 
-        Ok(img)
+        Ok((img, self.text_off))
     }
 }
 

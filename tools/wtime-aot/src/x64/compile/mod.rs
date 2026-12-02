@@ -310,7 +310,8 @@ fn compile_native_store_layout(
     } else {
         opts
     };
-    let (img, pending) = compile_with_pending_layout(wasm, opts, defined_order, outline, startup)?;
+    let (img, pending) =
+        compile_with_pending_layout(wasm, opts, defined_order, outline, startup, None)?;
     if let Some(done) = pending {
         wait_pending_inc_cache_save(done, opts.deadline);
     }
@@ -318,12 +319,21 @@ fn compile_native_store_layout(
 }
 
 /// Same as `compile_wasm_to_x64_so`, returning any in-flight incremental cache save handle so
-/// `build_x64` can overlap final `.so` staging and SHA-256 hashing with incremental cache I/O.
+/// `build_x64` can overlap final `.so` staging and SHA-256 hashing with incremental cache I/O,
+/// and optionally accepting a pre-scanned Wasm shell + body-hash set so `.wasm` is hashed once.
 pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
     wasm: &[u8],
     opts: &X64CompileOptions,
+    precomputed: Option<inc_cache::PrecomputedWasmScan>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
-    compile_with_pending_layout(wasm, opts, &[], &NativeOutlinePlan::default(), None)
+    compile_with_pending_layout(
+        wasm,
+        opts,
+        &[],
+        &NativeOutlinePlan::default(),
+        None,
+        precomputed,
+    )
 }
 
 fn compile_with_pending_layout(
@@ -332,9 +342,10 @@ fn compile_with_pending_layout(
     defined_order: &[u32],
     outline: &NativeOutlinePlan,
     startup: Option<StartupBuild<'_>>,
+    precomputed: Option<inc_cache::PrecomputedWasmScan>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_wasm_to_x64_so_inner(wasm, opts, defined_order, outline, startup)
+        compile_wasm_to_x64_so_inner(wasm, opts, defined_order, outline, startup, precomputed)
     })) {
         Ok(res) => res,
         Err(payload) => {
@@ -450,7 +461,7 @@ impl ValidatedBacking {
     }
 }
 
-fn hash_raw_spans_parallel(
+pub(super) fn hash_raw_spans_parallel(
     wasm: &[u8],
     spans: &[(usize, usize)],
     n_workers: usize,
@@ -461,8 +472,12 @@ fn hash_raw_spans_parallel(
     if n_defs == 0 {
         return Some(body_hashes);
     }
-    let workers = n_workers.min(16).min(n_defs);
-    if workers <= 1 || n_defs < 64 {
+    let total_body_bytes: usize = spans.iter().map(|&(s, e)| e - s).sum();
+    let workers = n_workers
+        .min(16)
+        .min(n_defs)
+        .min((total_body_bytes / (128 << 10)).max(1));
+    if workers <= 1 || n_defs < 64 || total_body_bytes < (256 << 10) {
         for (bi, &(s, e)) in spans.iter().enumerate() {
             body_hashes[bi] = crate::sha256::digest(&wasm[s..e]);
         }
@@ -501,29 +516,4 @@ fn hash_raw_spans_parallel(
         run();
     });
     Some(body_hashes)
-}
-
-fn val_body_entry_from_summary(
-    admit: module::BodyAdmitSummary,
-    raw_body_hash: [u8; 32],
-) -> inc_cache::ValBodyEntry {
-    inc_cache::ValBodyEntry {
-        raw_body_hash,
-        total_locals: admit.total_locals,
-        insn_count: admit.insn_count,
-        imm_elems: admit.imm_elems,
-        saw_data_count_op: admit.saw_data_count_op,
-        uses_exceptions: admit.uses_exceptions,
-        uses_bulk_data: admit.uses_bulk_data,
-        uses_bulk_elem: admit.uses_bulk_elem,
-        uses_gc: admit.uses_gc,
-        uses_threads: admit.uses_threads,
-        written_extra_mems: admit.written_extra_mems,
-        dyn_table_ops: admit.dyn_table_ops,
-        sig_arity: admit.sig_arity as u32,
-        br_table_entries: admit.br_table_entries as u32,
-        g_reads: admit.g_reads,
-        g_writes: admit.g_writes,
-        ci_pairs: admit.ci_pairs,
-    }
 }

@@ -687,14 +687,15 @@ pub(super) fn run_licm_with_guarded_preheader(
 
         // Remove in reverse index order per block to keep indices valid, preserving original order.
         let mut hoisted_insts: Vec<Inst> = Vec::with_capacity(to_hoist.len());
-        let mut by_block: HashMap<u32, Vec<usize>> = fx_map();
+        let mut by_block: HashMap<u32, Vec<u32>> = fx_map();
         for &(bb_id, ii) in &to_hoist {
-            by_block.entry(bb_id).or_default().push(ii);
+            by_block.entry(bb_id).or_default().push(ii as u32);
         }
         let mut extracted: HashMap<(u32, usize), Inst> = fx_map_cap(to_hoist.len());
         for (bb_id, mut idxs) in by_block {
-            idxs.sort_unstable();
+            crate::x64::sort::sort_u32(&mut idxs);
             for ii in idxs.into_iter().rev() {
+                let ii = ii as usize;
                 let removed = ir.blocks[bb_id as usize].insts.remove(ii);
                 extracted.insert((bb_id, ii), removed);
             }
@@ -1024,14 +1025,15 @@ pub(super) fn strength_reduce_loop_add_scaled(ir: &mut IrFunc, dom: &CfgDom) -> 
         }
 
         // Deterministic sort of candidate groups with >= 2 scaled address sites in this loop.
-        let mut cand_keys: Vec<(Val, usize, u8)> = groups
+        let mut cand_keys: Vec<(u64, u64, u32)> = groups
             .iter()
             .filter(|&(_, (_, sites))| sites.len() >= 2)
-            .map(|(&k, _)| k)
+            .map(|(&(base, pi, shift), _)| (pi as u64, u64::from(base.0), u32::from(shift)))
             .collect();
-        cand_keys.sort_unstable_by_key(|&(base, pi, shift)| (pi, base.0, shift));
+        crate::x64::sort::sort_u64_u64_u32(&mut cand_keys);
 
-        for key in cand_keys {
+        for (pi_u64, base_u64, shift_u32) in cand_keys {
+            let key = (Val(base_u64 as u32), pi_u64 as usize, shift_u32 as u8);
             if ir.blocks[h].params.len() >= 12
                 || ir.val_tys.len() + 16 >= MAX_IR_VALS_PER_FN
                 || ir.val_pool.len() + 64 >= MAX_VAL_POOL_PER_FN
@@ -1744,7 +1746,7 @@ pub(super) fn split_live_ranges_for_regalloc(
             .collect();
 
         // Filter candidates defined outside `body` that cross a call outside `body`.
-        let mut candidates: Vec<(u32, Val)> = Vec::new();
+        let mut candidates: Vec<(u32, u32)> = Vec::new();
         for &v in &body_used_vals {
             let vi = v.0 as usize;
             if is_const[vi] {
@@ -1765,7 +1767,7 @@ pub(super) fn split_live_ranges_for_regalloc(
                     .iter()
                     .any(|&c| c != db && dom.dominates(db, c));
             if crosses_call_before_ph || crosses_call_outside {
-                candidates.push((body_use_cnt[vi], v));
+                candidates.push((u32::MAX - body_use_cnt[vi], v.0));
             }
         }
         // Reset per-loop scratch flags early.
@@ -1784,12 +1786,13 @@ pub(super) fn split_live_ranges_for_regalloc(
         }
 
         // Split the hottest values first (descending in-loop use count, deterministic tiebreak).
-        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.0.cmp(&b.1.0)));
+        crate::x64::sort::sort_u32_pairs(&mut candidates);
         let cap = MAX_SPLITS_PER_LOOP.min(MAX_SPLITS_PER_FN - total_splits);
         candidates.truncate(cap);
 
         let mut split_map: HashMap<Val, Val> = HashMap::default();
-        for &(_, v) in &candidates {
+        for &(_, v_raw) in &candidates {
+            let v = Val(v_raw);
             if ir.val_tys.len() >= MAX_IR_VALS_PER_FN {
                 break;
             }

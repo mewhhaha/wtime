@@ -423,6 +423,132 @@ pub fn mark_context_switching_functions(
     Ok(())
 }
 
+/// Extracts per-function Store context-switch inputs post-inlining:
+/// - `ctx_local_flags`: bit 0 = has `Term::ReturnCallIndirect`; bit 1 = has any indirect call.
+/// - `tail_callees`: sorted unique `Term::ReturnCall { func }` targets `< n_total`.
+pub fn try_extract_ctx_switch_info(ir: &IrFunc, n_total: usize) -> Option<(u8, Vec<u32>)> {
+    let mut local_flags = 0u8;
+    let mut tail_callees: Vec<u32> = Vec::new();
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if matches!(inst.op, Op::CallIndirect { .. }) {
+                local_flags |= 2;
+            }
+        }
+        match bb.term {
+            Term::ReturnCall { func, .. } if (func as usize) < n_total => {
+                if tail_callees.len() == tail_callees.capacity() {
+                    tail_callees.try_reserve(1).ok()?;
+                }
+                tail_callees.push(func);
+            }
+            Term::ReturnCallIndirect { .. } => {
+                local_flags |= 3;
+            }
+            Term::CallIndirectCatch { .. } => {
+                local_flags |= 2;
+            }
+            _ => {}
+        }
+    }
+    crate::x64::sort::sort_u32(&mut tail_callees);
+    tail_callees.dedup();
+    Some((local_flags, tail_callees))
+}
+
+/// Fallibly computes the exact same `CTX_FLAG_*` array as `mark_context_switching_functions`
+/// strictly from cached/fresh `(ctx_local_flags, tail_callees, direct_callees)` per defined fn.
+pub fn try_compute_context_switching_flags_from_lookup<'a, F>(
+    n_imports: usize,
+    n_defs: usize,
+    get: F,
+) -> Option<std::sync::Arc<[u8]>>
+where
+    F: Fn(usize) -> (u8, &'a [u32], &'a [u32]),
+{
+    let n_funcs = n_imports.checked_add(n_defs)?;
+    let mut flags = Vec::new();
+    flags.try_reserve_exact(n_funcs).ok()?;
+    flags.resize(n_funcs, 0u8);
+    flags[..n_imports]
+        .fill(crate::x64::ir::CTX_FLAG_TAIL_SWITCH | crate::x64::ir::CTX_FLAG_CLOBBERS_MEM_REGS);
+    let mut tail_callers = Vec::new();
+    tail_callers.try_reserve_exact(n_funcs).ok()?;
+    tail_callers.resize_with(n_funcs, Vec::new);
+    let mut all_callers = Vec::new();
+    all_callers.try_reserve_exact(n_funcs).ok()?;
+    all_callers.resize_with(n_funcs, Vec::new);
+    let mut tail_work = Vec::new();
+    tail_work.try_reserve(n_imports).ok()?;
+    let mut mem_work = Vec::new();
+    mem_work.try_reserve(n_imports).ok()?;
+    for i in 0..n_imports {
+        tail_work.push(i);
+        mem_work.push(i);
+    }
+    for bi in 0..n_defs {
+        let fi = n_imports + bi;
+        let (local_flags, tail_cs, direct_cs) = get(bi);
+        if (local_flags & 1) != 0 && (flags[fi] & crate::x64::ir::CTX_FLAG_TAIL_SWITCH) == 0 {
+            flags[fi] |= crate::x64::ir::CTX_FLAG_TAIL_SWITCH;
+            if tail_work.len() == tail_work.capacity() {
+                tail_work.try_reserve(1).ok()?;
+            }
+            tail_work.push(fi);
+        }
+        if (local_flags & 2) != 0 && (flags[fi] & crate::x64::ir::CTX_FLAG_CLOBBERS_MEM_REGS) == 0 {
+            flags[fi] |= crate::x64::ir::CTX_FLAG_CLOBBERS_MEM_REGS;
+            if mem_work.len() == mem_work.capacity() {
+                mem_work.try_reserve(1).ok()?;
+            }
+            mem_work.push(fi);
+        }
+        for &c in tail_cs {
+            let cu = c as usize;
+            if cu < n_funcs {
+                let row = &mut tail_callers[cu];
+                if row.len() == row.capacity() {
+                    row.try_reserve(1).ok()?;
+                }
+                row.push(fi);
+            }
+        }
+        for &c in direct_cs {
+            let cu = c as usize;
+            if cu < n_funcs {
+                let row = &mut all_callers[cu];
+                if row.len() == row.capacity() {
+                    row.try_reserve(1).ok()?;
+                }
+                row.push(fi);
+            }
+        }
+    }
+    while let Some(f) = tail_work.pop() {
+        for &caller in &tail_callers[f] {
+            if (flags[caller] & crate::x64::ir::CTX_FLAG_TAIL_SWITCH) == 0 {
+                flags[caller] |= crate::x64::ir::CTX_FLAG_TAIL_SWITCH;
+                if tail_work.len() == tail_work.capacity() {
+                    tail_work.try_reserve(1).ok()?;
+                }
+                tail_work.push(caller);
+            }
+        }
+    }
+    while let Some(f) = mem_work.pop() {
+        for &caller in &all_callers[f] {
+            if (flags[caller] & crate::x64::ir::CTX_FLAG_CLOBBERS_MEM_REGS) == 0 {
+                flags[caller] |= crate::x64::ir::CTX_FLAG_CLOBBERS_MEM_REGS;
+                if mem_work.len() == mem_work.capacity() {
+                    mem_work.try_reserve(1).ok()?;
+                }
+                mem_work.push(caller);
+            }
+        }
+    }
+    Some(flags.into())
+}
+
 /// Non-transitive own side-effect summary of one defined function (post-inlining, pre-Stage-2 opt).
 #[derive(Clone, PartialEq, Eq)]
 pub struct FnOwnEffects {
@@ -434,6 +560,33 @@ pub struct FnOwnEffects {
     pub written_tables: u64,
     /// Unique sorted direct callee Wasm function indices (imports + defined).
     pub direct_callees: Vec<u32>,
+}
+
+/// Borrowed view of [`FnOwnEffects`] supporting zero-allocation CSR cache pools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FnOwnEffectsRef<'a> {
+    pub writes_mem: bool,
+    pub grows_mem: bool,
+    pub writes_all_globals: bool,
+    pub written_globals: &'a [u64],
+    pub writes_all_tables: bool,
+    pub written_tables: u64,
+    pub direct_callees: &'a [u32],
+}
+
+impl FnOwnEffects {
+    #[inline]
+    pub fn as_ref(&self) -> FnOwnEffectsRef<'_> {
+        FnOwnEffectsRef {
+            writes_mem: self.writes_mem,
+            grows_mem: self.grows_mem,
+            writes_all_globals: self.writes_all_globals,
+            written_globals: &self.written_globals,
+            writes_all_tables: self.writes_all_tables,
+            written_tables: self.written_tables,
+            direct_callees: &self.direct_callees,
+        }
+    }
 }
 
 pub fn try_compute_fn_own_effects(
@@ -535,7 +688,7 @@ pub fn try_compute_fn_own_effects(
             _ => {}
         }
     }
-    direct_callees.sort_unstable();
+    crate::x64::sort::sort_u32(&mut direct_callees);
     direct_callees.dedup();
     Some(FnOwnEffects {
         writes_mem,
@@ -574,7 +727,13 @@ pub fn try_compute_module_effects_from_summaries(
     module: &X64Module,
     budget: Option<&CompileBudget>,
 ) -> Res<Option<ModuleEffects>> {
-    try_compute_module_effects_from_lookup(summaries.len(), |i| &summaries[i], None, module, budget)
+    try_compute_module_effects_from_lookup(
+        summaries.len(),
+        |i| summaries[i].as_ref(),
+        None,
+        module,
+        budget,
+    )
 }
 
 /// Zero-clone, optionally topologically-ordered `ModuleEffects` computation.
@@ -586,7 +745,7 @@ pub fn try_compute_module_effects_from_lookup<'a, F>(
     budget: Option<&CompileBudget>,
 ) -> Res<Option<ModuleEffects>>
 where
-    F: Fn(usize) -> &'a FnOwnEffects,
+    F: Fn(usize) -> FnOwnEffectsRef<'a>,
 {
     if let Some(bg) = budget {
         bg.check_deadline()?;
@@ -674,7 +833,7 @@ where
          -> Res<()> {
             let s = get(bi);
             let fi = n_imports + bi;
-            for &c_u32 in &s.direct_callees {
+            for &c_u32 in s.direct_callees {
                 let c = c_u32 as usize;
                 *fix_steps = fix_steps.saturating_add(global_words.max(1));
                 if let Some(bg) = budget
@@ -783,7 +942,7 @@ pub fn try_compute_module_effects_subset_from_lookup<'a, F>(
     budget: Option<&CompileBudget>,
 ) -> Res<Option<ModuleEffects>>
 where
-    F: Fn(usize) -> &'a FnOwnEffects,
+    F: Fn(usize) -> FnOwnEffectsRef<'a>,
 {
     if let Some(bg) = budget {
         bg.check_deadline()?;
@@ -857,7 +1016,7 @@ where
     while head < cone.len() {
         let bi = cone[head];
         head += 1;
-        for &c_u32 in &get(bi).direct_callees {
+        for &c_u32 in get(bi).direct_callees {
             let c = c_u32 as usize;
             if c >= n_imports {
                 let cb = c - n_imports;
@@ -899,7 +1058,7 @@ where
         for &bi in cone.iter().rev() {
             let s = get(bi);
             let fi = n_imports + bi;
-            for &c_u32 in &s.direct_callees {
+            for &c_u32 in s.direct_callees {
                 let c = c_u32 as usize;
                 fix_steps = fix_steps.saturating_add(global_words.max(1));
                 if let Some(bg) = budget
@@ -1092,6 +1251,29 @@ pub struct FnElideInput {
     pub direct_def_callees: Vec<u32>,
 }
 
+/// Borrowed view of [`FnElideInput`] supporting zero-allocation CSR cache pools.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FnElideInputRef<'a> {
+    pub own_stack_bytes: i32,
+    pub local_may_trap: bool,
+    pub calls_import_or_indirect: bool,
+    pub max_helper_bytes: i32,
+    pub direct_def_callees: &'a [u32],
+}
+
+impl FnElideInput {
+    #[inline]
+    pub fn as_ref(&self) -> FnElideInputRef<'_> {
+        FnElideInputRef {
+            own_stack_bytes: self.own_stack_bytes,
+            local_may_trap: self.local_may_trap,
+            calls_import_or_indirect: self.calls_import_or_indirect,
+            max_helper_bytes: self.max_helper_bytes,
+            direct_def_callees: &self.direct_def_callees,
+        }
+    }
+}
+
 pub fn try_compute_fn_elide_input(
     ir: &IrFunc,
     alloc: &AllocResult,
@@ -1182,7 +1364,7 @@ pub fn try_compute_fn_elide_input(
             }
         }
     }
-    direct_def_callees.sort_unstable();
+    crate::x64::sort::sort_u32(&mut direct_def_callees);
     direct_def_callees.dedup();
     Some(FnElideInput {
         own_stack_bytes,
@@ -1207,10 +1389,10 @@ pub fn try_run_stack_and_trap_elision_from_summaries(
     module: &X64Module,
     budget: Option<&CompileBudget>,
 ) -> Res<Option<ElideOutput>> {
-    try_run_stack_and_trap_elision_from_lookup(inputs.len(), |i| &inputs[i], module, budget)
+    try_run_stack_and_trap_elision_from_lookup(inputs.len(), |i| inputs[i].as_ref(), module, budget)
 }
 
-/// Zero-clone Step 8a + Step 8b stack & trap elision from indexed `FnElideInput` lookup.
+/// Zero-clone Step 8a + Step 8b stack & trap elision from indexed `FnElideInputRef` lookup.
 pub fn try_run_stack_and_trap_elision_from_lookup<'a, F>(
     n_defs: usize,
     get: F,
@@ -1218,7 +1400,7 @@ pub fn try_run_stack_and_trap_elision_from_lookup<'a, F>(
     budget: Option<&CompileBudget>,
 ) -> Res<Option<ElideOutput>>
 where
-    F: Fn(usize) -> &'a FnElideInput,
+    F: Fn(usize) -> FnElideInputRef<'a>,
 {
     if let Some(bg) = budget {
         bg.check_deadline()?;
@@ -1228,7 +1410,7 @@ where
 
     let setup = (|| -> Option<_> {
         let (in_cycle, topo_bottom_up) =
-            try_call_graph_sccs_from_u32_lookup(n_defs, |bi| &get(bi).direct_def_callees)?;
+            try_call_graph_sccs_from_u32_lookup(n_defs, |bi| get(bi).direct_def_callees)?;
         let mut cannot_elide = Vec::new();
         cannot_elide.try_reserve_exact(n_defs).ok()?;
         cannot_elide.resize(n_defs, false);
@@ -1306,7 +1488,7 @@ where
                 dyn_or_ref_sigs.push(ci.canon_sig);
             }
         }
-        dyn_or_ref_sigs.sort_unstable();
+        crate::x64::sort::sort_u32(&mut dyn_or_ref_sigs);
         dyn_or_ref_sigs.dedup();
         if !dyn_or_ref_sigs.is_empty() {
             for (bi, flag) in cannot_elide.iter_mut().enumerate() {

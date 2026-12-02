@@ -20,25 +20,30 @@ use wtime_types::{FuncType, HeapType, ValType};
 
 use crate::sha256::{Sha256, to_hex};
 
-use super::asm::{Asm, JumpTablePatch, Reloc, RelocTarget};
+#[cfg(test)]
+use super::NUM_HELPERS;
+use super::asm::{Asm, JumpTablePatch, Reloc, RelocTarget, SafepointRecord};
+use super::ir::Ty;
 use super::lower::TargetIsa;
 use super::module::{
-    MAX_FN_CODE_BYTES, MAX_FN_LOCAL_RODATA_BYTES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_RODATA_BYTES,
-    X64ConstVal, X64Module,
+    GcCompositeInfo, GcStorageKind, MAX_FN_CODE_BYTES, MAX_FN_LOCAL_RODATA_BYTES, MAX_FRAME_BYTES,
+    MAX_TOTAL_CODE_BYTES, MAX_TOTAL_RODATA_BYTES, X64ConstVal, X64Module,
 };
-use super::opt::{FnElideInput, FnOwnEffects, ModuleEffects};
-use super::{CtxLayout, NUM_HELPERS, RodataConsts};
+use super::opt::{FnElideInputRef, FnOwnEffectsRef, ModuleEffects};
+use super::{CtxLayout, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 41;
+const FORMAT_VERSION: u32 = 42;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
-const DELTA_VERSION: u32 = 1;
+const DELTA_VERSION: u32 = 2;
 const DELTA_HEADER_BYTES: usize = 89;
 const MAX_DELTA_ENTRIES: usize = 64;
 const MAX_DELTA_PAYLOAD_BYTES: usize = 256 << 10; // 256 KiB write threshold before compacting
 const MAX_DELTA_READ_BYTES: usize = 1 << 20; // 1 MiB read cap
 const PARALLEL_INC_MIN_FUNCS: usize = 256;
 const MAX_CACHE_FILE_BYTES: usize = 128 << 20; // 128 MiB cap on read
+/// Minimum fixed wire size per `CachedFn` entry excluding `global_words * 8` and variable arrays.
+const MIN_FN_WIRE_BASE: usize = 166;
 
 /// Computes a deterministic SHA-256 Merkle root over 64 KiB chunks in parallel across worker
 /// threads using dynamic work-stealing. Uses fallible allocation and `spawn_scoped` with inline
@@ -107,15 +112,140 @@ impl CachedBytes {
     }
 }
 
+/// Zero-copy slice backed either by a freshly built `Vec<T>` (`Owned`) or by a contiguous
+/// sub-range inside a flat CSR backing pool on [`IncCachePools`] (`Pool`).
+#[derive(Clone)]
+pub enum CachedSlice<T> {
+    Owned(Vec<T>),
+    Pool { start: u32, len: u32 },
+}
+
+impl<T> CachedSlice<T> {
+    #[inline]
+    pub fn empty() -> Self {
+        Self::Owned(Vec::new())
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            CachedSlice::Owned(v) => v.len(),
+            CachedSlice::Pool { len, .. } => *len as usize,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn as_slice<'a>(&'a self, pool: &'a [T]) -> &'a [T] {
+        match self {
+            CachedSlice::Owned(v) => v.as_slice(),
+            CachedSlice::Pool { start, len } => {
+                let s = *start as usize;
+                &pool[s..s + (*len as usize)]
+            }
+        }
+    }
+
+    #[inline]
+    fn offset_pool(&mut self, delta: u32) {
+        if let CachedSlice::Pool { start, .. } = self {
+            *start += delta;
+        }
+    }
+}
+
+impl<T: Clone> CachedSlice<T> {
+    pub fn into_vec(self, pool: &[T]) -> Vec<T> {
+        match self {
+            CachedSlice::Owned(v) => v,
+            CachedSlice::Pool { start, len } => {
+                let s = start as usize;
+                pool[s..s + (len as usize)].to_vec()
+            }
+        }
+    }
+}
+
+/// Cached GC safepoint record backed by flat CSR slot pools on [`IncCachePools`].
+#[derive(Clone)]
+pub struct CachedSafepoint {
+    pub code_off: u32,
+    pub frame_caller_ret_off: u32,
+    pub gc_slots: CachedSlice<i32>,
+    pub ext_slots: CachedSlice<i32>,
+    pub live_callee_mask: u8,
+    pub pushed_callee_mask: u8,
+}
+
+impl CachedSafepoint {
+    pub fn from_record(sp: SafepointRecord) -> Self {
+        Self {
+            code_off: sp.code_off,
+            frame_caller_ret_off: sp.frame_caller_ret_off,
+            gc_slots: CachedSlice::Owned(sp.gc_slots),
+            ext_slots: CachedSlice::Owned(sp.ext_slots),
+            live_callee_mask: sp.live_callee_mask,
+            pushed_callee_mask: sp.pushed_callee_mask,
+        }
+    }
+
+    pub fn into_record(self, sp_slots_pool: &[i32]) -> SafepointRecord {
+        SafepointRecord {
+            code_off: self.code_off,
+            frame_caller_ret_off: self.frame_caller_ret_off,
+            gc_slots: self.gc_slots.into_vec(sp_slots_pool),
+            ext_slots: self.ext_slots.into_vec(sp_slots_pool),
+            live_callee_mask: self.live_callee_mask,
+            pushed_callee_mask: self.pushed_callee_mask,
+        }
+    }
+}
+
+/// Compact flat CSR backing arrays eliminating tens of thousands of tiny per-function `Vec`
+/// allocations when loading large `.bin` incremental caches from disk.
+#[derive(Default)]
+pub struct IncCachePools {
+    pub pre_inline_callees: Vec<(u32, u32)>,
+    pub inlined_callees: Vec<u32>,
+    pub written_globals: Vec<u64>,
+    pub direct_callees: Vec<u32>,
+    pub elide_callees: Vec<u32>,
+    pub tail_callees: Vec<u32>,
+    pub relocs: Vec<Reloc>,
+    pub jt_entries: Vec<(u32, u32, u32)>,
+    pub safepoints: Vec<CachedSafepoint>,
+    pub sp_slots: Vec<i32>,
+}
+
 #[derive(Clone)]
 pub struct CachedFn {
     pub raw_body_hash: [u8; 32],
     pub was_inlinable: bool,
-    pub pre_inline_callees: Vec<(u32, u32)>,
-    pub inlined_callees: Vec<u32>,
+    /// Local Store context-switch summary: bit 0 = has `ReturnCallIndirect`; bit 1 = has any indirect call.
+    pub ctx_local_flags: u8,
+    pub pre_inline_callees: CachedSlice<(u32, u32)>,
+    pub inlined_callees: CachedSlice<u32>,
     pub inline_added_insts: u32,
-    pub own_effects: FnOwnEffects,
-    pub elide_input: FnElideInput,
+    // Flattened `FnOwnEffects`:
+    pub writes_mem: bool,
+    pub grows_mem: bool,
+    pub writes_all_globals: bool,
+    pub written_globals: CachedSlice<u64>,
+    pub writes_all_tables: bool,
+    pub written_tables: u64,
+    pub direct_callees: CachedSlice<u32>,
+    // Flattened `FnElideInput`:
+    pub own_stack_bytes: i32,
+    pub local_may_trap: bool,
+    pub calls_import_or_indirect: bool,
+    pub max_helper_bytes: i32,
+    pub direct_def_callees: CachedSlice<u32>,
+    /// Unique sorted direct `ReturnCall` callee indices (`0..n_total`) for Store context-switch analysis.
+    pub tail_callees: CachedSlice<u32>,
     pub callee_effects_hash: [u8; 32],
     pub needs_stack_check: bool,
     pub elided_callee_stack_bytes: i32,
@@ -123,28 +253,68 @@ pub struct CachedFn {
     /// Pre-relaxation byte count charged to `CompileBudget` during emission.
     pub pre_relax_code_len: u32,
     pub code: CachedBytes,
-    pub relocs: Vec<Reloc>,
+    pub relocs: CachedSlice<Reloc>,
     pub local_rodata: CachedBytes,
-    pub jt_entries: Vec<(u32, u32, u32)>,
+    pub jt_entries: CachedSlice<(u32, u32, u32)>,
+    pub safepoints: CachedSlice<CachedSafepoint>,
     /// Pre-built jump-table metadata so `into_asm` moves in O(1) with zero heap allocations.
     pub jt_labels: Vec<Option<u32>>,
     pub jt_patches: Vec<JumpTablePatch>,
 }
 
 impl CachedFn {
-    pub fn into_asm(self, backing: Option<&[u8]>) -> Asm {
-        let (jt_labels, jt_patches) = if self.jt_labels.is_empty() && !self.jt_entries.is_empty() {
-            Asm::try_build_cached_jt(&self.jt_entries).unwrap_or_default()
+    #[inline]
+    pub fn own_effects_ref<'a>(&'a self, pools: &'a IncCachePools) -> FnOwnEffectsRef<'a> {
+        FnOwnEffectsRef {
+            writes_mem: self.writes_mem,
+            grows_mem: self.grows_mem,
+            writes_all_globals: self.writes_all_globals,
+            written_globals: self.written_globals.as_slice(&pools.written_globals),
+            writes_all_tables: self.writes_all_tables,
+            written_tables: self.written_tables,
+            direct_callees: self.direct_callees.as_slice(&pools.direct_callees),
+        }
+    }
+
+    #[inline]
+    pub fn elide_input_ref<'a>(&'a self, pools: &'a IncCachePools) -> FnElideInputRef<'a> {
+        FnElideInputRef {
+            own_stack_bytes: self.own_stack_bytes,
+            local_may_trap: self.local_may_trap,
+            calls_import_or_indirect: self.calls_import_or_indirect,
+            max_helper_bytes: self.max_helper_bytes,
+            direct_def_callees: self.direct_def_callees.as_slice(&pools.elide_callees),
+        }
+    }
+
+    pub fn into_asm(self, backing: Option<&[u8]>, pools: &IncCachePools) -> Asm {
+        let jt_slice = self.jt_entries.as_slice(&pools.jt_entries);
+        let (jt_labels, jt_patches) = if self.jt_labels.is_empty() && !jt_slice.is_empty() {
+            Asm::try_build_cached_jt(jt_slice).unwrap_or_default()
         } else {
             (self.jt_labels, self.jt_patches)
+        };
+        let safepoints = match self.safepoints {
+            CachedSlice::Owned(v) => v
+                .into_iter()
+                .map(|sp| sp.into_record(&pools.sp_slots))
+                .collect(),
+            CachedSlice::Pool { start, len } => {
+                let s = start as usize;
+                pools.safepoints[s..s + (len as usize)]
+                    .iter()
+                    .map(|sp| sp.clone().into_record(&pools.sp_slots))
+                    .collect()
+            }
         };
         Asm::from_cached_parts(
             self.code.into_vec(backing),
             self.pre_relax_code_len,
-            self.relocs,
+            self.relocs.into_vec(&pools.relocs),
             self.local_rodata.into_vec(backing),
             jt_labels,
             jt_patches,
+            safepoints,
         )
     }
 }
@@ -154,6 +324,8 @@ pub struct IncCacheData {
     pub global_words: usize,
     pub hit_inline_cap: bool,
     pub funcs: Vec<CachedFn>,
+    /// Flat CSR pools backing `CachedSlice::Pool` entries decoded from disk.
+    pub pools: IncCachePools,
     /// Shared read-only backing buffer for `CachedBytes::Slice` entries loaded from disk.
     pub backing: Option<std::sync::Arc<Vec<u8>>>,
     /// Trailing 32-byte Merkle checksum of the on-disk base `<abi_hash>.bin` this cache descends from.
@@ -216,11 +388,38 @@ fn hash_func_type(h: &mut Sha256, ft: &FuncType) {
     }
 }
 
-/// Separates size-mode cache entries in both the ABI and validation-index namespaces.
-pub(super) fn size_cache_salt(salt: [u8; 32]) -> [u8; 32] {
+fn ty_tag(ty: Ty) -> u8 {
+    match ty {
+        Ty::I32 => 1,
+        Ty::I64 => 2,
+        Ty::F32 => 3,
+        Ty::F64 => 4,
+        Ty::V128 => 5,
+    }
+}
+
+fn gc_storage_tag(s: GcStorageKind) -> u8 {
+    s as u8
+}
+
+/// Derives the x64 cache salt binding all compilation options that affect `.vidx` and `.bin`
+/// namespace isolation (`FORMAT_VERSION`, size mode, `store_context_restore`, `guard_pages`,
+/// and GC heap sizing).
+pub(super) fn compute_x64_shell_salt(salt: [u8; 32], opts: &super::X64CompileOptions) -> [u8; 32] {
+    let optimize_for_size = opts.opt && opts.optimize_for_size;
+    let shared_restore = opts.target == super::module::X64Target::StoreCdylib
+        && opts.store_context_restore == super::StoreContextRestore::Shared;
     let mut h = Sha256::new();
-    h.update(b"x64 optimize_for_size\0");
+    h.update(b"WTX64-SHELL-V2\0");
+    hash_u32(&mut h, FORMAT_VERSION);
     h.update(&salt);
+    h.update(&[
+        u8::from(optimize_for_size),
+        u8::from(shared_restore),
+        u8::from(opts.guard_pages),
+    ]);
+    hash_u64(&mut h, opts.gc_initial_heap_bytes);
+    hash_u64(&mut h, opts.gc_max_heap_bytes);
     h.finish()
 }
 
@@ -260,14 +459,119 @@ pub fn compute_abi_hash(
     ]);
     if layout.is_store {
         hash_u32(&mut h, super::store_rt::STORE_ABI_VERSION);
+        h.update(&[u8::from(
+            layout.store_context_restore == super::StoreContextRestore::Shared,
+        )]);
         if layout.store_context_restore == super::StoreContextRestore::Shared {
             h.update(b"shared-store-context-restore+short-trap-guards\0");
-            if opt {
-                h.update(b"ssa-join-allocation-v2\0");
-            }
         }
         if !module.imports.is_empty() {
             h.update(b"store-import-trampolines\0");
+        }
+    }
+    if opt {
+        h.update(b"ssa-join-allocation-all-v3\0");
+    }
+    hash_u32(&mut h, layout.passive_data_table_off);
+    hash_u32(&mut h, module.data_seg_count as u32);
+    hash_u32(&mut h, module.elem_segs.len() as u32);
+    hash_u32(&mut h, layout.table_lens.len() as u32);
+    for &tlen in &layout.table_lens {
+        hash_u32(&mut h, tlen);
+    }
+    hash_u32(&mut h, layout.tag_layouts.len() as u32);
+    for (fields, rec_size) in &layout.tag_layouts {
+        hash_u32(&mut h, *rec_size);
+        hash_u32(&mut h, fields.len() as u32);
+        for &(ty, off) in fields {
+            h.update(&[ty_tag(ty)]);
+            hash_i32(&mut h, off);
+        }
+    }
+    match &layout.gc {
+        None => h.update(&[0]),
+        Some(gc) => {
+            h.update(&[1]);
+            hash_i32(&mut h, gc.gc_state_off);
+            hash_u64(&mut h, gc.init_heap_bytes);
+            hash_u64(&mut h, gc.max_heap_bytes);
+            hash_u64(&mut h, gc.gc_elem_buf_bytes);
+            hash_u32(&mut h, gc.type_desc_ro_off);
+            hash_u32(&mut h, gc.func_canon_ro_off);
+            hash_u32(&mut h, gc.gc_elem_desc_ro_off);
+            hash_u32(&mut h, gc.gc_root_globals_ro_off);
+            hash_u32(&mut h, gc.gc_root_globals_count);
+            hash_u32(&mut h, gc.gc_root_inline_tables_ro_off);
+            hash_u32(&mut h, gc.gc_root_inline_tables_count);
+            hash_u32(&mut h, gc.gc_root_dyn_tables_ro_off);
+            hash_u32(&mut h, gc.gc_root_dyn_tables_count);
+            hash_u32(&mut h, gc.gc_root_exn_tags_ro_off);
+            h.update(&[u8::from(gc.has_traced_exn_tags)]);
+            hash_u32(&mut h, gc.passive_gc_elem_offs.len() as u32);
+            for &off in &gc.passive_gc_elem_offs {
+                hash_i32(&mut h, off);
+            }
+        }
+    }
+    hash_u32(&mut h, module.gc_canon_types.len() as u32);
+    for gt in &module.gc_canon_types {
+        hash_u32(&mut h, gt.canon_id);
+        h.update(&[u8::from(gt.is_final)]);
+        match gt.supertype {
+            None => h.update(&[0]),
+            Some(s) => {
+                h.update(&[1]);
+                hash_u32(&mut h, s);
+            }
+        }
+        hash_u32(&mut h, gt.depth);
+        for &d in &gt.display {
+            hash_u32(&mut h, d);
+        }
+        hash_u32(&mut h, gt.supertypes_all.len() as u32);
+        for &s in &gt.supertypes_all {
+            hash_u32(&mut h, s);
+        }
+        match &gt.composite {
+            GcCompositeInfo::Func => h.update(&[0]),
+            GcCompositeInfo::Struct {
+                fields,
+                total_bytes,
+                gc_ref_offs,
+                ext_ref_offs,
+            } => {
+                h.update(&[1]);
+                hash_u32(&mut h, *total_bytes);
+                hash_u32(&mut h, fields.len() as u32);
+                for f in fields {
+                    hash_u32(&mut h, f.offset);
+                    h.update(&[
+                        gc_storage_tag(f.storage),
+                        u8::from(f.mutable),
+                        u8::from(f.non_null),
+                    ]);
+                }
+                hash_u32(&mut h, gc_ref_offs.len() as u32);
+                for &o in gc_ref_offs {
+                    hash_u32(&mut h, o);
+                }
+                hash_u32(&mut h, ext_ref_offs.len() as u32);
+                for &o in ext_ref_offs {
+                    hash_u32(&mut h, o);
+                }
+            }
+            GcCompositeInfo::Array {
+                elem,
+                mutable,
+                elem_non_null,
+            } => {
+                h.update(&[
+                    2,
+                    gc_storage_tag(*elem),
+                    u8::from(*mutable),
+                    u8::from(*elem_non_null),
+                ]);
+            }
         }
     }
     hash_u32(&mut h, module.imports.len() as u32);
@@ -508,6 +812,30 @@ pub fn hash_callee_effects(callees: &[u32], effects: &ModuleEffects) -> [u8; 32]
     h.finish()
 }
 
+/// Computes the exact dependency digest of transitive `ModuleEffects` plus optional Store
+/// interprocedural `CTX_FLAG_*` bits for a function's `eff_callees`.
+pub fn hash_callee_effects_with_ctx(
+    callees: &[u32],
+    effects: &ModuleEffects,
+    ctx_switch_flags: Option<&[u8]>,
+) -> [u8; 32] {
+    let eff_h = hash_callee_effects(callees, effects);
+    let Some(flags) = ctx_switch_flags else {
+        return eff_h;
+    };
+    let mut h = Sha256::new();
+    h.update(b"WTX64-STORE-CALLEE-DEPS-V1\0");
+    h.update(&eff_h);
+    for &fi in callees {
+        let cf = flags
+            .get(fi as usize)
+            .copied()
+            .unwrap_or(super::ir::CTX_FLAG_TAIL_SWITCH | super::ir::CTX_FLAG_CLOBBERS_MEM_REGS);
+        h.update(&[cf]);
+    }
+    h.finish()
+}
+
 /// Computes the exact dependency digest of `fn_can_trap` for a function's direct defined `elide_callees`.
 pub fn hash_callee_traps(
     elide_callees: &[u32],
@@ -618,43 +946,37 @@ pub(crate) fn read_private_cache_file(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     let init_len = (fmeta.len() as usize).min(MAX_CACHE_FILE_BYTES);
-    let mut bytes = try_vec_with_capacity(init_len)?;
-    bytes.resize(init_len, 0u8);
-    let mut reader = file.take((MAX_CACHE_FILE_BYTES + 1) as u64);
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let end = pos.saturating_add(1 << 20).min(bytes.len());
-        match reader.read(&mut bytes[pos..end]) {
-            Ok(0) => {
-                bytes.truncate(pos);
-                return (bytes.len() >= 80 && bytes.len() <= MAX_CACHE_FILE_BYTES).then_some(bytes);
-            }
-            Ok(n) => pos += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        }
-    }
-    let mut chunk = [0u8; 65_536];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let new_len = bytes.len().saturating_add(n);
-                if new_len > MAX_CACHE_FILE_BYTES {
-                    return None;
+    // Reserve `init_len + 1` fallibly so `read_to_end` reads directly into spare capacity
+    // without pre-zeroing millions of bytes or triggering an extra EOF reallocation.
+    let mut bytes = try_vec_with_capacity(init_len.saturating_add(1))?;
+    let mut reader = file.take((init_len + 1) as u64);
+    reader.read_to_end(&mut bytes).ok()?;
+    if bytes.len() > init_len {
+        let mut rest = reader
+            .into_inner()
+            .take((MAX_CACHE_FILE_BYTES.saturating_sub(init_len)) as u64);
+        let mut chunk = [0u8; 65_536];
+        loop {
+            match rest.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let new_len = bytes.len().saturating_add(n);
+                    if new_len > MAX_CACHE_FILE_BYTES {
+                        return None;
+                    }
+                    if bytes.capacity() < new_len {
+                        let target = bytes
+                            .capacity()
+                            .saturating_mul(2)
+                            .max(new_len)
+                            .min(MAX_CACHE_FILE_BYTES);
+                        bytes.try_reserve_exact(target - bytes.len()).ok()?;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
                 }
-                if bytes.capacity() < new_len {
-                    let target = bytes
-                        .capacity()
-                        .saturating_mul(2)
-                        .max(new_len)
-                        .min(MAX_CACHE_FILE_BYTES);
-                    bytes.try_reserve_exact(target - bytes.len()).ok()?;
-                }
-                bytes.extend_from_slice(&chunk[..n]);
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
         }
     }
     if bytes.len() < 80 || bytes.len() > MAX_CACHE_FILE_BYTES {
@@ -711,24 +1033,42 @@ impl<'a> Reader<'a> {
         s.try_into().ok()
     }
 
-    fn read_u32_vec(&mut self, max_len: usize) -> Option<Vec<u32>> {
+    fn read_u32_into_pool(
+        &mut self,
+        max_len: usize,
+        max_val: usize,
+        pool: &mut Vec<u32>,
+    ) -> Option<CachedSlice<u32>> {
         let len = self.read_u32()? as usize;
         if len > max_len {
             return None;
         }
         let raw = self.read_bytes(len.checked_mul(4)?)?;
-        let mut out = try_vec_with_capacity(len)?;
-        for &chunk in raw.as_chunks::<4>().0 {
-            out.push(u32::from_le_bytes(chunk));
+        if len == 0 {
+            return Some(CachedSlice::empty());
         }
-        Some(out)
+        let start = u32::try_from(pool.len()).ok()?;
+        let len_u32 = u32::try_from(len).ok()?;
+        pool.try_reserve(len).ok()?;
+        for &chunk in raw.as_chunks::<4>().0 {
+            let v = u32::from_le_bytes(chunk);
+            if (v as usize) >= max_val {
+                return None;
+            }
+            pool.push(v);
+        }
+        Some(CachedSlice::Pool {
+            start,
+            len: len_u32,
+        })
     }
 }
 
-/// Decodes and validates a single `CachedFn` entry slice, returning `(entry, code_len,
-/// pre_relax_code_len, ro_len)`. Requires exact slice consumption (`r.pos == slice.len()`).
-/// When `entry_abs_base` is `Some`, borrows `code` and `local_rodata` zero-copy via
-/// `CachedBytes::Slice` into `backing`; when `None` (delta override), copies into `Owned`.
+/// Decodes and validates a single `CachedFn` entry slice into flat CSR `pools`, returning
+/// `(entry, code_len, pre_relax_code_len, ro_len)`. Requires exact slice consumption
+/// (`r.pos == slice.len()`). When `entry_abs_base` is `Some`, borrows `code` and `local_rodata`
+/// zero-copy via `CachedBytes::Slice` into `backing`; when `None` (delta override), copies into `Owned`.
+#[allow(clippy::too_many_arguments)]
 fn decode_cached_fn(
     slice: &[u8],
     entry_abs_base: Option<usize>,
@@ -737,6 +1077,8 @@ fn decode_cached_fn(
     n_total: usize,
     global_words: usize,
     expected_rodata_len: usize,
+    expected_num_helpers: usize,
+    pools: &mut IncCachePools,
 ) -> Option<(CachedFn, usize, usize, usize)> {
     let mut r = Reader { buf: slice, pos: 0 };
     let raw_body_hash = r.read_hash()?;
@@ -751,40 +1093,57 @@ fn decode_cached_fn(
     let calls_import_or_indirect = (flags & 64) != 0;
     let needs_stack_check = (flags & 128) != 0;
 
+    let ctx_local_flags = r.read_u8()?;
+    if (ctx_local_flags & !0x03) != 0 {
+        return None;
+    }
+
     let n_pre = r.read_u32()? as usize;
     if n_pre > n_defs {
         return None;
     }
     r.check_remaining(n_pre, 8)?;
-    let mut pre_inline_callees = try_vec_with_capacity(n_pre)?;
-    for _ in 0..n_pre {
-        let c = r.read_u32()?;
-        let cnt = r.read_u32()?;
-        if (c as usize) >= n_defs {
-            return None;
+    let pre_inline_callees = if n_pre == 0 {
+        CachedSlice::empty()
+    } else {
+        let start = u32::try_from(pools.pre_inline_callees.len()).ok()?;
+        let len_u32 = u32::try_from(n_pre).ok()?;
+        pools.pre_inline_callees.try_reserve(n_pre).ok()?;
+        for _ in 0..n_pre {
+            let c = r.read_u32()?;
+            let cnt = r.read_u32()?;
+            if (c as usize) >= n_defs {
+                return None;
+            }
+            pools.pre_inline_callees.push((c, cnt));
         }
-        pre_inline_callees.push((c, cnt));
-    }
+        CachedSlice::Pool {
+            start,
+            len: len_u32,
+        }
+    };
 
-    let inlined_callees = r.read_u32_vec(n_defs)?;
-    if inlined_callees.iter().any(|&c| (c as usize) >= n_defs) {
-        return None;
-    }
+    let inlined_callees = r.read_u32_into_pool(n_defs, n_defs, &mut pools.inlined_callees)?;
     let inline_added_insts = r.read_u32()?;
-    let eff_callees = r.read_u32_vec(n_total)?;
-    if eff_callees.iter().any(|&fi| (fi as usize) >= n_total) {
-        return None;
-    }
-    let elide_callees = r.read_u32_vec(n_defs)?;
-    if elide_callees.iter().any(|&c| (c as usize) >= n_defs) {
-        return None;
-    }
+    let direct_callees = r.read_u32_into_pool(n_total, n_total, &mut pools.direct_callees)?;
+    let direct_def_callees = r.read_u32_into_pool(n_defs, n_defs, &mut pools.elide_callees)?;
+    let tail_callees = r.read_u32_into_pool(n_total, n_total, &mut pools.tail_callees)?;
 
     r.check_remaining(global_words, 8)?;
-    let mut written_globals = try_vec_with_capacity(global_words)?;
-    for _ in 0..global_words {
-        written_globals.push(r.read_u64()?);
-    }
+    let written_globals = if global_words == 0 {
+        CachedSlice::empty()
+    } else {
+        let start = u32::try_from(pools.written_globals.len()).ok()?;
+        let len_u32 = u32::try_from(global_words).ok()?;
+        pools.written_globals.try_reserve(global_words).ok()?;
+        for _ in 0..global_words {
+            pools.written_globals.push(r.read_u64()?);
+        }
+        CachedSlice::Pool {
+            start,
+            len: len_u32,
+        }
+    };
     let written_tables = r.read_u64()?;
     let max_helper_bytes = r.read_i32()?;
     let own_stack_bytes = r.read_i32()?;
@@ -823,11 +1182,10 @@ fn decode_cached_fn(
         return None;
     }
     r.check_remaining(n_relocs, 13)?;
-    let mut relocs = if is_changed {
-        Vec::new()
-    } else {
-        try_vec_with_capacity(n_relocs)?
-    };
+    let reloc_start = u32::try_from(pools.relocs.len()).ok()?;
+    if !is_changed && n_relocs > 0 {
+        pools.relocs.try_reserve(n_relocs).ok()?;
+    }
     let mut max_local_rodata_off: Option<u32> = None;
     for _ in 0..n_relocs {
         let patch_off = r.read_u32()?;
@@ -846,7 +1204,7 @@ fn decode_cached_fn(
                 RelocTarget::Func(val)
             }
             1 => {
-                if (val as usize) >= NUM_HELPERS {
+                if (val as usize) >= expected_num_helpers {
                     return None;
                 }
                 RelocTarget::Helper(val)
@@ -861,19 +1219,29 @@ fn decode_cached_fn(
                 max_local_rodata_off = Some(max_local_rodata_off.map_or(val, |m| m.max(val)));
                 RelocTarget::LocalRodata(val)
             }
-            4 => RelocTarget::GuestCodeStart,
-            5 => RelocTarget::GuestCodeEnd,
-            6 => RelocTarget::GuardState,
+            4 if val == 0 => RelocTarget::GuestCodeStart,
+            5 if val == 0 => RelocTarget::GuestCodeEnd,
+            6 if val == 0 => RelocTarget::GuardState,
+            7 if val == 0 => RelocTarget::GcSafepointHeader,
+            8 if val == 0 => RelocTarget::StoreMetadata,
             _ => return None,
         };
         if !is_changed {
-            relocs.push(Reloc {
+            pools.relocs.push(Reloc {
                 patch_off,
                 next_ip_off,
                 target,
             });
         }
     }
+    let relocs = if is_changed || n_relocs == 0 {
+        CachedSlice::empty()
+    } else {
+        CachedSlice::Pool {
+            start: reloc_start,
+            len: u32::try_from(n_relocs).ok()?,
+        }
+    };
 
     let ro_len = r.read_u32()? as usize;
     if ro_len > MAX_FN_LOCAL_RODATA_BYTES {
@@ -904,11 +1272,10 @@ fn decode_cached_fn(
         return None;
     }
     r.check_remaining(n_jt, 12)?;
-    let mut jt_entries = if is_changed {
-        Vec::new()
-    } else {
-        try_vec_with_capacity(n_jt)?
-    };
+    let jt_start = u32::try_from(pools.jt_entries.len()).ok()?;
+    if !is_changed && n_jt > 0 {
+        pools.jt_entries.try_reserve(n_jt).ok()?;
+    }
     for _ in 0..n_jt {
         let ro_off = r.read_u32()?;
         let tbl_off = r.read_u32()?;
@@ -918,9 +1285,119 @@ fn decode_cached_fn(
             return None;
         }
         if !is_changed {
-            jt_entries.push((ro_off, tbl_off, lbl_off));
+            pools.jt_entries.push((ro_off, tbl_off, lbl_off));
         }
     }
+    let jt_entries = if is_changed || n_jt == 0 {
+        CachedSlice::empty()
+    } else {
+        CachedSlice::Pool {
+            start: jt_start,
+            len: u32::try_from(n_jt).ok()?,
+        }
+    };
+
+    let n_sp = r.read_u32()? as usize;
+    if n_sp > code_len.saturating_add(1) {
+        return None;
+    }
+    r.check_remaining(n_sp, 18)?;
+    let sp_start = u32::try_from(pools.safepoints.len()).ok()?;
+    if !is_changed && n_sp > 0 {
+        pools.safepoints.try_reserve(n_sp).ok()?;
+    }
+    // Callee-saved GP pushes (<=40 B) + cold GC stub register-spill padding (<=144 B) can shift
+    // `frame_caller_ret_off` and stack root offsets slightly above `MAX_FRAME_BYTES`.
+    const MAX_SP_FRAME: usize = MAX_FRAME_BYTES as usize + 256;
+    const MAX_SP_SLOTS: usize = MAX_SP_FRAME / 8;
+    for _ in 0..n_sp {
+        let code_off = r.read_u32()?;
+        if (code_off as usize) > code_len {
+            return None;
+        }
+        let frame_caller_ret_off = r.read_u32()?;
+        if (frame_caller_ret_off as usize) > MAX_SP_FRAME || (frame_caller_ret_off & 7) != 0 {
+            return None;
+        }
+        let live_callee_mask = r.read_u8()?;
+        let pushed_callee_mask = r.read_u8()?;
+        if live_callee_mask > 0x1f
+            || pushed_callee_mask > 0x1f
+            || (live_callee_mask & !pushed_callee_mask) != 0
+        {
+            return None;
+        }
+        let n_gc = r.read_u32()? as usize;
+        if n_gc > MAX_SP_SLOTS {
+            return None;
+        }
+        r.check_remaining(n_gc, 4)?;
+        let gc_start = u32::try_from(pools.sp_slots.len()).ok()?;
+        if !is_changed && n_gc > 0 {
+            pools.sp_slots.try_reserve(n_gc).ok()?;
+        }
+        for _ in 0..n_gc {
+            let slot = r.read_i32()?;
+            if slot < 0 || (slot as usize) >= MAX_SP_FRAME || (slot & 7) != 0 {
+                return None;
+            }
+            if !is_changed {
+                pools.sp_slots.push(slot);
+            }
+        }
+        let gc_slots = if is_changed || n_gc == 0 {
+            CachedSlice::empty()
+        } else {
+            CachedSlice::Pool {
+                start: gc_start,
+                len: u32::try_from(n_gc).ok()?,
+            }
+        };
+        let n_ext = r.read_u32()? as usize;
+        if n_ext > MAX_SP_SLOTS {
+            return None;
+        }
+        r.check_remaining(n_ext, 4)?;
+        let ext_start = u32::try_from(pools.sp_slots.len()).ok()?;
+        if !is_changed && n_ext > 0 {
+            pools.sp_slots.try_reserve(n_ext).ok()?;
+        }
+        for _ in 0..n_ext {
+            let slot = r.read_i32()?;
+            if slot < 0 || (slot as usize) >= MAX_SP_FRAME || (slot & 7) != 0 {
+                return None;
+            }
+            if !is_changed {
+                pools.sp_slots.push(slot);
+            }
+        }
+        let ext_slots = if is_changed || n_ext == 0 {
+            CachedSlice::empty()
+        } else {
+            CachedSlice::Pool {
+                start: ext_start,
+                len: u32::try_from(n_ext).ok()?,
+            }
+        };
+        if !is_changed {
+            pools.safepoints.push(CachedSafepoint {
+                code_off,
+                frame_caller_ret_off,
+                gc_slots,
+                ext_slots,
+                live_callee_mask,
+                pushed_callee_mask,
+            });
+        }
+    }
+    let safepoints = if is_changed || n_sp == 0 {
+        CachedSlice::empty()
+    } else {
+        CachedSlice::Pool {
+            start: sp_start,
+            len: u32::try_from(n_sp).ok()?,
+        }
+    };
 
     if r.pos != slice.len() {
         return None;
@@ -934,25 +1411,23 @@ fn decode_cached_fn(
         CachedFn {
             raw_body_hash,
             was_inlinable,
+            ctx_local_flags,
             pre_inline_callees,
             inlined_callees,
             inline_added_insts,
-            own_effects: FnOwnEffects {
-                writes_mem,
-                grows_mem,
-                writes_all_globals,
-                written_globals,
-                writes_all_tables,
-                written_tables,
-                direct_callees: eff_callees,
-            },
-            elide_input: FnElideInput {
-                own_stack_bytes,
-                local_may_trap,
-                calls_import_or_indirect,
-                max_helper_bytes,
-                direct_def_callees: elide_callees,
-            },
+            writes_mem,
+            grows_mem,
+            writes_all_globals,
+            written_globals,
+            writes_all_tables,
+            written_tables,
+            direct_callees,
+            own_stack_bytes,
+            local_may_trap,
+            calls_import_or_indirect,
+            max_helper_bytes,
+            direct_def_callees,
+            tail_callees,
             callee_effects_hash,
             needs_stack_check,
             elided_callee_stack_bytes,
@@ -962,6 +1437,7 @@ fn decode_cached_fn(
             relocs,
             local_rodata,
             jt_entries,
+            safepoints,
             jt_labels,
             jt_patches,
         },
@@ -1036,6 +1512,7 @@ pub fn load_inc_cache(
         expected_n_defs,
         expected_global_words,
         expected_rodata_len,
+        NUM_HELPERS + 1,
         expected_body_hashes,
     )
 }
@@ -1115,6 +1592,7 @@ pub fn decode_verified_inc_cache(
     expected_n_defs: usize,
     expected_global_words: usize,
     expected_rodata_len: usize,
+    expected_num_helpers: usize,
     expected_body_hashes: &[[u8; 32]],
 ) -> Option<IncCacheData> {
     if expected_body_hashes.len() != expected_n_defs || bytes.len() < 80 {
@@ -1150,11 +1628,9 @@ pub fn decode_verified_inc_cache(
         return None;
     }
     let n_total = expected_n_imports.checked_add(n_defs)?;
-    // Minimum fixed wire size per CachedFn entry (with empty vectors/code/rodata):
-    // 32 + 1 + 4 + 4 + 4 + 4 + 4 + global_words*8 + 8 + 12 + 64 + 4 (pre_relax) + 4 + 4 + 4 + 4 = 157 + global_words*8.
-    let min_fn_wire = 157usize.checked_add(global_words.checked_mul(8)?)?;
+    let min_fn_wire = MIN_FN_WIRE_BASE.checked_add(global_words.checked_mul(8)?)?;
 
-    // Format v6/v7 offset table: `(n_defs + 1)` little-endian `u32` byte offsets relative to `entries`.
+    // Format v6+ offset table: `(n_defs + 1)` little-endian `u32` byte offsets relative to `entries`.
     let n_offs = n_defs.checked_add(1)?;
     let off_raw = r.read_bytes(n_offs.checked_mul(4)?)?;
     let entries_abs_base = r.pos;
@@ -1218,6 +1694,7 @@ pub fn decode_verified_inc_cache(
     }
 
     let mut funcs = try_vec_with_capacity::<CachedFn>(n_defs)?;
+    let mut pools = IncCachePools::default();
     let mut total_code = 0usize;
     let mut total_pre_relax_code = 0usize;
     let mut total_rodata = 0usize;
@@ -1241,6 +1718,8 @@ pub fn decode_verified_inc_cache(
                 n_total,
                 global_words,
                 expected_rodata_len,
+                expected_num_helpers,
+                &mut pools,
             )?;
             total_code = total_code.checked_add(code_len)?;
             total_pre_relax_code = total_pre_relax_code.checked_add(pre_len)?;
@@ -1254,25 +1733,47 @@ pub fn decode_verified_inc_cache(
             funcs.push(cfn);
         }
     } else {
-        type DecodedSlot = Option<(CachedFn, usize, usize, usize)>;
-        let mut decoded_slots = try_vec_with_capacity::<DecodedSlot>(n_defs)?;
-        for _ in 0..n_defs {
-            decoded_slots.push(None);
+        // Decode disjoint function chunks in parallel into one flat `IncCachePools` per worker
+        // (<= 16 workers), then merge into ONE flat CSR pool table with O(1) offset rebasing!
+        struct ChunkOut {
+            funcs: Vec<CachedFn>,
+            pools: IncCachePools,
+            code_bytes: usize,
+            pre_bytes: usize,
+            ro_bytes: usize,
         }
         let n_threads = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(16)
             .min(n_defs);
         let per_worker = n_defs.div_ceil(n_threads);
+        let n_chunks = n_defs.div_ceil(per_worker);
+        let mut chunk_slots = try_vec_with_capacity::<Option<ChunkOut>>(n_chunks)?;
+        for _ in 0..n_chunks {
+            chunk_slots.push(None);
+        }
         let failed = AtomicBool::new(false);
         let offsets_ref = &offsets;
         let delta_ref = delta_overrides.as_slice();
-        let decode_range = |start_idx: usize, slots: &mut [DecodedSlot]| {
-            for (j, slot) in slots.iter_mut().enumerate() {
+        let decode_chunk = |start_idx: usize, end_idx: usize, out_slot: &mut Option<ChunkOut>| {
+            let count = end_idx - start_idx;
+            let Some(mut local_funcs) = try_vec_with_capacity::<CachedFn>(count) else {
+                failed.store(true, Ordering::Release);
+                return;
+            };
+            let mut local_pools = IncCachePools::default();
+            let mut c_code = 0usize;
+            let mut c_pre = 0usize;
+            let mut c_ro = 0usize;
+            for (i, expected_bh) in expected_body_hashes
+                .iter()
+                .enumerate()
+                .take(end_idx)
+                .skip(start_idx)
+            {
                 if failed.load(Ordering::Acquire) {
                     return;
                 }
-                let i = start_idx + j;
                 let (slice, abs_base) = if !delta_ref.is_empty()
                     && let Ok(pos) = delta_ref.binary_search_by_key(&i, |&(idx, _)| idx)
                 {
@@ -1284,63 +1785,174 @@ pub fn decode_verified_inc_cache(
                         Some(entries_abs_base + off_i),
                     )
                 };
-                match decode_cached_fn(
+                let Some((cfn, code_len, pre_len, ro_len)) = decode_cached_fn(
                     slice,
                     abs_base,
-                    &expected_body_hashes[i],
+                    expected_bh,
                     n_defs,
                     n_total,
                     global_words,
                     expected_rodata_len,
-                ) {
-                    Some(v) => *slot = Some(v),
-                    None => {
-                        failed.store(true, Ordering::Release);
-                        return;
-                    }
+                    expected_num_helpers,
+                    &mut local_pools,
+                ) else {
+                    failed.store(true, Ordering::Release);
+                    return;
+                };
+                let (Some(nc), Some(np), Some(nr)) = (
+                    c_code.checked_add(code_len),
+                    c_pre.checked_add(pre_len),
+                    c_ro.checked_add(ro_len),
+                ) else {
+                    failed.store(true, Ordering::Release);
+                    return;
+                };
+                c_code = nc;
+                c_pre = np;
+                c_ro = nr;
+                if c_code > MAX_TOTAL_CODE_BYTES
+                    || c_pre > MAX_TOTAL_CODE_BYTES
+                    || c_ro > MAX_TOTAL_RODATA_BYTES
+                {
+                    failed.store(true, Ordering::Release);
+                    return;
                 }
+                local_funcs.push(cfn);
             }
+            *out_slot = Some(ChunkOut {
+                funcs: local_funcs,
+                pools: local_pools,
+                code_bytes: c_code,
+                pre_bytes: c_pre,
+                ro_bytes: c_ro,
+            });
         };
-        let mut unspawned: [Option<(usize, usize)>; 16] = [None; 16];
+        let mut unspawned: [Option<(usize, usize, usize)>; 16] = [None; 16];
         let mut n_unspawned = 0usize;
         std::thread::scope(|s| {
-            let mut rem = decoded_slots.as_mut_slice();
-            let mut idx = 0usize;
+            let mut rem = chunk_slots.as_mut_slice();
+            let mut ci = 0usize;
             while !rem.is_empty() {
-                let take = per_worker.min(rem.len());
-                let (chunk, rest) = rem.split_at_mut(take);
-                let start_idx = idx;
+                let (slot_slice, rest) = rem.split_at_mut(1);
+                let start_idx = ci * per_worker;
+                let end_idx = (start_idx + per_worker).min(n_defs);
+                let chunk_idx = ci;
                 rem = rest;
-                idx += take;
+                ci += 1;
                 if rem.is_empty() {
-                    decode_range(start_idx, chunk);
+                    decode_chunk(start_idx, end_idx, &mut slot_slice[0]);
                 } else if std::thread::Builder::new()
-                    .spawn_scoped(s, move || decode_range(start_idx, chunk))
+                    .spawn_scoped(s, move || {
+                        decode_chunk(start_idx, end_idx, &mut slot_slice[0])
+                    })
                     .is_err()
                 {
-                    unspawned[n_unspawned] = Some((start_idx, take));
+                    unspawned[n_unspawned] = Some((chunk_idx, start_idx, end_idx));
                     n_unspawned += 1;
                 }
             }
         });
-        for &(start_idx, take) in unspawned[..n_unspawned].iter().flatten() {
-            decode_range(start_idx, &mut decoded_slots[start_idx..start_idx + take]);
+        for &(ci, start_idx, end_idx) in unspawned[..n_unspawned].iter().flatten() {
+            decode_chunk(start_idx, end_idx, &mut chunk_slots[ci]);
         }
         if failed.load(Ordering::Acquire) {
             return None;
         }
-        for slot in decoded_slots {
-            let (cfn, code_len, pre_len, ro_len) = slot?;
-            total_code = total_code.checked_add(code_len)?;
-            total_pre_relax_code = total_pre_relax_code.checked_add(pre_len)?;
-            total_rodata = total_rodata.checked_add(ro_len)?;
+        let mut chunks = try_vec_with_capacity::<ChunkOut>(n_chunks)?;
+        let (
+            mut tot_pre,
+            mut tot_inl,
+            mut tot_wg,
+            mut tot_dc,
+            mut tot_el,
+            mut tot_tail,
+            mut tot_rel,
+            mut tot_jt,
+            mut tot_sp,
+            mut tot_sp_slots,
+        ) = (
+            0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize,
+        );
+        for slot in chunk_slots {
+            let ch = slot?;
+            total_code = total_code.checked_add(ch.code_bytes)?;
+            total_pre_relax_code = total_pre_relax_code.checked_add(ch.pre_bytes)?;
+            total_rodata = total_rodata.checked_add(ch.ro_bytes)?;
             if total_code > MAX_TOTAL_CODE_BYTES
                 || total_pre_relax_code > MAX_TOTAL_CODE_BYTES
                 || total_rodata > MAX_TOTAL_RODATA_BYTES
             {
                 return None;
             }
-            funcs.push(cfn);
+            tot_pre = tot_pre.checked_add(ch.pools.pre_inline_callees.len())?;
+            tot_inl = tot_inl.checked_add(ch.pools.inlined_callees.len())?;
+            tot_wg = tot_wg.checked_add(ch.pools.written_globals.len())?;
+            tot_dc = tot_dc.checked_add(ch.pools.direct_callees.len())?;
+            tot_el = tot_el.checked_add(ch.pools.elide_callees.len())?;
+            tot_tail = tot_tail.checked_add(ch.pools.tail_callees.len())?;
+            tot_rel = tot_rel.checked_add(ch.pools.relocs.len())?;
+            tot_jt = tot_jt.checked_add(ch.pools.jt_entries.len())?;
+            tot_sp = tot_sp.checked_add(ch.pools.safepoints.len())?;
+            tot_sp_slots = tot_sp_slots.checked_add(ch.pools.sp_slots.len())?;
+            chunks.push(ch);
+        }
+        pools.pre_inline_callees.try_reserve_exact(tot_pre).ok()?;
+        pools.inlined_callees.try_reserve_exact(tot_inl).ok()?;
+        pools.written_globals.try_reserve_exact(tot_wg).ok()?;
+        pools.direct_callees.try_reserve_exact(tot_dc).ok()?;
+        pools.elide_callees.try_reserve_exact(tot_el).ok()?;
+        pools.tail_callees.try_reserve_exact(tot_tail).ok()?;
+        pools.relocs.try_reserve_exact(tot_rel).ok()?;
+        pools.jt_entries.try_reserve_exact(tot_jt).ok()?;
+        pools.safepoints.try_reserve_exact(tot_sp).ok()?;
+        pools.sp_slots.try_reserve_exact(tot_sp_slots).ok()?;
+        for ch in chunks {
+            let off_pre = u32::try_from(pools.pre_inline_callees.len()).ok()?;
+            let off_inl = u32::try_from(pools.inlined_callees.len()).ok()?;
+            let off_wg = u32::try_from(pools.written_globals.len()).ok()?;
+            let off_dc = u32::try_from(pools.direct_callees.len()).ok()?;
+            let off_el = u32::try_from(pools.elide_callees.len()).ok()?;
+            let off_tail = u32::try_from(pools.tail_callees.len()).ok()?;
+            let off_rel = u32::try_from(pools.relocs.len()).ok()?;
+            let off_jt = u32::try_from(pools.jt_entries.len()).ok()?;
+            let off_sp = u32::try_from(pools.safepoints.len()).ok()?;
+            let off_sp_slots = u32::try_from(pools.sp_slots.len()).ok()?;
+            pools
+                .pre_inline_callees
+                .extend_from_slice(&ch.pools.pre_inline_callees);
+            pools
+                .inlined_callees
+                .extend_from_slice(&ch.pools.inlined_callees);
+            pools
+                .written_globals
+                .extend_from_slice(&ch.pools.written_globals);
+            pools
+                .direct_callees
+                .extend_from_slice(&ch.pools.direct_callees);
+            pools
+                .elide_callees
+                .extend_from_slice(&ch.pools.elide_callees);
+            pools.tail_callees.extend_from_slice(&ch.pools.tail_callees);
+            pools.relocs.extend_from_slice(&ch.pools.relocs);
+            pools.jt_entries.extend_from_slice(&ch.pools.jt_entries);
+            pools.sp_slots.extend_from_slice(&ch.pools.sp_slots);
+            for mut sp in ch.pools.safepoints {
+                sp.gc_slots.offset_pool(off_sp_slots);
+                sp.ext_slots.offset_pool(off_sp_slots);
+                pools.safepoints.push(sp);
+            }
+            for mut f in ch.funcs {
+                f.pre_inline_callees.offset_pool(off_pre);
+                f.inlined_callees.offset_pool(off_inl);
+                f.written_globals.offset_pool(off_wg);
+                f.direct_callees.offset_pool(off_dc);
+                f.direct_def_callees.offset_pool(off_el);
+                f.tail_callees.offset_pool(off_tail);
+                f.relocs.offset_pool(off_rel);
+                f.jt_entries.offset_pool(off_jt);
+                f.safepoints.offset_pool(off_sp);
+                funcs.push(f);
+            }
         }
     }
 
@@ -1350,6 +1962,7 @@ pub fn decode_verified_inc_cache(
         global_words,
         hit_inline_cap,
         funcs,
+        pools,
         backing: Some(bytes),
         base_checksum: Some(base_checksum),
         delta_dirty,
@@ -1447,16 +2060,24 @@ impl<'a> SliceWriter<'a> {
     }
 }
 
-fn fn_wire_len(f: &CachedFn, fixed_fn: usize) -> Option<usize> {
-    fixed_fn
+fn fn_wire_len(f: &CachedFn, fixed_fn: usize, pools: &IncCachePools) -> Option<usize> {
+    let mut len = fixed_fn
         .checked_add(f.pre_inline_callees.len().checked_mul(8)?)?
         .checked_add(f.inlined_callees.len().checked_mul(4)?)?
-        .checked_add(f.own_effects.direct_callees.len().checked_mul(4)?)?
-        .checked_add(f.elide_input.direct_def_callees.len().checked_mul(4)?)?
+        .checked_add(f.direct_callees.len().checked_mul(4)?)?
+        .checked_add(f.direct_def_callees.len().checked_mul(4)?)?
+        .checked_add(f.tail_callees.len().checked_mul(4)?)?
         .checked_add(f.code.len())?
         .checked_add(f.relocs.len().checked_mul(13)?)?
         .checked_add(f.local_rodata.len())?
-        .checked_add(f.jt_entries.len().checked_mul(12)?)
+        .checked_add(f.jt_entries.len().checked_mul(12)?)?;
+    for sp in f.safepoints.as_slice(&pools.safepoints) {
+        len = len
+            .checked_add(18)?
+            .checked_add(sp.gc_slots.len().checked_mul(4)?)?
+            .checked_add(sp.ext_slots.len().checked_mul(4)?)?;
+    }
+    Some(len)
 }
 
 fn write_cached_fn(
@@ -1464,47 +2085,60 @@ fn write_cached_fn(
     f: &CachedFn,
     global_words: usize,
     backing: Option<&[u8]>,
+    pools: &IncCachePools,
 ) {
     w.write_bytes(&f.raw_body_hash);
     let flags = u8::from(f.was_inlinable)
-        | (u8::from(f.own_effects.writes_mem) << 1)
-        | (u8::from(f.own_effects.grows_mem) << 2)
-        | (u8::from(f.own_effects.writes_all_globals) << 3)
-        | (u8::from(f.own_effects.writes_all_tables) << 4)
-        | (u8::from(f.elide_input.local_may_trap) << 5)
-        | (u8::from(f.elide_input.calls_import_or_indirect) << 6)
+        | (u8::from(f.writes_mem) << 1)
+        | (u8::from(f.grows_mem) << 2)
+        | (u8::from(f.writes_all_globals) << 3)
+        | (u8::from(f.writes_all_tables) << 4)
+        | (u8::from(f.local_may_trap) << 5)
+        | (u8::from(f.calls_import_or_indirect) << 6)
         | (u8::from(f.needs_stack_check) << 7);
     w.write_u8(flags);
+    w.write_u8(f.ctx_local_flags);
 
-    w.write_u32(f.pre_inline_callees.len() as u32);
-    for &(c, cnt) in &f.pre_inline_callees {
+    let pre = f.pre_inline_callees.as_slice(&pools.pre_inline_callees);
+    w.write_u32(pre.len() as u32);
+    for &(c, cnt) in pre {
         w.write_u32(c);
         w.write_u32(cnt);
     }
 
-    w.write_u32(f.inlined_callees.len() as u32);
-    for &c in &f.inlined_callees {
+    let inl = f.inlined_callees.as_slice(&pools.inlined_callees);
+    w.write_u32(inl.len() as u32);
+    for &c in inl {
         w.write_u32(c);
     }
     w.write_u32(f.inline_added_insts);
 
-    w.write_u32(f.own_effects.direct_callees.len() as u32);
-    for &c in &f.own_effects.direct_callees {
+    let eff = f.direct_callees.as_slice(&pools.direct_callees);
+    w.write_u32(eff.len() as u32);
+    for &c in eff {
         w.write_u32(c);
     }
 
-    w.write_u32(f.elide_input.direct_def_callees.len() as u32);
-    for &c in &f.elide_input.direct_def_callees {
+    let elide = f.direct_def_callees.as_slice(&pools.elide_callees);
+    w.write_u32(elide.len() as u32);
+    for &c in elide {
         w.write_u32(c);
     }
 
+    let tail = f.tail_callees.as_slice(&pools.tail_callees);
+    w.write_u32(tail.len() as u32);
+    for &c in tail {
+        w.write_u32(c);
+    }
+
+    let wg = f.written_globals.as_slice(&pools.written_globals);
     for gw in 0..global_words {
-        let val = f.own_effects.written_globals.get(gw).copied().unwrap_or(0);
+        let val = wg.get(gw).copied().unwrap_or(0);
         w.write_u64(val);
     }
-    w.write_u64(f.own_effects.written_tables);
-    w.write_i32(f.elide_input.max_helper_bytes);
-    w.write_i32(f.elide_input.own_stack_bytes);
+    w.write_u64(f.written_tables);
+    w.write_i32(f.max_helper_bytes);
+    w.write_i32(f.own_stack_bytes);
     w.write_i32(f.elided_callee_stack_bytes);
     w.write_bytes(&f.callee_effects_hash);
     w.write_bytes(&f.callee_trap_hash);
@@ -1514,8 +2148,9 @@ fn write_cached_fn(
     w.write_u32(code_bytes.len() as u32);
     w.write_bytes(code_bytes);
 
-    w.write_u32(f.relocs.len() as u32);
-    for r in &f.relocs {
+    let rels = f.relocs.as_slice(&pools.relocs);
+    w.write_u32(rels.len() as u32);
+    for r in rels {
         w.write_u32(r.patch_off);
         w.write_u32(r.next_ip_off);
         let (kind, val) = match r.target {
@@ -1537,11 +2172,31 @@ fn write_cached_fn(
     w.write_u32(ro_bytes.len() as u32);
     w.write_bytes(ro_bytes);
 
-    w.write_u32(f.jt_entries.len() as u32);
-    for &(ro_off, tbl_off, lbl_off) in &f.jt_entries {
+    let jts = f.jt_entries.as_slice(&pools.jt_entries);
+    w.write_u32(jts.len() as u32);
+    for &(ro_off, tbl_off, lbl_off) in jts {
         w.write_u32(ro_off);
         w.write_u32(tbl_off);
         w.write_u32(lbl_off);
+    }
+
+    let sps = f.safepoints.as_slice(&pools.safepoints);
+    w.write_u32(sps.len() as u32);
+    for sp in sps {
+        w.write_u32(sp.code_off);
+        w.write_u32(sp.frame_caller_ret_off);
+        w.write_u8(sp.live_callee_mask);
+        w.write_u8(sp.pushed_callee_mask);
+        let gcs = sp.gc_slots.as_slice(&pools.sp_slots);
+        w.write_u32(gcs.len() as u32);
+        for &slot in gcs {
+            w.write_i32(slot);
+        }
+        let exts = sp.ext_slots.as_slice(&pools.sp_slots);
+        w.write_u32(exts.len() as u32);
+        for &slot in exts {
+            w.write_i32(slot);
+        }
     }
 }
 
@@ -1559,10 +2214,11 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
     let Some(fixed_fn) = data
         .global_words
         .checked_mul(8)
-        .and_then(|g| 157usize.checked_add(g))
+        .and_then(|g| MIN_FN_WIRE_BASE.checked_add(g))
     else {
         return;
     };
+    let pools = &data.pools;
 
     let target = dir.join(cache_file_name(&data.abi_hash));
     let delta_target = dir.join(delta_file_name(&data.abi_hash));
@@ -1586,7 +2242,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
                 break;
             }
             prev_bi = Some(bi);
-            let Some(sz) = fn_wire_len(&data.funcs[bi], fixed_fn) else {
+            let Some(sz) = fn_wire_len(&data.funcs[bi], fixed_fn, pools) else {
                 delta_ok = false;
                 break;
             };
@@ -1613,7 +2269,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
             let backing = data.backing.as_deref().map(Vec::as_slice);
             for &bi in &data.delta_dirty {
                 let f = &data.funcs[bi];
-                let sz = fn_wire_len(f, fixed_fn).unwrap();
+                let sz = fn_wire_len(f, fixed_fn, pools).unwrap();
                 dout.extend_from_slice(&(bi as u32).to_le_bytes());
                 dout.extend_from_slice(&(sz as u32).to_le_bytes());
                 let start = dout.len();
@@ -1622,7 +2278,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
                     buf: &mut dout[start..start + sz],
                     pos: 0,
                 };
-                write_cached_fn(&mut w, f, data.global_words, backing);
+                write_cached_fn(&mut w, f, data.global_words, backing, pools);
                 debug_assert_eq!(w.pos, sz);
             }
             debug_assert_eq!(dout.len(), delta_total);
@@ -1671,7 +2327,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
     let mut cur_entry_off = 0usize;
     offsets.push(0u32);
     for f in &data.funcs {
-        let Some(sz) = fn_wire_len(f, fixed_fn) else {
+        let Some(sz) = fn_wire_len(f, fixed_fn, pools) else {
             return;
         };
         let Some(next) = cur_entry_off.checked_add(sz) else {
@@ -1713,7 +2369,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
             pos: 0,
         };
         for f in funcs {
-            write_cached_fn(&mut w, f, global_words, backing);
+            write_cached_fn(&mut w, f, global_words, backing, pools);
         }
         debug_assert_eq!(w.pos, entries_buf.len());
     } else {
@@ -1725,7 +2381,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
         let write_range = |start_idx: usize, end_idx: usize, slice: &mut [u8]| {
             let mut w = SliceWriter { buf: slice, pos: 0 };
             for f in &funcs[start_idx..end_idx] {
-                write_cached_fn(&mut w, f, global_words, backing);
+                write_cached_fn(&mut w, f, global_words, backing, pools);
             }
             debug_assert_eq!(w.pos, slice.len());
         };
@@ -1816,10 +2472,11 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
 // ============================================================================
 
 const VIDX_MAGIC: &[u8; 8] = b"WTX64VID";
-const VIDX_VERSION: u32 = 9;
+const VIDX_VERSION: u32 = 10;
 const MAX_VIDX_FILE_BYTES: usize = 32 << 20;
 
-/// Per-body cached validation and `x64` admission summary for incremental validation skip.
+/// Per-body cached validation and `x64` admission summary for incremental validation skip
+/// (shared public representation used by `--backend aarch64`).
 #[derive(Clone)]
 pub struct ValBodyEntry {
     pub raw_body_hash: [u8; 32],
@@ -1841,13 +2498,138 @@ pub struct ValBodyEntry {
     pub ci_pairs: Vec<(u32, u32)>,
 }
 
-/// Merkle-verified validation/admission/call-graph index keyed by `shell_hash`.
+/// Merkle-verified validation/admission/call-graph index keyed by `shell_hash`
+/// (shared public representation used by `--backend aarch64`).
 pub struct ValIndexData {
     pub shell_hash: [u8; 32],
     pub abi_hash: [u8; 32],
     pub topo_bottom_up: Vec<usize>,
     pub in_cycle: Vec<bool>,
     pub bodies: Vec<ValBodyEntry>,
+}
+
+/// Compact POD per-body validation & admission entry backed by flat CSR pools on [`X64ValIndexData`].
+#[derive(Clone, Copy)]
+pub struct X64ValBodyEntry {
+    pub raw_body_hash: [u8; 32],
+    pub total_locals: u32,
+    pub insn_count: u32,
+    pub imm_elems: u32,
+    pub saw_data_count_op: bool,
+    pub uses_exceptions: bool,
+    pub uses_bulk_data: bool,
+    pub uses_bulk_elem: bool,
+    pub uses_gc: bool,
+    pub uses_threads: bool,
+    pub written_extra_mems: u64,
+    pub dyn_table_ops: (u32, u32),
+    pub sig_arity: u32,
+    pub br_table_entries: u32,
+    pub g_reads: (u32, u32),
+    pub g_writes: (u32, u32),
+    pub ci_pairs: (u32, u32),
+}
+
+/// Flat CSR validation/admission/call-graph index for `--backend x64` (7 allocations total
+/// instead of ~4 tiny `Vec` allocations per function).
+pub struct X64ValIndexData {
+    pub shell_hash: [u8; 32],
+    pub abi_hash: [u8; 32],
+    pub topo_bottom_up: Vec<usize>,
+    pub in_cycle: Vec<bool>,
+    pub bodies: Vec<X64ValBodyEntry>,
+    pub dyn_table_ops: Vec<u32>,
+    pub g_reads: Vec<(u32, u32)>,
+    pub g_writes: Vec<(u32, u32)>,
+    pub ci_pairs: Vec<(u32, u32)>,
+}
+
+impl X64ValIndexData {
+    #[inline]
+    pub fn dyn_table_ops_of(&self, e: &X64ValBodyEntry) -> &[u32] {
+        let s = e.dyn_table_ops.0 as usize;
+        &self.dyn_table_ops[s..s + e.dyn_table_ops.1 as usize]
+    }
+
+    #[inline]
+    pub fn g_reads_of(&self, e: &X64ValBodyEntry) -> &[(u32, u32)] {
+        let s = e.g_reads.0 as usize;
+        &self.g_reads[s..s + e.g_reads.1 as usize]
+    }
+
+    #[inline]
+    pub fn g_writes_of(&self, e: &X64ValBodyEntry) -> &[(u32, u32)] {
+        let s = e.g_writes.0 as usize;
+        &self.g_writes[s..s + e.g_writes.1 as usize]
+    }
+
+    #[inline]
+    pub fn ci_pairs_of(&self, e: &X64ValBodyEntry) -> &[(u32, u32)] {
+        let s = e.ci_pairs.0 as usize;
+        &self.ci_pairs[s..s + e.ci_pairs.1 as usize]
+    }
+
+    pub fn push_from_summary(
+        &mut self,
+        admit: super::module::BodyAdmitSummary,
+        raw_body_hash: [u8; 32],
+    ) {
+        let dyn_span = (
+            self.dyn_table_ops.len() as u32,
+            admit.dyn_table_ops.len() as u32,
+        );
+        self.dyn_table_ops.extend_from_slice(&admit.dyn_table_ops);
+        let gr_span = (self.g_reads.len() as u32, admit.g_reads.len() as u32);
+        self.g_reads.extend_from_slice(&admit.g_reads);
+        let gw_span = (self.g_writes.len() as u32, admit.g_writes.len() as u32);
+        self.g_writes.extend_from_slice(&admit.g_writes);
+        let ci_span = (self.ci_pairs.len() as u32, admit.ci_pairs.len() as u32);
+        self.ci_pairs.extend_from_slice(&admit.ci_pairs);
+        self.bodies.push(X64ValBodyEntry {
+            raw_body_hash,
+            total_locals: admit.total_locals,
+            insn_count: admit.insn_count,
+            imm_elems: admit.imm_elems,
+            saw_data_count_op: admit.saw_data_count_op,
+            uses_exceptions: admit.uses_exceptions,
+            uses_bulk_data: admit.uses_bulk_data,
+            uses_bulk_elem: admit.uses_bulk_elem,
+            uses_gc: admit.uses_gc,
+            uses_threads: admit.uses_threads,
+            written_extra_mems: admit.written_extra_mems,
+            dyn_table_ops: dyn_span,
+            sig_arity: admit.sig_arity as u32,
+            br_table_entries: admit.br_table_entries as u32,
+            g_reads: gr_span,
+            g_writes: gw_span,
+            ci_pairs: ci_span,
+        });
+    }
+
+    pub fn push_from_prev(&mut self, prev: &X64ValIndexData, bi: usize) {
+        let mut entry = prev.bodies[bi];
+        let dyn_sl = prev.dyn_table_ops_of(&entry);
+        entry.dyn_table_ops = (self.dyn_table_ops.len() as u32, dyn_sl.len() as u32);
+        self.dyn_table_ops.extend_from_slice(dyn_sl);
+        let gr_sl = prev.g_reads_of(&entry);
+        entry.g_reads = (self.g_reads.len() as u32, gr_sl.len() as u32);
+        self.g_reads.extend_from_slice(gr_sl);
+        let gw_sl = prev.g_writes_of(&entry);
+        entry.g_writes = (self.g_writes.len() as u32, gw_sl.len() as u32);
+        self.g_writes.extend_from_slice(gw_sl);
+        let ci_sl = prev.ci_pairs_of(&entry);
+        entry.ci_pairs = (self.ci_pairs.len() as u32, ci_sl.len() as u32);
+        self.ci_pairs.extend_from_slice(ci_sl);
+        self.bodies.push(entry);
+    }
+}
+
+/// Pre-scanned Wasm shell digest, function body byte spans, and per-body SHA-256 digests
+/// passed from `build_x64` into `compile_wasm_to_x64_so_inner` so input bytes are hashed once.
+pub(crate) struct PrecomputedWasmScan {
+    pub raw_shell_digest: [u8; 32],
+    pub spans: Vec<(usize, usize)>,
+    pub body_hashes: std::sync::Arc<Vec<[u8; 32]>>,
 }
 
 fn read_uleb32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
@@ -1872,14 +2654,11 @@ fn read_uleb32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
 /// Shell digest and raw function-body byte spans `(start, end)` from [`scan_wasm_shell_and_body_spans`].
 pub type WasmShellAndSpans = ([u8; 32], Vec<(usize, usize)>);
 
-/// Quickly scans Wasm section headers to compute `shell_hash` (cryptographic hash of every
-/// non-custom, non-code section + compiler salt + ISA/target/opt/size/spectre/verify + body count)
-/// and exact raw byte spans `(start, end)` of every function body in the code section.
-///
-/// Returns `None` on any structural anomaly so callers fall back to full `wtime_validate::validate`.
+/// Combines a section-level `raw_shell_digest` with compiler options into the final `.vidx`
+/// `shell_hash`.
 #[allow(clippy::too_many_arguments)]
-pub fn scan_wasm_shell_and_body_spans(
-    wasm: &[u8],
+pub(super) fn finalize_shell_hash(
+    raw_shell_digest: &[u8; 32],
     salt: &[u8; 32],
     isa: TargetIsa,
     opt: bool,
@@ -1887,10 +2666,7 @@ pub fn scan_wasm_shell_and_body_spans(
     spectre_mitigations: bool,
     verify: bool,
     target: super::module::X64Target,
-) -> Option<WasmShellAndSpans> {
-    if wasm.len() < 8 || &wasm[..8] != b"\0asm\x01\0\0\0" {
-        return None;
-    }
+) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(VIDX_MAGIC);
     hash_u32(&mut h, VIDX_VERSION);
@@ -1910,19 +2686,63 @@ pub fn scan_wasm_shell_and_body_spans(
             super::module::X64Target::StoreCdylib => 2,
         },
     ]);
+    h.update(raw_shell_digest);
+    h.finish()
+}
+
+struct WasmSectionScan {
+    raw_shell_digest: [u8; 32],
+    body_spans: Vec<(usize, usize)>,
+    full_and_bodies: Option<([u8; 32], Vec<[u8; 32]>)>,
+}
+
+/// Single-pass section scan computing `raw_shell_digest`, code body spans, and optionally an
+/// exact collision-resistant whole-module `wasm_digest` + per-body `body_hashes` so every byte
+/// of `wasm` is SHA-256 hashed at most once across `build_x64` and `x64-inc`.
+fn scan_wasm_sections_inner(
+    wasm: &[u8],
+    compute_full_and_bodies: Option<usize>,
+) -> Option<WasmSectionScan> {
+    if wasm.len() < 8 || &wasm[..8] != b"\0asm\x01\0\0\0" {
+        return None;
+    }
+    let mut shell_h = Sha256::new();
+    let mut full_h = compute_full_and_bodies.map(|_| {
+        let mut fh = Sha256::new();
+        fh.update(b"WTX64-WASM-STRUCT-V1\0");
+        fh.update(&wasm[..8]);
+        fh
+    });
     let mut pos = 8usize;
     let mut last_rank = 0u8;
     let mut seen_mask = 0u16;
     let mut spans: Option<Vec<(usize, usize)>> = None;
+    let mut body_hashes_out: Option<Vec<[u8; 32]>> = None;
     while pos < wasm.len() {
+        let sec_hdr_start = pos;
         let id = *wasm.get(pos)?;
         pos += 1;
         let len = read_uleb32(wasm, &mut pos)? as usize;
+        let sec_hdr_end = pos;
         let end = pos.checked_add(len)?;
         if end > wasm.len() {
             return None;
         }
         if id == 0 {
+            if let Some(ref mut fh) = full_h {
+                fh.update(&[0xff]);
+                hash_u32(fh, (sec_hdr_end - sec_hdr_start) as u32);
+                fh.update(&wasm[sec_hdr_start..sec_hdr_end]);
+                if len > 128 * 1024
+                    && let Some(sec_root) = parallel_payload_digest(&wasm[pos..end])
+                {
+                    fh.update(&[1]);
+                    fh.update(&sec_root);
+                } else {
+                    fh.update(&[0]);
+                    fh.update(&wasm[pos..end]);
+                }
+            }
             pos = end;
             continue;
         }
@@ -1942,16 +2762,31 @@ pub fn scan_wasm_shell_and_body_spans(
         seen_mask |= 1u16 << id;
         if id == 10 {
             let mut p = pos;
+            let n_defs_start = p;
             let n_defs = read_uleb32(wasm, &mut p)? as usize;
+            let n_defs_end = p;
             if n_defs > 200_000 {
                 return None;
             }
             let mut body_spans = try_vec_with_capacity::<(usize, usize)>(n_defs)?;
+            if let Some(ref mut fh) = full_h {
+                fh.update(&[0xfe]);
+                hash_u32(fh, (sec_hdr_end - sec_hdr_start) as u32);
+                fh.update(&wasm[sec_hdr_start..sec_hdr_end]);
+                hash_u32(fh, (n_defs_end - n_defs_start) as u32);
+                fh.update(&wasm[n_defs_start..n_defs_end]);
+            }
             for _ in 0..n_defs {
+                let sz_start = p;
                 let sz = read_uleb32(wasm, &mut p)? as usize;
+                let sz_end = p;
                 let b_end = p.checked_add(sz)?;
                 if b_end > end {
                     return None;
+                }
+                if let Some(ref mut fh) = full_h {
+                    hash_u32(fh, (sz_end - sz_start) as u32);
+                    fh.update(&wasm[sz_start..sz_end]);
                 }
                 body_spans.push((p, b_end));
                 p = b_end;
@@ -1959,26 +2794,101 @@ pub fn scan_wasm_shell_and_body_spans(
             if p != end {
                 return None;
             }
-            h.update(&[10]);
-            hash_u32(&mut h, n_defs as u32);
+            shell_h.update(&[10]);
+            hash_u32(&mut shell_h, n_defs as u32);
+            if let Some(workers) = compute_full_and_bodies {
+                let hashes = super::compile::hash_raw_spans_parallel(wasm, &body_spans, workers)?;
+                if let Some(ref mut fh) = full_h {
+                    for h in &hashes {
+                        fh.update(h);
+                    }
+                }
+                body_hashes_out = Some(hashes);
+            }
             spans = Some(body_spans);
         } else {
-            h.update(&[id]);
-            hash_u32(&mut h, len as u32);
-            if len > 128 * 1024
+            shell_h.update(&[id]);
+            hash_u32(&mut shell_h, len as u32);
+            let (tag, sec_dig) = if len > 128 * 1024
                 && let Some(sec_root) = parallel_payload_digest(&wasm[pos..end])
             {
-                h.update(&[1]);
-                h.update(&sec_root);
+                (1u8, sec_root)
             } else {
-                h.update(&[0]);
-                h.update(&wasm[pos..end]);
+                (0u8, crate::sha256::digest(&wasm[pos..end]))
+            };
+            shell_h.update(&[tag]);
+            shell_h.update(&sec_dig);
+            if let Some(ref mut fh) = full_h {
+                fh.update(&[0xfd]);
+                hash_u32(fh, (sec_hdr_end - sec_hdr_start) as u32);
+                fh.update(&wasm[sec_hdr_start..sec_hdr_end]);
+                fh.update(&[tag]);
+                fh.update(&sec_dig);
             }
         }
         pos = end;
     }
     let body_spans = spans?;
-    Some((h.finish(), body_spans))
+    let raw_shell = shell_h.finish();
+    let full_pair = match (full_h, body_hashes_out) {
+        (Some(fh), Some(bhs)) => Some((fh.finish(), bhs)),
+        _ => None,
+    };
+    Some(WasmSectionScan {
+        raw_shell_digest: raw_shell,
+        body_spans,
+        full_and_bodies: full_pair,
+    })
+}
+
+/// Scans `wasm` in a single pass for `build_x64`, computing both a whole-module structural
+/// SHA-256 digest (for the outer cache key) AND the precomputed `(raw_shell_digest, spans,
+/// body_hashes)` reused directly by `x64-inc` without re-hashing `.wasm` bytes.
+pub(crate) fn scan_wasm_for_x64_build(
+    wasm: &[u8],
+    jobs: usize,
+) -> Option<([u8; 32], PrecomputedWasmScan)> {
+    let workers = super::resolve_jobs(jobs);
+    let scan = scan_wasm_sections_inner(wasm, Some(workers))?;
+    let (wasm_digest, body_hashes) = scan.full_and_bodies?;
+    Some((
+        wasm_digest,
+        PrecomputedWasmScan {
+            raw_shell_digest: scan.raw_shell_digest,
+            spans: scan.body_spans,
+            body_hashes: std::sync::Arc::new(body_hashes),
+        },
+    ))
+}
+
+/// Quickly scans Wasm section headers to compute `shell_hash` (cryptographic hash of every
+/// non-custom, non-code section + compiler salt + ISA/target/opt/size/spectre/verify + body count)
+/// and exact raw byte spans `(start, end)` of every function body in the code section.
+///
+/// Returns `None` on any structural anomaly so callers fall back to full `wtime_validate::validate`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_wasm_shell_and_body_spans(
+    wasm: &[u8],
+    salt: &[u8; 32],
+    isa: TargetIsa,
+    opt: bool,
+    optimize_for_size: bool,
+    spectre_mitigations: bool,
+    verify: bool,
+    target: super::module::X64Target,
+) -> Option<WasmShellAndSpans> {
+    let scan = scan_wasm_sections_inner(wasm, None)?;
+    let shell_hash = finalize_shell_hash(
+        &scan.raw_shell_digest,
+        salt,
+        isa,
+        opt,
+        optimize_for_size,
+        spectre_mitigations,
+        verify,
+        target,
+    );
+    Some((shell_hash, scan.body_spans))
 }
 
 fn vidx_file_name(shell_hash: &[u8; 32]) -> String {
@@ -1991,12 +2901,13 @@ pub fn has_val_index(cache_dir: &Path, shell_hash: &[u8; 32]) -> bool {
     fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file())
 }
 
-/// Loads and Merkle-verifies `<cache_dir>/x64-inc/v.<shell_hash>.vidx`.
+/// Loads and Merkle-verifies `<cache_dir>/x64-inc/v.<shell_hash>.vidx` into compact flat CSR
+/// pools (`X64ValIndexData`, 7 heap allocations total instead of ~4 tiny `Vec`s per function).
 pub fn load_val_index(
     cache_dir: &Path,
     expected_shell_hash: &[u8; 32],
     expected_n_defs: usize,
-) -> Option<ValIndexData> {
+) -> Option<X64ValIndexData> {
     let inc_dir = cache_dir.join("x64-inc");
     let dir_meta = fs::symlink_metadata(&inc_dir).ok()?;
     if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
@@ -2049,7 +2960,28 @@ pub fn load_val_index(
     } else {
         (Vec::new(), Vec::new())
     };
-    let mut bodies = try_vec_with_capacity::<ValBodyEntry>(n_defs)?;
+    let mut bodies = try_vec_with_capacity::<X64ValBodyEntry>(n_defs)?;
+    let mut dyn_table_ops: Vec<u32> = Vec::new();
+    let mut g_reads: Vec<(u32, u32)> = Vec::new();
+    let mut g_writes: Vec<(u32, u32)> = Vec::new();
+    let mut ci_pairs: Vec<(u32, u32)> = Vec::new();
+    let read_pairs_into = |r: &mut Reader<'_>, dst: &mut Vec<(u32, u32)>| -> Option<(u32, u32)> {
+        let n = r.read_u32()? as usize;
+        if n > 65_536 {
+            return None;
+        }
+        r.check_remaining(n, 8)?;
+        if n == 0 {
+            return Some((0, 0));
+        }
+        let start = u32::try_from(dst.len()).ok()?;
+        let len_u32 = u32::try_from(n).ok()?;
+        dst.try_reserve(n).ok()?;
+        for _ in 0..n {
+            dst.push((r.read_u32()?, r.read_u32()?));
+        }
+        Some((start, len_u32))
+    };
     for _ in 0..n_defs {
         let raw_body_hash = r.read_hash()?;
         let total_locals = r.read_u32()?;
@@ -2067,28 +2999,23 @@ pub fn load_val_index(
             return None;
         }
         r.check_remaining(n_dyn, 4)?;
-        let mut dyn_table_ops = try_vec_with_capacity(n_dyn)?;
-        for _ in 0..n_dyn {
-            dyn_table_ops.push(r.read_u32()?);
-        }
+        let dyn_span = if n_dyn == 0 {
+            (0u32, 0u32)
+        } else {
+            let start = u32::try_from(dyn_table_ops.len()).ok()?;
+            let len_u32 = u32::try_from(n_dyn).ok()?;
+            dyn_table_ops.try_reserve(n_dyn).ok()?;
+            for _ in 0..n_dyn {
+                dyn_table_ops.push(r.read_u32()?);
+            }
+            (start, len_u32)
+        };
         let sig_arity = r.read_u32()?;
         let br_table_entries = r.read_u32()?;
-        let read_pairs = |r: &mut Reader<'_>| -> Option<Vec<(u32, u32)>> {
-            let n = r.read_u32()? as usize;
-            if n > 65_536 {
-                return None;
-            }
-            r.check_remaining(n, 8)?;
-            let mut out = try_vec_with_capacity(n)?;
-            for _ in 0..n {
-                out.push((r.read_u32()?, r.read_u32()?));
-            }
-            Some(out)
-        };
-        let g_reads = read_pairs(&mut r)?;
-        let g_writes = read_pairs(&mut r)?;
-        let ci_pairs = read_pairs(&mut r)?;
-        bodies.push(ValBodyEntry {
+        let gr_span = read_pairs_into(&mut r, &mut g_reads)?;
+        let gw_span = read_pairs_into(&mut r, &mut g_writes)?;
+        let ci_span = read_pairs_into(&mut r, &mut ci_pairs)?;
+        bodies.push(X64ValBodyEntry {
             raw_body_hash,
             total_locals,
             insn_count,
@@ -2100,28 +3027,32 @@ pub fn load_val_index(
             uses_gc,
             uses_threads,
             written_extra_mems,
-            dyn_table_ops,
+            dyn_table_ops: dyn_span,
             sig_arity,
             br_table_entries,
-            g_reads,
-            g_writes,
-            ci_pairs,
+            g_reads: gr_span,
+            g_writes: gw_span,
+            ci_pairs: ci_span,
         });
     }
     if r.pos != payload.len() {
         return None;
     }
-    Some(ValIndexData {
+    Some(X64ValIndexData {
         shell_hash,
         abi_hash,
         topo_bottom_up,
         in_cycle,
         bodies,
+        dyn_table_ops,
+        g_reads,
+        g_writes,
+        ci_pairs,
     })
 }
 
-/// Atomically saves `ValIndexData` to `<cache_dir>/x64-inc/v.<shell_hash>.vidx`. Best-effort.
-pub fn save_val_index(cache_dir: &Path, data: &ValIndexData) {
+/// Atomically saves `X64ValIndexData` to `<cache_dir>/x64-inc/v.<shell_hash>.vidx`. Best-effort.
+pub fn save_val_index(cache_dir: &Path, data: &X64ValIndexData) {
     let Ok(dir) = crate::build::ensure_private_dir(&cache_dir.join("x64-inc")) else {
         return;
     };
@@ -2132,7 +3063,9 @@ pub fn save_val_index(cache_dir: &Path, data: &ValIndexData) {
             n_defs * 4 + n_defs.div_ceil(8)
         } else {
             0
-        } + n_defs * 68
+        } + n_defs * 82
+            + data.dyn_table_ops.len() * 4
+            + (data.g_reads.len() + data.g_writes.len() + data.ci_pairs.len()) * 8
             + 32;
     let Some(mut out) = try_vec_with_capacity::<u8>(est.min(MAX_VIDX_FILE_BYTES)) else {
         return;
@@ -2167,13 +3100,14 @@ pub fn save_val_index(cache_dir: &Path, data: &ValIndexData) {
         out.push(u8::from(b.uses_gc));
         out.push(u8::from(b.uses_threads));
         out.extend_from_slice(&b.written_extra_mems.to_le_bytes());
-        out.extend_from_slice(&(b.dyn_table_ops.len() as u32).to_le_bytes());
-        for &t in &b.dyn_table_ops {
+        let dyn_ops = data.dyn_table_ops_of(b);
+        out.extend_from_slice(&(dyn_ops.len() as u32).to_le_bytes());
+        for &t in dyn_ops {
             out.extend_from_slice(&t.to_le_bytes());
         }
         out.extend_from_slice(&b.sig_arity.to_le_bytes());
         out.extend_from_slice(&b.br_table_entries.to_le_bytes());
-        for pairs in [&b.g_reads, &b.g_writes, &b.ci_pairs] {
+        for pairs in [data.g_reads_of(b), data.g_writes_of(b), data.ci_pairs_of(b)] {
             out.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
             for &(k, v) in pairs {
                 out.extend_from_slice(&k.to_le_bytes());

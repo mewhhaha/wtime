@@ -3205,8 +3205,8 @@ pub fn verify_alloc_with_config(
                     s_use[oi].push(val.0);
                 }
             });
-            s_use[oi].sort_unstable();
-            s_def[oi].sort_unstable();
+            super::sort::sort_u32(&mut s_use[oi]);
+            super::sort::sort_u32(&mut s_def[oi]);
         }
         let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n_ord];
         for (oi, &b) in alloc.block_order.iter().enumerate() {
@@ -3458,9 +3458,9 @@ pub fn verify_alloc_with_config(
                     ));
                 }
             }
-            exp_gc_regs.sort_unstable_by_key(|g| g.id());
+            super::sort::sort_gp(&mut exp_gc_regs);
             exp_gc_regs.dedup();
-            exp_ext_regs.sort_unstable_by_key(|g| g.id());
+            super::sort::sort_gp(&mut exp_ext_regs);
             exp_ext_regs.dedup();
             // Collect exact expected spilled GC / Extern root offsets from live spill slots.
             let mut exp_gc: Vec<i32> = Vec::new();
@@ -3478,9 +3478,9 @@ pub fn verify_alloc_with_config(
                     }
                 }
             }
-            exp_gc.sort_unstable();
+            super::sort::sort_i32(&mut exp_gc);
             exp_gc.dedup();
-            exp_ext.sort_unstable();
+            super::sort::sort_i32(&mut exp_ext);
             exp_ext.dedup();
             if plan.gc_slots != exp_gc
                 || plan.ext_slots != exp_ext

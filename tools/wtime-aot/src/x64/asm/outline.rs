@@ -237,7 +237,7 @@ impl Asm {
             r.next_ip_off = remap(r.next_ip_off);
         }
         self.relocs.extend(calls);
-        self.relocs.sort_unstable_by_key(|r| r.patch_off);
+        super::super::sort::sort_by_u32_key(&mut self.relocs, |r| r.patch_off);
         self.code = code;
         Ok(())
     }

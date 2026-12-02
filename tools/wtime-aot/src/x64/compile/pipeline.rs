@@ -4,11 +4,10 @@ use super::incremental::try_compile_defs_incremental;
 use super::prepare::{PreparedModule, prepare_module};
 use super::{
     PendingIncCacheSave, StartupBuild, ValidatedBacking, X64CompileError, X64CompileOptions,
-    hash_raw_spans_parallel, parallel_try_map, resolve_jobs, val_body_entry_from_summary,
+    hash_raw_spans_parallel, parallel_try_map, resolve_jobs,
 };
 use crate::x64::asm::Asm;
 use crate::x64::ir::{IrFunc, OptIrScratch, lower_wasm_to_ir_with_budget_and_scratch};
-use crate::x64::layout::StoreContextRestore;
 use crate::x64::lower::lower_ir_to_x64_with_outline;
 use crate::x64::module::{CompileBudget, x64_validate_features, x64_validate_limits};
 use crate::x64::regalloc::{
@@ -28,16 +27,13 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     defined_order: &[u32],
     outline: &NativeOutlinePlan,
     startup: Option<StartupBuild<'_>>,
+    mut precomputed: Option<inc_cache::PrecomputedWasmScan>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     let capture_blocks = startup.is_some();
     let optimize_for_size = opts.opt && opts.optimize_for_size;
-    let cache_key_salt = opts.cache_key_salt.map(|salt| {
-        if optimize_for_size {
-            inc_cache::size_cache_salt(salt)
-        } else {
-            salt
-        }
-    });
+    let cache_key_salt = opts
+        .cache_key_salt
+        .map(|salt| inc_cache::compute_x64_shell_salt(salt, opts));
     let plan = startup.as_ref().and_then(|(plan, _)| *plan);
     let t_total = Instant::now();
     let budget = CompileBudget::new(opts.deadline);
@@ -67,14 +63,14 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     let t0 = Instant::now();
     let mut vlimits = x64_validate_limits();
     vlimits.compile_threads = if wasm.len() >= 256 * 1024 {
-        resolve_jobs(opts.jobs).min(8)
+        resolve_jobs(opts.jobs).min(16)
     } else {
         1
     };
     let mut shell_hash_opt: Option<[u8; 32]> = None;
     let mut body_spans_opt: Option<Vec<(usize, usize)>> = None;
     let mut pre_body_hashes: Option<std::sync::Arc<Vec<[u8; 32]>>> = None;
-    let mut pre_vidx: Option<inc_cache::ValIndexData> = None;
+    let mut pre_vidx: Option<inc_cache::X64ValIndexData> = None;
     type PreRawWait = std::sync::Arc<(
         Mutex<Option<Option<inc_cache::RawIncCache>>>,
         std::sync::Condvar,
@@ -84,7 +80,63 @@ pub(super) fn compile_wasm_to_x64_so_inner(
 
     if inc_enabled
         && let (Some(cache_dir), Some(salt)) = (opts.inc_cache_dir.as_deref(), cache_key_salt)
-        && let Some((sh, spans)) = inc_cache::scan_wasm_shell_and_body_spans(
+    {
+        if let Some(pre) = precomputed.take() {
+            let sh = inc_cache::finalize_shell_hash(
+                &pre.raw_shell_digest,
+                &salt,
+                opts.isa,
+                opts.opt,
+                opts.optimize_for_size,
+                opts.spectre_mitigations,
+                opts.verify,
+                opts.target,
+            );
+            shell_hash_opt = Some(sh);
+            let n_defs_hint = pre.spans.len();
+            if n_defs_hint > 0
+                && inc_cache::has_val_index(cache_dir, &sh)
+                && let Some(vidx) = inc_cache::load_val_index(cache_dir, &sh, n_defs_hint)
+            {
+                let changed_cnt = pre
+                    .body_hashes
+                    .iter()
+                    .zip(&vidx.bodies)
+                    .filter(|(bh, vb)| *bh != &vb.raw_body_hash)
+                    .count();
+                if changed_cnt <= n_defs_hint / 2 {
+                    let raw_wait = opts.deadline.map(|dl| {
+                        dl.saturating_duration_since(Instant::now())
+                            .saturating_sub(std::time::Duration::from_millis(250))
+                            .min(std::time::Duration::from_millis(250))
+                    });
+                    if raw_wait.is_none_or(|w| !w.is_zero()) {
+                        let st = std::sync::Arc::new((
+                            Mutex::new(None::<Option<inc_cache::RawIncCache>>),
+                            std::sync::Condvar::new(),
+                        ));
+                        let st_bg = std::sync::Arc::clone(&st);
+                        let dir_buf = cache_dir.to_path_buf();
+                        let abi_hint = vidx.abi_hash;
+                        if std::thread::Builder::new()
+                            .spawn(move || {
+                                let raw = inc_cache::load_inc_cache_raw(&dir_buf, &abi_hint);
+                                let (lk, cv) = &*st_bg;
+                                *lk.lock().unwrap_or_else(|g| g.into_inner()) = Some(raw);
+                                cv.notify_all();
+                            })
+                            .is_ok()
+                        {
+                            pre_raw_state = Some((abi_hint, st));
+                        }
+                    }
+                    pre_vidx = Some(vidx);
+                }
+            }
+            if n_defs_hint > 0 {
+                pre_body_hashes = Some(pre.body_hashes);
+            }
+        } else if let Some((sh, spans)) = inc_cache::scan_wasm_shell_and_body_spans(
             wasm,
             &salt,
             opts.isa,
@@ -93,76 +145,77 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             opts.spectre_mitigations,
             opts.verify,
             opts.target,
-        )
-    {
-        shell_hash_opt = Some(sh);
-        let n_defs_hint = spans.len();
-        if n_defs_hint > 0 && inc_cache::has_val_index(cache_dir, &sh) {
-            let n_hash_workers = resolve_jobs(opts.jobs).min(n_defs_hint);
-            let deadline_opt = opts.deadline;
-            // Overlap `.vidx` load + immediate background `x64-inc` `.bin` preload with parallel
-            // body hashing so the 9+ MiB `.bin` read+Merkle verify starts at t~0.5ms instead of
-            // waiting for `hash_raw_spans_parallel` to finish!
-            let ((vidx_opt, early_raw), hashes_opt) = std::thread::scope(|s| {
-                let dir_ref = cache_dir;
-                let h_vidx = std::thread::Builder::new()
-                    .spawn_scoped(s, move || {
-                        let vidx = inc_cache::load_val_index(dir_ref, &sh, n_defs_hint);
-                        let mut early: Option<([u8; 32], PreRawWait)> = None;
-                        if let Some(ref v) = vidx {
-                            let raw_wait = deadline_opt.map(|dl| {
-                                dl.saturating_duration_since(Instant::now())
-                                    .saturating_sub(std::time::Duration::from_millis(250))
-                                    .min(std::time::Duration::from_millis(250))
-                            });
-                            if raw_wait.is_none_or(|w| !w.is_zero()) {
-                                let st = std::sync::Arc::new((
-                                    Mutex::new(None::<Option<inc_cache::RawIncCache>>),
-                                    std::sync::Condvar::new(),
-                                ));
-                                let st_bg = std::sync::Arc::clone(&st);
-                                let dir_buf = dir_ref.to_path_buf();
-                                let abi_hint = v.abi_hash;
-                                if std::thread::Builder::new()
-                                    .spawn(move || {
-                                        let raw =
-                                            inc_cache::load_inc_cache_raw(&dir_buf, &abi_hint);
-                                        let (lk, cv) = &*st_bg;
-                                        *lk.lock().unwrap_or_else(|g| g.into_inner()) = Some(raw);
-                                        cv.notify_all();
-                                    })
-                                    .is_ok()
-                                {
-                                    early = Some((abi_hint, st));
+        ) {
+            shell_hash_opt = Some(sh);
+            let n_defs_hint = spans.len();
+            if n_defs_hint > 0 && inc_cache::has_val_index(cache_dir, &sh) {
+                let n_hash_workers = resolve_jobs(opts.jobs).min(n_defs_hint);
+                let deadline_opt = opts.deadline;
+                // Overlap `.vidx` load + immediate background `x64-inc` `.bin` preload with parallel
+                // body hashing so the 9+ MiB `.bin` read+Merkle verify starts at t~0.5ms instead of
+                // waiting for `hash_raw_spans_parallel` to finish!
+                let ((vidx_opt, early_raw), hashes_opt) = std::thread::scope(|s| {
+                    let dir_ref = cache_dir;
+                    let h_vidx = std::thread::Builder::new()
+                        .spawn_scoped(s, move || {
+                            let vidx = inc_cache::load_val_index(dir_ref, &sh, n_defs_hint);
+                            let mut early: Option<([u8; 32], PreRawWait)> = None;
+                            if let Some(ref v) = vidx {
+                                let raw_wait = deadline_opt.map(|dl| {
+                                    dl.saturating_duration_since(Instant::now())
+                                        .saturating_sub(std::time::Duration::from_millis(250))
+                                        .min(std::time::Duration::from_millis(250))
+                                });
+                                if raw_wait.is_none_or(|w| !w.is_zero()) {
+                                    let st = std::sync::Arc::new((
+                                        Mutex::new(None::<Option<inc_cache::RawIncCache>>),
+                                        std::sync::Condvar::new(),
+                                    ));
+                                    let st_bg = std::sync::Arc::clone(&st);
+                                    let dir_buf = dir_ref.to_path_buf();
+                                    let abi_hint = v.abi_hash;
+                                    if std::thread::Builder::new()
+                                        .spawn(move || {
+                                            let raw =
+                                                inc_cache::load_inc_cache_raw(&dir_buf, &abi_hint);
+                                            let (lk, cv) = &*st_bg;
+                                            *lk.lock().unwrap_or_else(|g| g.into_inner()) =
+                                                Some(raw);
+                                            cv.notify_all();
+                                        })
+                                        .is_ok()
+                                    {
+                                        early = Some((abi_hint, st));
+                                    }
                                 }
                             }
-                        }
-                        (vidx, early)
-                    })
-                    .ok();
-                let hashes = hash_raw_spans_parallel(wasm, &spans, n_hash_workers);
-                let vidx_pair = h_vidx.and_then(|h| h.join().ok()).unwrap_or_else(|| {
-                    (inc_cache::load_val_index(cache_dir, &sh, n_defs_hint), None)
+                            (vidx, early)
+                        })
+                        .ok();
+                    let hashes = hash_raw_spans_parallel(wasm, &spans, n_hash_workers);
+                    let vidx_pair = h_vidx.and_then(|h| h.join().ok()).unwrap_or_else(|| {
+                        (inc_cache::load_val_index(cache_dir, &sh, n_defs_hint), None)
+                    });
+                    (vidx_pair, hashes)
                 });
-                (vidx_pair, hashes)
-            });
-            if let Some(hashes) = hashes_opt {
-                if let Some(vidx) = vidx_opt {
-                    let changed_cnt = hashes
-                        .iter()
-                        .zip(&vidx.bodies)
-                        .filter(|(bh, vb)| *bh != &vb.raw_body_hash)
-                        .count();
-                    if changed_cnt <= n_defs_hint / 2 {
-                        pre_raw_state = early_raw;
-                        pre_vidx = Some(vidx);
+                if let Some(hashes) = hashes_opt {
+                    if let Some(vidx) = vidx_opt {
+                        let changed_cnt = hashes
+                            .iter()
+                            .zip(&vidx.bodies)
+                            .filter(|(bh, vb)| *bh != &vb.raw_body_hash)
+                            .count();
+                        if changed_cnt <= n_defs_hint / 2 {
+                            pre_raw_state = early_raw;
+                            pre_vidx = Some(vidx);
+                        }
                     }
+                    pre_body_hashes = Some(std::sync::Arc::new(hashes));
                 }
-                pre_body_hashes = Some(std::sync::Arc::new(hashes));
+            } else if n_defs_hint > 0 {
+                // Cold cache (no `.vidx`): defer body hashing so it never blocks validation!
+                body_spans_opt = Some(spans);
             }
-        } else if n_defs_hint > 0 {
-            // Cold cache (no `.vidx`): defer body hashing so it never blocks validation!
-            body_spans_opt = Some(spans);
         }
     }
 
@@ -214,8 +267,8 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     let pre_vidx_admit = pre_vidx
         .as_ref()
         .filter(|v| pre_admit_skip.len() == v.bodies.len())
-        .map(|v| (v.bodies.as_slice(), pre_admit_skip.as_slice()));
-    let (mut module, mut admit_summaries) = module::admit_x64_module_for_target_with_summaries(
+        .map(|v| (v, pre_admit_skip.as_slice()));
+    let (mut module, mut admit_summaries) = module::admit_x64_module_for_target_with_x64_vidx(
         validated.decoded(),
         opts.target,
         Some(&budget),
@@ -266,7 +319,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
 
     let mut compiled: Vec<Option<Asm>> = Vec::new();
     let mut new_inc_cache: Option<std::sync::Arc<inc_cache::IncCacheData>> = None;
-    let mut new_val_index: Option<inc_cache::ValIndexData> = None;
+    let mut new_val_index: Option<inc_cache::X64ValIndexData> = None;
     type DeferredValIndex = (
         [u8; 32],
         [u8; 32],
@@ -292,9 +345,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     };
 
     let alloc_cfg = AllocConfig {
-        coalesce_joins: opts.opt
-            && layout.is_store
-            && layout.store_context_restore == StoreContextRestore::Shared,
+        coalesce_joins: opts.opt,
         allow_r12: layout.pinned_global.is_none(),
         allow_r13: layout.fixed_mem_bytes.is_some() && layout.pinned_global_2.is_none(),
         allow_r14: opts.opt && module.memory.is_none(),
@@ -324,7 +375,6 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         && default_hooks
         && opts.pgo_gen_path.is_none()
         && opts.pgo_use.is_none()
-        && !module.uses_gc
         && n_defs > 0
     {
         let abi_hash = inc_cache::compute_abi_hash(
@@ -340,6 +390,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         );
         let global_words = module.globals.len().div_ceil(64);
         let shared_rodata_len = image.rodata.len();
+        let expected_num_helpers = image.helper_asms.len();
         let raw_wait = opts.deadline.map(|dl| {
             dl.saturating_duration_since(Instant::now())
                 .saturating_sub(std::time::Duration::from_millis(250))
@@ -384,6 +435,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                     n_defs,
                     global_words,
                     shared_rodata_len,
+                    expected_num_helpers,
                     &bhs,
                 )
             });
@@ -475,6 +527,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                     n_defs,
                     global_words,
                     shared_rodata_len,
+                    expected_num_helpers,
                     &body_hashes,
                 )
             });
@@ -528,45 +581,28 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             if let (Some(sh), Some((topo_bu, in_cyc))) = (shell_hash_opt, topo_cycle_opt)
                 && admit_summaries.len() == n_defs
             {
-                let mut v_bodies = Vec::with_capacity(n_defs);
-                let mut prev_bodies = pre_vidx.take().map(|v| v.bodies);
-                for (bi, admit) in admit_summaries.drain(..).enumerate() {
-                    if let Some(ref mut pbs) = prev_bodies
-                        && pbs[bi].raw_body_hash == body_hashes[bi]
-                    {
-                        v_bodies.push(std::mem::replace(
-                            &mut pbs[bi],
-                            inc_cache::ValBodyEntry {
-                                raw_body_hash: [0u8; 32],
-                                total_locals: 0,
-                                insn_count: 0,
-                                imm_elems: 0,
-                                saw_data_count_op: false,
-                                uses_exceptions: false,
-                                uses_bulk_data: false,
-                                uses_bulk_elem: false,
-                                uses_gc: false,
-                                uses_threads: false,
-                                written_extra_mems: 0,
-                                dyn_table_ops: Vec::new(),
-                                sig_arity: 0,
-                                br_table_entries: 0,
-                                g_reads: Vec::new(),
-                                g_writes: Vec::new(),
-                                ci_pairs: Vec::new(),
-                            },
-                        ));
-                    } else {
-                        v_bodies.push(val_body_entry_from_summary(admit, body_hashes[bi]));
-                    }
-                }
-                new_val_index = Some(inc_cache::ValIndexData {
+                let prev_vidx_opt = pre_vidx.take();
+                let mut vidx = inc_cache::X64ValIndexData {
                     shell_hash: sh,
                     abi_hash,
                     topo_bottom_up: topo_bu,
                     in_cycle: in_cyc,
-                    bodies: v_bodies,
-                });
+                    bodies: Vec::with_capacity(n_defs),
+                    dyn_table_ops: Vec::new(),
+                    g_reads: Vec::new(),
+                    g_writes: Vec::new(),
+                    ci_pairs: Vec::new(),
+                };
+                for (bi, admit) in admit_summaries.drain(..).enumerate() {
+                    if let Some(ref pv) = prev_vidx_opt
+                        && pv.bodies[bi].raw_body_hash == body_hashes[bi]
+                    {
+                        vidx.push_from_prev(pv, bi);
+                    } else {
+                        vidx.push_from_summary(admit, body_hashes[bi]);
+                    }
+                }
+                new_val_index = Some(vidx);
             }
             new_inc_cache = updated_cache;
             inc_reused_count = reused;
@@ -583,7 +619,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 wtime_validate::validate(wasm, &x64_validate_features(), &vlimits)
                     .map_err(map_val_err)?,
             );
-            let (m_full, sums_full) = module::admit_x64_module_for_target_with_summaries(
+            let (m_full, sums_full) = module::admit_x64_module_for_target_with_x64_vidx(
                 validated.decoded(),
                 opts.target,
                 Some(&budget),
@@ -603,14 +639,15 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         let decoded = validated.decoded();
         // Phase 5a (parallel, LPT-ordered biggest bodies first): Wasm -> initial SSA IR,
         // fused with scratch-reused early block-param pruning AND L1-hot pre-inline summary collection.
-        let mut order_5a: Vec<usize> = (0..n_defs).collect();
-        order_5a.sort_unstable_by(|&a, &b| {
-            decoded.code[b]
-                .instructions
-                .len()
-                .cmp(&decoded.code[a].instructions.len())
-                .then_with(|| a.cmp(&b))
-        });
+        let mut order_5a: Vec<(u32, u32)> = (0..n_defs)
+            .map(|i| {
+                (
+                    u32::MAX - decoded.code[i].instructions.len().min(u32::MAX as usize) as u32,
+                    i as u32,
+                )
+            })
+            .collect();
+        super::super::sort::sort_u32_pairs(&mut order_5a);
         let next_pos = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let first_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
@@ -631,7 +668,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 if pos >= n_defs {
                     break;
                 }
-                let bi = order_5a[pos];
+                let bi = order_5a[pos].1 as usize;
                 let func_index = n_imports + bi;
                 let ts = Instant::now();
                 let res = lower_wasm_to_ir_with_budget_and_scratch(
@@ -856,7 +893,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             })
                             && let Some(eff) = opt::try_compute_module_effects_from_lookup(
                                 own_eff.len(),
-                                |i| &own_eff[i],
+                                |i| own_eff[i].as_ref(),
                                 Some(&topo),
                                 &module,
                                 Some(&budget),
@@ -932,7 +969,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             let eff = if let Some(ref own_eff) = own_eff
                                 && let Some(e) = opt::try_compute_module_effects_from_lookup(
                                     own_eff.len(),
-                                    |i| &own_eff[i],
+                                    |i| own_eff[i].as_ref(),
                                     Some(&topo),
                                     &module,
                                     Some(&budget),
@@ -986,23 +1023,48 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         }
         check_dl()?;
 
-        // Cached native functions must continue to preserve context when a different
-        // function is recompiled. The incremental path uses the conservative default.
-        if layout.is_store && (module.uses_gc || opts.inc_cache_dir.is_none()) {
+        if layout.is_store {
             opt::mark_context_switching_functions(&mut irs, n_imports, &budget)
                 .map_err(X64CompileError::Failed)?;
+        }
+        let ctx_switch_flags_cold: Option<std::sync::Arc<[u8]>> = if layout.is_store {
+            irs.first()
+                .and_then(|ir| ir.context_switching_funcs.clone())
+        } else {
+            None
+        };
+        let mut cold_ctx_info: Vec<(u8, Vec<u32>)> = Vec::new();
+        if layout.is_store && inc_ctx.is_some() {
+            let n_total = n_imports + n_defs;
+            if let Some(info) = parallel_try_map(n_defs, n_workers, |bi| {
+                opt::try_extract_ctx_switch_info(&irs[bi], n_total)
+            }) {
+                cold_ctx_info = info;
+            } else {
+                inc_ctx = None;
+            }
         }
 
         // Phase 5c (parallel, LPT-ordered + chunked batching for small fns): per-function Stage 2 IR opt,
         // optional `verify_ir`, register allocation, and optional `verify_alloc`.
         // Sort ascending by SSA value count so `.pop()` pops the largest functions FIRST (LPT).
-        let mut queue_vec: Vec<(usize, IrFunc)> = irs.into_iter().enumerate().collect();
-        queue_vec.sort_unstable_by(|(a_bi, a_ir), (b_bi, b_ir)| {
-            a_ir.val_tys
-                .len()
-                .cmp(&b_ir.val_tys.len())
-                .then_with(|| b_bi.cmp(a_bi))
-        });
+        let mut order_5c: Vec<(u32, u32)> = irs
+            .iter()
+            .enumerate()
+            .map(|(bi, ir)| {
+                (
+                    ir.val_tys.len().min(u32::MAX as usize) as u32,
+                    u32::MAX - bi as u32,
+                )
+            })
+            .collect();
+        super::super::sort::sort_u32_pairs(&mut order_5c);
+        let mut ir_opts: Vec<Option<IrFunc>> = irs.into_iter().map(Some).collect();
+        let mut queue_vec: Vec<(usize, IrFunc)> = Vec::with_capacity(order_5c.len());
+        for (_, rev_bi) in order_5c {
+            let bi = (u32::MAX - rev_bi) as usize;
+            queue_vec.push((bi, ir_opts[bi].take().unwrap()));
+        }
         let work_queue: Mutex<Vec<(usize, IrFunc)>> = Mutex::new(queue_vec);
         let failed = AtomicBool::new(false);
         let first_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
@@ -1186,14 +1248,15 @@ pub(super) fn compile_wasm_to_x64_so_inner(
 
         // Phase 5e (parallel, LPT-ordered): x86-64 machine code lowering fused with L1-hot
         // incremental metadata hashing when capturing `IncCacheData`.
-        let mut order_5e: Vec<usize> = (0..n_defs).collect();
-        order_5e.sort_unstable_by(|&a, &b| {
-            irs[b]
-                .val_tys
-                .len()
-                .cmp(&irs[a].val_tys.len())
-                .then_with(|| a.cmp(&b))
-        });
+        let mut order_5e: Vec<(u32, u32)> = (0..n_defs)
+            .map(|i| {
+                (
+                    u32::MAX - irs[i].val_tys.len().min(u32::MAX as usize) as u32,
+                    i as u32,
+                )
+            })
+            .collect();
+        super::super::sort::sort_u32_pairs(&mut order_5e);
         let next_pos = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let first_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
@@ -1206,6 +1269,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             && effects.is_some()
             && fn_can_trap.is_some();
         let eff_ref = effects.as_ref();
+        let ctx_flags_ref = ctx_switch_flags_cold.as_deref();
         let own_ref = &own_effects_vec;
         let elide_ref = &elide_inputs_vec;
         let run_5e = || {
@@ -1219,7 +1283,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 if pos >= n_defs {
                     break;
                 }
-                let bi = order_5e[pos];
+                let bi = order_5e[pos].1 as usize;
                 let te = Instant::now();
                 let res = lower_ir_to_x64_with_outline(
                     &irs[bi],
@@ -1242,9 +1306,10 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             && let (Some(eff), Some(can_trap)) = (eff_ref, fn_can_trap_ref)
                         {
                             asm.try_export_jt_entries().map(|jt_entries| {
-                                let callee_effects_hash = inc_cache::hash_callee_effects(
+                                let callee_effects_hash = inc_cache::hash_callee_effects_with_ctx(
                                     &own_ref[bi].direct_callees,
                                     eff,
+                                    ctx_flags_ref,
                                 );
                                 let callee_trap_hash = inc_cache::hash_callee_traps(
                                     &elide_ref[bi].direct_def_callees,
@@ -1330,23 +1395,56 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 let (jt_entries, callee_effects_hash, callee_trap_hash, pre_relax_code_len) =
                     snap_opt.unwrap();
                 let asm = compiled[bi].take().unwrap();
+                let (ctx_local_flags, tail_callees) = if bi < cold_ctx_info.len() {
+                    let (fl, tcs) = std::mem::take(&mut cold_ctx_info[bi]);
+                    (fl, inc_cache::CachedSlice::Owned(tcs))
+                } else {
+                    (0u8, inc_cache::CachedSlice::empty())
+                };
+                let cached_safepoints = if asm.safepoints.is_empty() {
+                    inc_cache::CachedSlice::empty()
+                } else {
+                    inc_cache::CachedSlice::Owned(
+                        asm.safepoints
+                            .into_iter()
+                            .map(inc_cache::CachedSafepoint::from_record)
+                            .collect(),
+                    )
+                };
                 cached_funcs.push(inc_cache::CachedFn {
                     raw_body_hash: body_hashes[bi],
                     was_inlinable: track.was_inlinable[bi],
-                    pre_inline_callees: std::mem::take(&mut pre_inline_callees[bi]),
-                    inlined_callees: std::mem::take(&mut track.inlined_callees[bi]),
+                    ctx_local_flags,
+                    pre_inline_callees: inc_cache::CachedSlice::Owned(std::mem::take(
+                        &mut pre_inline_callees[bi],
+                    )),
+                    inlined_callees: inc_cache::CachedSlice::Owned(std::mem::take(
+                        &mut track.inlined_callees[bi],
+                    )),
                     inline_added_insts: track.added_insts[bi],
-                    own_effects: own_eff,
-                    elide_input: elide_in,
+                    writes_mem: own_eff.writes_mem,
+                    grows_mem: own_eff.grows_mem,
+                    writes_all_globals: own_eff.writes_all_globals,
+                    written_globals: inc_cache::CachedSlice::Owned(own_eff.written_globals),
+                    writes_all_tables: own_eff.writes_all_tables,
+                    written_tables: own_eff.written_tables,
+                    direct_callees: inc_cache::CachedSlice::Owned(own_eff.direct_callees),
+                    own_stack_bytes: elide_in.own_stack_bytes,
+                    local_may_trap: elide_in.local_may_trap,
+                    calls_import_or_indirect: elide_in.calls_import_or_indirect,
+                    max_helper_bytes: elide_in.max_helper_bytes,
+                    direct_def_callees: inc_cache::CachedSlice::Owned(elide_in.direct_def_callees),
+                    tail_callees,
                     callee_effects_hash,
                     needs_stack_check: irs[bi].needs_stack_check,
                     elided_callee_stack_bytes: irs[bi].elided_callee_stack_bytes,
                     callee_trap_hash,
                     pre_relax_code_len,
                     code: inc_cache::CachedBytes::Owned(asm.code),
-                    relocs: asm.relocs,
+                    relocs: inc_cache::CachedSlice::Owned(asm.relocs),
                     local_rodata: inc_cache::CachedBytes::Owned(asm.local_rodata),
-                    jt_entries,
+                    jt_entries: inc_cache::CachedSlice::Owned(jt_entries),
+                    safepoints: cached_safepoints,
                     jt_labels: Vec::new(),
                     jt_patches: Vec::new(),
                 });
@@ -1354,7 +1452,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             if let (Some(sh), Some((topo_bu, in_cyc))) = (shell_hash_opt, cold_topo_cycle.take())
                 && admit_summaries.len() == n_defs
             {
-                // Assemble `ValIndexData` off the critical path in the background save thread!
+                // Assemble `X64ValIndexData` off the critical path in the background save thread!
                 bg_val_index_inputs = Some((
                     sh,
                     *abi_hash,
@@ -1369,6 +1467,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 global_words: module.globals.len().div_ceil(64),
                 hit_inline_cap: track.hit_module_cap,
                 funcs: cached_funcs,
+                pools: inc_cache::IncCachePools::default(),
                 backing: None,
                 base_checksum: None,
                 delta_dirty: Vec::new(),
@@ -1415,18 +1514,20 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                                 } else if let Some((sh, abi_h, topo_bu, in_cyc, sums, bhs)) =
                                     save_deferred_vidx
                                 {
-                                    let bodies: Vec<inc_cache::ValBodyEntry> = sums
-                                        .into_iter()
-                                        .zip(bhs.iter())
-                                        .map(|(a, &bh)| val_body_entry_from_summary(a, bh))
-                                        .collect();
-                                    let vidx = inc_cache::ValIndexData {
+                                    let mut vidx = inc_cache::X64ValIndexData {
                                         shell_hash: sh,
                                         abi_hash: abi_h,
                                         topo_bottom_up: topo_bu,
                                         in_cycle: in_cyc,
-                                        bodies,
+                                        bodies: Vec::with_capacity(sums.len()),
+                                        dyn_table_ops: Vec::new(),
+                                        g_reads: Vec::new(),
+                                        g_writes: Vec::new(),
+                                        ci_pairs: Vec::new(),
                                     };
+                                    for (a, &bh) in sums.into_iter().zip(bhs.iter()) {
+                                        vidx.push_from_summary(a, bh);
+                                    }
                                     inc_cache::save_val_index(dir_ref, &vidx);
                                 }
                             })

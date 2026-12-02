@@ -1778,6 +1778,89 @@ pub fn admit_x64_module_for_target(
     admit_x64_module_for_target_with_summaries(decoded, target, budget, None, false).map(|(m, _)| m)
 }
 
+enum PreVidxRef<'a> {
+    Entries(&'a [super::inc_cache::ValBodyEntry]),
+    Compact(&'a super::inc_cache::X64ValIndexData),
+}
+
+struct PreVidxBody<'a> {
+    total_locals: u32,
+    sig_arity: u32,
+    br_table_entries: u32,
+    uses_exceptions: bool,
+    uses_bulk_data: bool,
+    uses_bulk_elem: bool,
+    uses_gc: bool,
+    uses_threads: bool,
+    written_extra_mems: u64,
+    dyn_table_ops: &'a [u32],
+    g_reads: &'a [(u32, u32)],
+    g_writes: &'a [(u32, u32)],
+    ci_pairs: &'a [(u32, u32)],
+}
+
+impl<'a> PreVidxRef<'a> {
+    #[inline]
+    fn get(&self, bi: usize) -> Option<PreVidxBody<'a>> {
+        match *self {
+            PreVidxRef::Entries(bs) => {
+                let b = bs.get(bi)?;
+                Some(PreVidxBody {
+                    total_locals: b.total_locals,
+                    sig_arity: b.sig_arity,
+                    br_table_entries: b.br_table_entries,
+                    uses_exceptions: b.uses_exceptions,
+                    uses_bulk_data: b.uses_bulk_data,
+                    uses_bulk_elem: b.uses_bulk_elem,
+                    uses_gc: b.uses_gc,
+                    uses_threads: b.uses_threads,
+                    written_extra_mems: b.written_extra_mems,
+                    dyn_table_ops: &b.dyn_table_ops,
+                    g_reads: &b.g_reads,
+                    g_writes: &b.g_writes,
+                    ci_pairs: &b.ci_pairs,
+                })
+            }
+            PreVidxRef::Compact(vidx) => {
+                let b = vidx.bodies.get(bi)?;
+                Some(PreVidxBody {
+                    total_locals: b.total_locals,
+                    sig_arity: b.sig_arity,
+                    br_table_entries: b.br_table_entries,
+                    uses_exceptions: b.uses_exceptions,
+                    uses_bulk_data: b.uses_bulk_data,
+                    uses_bulk_elem: b.uses_bulk_elem,
+                    uses_gc: b.uses_gc,
+                    uses_threads: b.uses_threads,
+                    written_extra_mems: b.written_extra_mems,
+                    dyn_table_ops: vidx.dyn_table_ops_of(b),
+                    g_reads: vidx.g_reads_of(b),
+                    g_writes: vidx.g_writes_of(b),
+                    ci_pairs: vidx.ci_pairs_of(b),
+                })
+            }
+        }
+    }
+}
+
+/// Enforces the admission contract for `target`, reusing compact CSR `X64ValIndexData` summaries
+/// directly by reference for unchanged bodies.
+pub(super) fn admit_x64_module_for_target_with_x64_vidx(
+    decoded: &DecodedModule,
+    target: X64Target,
+    budget: Option<&CompileBudget>,
+    pre_vidx: Option<(&super::inc_cache::X64ValIndexData, &[bool])>,
+    collect_summaries: bool,
+) -> Res<(X64Module, Vec<BodyAdmitSummary>)> {
+    admit_x64_module_for_target_inner(
+        decoded,
+        target,
+        budget,
+        pre_vidx.map(|(v, skip)| (PreVidxRef::Compact(v), skip)),
+        collect_summaries,
+    )
+}
+
 /// Enforces the admission contract for `target`, optionally reusing per-body `ValBodyEntry`
 /// summaries directly by reference for unchanged bodies (zero `Vec` cloning!) and/or collecting
 /// per-body summaries for caching. When `pre_vidx` skips a body, the corresponding slot in the
@@ -1788,6 +1871,22 @@ pub fn admit_x64_module_for_target_with_summaries(
     target: X64Target,
     budget: Option<&CompileBudget>,
     pre_vidx: Option<(&[super::inc_cache::ValBodyEntry], &[bool])>,
+    collect_summaries: bool,
+) -> Res<(X64Module, Vec<BodyAdmitSummary>)> {
+    admit_x64_module_for_target_inner(
+        decoded,
+        target,
+        budget,
+        pre_vidx.map(|(bs, skip)| (PreVidxRef::Entries(bs), skip)),
+        collect_summaries,
+    )
+}
+
+fn admit_x64_module_for_target_inner(
+    decoded: &DecodedModule,
+    target: X64Target,
+    budget: Option<&CompileBudget>,
+    pre_vidx: Option<(PreVidxRef<'_>, &[bool])>,
     collect_summaries: bool,
 ) -> Res<(X64Module, Vec<BodyAdmitSummary>)> {
     if let Some(b) = budget {
@@ -2249,6 +2348,7 @@ pub fn admit_x64_module_for_target_with_summaries(
             .get(ti)
             .ok_or("function type index out of range")?;
         let body_locals = pre_vidx
+            .as_ref()
             .and_then(|(bs, skip)| {
                 skip.get(bi)
                     .copied()
@@ -2959,7 +3059,7 @@ pub fn admit_x64_module_for_target_with_summaries(
             {
                 b.check_deadline()?;
             }
-            if let Some((bs, skip)) = pre_vidx
+            if let Some((ref bs, skip)) = pre_vidx
                 && skip.get(bi).copied().unwrap_or(false)
                 && let Some(pre) = bs.get(bi)
             {
@@ -2971,7 +3071,7 @@ pub fn admit_x64_module_for_target_with_summaries(
                 chunk_uses_gc |= pre.uses_gc;
                 chunk_uses_threads |= pre.uses_threads;
                 chunk_written_extra_mems |= pre.written_extra_mems;
-                for &t in &pre.dyn_table_ops {
+                for &t in pre.dyn_table_ops {
                     if chunk_dyn_seen.insert(t) {
                         chunk_dyn_tables.push(t);
                     }
@@ -2981,19 +3081,19 @@ pub fn admit_x64_module_for_target_with_summaries(
                         "x64: aggregate br_table entries ({br_table_entries}) exceed cap {MAX_AGGREGATE_BR_TABLE_ENTRIES}"
                     ));
                 }
-                for &(g, cnt) in &pre.g_reads {
+                for &(g, cnt) in pre.g_reads {
                     let slot = g_reads
                         .get_mut(g as usize)
                         .ok_or_else(|| format!("x64: global.get index {g} out of range"))?;
                     *slot += cnt as usize;
                 }
-                for &(g, cnt) in &pre.g_writes {
+                for &(g, cnt) in pre.g_writes {
                     let slot = g_writes
                         .get_mut(g as usize)
                         .ok_or_else(|| format!("x64: global.set index {g} out of range"))?;
                     *slot += cnt as usize;
                 }
-                for &pair in &pre.ci_pairs {
+                for &pair in pre.ci_pairs {
                     if ci_seen.insert(pair) {
                         ci_pairs.push(pair);
                     }

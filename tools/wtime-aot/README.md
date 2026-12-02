@@ -173,10 +173,16 @@ with code `1`.
   the safe-Rust core interpreter (`wtime-runtime`) where fuel or in-process
   cancellation is required, or isolate AOT binaries with OS cgroups and
   `--time-limit`.
-- **GC, threads/atomics, continuations, custom page sizes**: handled by the
-  core interpreter (`wtime-runtime`), not `wtime-aot` (`exception_handling`,
-  `multi-memory`, and `wide-arithmetic` are supported on both `--backend x64`
-  and `--backend aarch64`).
+- **GC and threads/atomics (standalone / `--cdylib` / C / Rust)**: WasmGC and
+  threads/atomics ARE supported for multi-module `StoreCdylib` builds via
+  `wtime-aot-host` on both `--backend x64` and `--backend aarch64`, but remain
+  unsupported in standalone `ET_EXEC`, single-module `--cdylib`, `--backend c`,
+  and `--backend rust` (use `wtime-aot-host` or the core interpreter
+  `wtime-runtime`).
+- **Continuations and custom page sizes**: handled by the core interpreter
+  (`wtime-runtime`), not `wtime-aot` (`exception_handling`, `multi-memory`, and
+  `wide-arithmetic` are supported on both `--backend x64` and
+  `--backend aarch64`).
 
 ## Uploaded modules & Threat Model
 

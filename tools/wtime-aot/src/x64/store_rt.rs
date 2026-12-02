@@ -195,9 +195,11 @@ impl StoreModuleMeta {
     }
 
     fn index_exports(&self) -> Vec<u32> {
-        let mut ordinals: Vec<u32> = (0..self.export_count() as u32).collect();
-        ordinals.sort_unstable_by_key(|&i| self.export_at(i as usize).unwrap().2);
-        ordinals
+        let mut keyed: Vec<(&str, u32)> = (0..self.export_count() as u32)
+            .map(|i| (self.export_at(i as usize).unwrap().2, i))
+            .collect();
+        super::sort::sort_str_u32(&mut keyed);
+        keyed.into_iter().map(|(_, i)| i).collect()
     }
 }
 

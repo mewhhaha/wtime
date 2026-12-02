@@ -146,7 +146,7 @@ fn scan_frame_locals(
         if locals.is_empty() {
             continue;
         }
-        locals.sort_unstable();
+        crate::x64::sort::sort_u32(locals);
         locals.dedup();
         let fpc = frame_open_pc[fid];
         let is_loop = code[fpc].opcode == 0x03;

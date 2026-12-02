@@ -6,7 +6,7 @@
 
 use wtime_types::ValType;
 
-use super::asm::{Asm, Cond, Gp, Label, Mem, RelocTarget, SafepointRecord, Xmm};
+use super::asm::{Asm, Cond, Gp, Label, Mem, RelocTarget, Xmm};
 use super::module::{
     GC_DISPLAY_LEN, GC_EXT_I31_TAG_HI, GC_HDR_KIND_INTERNAL_EXTERN, GcCompositeInfo, GcConstExpr,
     GcStorageKind, X64ConstVal, X64Module,
@@ -428,7 +428,7 @@ pub(crate) fn canonical_safepoint_slots(gc_slots: &[i32], ext_slots: &[i32]) -> 
     let mut v = Vec::with_capacity(gc_slots.len() + ext_slots.len());
     v.extend_from_slice(gc_slots);
     v.extend_from_slice(ext_slots);
-    v.sort_unstable();
+    super::sort::sort_i32(&mut v);
     v.dedup();
     v
 }
@@ -450,7 +450,7 @@ pub(crate) fn build_deduped_safepoint_slot_pool<'a>(
         }
     }
     drop(seen);
-    unique.sort();
+    super::sort::sort_i32_vecs(&mut unique);
 
     let mut pool: Vec<i32> = Vec::new();
     let mut offsets: std::collections::HashMap<Vec<i32>, u32> =
@@ -509,6 +509,18 @@ fn v3_frame_field(frame: u32) -> Option<u16> {
         .then_some(words as u16)
 }
 
+/// Borrowed safepoint view enabling zero-copy safepoint table construction from both `Asm`
+/// and CSR `IncCachePools` without allocating temporary `SafepointRecord` vectors.
+#[derive(Clone, Copy)]
+pub struct SafepointView<'a> {
+    pub code_off: u32,
+    pub frame_caller_ret_off: u32,
+    pub gc_slots: &'a [i32],
+    pub ext_slots: &'a [i32],
+    pub live_callee_mask: u8,
+    pub pushed_callee_mask: u8,
+}
+
 /// Builds the final table after text layout so the ELF planner can reserve its
 /// exact length. Standalone collectors use the original fixed-width format.
 pub fn build_safepoint_table(
@@ -518,29 +530,73 @@ pub fn build_safepoint_table(
     defs_start_off: usize,
     store: bool,
 ) -> Result<Vec<u8>, String> {
-    let mut flat: Vec<(u32, u32, &SafepointRecord)> = Vec::new();
-    for (bi, asm) in def_asms.iter().enumerate() {
+    build_safepoint_table_from_views(
+        def_asms.len(),
+        |bi, out| {
+            for sp in &def_asms[bi].safepoints {
+                out(SafepointView {
+                    code_off: sp.code_off,
+                    frame_caller_ret_off: sp.frame_caller_ret_off,
+                    gc_slots: &sp.gc_slots,
+                    ext_slots: &sp.ext_slots,
+                    live_callee_mask: sp.live_callee_mask,
+                    pushed_callee_mask: sp.pushed_callee_mask,
+                });
+            }
+        },
+        func_text_offs,
+        n_imports,
+        defs_start_off,
+        store,
+    )
+}
+
+/// Builds the final safepoint table from any per-function safepoint visitor (supporting zero-copy
+/// `IncCachePools` as well as fresh `Asm` buffers).
+pub fn build_safepoint_table_from_views<'a, F>(
+    n_defs: usize,
+    mut visit_fn: F,
+    func_text_offs: &[u64],
+    n_imports: usize,
+    defs_start_off: usize,
+    store: bool,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(usize, &mut dyn FnMut(SafepointView<'a>)),
+{
+    let mut flat: Vec<(u32, u32, SafepointView<'a>)> = Vec::new();
+    let mut err: Option<String> = None;
+    for bi in 0..n_defs {
         let fn_off = func_text_offs[n_imports + bi];
-        for sp in &asm.safepoints {
-            let abs_off = fn_off
-                .checked_add(u64::from(sp.code_off))
-                .ok_or("x64: safepoint code offset overflow")?;
-            let rel = abs_off
-                .checked_sub(defs_start_off as u64)
-                .ok_or("x64: safepoint precedes GuestCodeStart")?;
-            let rel_u32 = u32::try_from(rel)
-                .map_err(|_| "x64: safepoint GuestCodeStart-relative offset exceeds u32")?;
+        visit_fn(bi, &mut |sp| {
+            if err.is_some() {
+                return;
+            }
+            let Some(abs_off) = fn_off.checked_add(u64::from(sp.code_off)) else {
+                err = Some("x64: safepoint code offset overflow".into());
+                return;
+            };
+            let Some(rel) = abs_off.checked_sub(defs_start_off as u64) else {
+                err = Some("x64: safepoint precedes GuestCodeStart".into());
+                return;
+            };
+            let Ok(rel_u32) = u32::try_from(rel) else {
+                err = Some("x64: safepoint GuestCodeStart-relative offset exceeds u32".into());
+                return;
+            };
             flat.push((rel_u32, sp.frame_caller_ret_off, sp));
+        });
+        if let Some(e) = err {
+            return Err(e);
         }
     }
-    flat.sort_unstable_by_key(|&(pc_rel, _, _)| pc_rel);
+    super::sort::sort_by_u32_key(&mut flat, |&(pc_rel, _, _)| pc_rel);
     if flat.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err("x64: duplicate safepoint return address detected".into());
     }
 
     let (_, slot_pool) = build_deduped_safepoint_slot_pool(
-        flat.iter()
-            .map(|&(_, _, sp)| (sp.gc_slots.as_slice(), sp.ext_slots.as_slice())),
+        flat.iter().map(|&(_, _, sp)| (sp.gc_slots, sp.ext_slots)),
     )?;
 
     let num_entries = u32::try_from(flat.len()).map_err(|_| "x64: safepoint count exceeds u32")?;
@@ -588,7 +644,7 @@ pub fn build_safepoint_table(
                     frame_overflows.push((idx as u32, frame));
                 }
                 if sp.gc_slots.len().saturating_add(sp.ext_slots.len()) >= usize::from(sentinel) {
-                    let count = canonical_safepoint_slots(&sp.gc_slots, &sp.ext_slots).len();
+                    let count = canonical_safepoint_slots(sp.gc_slots, sp.ext_slots).len();
                     if count >= usize::from(sentinel) {
                         let count = u32::try_from(count)
                             .map_err(|_| "x64: safepoint slot count exceeds u32")?;
@@ -598,7 +654,7 @@ pub fn build_safepoint_table(
             }
         }
         let mut starts: Vec<u32> = slot_pool.offsets.values().copied().collect();
-        starts.sort_unstable();
+        super::sort::sort_u32(&mut starts);
         starts.dedup();
         let mut offsets = std::collections::HashMap::with_capacity(starts.len());
         let mut stream = Vec::with_capacity(slot_pool.pool.len());
@@ -658,7 +714,7 @@ pub fn build_safepoint_table(
                 ro_push_u32(&mut table, slot_overflows.len() as u32);
             }
             for &(pc, frame, sp) in &flat {
-                let canon = canonical_safepoint_slots(&sp.gc_slots, &sp.ext_slots);
+                let canon = canonical_safepoint_slots(sp.gc_slots, sp.ext_slots);
                 let start = if canon.is_empty() {
                     0
                 } else {
@@ -712,7 +768,7 @@ pub fn build_safepoint_table(
 
     // Entries (16 bytes each): ret_pc_rel, frame_caller_ret_off, first_slot_idx, num_slots[+masks].
     for &(pc_rel, frame_ret_off, sp) in &flat {
-        let canon = canonical_safepoint_slots(&sp.gc_slots, &sp.ext_slots);
+        let canon = canonical_safepoint_slots(sp.gc_slots, sp.ext_slots);
         let n_sp_slots =
             u32::try_from(canon.len()).map_err(|_| "x64: safepoint slot count exceeds u32")?;
         if any_callee_masks && n_sp_slots > 0x003f_ffff {

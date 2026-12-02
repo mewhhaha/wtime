@@ -426,7 +426,28 @@ impl ImageSections {
         };
 
         let safepoint_table = if module.uses_gc {
-            Some(
+            let table = if let Some(ref cache_arc) = link_cache {
+                let pools = &cache_arc.pools;
+                gc_rt::build_safepoint_table_from_views(
+                    n_defs,
+                    |bi, out| {
+                        for sp in cache_arc.funcs[bi].safepoints.as_slice(&pools.safepoints) {
+                            out(gc_rt::SafepointView {
+                                code_off: sp.code_off,
+                                frame_caller_ret_off: sp.frame_caller_ret_off,
+                                gc_slots: sp.gc_slots.as_slice(&pools.sp_slots),
+                                ext_slots: sp.ext_slots.as_slice(&pools.sp_slots),
+                                live_callee_mask: sp.live_callee_mask,
+                                pushed_callee_mask: sp.pushed_callee_mask,
+                            });
+                        }
+                    },
+                    &func_text_offs,
+                    n_imports,
+                    defs_start_off,
+                    opts.target == X64Target::StoreCdylib,
+                )
+            } else {
                 gc_rt::build_safepoint_table(
                     &def_asms,
                     &func_text_offs,
@@ -434,8 +455,9 @@ impl ImageSections {
                     defs_start_off,
                     opts.target == X64Target::StoreCdylib,
                 )
-                .map_err(X64CompileError::Failed)?,
-            )
+            }
+            .map_err(X64CompileError::Failed)?;
+            Some(table)
         } else {
             None
         };
@@ -515,6 +537,7 @@ impl ImageSections {
         }
         if let Some(ref cache_arc) = link_cache {
             let backing = cache_arc.backing.as_deref().map(Vec::as_slice);
+            let jt_pool = &cache_arc.pools.jt_entries;
             for (pos, &bi) in data_order.iter().enumerate() {
                 let cf = &cache_arc.funcs[bi];
                 if (pos & 1023) == 1023 {
@@ -525,7 +548,8 @@ impl ImageSections {
                     debug_assert!(target_off >= rodata.len());
                     rodata.resize(target_off, 0);
                     rodata.extend_from_slice(cf.local_rodata.as_slice(backing));
-                    if !cf.jt_entries.is_empty() {
+                    let jts = cf.jt_entries.as_slice(jt_pool);
+                    if !jts.is_empty() {
                         let fn_vaddr = tx_vaddr
                             .checked_add(func_text_offs[n_imports + bi])
                             .ok_or_else(|| {
@@ -541,7 +565,7 @@ impl ImageSections {
                                 })?;
                         Asm::patch_cached_jump_tables_in_slice(
                             &mut rodata[target_off..],
-                            &cf.jt_entries,
+                            jts,
                             fn_vaddr,
                             lro_vaddr,
                         )
@@ -688,9 +712,10 @@ impl ImageSections {
             rodata[off..off + 4].copy_from_slice(&disp.to_le_bytes());
         }
 
-        // 6g. Fused single-pass `.text` copy + INT3 (0xcc) inter-function padding + relocation
-        //     patching (L1-hot and parallel across disjoint `&mut [u8]` slices for defined fns!).
-        let mut text: Vec<u8> = vec![0u8; planned_text_len];
+        // 6g. Allocate the final ELF64 image up front (writing all headers, `.rodata`, and section
+        //     tables once) and fused single-pass emit `.text` + INT3 (0xcc) padding + relocations
+        //     directly into `&mut img[text_off..text_off + planned_text_len]` (zero extra `.text`
+        //     allocation or full-section copy!).
         let guest_code_start_vaddr = tx_vaddr
             .checked_add(defs_start_off as u64)
             .ok_or_else(|| X64CompileError::Failed("x64: guest_code_start overflow".into()))?;
@@ -704,6 +729,22 @@ impl ImageSections {
             ),
             _ => None,
         };
+        let rodata_len = rodata.len();
+        let text_len = planned_text_len;
+        let (mut img, text_off) = match planned_elf {
+            PlannedElf::So(lay) => lay.prepare_image_with_guard_pages(
+                &rodata,
+                planned_text_len,
+                &export_defs,
+                layout.use_guard_pages,
+            ),
+            PlannedElf::Exec(lay) => {
+                lay.prepare_image(&rodata, planned_text_len, export_text_offs[0])
+            }
+        }
+        .map_err(X64CompileError::Failed)?;
+        drop(rodata);
+        let text: &mut [u8] = &mut img[text_off..text_off + planned_text_len];
         let gc_safepoint_vaddr = gc_safepoint_ro_off
             .map(|off| {
                 ro_vaddr.checked_add(off).ok_or_else(|| {
@@ -876,6 +917,7 @@ impl ImageSections {
              -> Result<(), String> {
                 if let Some(cache_arc) = link_cache_ref {
                     let backing = cache_arc.backing.as_deref().map(Vec::as_slice);
+                    let relocs_pool = &cache_arc.pools.relocs;
                     for pos in start_pos..end_pos {
                         let bi = text_order_ref[pos];
                         let lro_off = fn_local_rodata_ref[bi];
@@ -903,7 +945,7 @@ impl ImageSections {
                             chunk,
                             chunk_base_off,
                             fn_off,
-                            &cf.relocs,
+                            cf.relocs.as_slice(relocs_pool),
                             lro,
                             link_ctx_ref,
                         )?;
@@ -1093,16 +1135,6 @@ impl ImageSections {
                 });
             }
         }
-        // 6h. Emit ELF64 shared library or static executable image.
-        let text_len = text.len();
-        let rodata_len = rodata.len();
-        let img = match planned_elf {
-            PlannedElf::So(lay) => {
-                lay.emit_with_guard_pages(&rodata, &text, &export_defs, layout.use_guard_pages)
-            }
-            PlannedElf::Exec(lay) => lay.emit(&rodata, &text, export_text_offs[0]),
-        }
-        .map_err(X64CompileError::Failed)?;
         Ok((img, text_len, text_len - defs_start_off, rodata_len))
     }
 }

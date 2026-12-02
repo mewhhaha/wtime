@@ -59,7 +59,7 @@ pub fn collect_pre_inline_callees(ir: &IrFunc, n_imports: usize, n_defs: usize) 
             }
         }
     }
-    raw.sort_unstable();
+    crate::x64::sort::sort_u32(&mut raw);
     let mut out: Vec<(u32, u32)> = Vec::new();
     for c in raw {
         if let Some(last) = out.last_mut()
@@ -108,7 +108,7 @@ pub fn try_collect_pre_inline_callees(
             }
         }
     }
-    raw.sort_unstable();
+    crate::x64::sort::sort_u32(&mut raw);
     let mut out: Vec<(u32, u32)> = Vec::new();
     for c in raw {
         if let Some(last) = out.last_mut()
@@ -233,7 +233,7 @@ pub fn try_collect_pre_inline_summary(
             _ => {}
         }
     }
-    raw.sort_unstable();
+    crate::x64::sort::sort_u32(&mut raw);
     let mut out: Vec<(u32, u32)> = Vec::new();
     for c in raw {
         if let Some(last) = out.last_mut()
@@ -1977,7 +1977,7 @@ fn inline_single_caller(
     let mut became_inlinable = false;
     if did_inline {
         if track_ok {
-            local_inlined.sort_unstable();
+            crate::x64::sort::sort_u32(&mut local_inlined);
             local_inlined.dedup();
         }
         if (caller_insts <= INLINE_MAX_SINGLE_CALLEE_INSTS

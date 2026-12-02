@@ -1530,6 +1530,17 @@ fn build_c(
 
 /// Pure-Rust Wasm -> Linux AArch64 ELF64 cached build path (`--backend aarch64`).
 #[allow(clippy::too_many_arguments)]
+/// Returns whether native IR/regalloc verification should run for CLI/cached builds:
+/// enabled by default in debug builds and opt-in via `WTIME_AOT_VERIFY=1|true` in release builds.
+pub(crate) fn verify_enabled() -> bool {
+    cfg!(debug_assertions)
+        || std::env::var_os("WTIME_AOT_VERIFY").is_some_and(|v| {
+            v.to_str()
+                .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_aarch64(
     module: &Path,
     cache: &Path,
@@ -1548,6 +1559,7 @@ fn build_aarch64(
     let gen_sha = generator_fingerprint::GENERATOR_BUILD_SHA256;
     let wasm_sha = crate::sha256::parallel_merkle_digest(&wasm)
         .unwrap_or_else(|| crate::sha256::digest(&wasm));
+    let verify = verify_enabled();
     let a64_target = match options.target {
         crate::codegen::Target::Cdylib => crate::x64::module::X64Target::Cdylib,
         crate::codegen::Target::GooseBin => crate::x64::module::X64Target::StandaloneExec,
@@ -1577,6 +1589,9 @@ fn build_aarch64(
     if let Some(pu) = pgo_use {
         field(&mut key, "pgo use digest", &pu.digest);
     }
+    if verify && !cfg!(debug_assertions) {
+        field(&mut key, "verify", b"1");
+    }
     let key_hex = key.hex();
 
     let (publish_lock, entry) = lock_cache_entry(&cache.join(&key_hex), deadline)?;
@@ -1598,6 +1613,7 @@ fn build_aarch64(
     let compile_opts = crate::aarch64::A64CompileOptions {
         target: a64_target,
         optimize: true,
+        verify,
         jobs: options.jobs.unwrap_or(0) as usize,
         deadline: Some(deadline),
         guard_pages,
@@ -1620,18 +1636,28 @@ fn build_aarch64(
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let sha_hex = crate::sha256::artifact_sidecar_digest(&elf_bytes);
     let mut staged_created = false;
     let mut program_published = false;
-    let publish_res = opts
-        .open(&staged)
-        .map_err(|e| format!("{}: {e}", staged.display()))
-        .and_then(|mut f| {
-            staged_created = true;
-            f.write_all(&elf_bytes)
-                .map_err(|e| format!("{}: {e}", staged.display()))
-        })
-        .and_then(|()| mark_file_immutable(&staged, 0o555))
+    // Overlap staging file write + chmod with sidecar digest computation over `elf_bytes`.
+    let (write_res, sha_hex) = std::thread::scope(|s| {
+        let h_sha = std::thread::Builder::new()
+            .spawn_scoped(s, || crate::sha256::artifact_sidecar_digest(&elf_bytes))
+            .ok();
+        let wr = opts
+            .open(&staged)
+            .map_err(|e| format!("{}: {e}", staged.display()))
+            .and_then(|mut f| {
+                staged_created = true;
+                f.write_all(&elf_bytes)
+                    .map_err(|e| format!("{}: {e}", staged.display()))
+            })
+            .and_then(|()| mark_file_immutable(&staged, 0o555));
+        let sha = h_sha
+            .and_then(|h| h.join().ok())
+            .unwrap_or_else(|| crate::sha256::artifact_sidecar_digest(&elf_bytes));
+        (wr, sha)
+    });
+    let publish_res = write_res
         .and_then(|()| {
             fs::rename(&staged, &program).map_err(|e| format!("{}: {e}", program.display()))?;
             staged_created = false;
@@ -1677,17 +1703,39 @@ fn build_x64(
     check_deadline(deadline, options.time_limit)?;
     let cache = ensure_private_dir(cache)?;
     let gen_sha = generator_fingerprint::GENERATOR_BUILD_SHA256;
-    let wasm_sha = crate::x64::inc_cache::parallel_payload_digest(&wasm)
-        .unwrap_or_else(|| crate::sha256::digest(&wasm));
+    let (wasm_sha, precomputed_scan) = if pgo_gen.is_none() && pgo_use.is_none() {
+        match crate::x64::inc_cache::scan_wasm_for_x64_build(
+            &wasm,
+            options.jobs.unwrap_or(0) as usize,
+        ) {
+            Some((digest, scan)) => {
+                let mut h = Sha256::new();
+                h.update(&[1]);
+                h.update(&digest);
+                (h.finish(), Some(scan))
+            }
+            None => {
+                let raw = crate::x64::inc_cache::parallel_payload_digest(&wasm)
+                    .unwrap_or_else(|| crate::sha256::digest(&wasm));
+                let mut h = Sha256::new();
+                h.update(&[0]);
+                h.update(&raw);
+                (h.finish(), None)
+            }
+        }
+    } else {
+        let raw = crate::x64::inc_cache::parallel_payload_digest(&wasm)
+            .unwrap_or_else(|| crate::sha256::digest(&wasm));
+        let mut h = Sha256::new();
+        h.update(&[0]);
+        h.update(&raw);
+        (h.finish(), None)
+    };
     let d_hash = t_b1.elapsed();
     let t_b2 = std::time::Instant::now();
     check_deadline(deadline, options.time_limit)?;
 
-    let verify = cfg!(debug_assertions)
-        || std::env::var_os("WTIME_AOT_VERIFY").is_some_and(|v| {
-            v.to_str()
-                .is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-        });
+    let verify = verify_enabled();
 
     let x64_target = match options.target {
         crate::codegen::Target::Cdylib => crate::x64::module::X64Target::Cdylib,
@@ -1706,7 +1754,7 @@ fn build_x64(
     // In release builds, bind explicit `WTIME_AOT_VERIFY=1` into the cache key so an earlier
     // unverified cache hit can never bypass IR/regalloc verification when verification is requested.
     let mut key = Sha256::new();
-    field(&mut key, "wtime-aot build x64 5", &[]);
+    field(&mut key, "wtime-aot build x64 6", &[]);
     field(&mut key, "guard pages", &[u8::from(guard_pages)]);
     field(
         &mut key,
@@ -1783,6 +1831,7 @@ fn build_x64(
     let (so_bytes, pending_inc_save) = crate::x64::compile_wasm_to_x64_so_with_pending_save(
         &wasm,
         &compile_opts,
+        precomputed_scan,
     )
     .map_err(|e| match e {
         crate::x64::X64CompileError::AdmissionRejected(s) => BuildError::AdmissionRejected(s),
@@ -2649,7 +2698,16 @@ fn runtime_sources(rt: &Path) -> Result<Vec<(String, Vec<u8>)>, String> {
             files.push((name, bytes));
         }
     }
-    files.sort();
+    let mut order: Vec<u32> = {
+        let mut keyed: Vec<(&str, u32)> = files
+            .iter()
+            .enumerate()
+            .map(|(i, (name, _))| (name.as_str(), i as u32))
+            .collect();
+        crate::x64::sort::sort_str_u32(&mut keyed);
+        keyed.into_iter().map(|(_, i)| i).collect()
+    };
+    crate::x64::sort::permute_in_place(&mut files, &mut order);
     Ok(files)
 }
 

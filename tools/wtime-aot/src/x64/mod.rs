@@ -18,6 +18,7 @@ pub mod opt;
 pub mod regalloc;
 pub mod runtime;
 pub mod simd_lower;
+pub(crate) mod sort;
 pub mod standalone_rt;
 pub mod store_rt;
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]

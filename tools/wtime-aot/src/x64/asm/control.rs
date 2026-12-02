@@ -274,16 +274,22 @@ impl Asm {
         // alignment of a hot loop header it jumps over.
         let align_pad_margin: Vec<i64> = if has_align16 && n_fix > 0 {
             let code_len = self.code.len() as u32;
-            let mut sites: Vec<(u32, u8)> = self
+            let mut sites: Vec<(u32, u32)> = self
                 .labels
                 .iter()
                 .zip(&self.align_labels)
-                .filter_map(|(&off, &want)| (want != 0).then_some(off).flatten().map(|o| (o, want)))
+                .filter_map(|(&off, &want)| {
+                    (want != 0)
+                        .then_some(off)
+                        .flatten()
+                        .map(|o| (o, u32::from(want)))
+                })
                 .filter(|&(off, _)| off > 0 && off < code_len)
                 .collect();
-            sites.sort_unstable_by_key(|&(off, _)| off);
+            super::super::sort::sort_u32_pairs(&mut sites);
             let mut dedup: Vec<(u32, u8)> = Vec::with_capacity(sites.len());
             for (off, req) in sites {
+                let req = req as u8;
                 if let Some(last) = dedup.last_mut()
                     && last.0 == off
                 {
@@ -536,17 +542,23 @@ impl Asm {
         // exceed `MAX_FN_CODE_BYTES`).
         if has_align16 && !self.code.is_empty() {
             let code_len = self.code.len() as u32;
-            let mut align_offs: Vec<(u32, u8)> = self
+            let mut align_offs: Vec<(u32, u32)> = self
                 .labels
                 .iter()
                 .zip(&self.align_labels)
-                .filter_map(|(&off, &want)| (want != 0).then_some(off).flatten().map(|o| (o, want)))
+                .filter_map(|(&off, &want)| {
+                    (want != 0)
+                        .then_some(off)
+                        .flatten()
+                        .map(|o| (o, u32::from(want)))
+                })
                 .filter(|&(off, _)| off > 0 && off < code_len)
                 .collect();
-            align_offs.sort_unstable_by_key(|&(off, _)| off);
+            super::super::sort::sort_u32_pairs(&mut align_offs);
             // Deduplicate identical offsets, keeping the stricter alignment requirement.
             let mut deduped: Vec<(u32, u8)> = Vec::with_capacity(align_offs.len());
             for (off, req) in align_offs {
+                let req = req as u8;
                 if let Some(last) = deduped.last_mut()
                     && last.0 == off
                 {
@@ -711,6 +723,7 @@ impl Asm {
         local_rodata: Vec<u8>,
         labels: Vec<Option<u32>>,
         jt_patches: Vec<JumpTablePatch>,
+        safepoints: Vec<SafepointRecord>,
     ) -> Self {
         Self {
             pre_relax_code_len: pre_relax_code_len.max(code.len() as u32),
@@ -718,7 +731,7 @@ impl Asm {
             relocs,
             local_rodata,
             jt_patches,
-            safepoints: Vec::new(),
+            safepoints,
             layout_profiled: false,
             block_labels: Vec::new(),
             fragment_split: None,

@@ -1156,7 +1156,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         // The slow-only variant returns the refreshed cursor. The bump variant
         // commits the allocation and returns the old cursor in R10 and Xmm14.
         let mut bump_helpers: Vec<_> = l.bump_helpers.drain().collect();
-        bump_helpers.sort_unstable_by_key(|(_, label)| label.0);
+        super::super::sort::sort_by_u32_key(&mut bump_helpers, |(_, label)| label.0);
         for ((key, helper_lbl), bump) in shared_helper_list
             .into_iter()
             .map(|h| (h, false))
@@ -1341,7 +1341,10 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     if let Some((plan, first_helper)) = outline {
         l.asm.finish_outlining(plan, first_helper)?;
     }
-    if layout.is_store && layout.store_context_restore == crate::x64::StoreContextRestore::Shared {
+    if optimize_for_size
+        || (layout.is_store
+            && layout.store_context_restore == crate::x64::StoreContextRestore::Shared)
+    {
         l.asm.share_trap_branches(&[
             l.trap_oob,
             l.trap_table_oob,

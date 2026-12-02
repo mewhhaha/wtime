@@ -663,7 +663,12 @@ fn color_spills(
     locs: &mut [Loc],
     budget: Option<&CompileBudget>,
 ) -> Result<i32, String> {
-    spills.sort_unstable_by_key(|iv| (iv.start, iv.end, iv.val));
+    super::sort::sort_by_u64_u64_key(spills, |iv| {
+        (
+            (u64::from(iv.start) << 32) | u64::from(iv.end),
+            u64::from(iv.val),
+        )
+    });
     let mut heaps = [BinaryHeap::new(), BinaryHeap::new()];
     let mut colors: Vec<SpillColor> = Vec::new();
     let mut bytes = 0;
@@ -806,10 +811,14 @@ fn pack_spill_slots(
             slot.weight += u64::from(val_weight[vi]);
         }
     }
-    let mut order: Vec<_> = (0..slots.len()).filter(|&i| slots[i].width != 0).collect();
+    let mut order_keys: Vec<(u64, u64, u32)> = (0..slots.len())
+        .filter(|&i| slots[i].width != 0)
+        .map(|i| (u64::MAX - slots[i].weight, slots[i].first as u64, i as u32))
+        .collect();
     // The first occupant in scan order identifies the original color index,
     // even after handing the join coalescer width-aligned physical offsets.
-    order.sort_unstable_by_key(|&i| (Reverse(slots[i].weight), slots[i].first));
+    super::sort::sort_u64_u64_u32(&mut order_keys);
+    let mut order: Vec<usize> = order_keys.into_iter().map(|(_, _, i)| i as usize).collect();
     if let Some(budget) = budget {
         budget.check_deadline()?;
     }
@@ -1059,7 +1068,7 @@ pub fn allocate_with_config_and_scratch(
                 for &sid in &scratch.succ_data[ss..se] {
                     let sri = scratch.rpo_pos[sid as usize];
                     if sri != u32::MAX && sri <= ri as u32 {
-                        scratch.backedges.push((ri as u32, sri));
+                        scratch.backedges.push((sri, ri as u32));
                     }
                 }
             }
@@ -1101,10 +1110,8 @@ pub fn allocate_with_config_and_scratch(
                     }
                 }
                 reset_fill(&mut scratch.loop_seen, n_ord, u32::MAX);
-                scratch
-                    .backedges
-                    .sort_unstable_by_key(|&(latch, header)| (header, latch));
-                for &(latch, header) in scratch.backedges.iter().take(512) {
+                super::sort::sort_u32_pairs(&mut scratch.backedges);
+                for &(header, latch) in scratch.backedges.iter().take(512) {
                     let stamp = header;
                     if scratch.loop_seen[header as usize] != stamp {
                         scratch.loop_seen[header as usize] = stamp;
@@ -2039,8 +2046,8 @@ pub fn allocate_with_config_and_scratch(
                         s_use[oi].push(c);
                     }
                 });
-                s_use[oi].sort_unstable();
-                s_def[oi].sort_unstable();
+                super::sort::sort_u32(&mut s_use[oi]);
+                super::sort::sort_u32(&mut s_def[oi]);
             }
 
             // Build predecessor adjacency in `block_order` space.
@@ -3336,7 +3343,12 @@ pub fn allocate_with_config_and_scratch(
             .windows(2)
             .all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end))
     {
-        gp_intervals.sort_unstable_by_key(|iv| (iv.start, iv.end, iv.val));
+        super::sort::sort_by_u64_u64_key(gp_intervals, |iv| {
+            (
+                (u64::from(iv.start) << 32) | u64::from(iv.end),
+                u64::from(iv.val),
+            )
+        });
     }
     if let Some(bg) = budget {
         bg.check_deadline()?;
@@ -3346,7 +3358,12 @@ pub fn allocate_with_config_and_scratch(
             .windows(2)
             .all(|w| (w[0].start, w[0].end) <= (w[1].start, w[1].end))
     {
-        fp_intervals.sort_unstable_by_key(|iv| (iv.start, iv.end, iv.val));
+        super::sort::sort_by_u64_u64_key(fp_intervals, |iv| {
+            (
+                (u64::from(iv.start) << 32) | u64::from(iv.end),
+                u64::from(iv.val),
+            )
+        });
     }
 
     // 5a. Linear scan for GP intervals with exact live-range holes, dynamic R12/R13, remat,
@@ -4084,13 +4101,13 @@ pub fn allocate_with_config_and_scratch(
                     }
                 }
             }
-            gc_slots.sort_unstable();
+            super::sort::sort_i32(&mut gc_slots);
             gc_slots.dedup();
-            ext_slots.sort_unstable();
+            super::sort::sort_i32(&mut ext_slots);
             ext_slots.dedup();
-            gc_regs.sort_unstable_by_key(|g| g.id());
+            super::sort::sort_gp(&mut gc_regs);
             gc_regs.dedup();
-            ext_regs.sort_unstable_by_key(|g| g.id());
+            super::sort::sort_gp(&mut ext_regs);
             ext_regs.dedup();
             out.push(SafepointPlan {
                 block_id,
@@ -4246,7 +4263,9 @@ pub fn allocate_with_config_and_scratch(
                 }
             }
         }
-        safepoints.sort_unstable_by_key(|sp| (sp.block_id, sp.inst_idx));
+        super::sort::sort_by_u64_u64_key(&mut safepoints, |sp| {
+            ((u64::from(sp.block_id) << 32) | u64::from(sp.inst_idx), 0)
+        });
     }
     if saved_live_in.capacity() <= SCRATCH_RECYCLE_CAP {
         scratch.live_in = saved_live_in;

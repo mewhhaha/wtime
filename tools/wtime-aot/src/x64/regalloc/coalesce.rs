@@ -1,6 +1,5 @@
 //! Color block arguments and parameters together after linear scan. These assignments are
 //! finalized before frame offsets, parallel moves, and precise GC maps are constructed.
-use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
 use super::{Gp, Interval, Loc, Ty};
@@ -148,7 +147,7 @@ fn recolor_registers(
                 .iter()
                 .find(|(l, _)| *l == Loc::Gp(current))
                 .map_or(0, |(_, w)| *w);
-            votes.sort_unstable_by_key(|&(_, w)| Reverse(w));
+            super::super::sort::sort_by_u64_u64_key(&mut votes, |&(_, w)| (u64::MAX - w, 0));
             for (other, w) in votes {
                 if w <= current_votes {
                     break;
@@ -221,9 +220,12 @@ fn pack_spills(
         }
         *weights.entry((a.min(p), a.max(p))).or_insert(0u64) += u64::from(weight);
     }
-    let mut pairs: Vec<_> = weights.into_iter().collect();
-    pairs.sort_unstable_by_key(|&((a, b), weight)| (Reverse(weight), a, b));
-    for ((a, b), _) in pairs {
+    let mut pairs: Vec<(u64, u64, u32)> = weights
+        .into_iter()
+        .map(|((a, b), weight)| (u64::MAX - weight, u64::from(a), b))
+        .collect();
+    super::super::sort::sort_u64_u64_u32(&mut pairs);
+    for (_, a, b) in pairs {
         let mut a = representative(&mut parent, a as usize);
         let mut b = representative(&mut parent, b as usize);
         if a == b {
@@ -249,7 +251,7 @@ fn pack_spills(
             parent[b] = a;
         }
     }
-    let mut order: Vec<_> = groups
+    let mut order: Vec<(u64, u64, u32)> = groups
         .iter()
         .enumerate()
         .filter(|(_, group)| !group.is_empty())
@@ -259,12 +261,13 @@ fn pack_spills(
                 .map(|iv| u64::from(uses[iv.val as usize]) + 1)
                 .sum::<u64>();
             let start = group.iter().map(|iv| iv.start).min().unwrap();
-            (start, Reverse(weight), index)
+            (u64::from(start), u64::MAX - weight, index as u32)
         })
         .collect();
-    order.sort_unstable();
+    super::super::sort::sort_u64_u64_u32(&mut order);
     let mut colors: Vec<Occupied> = Vec::new();
     for (_, _, index) in order {
+        let index = index as usize;
         let mut slot = 0;
         loop {
             work.take(1)?;
@@ -310,6 +313,7 @@ pub(super) fn apply(
     frame: &mut i32,
 ) {
     if !edges.active
+        || edges.edges.is_empty()
         || gps
             .len()
             .saturating_add(fps.len())
@@ -322,8 +326,10 @@ pub(super) fn apply(
     // assignment, including when the bounded optional search runs out of work.
     let mut tentative = locs.clone();
     let mut work = Work(MAX_WORK);
-    if recolor_registers(gps, pool, &edges.edges, abi, &mut tentative, &mut work).is_some()
-        && let Some(bytes) = pack_spills(
+    if recolor_registers(gps, pool, &edges.edges, abi, &mut tentative, &mut work).is_some() {
+        if *frame == 0 {
+            *locs = tentative;
+        } else if let Some(bytes) = pack_spills(
             gps,
             fps,
             pool,
@@ -332,12 +338,12 @@ pub(super) fn apply(
             uses,
             *frame,
             &mut work,
-        )
-        && bytes <= *frame
-        && i64::from(bytes) <= spill_limit
-    {
-        *locs = tentative;
-        *frame = bytes;
+        ) && bytes <= *frame
+            && i64::from(bytes) <= spill_limit
+        {
+            *locs = tentative;
+            *frame = bytes;
+        }
     }
 }
 
