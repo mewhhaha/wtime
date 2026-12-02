@@ -3162,13 +3162,13 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
         2,
         &[1, 3, b'e', b'n', b'v', 2, b'c', b'b', 0x00, 0],
     );
-    // Function section (3): 5 defined functions of type 0
-    push_sec(&mut wasm, 3, &[5, 0, 0, 0, 0, 0]);
+    // Function section (3): 7 defined functions of type 0
+    push_sec(&mut wasm, 3, &[7, 0, 0, 0, 0, 0, 0, 0]);
     // Memory section (5): mem 0 = (min=1, max=2), mem 1 = (min=0, max=1)
     push_sec(&mut wasm, 5, &[2, 0x01, 1, 2, 0x01, 0, 1]);
-    // Export section (7): memory(0), squid:host_ro(1), and 5 funcs (1..=5)
+    // Export section (7): memory(0), squid:host_ro(1), and functions 1..=7
     {
-        let mut s = vec![7];
+        let mut s = vec![9];
         let push_exp = |buf: &mut Vec<u8>, name: &str, kind: u8, idx: u32| {
             buf.push(name.len() as u8);
             buf.extend_from_slice(name.as_bytes());
@@ -3182,6 +3182,8 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
         push_exp(&mut s, "copy_to_m0", 0, 3);
         push_exp(&mut s, "call_cb", 0, 4);
         push_exp(&mut s, "scan_span", 0, 5);
+        push_exp(&mut s, "read_offset", 0, 6);
+        push_exp(&mut s, "read_wide_offset", 0, 7);
         push_sec(&mut wasm, 7, &s);
     }
     // Code section (10):
@@ -3210,8 +3212,14 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
             0x20, 1, 0x41, 16, 0x6a, 0x21, 1, // cursor += 16
             0x0c, 0, 0x0b, 0x0b, 0x20, 2, 0x0b, // continue or return the sum
         ];
-        let mut s = vec![5];
-        for b in [b1, b2, b3, b4, b5] {
+        // f6: i32.load16_u mem=1 offset=3
+        let b6 = vec![0, 0x20, 0, 0x2f, 0x40, 1, 3, 0x0b];
+        // f7: i32.load8_u mem=1 offset=UINT32_MAX
+        let b7 = vec![
+            0, 0x20, 0, 0x2d, 0x40, 1, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x0b,
+        ];
+        let mut s = vec![7];
+        for b in [b1, b2, b3, b4, b5, b6, b7] {
             s.push(b.len() as u8);
             s.extend_from_slice(&b);
         }
@@ -3268,6 +3276,17 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
     let x64_so = root.0.join("host_ro_x64.so");
     let x64_elf = compile_wasm_to_x64_so(&wasm, &X64CompileOptions::default()).unwrap();
     fs::write(&x64_so, &x64_elf).unwrap();
+
+    let hardened_so = root.0.join("host_ro_hardened.so");
+    let hardened_elf = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            spectre_mitigations: true,
+            ..X64CompileOptions::default()
+        },
+    )
+    .unwrap();
+    fs::write(&hardened_so, hardened_elf).unwrap();
 
     let c_so = root.0.join("host_ro_c.so");
     crate::cgen::build_c_blot_cdylib(
@@ -3384,6 +3403,13 @@ static int run_one(const char *so_path, const char *label) {
     tr = 0;
     if (f_call(h, (const uint8_t *)"read_simd_lane15", 16, 4, &res, &tr) != 1 || tr != 2) return 16;
 
+    // Offset plus access width may end exactly at the byte length.
+    if (f_call(h, (const uint8_t *)"read_offset", 11, 14, &res, &tr) != 0 || res != 0x1c1b) return 37;
+    if (f_call(h, (const uint8_t *)"read_offset", 11, 15, &res, &tr) != 1 || tr != 2) return 38;
+    // The address and unsigned immediate must be added without 32-bit wrap.
+    if (f_call(h, (const uint8_t *)"read_wide_offset", 16, 1, &res, &tr) != 1 || tr != 2) return 39;
+    if (f_call(h, (const uint8_t *)"read_u8", 7, UINT32_MAX, &res, &tr) != 1 || tr != 2) return 40;
+
     // Cross-memory memory.copy dst=0 src=1:
     if (f_call(h, (const uint8_t *)"copy_to_m0", 10, 19, &res, &tr) != 0 || res != 10) return 17;
     uint8_t *m0 = NULL; size_t m0_len = 0;
@@ -3422,11 +3448,13 @@ static int run_one(const char *so_path, const char *label) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) return 99;
+    if (argc != 4) return 99;
     int rc = run_one(argv[1], "x64");
     if (rc != 0) return rc;
-    rc = run_one(argv[2], "c");
+    rc = run_one(argv[2], "x64 hardened");
     if (rc != 0) return 100 + rc;
+    rc = run_one(argv[3], "c");
+    if (rc != 0) return 200 + rc;
     return 0;
 }
 "#;
@@ -3434,7 +3462,7 @@ int main(int argc, char **argv) {
         return;
     };
     let out = Command::new(&driver)
-        .args([x64_so.to_str().unwrap(), c_so.to_str().unwrap()])
+        .args([&x64_so, &hardened_so, &c_so])
         .output()
         .unwrap();
     assert!(

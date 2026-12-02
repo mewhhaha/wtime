@@ -2307,6 +2307,15 @@ fn compile_wasm_to_x64_so_inner(
         allow_xmm16_31: opts.isa.has_avx512,
         is_store: layout.is_store,
         n_imports,
+        host_ro_mem_mask: if opts.opt && !layout.is_store {
+            layout
+                .extra_mem_host_ro
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (idx, &is_ro)| mask | (u64::from(is_ro) << idx))
+        } else {
+            0
+        },
     };
 
     type IncCtx = (

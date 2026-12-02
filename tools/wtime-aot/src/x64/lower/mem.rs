@@ -8,7 +8,7 @@ use crate::x64::ir::{
     AtomicRmwOp, AtomicWidth, ByteMaskCombine, CmpBranchKind, FloatBinOp, IntBinOp, LoadKind, Op,
     StoreKind, Term, Ty, Val,
 };
-use crate::x64::regalloc::{Loc, RematConst};
+use crate::x64::regalloc::{HOST_RO_BASE, HOST_RO_LEN, Loc, RematConst};
 use crate::x64::{
     HELPER_ATOMIC_NOTIFY, HELPER_ATOMIC_WAIT, HELPER_EXTRA_MEM_COPY, HELPER_EXTRA_MEM_FILL,
     HELPER_EXTRA_MEM_GROW, HELPER_MEM_COPY, HELPER_MEM_FILL, HELPER_MEM_GROW, HELPER_MEM_INIT,
@@ -146,27 +146,21 @@ impl<'a> Lower<'a> {
         (addr, offset)
     }
 
-    /// Checks bounds for an extra-memory (`mem >= 1`) access and computes the effective host pointer
-    /// into `SCRATCH_GP1`, using branchless SLH clamping when `spectre_mitigations` is enabled and
-    /// `mem_min_bytes >= access_bytes`.
-    pub(super) fn emit_extra_mem_ptr(
+    /// Checks an extra-memory access and returns an x64 memory operand for it.
+    pub(super) fn emit_extra_mem_addr(
         &mut self,
         mem: u32,
         addr: Val,
         offset: u64,
         access_bytes: u64,
-    ) {
+    ) -> Mem {
         let is64 = self.layout.mem_is64(mem);
         let ar = self.gp_read(addr, SCRATCH_GP2);
-        if is64 {
-            if ar != SCRATCH_GP2 {
-                self.asm.mov_rr(true, SCRATCH_GP2, ar);
-            }
-        } else {
-            self.asm.mov_rr(false, SCRATCH_GP2, ar);
-        }
         let oob = self.trap_oob_lbl();
         if self.layout.is_store {
+            if !is64 || ar != SCRATCH_GP2 {
+                self.asm.mov_rr(is64, SCRATCH_GP2, ar);
+            }
             if offset != 0 {
                 if let Ok(imm) = i32::try_from(offset) {
                     self.asm.add_ri(true, SCRATCH_GP2, imm);
@@ -203,14 +197,13 @@ impl<'a> Lower<'a> {
             }
             self.asm
                 .mov_rm(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP1, 0));
-            self.asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
-            return;
+            return Mem::indexed(SCRATCH_GP1, SCRATCH_GP2, 1, 0);
         }
         let desc_off = self.layout.mem_desc_off(mem);
-        if self.layout.spectre_mitigations
-            && access_bytes >= 1
-            && self.layout.mem_min_bytes_idx(mem) >= access_bytes
-        {
+        if self.layout.spectre_mitigations && self.layout.mem_min_bytes_idx(mem) >= access_bytes {
+            if !is64 || ar != SCRATCH_GP2 {
+                self.asm.mov_rr(is64, SCRATCH_GP2, ar);
+            }
             if offset != 0 {
                 if let Ok(imm) = i32::try_from(offset) {
                     self.asm.add_ri(true, SCRATCH_GP2, imm);
@@ -238,35 +231,77 @@ impl<'a> Lower<'a> {
             self.asm.and_rr(true, SCRATCH_GP2, SCRATCH_GP1);
             self.asm
                 .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, desc_off));
-            self.asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
-            return;
+            return Mem::indexed(SCRATCH_GP1, SCRATCH_GP2, 1, 0);
         }
-        let end_off = offset.saturating_add(access_bytes);
-        self.asm.mov_rr(true, SCRATCH_GP1, SCRATCH_GP2);
-        if let Ok(imm) = i32::try_from(end_off) {
-            self.asm.add_ri(true, SCRATCH_GP1, imm);
+
+        // Compare the last byte against the actual byte length. Memory32 addresses
+        // must be zero-extended, since this check also covers bindings of 4 GiB.
+        let index = if is64 || ar == SCRATCH_GP2 || self.is_upper32_zero(addr) {
+            ar
         } else {
-            self.asm.mov_ri64(SCRATCH_GP1, end_off);
-            self.asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
-        }
-        if is64 || end_off > u32::MAX as u64 {
-            self.asm.jcc(Cond::B, oob);
-        }
-        self.asm
-            .cmp_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, desc_off + 8));
-        self.asm.jcc(Cond::A, oob);
-        self.emit_speculation_barrier();
-        self.asm
-            .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, desc_off));
-        self.asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
-        if offset != 0 {
-            if let Ok(imm) = i32::try_from(offset) {
-                self.asm.add_ri(true, SCRATCH_GP1, imm);
+            self.asm.mov_rr(false, SCRATCH_GP2, ar);
+            SCRATCH_GP2
+        };
+        let Some(last_off) = offset.checked_add(access_bytes - 1) else {
+            self.asm.jmp(oob);
+            return Mem::base(SCRATCH_GP1);
+        };
+        let disp = i32::try_from(offset);
+        // Keep a wide offset in the index register after checking it, then use
+        // a small negative displacement to address the first byte of the access.
+        let last = if last_off == 0 {
+            index
+        } else {
+            let last = if disp.is_ok() {
+                SCRATCH_GP1
             } else {
-                self.asm.mov_ri64(SCRATCH_GP2, offset);
-                self.asm.add_rr(true, SCRATCH_GP1, SCRATCH_GP2);
+                SCRATCH_GP2
+            };
+            let may_wrap = is64 || last_off > u64::MAX - u64::from(u32::MAX);
+            if let Ok(imm) = i32::try_from(last_off) {
+                if may_wrap {
+                    self.asm.mov_rr(true, last, index);
+                    self.asm.add_ri(true, last, imm);
+                } else {
+                    self.asm.lea(true, last, Mem::base_disp(index, imm));
+                }
+            } else {
+                self.asm.mov_ri64(SCRATCH_GP1, last_off);
+                self.asm.add_rr(true, SCRATCH_GP1, index);
+                if last != SCRATCH_GP1 {
+                    self.asm.mov_rr(true, last, SCRATCH_GP1);
+                }
             }
+            if may_wrap {
+                self.asm.jcc(Cond::B, oob);
+            }
+            last
+        };
+        let cached = self.alloc.cached_host_ro == Some(mem);
+        if cached {
+            self.asm.cmp_rr(true, last, HOST_RO_LEN);
+        } else {
+            self.asm
+                .cmp_rm(true, last, Mem::base_disp(Gp::R15, desc_off + 8));
         }
+        self.asm.jcc(Cond::Ae, oob);
+        self.emit_speculation_barrier();
+        let base = if cached {
+            HOST_RO_BASE
+        } else {
+            self.asm
+                .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, desc_off));
+            SCRATCH_GP1
+        };
+        match disp {
+            Ok(disp) => Mem::indexed(base, index, 1, disp),
+            Err(_) => Mem::indexed(base, last, 1, 1 - access_bytes as i32),
+        }
+    }
+
+    fn emit_extra_mem_ptr(&mut self, mem: u32, addr: Val, offset: u64, access_bytes: u64) {
+        let address = self.emit_extra_mem_addr(mem, addr, offset, access_bytes);
+        self.asm.lea(true, SCRATCH_GP1, address);
     }
 
     fn emit_bounds_check(&mut self, addr: Gp, end_off: u64) {
@@ -1162,8 +1197,8 @@ impl<'a> Lower<'a> {
                 offset,
             } => {
                 let r = res.unwrap();
-                self.emit_extra_mem_ptr(mem, addr, offset, kind.bytes());
-                self.emit_load_from_mem(r, kind, Mem::base(SCRATCH_GP1));
+                let address = self.emit_extra_mem_addr(mem, addr, offset, kind.bytes());
+                self.emit_load_from_mem(r, kind, address);
             }
             Op::StoreMem {
                 mem,
@@ -1189,8 +1224,7 @@ impl<'a> Lower<'a> {
                 lane,
             } => {
                 let r = res.unwrap();
-                self.emit_extra_mem_ptr(mem, addr, offset, u64::from(width));
-                let m = Mem::base(SCRATCH_GP1);
+                let m = self.emit_extra_mem_addr(mem, addr, offset, u64::from(width));
                 let vr = self.fp_read_low16(vec, SCRATCH_FP1);
                 let d = self.fp_write_low16(r);
                 self.asm.movaps_rr(d, vr);
@@ -1237,6 +1271,8 @@ impl<'a> Lower<'a> {
                         Mem::base_disp(SCRATCH_GP1, (mem as i32) * 8),
                     );
                     self.asm.mov_rm(true, d, Mem::base_disp(SCRATCH_GP1, 8));
+                } else if self.alloc.cached_host_ro == Some(mem) {
+                    self.asm.mov_rr(true, d, HOST_RO_LEN);
                 } else {
                     let desc_off = self.layout.mem_desc_off(mem);
                     self.asm

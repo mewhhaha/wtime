@@ -2,7 +2,7 @@
 
 use super::{HashMap, HashSet, Res, fx_map, fx_set};
 use crate::x64::ir::{
-    Block, BlockId, BrTableData, ByteMaskCombine, CmpBranchKind, Inst, IntBinOp, IrFunc, Op,
+    Block, BlockId, BrTableData, ByteMaskCombine, CmpBranchKind, CmpOp, Inst, IntBinOp, IrFunc, Op,
     StoreKind, Term, Val, ValRange,
 };
 use crate::x64::module::{
@@ -2753,4 +2753,129 @@ pub(super) fn thread_empty_branch_trampolines(ir: &mut IrFunc) -> bool {
         }
     }
     changed
+}
+
+/// For a short-circuit chain, forward a known result through empty join blocks
+/// to the branch that consumes it. Loads and other instructions stay on their
+/// original paths. A skipped block's parameters must have no uses outside it.
+pub(super) fn thread_short_circuit_joins(ir: &mut IrFunc) -> Res<bool> {
+    let mut uses = vec![0u32; ir.val_tys.len()];
+    let mut consts = vec![None; ir.val_tys.len()];
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let (Some(res), Op::ConstI32(value)) = (inst.res, inst.op) {
+                consts[res.0 as usize] = Some(value);
+            }
+            inst.op
+                .for_each_use(&ir.val_pool, |v| uses[v.0 as usize] += 1);
+        }
+        bb.term
+            .for_each_use(&ir.val_pool, &ir.br_tables, |v| uses[v.0 as usize] += 1);
+    }
+    let can_skip: Vec<_> = ir
+        .blocks
+        .iter()
+        .map(|bb| {
+            if !bb.insts.is_empty() || bb.is_loop_header {
+                return false;
+            }
+            bb.term
+                .for_each_use(&ir.val_pool, &ir.br_tables, |v| uses[v.0 as usize] -= 1);
+            let local = bb.params.iter().all(|v| uses[v.0 as usize] == 0);
+            bb.term
+                .for_each_use(&ir.val_pool, &ir.br_tables, |v| uses[v.0 as usize] += 1);
+            local
+        })
+        .collect();
+    let terms: Vec<_> = ir.blocks.iter().map(|bb| bb.term).collect();
+    let mut changed = false;
+    let mut incoming = Vec::new();
+    let mut outgoing = Vec::new();
+    for (bi, &original_term) in terms.iter().enumerate() {
+        let mut thread = |target: &mut BlockId, args: &mut ValRange| -> Res<()> {
+            let start = *target;
+            let mut cursor = start;
+            incoming.clear();
+            incoming.extend_from_slice(ir.pool_slice(*args));
+            for _ in 0..16 {
+                let idx = cursor.0 as usize;
+                if idx == 0 || idx == bi || !can_skip[idx] {
+                    break;
+                }
+                let bb = &ir.blocks[idx];
+                let resolve = |v| {
+                    bb.params
+                        .iter()
+                        .position(|&p| p == v)
+                        .map_or(v, |i| incoming[i])
+                };
+                let branch = |v, invert, then_bb, then_args, else_bb, else_args| {
+                    let value = consts[resolve(v).0 as usize]?;
+                    Some(if (value != 0) ^ invert {
+                        (then_bb, then_args)
+                    } else {
+                        (else_bb, else_args)
+                    })
+                };
+                let edge = match terms[idx] {
+                    Term::Jump { target, args } => Some((target, args)),
+                    Term::BranchIf {
+                        cond,
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                    } => branch(cond, false, then_bb, then_args, else_bb, else_args),
+                    Term::CmpBranch {
+                        kind: CmpBranchKind::I32Imm(op @ (CmpOp::Eq | CmpOp::Ne), 0),
+                        a,
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => branch(a, op == CmpOp::Eq, then_bb, then_args, else_bb, else_args),
+                    _ => None,
+                };
+                let Some((next, next_args)) = edge else { break };
+                if next == cursor || next == start {
+                    break;
+                }
+                outgoing.clear();
+                outgoing.extend(ir.pool_slice(next_args).iter().copied().map(resolve));
+                std::mem::swap(&mut incoming, &mut outgoing);
+                cursor = next;
+            }
+            if cursor != start {
+                *target = cursor;
+                *args = ir.push_pool(&incoming)?;
+                changed = true;
+            }
+            Ok(())
+        };
+        let mut term = original_term;
+        match &mut term {
+            Term::Jump { target, args } => thread(target, args)?,
+            Term::BranchIf {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            }
+            | Term::CmpBranch {
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+                ..
+            } => {
+                thread(then_bb, then_args)?;
+                thread(else_bb, else_args)?;
+            }
+            _ => {}
+        }
+        ir.blocks[bi].term = term;
+    }
+    Ok(changed)
 }

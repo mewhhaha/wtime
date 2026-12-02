@@ -251,6 +251,20 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     if alloc.frame_size > 0 {
         l.asm.sub_ri(true, Gp::Rsp, alloc.frame_size);
     }
+    // The guest cannot mutate this memory and bind/unbind reject active calls.
+    if let Some(mem) = alloc.cached_host_ro {
+        let off = layout.mem_desc_off(mem);
+        l.asm.mov_rm(
+            true,
+            crate::x64::regalloc::HOST_RO_BASE,
+            Mem::base_disp(Gp::R15, off),
+        );
+        l.asm.mov_rm(
+            true,
+            crate::x64::regalloc::HOST_RO_LEN,
+            Mem::base_disp(Gp::R15, off + 8),
+        );
+    }
     if layout.store_context_restore == crate::x64::StoreContextRestore::Shared
         && let Some(slot) = alloc.store_saved_r15_off
     {

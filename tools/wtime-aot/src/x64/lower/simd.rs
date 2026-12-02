@@ -1711,8 +1711,7 @@ impl<'a> Lower<'a> {
                             };
                         this.mem_addr(eff_ar, eff_off)
                     } else {
-                        this.emit_extra_mem_ptr(mem, addr, off64, access_bytes);
-                        Mem::base(SCRATCH_GP1)
+                        this.emit_extra_mem_addr(mem, addr, off64, access_bytes)
                     }
                 };
                 if self.isa.has_avx2 {

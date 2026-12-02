@@ -2781,6 +2781,20 @@ pub fn verify_alloc_with_config(
             ));
         }
     }
+    let cached_host_ro_regs: &[_] = if alloc.cached_host_ro.is_some() {
+        &[super::regalloc::HOST_RO_BASE, super::regalloc::HOST_RO_LEN]
+    } else {
+        &[]
+    };
+    if cached_host_ro_regs
+        .iter()
+        .any(|g| !used_callee_set.contains(g))
+    {
+        return Err(format!(
+            "verify_alloc fn {}: missing host memory cache register saves",
+            ir.func_index
+        ));
+    }
     let mut used_callee_xmm_set = HashSet::new();
     for &x in &alloc.used_callee_xmm {
         if !XMM_CALLEE_SAVED.contains(&x) || !used_callee_xmm_set.insert(x) {
@@ -3051,7 +3065,7 @@ pub fn verify_alloc_with_config(
                         ir.func_index
                     ));
                 }
-                if !cfg.is_alloc_gp(g) {
+                if !cfg.is_alloc_gp(g) || cached_host_ro_regs.contains(&g) {
                     return Err(format!(
                         "verify_alloc fn {}: value v{vi} in non-allocatable GP {g:?}",
                         ir.func_index

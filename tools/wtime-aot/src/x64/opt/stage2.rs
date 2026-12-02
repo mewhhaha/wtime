@@ -2,7 +2,7 @@
 
 use super::cfg::{
     flatten_subst, if_convert_trivial_diamonds, rewrite_op_uses, rewrite_term_uses,
-    split_short_circuit_branches, thread_empty_branch_trampolines,
+    split_short_circuit_branches, thread_empty_branch_trampolines, thread_short_circuit_joins,
 };
 use super::gvn::{
     OP_FLAG_BYTE_LOAD, OP_FLAG_BYTE_STORE, OP_FLAG_DIV_REM, OP_FLAG_F64_LOAD, OP_FLAG_SELECT,
@@ -502,6 +502,16 @@ pub fn optimize_func_stage2_with_options(
             }
         }
         if late_folded {
+            optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
+        }
+        let has_host_reads = !module.extra_memories.is_empty()
+            && ir.blocks.iter().flat_map(|bb| &bb.insts).any(|ins| {
+                matches!(ins.op, Op::LoadMem { mem, .. } if mem != 0
+                    && module.extra_memories[mem as usize - 1].host_ro)
+            });
+        if has_host_reads && thread_short_circuit_joins(ir)? {
+            rebuild_cfg_and_prune_into(ir, &mut dom, budget, &mut cfg_sc)?;
+            let _ = prune_block_params_with_scratch(ir, &dom, budget, &mut prune_sc)?;
             optimize_ir_with_budget_and_scratch(ir, budget, &mut scratch.opt_ir)?;
         }
         if thread_empty_branch_trampolines(ir) {

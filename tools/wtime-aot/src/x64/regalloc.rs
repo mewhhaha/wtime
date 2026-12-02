@@ -86,6 +86,8 @@ pub struct AllocConfig {
     pub n_imports: usize,
     /// Coalesce block arguments for optimized shared-context Store modules.
     pub coalesce_joins: bool,
+    /// Host-bound read-only memories eligible for per-function descriptor caching.
+    pub host_ro_mem_mask: u64,
 }
 
 impl AllocConfig {
@@ -138,37 +140,6 @@ impl AllocConfig {
         self
     }
 
-    pub fn gp_alloc(self) -> ([Gp; 12], usize) {
-        let mut regs = [
-            Gp::Rax,
-            Gp::Rcx,
-            Gp::Rdx,
-            Gp::Rsi,
-            Gp::Rdi,
-            Gp::R8,
-            Gp::R9,
-            Gp::Rbx,
-            Gp::Rbp,
-            Gp::R12,
-            Gp::R13,
-            Gp::R14,
-        ];
-        let mut n = 9usize;
-        if self.allow_r12 {
-            regs[n] = Gp::R12;
-            n += 1;
-        }
-        if self.allow_r13 {
-            regs[n] = Gp::R13;
-            n += 1;
-        }
-        if self.allow_r14 {
-            regs[n] = Gp::R14;
-            n += 1;
-        }
-        (regs, n)
-    }
-
     pub fn gp_callee_saved(self) -> ([Gp; 5], usize) {
         let mut regs = [Gp::Rbx, Gp::Rbp, Gp::R12, Gp::R13, Gp::R14];
         let mut n = 2usize;
@@ -211,6 +182,9 @@ impl AllocConfig {
         id <= 13 || (self.allow_xmm16_31 && id >= 16)
     }
 }
+
+pub(super) const HOST_RO_BASE: Gp = Gp::Rbx;
+pub(super) const HOST_RO_LEN: Gp = Gp::Rbp;
 
 pub const CALL_GP_ARGS: [Gp; 6] = [Gp::Rdi, Gp::Rsi, Gp::Rdx, Gp::Rcx, Gp::R8, Gp::R9];
 pub const CALL_FP_ARGS: [Xmm; 8] = [
@@ -513,6 +487,8 @@ pub struct AllocResult {
     pub locs: Vec<Loc>,
     /// Block order emitted linearly (reachable blocks in RPO order).
     pub block_order: Vec<u32>,
+    /// Extra memory with its base and byte length held in callee-saved registers.
+    pub(super) cached_host_ro: Option<u32>,
     /// Callee-saved GP registers actually modified (`Rbx`, `Rbp`).
     pub used_callee_gp: Vec<Gp>,
     /// Callee-saved XMM registers actually modified (`Xmm8..Xmm13`), saved in frame at `saved_xmm_base`.
@@ -980,8 +956,6 @@ pub fn allocate_with_config_and_scratch(
     if let Some(b) = budget {
         b.check_deadline()?;
     }
-    let (gp_alloc_buf, gp_alloc_len) = cfg.gp_alloc();
-    let gp_alloc = &gp_alloc_buf[..gp_alloc_len];
     let (gp_callee_buf, gp_callee_len) = cfg.gp_callee_saved();
     let gp_callee = &gp_callee_buf[..gp_callee_len];
     let n_blocks = ir.blocks.len();
@@ -1006,6 +980,11 @@ pub fn allocate_with_config_and_scratch(
             scratch.succ_data.push(0);
         }
         scratch.postorder.push(0);
+        scratch.backedges.clear();
+        reset_fill(&mut scratch.rpo_depth, 1, u8::from(has_self));
+        if has_self {
+            scratch.backedges.push((0, 0));
+        }
         reset_fill(&mut scratch.rpo_pos, 1, 0u32);
         reset_fill(&mut scratch.block_pos_in_order, 1, 0u32);
         vec![0u32]
@@ -2722,6 +2701,44 @@ pub fn allocate_with_config_and_scratch(
     }
     let loop_depth = &scratch.loop_depth;
 
+    // Reserve registers only if there are host reads inside a loop. Cache the
+    // memory with the most loop reads, weighting nested loops more heavily.
+    let cached_host_ro = if cfg.host_ro_mem_mask != 0 && !scratch.backedges.is_empty() {
+        let mut weights = [0u32; 64];
+        for (&bid, &depth) in block_order.iter().zip(loop_depth) {
+            if depth == 0 {
+                continue;
+            }
+            for ins in &ir.blocks[bid as usize].insts {
+                let mem = match ins.op {
+                    Op::LoadMem { mem, .. } | Op::V128LoadLaneMem { mem, .. } => mem,
+                    _ => continue,
+                };
+                if mem != 0 && (cfg.host_ro_mem_mask & (1u64 << (mem - 1))) != 0 {
+                    weights[mem as usize - 1] += 1 << depth;
+                }
+            }
+        }
+        weights
+            .into_iter()
+            .enumerate()
+            .max_by_key(|&(idx, weight)| (weight, Reverse(idx)))
+            .filter(|&(_, weight)| weight != 0)
+            .map(|(idx, _)| idx as u32 + 1)
+    } else {
+        None
+    };
+    let mut gp_alloc_buf = [Gp::Rax; 12];
+    gp_alloc_buf[..GP_CALLER_SAVED.len()].copy_from_slice(&GP_CALLER_SAVED);
+    let mut gp_alloc_len = GP_CALLER_SAVED.len();
+    for &reg in gp_callee {
+        if cached_host_ro.is_none() || !matches!(reg, HOST_RO_BASE | HOST_RO_LEN) {
+            gp_alloc_buf[gp_alloc_len] = reg;
+            gp_alloc_len += 1;
+        }
+    }
+    let gp_alloc = &gp_alloc_buf[..gp_alloc_len];
+
     reset_fill(&mut scratch.val_weight, n_vals, 0u32);
     reset_fill(&mut scratch.max_use_loop_depth, n_vals, 0u8);
     reset_fill(&mut scratch.hint_gp, n_vals, None);
@@ -3834,7 +3851,11 @@ pub fn allocate_with_config_and_scratch(
     //   [rsp + spill_base .. spill_base + next_spill_off]   : SSA spills (16-byte aligned base for V128)
     //   [rsp + saved_xmm_base .. + 16*used_callee_xmm.len()]: saved callee-saved Xmm8..Xmm13 (16-byte aligned)
     //   [rsp + saved_ret_ptr_off]                           : optional saved caller ret_spill_ptr (8 bytes)
-    let mut used_callee_gp_mask = 0u16;
+    let mut used_callee_gp_mask = if cached_host_ro.is_some() {
+        (1 << HOST_RO_BASE.id()) | (1 << HOST_RO_LEN.id())
+    } else {
+        0
+    };
     let mut used_callee_xmm_mask = 0u16;
     if ir.blocks.iter().any(|bb| {
         bb.insts
@@ -4225,6 +4246,7 @@ pub fn allocate_with_config_and_scratch(
     Ok(AllocResult {
         locs,
         block_order,
+        cached_host_ro,
         used_callee_gp,
         used_callee_xmm,
         saved_xmm_base,
