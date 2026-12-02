@@ -64,6 +64,7 @@ mod simd;
 mod wide;
 pub use exceptions::{ExceptionRef, Tag};
 mod arena;
+mod backtrace;
 mod canonical;
 pub use canonical::CanonicalTypeId;
 pub use gc::{CollectionStats, GcRef, RootToken};
@@ -339,7 +340,42 @@ impl Engine {
             .iter()
             .filter(|i| matches!(i.kind, ImportKind::Func(_) | ImportKind::ExactFunc(_)))
             .count();
-        let plans = execution::plan::FunctionPlans::prepare(&validated);
+        #[cfg(any(feature = "compact-executor", feature = "register-executor"))]
+        let plans = {
+            #[cfg(test)]
+            let need_plans = true;
+            #[cfg(not(test))]
+            let need_plans = match self.policy {
+                #[cfg(feature = "compact-executor")]
+                ExecutionPolicy::Compact => true,
+                #[cfg(all(
+                    feature = "register-executor",
+                    any(
+                        feature = "execution-reference",
+                        feature = "performance-counters",
+                        feature = "opcode-coverage"
+                    )
+                ))]
+                ExecutionPolicy::Register => true,
+                #[cfg(all(
+                    feature = "register-executor",
+                    not(any(
+                        feature = "execution-reference",
+                        feature = "performance-counters",
+                        feature = "opcode-coverage"
+                    ))
+                ))]
+                ExecutionPolicy::Register => self.register_entry_threshold.is_some(),
+                _ => false,
+            };
+            if need_plans {
+                execution::plan::FunctionPlans::prepare(&validated)
+            } else {
+                None
+            }
+        };
+        #[cfg(not(any(feature = "compact-executor", feature = "register-executor")))]
+        let plans = None;
         let module = Module {
             data: Arc::new(ModuleData {
                 engine: self.id,
@@ -403,9 +439,16 @@ impl Engine {
                         data.register_cache = cache;
                     }
                 } else {
-                    let prepared = execution::register::PreparedModule::prepare(&module);
-                    if let Some(data) = Arc::get_mut(&mut module.data) {
-                        data.register = prepared;
+                    #[cfg(any(
+                        feature = "execution-reference",
+                        feature = "performance-counters",
+                        feature = "opcode-coverage"
+                    ))]
+                    {
+                        let prepared = execution::register::PreparedModule::prepare(&module);
+                        if let Some(data) = Arc::get_mut(&mut module.data) {
+                            data.register = prepared;
+                        }
                     }
                 }
             }
@@ -1787,12 +1830,12 @@ mod tests {
             RunOutcome::Returned(vec![Value::I32(-1)])
         );
     }
-    /// A cold body longer than the static Slow ops runs its later
-    /// instructions in the general loop, which still warms and lowers it.
+    /// A long cold body executes straight-line from source instructions, warms,
+    /// and lowers once it crosses the heat threshold.
     #[cfg(not(feature = "execution-reference"))]
     #[test]
     fn long_cold_bodies_run_and_warm() {
-        let n = execution::lowered::SLOW.len() + 100;
+        let n = (1 << 16) + 100;
         let mut code = vec![0x01; n];
         code.extend([
             0x02, 0x40, 0x03, 0x40, 0x20, 0, 0x45, 0x0d, 1, 0x20, 0, 0x41, 1, 0x6b, 0x21, 0, 0x0c,
@@ -1853,6 +1896,14 @@ mod tests {
             ..ResourceLimits::default()
         };
         assert!(run_with(&bytes, &[Value::I32(5)], limits).is_err());
+    }
+    #[cfg(not(any(feature = "compact-executor", feature = "register-executor")))]
+    #[test]
+    fn default_compile_skips_eager_function_plans() {
+        let bytes = module(&[0x41, 1, 0x0b], &[], &[0x7f]);
+        let engine = Engine::new(Config::default()).unwrap();
+        let compiled = engine.compile(&bytes).unwrap();
+        assert!(compiled.data.plans.is_none());
     }
     /// Counting loop: block, loop, then per iteration local.get, i32.eqz,
     /// br_if 1, local.get, i32.const 1, i32.sub, local.set, br 0; the exit

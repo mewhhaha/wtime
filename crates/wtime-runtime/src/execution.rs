@@ -291,187 +291,363 @@ impl Store {
             any(feature = "performance-counters", feature = "opcode-coverage")
         ))]
         let mut counted = false;
-        loop {
-            #[cfg(all(feature = "register-executor", feature = "execution-reference"))]
-            register_capacity_scope.observe(&frames);
-            #[cfg(feature = "register-executor")]
-            let operand_height = if frames.last().is_some_and(|frame| frame.register.is_some()) {
-                register::logical_height(frames.last().unwrap(), self)?
-            } else {
-                stack.len()
-            };
-            #[cfg(not(feature = "register-executor"))]
-            let operand_height = stack.len();
-            // A straight-line run may already have charged this instruction.
-            #[cfg(not(feature = "execution-reference"))]
-            let charge = !std::mem::take(&mut precharged);
-            #[cfg(feature = "execution-reference")]
-            let charge = true;
-            if charge {
-                accounting::next_source(
-                    self,
-                    &mut fuel,
-                    frames.len(),
-                    operand_height,
-                    &mut prompts,
-                )?;
-            }
-            #[cfg(all(feature = "register-executor", feature = "execution-reference"))]
-            if self.materialization_request.is_some()
-                && frames.last().is_some_and(|frame| frame.register.is_some())
-            {
-                register::materialize(frames.last_mut().unwrap(), &mut stack, self)?;
-            }
-            #[cfg(feature = "execution-reference")]
-            self.materialization_boundary(&mut frames, &mut stack, &mut prompts, &mut fuel)?;
-            #[cfg(all(
-                feature = "register-executor",
-                not(any(
-                    feature = "execution-reference",
-                    feature = "performance-counters",
-                    feature = "opcode-coverage"
-                ))
-            ))]
-            if self.engine.policy == ExecutionPolicy::Register && charge {
-                match register::fast::run(self, &mut frames, &mut stack, &mut fuel)? {
-                    register::fast::FastOutcome::Declined => {}
-                    register::fast::FastOutcome::Bailed => continue,
-                    register::fast::FastOutcome::Returned => {
-                        if let Some(f) = frames.pop() {
-                            self.release_local_slots(f.locals.len());
-                            self.release_labels(f.labels.len());
-                            retire(&mut spare, f);
-                        }
-                        if frames.is_empty() {
-                            for value in &stack {
-                                self.validate_value(*value)?;
-                            }
-                            self.publish_values(&stack);
-                            return Ok(RunOutcome::Returned(stack));
-                        }
-                        continue;
-                    }
-                }
-            }
-            #[cfg(feature = "compact-executor")]
-            let frame_depth = frames.len();
-            let frame = frames.last_mut().unwrap();
-            let inst_id = frame.function.instance;
-            #[cfg(feature = "register-executor")]
-            if frame.register.is_some() {
-                match register::step(frame, &mut stack, self)? {
-                    register::Step::Continue => continue,
-                    register::Step::ExitToDecoded => {}
-                    register::Step::Return => {
-                        if let Some(f) = frames.pop() {
-                            self.release_local_slots(f.locals.len());
-                            self.release_labels(f.labels.len());
-                        }
-                        if frames.is_empty() {
-                            for value in &stack {
-                                self.validate_value(*value)?;
-                            }
-                            self.publish_values(&stack);
-                            return Ok(RunOutcome::Returned(stack));
-                        }
-                        continue;
-                    }
-                }
-            }
-            // A Register call barrier may have released its vectors. Refresh
-            // before a host callback can enter another invocation scope.
-            #[cfg(all(feature = "register-executor", feature = "execution-reference"))]
-            let frame = {
+        #[cfg(all(
+            feature = "register-executor",
+            not(any(
+                feature = "execution-reference",
+                feature = "performance-counters",
+                feature = "opcode-coverage"
+            ))
+        ))]
+        let mut fast_backtrace_attached = false;
+        let outcome: Result<RunOutcome> = (|| {
+            loop {
+                #[cfg(all(feature = "register-executor", feature = "execution-reference"))]
                 register_capacity_scope.observe(&frames);
-                frames.last_mut().unwrap()
-            };
-            // Instructions are borrowed from a module handle held outside the
-            // store, refreshed only when execution moves to another module, so
-            // dispatch (including the experimental compact tier) neither clones
-            // the handle nor the instruction on steady-state steps.
-            // Instances are append-only while published, so the cache is keyed
-            // by instance index. After an instruction that may run host code
-            // (which can instantiate or roll back unpublished instances) the
-            // handle is compared again before reuse.
-            if module_stale || module_cache.as_ref().is_none_or(|(id, _)| *id != inst_id) {
-                let current = &self.instances[inst_id].module;
-                if !module_cache
-                    .as_ref()
-                    .is_some_and(|(_, cached)| Arc::ptr_eq(&cached.data, &current.data))
+                #[cfg(feature = "register-executor")]
+                let operand_height = if frames.last().is_some_and(|frame| frame.register.is_some())
                 {
-                    module_cache = Some((inst_id, current.clone()));
-                } else if let Some(cached) = module_cache.as_mut() {
-                    cached.0 = inst_id;
+                    register::logical_height(frames.last().unwrap(), self)?
+                } else {
+                    stack.len()
+                };
+                #[cfg(not(feature = "register-executor"))]
+                let operand_height = stack.len();
+                // A straight-line run may already have charged this instruction.
+                #[cfg(not(feature = "execution-reference"))]
+                let charge = !std::mem::take(&mut precharged);
+                #[cfg(feature = "execution-reference")]
+                let charge = true;
+                if charge {
+                    accounting::next_source(
+                        self,
+                        &mut fuel,
+                        frames.len(),
+                        operand_height,
+                        &mut prompts,
+                    )?;
+                }
+                #[cfg(all(feature = "register-executor", feature = "execution-reference"))]
+                if self.materialization_request.is_some()
+                    && frames.last().is_some_and(|frame| frame.register.is_some())
+                {
+                    register::materialize(frames.last_mut().unwrap(), &mut stack, self)?;
+                }
+                #[cfg(feature = "execution-reference")]
+                self.materialization_boundary(&mut frames, &mut stack, &mut prompts, &mut fuel)?;
+                #[cfg(all(
+                    feature = "register-executor",
+                    not(any(
+                        feature = "execution-reference",
+                        feature = "performance-counters",
+                        feature = "opcode-coverage"
+                    ))
+                ))]
+                if self.engine.policy == ExecutionPolicy::Register && charge {
+                    match register::fast::run(self, &mut frames, &mut stack, &mut fuel) {
+                        Ok(register::fast::FastOutcome::Declined) => {}
+                        Ok(register::fast::FastOutcome::Bailed) => {
+                            module_stale = true;
+                            continue;
+                        }
+                        Ok(register::fast::FastOutcome::Returned) => {
+                            module_stale = true;
+                            if let Some(f) = frames.pop() {
+                                self.release_local_slots(f.locals.len());
+                                self.release_labels(f.labels.len());
+                                retire(&mut spare, f);
+                            }
+                            if frames.is_empty() {
+                                for value in &stack {
+                                    self.validate_value(*value)?;
+                                }
+                                self.publish_values(&stack);
+                                return Ok(RunOutcome::Returned(stack));
+                            }
+                            continue;
+                        }
+                        Ok(register::fast::FastOutcome::Exception(ex)) => {
+                            module_stale = true;
+                            if !self.unwind_exception(ex, &mut frames, &mut stack)? {
+                                self.published.push(Value::Ref(RefValue::Exn(ex)));
+                                return Ok(RunOutcome::Exception(ex));
+                            }
+                            if frames.is_empty() {
+                                for value in &stack {
+                                    self.validate_value(*value)?;
+                                }
+                                self.publish_values(&stack);
+                                return Ok(RunOutcome::Returned(stack));
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            fast_backtrace_attached = true;
+                            return Err(error);
+                        }
+                    }
                 }
                 #[cfg(feature = "compact-executor")]
-                {
+                let frame_depth = frames.len();
+                let frame = frames.last_mut().unwrap();
+                let inst_id = frame.function.instance;
+                #[cfg(feature = "register-executor")]
+                if frame.register.is_some() {
+                    match register::step(frame, &mut stack, self)? {
+                        register::Step::Continue => continue,
+                        register::Step::ExitToDecoded => {}
+                        register::Step::Return => {
+                            if let Some(f) = frames.pop() {
+                                self.release_local_slots(f.locals.len());
+                                self.release_labels(f.labels.len());
+                            }
+                            if frames.is_empty() {
+                                for value in &stack {
+                                    self.validate_value(*value)?;
+                                }
+                                self.publish_values(&stack);
+                                return Ok(RunOutcome::Returned(stack));
+                            }
+                            continue;
+                        }
+                    }
+                }
+                // A Register call barrier may have released its vectors. Refresh
+                // before a host callback can enter another invocation scope.
+                #[cfg(all(feature = "register-executor", feature = "execution-reference"))]
+                let frame = {
+                    register_capacity_scope.observe(&frames);
+                    frames.last_mut().unwrap()
+                };
+                // Instructions are borrowed from a module handle held outside the
+                // store, refreshed only when execution moves to another module, so
+                // dispatch (including the experimental compact tier) neither clones
+                // the handle nor the instruction on steady-state steps.
+                // Instances are append-only while published, so the cache is keyed
+                // by instance index. After an instruction that may run host code
+                // (which can instantiate or roll back unpublished instances) the
+                // handle is compared again before reuse.
+                if module_stale || module_cache.as_ref().is_none_or(|(id, _)| *id != inst_id) {
+                    let current = &self.instances[inst_id].module;
+                    if !module_cache
+                        .as_ref()
+                        .is_some_and(|(_, cached)| Arc::ptr_eq(&cached.data, &current.data))
+                    {
+                        module_cache = Some((inst_id, current.clone()));
+                    } else if let Some(cached) = module_cache.as_mut() {
+                        cached.0 = inst_id;
+                    }
                     module_stale = false;
                 }
-            }
-            let module: &Module = &module_cache
-                .as_ref()
-                .expect("module cache was just filled")
-                .1;
-            #[cfg(feature = "compact-executor")]
-            let mut prepared_instruction = None;
-            #[cfg(feature = "compact-executor")]
-            let mut bound_call = None;
-            #[cfg(feature = "compact-executor")]
-            if frame.compact {
-                let pc = frame.pc;
-                frame.pc = pc
-                    .checked_add(1)
-                    .ok_or_else(|| trap("compact instruction pointer overflow"))?;
-                #[cfg(feature = "execution-reference")]
-                {
-                    self.compact_dispatches = self.compact_dispatches.saturating_add(1);
-                    if module
+                let module: &Module = &module_cache
+                    .as_ref()
+                    .expect("module cache was just filled")
+                    .1;
+                #[cfg(feature = "compact-executor")]
+                let mut prepared_instruction = None;
+                #[cfg(feature = "compact-executor")]
+                let mut bound_call = None;
+                #[cfg(feature = "compact-executor")]
+                if frame.compact {
+                    let pc = frame.pc;
+                    frame.pc = pc
+                        .checked_add(1)
+                        .ok_or_else(|| trap("compact instruction pointer overflow"))?;
+                    #[cfg(feature = "execution-reference")]
+                    {
+                        self.compact_dispatches = self.compact_dispatches.saturating_add(1);
+                        if module
+                            .data
+                            .compact
+                            .as_ref()
+                            .is_some_and(|p| p.is_prefix_step(frame.function.body, pc))
+                        {
+                            self.compact_prefix_dispatches =
+                                self.compact_prefix_dispatches.saturating_add(1);
+                        }
+                    }
+                    let step = module
                         .data
                         .compact
                         .as_ref()
-                        .is_some_and(|p| p.is_prefix_step(frame.function.body, pc))
-                    {
-                        self.compact_prefix_dispatches =
-                            self.compact_prefix_dispatches.saturating_add(1);
+                        .ok_or_else(|| trap("missing admitted compact program"))?
+                        .step(frame.function.body, pc, frame, &mut stack, self)?;
+                    match step {
+                        compact::Step::Exit { pc, opcode } => {
+                            // next_source has charged this pending source exactly
+                            // once. Canonical locals/operands/labels/prompts/fuel
+                            // stay in this loop; the decoded handler executes once.
+                            frame.compact = false;
+                            let original = self.instances[inst_id].module.data.inner.decoded().code
+                                [frame.function.body]
+                                .instructions
+                                .get(pc)
+                                .ok_or_else(|| trap("compact exit source cursor"))?;
+                            if original.opcode != opcode {
+                                return Err(trap("compact exit source identity"));
+                            }
+                            #[cfg(feature = "execution-reference")]
+                            {
+                                self.compact_dispatches = self.compact_dispatches.saturating_sub(1);
+                                let family = match opcode {
+                                    0xfb00..=0xfbff | 0xd0..=0xd6 => 0,
+                                    0x08..=0x0a | 0x1f => 1,
+                                    0xe0..=0xe6 => 2,
+                                    _ => 3,
+                                };
+                                self.compact_exits[family] =
+                                    self.compact_exits[family].saturating_add(1);
+                                self.compact_last_exit = Some((pc, opcode));
+                            }
+                            let op = original.clone();
+                            #[cfg(feature = "performance-counters")]
+                            {
+                                self.perf.record(perf::Event::Dispatch, 1);
+                                self.perf.record(perf::Event::InstructionClone, 1);
+                                self.perf.record(
+                                    perf::Event::InstructionBytes,
+                                    perf::immediate_copy_bytes(&op.immediate),
+                                );
+                            }
+                            #[cfg(feature = "opcode-coverage")]
+                            crate::coverage::record(op.opcode);
+                            prepared_instruction = Some((op, pc));
+                        }
+                        compact::Step::Continue => continue,
+                        compact::Step::Fusion(pattern) => {
+                            compact::execute_fusion(
+                                pattern,
+                                frame,
+                                &mut stack,
+                                self,
+                                &mut fuel,
+                                frame_depth,
+                                &mut prompts,
+                            )?;
+                            continue;
+                        }
+                        compact::Step::Memory(access) => {
+                            self.compact_memory_access(inst_id, access, &mut stack)?;
+                            continue;
+                        }
+                        compact::Step::Call { index, tail } => {
+                            let instance = &self.instances[inst_id];
+                            let binding = instance
+                                .call_bindings
+                                .as_ref()
+                                .ok_or_else(|| trap("missing compact instance bindings"))?
+                                .resolve(self, instance, index)?;
+                            let source = instance.module.data.inner.decoded().code
+                                [frame.function.body]
+                                .instructions
+                                .get(pc)
+                                .ok_or_else(|| trap("compact call source cursor"))?;
+                            let opcode = if tail { 0x12 } else { 0x10 };
+                            if source.opcode != opcode
+                                || !matches!(source.immediate, Immediate::Index(value) if value == index)
+                            {
+                                return Err(trap("compact call source identity"));
+                            }
+                            prepared_instruction = Some((
+                                Instruction {
+                                    opcode,
+                                    immediate: Immediate::Index(index),
+                                },
+                                pc,
+                            ));
+                            bound_call = Some(binding);
+                            #[cfg(feature = "execution-reference")]
+                            {
+                                self.compact_bound_calls =
+                                    self.compact_bound_calls.saturating_add(1);
+                            }
+                            #[cfg(feature = "performance-counters")]
+                            self.perf.record(perf::Event::CompactBoundCall, 1);
+                        }
+                        compact::Step::Return => {
+                            let n = frame.function.ty.results.len();
+                            let base = frame.base;
+                            compact::keep(&mut stack, base, n)?;
+                            #[cfg(feature = "performance-counters")]
+                            self.perf
+                                .record(perf::Event::CompactResultMove, u64::from(n != 0));
+                            if let Some(f) = frames.pop() {
+                                self.release_local_slots(f.locals.len());
+                                self.release_labels(f.labels.len());
+                            }
+                            if frames.is_empty() {
+                                for value in &stack {
+                                    self.validate_value(*value)?;
+                                }
+                                self.publish_values(&stack);
+                                return Ok(RunOutcome::Returned(stack));
+                            }
+                            continue;
+                        }
                     }
                 }
-                let step = module
-                    .data
-                    .compact
-                    .as_ref()
-                    .ok_or_else(|| trap("missing admitted compact program"))?
-                    .step(frame.function.body, pc, frame, &mut stack, self)?;
-                match step {
-                    compact::Step::Exit { pc, opcode } => {
-                        // next_source has charged this pending source exactly
-                        // once. Canonical locals/operands/labels/prompts/fuel
-                        // stay in this loop; the decoded handler executes once.
-                        frame.compact = false;
-                        let original = self.instances[inst_id].module.data.inner.decoded().code
-                            [frame.function.body]
-                            .instructions
-                            .get(pc)
-                            .ok_or_else(|| trap("compact exit source cursor"))?;
-                        if original.opcode != opcode {
-                            return Err(trap("compact exit source identity"));
-                        }
-                        #[cfg(feature = "execution-reference")]
+                let ops = &module.data.inner.decoded().code[frame.function.body].instructions;
+                // Straight-line instructions of a plain Decoded frame run without
+                // returning here. The reference build keeps every instruction on
+                // this path for its per-boundary diagnostics.
+                #[cfg(not(feature = "execution-reference"))]
+                {
+                    #[cfg(feature = "compact-executor")]
+                    let plain = prepared_instruction.is_none() && !frame.compact;
+                    #[cfg(not(feature = "compact-executor"))]
+                    let plain = true;
+                    #[cfg(feature = "register-executor")]
+                    let plain = plain && frame.register.is_none();
+                    // An instruction a run handed back is not a straight-line one.
+                    if plain && charge {
+                        match self
+                            .run_straight(inst_id, frame, module, ops, &mut stack, &mut fuel)?
                         {
-                            self.compact_dispatches = self.compact_dispatches.saturating_sub(1);
-                            let family = match opcode {
-                                0xfb00..=0xfbff | 0xd0..=0xd6 => 0,
-                                0x08..=0x0a | 0x1f => 1,
-                                0xe0..=0xe6 => 2,
-                                _ => 3,
-                            };
-                            self.compact_exits[family] =
-                                self.compact_exits[family].saturating_add(1);
-                            self.compact_last_exit = Some((pc, opcode));
+                            straight::Straight::Declined => {
+                                #[cfg(any(
+                                    feature = "performance-counters",
+                                    feature = "opcode-coverage"
+                                ))]
+                                {
+                                    counted = true;
+                                }
+                            }
+                            straight::Straight::Ran => continue,
+                            straight::Straight::Charged => {
+                                precharged = true;
+                                #[cfg(any(
+                                    feature = "performance-counters",
+                                    feature = "opcode-coverage"
+                                ))]
+                                {
+                                    counted = true;
+                                }
+                                continue;
+                            }
                         }
-                        let op = original.clone();
+                    }
+                }
+                #[cfg(feature = "compact-executor")]
+                let (op, pc): (&Instruction, usize) = match &prepared_instruction {
+                    Some((op, pc)) => (op, *pc),
+                    None => {
+                        let op = ops
+                            .get(frame.pc)
+                            .ok_or_else(|| trap("instruction pointer out of bounds"))?;
+                        #[cfg(all(
+                            not(feature = "execution-reference"),
+                            any(feature = "performance-counters", feature = "opcode-coverage")
+                        ))]
+                        let count = !std::mem::take(&mut counted);
+                        #[cfg(all(
+                            feature = "execution-reference",
+                            any(feature = "performance-counters", feature = "opcode-coverage")
+                        ))]
+                        let count = true;
                         #[cfg(feature = "performance-counters")]
-                        {
+                        if count {
                             self.perf.record(perf::Event::Dispatch, 1);
+
                             self.perf.record(perf::Event::InstructionClone, 1);
                             self.perf.record(
                                 perf::Event::InstructionBytes,
@@ -479,123 +655,16 @@ impl Store {
                             );
                         }
                         #[cfg(feature = "opcode-coverage")]
-                        crate::coverage::record(op.opcode);
-                        prepared_instruction = Some((op, pc));
-                    }
-                    compact::Step::Continue => continue,
-                    compact::Step::Fusion(pattern) => {
-                        compact::execute_fusion(
-                            pattern,
-                            frame,
-                            &mut stack,
-                            self,
-                            &mut fuel,
-                            frame_depth,
-                            &mut prompts,
-                        )?;
-                        continue;
-                    }
-                    compact::Step::Memory(access) => {
-                        self.compact_memory_access(inst_id, access, &mut stack)?;
-                        continue;
-                    }
-                    compact::Step::Call { index, tail } => {
-                        let instance = &self.instances[inst_id];
-                        let binding = instance
-                            .call_bindings
-                            .as_ref()
-                            .ok_or_else(|| trap("missing compact instance bindings"))?
-                            .resolve(self, instance, index)?;
-                        let source = instance.module.data.inner.decoded().code[frame.function.body]
-                            .instructions
-                            .get(pc)
-                            .ok_or_else(|| trap("compact call source cursor"))?;
-                        let opcode = if tail { 0x12 } else { 0x10 };
-                        if source.opcode != opcode
-                            || !matches!(source.immediate, Immediate::Index(value) if value == index)
-                        {
-                            return Err(trap("compact call source identity"));
+                        if count {
+                            crate::coverage::record(op.opcode);
                         }
-                        prepared_instruction = Some((
-                            Instruction {
-                                opcode,
-                                immediate: Immediate::Index(index),
-                            },
-                            pc,
-                        ));
-                        bound_call = Some(binding);
-                        #[cfg(feature = "execution-reference")]
-                        {
-                            self.compact_bound_calls = self.compact_bound_calls.saturating_add(1);
-                        }
-                        #[cfg(feature = "performance-counters")]
-                        self.perf.record(perf::Event::CompactBoundCall, 1);
+                        let pc = frame.pc;
+                        frame.pc += 1;
+                        (op, pc)
                     }
-                    compact::Step::Return => {
-                        let n = frame.function.ty.results.len();
-                        let base = frame.base;
-                        compact::keep(&mut stack, base, n)?;
-                        #[cfg(feature = "performance-counters")]
-                        self.perf
-                            .record(perf::Event::CompactResultMove, u64::from(n != 0));
-                        if let Some(f) = frames.pop() {
-                            self.release_local_slots(f.locals.len());
-                            self.release_labels(f.labels.len());
-                        }
-                        if frames.is_empty() {
-                            for value in &stack {
-                                self.validate_value(*value)?;
-                            }
-                            self.publish_values(&stack);
-                            return Ok(RunOutcome::Returned(stack));
-                        }
-                        continue;
-                    }
-                }
-            }
-            let ops = &module.data.inner.decoded().code[frame.function.body].instructions;
-            // Straight-line instructions of a plain Decoded frame run without
-            // returning here. The reference build keeps every instruction on
-            // this path for its per-boundary diagnostics.
-            #[cfg(not(feature = "execution-reference"))]
-            {
-                #[cfg(feature = "compact-executor")]
-                let plain = prepared_instruction.is_none() && !frame.compact;
+                };
                 #[cfg(not(feature = "compact-executor"))]
-                let plain = true;
-                #[cfg(feature = "register-executor")]
-                let plain = plain && frame.register.is_none();
-                // An instruction a run handed back is not a straight-line one.
-                if plain && charge {
-                    match self.run_straight(inst_id, frame, module, ops, &mut stack, &mut fuel)? {
-                        straight::Straight::Declined => {
-                            #[cfg(any(
-                                feature = "performance-counters",
-                                feature = "opcode-coverage"
-                            ))]
-                            {
-                                counted = true;
-                            }
-                        }
-                        straight::Straight::Ran => continue,
-                        straight::Straight::Charged => {
-                            precharged = true;
-                            #[cfg(any(
-                                feature = "performance-counters",
-                                feature = "opcode-coverage"
-                            ))]
-                            {
-                                counted = true;
-                            }
-                            continue;
-                        }
-                    }
-                }
-            }
-            #[cfg(feature = "compact-executor")]
-            let (op, pc): (&Instruction, usize) = match &prepared_instruction {
-                Some((op, pc)) => (op, *pc),
-                None => {
+                let (op, pc) = {
                     let op = ops
                         .get(frame.pc)
                         .ok_or_else(|| trap("instruction pointer out of bounds"))?;
@@ -626,488 +695,128 @@ impl Store {
                     let pc = frame.pc;
                     frame.pc += 1;
                     (op, pc)
-                }
-            };
-            #[cfg(not(feature = "compact-executor"))]
-            let (op, pc) = {
-                let op = ops
-                    .get(frame.pc)
-                    .ok_or_else(|| trap("instruction pointer out of bounds"))?;
-                #[cfg(all(
-                    not(feature = "execution-reference"),
-                    any(feature = "performance-counters", feature = "opcode-coverage")
-                ))]
-                let count = !std::mem::take(&mut counted);
-                #[cfg(all(
-                    feature = "execution-reference",
-                    any(feature = "performance-counters", feature = "opcode-coverage")
-                ))]
-                let count = true;
-                #[cfg(feature = "performance-counters")]
-                if count {
-                    self.perf.record(perf::Event::Dispatch, 1);
-
-                    self.perf.record(perf::Event::InstructionClone, 1);
-                    self.perf.record(
-                        perf::Event::InstructionBytes,
-                        perf::immediate_copy_bytes(&op.immediate),
-                    );
-                }
-                #[cfg(feature = "opcode-coverage")]
-                if count {
-                    crate::coverage::record(op.opcode);
-                }
-                let pc = frame.pc;
-                frame.pc += 1;
-                (op, pc)
-            };
-            // Calls may reach host code; continuation resumption may too.
-            module_stale = matches!(op.opcode, 0x10..=0x15 | 0xe0..=0xe6);
-            match op.opcode {
-                0x1f => {
-                    let Immediate::TryTable(table) = &op.immediate else {
-                        return Err(trap("try_table immediate"));
-                    };
-                    let (a, r) = arity(&table.block, module);
-                    let (end, _) = module
-                        .data
-                        .control_get(frame.function.body, pc)
-                        .ok_or_else(|| trap("missing control boundary"))?;
-                    let height = stack
-                        .len()
-                        .checked_sub(a)
-                        .ok_or_else(|| trap("try_table stack underflow"))?;
-                    self.push_label(
-                        &mut frame.labels,
-                        Label {
-                            try_table_pc: Some(pc),
-                            start: pc + 1,
-                            end,
-                            height,
-                            params: a,
-                            results: r,
-                            loop_: false,
-                        },
-                    )?;
-                }
-                0x08 | 0x0a => {
-                    let ex = if op.opcode == 0x08 {
-                        let Immediate::Index(n) = op.immediate else {
-                            return Err(trap("throw immediate"));
+                };
+                // Calls may reach host code; continuation resumption may too.
+                module_stale = matches!(op.opcode, 0x10..=0x15 | 0xe0..=0xe6);
+                match op.opcode {
+                    0x1f => {
+                        let Immediate::TryTable(table) = &op.immediate else {
+                            return Err(trap("try_table immediate"));
                         };
-                        let tag = self.instances[inst_id].tags[n as usize];
-                        let arity = self.tags[tag.0.index].params.len();
-                        let payload = stack.split_off(
-                            stack
-                                .len()
-                                .checked_sub(arity)
-                                .ok_or_else(|| trap("throw payload underflow"))?,
-                        );
-                        self.allocate_exception(tag, &payload)?
-                    } else {
-                        match pop(&mut stack)? {
-                            Value::Ref(RefValue::Exn(ex)) => {
-                                self.exception_tag(ex)?;
-                                ex
-                            }
-                            _ => return Err(trap("null exception reference")),
-                        }
-                    };
-                    if !self.unwind_exception(ex, &mut frames, &mut stack)? {
-                        self.published.push(Value::Ref(RefValue::Exn(ex)));
-                        return Ok(RunOutcome::Exception(ex));
-                    }
-                    if frames.is_empty() {
-                        for value in &stack {
-                            self.validate_value(*value)?;
-                        }
-                        self.publish_values(&stack);
-                        return Ok(RunOutcome::Returned(stack));
-                    }
-                }
-                0 => return Err(trap("unreachable")),
-                1 => {}
-                2..=4 => {
-                    let (a, r) = arity(&op.immediate, module);
-                    let cond = if op.opcode == 4 {
-                        address(pop(&mut stack)?)? != 0
-                    } else {
-                        true
-                    };
-                    let (end, other) = module
-                        .data
-                        .control_get(frame.function.body, pc)
-                        .ok_or_else(|| trap("missing control boundary"))?;
-                    let height = stack
-                        .len()
-                        .checked_sub(a)
-                        .ok_or_else(|| trap("block stack underflow"))?;
-                    self.push_label(
-                        &mut frame.labels,
-                        Label {
-                            try_table_pc: None,
-                            start: pc + 1,
-                            end,
-                            height,
-                            params: a,
-                            results: r,
-                            loop_: op.opcode == 3,
-                        },
-                    )?;
-                    if !cond {
-                        frame.pc = other.map_or(end, |x| x + 1)
-                    }
-                }
-                5 => {
-                    frame.pc = frame
-                        .labels
-                        .last()
-                        .ok_or_else(|| trap("else without label"))?
-                        .end
-                }
-                0xb => {
-                    if let Some(l) = frame.labels.pop() {
-                        self.release_labels(1);
-                        #[cfg(feature = "performance-counters")]
-                        self.perf
-                            .record(perf::Event::Branch, u64::from(l.results != 0));
-                        keep(&mut stack, l.height, l.results)?;
-                    } else {
-                        let n = frame.function.ty.results.len();
-                        let base = frame.base;
-                        #[cfg(feature = "performance-counters")]
-                        self.perf.record(perf::Event::Branch, u64::from(n != 0));
-                        keep(&mut stack, base, n)?;
-                        if let Some(f) = frames.pop() {
-                            self.release_local_slots(f.locals.len());
-                            self.release_labels(f.labels.len());
-                            retire(&mut spare, f)
-                        }
-                        if frames.is_empty() {
-                            for value in &stack {
-                                self.validate_value(*value)?;
-                            }
-                            self.publish_values(&stack);
-                            return Ok(RunOutcome::Returned(stack));
-                        }
-                    }
-                }
-                0xc..=0xe => {
-                    let depth = match &op.immediate {
-                        Immediate::Index(x) => {
-                            if op.opcode == 0xd && address(pop(&mut stack)?)? == 0 {
-                                continue;
-                            }
-                            *x
-                        }
-                        Immediate::BrTable(v, d) => {
-                            let n = address(pop(&mut stack)?)?;
-                            v.get(n as usize).copied().unwrap_or(*d)
-                        }
-                        _ => return Err(trap("branch immediate")),
-                    } as usize;
-                    if depth == frame.labels.len() {
-                        let n = frame.function.ty.results.len();
-                        #[cfg(feature = "performance-counters")]
-                        self.perf.record(perf::Event::Branch, u64::from(n != 0));
-                        keep(&mut stack, frame.base, n)?;
-                        if let Some(f) = frames.pop() {
-                            self.release_local_slots(f.locals.len());
-                            self.release_labels(f.labels.len());
-                            retire(&mut spare, f)
-                        }
-                        if frames.is_empty() {
-                            for value in &stack {
-                                self.validate_value(*value)?;
-                            }
-                            self.publish_values(&stack);
-                            return Ok(RunOutcome::Returned(stack));
-                        }
-                    } else {
-                        let pos = frame
-                            .labels
-                            .len()
-                            .checked_sub(depth + 1)
-                            .ok_or_else(|| trap("branch depth"))?;
-                        let l = &frame.labels[pos];
-                        keep(
-                            &mut stack,
-                            l.height,
-                            if l.loop_ { l.params } else { l.results },
-                        )?;
-                        frame.pc = if l.loop_ { l.start } else { l.end + 1 };
-                        let retain = pos + usize::from(l.loop_);
-                        let removed = frame.labels.len() - retain;
-                        frame.labels.truncate(retain);
-                        self.release_labels(removed);
-                    }
-                }
-                0xf => {
-                    #[cfg(feature = "performance-counters")]
-                    self.perf.record(
-                        perf::Event::Branch,
-                        u64::from(!frame.function.ty.results.is_empty()),
-                    );
-                    keep(&mut stack, frame.base, frame.function.ty.results.len())?;
-                    if let Some(f) = frames.pop() {
-                        self.release_local_slots(f.locals.len());
-                        self.release_labels(f.labels.len());
-                        retire(&mut spare, f)
-                    }
-                    if frames.is_empty() {
-                        for value in &stack {
-                            self.validate_value(*value)?;
-                        }
-                        self.publish_values(&stack);
-                        return Ok(RunOutcome::Returned(stack));
-                    }
-                }
-                0x10..=0x15 => {
-                    let fun = match op.immediate {
-                        Immediate::Index(x) if op.opcode == 0x10 || op.opcode == 0x12 => {
-                            #[cfg(feature = "compact-executor")]
-                            {
-                                bound_call.map_or_else(
-                                    || self.instances[inst_id].funcs[x as usize],
-                                    |binding| binding.0,
-                                )
-                            }
-                            #[cfg(not(feature = "compact-executor"))]
-                            {
-                                self.instances[inst_id].funcs[x as usize]
-                            }
-                        }
-                        Immediate::Pair(t, table) => {
-                            let ix = address(pop(&mut stack)?)?;
-                            let tab = self.instances[inst_id].tabs[table as usize];
-                            let val = *self.tabs[tab.0.index]
-                                .values
-                                .get(usize::try_from(ix).map_err(|_| trap("table out of bounds"))?)
-                                .ok_or_else(|| trap("table out of bounds"))?;
-                            let Value::Ref(RefValue::Func(f)) = val else {
-                                return Err(trap("null indirect call"));
-                            };
-                            #[cfg(feature = "compact-executor")]
-                            let compatible = self.compact_indirect_compatible(
-                                inst_id,
-                                module,
-                                frame.function.body,
-                                pc,
-                                op.opcode,
-                                t as usize,
-                                f,
-                            )?;
-                            #[cfg(not(feature = "compact-executor"))]
-                            let compatible = self
-                                .engine
-                                .canonical
-                                .lock()
-                                .map_err(|_| err(ErrorKind::Host, "canonical registry poisoned"))?
-                                .is_subtype(
-                                    self.funcs[self.check(f.0, &self.funcs)?].canonical,
-                                    module.data.canonical[t as usize],
-                                    false,
-                                    self.engine.config.limits.max_type_work,
-                                )?;
-                            if !compatible {
-                                return Err(trap("indirect call type mismatch"));
-                            }
-                            f
-                        }
-                        Immediate::Index(t) => {
-                            let Value::Ref(RefValue::Func(f)) = pop(&mut stack)? else {
-                                return Err(trap("null call_ref"));
-                            };
-                            #[cfg(feature = "compact-executor")]
-                            let compatible = self.compact_indirect_compatible(
-                                inst_id,
-                                module,
-                                frame.function.body,
-                                pc,
-                                op.opcode,
-                                t as usize,
-                                f,
-                            )?;
-                            #[cfg(not(feature = "compact-executor"))]
-                            let compatible = self
-                                .engine
-                                .canonical
-                                .lock()
-                                .map_err(|_| err(ErrorKind::Host, "canonical registry poisoned"))?
-                                .is_subtype(
-                                    self.funcs[self.check(f.0, &self.funcs)?].canonical,
-                                    module.data.canonical[t as usize],
-                                    false,
-                                    self.engine.config.limits.max_type_work,
-                                )?;
-                            if !compatible {
-                                return Err(trap("call_ref type mismatch"));
-                            }
-                            f
-                        }
-                        _ => return Err(trap("call immediate")),
-                    };
-                    let checked = self.check(fun.0, &self.funcs)?;
-                    #[cfg(feature = "compact-executor")]
-                    let n =
-                        bound_call.map_or(self.funcs[checked].ty.params.len(), |binding| binding.1);
-                    #[cfg(not(feature = "compact-executor"))]
-                    let n = self.funcs[checked].ty.params.len();
-                    if n > stack.len() {
-                        return Err(trap("call stack underflow"));
-                    }
-                    #[cfg(feature = "compact-executor")]
-                    if bound_call.is_some() && self.funcs[checked].host.is_none() {
-                        let start = stack.len() - n;
-                        let tail = matches!(op.opcode, 0x12 | 0x13 | 0x15);
-                        let base = if tail { frame.base } else { start };
-                        let releasing = if tail { frame.locals.len() } else { 0 };
-                        if !tail && frames.len() >= self.engine.config.limits.max_call_depth {
-                            return Err(err(ErrorKind::ResourceLimit, "call depth exhausted"));
-                        }
-                        if !tail {
-                            let mut stopped = None;
-                            match compact::try_inline_leaf(
-                                self,
-                                fun,
-                                inst_id,
-                                &mut stack,
-                                &mut fuel,
-                                frame_depth,
-                                &mut prompts,
-                                &mut stopped,
-                            ) {
-                                Ok(true) => continue,
-                                Ok(false) => {}
-                                Err(error) => {
-                                    if let Some(callee) = stopped {
-                                        frames.push(callee);
-                                    }
-                                    return Err(error);
-                                }
-                            }
-                        }
-                        let next = compact::guest_frame_with_release(
-                            self,
-                            fun,
-                            &stack[start..],
-                            base,
-                            releasing,
-                        )?;
-                        let added = next.locals.len();
-                        if tail {
-                            stack.truncate(base);
-                            if let Some(popped) = frames.pop() {
-                                self.release_local_slots(popped.locals.len());
-                                self.release_labels(popped.labels.len());
-                            }
-                        } else {
-                            stack.truncate(start);
-                        }
-                        self.acquire_local_slots(added);
-                        frames.push(next);
-                        continue;
-                    }
-                    #[cfg(feature = "performance-counters")]
-                    self.perf.record(perf::Event::Arguments, u64::from(n != 0));
-                    // The callee's frame takes this vector as its locals:
-                    // reserve room for its declared locals now so that the
-                    // frame does not reallocate.
-                    let declared = if self.funcs[checked].host.is_none() {
-                        let callee = &self.funcs[checked];
-                        self.instances[callee.instance]
-                            .module
+                        let (a, r) = arity(&table.block, module);
+                        let (end, _) = module
                             .data
-                            .inner
-                            .decoded()
-                            .code
-                            .get(callee.body)
-                            .map_or(0, |body| body.locals.len())
-                    } else {
-                        0
-                    };
-                    let tail = matches!(op.opcode, 0x12 | 0x13 | 0x15);
-                    let releasing = if tail { frame.locals.len() } else { 0 };
-                    let total_needed = n
-                        .checked_add(declared)
-                        .ok_or_else(|| err(ErrorKind::ResourceLimit, "active local slots limit"))?;
-                    if self.funcs[checked].host.is_none() {
-                        self.check_local_slot_budget(total_needed, releasing)?;
+                            .control_get(frame.function.body, pc)
+                            .ok_or_else(|| trap("missing control boundary"))?;
+                        let height = stack
+                            .len()
+                            .checked_sub(a)
+                            .ok_or_else(|| trap("try_table stack underflow"))?;
+                        self.push_label(
+                            &mut frame.labels,
+                            Label {
+                                try_table_pc: Some(pc),
+                                start: pc + 1,
+                                end,
+                                height,
+                                params: a,
+                                results: r,
+                                loop_: false,
+                            },
+                        )?;
                     }
-                    let start = stack.len() - n;
-                    let mut args = match spare.iter().rposition(|v| v.capacity() == total_needed) {
-                        Some(i) => spare.swap_remove(i),
-                        None => {
-                            let mut v = Vec::new();
-                            v.try_reserve_exact(total_needed).map_err(|_| {
-                                err(ErrorKind::ResourceLimit, "frame allocation failed")
-                            })?;
-                            v
-                        }
-                    };
-                    args.extend_from_slice(&stack[start..]);
-                    stack.truncate(start);
-                    if let Some(host) = self.funcs[fun.0.index].host.clone() {
-                        let ty = self.funcs[fun.0.index].ty.clone();
-                        for value in &args {
-                            self.validate_value(*value)?;
-                        }
-                        self.check_function_values(&self.funcs[fun.0.index], &args, &ty.params)?;
-                        let caller_base = frame.base;
-                        let caller_results = frame.function.ty.results.len();
-                        // Collection only marks references, so only they are
-                        // retained; scalars would make every host call copy the
-                        // whole operand stack and every frame's locals.
-                        let is_ref = |value: &&Value| matches!(value, Value::Ref(_));
-                        let mut roots: Vec<Value> = stack.iter().filter(is_ref).copied().collect();
-                        roots.extend(args.iter().filter(is_ref).copied());
-                        roots.extend(
-                            frames
-                                .iter()
-                                .flat_map(|f| f.locals.iter().filter(is_ref).copied()),
-                        );
-                        #[cfg(feature = "performance-counters")]
-                        self.perf
-                            .record(perf::Event::Roots, u64::from(!roots.is_empty()));
-                        self.active_roots.push(roots);
-                        let result = host(self, &args);
-                        self.active_roots.pop();
-                        let out = match result? {
-                            RunOutcome::Suspended { .. } => {
-                                return Err(err(
-                                    ErrorKind::Host,
-                                    "host suspension cannot cross an active guest call",
-                                ));
-                            }
-                            RunOutcome::Returned(out) => out,
-                            RunOutcome::Exception(ex) => {
-                                if !self.unwind_exception(ex, &mut frames, &mut stack)? {
-                                    self.published.push(Value::Ref(RefValue::Exn(ex)));
-                                    return Ok(RunOutcome::Exception(ex));
+                    0x08 | 0x0a => {
+                        let ex = if op.opcode == 0x08 {
+                            let Immediate::Index(n) = op.immediate else {
+                                return Err(trap("throw immediate"));
+                            };
+                            let tag = self.instances[inst_id].tags[n as usize];
+                            let arity = self.tags[tag.0.index].params.len();
+                            let payload = stack.split_off(
+                                stack
+                                    .len()
+                                    .checked_sub(arity)
+                                    .ok_or_else(|| trap("throw payload underflow"))?,
+                            );
+                            self.allocate_exception(tag, &payload)?
+                        } else {
+                            match pop(&mut stack)? {
+                                Value::Ref(RefValue::Exn(ex)) => {
+                                    self.exception_tag(ex)?;
+                                    ex
                                 }
-                                if frames.is_empty() {
-                                    for value in &stack {
-                                        self.validate_value(*value)?;
-                                    }
-                                    self.publish_values(&stack);
-                                    return Ok(RunOutcome::Returned(stack));
-                                }
-                                continue;
+                                _ => return Err(trap("null exception reference")),
                             }
                         };
-                        for value in &out {
-                            self.validate_value(*value)?;
+                        if !self.unwind_exception(ex, &mut frames, &mut stack)? {
+                            self.published.push(Value::Ref(RefValue::Exn(ex)));
+                            return Ok(RunOutcome::Exception(ex));
                         }
-                        self.check_function_values(&self.funcs[fun.0.index], &out, &ty.results)?;
-                        stack.extend(out);
-                        if matches!(op.opcode, 0x12 | 0x13 | 0x15) {
+                        if frames.is_empty() {
+                            for value in &stack {
+                                self.validate_value(*value)?;
+                            }
+                            self.publish_values(&stack);
+                            return Ok(RunOutcome::Returned(stack));
+                        }
+                    }
+                    0 => return Err(trap("unreachable")),
+                    1 => {}
+                    2..=4 => {
+                        let (a, r) = arity(&op.immediate, module);
+                        let cond = if op.opcode == 4 {
+                            address(pop(&mut stack)?)? != 0
+                        } else {
+                            true
+                        };
+                        let (end, other) = module
+                            .data
+                            .control_get(frame.function.body, pc)
+                            .ok_or_else(|| trap("missing control boundary"))?;
+                        let height = stack
+                            .len()
+                            .checked_sub(a)
+                            .ok_or_else(|| trap("block stack underflow"))?;
+                        self.push_label(
+                            &mut frame.labels,
+                            Label {
+                                try_table_pc: None,
+                                start: pc + 1,
+                                end,
+                                height,
+                                params: a,
+                                results: r,
+                                loop_: op.opcode == 3,
+                            },
+                        )?;
+                        if !cond {
+                            frame.pc = other.map_or(end, |x| x + 1)
+                        }
+                    }
+                    5 => {
+                        frame.pc = frame
+                            .labels
+                            .last()
+                            .ok_or_else(|| trap("else without label"))?
+                            .end
+                    }
+                    0xb => {
+                        if let Some(l) = frame.labels.pop() {
+                            self.release_labels(1);
                             #[cfg(feature = "performance-counters")]
                             self.perf
-                                .record(perf::Event::Branch, u64::from(caller_results != 0));
-                            keep(&mut stack, caller_base, caller_results)?;
-                            if let Some(popped) = frames.pop() {
-                                self.release_local_slots(popped.locals.len());
-                                self.release_labels(popped.labels.len());
+                                .record(perf::Event::Branch, u64::from(l.results != 0));
+                            keep(&mut stack, l.height, l.results)?;
+                        } else {
+                            let n = frame.function.ty.results.len();
+                            let base = frame.base;
+                            #[cfg(feature = "performance-counters")]
+                            self.perf.record(perf::Event::Branch, u64::from(n != 0));
+                            keep(&mut stack, base, n)?;
+                            if let Some(f) = frames.pop() {
+                                self.release_local_slots(f.locals.len());
+                                self.release_labels(f.labels.len());
+                                retire(&mut spare, f)
                             }
                             if frames.is_empty() {
                                 for value in &stack {
@@ -1117,288 +826,657 @@ impl Store {
                                 return Ok(RunOutcome::Returned(stack));
                             }
                         }
-                        continue;
                     }
-                    let base = if tail { frame.base } else { stack.len() };
-                    let next = self.frame_with_release(fun, args, base, releasing)?;
-                    let added = next.locals.len();
-                    if tail {
-                        stack.truncate(base);
-                        if let Some(popped) = frames.pop() {
-                            self.release_local_slots(popped.locals.len());
-                            self.release_labels(popped.labels.len());
-                        }
-                    } else if frames.len() >= self.engine.config.limits.max_call_depth {
-                        return Err(err(ErrorKind::ResourceLimit, "call depth exhausted"));
-                    }
-                    self.acquire_local_slots(added);
-                    frames.push(next)
-                }
-                0x1a => {
-                    pop(&mut stack)?;
-                }
-                0x1b | 0x1c => {
-                    let c = address(pop(&mut stack)?)?;
-                    let b = pop(&mut stack)?;
-                    let a = pop(&mut stack)?;
-                    stack.push(if c != 0 { a } else { b })
-                }
-                // The most frequent instructions, without the shared arm's
-                // second dispatch.
-                0x20 => {
-                    let Immediate::Index(x) = op.immediate else {
-                        return Err(trap("index immediate"));
-                    };
-                    let value = *frame
-                        .locals
-                        .get(x as usize)
-                        .ok_or_else(|| trap("local index"))?;
-                    stack.push(value)
-                }
-                0x21 => {
-                    let Immediate::Index(x) = op.immediate else {
-                        return Err(trap("index immediate"));
-                    };
-                    let value = pop(&mut stack)?;
-                    *frame
-                        .locals
-                        .get_mut(x as usize)
-                        .ok_or_else(|| trap("local index"))? = value
-                }
-                0x22 => {
-                    let Immediate::Index(x) = op.immediate else {
-                        return Err(trap("index immediate"));
-                    };
-                    let value = *stack.last().ok_or_else(|| trap("empty stack"))?;
-                    *frame
-                        .locals
-                        .get_mut(x as usize)
-                        .ok_or_else(|| trap("local index"))? = value
-                }
-                0x23..=0x26 => {
-                    let Immediate::Index(x) = op.immediate else {
-                        return Err(trap("index immediate"));
-                    };
-                    let x = x as usize;
-                    match op.opcode {
-                        0x23 => stack.push(self.get_global(self.instances[inst_id].globals[x])?),
-                        0x24 => {
-                            let v = pop(&mut stack)?;
-                            self.set_global(self.instances[inst_id].globals[x], v)?
-                        }
-                        0x25 => {
-                            let ix = address(pop(&mut stack)?)?;
-                            let tab = &self.tabs[self.instances[inst_id].tabs[x].0.index];
-                            stack.push(
-                                *tab.values
-                                    .get(ix as usize)
-                                    .ok_or_else(|| trap("table out of bounds"))?,
-                            )
-                        }
-                        _ => {
-                            let v = pop(&mut stack)?;
-                            let ix = address(pop(&mut stack)?)?;
-                            let tab = &mut self.tabs[self.instances[inst_id].tabs[x].0.index];
-                            *tab.values
-                                .get_mut(ix as usize)
-                                .ok_or_else(|| trap("table out of bounds"))? = v
+                    0xc..=0xe => {
+                        let depth = match &op.immediate {
+                            Immediate::Index(x) => {
+                                if op.opcode == 0xd && address(pop(&mut stack)?)? == 0 {
+                                    continue;
+                                }
+                                *x
+                            }
+                            Immediate::BrTable(v, d) => {
+                                let n = address(pop(&mut stack)?)?;
+                                v.get(n as usize).copied().unwrap_or(*d)
+                            }
+                            _ => return Err(trap("branch immediate")),
+                        } as usize;
+                        if depth == frame.labels.len() {
+                            let n = frame.function.ty.results.len();
+                            #[cfg(feature = "performance-counters")]
+                            self.perf.record(perf::Event::Branch, u64::from(n != 0));
+                            keep(&mut stack, frame.base, n)?;
+                            if let Some(f) = frames.pop() {
+                                self.release_local_slots(f.locals.len());
+                                self.release_labels(f.labels.len());
+                                retire(&mut spare, f)
+                            }
+                            if frames.is_empty() {
+                                for value in &stack {
+                                    self.validate_value(*value)?;
+                                }
+                                self.publish_values(&stack);
+                                return Ok(RunOutcome::Returned(stack));
+                            }
+                        } else {
+                            let pos = frame
+                                .labels
+                                .len()
+                                .checked_sub(depth + 1)
+                                .ok_or_else(|| trap("branch depth"))?;
+                            let l = &frame.labels[pos];
+                            keep(
+                                &mut stack,
+                                l.height,
+                                if l.loop_ { l.params } else { l.results },
+                            )?;
+                            frame.pc = if l.loop_ { l.start } else { l.end + 1 };
+                            let retain = pos + usize::from(l.loop_);
+                            let removed = frame.labels.len() - retain;
+                            frame.labels.truncate(retain);
+                            self.release_labels(removed);
                         }
                     }
-                }
-                0x28..=0x3e => self.load_store(inst_id, op, &mut stack)?,
-                0x3f | 0x40 => {
-                    let remaining_memory = self
-                        .engine
-                        .config
-                        .limits
-                        .max_store_memory_bytes
-                        .saturating_sub(self.memory_usage()?);
-                    let Immediate::Index(x) = op.immediate else {
-                        return Err(trap("memory index"));
-                    };
-                    let mem = &mut self.mems[self.instances[inst_id].mems[x as usize].0.index];
-                    let old = (mem.len()? as u64) >> mem.ty.page_size_log2;
-                    let wide = mem.ty.index_type == IndexType::I64;
-                    let mut result = old;
-                    if op.opcode == 0x40 {
-                        let delta = address(pop(&mut stack)?)?;
-                        let new = old.checked_add(delta);
-                        if let Some(n) = new.filter(|n| {
-                            *n <= mem.ty.limits.max.unwrap_or(u64::MAX)
-                                && *n <= mem.ty.addressable_pages()
-                                && *n <= self.engine.config.limits.max_memory_pages
-                        }) {
-                            if let Some(bytes) = n
-                                .checked_mul(
-                                    1u64.checked_shl(mem.ty.page_size_log2 as u32).unwrap_or(0),
+                    0xf => {
+                        #[cfg(feature = "performance-counters")]
+                        self.perf.record(
+                            perf::Event::Branch,
+                            u64::from(!frame.function.ty.results.is_empty()),
+                        );
+                        keep(&mut stack, frame.base, frame.function.ty.results.len())?;
+                        if let Some(f) = frames.pop() {
+                            self.release_local_slots(f.locals.len());
+                            self.release_labels(f.labels.len());
+                            retire(&mut spare, f)
+                        }
+                        if frames.is_empty() {
+                            for value in &stack {
+                                self.validate_value(*value)?;
+                            }
+                            self.publish_values(&stack);
+                            return Ok(RunOutcome::Returned(stack));
+                        }
+                    }
+                    0x10..=0x15 => {
+                        let fun = match op.immediate {
+                            Immediate::Index(x) if op.opcode == 0x10 || op.opcode == 0x12 => {
+                                #[cfg(feature = "compact-executor")]
+                                {
+                                    bound_call.map_or_else(
+                                        || self.instances[inst_id].funcs[x as usize],
+                                        |binding| binding.0,
+                                    )
+                                }
+                                #[cfg(not(feature = "compact-executor"))]
+                                {
+                                    self.instances[inst_id].funcs[x as usize]
+                                }
+                            }
+                            Immediate::Pair(t, table) => {
+                                let ix = address(pop(&mut stack)?)?;
+                                let tab = self.instances[inst_id].tabs[table as usize];
+                                let val = *self.tabs[tab.0.index]
+                                    .values
+                                    .get(
+                                        usize::try_from(ix)
+                                            .map_err(|_| trap("table out of bounds"))?,
+                                    )
+                                    .ok_or_else(|| trap("table out of bounds"))?;
+                                let Value::Ref(RefValue::Func(f)) = val else {
+                                    return Err(trap("null indirect call"));
+                                };
+                                #[cfg(feature = "compact-executor")]
+                                let compatible = self.compact_indirect_compatible(
+                                    inst_id,
+                                    module,
+                                    frame.function.body,
+                                    pc,
+                                    op.opcode,
+                                    t as usize,
+                                    f,
+                                )?;
+                                #[cfg(not(feature = "compact-executor"))]
+                                let compatible = self
+                                    .engine
+                                    .canonical
+                                    .lock()
+                                    .map_err(|_| {
+                                        err(ErrorKind::Host, "canonical registry poisoned")
+                                    })?
+                                    .is_subtype(
+                                        self.funcs[self.check(f.0, &self.funcs)?].canonical,
+                                        module.data.canonical[t as usize],
+                                        false,
+                                        self.engine.config.limits.max_type_work,
+                                    )?;
+                                if !compatible {
+                                    return Err(trap("indirect call type mismatch"));
+                                }
+                                f
+                            }
+                            Immediate::Index(t) => {
+                                let Value::Ref(RefValue::Func(f)) = pop(&mut stack)? else {
+                                    return Err(trap("null call_ref"));
+                                };
+                                #[cfg(feature = "compact-executor")]
+                                let compatible = self.compact_indirect_compatible(
+                                    inst_id,
+                                    module,
+                                    frame.function.body,
+                                    pc,
+                                    op.opcode,
+                                    t as usize,
+                                    f,
+                                )?;
+                                #[cfg(not(feature = "compact-executor"))]
+                                let compatible = self
+                                    .engine
+                                    .canonical
+                                    .lock()
+                                    .map_err(|_| {
+                                        err(ErrorKind::Host, "canonical registry poisoned")
+                                    })?
+                                    .is_subtype(
+                                        self.funcs[self.check(f.0, &self.funcs)?].canonical,
+                                        module.data.canonical[t as usize],
+                                        false,
+                                        self.engine.config.limits.max_type_work,
+                                    )?;
+                                if !compatible {
+                                    return Err(trap("call_ref type mismatch"));
+                                }
+                                f
+                            }
+                            _ => return Err(trap("call immediate")),
+                        };
+                        let checked = self.check(fun.0, &self.funcs)?;
+                        #[cfg(feature = "compact-executor")]
+                        let n = bound_call
+                            .map_or(self.funcs[checked].ty.params.len(), |binding| binding.1);
+                        #[cfg(not(feature = "compact-executor"))]
+                        let n = self.funcs[checked].ty.params.len();
+                        if n > stack.len() {
+                            return Err(trap("call stack underflow"));
+                        }
+                        #[cfg(feature = "compact-executor")]
+                        if bound_call.is_some() && self.funcs[checked].host.is_none() {
+                            let start = stack.len() - n;
+                            let tail = matches!(op.opcode, 0x12 | 0x13 | 0x15);
+                            let base = if tail { frame.base } else { start };
+                            let releasing = if tail { frame.locals.len() } else { 0 };
+                            if !tail && frames.len() >= self.engine.config.limits.max_call_depth {
+                                return Err(err(ErrorKind::ResourceLimit, "call depth exhausted"));
+                            }
+                            if !tail {
+                                let mut stopped = None;
+                                match compact::try_inline_leaf(
+                                    self,
+                                    fun,
+                                    inst_id,
+                                    &mut stack,
+                                    &mut fuel,
+                                    frame_depth,
+                                    &mut prompts,
+                                    &mut stopped,
+                                ) {
+                                    Ok(true) => continue,
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        if let Some(callee) = stopped {
+                                            frames.push(callee);
+                                        }
+                                        return Err(error);
+                                    }
+                                }
+                            }
+                            let next = compact::guest_frame_with_release(
+                                self,
+                                fun,
+                                &stack[start..],
+                                base,
+                                releasing,
+                            )?;
+                            let added = next.locals.len();
+                            if tail {
+                                stack.truncate(base);
+                                if let Some(popped) = frames.pop() {
+                                    self.release_local_slots(popped.locals.len());
+                                    self.release_labels(popped.labels.len());
+                                }
+                            } else {
+                                stack.truncate(start);
+                            }
+                            self.acquire_local_slots(added);
+                            frames.push(next);
+                            continue;
+                        }
+                        #[cfg(feature = "performance-counters")]
+                        self.perf.record(perf::Event::Arguments, u64::from(n != 0));
+                        // The callee's frame takes this vector as its locals:
+                        // reserve room for its declared locals now so that the
+                        // frame does not reallocate.
+                        let declared = if self.funcs[checked].host.is_none() {
+                            let callee = &self.funcs[checked];
+                            self.instances[callee.instance]
+                                .module
+                                .data
+                                .inner
+                                .decoded()
+                                .code
+                                .get(callee.body)
+                                .map_or(0, |body| body.locals.len())
+                        } else {
+                            0
+                        };
+                        let tail = matches!(op.opcode, 0x12 | 0x13 | 0x15);
+                        let releasing = if tail { frame.locals.len() } else { 0 };
+                        let total_needed = n.checked_add(declared).ok_or_else(|| {
+                            err(ErrorKind::ResourceLimit, "active local slots limit")
+                        })?;
+                        if self.funcs[checked].host.is_none() {
+                            self.check_local_slot_budget(total_needed, releasing)?;
+                        }
+                        let start = stack.len() - n;
+                        let mut args =
+                            match spare.iter().rposition(|v| v.capacity() == total_needed) {
+                                Some(i) => spare.swap_remove(i),
+                                None => {
+                                    let mut v = Vec::new();
+                                    v.try_reserve_exact(total_needed).map_err(|_| {
+                                        err(ErrorKind::ResourceLimit, "frame allocation failed")
+                                    })?;
+                                    v
+                                }
+                            };
+                        args.extend_from_slice(&stack[start..]);
+                        stack.truncate(start);
+                        if let Some(host) = self.funcs[fun.0.index].host.clone() {
+                            let ty = self.funcs[fun.0.index].ty.clone();
+                            for value in &args {
+                                self.validate_value(*value)?;
+                            }
+                            self.check_function_values(
+                                &self.funcs[fun.0.index],
+                                &args,
+                                &ty.params,
+                            )?;
+                            let caller_base = frame.base;
+                            let caller_results = frame.function.ty.results.len();
+                            // Collection only marks references, so only they are
+                            // retained; scalars would make every host call copy the
+                            // whole operand stack and every frame's locals.
+                            let is_ref = |value: &&Value| matches!(value, Value::Ref(_));
+                            let mut roots: Vec<Value> =
+                                stack.iter().filter(is_ref).copied().collect();
+                            roots.extend(args.iter().filter(is_ref).copied());
+                            roots.extend(
+                                frames
+                                    .iter()
+                                    .flat_map(|f| f.locals.iter().filter(is_ref).copied()),
+                            );
+                            #[cfg(feature = "performance-counters")]
+                            self.perf
+                                .record(perf::Event::Roots, u64::from(!roots.is_empty()));
+                            self.active_roots.push(roots);
+                            let result = host(self, &args);
+                            self.active_roots.pop();
+                            let out = match result? {
+                                RunOutcome::Suspended { .. } => {
+                                    return Err(err(
+                                        ErrorKind::Host,
+                                        "host suspension cannot cross an active guest call",
+                                    ));
+                                }
+                                RunOutcome::Returned(out) => out,
+                                RunOutcome::Exception(ex) => {
+                                    if !self.unwind_exception(ex, &mut frames, &mut stack)? {
+                                        self.published.push(Value::Ref(RefValue::Exn(ex)));
+                                        return Ok(RunOutcome::Exception(ex));
+                                    }
+                                    if frames.is_empty() {
+                                        for value in &stack {
+                                            self.validate_value(*value)?;
+                                        }
+                                        self.publish_values(&stack);
+                                        return Ok(RunOutcome::Returned(stack));
+                                    }
+                                    continue;
+                                }
+                            };
+                            for value in &out {
+                                self.validate_value(*value)?;
+                            }
+                            self.check_function_values(
+                                &self.funcs[fun.0.index],
+                                &out,
+                                &ty.results,
+                            )?;
+                            stack.extend(out);
+                            if matches!(op.opcode, 0x12 | 0x13 | 0x15) {
+                                #[cfg(feature = "performance-counters")]
+                                self.perf
+                                    .record(perf::Event::Branch, u64::from(caller_results != 0));
+                                keep(&mut stack, caller_base, caller_results)?;
+                                if let Some(popped) = frames.pop() {
+                                    self.release_local_slots(popped.locals.len());
+                                    self.release_labels(popped.labels.len());
+                                }
+                                if frames.is_empty() {
+                                    for value in &stack {
+                                        self.validate_value(*value)?;
+                                    }
+                                    self.publish_values(&stack);
+                                    return Ok(RunOutcome::Returned(stack));
+                                }
+                            }
+                            continue;
+                        }
+                        let base = if tail { frame.base } else { stack.len() };
+                        let next = self.frame_with_release(fun, args, base, releasing)?;
+                        let added = next.locals.len();
+                        if tail {
+                            stack.truncate(base);
+                            if let Some(popped) = frames.pop() {
+                                self.release_local_slots(popped.locals.len());
+                                self.release_labels(popped.labels.len());
+                            }
+                        } else if frames.len() >= self.engine.config.limits.max_call_depth {
+                            return Err(err(ErrorKind::ResourceLimit, "call depth exhausted"));
+                        }
+                        self.acquire_local_slots(added);
+                        frames.push(next)
+                    }
+                    0x1a => {
+                        pop(&mut stack)?;
+                    }
+                    0x1b | 0x1c => {
+                        let c = address(pop(&mut stack)?)?;
+                        let b = pop(&mut stack)?;
+                        let a = pop(&mut stack)?;
+                        stack.push(if c != 0 { a } else { b })
+                    }
+                    // The most frequent instructions, without the shared arm's
+                    // second dispatch.
+                    0x20 => {
+                        let Immediate::Index(x) = op.immediate else {
+                            return Err(trap("index immediate"));
+                        };
+                        let value = *frame
+                            .locals
+                            .get(x as usize)
+                            .ok_or_else(|| trap("local index"))?;
+                        stack.push(value)
+                    }
+                    0x21 => {
+                        let Immediate::Index(x) = op.immediate else {
+                            return Err(trap("index immediate"));
+                        };
+                        let value = pop(&mut stack)?;
+                        *frame
+                            .locals
+                            .get_mut(x as usize)
+                            .ok_or_else(|| trap("local index"))? = value
+                    }
+                    0x22 => {
+                        let Immediate::Index(x) = op.immediate else {
+                            return Err(trap("index immediate"));
+                        };
+                        let value = *stack.last().ok_or_else(|| trap("empty stack"))?;
+                        *frame
+                            .locals
+                            .get_mut(x as usize)
+                            .ok_or_else(|| trap("local index"))? = value
+                    }
+                    0x23..=0x26 => {
+                        let Immediate::Index(x) = op.immediate else {
+                            return Err(trap("index immediate"));
+                        };
+                        let x = x as usize;
+                        match op.opcode {
+                            0x23 => {
+                                stack.push(self.get_global(self.instances[inst_id].globals[x])?)
+                            }
+                            0x24 => {
+                                let v = pop(&mut stack)?;
+                                self.set_global(self.instances[inst_id].globals[x], v)?
+                            }
+                            0x25 => {
+                                let ix = address(pop(&mut stack)?)?;
+                                let tab = &self.tabs[self.instances[inst_id].tabs[x].0.index];
+                                stack.push(
+                                    *tab.values
+                                        .get(ix as usize)
+                                        .ok_or_else(|| trap("table out of bounds"))?,
                                 )
-                                .filter(|n| {
-                                    *n <= self.engine.config.limits.max_memory_bytes
-                                        && n.saturating_sub(old << mem.ty.page_size_log2)
-                                            <= remaining_memory
-                                })
-                                .and_then(|n| usize::try_from(n).ok())
-                            {
-                                if let Some(shared) = &mem.shared {
-                                    if !shared.grow(bytes)? {
+                            }
+                            _ => {
+                                let v = pop(&mut stack)?;
+                                let ix = address(pop(&mut stack)?)?;
+                                let tab = &mut self.tabs[self.instances[inst_id].tabs[x].0.index];
+                                *tab.values
+                                    .get_mut(ix as usize)
+                                    .ok_or_else(|| trap("table out of bounds"))? = v
+                            }
+                        }
+                    }
+                    0x28..=0x3e => self.load_store(inst_id, op, &mut stack)?,
+                    0x3f | 0x40 => {
+                        let remaining_memory = self
+                            .engine
+                            .config
+                            .limits
+                            .max_store_memory_bytes
+                            .saturating_sub(self.memory_usage()?);
+                        let Immediate::Index(x) = op.immediate else {
+                            return Err(trap("memory index"));
+                        };
+                        let mem = &mut self.mems[self.instances[inst_id].mems[x as usize].0.index];
+                        let old = (mem.len()? as u64) >> mem.ty.page_size_log2;
+                        let wide = mem.ty.index_type == IndexType::I64;
+                        let mut result = old;
+                        if op.opcode == 0x40 {
+                            let delta = address(pop(&mut stack)?)?;
+                            let new = old.checked_add(delta);
+                            if let Some(n) = new.filter(|n| {
+                                *n <= mem.ty.limits.max.unwrap_or(u64::MAX)
+                                    && *n <= mem.ty.addressable_pages()
+                                    && *n <= self.engine.config.limits.max_memory_pages
+                            }) {
+                                if let Some(bytes) = n
+                                    .checked_mul(
+                                        1u64.checked_shl(mem.ty.page_size_log2 as u32).unwrap_or(0),
+                                    )
+                                    .filter(|n| {
+                                        *n <= self.engine.config.limits.max_memory_bytes
+                                            && n.saturating_sub(old << mem.ty.page_size_log2)
+                                                <= remaining_memory
+                                    })
+                                    .and_then(|n| usize::try_from(n).ok())
+                                {
+                                    if let Some(shared) = &mem.shared {
+                                        if !shared.grow(bytes)? {
+                                            result = u64::MAX
+                                        }
+                                    } else if !mem.grow_unshared(bytes) {
                                         result = u64::MAX
                                     }
-                                } else if !mem.grow_unshared(bytes) {
+                                } else {
                                     result = u64::MAX
                                 }
                             } else {
                                 result = u64::MAX
                             }
+                        }
+                        if op.opcode == 0x40 && result != u64::MAX {
+                            mem.ty.limits.min = (mem.len()? as u64) >> mem.ty.page_size_log2;
+                        }
+                        stack.push(if wide {
+                            Value::I64(result as i64)
                         } else {
-                            result = u64::MAX
+                            Value::I32(result as i32)
+                        })
+                    }
+                    0x41 => {
+                        if let Immediate::I32(x) = op.immediate {
+                            stack.push(Value::I32(x))
                         }
                     }
-                    if op.opcode == 0x40 && result != u64::MAX {
-                        mem.ty.limits.min = (mem.len()? as u64) >> mem.ty.page_size_log2;
-                    }
-                    stack.push(if wide {
-                        Value::I64(result as i64)
-                    } else {
-                        Value::I32(result as i32)
-                    })
-                }
-                0x41 => {
-                    if let Immediate::I32(x) = op.immediate {
-                        stack.push(Value::I32(x))
-                    }
-                }
-                0x42 => {
-                    if let Immediate::I64(x) = op.immediate {
-                        stack.push(Value::I64(x))
-                    }
-                }
-                0x43 => {
-                    if let Immediate::F32(x) = op.immediate {
-                        stack.push(Value::F32(x))
-                    }
-                }
-                0x44 => {
-                    if let Immediate::F64(x) = op.immediate {
-                        stack.push(Value::F64(x))
-                    }
-                }
-                0xd0 => {
-                    if let Immediate::Heap(h) = op.immediate {
-                        stack.push(Value::Ref(RefValue::Null(h)))
-                    }
-                }
-                0xd1 => {
-                    let v = pop(&mut stack)?;
-                    stack.push(Value::I32(matches!(v, Value::Ref(RefValue::Null(_))) as i32))
-                }
-                0xd2 => {
-                    if let Immediate::Index(x) = op.immediate {
-                        stack.push(Value::Ref(RefValue::Func(
-                            self.instances[inst_id].funcs[x as usize],
-                        )))
-                    }
-                }
-                0xd3 => {
-                    let b = pop(&mut stack)?;
-                    let a = pop(&mut stack)?;
-                    stack.push(Value::I32(
-                        (a == b
-                            || matches!(
-                                (a, b),
-                                (Value::Ref(RefValue::Null(_)), Value::Ref(RefValue::Null(_)))
-                            )) as i32,
-                    ))
-                }
-                0xd4 => {
-                    if matches!(stack.last(), Some(Value::Ref(RefValue::Null(_)))) {
-                        return Err(trap("null reference"));
-                    }
-                }
-                0xd5 | 0xd6 => {
-                    let Immediate::Index(label) = op.immediate else {
-                        return Err(trap("reference branch immediate"));
-                    };
-                    let value = pop(&mut stack)?;
-                    let null = matches!(value, Value::Ref(RefValue::Null(_)));
-                    if op.opcode == 0xd6 && !null || op.opcode == 0xd5 && !null {
-                        stack.push(value)
-                    }
-                    if null == (op.opcode == 0xd5) {
-                        self.branch_handler(&mut frames, &mut stack, label as usize)?;
-                    }
-                    if frames.is_empty() {
-                        self.publish_values(&stack);
-                        return Ok(RunOutcome::Returned(stack));
-                    }
-                }
-                0xe0..=0xe6 => {
-                    if let Some(ex) =
-                        self.cont_step(inst_id, op, &mut frames, &mut stack, &mut prompts)?
-                    {
-                        self.published.push(Value::Ref(RefValue::Exn(ex)));
-                        return Ok(RunOutcome::Exception(ex));
-                    }
-                    if frames.is_empty() {
-                        if let Some((tag, payload, continuation)) = self.pending_suspension.take() {
-                            self.publish_values(&payload);
-                            self.publish_values(&[Value::Ref(RefValue::Gc(continuation))]);
-                            return Ok(RunOutcome::Suspended {
-                                tag,
-                                payload,
-                                continuation,
-                            });
+                    0x42 => {
+                        if let Immediate::I64(x) = op.immediate {
+                            stack.push(Value::I64(x))
                         }
-                        for value in &stack {
-                            self.validate_value(*value)?;
-                        }
-                        self.publish_values(&stack);
-                        return Ok(RunOutcome::Returned(stack));
                     }
-                }
-                0xfb18 | 0xfb19 | 0xfb25 | 0xfb26 => {
-                    let Immediate::Cast {
-                        flags, label, to, ..
-                    } = op.immediate
-                    else {
-                        return Err(trap("cast branch immediate"));
-                    };
-                    let descriptor = if op.opcode >= 0xfb25 {
-                        match pop(&mut stack)? {
-                            Value::Ref(RefValue::Gc(r)) => Some(r),
-                            _ => return Err(trap("null descriptor")),
+                    0x43 => {
+                        if let Immediate::F32(x) = op.immediate {
+                            stack.push(Value::F32(x))
                         }
-                    } else {
-                        None
-                    };
-                    let value = pop(&mut stack)?;
-                    let target = RefType::new(flags & 2 != 0, to);
-                    let success = if let Some(d) = descriptor {
-                        self.gc_descriptor_matches(inst_id, value, d, target)?
-                    } else {
-                        self.gc_matches(inst_id, value, target)?
-                    };
-                    stack.push(value);
-                    if success == (op.opcode == 0xfb18 || op.opcode == 0xfb25) {
-                        self.branch_handler(&mut frames, &mut stack, label as usize)?;
                     }
-                    if frames.is_empty() {
-                        for value in &stack {
-                            self.validate_value(*value)?;
+                    0x44 => {
+                        if let Immediate::F64(x) = op.immediate {
+                            stack.push(Value::F64(x))
                         }
-                        self.publish_values(&stack);
-                        return Ok(RunOutcome::Returned(stack));
                     }
+                    0xd0 => {
+                        if let Immediate::Heap(h) = op.immediate {
+                            stack.push(Value::Ref(RefValue::Null(h)))
+                        }
+                    }
+                    0xd1 => {
+                        let v = pop(&mut stack)?;
+                        stack.push(Value::I32(matches!(v, Value::Ref(RefValue::Null(_))) as i32))
+                    }
+                    0xd2 => {
+                        if let Immediate::Index(x) = op.immediate {
+                            stack.push(Value::Ref(RefValue::Func(
+                                self.instances[inst_id].funcs[x as usize],
+                            )))
+                        }
+                    }
+                    0xd3 => {
+                        let b = pop(&mut stack)?;
+                        let a = pop(&mut stack)?;
+                        stack.push(Value::I32(
+                            (a == b
+                                || matches!(
+                                    (a, b),
+                                    (Value::Ref(RefValue::Null(_)), Value::Ref(RefValue::Null(_)))
+                                )) as i32,
+                        ))
+                    }
+                    0xd4 => {
+                        if matches!(stack.last(), Some(Value::Ref(RefValue::Null(_)))) {
+                            return Err(trap("null reference"));
+                        }
+                    }
+                    0xd5 | 0xd6 => {
+                        let Immediate::Index(label) = op.immediate else {
+                            return Err(trap("reference branch immediate"));
+                        };
+                        let value = pop(&mut stack)?;
+                        let null = matches!(value, Value::Ref(RefValue::Null(_)));
+                        if op.opcode == 0xd6 && !null || op.opcode == 0xd5 && !null {
+                            stack.push(value)
+                        }
+                        if null == (op.opcode == 0xd5) {
+                            self.branch_handler(&mut frames, &mut stack, label as usize)?;
+                        }
+                        if frames.is_empty() {
+                            self.publish_values(&stack);
+                            return Ok(RunOutcome::Returned(stack));
+                        }
+                    }
+                    0xe0..=0xe6 => {
+                        if let Some(ex) =
+                            self.cont_step(inst_id, op, &mut frames, &mut stack, &mut prompts)?
+                        {
+                            self.published.push(Value::Ref(RefValue::Exn(ex)));
+                            return Ok(RunOutcome::Exception(ex));
+                        }
+                        if frames.is_empty() {
+                            if let Some((tag, payload, continuation)) =
+                                self.pending_suspension.take()
+                            {
+                                self.publish_values(&payload);
+                                self.publish_values(&[Value::Ref(RefValue::Gc(continuation))]);
+                                return Ok(RunOutcome::Suspended {
+                                    tag,
+                                    payload,
+                                    continuation,
+                                });
+                            }
+                            for value in &stack {
+                                self.validate_value(*value)?;
+                            }
+                            self.publish_values(&stack);
+                            return Ok(RunOutcome::Returned(stack));
+                        }
+                    }
+                    0xfb18 | 0xfb19 | 0xfb25 | 0xfb26 => {
+                        let Immediate::Cast {
+                            flags, label, to, ..
+                        } = op.immediate
+                        else {
+                            return Err(trap("cast branch immediate"));
+                        };
+                        let descriptor = if op.opcode >= 0xfb25 {
+                            match pop(&mut stack)? {
+                                Value::Ref(RefValue::Gc(r)) => Some(r),
+                                _ => return Err(trap("null descriptor")),
+                            }
+                        } else {
+                            None
+                        };
+                        let value = pop(&mut stack)?;
+                        let target = RefType::new(flags & 2 != 0, to);
+                        let success = if let Some(d) = descriptor {
+                            self.gc_descriptor_matches(inst_id, value, d, target)?
+                        } else {
+                            self.gc_matches(inst_id, value, target)?
+                        };
+                        stack.push(value);
+                        if success == (op.opcode == 0xfb18 || op.opcode == 0xfb25) {
+                            self.branch_handler(&mut frames, &mut stack, label as usize)?;
+                        }
+                        if frames.is_empty() {
+                            for value in &stack {
+                                self.validate_value(*value)?;
+                            }
+                            self.publish_values(&stack);
+                            return Ok(RunOutcome::Returned(stack));
+                        }
+                    }
+                    0xfb00..=0xfb26 => self.gc_exec(inst_id, op, &mut stack)?,
+                    0xfe00..=0xfe4e => self.atomic(inst_id, op, &mut stack)?,
+                    0xfc13..=0xfc16 => crate::wide::execute(op.opcode, &mut stack)?,
+                    0xfc08..=0xfc11 => self.bulk(inst_id, op, &mut stack)?,
+                    0xfd00..=0xfd0b | 0xfd54..=0xfd5d => {
+                        self.simd_memory(inst_id, op, &mut stack)?
+                    }
+                    n if n & 0xff00 == 0xfd00 || n & 0xff00 == 0xfa00 => {
+                        crate::simd::execute(n, &op.immediate, &mut stack)?
+                    }
+                    n => numeric::exec(n, &mut stack)?,
                 }
-                0xfb00..=0xfb26 => self.gc_exec(inst_id, op, &mut stack)?,
-                0xfe00..=0xfe4e => self.atomic(inst_id, op, &mut stack)?,
-                0xfc13..=0xfc16 => crate::wide::execute(op.opcode, &mut stack)?,
-                0xfc08..=0xfc11 => self.bulk(inst_id, op, &mut stack)?,
-                0xfd00..=0xfd0b | 0xfd54..=0xfd5d => self.simd_memory(inst_id, op, &mut stack)?,
-                n if n & 0xff00 == 0xfd00 || n & 0xff00 == 0xfa00 => {
-                    crate::simd::execute(n, &op.immediate, &mut stack)?
-                }
-                n => numeric::exec(n, &mut stack)?,
             }
+        })();
+        match outcome {
+            Ok(value) => Ok(value),
+            #[cfg(all(
+                feature = "register-executor",
+                not(any(
+                    feature = "execution-reference",
+                    feature = "performance-counters",
+                    feature = "opcode-coverage"
+                ))
+            ))]
+            Err(error) if fast_backtrace_attached => Err(error),
+            Err(error) => Err(self.attach_trap_backtrace(
+                error,
+                frames
+                    .iter()
+                    .rev()
+                    .map(|frame| (frame.function.instance, frame.function.body)),
+            )),
         }
     }
     pub(super) fn load_store(

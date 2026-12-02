@@ -739,6 +739,16 @@ pub(super) enum RegOp {
         cond: u16,
         target: u32,
     },
+    /// Branch to `target` if `refs[r]` is null (`br_on_null` / `br_on_non_null` fallthrough).
+    BrIfNull {
+        r: u16,
+        target: u32,
+    },
+    /// Branch to `target` if `refs[r]` is non-null (`br_on_non_null` / `br_on_null` fallthrough).
+    BrIfNonNull {
+        r: u16,
+        target: u32,
+    },
     BrTable {
         selector: u16,
         table_idx: u32,
@@ -761,6 +771,14 @@ pub(super) enum RegOp {
         src_off: u8,
     },
     ReturnCallIndirect {
+        call_idx: u32,
+        src_off: u8,
+    },
+    CallRef {
+        call_idx: u32,
+        src_off: u8,
+    },
+    ReturnCallRef {
         call_idx: u32,
         src_off: u8,
     },

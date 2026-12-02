@@ -13,9 +13,7 @@ pub(super) fn resolve_mem0(store: &Store, inst_id: usize) -> Option<usize> {
 
 #[inline(always)]
 pub(super) fn try_promote_mem0_dense(store: &mut Store, mem0: Option<usize>) {
-    if let Some(i) = mem0
-        && store.mems[i].ty.index_type == IndexType::I32
-    {
+    if let Some(i) = mem0 {
         store.mems[i].bytes.try_promote_dense();
     }
 }
@@ -23,7 +21,6 @@ pub(super) fn try_promote_mem0_dense(store: &mut Store, mem0: Option<usize>) {
 #[inline(always)]
 pub(super) fn try_promote_mem0_dense_if_written(store: &mut Store, mem0: Option<usize>) {
     if let Some(i) = mem0
-        && store.mems[i].ty.index_type == IndexType::I32
         && store.mems[i].bytes.has_written_storage()
     {
         store.mems[i].bytes.try_promote_dense();
@@ -82,8 +79,12 @@ pub(super) fn fast_read_mem0<const N: usize, const DENSE: bool>(
     p1: &[u8],
 ) -> Option<[u8; N]> {
     if DENSE {
-        // Invariant: `dispatch_inner::<FUEL, true>` is only entered for unshared memory32 (`!mem0_64`).
-        return fast_read_m32::<N, true>(raw as u32, offset, p0_base, p0, p1_base, p1);
+        if !mem0_64 {
+            return fast_read_m32::<N, true>(raw as u32, offset, p0_base, p0, p1_base, p1);
+        }
+        let eff = raw.checked_add(u64::from(offset))?;
+        let at = usize::try_from(eff).ok()?;
+        return p0.get(at..).and_then(|s| s.first_chunk::<N>()).copied();
     }
     let at = if !mem0_64 {
         (raw as u32 as usize).checked_add(offset as usize)?
@@ -144,7 +145,12 @@ pub(super) fn fast_read_u8_mem0<const DENSE: bool>(
     p1: &[u8],
 ) -> Option<u8> {
     if DENSE {
-        return fast_read_u8_m32::<true>(raw as u32, offset, p0_base, p0, p1_base, p1);
+        if !mem0_64 {
+            return fast_read_u8_m32::<true>(raw as u32, offset, p0_base, p0, p1_base, p1);
+        }
+        let eff = raw.checked_add(u64::from(offset))?;
+        let at = usize::try_from(eff).ok()?;
+        return p0.get(at).copied();
     }
     let at = if !mem0_64 {
         (raw as u32 as usize).checked_add(offset as usize)?
@@ -223,7 +229,20 @@ pub(super) fn fast_write_mem0<const N: usize, const DENSE: bool>(
     p1: &mut [u8],
 ) -> bool {
     if DENSE {
-        return fast_write_m32::<N, true>(raw as u32, offset, data, p0_base, p0, p1_base, p1);
+        if !mem0_64 {
+            return fast_write_m32::<N, true>(raw as u32, offset, data, p0_base, p0, p1_base, p1);
+        }
+        let Some(eff) = raw.checked_add(u64::from(offset)) else {
+            return false;
+        };
+        let Ok(at) = usize::try_from(eff) else {
+            return false;
+        };
+        if let Some(chunk) = p0.get_mut(at..).and_then(|s| s.first_chunk_mut::<N>()) {
+            *chunk = data;
+            return true;
+        }
+        return false;
     }
     let Some(at) = (if !mem0_64 {
         (raw as u32 as usize).checked_add(offset as usize)
@@ -302,7 +321,20 @@ pub(super) fn fast_write_u8_mem0<const DENSE: bool>(
     p1: &mut [u8],
 ) -> bool {
     if DENSE {
-        return fast_write_u8_m32::<true>(raw as u32, offset, val, p0_base, p0, p1_base, p1);
+        if !mem0_64 {
+            return fast_write_u8_m32::<true>(raw as u32, offset, val, p0_base, p0, p1_base, p1);
+        }
+        let Some(eff) = raw.checked_add(u64::from(offset)) else {
+            return false;
+        };
+        let Ok(at) = usize::try_from(eff) else {
+            return false;
+        };
+        if let Some(slot) = p0.get_mut(at) {
+            *slot = val;
+            return true;
+        }
+        return false;
     }
     let Some(at) = (if !mem0_64 {
         (raw as u32 as usize).checked_add(offset as usize)

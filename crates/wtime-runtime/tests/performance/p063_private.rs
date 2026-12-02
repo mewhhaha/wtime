@@ -4,7 +4,13 @@ fn p063_invalid_memory_metadata_and_binding_declines() {
     let bytes = include_bytes!("../fixtures/performance/p063/scalar_loads.wasm");
     let engine =
         Engine::with_execution_policy(Config::default(), ExecutionPolicy::Register).unwrap();
-    let module = engine.compile(bytes).unwrap();
+    let mut module = engine.compile(bytes).unwrap();
+    if module.data.register.is_none() {
+        let prepared = super::super::execute::PreparedModule::prepare(&module);
+        if let Some(data) = std::sync::Arc::get_mut(&mut module.data) {
+            data.register = prepared;
+        }
+    }
     for corruption in 0..5 {
         let mut initial = Budget::new(MAX_WORK, MAX_BYTES);
         let lowered =

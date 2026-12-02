@@ -790,6 +790,16 @@ pub(crate) fn step(frame: &mut Frame, stack: &mut Vec<Value>, store: &mut Store)
 mod tests {
     use super::*;
     use crate::*;
+    fn compile_prepared(engine: &Engine, bytes: &[u8]) -> Module {
+        let mut module = engine.compile(bytes).unwrap();
+        if module.data.register.is_none() {
+            let prepared = PreparedModule::prepare(&module);
+            if let Some(data) = std::sync::Arc::get_mut(&mut module.data) {
+                data.register = prepared;
+            }
+        }
+        module
+    }
     include!("../../../tests/performance/p061_private.rs");
     include!("../../../tests/performance/p060_private.rs");
     include!("../../../tests/performance/p062_private.rs");

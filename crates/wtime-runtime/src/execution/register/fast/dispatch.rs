@@ -1,4 +1,4 @@
-use super::frames::{resolve_indirect_callee, valtype_to_value, value_to_bits};
+use super::frames::{resolve_indirect_callee, resolve_ref_callee, valtype_to_value, value_to_bits};
 use super::memory::{
     exec_cold_mem_bulk, fast_read_m32, fast_read_mem0, fast_read_u8_m32, fast_read_u8_mem0,
     fast_write_m32, fast_write_mem0, fast_write_u8_m32, fast_write_u8_mem0,
@@ -64,7 +64,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
         }};
     }
 
-    let exit = {
+    let exit: Result<InnerExit> = (|| {
         let instances = &store.instances;
         let funcs = &store.funcs;
         let tabs = &mut store.tabs;
@@ -121,9 +121,19 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                 };
                 let callee_inst = callee_fn.instance;
                 let callee_body = callee_fn.body;
-                if callee_fn.host.is_none()
-                    && let Some(callee_fast) =
-                        get_or_compile_ref(&instances[callee_inst].module, callee_body)
+                if callee_fn.host.is_some() {
+                    if FUEL {
+                        *fuel = Some(remaining_fuel);
+                    }
+                    break InnerExit::HostCall {
+                        callee_handle,
+                        arg_base: $arg_base,
+                        arg_ref_base: $arg_ref_base,
+                        meta_after_call: $meta_after_call,
+                    };
+                }
+                if let Some(callee_fast) =
+                    get_or_compile_ref(&instances[callee_inst].module, callee_body)
                 {
                     if frames_len + call_stack.len() >= max_call_depth {
                         if FUEL {
@@ -272,9 +282,19 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                 };
                 let callee_inst = callee_fn.instance;
                 let callee_body = callee_fn.body;
-                if callee_fn.host.is_none()
-                    && let Some(callee_fast) =
-                        get_or_compile_ref(&instances[callee_inst].module, callee_body)
+                if callee_fn.host.is_some() {
+                    if FUEL {
+                        *fuel = Some(remaining_fuel);
+                    }
+                    break InnerExit::HostTailCall {
+                        callee_handle,
+                        arg_base: $arg_base,
+                        arg_ref_base: $arg_ref_base,
+                        meta_at_call: $meta_at_call,
+                    };
+                }
+                if let Some(callee_fast) =
+                    get_or_compile_ref(&instances[callee_inst].module, callee_body)
                 {
                     let old_nloc = cur_func.num_locals as usize;
                     let new_nloc = callee_fast.num_locals as usize;
@@ -382,7 +402,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
             }};
         }
 
-        loop {
+        Ok(loop {
             let op = ops[ip];
             ip += 1;
             match op {
@@ -1687,6 +1707,16 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         ip = target as usize;
                     }
                 }
+                RegOp::BrIfNull { r, target } => {
+                    if matches!(refs[r as usize], RefValue::Null(_)) {
+                        ip = target as usize;
+                    }
+                }
+                RegOp::BrIfNonNull { r, target } => {
+                    if !matches!(refs[r as usize], RefValue::Null(_)) {
+                        ip = target as usize;
+                    }
+                }
                 RegOp::BrTable {
                     selector,
                     table_idx,
@@ -1779,6 +1809,68 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         regs,
                         inst_tabs,
                         tabs,
+                        funcs,
+                        inst_canonical,
+                        canonical_lock,
+                        max_type_work,
+                        store_id,
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            refund_on_trap!(src_off);
+                            return Err(e);
+                        }
+                    };
+                    inline_tail_call_target!(
+                        callee_handle,
+                        site.arg_base,
+                        site.arg_slots,
+                        site.arg_ref_base,
+                        site.arg_ref_slots,
+                        site.meta_at_call,
+                        src_off
+                    );
+                }
+                RegOp::CallRef { call_idx, src_off } => {
+                    let site = cur_func.call_ref_sites[call_idx as usize];
+                    let callee_handle = match resolve_ref_callee(
+                        site,
+                        refs,
+                        funcs,
+                        inst_canonical,
+                        canonical_lock,
+                        max_type_work,
+                        store_id,
+                    ) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            refund_on_trap!(src_off);
+                            return Err(e);
+                        }
+                    };
+                    inline_call_target!(
+                        callee_handle,
+                        site.arg_base,
+                        site.arg_slots,
+                        site.arg_ref_base,
+                        site.arg_ref_slots,
+                        site.logical_arg_start,
+                        site.meta_at_call,
+                        site.meta_after_call,
+                        src_off
+                    );
+                }
+                RegOp::ReturnCallRef { call_idx, src_off } => {
+                    let site = cur_func.call_ref_sites[call_idx as usize];
+                    let callee_handle = match resolve_ref_callee(
+                        site,
+                        refs,
                         funcs,
                         inst_canonical,
                         canonical_lock,
@@ -2765,8 +2857,8 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                     break InnerExit::Bail { meta };
                 }
             }
-        }
-    };
+        })
+    })();
 
     cursors.inst = cur_inst;
     cursors.body = cur_body;
@@ -2778,5 +2870,5 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
     cursors.ip = ip;
     cursors.block_fuel = cur_block_fuel;
     cursors.active_local_slots = active_local_slots;
-    Ok(exit)
+    exit
 }

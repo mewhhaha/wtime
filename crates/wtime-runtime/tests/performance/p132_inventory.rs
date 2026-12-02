@@ -88,7 +88,7 @@ fn p132_eligible_functions_preserve_prepared_artifacts() {
     let mut total_prepared = 0usize;
     let mut total_declined = 0usize;
     for (name, bytes) in cases.iter().copied() {
-        let module = engine.compile(bytes).unwrap();
+        let module = compile_prepared(&engine, bytes);
         let body_count = module.data.inner.decoded().code.len();
         let prepared = module
             .data

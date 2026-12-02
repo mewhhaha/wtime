@@ -141,14 +141,16 @@ impl Store {
             .checked_add(module.data.inner.function_bounds()[body].stack_peak)
             .is_some_and(|h| h <= max_height);
         let heat = &module.data.heat[body];
-        let lowered: &[lowered::Op] = match module.data.lowered[body].get() {
-            Some(lowered) => lowered,
+        let (lowered, cold): (&[lowered::Op], bool) = match module.data.lowered[body].get() {
+            Some(lowered) => (lowered, false),
             None if !warm(heat.load(std::sync::atomic::Ordering::Relaxed), ops.len()) => {
-                &lowered::SLOW[..ops.len().min(lowered::SLOW.len())]
+                (&[], true)
             }
-            None => module.data.lowered[body].get_or_init(|| lowered::lower(module, body)),
+            None => (
+                module.data.lowered[body].get_or_init(|| lowered::lower(module, body)),
+                false,
+            ),
         };
-        let cold = std::ptr::eq(lowered.as_ptr(), lowered::SLOW.as_ptr());
         // Instructions run from their source in this run, added to the body's
         // heat when a cold run ends.
         let mut slow: u64 = 0;
@@ -159,28 +161,28 @@ impl Store {
                 }
             };
         }
-        let Some(mut lop) = lowered.get(*pc_ref).copied() else {
-            // Past the cold ops of a long body the general loop runs the
-            // instruction, which warms the body. Declined promises that it
-            // has been counted, as the top of the loop counts it.
-            if cold {
-                heat.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            #[cfg(any(feature = "performance-counters", feature = "opcode-coverage"))]
-            if let Some(op) = ops.get(*pc_ref) {
-                #[cfg(feature = "performance-counters")]
-                {
-                    self.perf.record(perf::Event::Dispatch, 1);
-                    self.perf.record(perf::Event::InstructionClone, 1);
-                    self.perf.record(
-                        perf::Event::InstructionBytes,
-                        perf::immediate_copy_bytes(&op.immediate),
-                    );
+        let mut lop = match lowered.get(*pc_ref) {
+            Some(&op) => op,
+            None if cold && *pc_ref < ops.len() => lowered::Op::Slow,
+            None => {
+                // Past the end of the body: let the general loop report it.
+                // Declined promises that it has been counted (if in bounds).
+                #[cfg(any(feature = "performance-counters", feature = "opcode-coverage"))]
+                if let Some(op) = ops.get(*pc_ref) {
+                    #[cfg(feature = "performance-counters")]
+                    {
+                        self.perf.record(perf::Event::Dispatch, 1);
+                        self.perf.record(perf::Event::InstructionClone, 1);
+                        self.perf.record(
+                            perf::Event::InstructionBytes,
+                            perf::immediate_copy_bytes(&op.immediate),
+                        );
+                    }
+                    #[cfg(feature = "opcode-coverage")]
+                    crate::coverage::record(op.opcode);
                 }
-                #[cfg(feature = "opcode-coverage")]
-                crate::coverage::record(op.opcode);
+                return Ok(Straight::Declined);
             }
-            return Ok(Straight::Declined);
         };
         loop {
             let pc = *pc_ref;
@@ -1043,6 +1045,7 @@ impl Store {
             // `next_source` in its order.
             lop = match lowered.get(*pc_ref) {
                 Some(&op) => op,
+                None if cold && *pc_ref < ops.len() => lowered::Op::Slow,
                 // Validated code ends with `end`; let the general loop report it.
                 None => {
                     cool!();

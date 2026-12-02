@@ -3,7 +3,7 @@ fn p061_preparation_and_activation_guards_remain_transactional() {
     let bytes = include_bytes!("../fixtures/performance/p047/p047_branch_loop.wasm");
     let engine =
         Engine::with_execution_policy(Config::default(), ExecutionPolicy::Register).unwrap();
-    let module = engine.compile(bytes).unwrap();
+    let module = compile_prepared(&engine, bytes);
     let prepared = module.data.register.as_ref().unwrap();
     assert_eq!(prepared.count(), 1);
     let function = prepared.function(0).unwrap();

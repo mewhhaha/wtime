@@ -53,7 +53,7 @@ fn p060_invalid_or_oversized_control_declines() {
     let bytes = include_bytes!("../fixtures/performance/p060/multivalue_table.wasm");
     let engine =
         Engine::with_execution_policy(Config::default(), ExecutionPolicy::Register).unwrap();
-    let mut source = engine.compile(bytes).unwrap();
+    let mut source = compile_prepared(&engine, bytes);
     assert_eq!(source.data.register.as_ref().unwrap().count(), 1);
     let function = source.data.register.as_ref().unwrap().function(0).unwrap();
     let Some(Operation::Table { targets, .. }) = function.lowered.program.operation(6) else {

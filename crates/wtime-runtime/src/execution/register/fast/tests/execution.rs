@@ -1891,3 +1891,793 @@ fn fast_register_store_peephole_lhs_imm_no_clobber_and_exact_func_import() {
         RunOutcome::Returned(vec![Value::I64(53)])
     );
 }
+
+#[test]
+fn fast_register_skips_eager_legacy_prepared_module() {
+    let wasm = wasm_mod(&[
+        sec(1, &[1, 0x60, 1, 0x7f, 1, 0x7f]),
+        sec(3, &[1, 0]),
+        sec(7, &[1, 1, b'f', 0, 0]),
+        sec(10, &{
+            let mut c = vec![1];
+            c.extend_from_slice(&body(&[], &[0x20, 0, 0x41, 1, 0x6a]));
+            c
+        }),
+    ]);
+    let eng = Engine::with_execution_policy(Config::default(), ExecutionPolicy::Register).unwrap();
+    let m = eng.compile(&wasm).unwrap();
+    assert!(
+        m.data.register.is_none(),
+        "non-diagnostic register-executor compile must skip dead legacy PreparedModule::prepare"
+    );
+    assert!(is_admitted(&m, 0));
+}
+
+#[test]
+fn fast_register_host_call_stays_fast_with_reentry_gc_roots_traps_exceptions_and_fuel() {
+    // Module with:
+    //  type 0: (i32) -> i32
+    //  type 1: (externref, i32) -> (externref, i32)
+    //  type 2: () -> i32
+    //  import 0: env.host_step : (i32) -> i32
+    //  import 1: env.host_gc : (externref, i32) -> (externref, i32)
+    //  import 2: env.host_boom : () -> i32
+    //  func 3 ("loop_host"): (n: i32) -> i32
+    //    loops n times calling host_step, accumulating mem0[0] + result, writing mem0[0]
+    //  func 4 ("tail_host"): (x: i32) -> i32
+    //    return_call 0 (tail call to host_step)
+    //  func 5 ("call_tail_host"): (x: i32) -> i32
+    //    call 4; i32.const 10; i32.add  (fast caller -> fast tail host -> fast caller!)
+    //  func 6 ("gc_host"): (r: externref, n: i32) -> i32
+    //    keeps `r` in local 0 AND on operand stack across `call 1` (host runs GC + re-enters Wasm!),
+    //    then checks both returned externref and preserved stack/local externref are non-null!
+    //  func 7 ("call_boom"): () -> i32
+    //    call 2 (host re-enters func 8 which traps, OR host returns an exception!)
+    //  func 8 ("inner_trap"): () -> i32
+    //    unreachable
+    //  func 9 ("inner_add"): (x: i32) -> i32
+    //    x + 7
+    let mut type_sec = vec![4];
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 0
+    type_sec.extend_from_slice(&[0x60, 2, 0x6f, 0x7f, 2, 0x6f, 0x7f]); // 1
+    type_sec.extend_from_slice(&[0x60, 0, 1, 0x7f]); // 2
+    type_sec.extend_from_slice(&[0x60, 2, 0x6f, 0x7f, 1, 0x7f]); // 3
+
+    let mut imp_sec = vec![3];
+    for (name, ty) in [("host_step", 0u8), ("host_gc", 1u8), ("host_boom", 2u8)] {
+        imp_sec.push(3);
+        imp_sec.extend_from_slice(b"env");
+        imp_sec.push(name.len() as u8);
+        imp_sec.extend_from_slice(name.as_bytes());
+        imp_sec.push(0x00);
+        imp_sec.push(ty);
+    }
+
+    let func_sec = vec![7, 0, 0, 0, 3, 2, 2, 0];
+    let mem_sec = vec![1, 0x00, 1];
+    let mut exp_sec = vec![8];
+    for (name, kind, idx) in [
+        ("loop_host", 0u8, 3u8),
+        ("tail_host", 0, 4),
+        ("call_tail_host", 0, 5),
+        ("gc_host", 0, 6),
+        ("call_boom", 0, 7),
+        ("inner_trap", 0, 8),
+        ("inner_add", 0, 9),
+        ("mem", 2, 0),
+    ] {
+        exp_sec.push(name.len() as u8);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(kind);
+        exp_sec.push(idx);
+    }
+
+    // func 3 (body 0): (n: i32) -> i32; locals: 1=acc, 2=i
+    let b0 = body(
+        &[(2, 0x7f)],
+        &[
+            0x02, 0x40, // block
+            0x03, 0x40, // loop
+            0x20, 0x02, 0x20, 0x00, 0x4e, 0x0d, 0x01, // if i >=s n break
+            // acc += host_step(i) + mem0[0]
+            0x20, 0x01, 0x20, 0x02, 0x10, 0x00, 0x41, 0x00, 0x28, 0x02, 0x00, 0x6a, 0x6a, 0x21,
+            0x01, // mem0[0] = acc
+            0x41, 0x00, 0x20, 0x01, 0x36, 0x02, 0x00, // i += 1; br 0
+            0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02, 0x0c, 0x00, 0x0b, 0x0b, 0x20, 0x01,
+        ],
+    );
+    // func 4 (body 1): return_call 0
+    let b1 = body(&[], &[0x20, 0x00, 0x12, 0x00]);
+    // func 5 (body 2): call 4; i32.const 10; i32.add
+    let b2 = body(&[], &[0x20, 0x00, 0x10, 0x04, 0x41, 0x0a, 0x6a]);
+    // func 6 (body 3): (r: externref, n: i32) -> i32
+    // Push `r` onto stack (stays live on operand stack across call!), then push `(r, n)` and `call 1`.
+    // Result on stack: [r_saved, r_ret, v_ret].
+    // Verify `!ref.is_null(r_ret)` and `!ref.is_null(r_saved)` and `!ref.is_null(local 0)`, return v_ret + checks.
+    let b3 = body(
+        &[(1, 0x7f)],
+        &[
+            0x20, 0x00, // push r_saved onto operand stack
+            0x20, 0x00, 0x20, 0x01, 0x10, 0x01, // call host_gc(r, n) -> (r_ret, v_ret)
+            0x21, 0x02, // local 2 = v_ret
+            0xd1, 0x45, // !is_null(r_ret)
+            0x20, 0x02, 0x6a, 0x21, 0x02, // local 2 += !is_null(r_ret)
+            0xd1, 0x45, // !is_null(r_saved)
+            0x20, 0x02, 0x6a, 0x21, 0x02, // local 2 += !is_null(r_saved)
+            0x20, 0x00, 0xd1, 0x45, // !is_null(local 0)
+            0x20, 0x02, 0x6a,
+        ],
+    );
+    // func 7 (body 4): call 2 (host_boom)
+    let b4 = body(&[], &[0x10, 0x02]);
+    // func 8 (body 5): unreachable
+    let b5 = body(&[], &[0x00]);
+    // func 9 (body 6): if x == 4 { drop(memory.grow(1)) }; x + 7
+    let b6 = body(
+        &[],
+        &[
+            0x20, 0x00, 0x41, 0x04, 0x46, 0x04, 0x40, 0x41, 0x01, 0x40, 0x00, 0x1a, 0x0b, 0x20,
+            0x00, 0x41, 0x07, 0x6a,
+        ],
+    );
+
+    let mut code_sec = vec![7];
+    for b in [&b0, &b1, &b2, &b3, &b4, &b5, &b6] {
+        code_sec.extend_from_slice(b);
+    }
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(2, &imp_sec),
+        sec(3, &func_sec),
+        sec(5, &mem_sec),
+        sec(7, &exp_sec),
+        sec(10, &code_sec),
+    ]);
+
+    // 1) Differential parity across Decoded vs Register for host calls, re-entry, memory grow in host,
+    //    GC rooting across host calls, tail host calls, traps + backtraces, and uncaught host exceptions!
+    let run_scenario = |policy: ExecutionPolicy, fuel_limit: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel_limit;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..7 {
+                assert!(is_admitted(&m, b), "body {b} should be admitted");
+                let f = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !f.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "body {b} must not emit RegOp::Bail"
+                );
+            }
+        }
+        let mut st = Store::new(&eng);
+        let inner_add_slot: Arc<std::sync::Mutex<Option<crate::Func>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let inner_trap_slot: Arc<std::sync::Mutex<Option<crate::Func>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mem_slot: Arc<std::sync::Mutex<Option<crate::Memory>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let boom_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let ex_tag = st.create_tag(crate::FuncType::default()).unwrap();
+
+        let add_ref = inner_add_slot.clone();
+        let mem_ref = mem_slot.clone();
+        let host_step = st
+            .create_host_func_with_caller(
+                crate::FuncType::new(vec![ValType::I32], vec![ValType::I32]),
+                move |caller, args| {
+                    let Value::I32(x) = args[0] else {
+                        return Err(trap("bad arg"));
+                    };
+                    // Re-enter Wasm (`inner_add`) AND grow memory 0 on iteration 2!
+                    let f_add = add_ref.lock().unwrap().unwrap();
+                    let RunOutcome::Returned(res) =
+                        caller.store().invoke(f_add, &[Value::I32(x * 2)])?
+                    else {
+                        return Err(trap("unexpected outcome"));
+                    };
+                    if x == 2
+                        && let Some(mem) = *mem_ref.lock().unwrap()
+                    {
+                        // Write into the newly grown page (grown inside `inner_add` when x*2 == 4)
+                        // and also mutate offset 0 so the caller's next load must see fresh memory!
+                        caller.store().write_memory(mem, 65536, &[42, 0, 0, 0])?;
+                    }
+                    Ok(res)
+                },
+            )
+            .unwrap();
+
+        let add_ref2 = inner_add_slot.clone();
+        let host_gc = st
+            .create_host_func_with_caller(
+                crate::FuncType::new(
+                    vec![ValType::EXTERNREF, ValType::I32],
+                    vec![ValType::EXTERNREF, ValType::I32],
+                ),
+                move |caller, args| {
+                    // Force a GC cycle while caller holds `externref` in local & operand stack!
+                    let _ = caller.store().collect();
+                    let f_add = add_ref2.lock().unwrap().unwrap();
+                    let RunOutcome::Returned(res) = caller.store().invoke(f_add, &[args[1]])?
+                    else {
+                        return Err(trap("unexpected"));
+                    };
+                    Ok(vec![args[0], res[0]])
+                },
+            )
+            .unwrap();
+
+        let trap_ref = inner_trap_slot.clone();
+        let mode_ref = boom_mode.clone();
+        let host_boom = st
+            .create_host_func_with_outcome(
+                crate::FuncType::new(vec![], vec![ValType::I32]),
+                move |caller, _| match mode_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => {
+                        let f_trap = trap_ref.lock().unwrap().unwrap();
+                        caller.store().invoke(f_trap, &[])
+                    }
+                    _ => {
+                        let ex = caller.store().create_exception(ex_tag, &[])?;
+                        Ok(RunOutcome::Exception(ex))
+                    }
+                },
+            )
+            .unwrap();
+
+        let mut lnk = Linker::new(&eng);
+        lnk.define("env", "host_step", External::Func(host_step))
+            .unwrap();
+        lnk.define("env", "host_gc", External::Func(host_gc))
+            .unwrap();
+        lnk.define("env", "host_boom", External::Func(host_boom))
+            .unwrap();
+        let ins = lnk.instantiate(&mut st, &m).unwrap();
+        let External::Func(f_loop) = ins.export(&st, "loop_host").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_tail) = ins.export(&st, "tail_host").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_call_tail) = ins.export(&st, "call_tail_host").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_gc) = ins.export(&st, "gc_host").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_boom) = ins.export(&st, "call_boom").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_inner_trap) = ins.export(&st, "inner_trap").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_inner_add) = ins.export(&st, "inner_add").unwrap() else {
+            panic!();
+        };
+        let External::Memory(mem_h) = ins.export(&st, "mem").unwrap() else {
+            panic!();
+        };
+        *inner_add_slot.lock().unwrap() = Some(f_inner_add);
+        *inner_trap_slot.lock().unwrap() = Some(f_inner_trap);
+        *mem_slot.lock().unwrap() = Some(mem_h);
+
+        let r_loop = st.invoke(f_loop, &[Value::I32(5)]);
+        let f_after_loop = st.current_fuel;
+        let r_tail = st.invoke(f_tail, &[Value::I32(11)]);
+        let f_after_tail = st.current_fuel;
+        let r_call_tail = st.invoke(f_call_tail, &[Value::I32(11)]);
+        let f_after_call_tail = st.current_fuel;
+        let ext = st.create_extern_ref(42).unwrap();
+        let r_gc = st.invoke(f_gc, &[ext, Value::I32(100)]);
+        let f_after_gc = st.current_fuel;
+
+        boom_mode.store(0, std::sync::atomic::Ordering::Relaxed);
+        let r_trap = st.invoke(f_boom, &[]);
+
+        boom_mode.store(1, std::sync::atomic::Ordering::Relaxed);
+        let r_exn = st.invoke(f_boom, &[]);
+
+        (
+            r_loop,
+            f_after_loop,
+            r_tail,
+            f_after_tail,
+            r_call_tail,
+            f_after_call_tail,
+            r_gc,
+            f_after_gc,
+            r_trap,
+            matches!(r_exn, Ok(RunOutcome::Exception(_))),
+        )
+    };
+
+    let dec = run_scenario(ExecutionPolicy::Decoded, None);
+    let reg = run_scenario(ExecutionPolicy::Register, None);
+    assert_eq!(dec.0, reg.0);
+    assert_eq!(dec.2, reg.2);
+    assert_eq!(dec.4, reg.4);
+    assert_eq!(dec.6, reg.6);
+    assert_eq!(
+        dec.6.as_ref().unwrap(),
+        &RunOutcome::Returned(vec![Value::I32(110)])
+    );
+    assert_eq!(dec.8, reg.8);
+    let trap_err = reg.8.as_ref().unwrap_err();
+    assert_eq!(trap_err.backtrace().len(), 2);
+    assert_eq!(
+        trap_err.backtrace()[0].func_name.as_deref(),
+        Some("inner_trap")
+    );
+    assert_eq!(
+        trap_err.backtrace()[1].func_name.as_deref(),
+        Some("call_boom")
+    );
+    assert!(dec.9 && reg.9);
+
+    // 2) Exact source-level fuel parity across EVERY fuel limit 0..=80 for host-calling loops!
+    for fuel in 0..=80u64 {
+        let dec_f = run_scenario(ExecutionPolicy::Decoded, Some(fuel));
+        let reg_f = run_scenario(ExecutionPolicy::Register, Some(fuel));
+        assert_eq!(
+            dec_f.0, reg_f.0,
+            "loop_host outcome mismatch at fuel={fuel}"
+        );
+        assert_eq!(
+            dec_f.1, reg_f.1,
+            "loop_host remaining fuel mismatch at fuel={fuel}"
+        );
+        assert_eq!(
+            dec_f.2, reg_f.2,
+            "tail_host outcome mismatch at fuel={fuel}"
+        );
+        assert_eq!(dec_f.3, reg_f.3, "tail_host fuel mismatch at fuel={fuel}");
+        assert_eq!(
+            dec_f.4, reg_f.4,
+            "call_tail_host outcome mismatch at fuel={fuel}"
+        );
+        assert_eq!(
+            dec_f.5, reg_f.5,
+            "call_tail_host fuel mismatch at fuel={fuel}"
+        );
+        assert_eq!(dec_f.6, reg_f.6, "gc_host outcome mismatch at fuel={fuel}");
+        assert_eq!(dec_f.7, reg_f.7, "gc_host fuel mismatch at fuel={fuel}");
+    }
+}
+
+#[test]
+fn fast_register_dense_memory64_parity_bounds_overflow_and_demotion() {
+    // Memory64 (flags=0x05 -> i64 + max): initial 2 pages (128 KiB), max past DENSE_MAX_BYTES!
+    let mut mem_sec = vec![1, 0x05];
+    leb_u32(&mut mem_sec, 2);
+    leb_u32(
+        &mut mem_sec,
+        (crate::linear::DENSE_MAX_BYTES / 65536 + 8) as u32,
+    );
+
+    // Types:
+    //  0: (i64, i32) -> i32     ("rw32": store32 + load32 + store8 + load8_u + load16_u)
+    //  1: (i64, i64) -> i64     ("rw64": store64 + load64 + v128 store/load)
+    //  2: (i64) -> i32          ("load_off4": i32.load offset=4, tests u64 overflow!)
+    //  3: (i64, i64, i64) -> i64 ("copy_fill_grow": memory.fill + memory.copy + memory.grow)
+    let mut type_sec = vec![4];
+    type_sec.extend_from_slice(&[0x60, 2, 0x7e, 0x7f, 1, 0x7f]); // 0
+    type_sec.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 1, 0x7e]); // 1
+    type_sec.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7f]); // 2
+    type_sec.extend_from_slice(&[0x60, 3, 0x7e, 0x7e, 0x7e, 1, 0x7e]); // 3
+
+    let func_sec = vec![4, 0, 1, 2, 3];
+    let mut exp_sec = vec![5];
+    for (name, kind, idx) in [
+        ("rw32", 0u8, 0u8),
+        ("rw64", 0, 1),
+        ("load_off4", 0, 2),
+        ("copy_fill_grow", 0, 3),
+        ("mem", 2, 0),
+    ] {
+        exp_sec.push(name.len() as u8);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(kind);
+        exp_sec.push(idx);
+    }
+
+    // Body 0 ("rw32"): mem[addr] = val; mem8[addr] = val as u8 ^ 0x55; return mem32[addr] + mem16_u[addr] + mem8_u[addr]
+    let b0 = body(
+        &[],
+        &[
+            0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x00, // i32.store
+            0x20, 0x00, 0x20, 0x01, 0x41, 0xd5, 0x00, 0x73, 0x3a, 0x00, 0x00, // i32.store8
+            0x20, 0x00, 0x28, 0x02, 0x00, // i32.load
+            0x20, 0x00, 0x2f, 0x01, 0x00, // i32.load16_u
+            0x6a, // add
+            0x20, 0x00, 0x2d, 0x00, 0x00, // i32.load8_u
+            0x6a,
+        ],
+    );
+    // Body 1 ("rw64"): mem64[addr] = val; v128.store(addr, splat64(val)); return mem64[addr] ^ extract_lane(v128.load(addr), 1)
+    let mut b1_code = vec![
+        0x20, 0x00, 0x20, 0x01, 0x37, 0x03, 0x00, // i64.store
+        0x20, 0x00, 0x20, 0x01, // addr, val
+    ];
+    simd_op(&mut b1_code, 0x12); // i64x2.splat
+    simd_op(&mut b1_code, 0x0b); // v128.store
+    b1_code.extend_from_slice(&[0x03, 0x00]); // align=3, offset=0
+    b1_code.extend_from_slice(&[0x20, 0x00, 0x29, 0x03, 0x00]); // i64.load
+    b1_code.push(0x20);
+    b1_code.push(0x00);
+    simd_op(&mut b1_code, 0x00); // v128.load
+    b1_code.extend_from_slice(&[0x03, 0x00]);
+    simd_op(&mut b1_code, 0x1d); // i64x2.extract_lane 1
+    b1_code.push(0x01);
+    b1_code.push(0x85); // i64.xor
+    let b1 = body(&[], &b1_code);
+
+    // Body 2 ("load_off4"): i32.load offset=4
+    let b2 = body(&[], &[0x20, 0x00, 0x28, 0x02, 0x04]);
+
+    // Body 3 ("copy_fill_grow"): (dst, len, grow_pages) -> old_pages
+    let b3 = body(
+        &[],
+        &[
+            0x20, 0x00, 0x41, 0x2a, 0x20, 0x01, 0xfc, 0x0b,
+            0x00, // memory.fill(dst, 0x2a, len)
+            0x20, 0x00, 0x42, 0x40, 0x7c, 0x20, 0x00, 0x20, 0x01, 0xfc, 0x0a, 0x00,
+            0x00, // memory.copy(dst+64, dst, len)
+            0x20, 0x02, 0x40, 0x00, // memory.grow(grow_pages)
+        ],
+    );
+
+    let mut code_sec = vec![4];
+    for b in [&b0, &b1, &b2, &b3] {
+        code_sec.extend_from_slice(b);
+    }
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(3, &func_sec),
+        sec(5, &mem_sec),
+        sec(7, &exp_sec),
+        sec(10, &code_sec),
+    ]);
+
+    let mut results = Vec::new();
+    for policy in [ExecutionPolicy::Decoded, ExecutionPolicy::Register] {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.max_memory_bytes = (crate::linear::DENSE_MAX_BYTES + (4 << 20)) as u64;
+        cfg.limits.max_store_memory_bytes = (crate::linear::DENSE_MAX_BYTES + (4 << 20)) as u64;
+        cfg.limits.fuel = Some(500);
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        let mut st = Store::new(&eng);
+        let ins = Linker::new(&eng).instantiate(&mut st, &m).unwrap();
+        let External::Func(rw32) = ins.export(&st, "rw32").unwrap() else {
+            panic!();
+        };
+        let External::Func(rw64) = ins.export(&st, "rw64").unwrap() else {
+            panic!();
+        };
+        let External::Func(load_off4) = ins.export(&st, "load_off4").unwrap() else {
+            panic!();
+        };
+        let External::Func(cfg_fn) = ins.export(&st, "copy_fill_grow").unwrap() else {
+            panic!();
+        };
+        let External::Memory(mem_h) = ins.export(&st, "mem").unwrap() else {
+            panic!();
+        };
+
+        // First write promotes memory64 to dense!
+        let r0 = st.invoke(rw32, &[Value::I64(16), Value::I32(0x1234_5678)]);
+        let f0 = st.current_fuel;
+        if policy == ExecutionPolicy::Register {
+            assert!(
+                st.mems[mem_h.0.index].bytes.is_dense(),
+                "memory64 <= DENSE_MAX_BYTES must promote to dense"
+            );
+        }
+        // Dense memory64 in-bounds hit (including exact edge 131072 - 4 = 131068) & v128 hit:
+        let r1 = st.invoke(rw32, &[Value::I64(131_068), Value::I32(0x7654_3210)]);
+        let f1 = st.current_fuel;
+        let r2 = st.invoke(
+            rw64,
+            &[Value::I64(65_536), Value::I64(0x1122_3344_5566_7788)],
+        );
+        let f2 = st.current_fuel;
+        // CRITICAL: 0x1_0000_0000 (4 GiB) MUST trap OOB and NOT truncate to 0!
+        let r_4gib = st.invoke(rw32, &[Value::I64(1i64 << 32), Value::I32(1)]);
+        let f_4gib = st.current_fuel;
+        assert_eq!(
+            r_4gib.as_ref().unwrap_err().trap_code,
+            Some(crate::TrapCode::MemoryOutOfBounds)
+        );
+        // CRITICAL: u64::MAX - 2 with offset=4 MUST trap address overflow!
+        let r_ovf = st.invoke(load_off4, &[Value::I64((u64::MAX - 2) as i64)]);
+        let f_ovf = st.current_fuel;
+        assert_eq!(
+            r_ovf.as_ref().unwrap_err().trap_code,
+            Some(crate::TrapCode::MemoryOutOfBounds)
+        );
+        // Exact OOB edge: 131069 + 4 > 131072 traps!
+        let r_edge = st.invoke(rw32, &[Value::I64(131_069), Value::I32(1)]);
+        assert_eq!(
+            r_edge.as_ref().unwrap_err().trap_code,
+            Some(crate::TrapCode::MemoryOutOfBounds)
+        );
+        // Dense memory.fill + memory.copy + grow past DENSE_MAX_BYTES -> demotes to sparse!
+        let grow_pages = (crate::linear::DENSE_MAX_BYTES / 65536) as i64;
+        let r_grow = st.invoke(
+            cfg_fn,
+            &[Value::I64(1024), Value::I64(32), Value::I64(grow_pages)],
+        );
+        if policy == ExecutionPolicy::Register {
+            assert!(
+                !st.mems[mem_h.0.index].bytes.is_dense(),
+                "memory64 grown past DENSE_MAX_BYTES must demote cleanly to sparse"
+            );
+        }
+        // Access in newly grown sparse region past 64 MiB!
+        let high_addr = (crate::linear::DENSE_MAX_BYTES + 4096) as i64;
+        let r_sparse = st.invoke(rw32, &[Value::I64(high_addr), Value::I32(99)]);
+
+        results.push(vec![
+            (r0, f0),
+            (r1, f1),
+            (r2, f2),
+            (r_4gib, f_4gib),
+            (r_ovf, f_ovf),
+            (r_edge, None),
+            (r_grow, None),
+            (r_sparse, None),
+        ]);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+#[test]
+fn fast_register_br_on_null_br_on_non_null_call_ref_and_backtraces_parity() {
+    // Types:
+    //  0: (i32) -> i32
+    //  1: (funcref, i32) -> i32          ("br_null_nonnull_call_ref")
+    //  2: (funcref, i32) -> i32          ("tail_call_ref")
+    //  3: (i32) -> i32                   (same as 0, helper)
+    //  import 0: env.host_inc : (i32) -> i32
+    //  func 1 ("guest_mul3"): (i32) -> i32  { x * 3 }
+    //  func 2 ("guest_trap"): (i32) -> i32  { unreachable }
+    //  func 3 ("dispatch_ref"): (r: (ref null 0), x: i32) -> i32
+    //    Uses `br_on_null`, `br_on_non_null` (with stack-shift moves AND direct branches),
+    //    and `call_ref 0`!
+    //  func 4 ("tail_dispatch_ref"): (r: (ref null 0), x: i32) -> i32
+    //    Uses `return_call_ref 0`!
+    //  func 5 ("call_null_ref"): (x: i32) -> i32
+    //    Calls `call_ref 0` on `ref.null 0` (traps NullReference with backtrace!)
+    let mut type_sec = vec![4];
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // type 0: (i32) -> i32
+    type_sec.extend_from_slice(&[0x60, 2, 0x63, 0x00, 0x7f, 1, 0x7f]); // type 1: ((ref null 0), i32) -> i32
+    type_sec.extend_from_slice(&[0x60, 0, 1, 0x64, 0x00]); // type 2: () -> (ref 0)
+    type_sec.extend_from_slice(&[0x60, 0, 2, 0x7f, 0x64, 0x00]); // type 3: () -> (i32, (ref 0))
+
+    let mut imp_sec = vec![1, 3, b'e', b'n', b'v', 8];
+    imp_sec.extend_from_slice(b"host_inc");
+    imp_sec.extend_from_slice(&[0x00, 0x00]); // func 0: type 0
+
+    let func_sec = vec![5, 0, 0, 1, 1, 0];
+    // Declarative elem segment declaring funcs 0, 1, 2 for `ref.func`.
+    let elem_sec = vec![1, 0x03, 0x00, 3, 0, 1, 2];
+    let mut exp_sec = vec![6];
+    for (name, idx) in [
+        ("guest_mul3", 1u8),
+        ("guest_trap", 2),
+        ("dispatch_ref", 3),
+        ("tail_dispatch_ref", 4),
+        ("call_null_ref", 5),
+        ("host_inc", 0),
+    ] {
+        exp_sec.push(name.len() as u8);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(0x00);
+        exp_sec.push(idx);
+    }
+
+    // body 0 (func 1 "guest_mul3"): x * 3
+    let b0 = body(&[], &[0x20, 0x00, 0x41, 0x03, 0x6c]);
+    // body 1 (func 2 "guest_trap"): unreachable
+    let b1 = body(&[], &[0x00]);
+    // body 2 (func 3 "dispatch_ref"): (r: (ref null 0), x: i32) -> i32
+    let b2 = {
+        let mut p = vec![1, 1, 0x63, 0x00]; // local 2: (ref null 0)
+        p.extend_from_slice(&[
+            0x02, 0x7f, // block $is_null (result i32)
+            0x41, 0xe7, 0x07, // dummy 999 below result to exercise MoveRange on br_on_null
+            0x20, 0x01, 0x41, 0xe4, 0x00, 0x6a, // x + 100
+            0x20, 0x00, // local.get 0 (r)
+            0xd5, 0x00, // br_on_null 0 ($is_null)
+            // Fallthrough (non-null): stack = [999, x+100, non_null_r]
+            0x21, 0x02, // local.set 2 = r
+            0x1a, 0x1a, // drop x+100, drop 999
+            // Inner block (type 3: () -> (i32, (ref 0))) testing br_on_non_null fallthrough + taken with MoveRange/MoveRefRange!
+            0x02, 0x03, // block $got (type 3: () -> (i32, (ref 0)))
+            0x41, 0x11, // dummy 17
+            0x20, 0x01, // x
+            0xd0, 0x00, // ref.null 0
+            0xd6, 0x00, // br_on_non_null $got (NOT taken: consumes null, leaves [17, x])
+            0x20, 0x02, // local.get 2 (non-null r!)
+            0xd6, 0x00, // br_on_non_null $got (TAKEN: moves [x, r] over dummy 17!)
+            0x00, // unreachable
+            0x0b, // end $got -> stack = [x, (ref 0)]
+            0x14, 0x00, // call_ref 0!
+            0x0b, // end $is_null
+            0x0b, // end func
+        ]);
+        let mut out = Vec::new();
+        leb_u32(&mut out, p.len() as u32);
+        out.extend_from_slice(&p);
+        out
+    };
+    // body 3 (func 4 "tail_dispatch_ref"): return_call_ref 0
+    let b3 = body(&[], &[0x20, 0x01, 0x20, 0x00, 0x15, 0x00]);
+    // body 4 (func 5 "call_null_ref"): x; ref.null 0; call_ref 0
+    let b4 = body(&[], &[0x20, 0x00, 0xd0, 0x00, 0x14, 0x00]);
+
+    let mut code_sec = vec![5];
+    for b in [&b0, &b1, &b2, &b3, &b4] {
+        code_sec.extend_from_slice(b);
+    }
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(2, &imp_sec),
+        sec(3, &func_sec),
+        sec(7, &exp_sec),
+        sec(9, &elem_sec),
+        sec(10, &code_sec),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy, fuel: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..5 {
+                assert!(is_admitted(&m, b), "body {b} must be admitted");
+                let ff = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "body {b} must compile with zero RegOp::Bail"
+                );
+            }
+        }
+        let mut st = Store::new(&eng);
+        let host_inc = st
+            .create_host_func(
+                crate::FuncType::new(vec![ValType::I32], vec![ValType::I32]),
+                |a| {
+                    let Value::I32(v) = a[0] else {
+                        return Err(trap("bad arg"));
+                    };
+                    Ok(vec![Value::I32(v + 1)])
+                },
+            )
+            .unwrap();
+        let mut lnk = Linker::new(&eng);
+        lnk.define("env", "host_inc", External::Func(host_inc))
+            .unwrap();
+        let ins = lnk.instantiate(&mut st, &m).unwrap();
+        let External::Func(f_mul3) = ins.export(&st, "guest_mul3").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_trap) = ins.export(&st, "guest_trap").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_disp) = ins.export(&st, "dispatch_ref").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_tail) = ins.export(&st, "tail_dispatch_ref").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_null) = ins.export(&st, "call_null_ref").unwrap() else {
+            panic!();
+        };
+        let null_val = Value::Ref(RefValue::Null(crate::HeapType::Defined(crate::TypeIdx(0))));
+
+        let r_null_br = st.invoke(f_disp, &[null_val, Value::I32(5)]);
+        let fu1 = st.current_fuel;
+        let r_guest_ref = st.invoke(f_disp, &[Value::Ref(RefValue::Func(f_mul3)), Value::I32(7)]);
+        let fu2 = st.current_fuel;
+        let r_host_ref = st.invoke(
+            f_disp,
+            &[Value::Ref(RefValue::Func(host_inc)), Value::I32(9)],
+        );
+        let fu3 = st.current_fuel;
+        let r_trap_ref = st.invoke(f_disp, &[Value::Ref(RefValue::Func(f_trap)), Value::I32(1)]);
+        let fu4 = st.current_fuel;
+        let r_tail_guest = st.invoke(f_tail, &[Value::Ref(RefValue::Func(f_mul3)), Value::I32(8)]);
+        let fu5 = st.current_fuel;
+        let r_tail_host = st.invoke(
+            f_tail,
+            &[Value::Ref(RefValue::Func(host_inc)), Value::I32(41)],
+        );
+        let fu6 = st.current_fuel;
+        let r_tail_trap = st.invoke(f_tail, &[Value::Ref(RefValue::Func(f_trap)), Value::I32(1)]);
+        let r_call_null = st.invoke(f_null, &[Value::I32(3)]);
+
+        vec![
+            (r_null_br, fu1),
+            (r_guest_ref, fu2),
+            (r_host_ref, fu3),
+            (r_trap_ref, fu4),
+            (r_tail_guest, fu5),
+            (r_tail_host, fu6),
+            (r_tail_trap, None),
+            (r_call_null, None),
+        ]
+    };
+
+    let dec = run_case(ExecutionPolicy::Decoded, None);
+    let reg = run_case(ExecutionPolicy::Register, None);
+    assert_eq!(dec, reg);
+    assert_eq!(
+        dec[0].0.as_ref().unwrap(),
+        &RunOutcome::Returned(vec![Value::I32(105)])
+    );
+    assert_eq!(
+        dec[1].0.as_ref().unwrap(),
+        &RunOutcome::Returned(vec![Value::I32(21)])
+    );
+    assert_eq!(
+        dec[2].0.as_ref().unwrap(),
+        &RunOutcome::Returned(vec![Value::I32(10)])
+    );
+    assert_eq!(
+        dec[4].0.as_ref().unwrap(),
+        &RunOutcome::Returned(vec![Value::I32(24)])
+    );
+    assert_eq!(
+        dec[5].0.as_ref().unwrap(),
+        &RunOutcome::Returned(vec![Value::I32(42)])
+    );
+
+    // Verify backtraces on fast-tier call_ref trap, return_call_ref trap, and null call_ref trap!
+    let trap_bt = reg[3].0.as_ref().unwrap_err();
+    assert_eq!(trap_bt.backtrace().len(), 2);
+    assert_eq!(
+        trap_bt.backtrace()[0].func_name.as_deref(),
+        Some("guest_trap")
+    );
+    assert_eq!(
+        trap_bt.backtrace()[1].func_name.as_deref(),
+        Some("dispatch_ref")
+    );
+
+    let tail_bt = reg[6].0.as_ref().unwrap_err();
+    assert_eq!(tail_bt.backtrace().len(), 1);
+    assert_eq!(
+        tail_bt.backtrace()[0].func_name.as_deref(),
+        Some("guest_trap")
+    );
+
+    let null_bt = reg[7].0.as_ref().unwrap_err();
+    assert_eq!(null_bt.trap_code, Some(crate::TrapCode::NullReference));
+    assert_eq!(null_bt.backtrace().len(), 1);
+    assert_eq!(
+        null_bt.backtrace()[0].func_name.as_deref(),
+        Some("call_null_ref")
+    );
+
+    // Exact source-level fuel parity across EVERY fuel budget 0..=30!
+    for fuel in 0..=30u64 {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel)),
+            run_case(ExecutionPolicy::Register, Some(fuel)),
+            "fuel parity mismatch at fuel={fuel}"
+        );
+    }
+}

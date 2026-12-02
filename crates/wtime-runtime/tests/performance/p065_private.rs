@@ -31,7 +31,7 @@ fn p065_root_barrier_recipes_are_complete() {
             1,
         ),
     ] {
-        let module = engine.compile(bytes).unwrap();
+        let module = compile_prepared(&engine, bytes);
         let lowered = &module
             .data
             .register

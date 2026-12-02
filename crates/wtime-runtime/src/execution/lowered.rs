@@ -363,12 +363,6 @@ fn arity16(params: usize, results: usize) -> Option<(u16, u16)> {
 
 /// Lowers body `body` of `module`. Positions and arities that do not fit the
 /// compact fields leave the instruction `Slow`.
-/// The ops of a cold body: Slow for each of its first `SLOW.len()`
-/// instructions, so that each runs from its source. Instructions past these
-/// leave the run to the general loop, as at the end of a body. Read-only
-/// data, paged in as far as cold bodies reach.
-pub(crate) static SLOW: [Op; 1 << 16] = [Op::Slow; 1 << 16];
-
 #[inline(never)]
 pub(crate) fn lower(module: &Module, body: usize) -> Box<[Op]> {
     let code = &module.data.inner.decoded().code[body];

@@ -5,8 +5,8 @@ use super::admission::{
 };
 use super::op::RegOp;
 use super::{
-    BLOCK_META_NONE, BlockMeta, BulkMemArg, CallIndirectSite, CallSite, FastFunction, FastType,
-    MAX_BLOCK_OPS, MAX_FAST_BLOCKS, MAX_FAST_PREFIX_COPIES, MAX_FAST_STACK_TYPES,
+    BLOCK_META_NONE, BlockMeta, BulkMemArg, CallIndirectSite, CallRefSite, CallSite, FastFunction,
+    FastType, MAX_BLOCK_OPS, MAX_FAST_BLOCKS, MAX_FAST_PREFIX_COPIES, MAX_FAST_STACK_TYPES,
     MAX_FAST_STATIC_LABELS, MAX_FN_INSNS, MAX_FN_SLOTS, MemGenArg, SimdMemArg, StaticLabel,
 };
 use crate::{Immediate, IndexType, Module, ValType};
@@ -240,10 +240,10 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
             0x05 => {
                 is_block_start[pc + 1] = true;
             }
-            0x00 | 0x0c..=0x0f => {
+            0x00 | 0x0c..=0x0f | 0xd5 | 0xd6 => {
                 is_block_start[pc + 1] = true;
             }
-            0x10..=0x13 => {
+            0x10..=0x15 => {
                 is_block_start[pc + 1] = true;
                 has_loops_or_calls = true;
             }
@@ -274,6 +274,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
     let mut bulk_args: Vec<BulkMemArg> = Vec::new();
     let mut call_sites: Vec<CallSite> = Vec::new();
     let mut call_indirect_sites: Vec<CallIndirectSite> = Vec::new();
+    let mut call_ref_sites: Vec<CallRefSite> = Vec::new();
     let mut table_ranges: Vec<Range<u32>> = Vec::new();
     let mut table_targets: Vec<u32> = Vec::new();
     let mut blocks: Vec<BlockMeta> = Vec::new();
@@ -1587,6 +1588,139 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 );
                 dead = true;
             }
+            0x14 => {
+                // call_ref type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let callee_ft = decoded.types.get(type_idx as usize)?;
+                let arg_count = callee_ft.params.len();
+                let mut arg_slots = 0u16;
+                let mut arg_ref_slots = 0u16;
+                for &t in &callee_ft.params {
+                    let fty = FastType::from_val(t)?;
+                    arg_slots = arg_slots.checked_add(fty.slots())?;
+                    arg_ref_slots = arg_ref_slots.checked_add(fty.ref_slots())?;
+                }
+                // Flush before popping the funcref so `meta_at_call` preserves
+                // `[args..., funcref]` on the canonical stack if this call bails.
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let meta_at_call = push_meta(
+                    pc,
+                    &vstack,
+                    &labels,
+                    &mut blocks,
+                    &mut stack_types,
+                    &mut static_labels,
+                )?;
+                let ref_slot = vstack.pop()?;
+                if ref_slot.ty != FastType::Ref {
+                    return None;
+                }
+                let callee_ref_reg = ref_slot.slot_off;
+                let arg_start = vstack.len().checked_sub(arg_count)?;
+                let arg_base = slot_top(&vstack[..arg_start]);
+                let arg_ref_base = ref_top(&vstack[..arg_start]);
+                vstack.truncate(arg_start);
+                let meta_after_call = push_meta(
+                    pc + 1,
+                    &vstack,
+                    &labels,
+                    &mut blocks,
+                    &mut stack_types,
+                    &mut static_labels,
+                )?;
+                let call_idx = call_ref_sites.len() as u32;
+                call_ref_sites.push(CallRefSite {
+                    type_idx,
+                    callee_ref_reg,
+                    arg_base,
+                    arg_slots,
+                    arg_ref_base,
+                    arg_ref_slots,
+                    logical_arg_start: arg_start as u16,
+                    meta_at_call,
+                    meta_after_call,
+                });
+                ops.push(RegOp::CallRef { call_idx, src_off });
+                let mut off = arg_base;
+                let mut roff = arg_ref_base;
+                for &rt in &callee_ft.results {
+                    let ty = FastType::from_val(rt)?;
+                    let s = if ty == FastType::Ref { roff } else { off };
+                    vstack.push(VSlot {
+                        src: VVal::Slot(s),
+                        slot_off: s,
+                        ty,
+                    });
+                    off += ty.slots();
+                    roff += ty.ref_slots();
+                }
+                max_slots = max_slots.max(off as usize);
+                max_ref_slots = max_ref_slots.max(roff as usize);
+                close_block(
+                    &mut in_block,
+                    &mut cur_block_ip,
+                    &mut cur_block_meta,
+                    &mut cur_block_ops,
+                    &mut ops,
+                    &mut blocks,
+                );
+            }
+            0x15 => {
+                // return_call_ref type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let callee_ft = decoded.types.get(type_idx as usize)?;
+                let arg_count = callee_ft.params.len();
+                let mut arg_slots = 0u16;
+                let mut arg_ref_slots = 0u16;
+                for &t in &callee_ft.params {
+                    let fty = FastType::from_val(t)?;
+                    arg_slots = arg_slots.checked_add(fty.slots())?;
+                    arg_ref_slots = arg_ref_slots.checked_add(fty.ref_slots())?;
+                }
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let meta_at_call = push_meta(
+                    pc,
+                    &vstack,
+                    &labels,
+                    &mut blocks,
+                    &mut stack_types,
+                    &mut static_labels,
+                )?;
+                let ref_slot = vstack.pop()?;
+                if ref_slot.ty != FastType::Ref {
+                    return None;
+                }
+                let callee_ref_reg = ref_slot.slot_off;
+                let arg_start = vstack.len().checked_sub(arg_count)?;
+                let arg_base = slot_top(&vstack[..arg_start]);
+                let arg_ref_base = ref_top(&vstack[..arg_start]);
+                let call_idx = call_ref_sites.len() as u32;
+                call_ref_sites.push(CallRefSite {
+                    type_idx,
+                    callee_ref_reg,
+                    arg_base,
+                    arg_slots,
+                    arg_ref_base,
+                    arg_ref_slots,
+                    logical_arg_start: arg_start as u16,
+                    meta_at_call,
+                    meta_after_call: BLOCK_META_NONE,
+                });
+                ops.push(RegOp::ReturnCallRef { call_idx, src_off });
+                close_block(
+                    &mut in_block,
+                    &mut cur_block_ip,
+                    &mut cur_block_meta,
+                    &mut cur_block_ops,
+                    &mut ops,
+                    &mut blocks,
+                );
+                dead = true;
+            }
             0x1a => {
                 // drop
                 vstack.pop()?;
@@ -1978,6 +2112,130 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     &mut max_ref_slots,
                     &mut cur_block_ops,
                     &mut pc,
+                );
+            }
+            0xd5 | 0xd6 => {
+                // br_on_null / br_on_non_null depth
+                let Immediate::Index(depth) = insn.immediate else {
+                    return None;
+                };
+                let depth = depth as usize;
+                let on_null = insn.opcode == 0xd5;
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let ref_slot = *vstack.last()?;
+                if ref_slot.ty != FastType::Ref {
+                    return None;
+                }
+                let r_ref = ref_slot.slot_off;
+                let branch_stack: &[VSlot] = if on_null {
+                    &vstack[..vstack.len() - 1]
+                } else {
+                    &vstack[..]
+                };
+                if depth == labels.len() {
+                    let count = result_types.len();
+                    let start = branch_stack.len().checked_sub(count)?;
+                    let base = slot_top(&branch_stack[..start]);
+                    let ref_base = ref_top(&branch_stack[..start]);
+                    let skip_ip = ops.len();
+                    ops.push(if on_null {
+                        RegOp::BrIfNonNull {
+                            r: r_ref,
+                            target: (skip_ip + 2) as u32,
+                        }
+                    } else {
+                        RegOp::BrIfNull {
+                            r: r_ref,
+                            target: (skip_ip + 2) as u32,
+                        }
+                    });
+                    ops.push(RegOp::Return {
+                        base,
+                        count: result_reg_slots,
+                        ref_base,
+                        ref_count: result_ref_slots,
+                    });
+                } else {
+                    let idx = labels.len().checked_sub(depth + 1)?;
+                    let label = &labels[idx];
+                    let target_pc = if label.loop_ {
+                        label.start
+                    } else {
+                        label.end + 1
+                    };
+                    let (arity, arity_slots, arity_ref_slots) = if label.loop_ {
+                        (label.params.len(), label.param_slots, label.param_ref_slots)
+                    } else {
+                        (
+                            label.results.len(),
+                            label.result_slots,
+                            label.result_ref_slots,
+                        )
+                    };
+                    let src_start = branch_stack.len().checked_sub(arity)?;
+                    let src_base = slot_top(&branch_stack[..src_start]);
+                    let src_ref_base = ref_top(&branch_stack[..src_start]);
+                    let dst_base = label.base_slot;
+                    let dst_ref_base = label.base_ref_slot;
+                    let move_reg = arity_slots > 0 && src_base != dst_base;
+                    let move_ref = arity_ref_slots > 0 && src_ref_base != dst_ref_base;
+                    if move_reg || move_ref {
+                        let skip_ip = ops.len();
+                        let skip_count = 1 + usize::from(move_reg) + usize::from(move_ref) + 1;
+                        ops.push(if on_null {
+                            RegOp::BrIfNonNull {
+                                r: r_ref,
+                                target: (skip_ip + skip_count) as u32,
+                            }
+                        } else {
+                            RegOp::BrIfNull {
+                                r: r_ref,
+                                target: (skip_ip + skip_count) as u32,
+                            }
+                        });
+                        if move_reg {
+                            ops.push(RegOp::MoveRange {
+                                dst_base,
+                                src_base,
+                                count: arity_slots,
+                            });
+                        }
+                        if move_ref {
+                            ops.push(RegOp::MoveRefRange {
+                                dst_base: dst_ref_base,
+                                src_base: src_ref_base,
+                                count: arity_ref_slots,
+                            });
+                        }
+                        let jmp_ip = ops.len();
+                        ops.push(RegOp::Jump { target: 0 });
+                        branch_patches.push((jmp_ip, target_pc));
+                    } else {
+                        let br_ip = ops.len();
+                        ops.push(if on_null {
+                            RegOp::BrIfNull {
+                                r: r_ref,
+                                target: 0,
+                            }
+                        } else {
+                            RegOp::BrIfNonNull {
+                                r: r_ref,
+                                target: 0,
+                            }
+                        });
+                        branch_patches.push((br_ip, target_pc));
+                    }
+                }
+                if !on_null {
+                    vstack.pop()?;
+                }
+                close_block(
+                    &mut in_block,
+                    &mut cur_block_ip,
+                    &mut cur_block_meta,
+                    &mut cur_block_ops,
+                    &mut ops,
+                    &mut blocks,
                 );
             }
             0x28..=0x3e => {
@@ -4354,6 +4612,8 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
             RegOp::Jump { target }
             | RegOp::BrIf { target, .. }
             | RegOp::BrIfZero { target, .. }
+            | RegOp::BrIfNull { target, .. }
+            | RegOp::BrIfNonNull { target, .. }
             | RegOp::I32CmpBrIf { target, .. }
             | RegOp::I32CmpImmBrIf { target, .. }
             | RegOp::I64CmpBrIf { target, .. }
@@ -4470,6 +4730,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
         bulk_args: bulk_args.into_boxed_slice(),
         call_sites: call_sites.into_boxed_slice(),
         call_indirect_sites: call_indirect_sites.into_boxed_slice(),
+        call_ref_sites: call_ref_sites.into_boxed_slice(),
         table_ranges: table_ranges.into_boxed_slice(),
         table_targets: table_targets.into_boxed_slice(),
         blocks: blocks.into_boxed_slice(),

@@ -7,12 +7,13 @@ use super::op::RegOp;
 use super::scalar::{eval_f64_cmp, eval_i32_cmp, eval_i64_cmp, wasm_f64_max, wasm_f64_min};
 use super::simd::{simd_mem_slow, write_v128};
 use super::{
-    ActiveFrame, BlockMeta, CallIndirectSite, ExecCursors, FastFunction, FastOutcome, FastType,
-    InnerExit, PAGE_BITS, SlowLoadKind, get_or_compile_ref,
+    ActiveFrame, BlockMeta, CallIndirectSite, CallRefSite, ExecCursors, FastFunction, FastOutcome,
+    FastType, InnerExit, PAGE_BITS, SlowLoadKind, get_or_compile_ref,
 };
 use crate::execution::{Frame, Label};
 use crate::{
-    ErrorKind, IndexType, RefValue, Result, Store, V128, ValType, Value, err, range, trap,
+    ErrorKind, IndexType, RefValue, Result, RunOutcome, Store, V128, ValType, Value, err, range,
+    trap,
 };
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -766,7 +767,6 @@ pub(crate) fn run(
         store.active_local_slots = initial_active_local_slots;
     }
     *fuel = local_fuel;
-    store.current_fuel = local_fuel;
     res
 }
 
@@ -822,6 +822,180 @@ pub(super) fn resolve_indirect_callee(
         return Err(trap("indirect call type mismatch"));
     }
     Ok(callee_handle)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_ref_callee(
+    site: CallRefSite,
+    refs: &[RefValue],
+    funcs: &crate::arena::Arena<crate::Function>,
+    inst_canonical: &[crate::CanonicalTypeId],
+    canonical_lock: &std::sync::Mutex<crate::canonical::CanonicalTypes>,
+    max_type_work: usize,
+    store_id: u64,
+) -> Result<crate::Func> {
+    let RefValue::Func(callee_handle) = refs[site.callee_ref_reg as usize] else {
+        return Err(trap("null call_ref"));
+    };
+    let Some(callee_fn) = funcs
+        .get_live(callee_handle.0.index, callee_handle.0.generation)
+        .filter(|_| callee_handle.0.store == store_id)
+    else {
+        return Err(err(ErrorKind::Host, "foreign or stale handle"));
+    };
+    let expected_canonical = inst_canonical[site.type_idx as usize];
+    let compatible = if callee_fn.canonical == expected_canonical {
+        true
+    } else {
+        let guard = canonical_lock
+            .lock()
+            .map_err(|_| err(ErrorKind::Host, "canonical registry poisoned"))?;
+        guard.is_subtype(
+            callee_fn.canonical,
+            expected_canonical,
+            false,
+            max_type_work,
+        )?
+    };
+    if !compatible {
+        return Err(trap("call_ref type mismatch"));
+    }
+    Ok(callee_handle)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn collect_fast_host_roots(
+    store: &Store,
+    frames: &[Frame],
+    stack: &[Value],
+    call_stack: &[ActiveFrame],
+    cur_inst: usize,
+    cur_body: usize,
+    cur_ref_base: usize,
+    cur_meta_idx: u32,
+    include_cur_operands: bool,
+    ref_bank: &[RefValue],
+    args: &[Value],
+) -> Vec<Value> {
+    let entry_base = frames.last().map_or(0, |f| f.base);
+    let has_outer_frames = frames.len() > 1;
+    let has_arg_refs = args.iter().any(|v| matches!(v, Value::Ref(_)));
+    if ref_bank.is_empty() && !has_outer_frames && entry_base == 0 && !has_arg_refs {
+        return Vec::new();
+    }
+    let is_ref = |value: &&Value| matches!(value, Value::Ref(_));
+    let mut roots: Vec<Value> = stack[..entry_base].iter().filter(is_ref).copied().collect();
+    roots.extend(args.iter().filter(is_ref).copied());
+    if has_outer_frames {
+        roots.extend(
+            frames[..frames.len() - 1]
+                .iter()
+                .flat_map(|f| f.locals.iter().filter(is_ref).copied()),
+        );
+    }
+    let mut push_fast_frame_refs =
+        |inst_id: usize, body: usize, ref_base: usize, meta_idx: u32, with_ops: bool| {
+            let Some(func) = store.instances[inst_id].module.data.register_fast[body]
+                .get()
+                .and_then(|o| o.as_deref())
+            else {
+                return;
+            };
+            let local_refs = func.local_ref_slots as usize;
+            for &r in &ref_bank[ref_base..ref_base + local_refs] {
+                roots.push(Value::Ref(r));
+            }
+            if with_ops {
+                let meta = &func.blocks[meta_idx as usize];
+                let s_start = meta.stack_start as usize;
+                let s_end = s_start + meta.stack_len as usize;
+                let live_op_refs = func.stack_types[s_start..s_end]
+                    .iter()
+                    .filter(|&&t| t == FastType::Ref)
+                    .count();
+                let op_start = ref_base + local_refs;
+                for &r in &ref_bank[op_start..op_start + live_op_refs] {
+                    roots.push(Value::Ref(r));
+                }
+            }
+        };
+    for af in call_stack {
+        push_fast_frame_refs(af.inst_id, af.body, af.ref_base, af.meta_after_call, true);
+    }
+    push_fast_frame_refs(
+        cur_inst,
+        cur_body,
+        cur_ref_base,
+        cur_meta_idx,
+        include_cur_operands,
+    );
+    roots
+}
+
+fn count_fast_active_labels(
+    store: &Store,
+    call_stack: &[ActiveFrame],
+    cur_inst: usize,
+    cur_body: usize,
+    cur_meta_idx: u32,
+) -> usize {
+    let mut total = 0usize;
+    for af in call_stack {
+        if let Some(f) = store.instances[af.inst_id].module.data.register_fast[af.body]
+            .get()
+            .and_then(|o| o.as_deref())
+        {
+            total = total.saturating_add(f.blocks[af.meta_after_call as usize].labels_len as usize);
+        }
+    }
+    if let Some(f) = store.instances[cur_inst].module.data.register_fast[cur_body]
+        .get()
+        .and_then(|o| o.as_deref())
+    {
+        total = total.saturating_add(f.blocks[cur_meta_idx as usize].labels_len as usize);
+    }
+    total
+}
+
+fn write_values_to_slots(
+    values: &[Value],
+    reg_bank: &mut [u64],
+    mut reg_off: usize,
+    ref_bank: &mut [RefValue],
+    mut ref_off: usize,
+) {
+    for &v in values {
+        match v {
+            Value::I32(n) => {
+                reg_bank[reg_off] = n as u32 as u64;
+                reg_off += 1;
+            }
+            Value::I64(n) => {
+                reg_bank[reg_off] = n as u64;
+                reg_off += 1;
+            }
+            Value::F32(n) => {
+                reg_bank[reg_off] = n as u64;
+                reg_off += 1;
+            }
+            Value::F64(n) => {
+                reg_bank[reg_off] = n;
+                reg_off += 1;
+            }
+            Value::V128(vec) => {
+                reg_bank[reg_off] = u64::from_le_bytes(vec.0[0..8].try_into().unwrap());
+                reg_bank[reg_off + 1] = u64::from_le_bytes(vec.0[8..16].try_into().unwrap());
+                reg_off += 2;
+            }
+            Value::Ref(r) => {
+                ref_bank[ref_off] = r;
+                ref_off += 1;
+            }
+        }
+    }
 }
 
 #[inline(always)]
@@ -884,543 +1058,808 @@ fn run_loop<const FUEL: bool>(
         }};
     }
 
-    loop {
-        let mut cursors = ExecCursors {
-            inst: cur_inst,
-            body: cur_body,
-            handle: cur_handle,
-            reg_base: cur_reg_base,
-            ref_base: cur_ref_base,
-            logical_base: cur_logical_base,
-            mem0: cur_mem0,
-            ip,
-            block_fuel: cur_block_fuel,
-            active_local_slots: store.active_local_slots,
-        };
-        let is_dense = cur_mem0.is_some_and(|i| {
-            store.mems[i].ty.index_type == IndexType::I32 && store.mems[i].bytes.is_dense()
-        });
-        let exit = if is_dense {
-            dispatch_inner::<FUEL, true>(
-                store,
-                &mut cursors,
-                call_stack,
-                reg_bank,
-                ref_bank,
-                &mut simd_scratch,
-                fuel,
-                cache_p0_idx,
-                cache_p1_idx,
-                frames_len,
-                store_id,
-                max_local_slots_limit,
-                max_labels_limit,
-                max_stack_height,
-                max_call_depth,
-            )?
-        } else {
-            dispatch_inner::<FUEL, false>(
-                store,
-                &mut cursors,
-                call_stack,
-                reg_bank,
-                ref_bank,
-                &mut simd_scratch,
-                fuel,
-                cache_p0_idx,
-                cache_p1_idx,
-                frames_len,
-                store_id,
-                max_local_slots_limit,
-                max_labels_limit,
-                max_stack_height,
-                max_call_depth,
-            )?
-        };
-        cur_inst = cursors.inst;
-        cur_body = cursors.body;
-        cur_handle = cursors.handle;
-        cur_reg_base = cursors.reg_base;
-        cur_ref_base = cursors.ref_base;
-        cur_logical_base = cursors.logical_base;
-        cur_mem0 = cursors.mem0;
-        ip = cursors.ip;
-        cur_block_fuel = cursors.block_fuel;
-        store.active_local_slots = cursors.active_local_slots;
+    let mut sync_current_fuel = true;
+    let outcome: Result<FastOutcome> = (|| {
+        loop {
+            let fuel_before = *fuel;
+            let mut cursors = ExecCursors {
+                inst: cur_inst,
+                body: cur_body,
+                handle: cur_handle,
+                reg_base: cur_reg_base,
+                ref_base: cur_ref_base,
+                logical_base: cur_logical_base,
+                mem0: cur_mem0,
+                ip,
+                block_fuel: cur_block_fuel,
+                active_local_slots: store.active_local_slots,
+            };
+            let is_dense = cur_mem0.is_some_and(|i| store.mems[i].bytes.is_dense());
+            let exit_res = if is_dense {
+                dispatch_inner::<FUEL, true>(
+                    store,
+                    &mut cursors,
+                    call_stack,
+                    reg_bank,
+                    ref_bank,
+                    &mut simd_scratch,
+                    fuel,
+                    cache_p0_idx,
+                    cache_p1_idx,
+                    frames_len,
+                    store_id,
+                    max_local_slots_limit,
+                    max_labels_limit,
+                    max_stack_height,
+                    max_call_depth,
+                )
+            } else {
+                dispatch_inner::<FUEL, false>(
+                    store,
+                    &mut cursors,
+                    call_stack,
+                    reg_bank,
+                    ref_bank,
+                    &mut simd_scratch,
+                    fuel,
+                    cache_p0_idx,
+                    cache_p1_idx,
+                    frames_len,
+                    store_id,
+                    max_local_slots_limit,
+                    max_labels_limit,
+                    max_stack_height,
+                    max_call_depth,
+                )
+            };
+            cur_inst = cursors.inst;
+            cur_body = cursors.body;
+            cur_handle = cursors.handle;
+            cur_reg_base = cursors.reg_base;
+            cur_ref_base = cursors.ref_base;
+            cur_logical_base = cursors.logical_base;
+            cur_mem0 = cursors.mem0;
+            ip = cursors.ip;
+            cur_block_fuel = cursors.block_fuel;
+            store.active_local_slots = cursors.active_local_slots;
+            if *fuel != fuel_before {
+                sync_current_fuel = true;
+            }
+            let exit = exit_res?;
 
-        match exit {
-            InnerExit::SwitchInst => {
-                cache_p0_idx = 0;
-                cache_p1_idx = 1;
-                try_promote_mem0_dense_if_written(store, cur_mem0);
-            }
-            InnerExit::SlowLoad {
-                op: lop,
-                mem,
-                offset,
-                raw,
-                dst,
-                kind,
-                src_off,
-            } => match mem_load_slow(store, cur_inst, mem, lop, offset, raw) {
-                Ok((v, eff)) => {
-                    let slot = &mut reg_bank[cur_reg_base + dst as usize];
-                    match kind {
-                        SlowLoadKind::Assign => *slot = v,
-                        SlowLoadKind::AddU32 => {
-                            *slot = (*slot as u32).wrapping_add(v as u32) as u64;
-                        }
-                        SlowLoadKind::AddF32 => {
-                            *slot = (f32::from_bits(*slot as u32) + f32::from_bits(v as u32))
-                                .to_bits() as u64;
-                        }
-                        SlowLoadKind::AddF64 => {
-                            *slot = (f64::from_bits(*slot) + f64::from_bits(v)).to_bits();
-                        }
-                    }
-                    if mem == 0 {
-                        try_promote_mem0_dense(store, cur_mem0);
-                        if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
-                            && p != cache_p0_idx
-                        {
-                            cache_p1_idx = cache_p0_idx;
-                            cache_p0_idx = p;
-                        }
-                    }
+            match exit {
+                InnerExit::SwitchInst => {
+                    cache_p0_idx = 0;
+                    cache_p1_idx = 1;
+                    try_promote_mem0_dense_if_written(store, cur_mem0);
                 }
-                Err(e) => {
-                    refund_on_trap!(src_off);
-                    return Err(e);
-                }
-            },
-            InnerExit::SlowStore {
-                op: sop,
-                mem,
-                offset,
-                raw,
-                val,
-                src_off,
-            } => match mem_store_slow(store, cur_inst, mem, sop, offset, raw, val) {
-                Ok(eff) => {
-                    if mem == 0 {
-                        try_promote_mem0_dense(store, cur_mem0);
-                        if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
-                            && p != cache_p0_idx
-                        {
-                            cache_p1_idx = cache_p0_idx;
-                            cache_p0_idx = p;
-                        }
-                    }
-                }
-                Err(e) => {
-                    refund_on_trap!(src_off);
-                    return Err(e);
-                }
-            },
-            InnerExit::SlowSimdMem {
-                op: sop,
-                mem,
-                offset,
-                raw,
-                dst,
-                in_vec,
-                lane,
-                src_off,
-            } => match simd_mem_slow(store, cur_inst, mem, sop, offset, raw, in_vec, lane) {
-                Ok((res_vec, eff)) => {
-                    if let Some(v) = res_vec {
-                        write_v128(&mut reg_bank[cur_reg_base..], dst, v);
-                    }
-                    if mem == 0 {
-                        try_promote_mem0_dense(store, cur_mem0);
-                        if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
-                            && p != cache_p0_idx
-                        {
-                            cache_p1_idx = cache_p0_idx;
-                            cache_p0_idx = p;
-                        }
-                    }
-                }
-                Err(e) => {
-                    refund_on_trap!(src_off);
-                    return Err(e);
-                }
-            },
-            InnerExit::MemSize { dst, mem } => {
-                let h = store.instances[cur_inst].mems[mem as usize];
-                let m = &store.mems[h.0.index];
-                let pages = (m.bytes.len() >> m.ty.page_size_log2) as u64;
-                reg_bank[cur_reg_base + dst as usize] = if m.ty.index_type == IndexType::I64 {
-                    pages
-                } else {
-                    pages as u32 as u64
-                };
-            }
-            InnerExit::MemGrow { dst, delta, mem } => {
-                let res = mem_grow_slow(store, cur_inst, mem, delta)?;
-                reg_bank[cur_reg_base + dst as usize] = res;
-            }
-            InnerExit::MemCopy {
-                dst_mem,
-                src_mem,
-                dst,
-                src,
-                len,
-                src_off,
-            } => {
-                if let Err(e) = mem_copy_slow(store, cur_inst, dst_mem, src_mem, dst, src, len) {
-                    refund_on_trap!(src_off);
-                    return Err(e);
-                }
-                if dst_mem == 0 || src_mem == 0 {
-                    try_promote_mem0_dense(store, cur_mem0);
-                }
-            }
-            InnerExit::MemFill {
-                mem,
-                dst,
-                val,
-                len,
-                src_off,
-            } => {
-                if let Err(e) = mem_fill_slow(store, cur_inst, mem, dst, val, len) {
-                    refund_on_trap!(src_off);
-                    return Err(e);
-                }
-                if mem == 0 {
-                    try_promote_mem0_dense(store, cur_mem0);
-                }
-            }
-            InnerExit::MemInit {
-                mem,
-                seg,
-                dst,
-                src,
-                len,
-                src_off,
-            } => {
-                let res: Result<()> = (|| {
-                    let n = usize::try_from(len).map_err(|_| trap("length overflow"))?;
-                    let dest = store.instances[cur_inst].mems[mem as usize].0.index;
-                    range(dst, n, store.mems[dest].len()?)?;
-                    let data = store.instances[cur_inst]
-                        .data_segment(seg as usize)
-                        .unwrap_or(&[]);
-                    let r = range(src, n, data.len())?;
-                    store.mems[dest].write(dst, &data[r])?;
-                    Ok(())
-                })();
-                if let Err(e) = res {
-                    refund_on_trap!(src_off);
-                    return Err(e);
-                }
-                if mem == 0 {
-                    try_promote_mem0_dense(store, cur_mem0);
-                }
-            }
-            InnerExit::DataDrop { seg } => {
-                store.instances[cur_inst].data[seg as usize] = false;
-            }
-            InnerExit::TableInit {
-                table,
-                seg,
-                dst,
-                src,
-                len,
-                src_off,
-            } => {
-                let res: Result<()> = (|| {
-                    let n = usize::try_from(len).map_err(|_| trap("length overflow"))?;
-                    let target = store.instances[cur_inst].tabs[table as usize].0.index;
-                    let out = crate::table_range(dst, n, store.tabs[target].values.len())?;
-                    let values = store.instances[cur_inst].elems[seg as usize]
-                        .as_deref()
-                        .unwrap_or(&[]);
-                    let r = crate::table_range(src, n, values.len())?;
-                    store.tabs[target].values[out].copy_from_slice(&values[r]);
-                    Ok(())
-                })();
-                if let Err(e) = res {
-                    refund_on_trap!(src_off);
-                    return Err(e);
-                }
-            }
-            InnerExit::ElemDrop { seg } => {
-                store.instances[cur_inst].elems[seg as usize] = None;
-            }
-            InnerExit::TableCopy {
-                dst_table,
-                src_table,
-                dst,
-                src,
-                len,
-                src_off,
-            } => {
-                let res: Result<()> = (|| {
-                    let n = usize::try_from(len).map_err(|_| trap("length overflow"))?;
-                    let target = store.instances[cur_inst].tabs[dst_table as usize].0.index;
-                    crate::table_range(dst, n, store.tabs[target].values.len())?;
-                    let source = store.instances[cur_inst].tabs[src_table as usize].0.index;
-                    crate::table_range(src, n, store.tabs[source].values.len())?;
-                    if target == source {
-                        store.tabs[target]
-                            .values
-                            .copy_within(src as usize..src as usize + n, dst as usize);
-                    } else {
-                        let mut done = 0usize;
-                        while done < n {
-                            if store.cancellation.is_cancelled() {
-                                return Err(err(ErrorKind::ResourceLimit, "execution cancelled"));
+                InnerExit::SlowLoad {
+                    op: lop,
+                    mem,
+                    offset,
+                    raw,
+                    dst,
+                    kind,
+                    src_off,
+                } => match mem_load_slow(store, cur_inst, mem, lop, offset, raw) {
+                    Ok((v, eff)) => {
+                        let slot = &mut reg_bank[cur_reg_base + dst as usize];
+                        match kind {
+                            SlowLoadKind::Assign => *slot = v,
+                            SlowLoadKind::AddU32 => {
+                                *slot = (*slot as u32).wrapping_add(v as u32) as u64;
                             }
-                            let count = (n - done).min(4096);
-                            let vals = store.tabs[source].values
-                                [src as usize + done..src as usize + done + count]
-                                .to_vec();
-                            store.tabs[target].values
-                                [dst as usize + done..dst as usize + done + count]
-                                .copy_from_slice(&vals);
-                            done += count;
+                            SlowLoadKind::AddF32 => {
+                                *slot = (f32::from_bits(*slot as u32) + f32::from_bits(v as u32))
+                                    .to_bits() as u64;
+                            }
+                            SlowLoadKind::AddF64 => {
+                                *slot = (f64::from_bits(*slot) + f64::from_bits(v)).to_bits();
+                            }
+                        }
+                        if mem == 0 {
+                            try_promote_mem0_dense(store, cur_mem0);
+                            if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
+                                && p != cache_p0_idx
+                            {
+                                cache_p1_idx = cache_p0_idx;
+                                cache_p0_idx = p;
+                            }
                         }
                     }
-                    Ok(())
-                })();
-                if let Err(e) = res {
-                    refund_on_trap!(src_off);
-                    return Err(e);
-                }
-            }
-            InnerExit::TableSize { dst, table } => {
-                let t = &store.tabs[store.instances[cur_inst].tabs[table as usize].0.index];
-                let len = t.values.len() as u64;
-                reg_bank[cur_reg_base + dst as usize] = if t.ty.index_type == IndexType::I64 {
-                    len
-                } else {
-                    len as u32 as u64
-                };
-            }
-            InnerExit::Bail { meta } => {
-                do_bail!(meta);
-            }
-            InnerExit::BailAtCall { meta } => {
-                // Host call, non-fast callee, or tight stack/label limit:
-                // refund the 1 fuel charged for `call`/`call_indirect` and bail cleanly!
-                if FUEL && let Some(rem) = fuel {
-                    *rem = rem.saturating_add(1);
-                }
-                do_bail!(meta);
-            }
-            InnerExit::CrossInstanceCall {
-                callee_handle,
-                callee_inst,
-                callee_body,
-                arg_base,
-                arg_slots,
-                arg_ref_base,
-                arg_ref_slots,
-                logical_arg_start,
-                meta_at_call: _,
-                meta_after_call,
-                src_off,
-            } => {
-                let (cur_slots, cur_ref_slots) = {
-                    let f = store.instances[cur_inst].module.data.register_fast[cur_body]
-                        .get()
-                        .and_then(|o| o.as_deref())
-                        .unwrap();
-                    (f.slots as usize, f.ref_slots as usize)
-                };
-                let (
-                    callee_slots,
-                    callee_ref_slots,
-                    callee_num_locals,
-                    callee_local_reg_slots,
-                    callee_ref_heaps,
-                ) = {
-                    let f = store.instances[callee_inst].module.data.register_fast[callee_body]
-                        .get()
-                        .and_then(|o| o.as_deref())
-                        .unwrap();
-                    (
-                        f.slots as usize,
-                        f.ref_slots as usize,
-                        f.num_locals as usize,
-                        f.local_reg_slots as usize,
-                        f.local_ref_heaps.clone(),
-                    )
-                };
-                let new_reg_base = cur_reg_base + cur_slots;
-                let needed = new_reg_base + callee_slots;
-                if needed > reg_bank.len() {
-                    if reg_bank.try_reserve(needed - reg_bank.len()).is_err() {
+                    Err(e) => {
                         refund_on_trap!(src_off);
-                        return Err(err(ErrorKind::ResourceLimit, "frame allocation failed"));
+                        return Err(e);
                     }
-                    reg_bank.resize(needed, 0);
-                }
-                let new_ref_base = cur_ref_base + cur_ref_slots;
-                let needed_ref = new_ref_base + callee_ref_slots;
-                if needed_ref > ref_bank.len() {
-                    if ref_bank.try_reserve(needed_ref - ref_bank.len()).is_err() {
+                },
+                InnerExit::SlowStore {
+                    op: sop,
+                    mem,
+                    offset,
+                    raw,
+                    val,
+                    src_off,
+                } => match mem_store_slow(store, cur_inst, mem, sop, offset, raw, val) {
+                    Ok(eff) => {
+                        if mem == 0 {
+                            try_promote_mem0_dense(store, cur_mem0);
+                            if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
+                                && p != cache_p0_idx
+                            {
+                                cache_p1_idx = cache_p0_idx;
+                                cache_p0_idx = p;
+                            }
+                        }
+                    }
+                    Err(e) => {
                         refund_on_trap!(src_off);
-                        return Err(err(ErrorKind::ResourceLimit, "frame allocation failed"));
+                        return Err(e);
                     }
-                    ref_bank.resize(needed_ref, RefValue::Null(crate::HeapType::None));
+                },
+                InnerExit::SlowSimdMem {
+                    op: sop,
+                    mem,
+                    offset,
+                    raw,
+                    dst,
+                    in_vec,
+                    lane,
+                    src_off,
+                } => match simd_mem_slow(store, cur_inst, mem, sop, offset, raw, in_vec, lane) {
+                    Ok((res_vec, eff)) => {
+                        if let Some(v) = res_vec {
+                            write_v128(&mut reg_bank[cur_reg_base..], dst, v);
+                        }
+                        if mem == 0 {
+                            try_promote_mem0_dense(store, cur_mem0);
+                            if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
+                                && p != cache_p0_idx
+                            {
+                                cache_p1_idx = cache_p0_idx;
+                                cache_p0_idx = p;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                },
+                InnerExit::MemSize { dst, mem } => {
+                    let h = store.instances[cur_inst].mems[mem as usize];
+                    let m = &store.mems[h.0.index];
+                    let pages = (m.bytes.len() >> m.ty.page_size_log2) as u64;
+                    reg_bank[cur_reg_base + dst as usize] = if m.ty.index_type == IndexType::I64 {
+                        pages
+                    } else {
+                        pages as u32 as u64
+                    };
                 }
-                let arg_src = cur_reg_base + arg_base as usize;
-                let arg_slots_usize = arg_slots as usize;
-                if arg_slots_usize > 0 {
-                    reg_bank.copy_within(arg_src..arg_src + arg_slots_usize, new_reg_base);
+                InnerExit::MemGrow { dst, delta, mem } => {
+                    let res = mem_grow_slow(store, cur_inst, mem, delta)?;
+                    reg_bank[cur_reg_base + dst as usize] = res;
                 }
-                if callee_local_reg_slots > arg_slots_usize {
-                    reg_bank[new_reg_base + arg_slots_usize..new_reg_base + callee_local_reg_slots]
-                        .fill(0);
+                InnerExit::MemCopy {
+                    dst_mem,
+                    src_mem,
+                    dst,
+                    src,
+                    len,
+                    src_off,
+                } => {
+                    if let Err(e) = mem_copy_slow(store, cur_inst, dst_mem, src_mem, dst, src, len)
+                    {
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                    if dst_mem == 0 || src_mem == 0 {
+                        try_promote_mem0_dense(store, cur_mem0);
+                    }
                 }
-                let arg_ref_src = cur_ref_base + arg_ref_base as usize;
-                let arg_ref_slots_usize = arg_ref_slots as usize;
-                if arg_ref_slots_usize > 0 {
-                    ref_bank
-                        .copy_within(arg_ref_src..arg_ref_src + arg_ref_slots_usize, new_ref_base);
+                InnerExit::MemFill {
+                    mem,
+                    dst,
+                    val,
+                    len,
+                    src_off,
+                } => {
+                    if let Err(e) = mem_fill_slow(store, cur_inst, mem, dst, val, len) {
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                    if mem == 0 {
+                        try_promote_mem0_dense(store, cur_mem0);
+                    }
                 }
-                for (i, &heap) in callee_ref_heaps.iter().enumerate() {
-                    ref_bank[new_ref_base + arg_ref_slots_usize + i] = RefValue::Null(heap);
+                InnerExit::MemInit {
+                    mem,
+                    seg,
+                    dst,
+                    src,
+                    len,
+                    src_off,
+                } => {
+                    let res: Result<()> = (|| {
+                        let n = usize::try_from(len).map_err(|_| trap("length overflow"))?;
+                        let dest = store.instances[cur_inst].mems[mem as usize].0.index;
+                        range(dst, n, store.mems[dest].len()?)?;
+                        let data = store.instances[cur_inst]
+                            .data_segment(seg as usize)
+                            .unwrap_or(&[]);
+                        let r = range(src, n, data.len())?;
+                        store.mems[dest].write(dst, &data[r])?;
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                    if mem == 0 {
+                        try_promote_mem0_dense(store, cur_mem0);
+                    }
                 }
-                store.acquire_local_slots(callee_num_locals);
-                let next_logical_base = cur_logical_base + logical_arg_start as usize;
-                let callee_mem0 = resolve_mem0(store, callee_inst);
-                call_stack.push(ActiveFrame {
-                    inst_id: cur_inst,
-                    body: cur_body,
-                    func_handle: cur_handle,
-                    ip,
-                    reg_base: cur_reg_base,
-                    ref_base: cur_ref_base,
-                    ret_dst_base: arg_base,
-                    ret_ref_dst_base: arg_ref_base,
-                    logical_base: cur_logical_base,
+                InnerExit::DataDrop { seg } => {
+                    store.instances[cur_inst].data[seg as usize] = false;
+                }
+                InnerExit::TableInit {
+                    table,
+                    seg,
+                    dst,
+                    src,
+                    len,
+                    src_off,
+                } => {
+                    let res: Result<()> = (|| {
+                        let n = usize::try_from(len).map_err(|_| trap("length overflow"))?;
+                        let target = store.instances[cur_inst].tabs[table as usize].0.index;
+                        let out = crate::table_range(dst, n, store.tabs[target].values.len())?;
+                        let values = store.instances[cur_inst].elems[seg as usize]
+                            .as_deref()
+                            .unwrap_or(&[]);
+                        let r = crate::table_range(src, n, values.len())?;
+                        store.tabs[target].values[out].copy_from_slice(&values[r]);
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                InnerExit::ElemDrop { seg } => {
+                    store.instances[cur_inst].elems[seg as usize] = None;
+                }
+                InnerExit::TableCopy {
+                    dst_table,
+                    src_table,
+                    dst,
+                    src,
+                    len,
+                    src_off,
+                } => {
+                    let res: Result<()> = (|| {
+                        let n = usize::try_from(len).map_err(|_| trap("length overflow"))?;
+                        let target = store.instances[cur_inst].tabs[dst_table as usize].0.index;
+                        crate::table_range(dst, n, store.tabs[target].values.len())?;
+                        let source = store.instances[cur_inst].tabs[src_table as usize].0.index;
+                        crate::table_range(src, n, store.tabs[source].values.len())?;
+                        if target == source {
+                            store.tabs[target]
+                                .values
+                                .copy_within(src as usize..src as usize + n, dst as usize);
+                        } else {
+                            let mut done = 0usize;
+                            while done < n {
+                                if store.cancellation.is_cancelled() {
+                                    return Err(err(
+                                        ErrorKind::ResourceLimit,
+                                        "execution cancelled",
+                                    ));
+                                }
+                                let count = (n - done).min(4096);
+                                let vals = store.tabs[source].values
+                                    [src as usize + done..src as usize + done + count]
+                                    .to_vec();
+                                store.tabs[target].values
+                                    [dst as usize + done..dst as usize + done + count]
+                                    .copy_from_slice(&vals);
+                                done += count;
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                InnerExit::TableSize { dst, table } => {
+                    let t = &store.tabs[store.instances[cur_inst].tabs[table as usize].0.index];
+                    let len = t.values.len() as u64;
+                    reg_bank[cur_reg_base + dst as usize] = if t.ty.index_type == IndexType::I64 {
+                        len
+                    } else {
+                        len as u32 as u64
+                    };
+                }
+                InnerExit::Bail { meta } => {
+                    do_bail!(meta);
+                }
+                InnerExit::BailAtCall { meta } => {
+                    // Host call, non-fast callee, or tight stack/label limit:
+                    // refund the 1 fuel charged for `call`/`call_indirect` and bail cleanly!
+                    if FUEL && let Some(rem) = fuel {
+                        *rem = rem.saturating_add(1);
+                    }
+                    do_bail!(meta);
+                }
+                InnerExit::CrossInstanceCall {
+                    callee_handle,
+                    callee_inst,
+                    callee_body,
+                    arg_base,
+                    arg_slots,
+                    arg_ref_base,
+                    arg_ref_slots,
+                    logical_arg_start,
+                    meta_at_call: _,
                     meta_after_call,
-                    mem0: cur_mem0,
-                });
-                cur_inst = callee_inst;
-                cur_body = callee_body;
-                cur_handle = callee_handle;
-                cur_reg_base = new_reg_base;
-                cur_ref_base = new_ref_base;
-                cur_logical_base = next_logical_base;
-                cur_mem0 = callee_mem0;
-                try_promote_mem0_dense_if_written(store, cur_mem0);
-                cache_p0_idx = 0;
-                cache_p1_idx = 1;
-                ip = 0;
-            }
-            InnerExit::CrossInstanceTailCall {
-                callee_handle,
-                callee_inst,
-                callee_body,
-                arg_base,
-                arg_slots,
-                arg_ref_base,
-                arg_ref_slots,
-                src_off,
-            } => {
-                let cur_num_locals = store.instances[cur_inst].module.data.register_fast[cur_body]
-                    .get()
-                    .and_then(|o| o.as_deref())
-                    .unwrap()
-                    .num_locals as usize;
-                let (
-                    callee_slots,
-                    callee_ref_slots,
-                    callee_num_locals,
-                    callee_local_reg_slots,
-                    callee_ref_heaps,
-                ) = {
-                    let f = store.instances[callee_inst].module.data.register_fast[callee_body]
+                    src_off,
+                } => {
+                    let (cur_slots, cur_ref_slots) = {
+                        let f = store.instances[cur_inst].module.data.register_fast[cur_body]
+                            .get()
+                            .and_then(|o| o.as_deref())
+                            .unwrap();
+                        (f.slots as usize, f.ref_slots as usize)
+                    };
+                    let (
+                        callee_slots,
+                        callee_ref_slots,
+                        callee_num_locals,
+                        callee_local_reg_slots,
+                        callee_ref_heaps,
+                    ) = {
+                        let f = store.instances[callee_inst].module.data.register_fast[callee_body]
+                            .get()
+                            .and_then(|o| o.as_deref())
+                            .unwrap();
+                        (
+                            f.slots as usize,
+                            f.ref_slots as usize,
+                            f.num_locals as usize,
+                            f.local_reg_slots as usize,
+                            f.local_ref_heaps.clone(),
+                        )
+                    };
+                    let new_reg_base = cur_reg_base + cur_slots;
+                    let needed = new_reg_base + callee_slots;
+                    if needed > reg_bank.len() {
+                        if reg_bank.try_reserve(needed - reg_bank.len()).is_err() {
+                            refund_on_trap!(src_off);
+                            return Err(err(ErrorKind::ResourceLimit, "frame allocation failed"));
+                        }
+                        reg_bank.resize(needed, 0);
+                    }
+                    let new_ref_base = cur_ref_base + cur_ref_slots;
+                    let needed_ref = new_ref_base + callee_ref_slots;
+                    if needed_ref > ref_bank.len() {
+                        if ref_bank.try_reserve(needed_ref - ref_bank.len()).is_err() {
+                            refund_on_trap!(src_off);
+                            return Err(err(ErrorKind::ResourceLimit, "frame allocation failed"));
+                        }
+                        ref_bank.resize(needed_ref, RefValue::Null(crate::HeapType::None));
+                    }
+                    let arg_src = cur_reg_base + arg_base as usize;
+                    let arg_slots_usize = arg_slots as usize;
+                    if arg_slots_usize > 0 {
+                        reg_bank.copy_within(arg_src..arg_src + arg_slots_usize, new_reg_base);
+                    }
+                    if callee_local_reg_slots > arg_slots_usize {
+                        reg_bank
+                            [new_reg_base + arg_slots_usize..new_reg_base + callee_local_reg_slots]
+                            .fill(0);
+                    }
+                    let arg_ref_src = cur_ref_base + arg_ref_base as usize;
+                    let arg_ref_slots_usize = arg_ref_slots as usize;
+                    if arg_ref_slots_usize > 0 {
+                        ref_bank.copy_within(
+                            arg_ref_src..arg_ref_src + arg_ref_slots_usize,
+                            new_ref_base,
+                        );
+                    }
+                    for (i, &heap) in callee_ref_heaps.iter().enumerate() {
+                        ref_bank[new_ref_base + arg_ref_slots_usize + i] = RefValue::Null(heap);
+                    }
+                    store.acquire_local_slots(callee_num_locals);
+                    let next_logical_base = cur_logical_base + logical_arg_start as usize;
+                    let callee_mem0 = resolve_mem0(store, callee_inst);
+                    call_stack.push(ActiveFrame {
+                        inst_id: cur_inst,
+                        body: cur_body,
+                        func_handle: cur_handle,
+                        ip,
+                        reg_base: cur_reg_base,
+                        ref_base: cur_ref_base,
+                        ret_dst_base: arg_base,
+                        ret_ref_dst_base: arg_ref_base,
+                        logical_base: cur_logical_base,
+                        meta_after_call,
+                        mem0: cur_mem0,
+                    });
+                    cur_inst = callee_inst;
+                    cur_body = callee_body;
+                    cur_handle = callee_handle;
+                    cur_reg_base = new_reg_base;
+                    cur_ref_base = new_ref_base;
+                    cur_logical_base = next_logical_base;
+                    cur_mem0 = callee_mem0;
+                    try_promote_mem0_dense_if_written(store, cur_mem0);
+                    cache_p0_idx = 0;
+                    cache_p1_idx = 1;
+                    ip = 0;
+                }
+                InnerExit::CrossInstanceTailCall {
+                    callee_handle,
+                    callee_inst,
+                    callee_body,
+                    arg_base,
+                    arg_slots,
+                    arg_ref_base,
+                    arg_ref_slots,
+                    src_off,
+                } => {
+                    let cur_num_locals = store.instances[cur_inst].module.data.register_fast
+                        [cur_body]
+                        .get()
+                        .and_then(|o| o.as_deref())
+                        .unwrap()
+                        .num_locals as usize;
+                    let (
+                        callee_slots,
+                        callee_ref_slots,
+                        callee_num_locals,
+                        callee_local_reg_slots,
+                        callee_ref_heaps,
+                    ) = {
+                        let f = store.instances[callee_inst].module.data.register_fast[callee_body]
+                            .get()
+                            .and_then(|o| o.as_deref())
+                            .unwrap();
+                        (
+                            f.slots as usize,
+                            f.ref_slots as usize,
+                            f.num_locals as usize,
+                            f.local_reg_slots as usize,
+                            f.local_ref_heaps.clone(),
+                        )
+                    };
+                    let needed = cur_reg_base + callee_slots;
+                    if needed > reg_bank.len() {
+                        if reg_bank.try_reserve(needed - reg_bank.len()).is_err() {
+                            refund_on_trap!(src_off);
+                            return Err(err(ErrorKind::ResourceLimit, "frame allocation failed"));
+                        }
+                        reg_bank.resize(needed, 0);
+                    }
+                    let needed_ref = cur_ref_base + callee_ref_slots;
+                    if needed_ref > ref_bank.len() {
+                        if ref_bank.try_reserve(needed_ref - ref_bank.len()).is_err() {
+                            refund_on_trap!(src_off);
+                            return Err(err(ErrorKind::ResourceLimit, "frame allocation failed"));
+                        }
+                        ref_bank.resize(needed_ref, RefValue::Null(crate::HeapType::None));
+                    }
+                    let arg_src = cur_reg_base + arg_base as usize;
+                    let arg_slots_usize = arg_slots as usize;
+                    if arg_slots_usize > 0 && arg_src != cur_reg_base {
+                        reg_bank.copy_within(arg_src..arg_src + arg_slots_usize, cur_reg_base);
+                    }
+                    if callee_local_reg_slots > arg_slots_usize {
+                        reg_bank
+                            [cur_reg_base + arg_slots_usize..cur_reg_base + callee_local_reg_slots]
+                            .fill(0);
+                    }
+                    let arg_ref_src = cur_ref_base + arg_ref_base as usize;
+                    let arg_ref_slots_usize = arg_ref_slots as usize;
+                    if arg_ref_slots_usize > 0 && arg_ref_src != cur_ref_base {
+                        ref_bank.copy_within(
+                            arg_ref_src..arg_ref_src + arg_ref_slots_usize,
+                            cur_ref_base,
+                        );
+                    }
+                    for (i, &heap) in callee_ref_heaps.iter().enumerate() {
+                        ref_bank[cur_ref_base + arg_ref_slots_usize + i] = RefValue::Null(heap);
+                    }
+                    store.release_local_slots(cur_num_locals);
+                    store.acquire_local_slots(callee_num_locals);
+                    cur_inst = callee_inst;
+                    cur_body = callee_body;
+                    cur_handle = callee_handle;
+                    cur_mem0 = resolve_mem0(store, callee_inst);
+                    try_promote_mem0_dense_if_written(store, cur_mem0);
+                    cache_p0_idx = 0;
+                    cache_p1_idx = 1;
+                    ip = 0;
+                }
+                InnerExit::HostCall {
+                    callee_handle,
+                    arg_base,
+                    arg_ref_base,
+                    meta_after_call,
+                } => {
+                    let host = store.funcs[callee_handle.0.index]
+                        .host
+                        .clone()
+                        .ok_or_else(|| trap("missing host callback"))?;
+                    let ty = store.funcs[callee_handle.0.index].ty.clone();
+                    let mut args = Vec::with_capacity(ty.params.len());
+                    let mut off = cur_reg_base + arg_base as usize;
+                    let mut roff = cur_ref_base + arg_ref_base as usize;
+                    for &pt in &ty.params {
+                        let fty =
+                            FastType::from_val(pt).ok_or_else(|| trap("host argument type"))?;
+                        args.push(slots_to_value(fty, reg_bank, off, ref_bank, roff));
+                        off += fty.slots() as usize;
+                        roff += fty.ref_slots() as usize;
+                    }
+                    for value in &args {
+                        store.validate_value(*value)?;
+                    }
+                    store.check_function_values(
+                        &store.funcs[callee_handle.0.index],
+                        &args,
+                        &ty.params,
+                    )?;
+                    let roots = collect_fast_host_roots(
+                        store,
+                        frames,
+                        stack,
+                        call_stack,
+                        cur_inst,
+                        cur_body,
+                        cur_ref_base,
+                        meta_after_call,
+                        true,
+                        ref_bank,
+                        &args,
+                    );
+                    let fast_labels = count_fast_active_labels(
+                        store,
+                        call_stack,
+                        cur_inst,
+                        cur_body,
+                        meta_after_call,
+                    );
+                    let saved_labels = store.active_labels;
+                    store.active_labels = saved_labels.saturating_add(fast_labels);
+                    store.current_fuel = *fuel;
+                    sync_current_fuel = false;
+                    store.active_roots.push(roots);
+                    let result = host(store, &args);
+                    store.active_roots.pop();
+                    store.active_labels = saved_labels;
+                    let out = match result? {
+                        RunOutcome::Suspended { .. } => {
+                            return Err(err(
+                                ErrorKind::Host,
+                                "host suspension cannot cross an active guest call",
+                            ));
+                        }
+                        RunOutcome::Returned(out) => out,
+                        RunOutcome::Exception(ex) => {
+                            materialize_all(
+                                store,
+                                frames,
+                                stack,
+                                call_stack,
+                                cur_inst,
+                                cur_body,
+                                cur_handle,
+                                cur_reg_base,
+                                cur_ref_base,
+                                meta_after_call,
+                                reg_bank,
+                                ref_bank,
+                            )?;
+                            return Ok(FastOutcome::Exception(ex));
+                        }
+                    };
+                    for value in &out {
+                        store.validate_value(*value)?;
+                    }
+                    store.check_function_values(
+                        &store.funcs[callee_handle.0.index],
+                        &out,
+                        &ty.results,
+                    )?;
+                    write_values_to_slots(
+                        &out,
+                        reg_bank,
+                        cur_reg_base + arg_base as usize,
+                        ref_bank,
+                        cur_ref_base + arg_ref_base as usize,
+                    );
+                    cur_mem0 = resolve_mem0(store, cur_inst);
+                    try_promote_mem0_dense_if_written(store, cur_mem0);
+                    cache_p0_idx = 0;
+                    cache_p1_idx = 1;
+                }
+                InnerExit::HostTailCall {
+                    callee_handle,
+                    arg_base,
+                    arg_ref_base,
+                    meta_at_call,
+                } => {
+                    let host = store.funcs[callee_handle.0.index]
+                        .host
+                        .clone()
+                        .ok_or_else(|| trap("missing host callback"))?;
+                    let ty = store.funcs[callee_handle.0.index].ty.clone();
+                    let mut args = Vec::with_capacity(ty.params.len());
+                    let mut off = cur_reg_base + arg_base as usize;
+                    let mut roff = cur_ref_base + arg_ref_base as usize;
+                    for &pt in &ty.params {
+                        let fty =
+                            FastType::from_val(pt).ok_or_else(|| trap("host argument type"))?;
+                        args.push(slots_to_value(fty, reg_bank, off, ref_bank, roff));
+                        off += fty.slots() as usize;
+                        roff += fty.ref_slots() as usize;
+                    }
+                    for value in &args {
+                        store.validate_value(*value)?;
+                    }
+                    store.check_function_values(
+                        &store.funcs[callee_handle.0.index],
+                        &args,
+                        &ty.params,
+                    )?;
+                    let roots = collect_fast_host_roots(
+                        store,
+                        frames,
+                        stack,
+                        call_stack,
+                        cur_inst,
+                        cur_body,
+                        cur_ref_base,
+                        meta_at_call,
+                        false,
+                        ref_bank,
+                        &args,
+                    );
+                    let fast_labels = count_fast_active_labels(
+                        store,
+                        call_stack,
+                        cur_inst,
+                        cur_body,
+                        meta_at_call,
+                    );
+                    let saved_labels = store.active_labels;
+                    store.active_labels = saved_labels.saturating_add(fast_labels);
+                    store.current_fuel = *fuel;
+                    sync_current_fuel = false;
+                    store.active_roots.push(roots);
+                    let result = host(store, &args);
+                    store.active_roots.pop();
+                    store.active_labels = saved_labels;
+                    let out = match result? {
+                        RunOutcome::Suspended { .. } => {
+                            return Err(err(
+                                ErrorKind::Host,
+                                "host suspension cannot cross an active guest call",
+                            ));
+                        }
+                        RunOutcome::Returned(out) => out,
+                        RunOutcome::Exception(ex) => {
+                            materialize_all(
+                                store,
+                                frames,
+                                stack,
+                                call_stack,
+                                cur_inst,
+                                cur_body,
+                                cur_handle,
+                                cur_reg_base,
+                                cur_ref_base,
+                                meta_at_call,
+                                reg_bank,
+                                ref_bank,
+                            )?;
+                            return Ok(FastOutcome::Exception(ex));
+                        }
+                    };
+                    for value in &out {
+                        store.validate_value(*value)?;
+                    }
+                    store.check_function_values(
+                        &store.funcs[callee_handle.0.index],
+                        &out,
+                        &ty.results,
+                    )?;
+                    let cur_num_locals = store.instances[cur_inst].module.data.register_fast
+                        [cur_body]
+                        .get()
+                        .and_then(|o| o.as_deref())
+                        .unwrap()
+                        .num_locals as usize;
+                    if let Some(caller) = call_stack.pop() {
+                        write_values_to_slots(
+                            &out,
+                            reg_bank,
+                            caller.reg_base + caller.ret_dst_base as usize,
+                            ref_bank,
+                            caller.ref_base + caller.ret_ref_dst_base as usize,
+                        );
+                        store.release_local_slots(cur_num_locals);
+                        cur_inst = caller.inst_id;
+                        cur_body = caller.body;
+                        cur_handle = caller.func_handle;
+                        cur_reg_base = caller.reg_base;
+                        cur_ref_base = caller.ref_base;
+                        cur_logical_base = caller.logical_base;
+                        ip = caller.ip;
+                        cur_mem0 = resolve_mem0(store, cur_inst);
+                        try_promote_mem0_dense_if_written(store, cur_mem0);
+                        cache_p0_idx = 0;
+                        cache_p1_idx = 1;
+                    } else {
+                        let entry_frame = frames.last().unwrap();
+                        let entry_base = entry_frame.base;
+                        let entry_locals = entry_frame.locals.len();
+                        stack.truncate(entry_base);
+                        stack.extend(out);
+                        store.release_local_slots(cur_num_locals);
+                        store.acquire_local_slots(entry_locals);
+                        return Ok(FastOutcome::Returned);
+                    }
+                }
+                InnerExit::ReturnTop {
+                    base,
+                    count: _,
+                    ref_base,
+                    ref_count: _,
+                } => {
+                    let entry_frame = frames.last().unwrap();
+                    let entry_base = entry_frame.base;
+                    let entry_locals = entry_frame.locals.len();
+                    stack.truncate(entry_base);
+                    let regs = &reg_bank[cur_reg_base..];
+                    let refs = &ref_bank[cur_ref_base..];
+                    let cur_func = store.instances[cur_inst].module.data.register_fast[cur_body]
                         .get()
                         .and_then(|o| o.as_deref())
                         .unwrap();
-                    (
-                        f.slots as usize,
-                        f.ref_slots as usize,
-                        f.num_locals as usize,
-                        f.local_reg_slots as usize,
-                        f.local_ref_heaps.clone(),
-                    )
-                };
-                let needed = cur_reg_base + callee_slots;
-                if needed > reg_bank.len() {
-                    if reg_bank.try_reserve(needed - reg_bank.len()).is_err() {
-                        refund_on_trap!(src_off);
-                        return Err(err(ErrorKind::ResourceLimit, "frame allocation failed"));
+                    let cur_num_locals = cur_func.num_locals as usize;
+                    let mut off = base as usize;
+                    let mut roff = ref_base as usize;
+                    for &ty in &cur_func.result_types {
+                        stack.push(slots_to_value(ty, regs, off, refs, roff));
+                        off += ty.slots() as usize;
+                        roff += ty.ref_slots() as usize;
                     }
-                    reg_bank.resize(needed, 0);
+                    // Reconcile `active_local_slots` to `entry_frame.locals.len()` (which `execution.rs`
+                    // releases on `FastOutcome::Returned`) in case a tail call replaced the entry frame.
+                    store.release_local_slots(cur_num_locals);
+                    store.acquire_local_slots(entry_locals);
+                    return Ok(FastOutcome::Returned);
                 }
-                let needed_ref = cur_ref_base + callee_ref_slots;
-                if needed_ref > ref_bank.len() {
-                    if ref_bank.try_reserve(needed_ref - ref_bank.len()).is_err() {
-                        refund_on_trap!(src_off);
-                        return Err(err(ErrorKind::ResourceLimit, "frame allocation failed"));
-                    }
-                    ref_bank.resize(needed_ref, RefValue::Null(crate::HeapType::None));
-                }
-                let arg_src = cur_reg_base + arg_base as usize;
-                let arg_slots_usize = arg_slots as usize;
-                if arg_slots_usize > 0 && arg_src != cur_reg_base {
-                    reg_bank.copy_within(arg_src..arg_src + arg_slots_usize, cur_reg_base);
-                }
-                if callee_local_reg_slots > arg_slots_usize {
-                    reg_bank[cur_reg_base + arg_slots_usize..cur_reg_base + callee_local_reg_slots]
-                        .fill(0);
-                }
-                let arg_ref_src = cur_ref_base + arg_ref_base as usize;
-                let arg_ref_slots_usize = arg_ref_slots as usize;
-                if arg_ref_slots_usize > 0 && arg_ref_src != cur_ref_base {
-                    ref_bank
-                        .copy_within(arg_ref_src..arg_ref_src + arg_ref_slots_usize, cur_ref_base);
-                }
-                for (i, &heap) in callee_ref_heaps.iter().enumerate() {
-                    ref_bank[cur_ref_base + arg_ref_slots_usize + i] = RefValue::Null(heap);
-                }
-                store.release_local_slots(cur_num_locals);
-                store.acquire_local_slots(callee_num_locals);
-                cur_inst = callee_inst;
-                cur_body = callee_body;
-                cur_handle = callee_handle;
-                cur_mem0 = resolve_mem0(store, callee_inst);
-                try_promote_mem0_dense_if_written(store, cur_mem0);
-                cache_p0_idx = 0;
-                cache_p1_idx = 1;
-                ip = 0;
             }
-            InnerExit::ReturnTop {
-                base,
-                count: _,
-                ref_base,
-                ref_count: _,
-            } => {
-                let entry_frame = frames.last().unwrap();
-                let entry_base = entry_frame.base;
-                let entry_locals = entry_frame.locals.len();
-                stack.truncate(entry_base);
-                let regs = &reg_bank[cur_reg_base..];
-                let refs = &ref_bank[cur_ref_base..];
-                let cur_func = store.instances[cur_inst].module.data.register_fast[cur_body]
-                    .get()
-                    .and_then(|o| o.as_deref())
-                    .unwrap();
-                let cur_num_locals = cur_func.num_locals as usize;
-                let mut off = base as usize;
-                let mut roff = ref_base as usize;
-                for &ty in &cur_func.result_types {
-                    stack.push(slots_to_value(ty, regs, off, refs, roff));
-                    off += ty.slots() as usize;
-                    roff += ty.ref_slots() as usize;
-                }
-                // Reconcile `active_local_slots` to `entry_frame.locals.len()` (which `execution.rs`
-                // releases on `FastOutcome::Returned`) in case a tail call replaced the entry frame.
-                store.release_local_slots(cur_num_locals);
-                store.acquire_local_slots(entry_locals);
-                return Ok(FastOutcome::Returned);
-            }
+        }
+    })();
+    if sync_current_fuel {
+        store.current_fuel = *fuel;
+    }
+    match outcome {
+        Ok(val) => Ok(val),
+        Err(error) => {
+            let bt_frames = std::iter::once((cur_inst, cur_body))
+                .chain(call_stack.iter().rev().map(|af| (af.inst_id, af.body)))
+                .chain(
+                    frames[..frames.len().saturating_sub(1)]
+                        .iter()
+                        .rev()
+                        .map(|f| (f.function.instance, f.function.body)),
+                );
+            Err(store.attach_trap_backtrace(error, bt_frames))
         }
     }
 }

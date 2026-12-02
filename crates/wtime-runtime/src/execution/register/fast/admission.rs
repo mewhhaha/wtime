@@ -261,6 +261,23 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
                             .all(|&t| FastType::from_val(t).is_some())
                     })
         }
+        0x14 | 0x15 => {
+            let Immediate::Index(type_idx) = insn.immediate else {
+                return false;
+            };
+            module
+                .data
+                .inner
+                .decoded()
+                .types
+                .get(type_idx as usize)
+                .is_some_and(|ft| {
+                    ft.params
+                        .iter()
+                        .chain(&ft.results)
+                        .all(|&t| FastType::from_val(t).is_some())
+                })
+        }
         0x23 | 0x24 => {
             let Immediate::Index(gi) = insn.immediate else {
                 return false;
@@ -274,6 +291,7 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
             declared_table(module, ti).is_some()
         }
         0xd0 | 0xd1 | 0xd3 | 0xd4 => true,
+        0xd5 | 0xd6 => matches!(insn.immediate, Immediate::Index(_)),
         0xd2 => {
             let Immediate::Index(fi) = insn.immediate else {
                 return false;

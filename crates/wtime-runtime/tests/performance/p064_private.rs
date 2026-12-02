@@ -3,7 +3,7 @@ fn p064_prefix_preparation_limits_and_owner_guards() {
     let bytes = include_bytes!("../fixtures/performance/p064/direct_call.wasm");
     let engine =
         Engine::with_execution_policy(Config::default(), ExecutionPolicy::Register).unwrap();
-    let module = engine.compile(bytes).unwrap();
+    let module = compile_prepared(&engine, bytes);
     assert_eq!(module.data.register.as_ref().unwrap().count(), 2);
     let program = &module
         .data

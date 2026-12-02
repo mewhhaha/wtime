@@ -139,6 +139,19 @@ struct CallIndirectSite {
     meta_after_call: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CallRefSite {
+    type_idx: u32,
+    callee_ref_reg: u16,
+    arg_base: u16,
+    arg_slots: u16,
+    arg_ref_base: u16,
+    arg_ref_slots: u16,
+    logical_arg_start: u16,
+    meta_at_call: u32,
+    meta_after_call: u32,
+}
+
 /// Lazily compiled untyped-`u64` + parallel `RefValue` register function owned by a `Module`.
 #[derive(Debug)]
 pub(crate) struct FastFunction {
@@ -153,6 +166,7 @@ pub(crate) struct FastFunction {
     bulk_args: Box<[BulkMemArg]>,
     call_sites: Box<[CallSite]>,
     call_indirect_sites: Box<[CallIndirectSite]>,
+    call_ref_sites: Box<[CallRefSite]>,
     table_ranges: Box<[Range<u32>]>,
     table_targets: Box<[u32]>,
     blocks: Box<[BlockMeta]>,
@@ -187,6 +201,8 @@ pub(crate) enum FastOutcome {
     Returned,
     /// Execution bailed cleanly at a source PC; `frames` and `stack` are materialized at `frame.pc` (NOT precharged).
     Bailed,
+    /// A host call returned a WebAssembly exception; all fast frames are materialized into `frames` for unwinding.
+    Exception(crate::ExceptionRef),
 }
 
 #[inline(always)]
@@ -262,6 +278,18 @@ enum InnerExit {
         arg_ref_base: u16,
         arg_ref_slots: u16,
         src_off: u8,
+    },
+    HostCall {
+        callee_handle: crate::Func,
+        arg_base: u16,
+        arg_ref_base: u16,
+        meta_after_call: u32,
+    },
+    HostTailCall {
+        callee_handle: crate::Func,
+        arg_base: u16,
+        arg_ref_base: u16,
+        meta_at_call: u32,
     },
     SwitchInst,
     ReturnTop {

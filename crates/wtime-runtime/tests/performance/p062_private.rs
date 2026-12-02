@@ -3,7 +3,7 @@ fn p062_float_preparation_and_activation_guards() {
     let bytes = include_bytes!("../fixtures/performance/p062/mixed_slots.wasm");
     let engine =
         Engine::with_execution_policy(Config::default(), ExecutionPolicy::Register).unwrap();
-    let module = engine.compile(bytes).unwrap();
+    let module = compile_prepared(&engine, bytes);
     assert_eq!(module.data.register.as_ref().unwrap().count(), 1);
     let raw = [
         Value::I32(-1),

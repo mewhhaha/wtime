@@ -59,6 +59,35 @@ pub enum ErrorContext {
     Global(u32),
 }
 
+/// A single WebAssembly call-stack frame captured in a trap backtrace.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BacktraceFrame {
+    /// Function index in the defining module's function index space (including imports).
+    pub func_index: u32,
+    /// Optional function name resolved from the module's `name` custom section or export table.
+    pub func_name: Option<String>,
+    /// Optional module name resolved from the module's `name` custom section.
+    pub module_name: Option<String>,
+    /// Store-local instance index owning this frame's module.
+    pub instance: usize,
+}
+impl fmt::Display for BacktraceFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(module) = &self.module_name {
+            write!(f, "{module}::")?;
+        }
+        if let Some(name) = &self.func_name {
+            write!(
+                f,
+                "{name} (func {}, instance {})",
+                self.func_index, self.instance
+            )
+        } else {
+            write!(f, "func[{}] (instance {})", self.func_index, self.instance)
+        }
+    }
+}
+
 /// Structured error returned across decoding, validation, linking, and execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -72,6 +101,7 @@ pub struct Error {
     pub trap_code: Option<TrapCode>,
     /// Optional module entity index providing additional location context.
     pub context: Option<ErrorContext>,
+    backtrace: Option<Box<[BacktraceFrame]>>,
 }
 impl Error {
     /// Creates a new error with the given category and message.
@@ -86,6 +116,7 @@ impl Error {
                 None
             },
             context: None,
+            backtrace: None,
         }
     }
     /// Creates a trap error (`ErrorKind::Trap`) with a specific [`TrapCode`].
@@ -104,6 +135,19 @@ impl Error {
         self.offset = Some(offset);
         self
     }
+    /// Returns the captured WebAssembly call-stack frames in innermost-first order.
+    pub fn backtrace(&self) -> &[BacktraceFrame] {
+        self.backtrace.as_deref().unwrap_or(&[])
+    }
+    /// Attaches WebAssembly call-stack frames (in innermost-first order) to this error.
+    pub fn with_backtrace(mut self, frames: Vec<BacktraceFrame>) -> Self {
+        self.backtrace = if frames.is_empty() {
+            None
+        } else {
+            Some(frames.into_boxed_slice())
+        };
+        self
+    }
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -113,6 +157,13 @@ impl fmt::Display for Error {
         }
         if let Some(context) = self.context {
             write!(f, " ({context:?})")?;
+        }
+        let frames = self.backtrace();
+        if !frames.is_empty() {
+            write!(f, "\nwasm backtrace:")?;
+            for (depth, frame) in frames.iter().enumerate() {
+                write!(f, "\n  {depth}: {frame}")?;
+            }
         }
         Ok(())
     }
@@ -129,6 +180,7 @@ mod tests {
         let e = Error::trap(TrapCode::Unreachable, "unreachable");
         assert!(e.to_string().contains("unreachable"));
         assert_eq!(e.trap_code, Some(TrapCode::Unreachable));
+        assert!(e.backtrace().is_empty());
     }
     #[test]
     fn t005_case_02() {
@@ -143,5 +195,31 @@ mod tests {
     fn t005_case_03() {
         assert_eq!(Error::new(ErrorKind::Host, "host failure").trap_code, None);
         assert_ne!(ErrorKind::Host, ErrorKind::Trap);
+    }
+    #[test]
+    fn backtrace_frames_attach_and_format() {
+        let frames = vec![
+            BacktraceFrame {
+                func_index: 2,
+                func_name: Some("boom".into()),
+                module_name: Some("mod_a".into()),
+                instance: 0,
+            },
+            BacktraceFrame {
+                func_index: 0,
+                func_name: None,
+                module_name: None,
+                instance: 1,
+            },
+        ];
+        let e = Error::trap(TrapCode::Unreachable, "unreachable").with_backtrace(frames.clone());
+        assert_eq!(e.backtrace(), frames.as_slice());
+        let formatted = e.to_string();
+        assert!(formatted.contains("wasm backtrace:"));
+        assert!(formatted.contains("0: mod_a::boom (func 2, instance 0)"));
+        assert!(formatted.contains("1: func[0] (instance 1)"));
+        let empty = e.with_backtrace(Vec::new());
+        assert!(empty.backtrace().is_empty());
+        assert!(!empty.to_string().contains("wasm backtrace:"));
     }
 }
