@@ -14,11 +14,11 @@
     "5"
   ],
   "cargo_version": "cargo 1.99.0 (5f94df478 2026-08-27)",
-  "clean_peak_rss_kib": 408140,
-  "clean_seconds": 1.6978219620068558,
+  "clean_peak_rss_kib": 408888,
+  "clean_seconds": 1.8089850239921361,
   "compile_environment": {},
-  "core_source_sha256": "8e8a0944a3275ba92ddbd0b537251c0204af56809d20a3fc0017d6bca7a854a7",
-  "core_source_sha256_after": "8e8a0944a3275ba92ddbd0b537251c0204af56809d20a3fc0017d6bca7a854a7",
+  "core_source_sha256": "c9c141fb6a3978606ce243ba9d4c96188fe73e5715ac0df9a695a951607a9646",
+  "core_source_sha256_after": "c9c141fb6a3978606ce243ba9d4c96188fe73e5715ac0df9a695a951607a9646",
   "cpu": "x86_64",
   "default_dependency_closure_pass": true,
   "default_dependency_violations": [],
@@ -26,8 +26,8 @@
   "feature_package": null,
   "features": [],
   "isolated_source_inputs_after": {
-    "Cargo.lock": "7fc4f018a1c00cea729116453814c25a000ea3478e0b53706408f9accad261b6",
-    "Cargo.toml": "286eae7e73a7da48ef40861b04cbb8f025824868ceaf2967e9a6cf952a0dd1de",
+    "Cargo.lock": "86a6d3a78916d06c208ff07bf129a4bf2a001cbf01dde56cc71f7a07b9936d68",
+    "Cargo.toml": "48022f6e2850755afb10cb474ee60510354f88f4fe0e3006b44384e1809a9971",
     "crates/wtime-cli/Cargo.toml": "769e2c4226ec8be46d06ed02807b2e367924501226ff57a6a7aeaeb36e93703a",
     "crates/wtime-cli/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
     "crates/wtime-cli/LICENSE-MIT": "a43aeeeebe46eda1a6fea77337eb7f9f37341b94afe7251d1f6d14fe03e702c5",
@@ -80,7 +80,20 @@
     "crates/wtime-runtime/src/execution/register/control.rs": "cd86dd0bba5ec78e99423a96cc026ddc21c1e6d829fe3b6d0c7b40a0324b503d",
     "crates/wtime-runtime/src/execution/register/execute.rs": "516431749965aef9ee731888bf45ffa95da7b721d9cc0bd9e99afaf7ce2171f8",
     "crates/wtime-runtime/src/execution/register/exits.rs": "6706e3c70c9cac9ec8af639a854fc8c0d139f4d9139b952a19e125a39eb9101c",
-    "crates/wtime-runtime/src/execution/register/fast.rs": "7ca438bec14dd6f86a5654520cec42263dcbb27790d3e81dacc5bdc9e71e8a31",
+    "crates/wtime-runtime/src/execution/register/fast/admission.rs": "eb82aaaa7af73d1e6f925d7170eae6704de5ad16ee4707f60b996cb5c9b00fbf",
+    "crates/wtime-runtime/src/execution/register/fast/compile.rs": "26ff11754553d11b1961995627f85d09af8545fd69c714aff89b0d00838ab51d",
+    "crates/wtime-runtime/src/execution/register/fast/dispatch.rs": "a866bcd1af6030fa3d56f1cb66783f4706543116ef72da82e854f6663b2c40fc",
+    "crates/wtime-runtime/src/execution/register/fast/frames.rs": "6c200ccff4ef7d2c7a2993fa0a7a8be02ae5421ebbd2582a160722043297b976",
+    "crates/wtime-runtime/src/execution/register/fast/memory.rs": "3b0cf5accab4464f77cc696b96d757bfdaab64489ceba18df2e901a2593265f4",
+    "crates/wtime-runtime/src/execution/register/fast/mod.rs": "4ad84953b812a9f907f6847376eb41f0880686b8851096dd54e53f4087993f13",
+    "crates/wtime-runtime/src/execution/register/fast/op.rs": "58fc645280c598a6bbb5d97b0b3ab4822c1c8940ccc80399e1feadd25050a8e5",
+    "crates/wtime-runtime/src/execution/register/fast/scalar.rs": "e10ca6e84c35ed4bcaa2555e0d1c712e866d238329da55370d37735811d09743",
+    "crates/wtime-runtime/src/execution/register/fast/simd.rs": "d8736ed0bd6b903330ac9fd41c9ee2d2086a6c2f12e800964f13ae317e3d9672",
+    "crates/wtime-runtime/src/execution/register/fast/tests/differential.rs": "71cfb175edb41cb58a09bc0ec080aa5cc9676d9146d5335ea7352b5ed198ba80",
+    "crates/wtime-runtime/src/execution/register/fast/tests/execution.rs": "20569aabc3e9b1decb65d565ccad24b6ce364cd457166ff9323f204279429fdc",
+    "crates/wtime-runtime/src/execution/register/fast/tests/memory.rs": "0dfa37e1ea306aa103e91cb94937a9c2fd825e6aa01b2160d85e390a6bbd806c",
+    "crates/wtime-runtime/src/execution/register/fast/tests/mod.rs": "f094eab4535ffd1ba0e0559a99c5eaf0056ae4b775cc39023ae61e775f968fab",
+    "crates/wtime-runtime/src/execution/register/fast/tests/simd.rs": "679c04c7a5752d9167c947cb1badd84367b59c4ed49713d95d49acce540d53f3",
     "crates/wtime-runtime/src/execution/register/float.rs": "23edf66a1de74565e8c1672456464c538991105a36cc37c522f3d9e7ecb73632",
     "crates/wtime-runtime/src/execution/register/integer.rs": "c39b44b8341e69aa8b842854c8ba0fa6517e41906e0c8d2595e4b6fc0027126e",
     "crates/wtime-runtime/src/execution/register/ir.rs": "275f219d8f618dbd49293e485587441b63c7a7f0785e47f882698f991858f387",
@@ -718,13 +731,13 @@
     "tools/wtime-conformance/tests/p121_compact_counts.rs": "262dfd55b09c82886575a2bcac8a737e545ac9f8865336264a6bc197453cd14a"
   },
   "isolated_workspace": "workspace",
-  "isolated_workspace_source_sha256": "a2b739787b674b8cbbe7d861643d84cbe11ac49fd8adfb3b4fee754a7bebf1b1",
+  "isolated_workspace_source_sha256": "6f0355b45313e4308757cdfd5c8cb239dc63af3493b9238362ecc91507dc56cd",
   "jobs": 5,
-  "leaf_seconds": 0.08344855000905227,
-  "lock_sha256": "7fc4f018a1c00cea729116453814c25a000ea3478e0b53706408f9accad261b6",
+  "leaf_seconds": 0.08721229500952177,
+  "lock_sha256": "86a6d3a78916d06c208ff07bf129a4bf2a001cbf01dde56cc71f7a07b9936d68",
   "logical_cpus": 16,
   "mode": "default",
-  "release_seconds": 5.389122121006949,
+  "release_seconds": 5.441152678016806,
   "resolved_graph": [
     {
       "dependencies": [
@@ -736,7 +749,7 @@
             }
           ],
           "name": "wtime_runtime",
-          "package": "path+file://./crates/wtime-runtime#0.1.19"
+          "package": "path+file://./crates/wtime-runtime#0.1.20"
         },
         {
           "kinds": [
@@ -746,13 +759,13 @@
             }
           ],
           "name": "wtime_types",
-          "package": "path+file://./crates/wtime-types#0.1.19"
+          "package": "path+file://./crates/wtime-types#0.1.20"
         }
       ],
       "features": [],
       "name": "wtime-cli",
-      "package": "path+file://./crates/wtime-cli#0.1.19",
-      "version": "0.1.19"
+      "package": "path+file://./crates/wtime-cli#0.1.20",
+      "version": "0.1.20"
     },
     {
       "dependencies": [
@@ -764,13 +777,13 @@
             }
           ],
           "name": "wtime_types",
-          "package": "path+file://./crates/wtime-types#0.1.19"
+          "package": "path+file://./crates/wtime-types#0.1.20"
         }
       ],
       "features": [],
       "name": "wtime-decode",
-      "package": "path+file://./crates/wtime-decode#0.1.19",
-      "version": "0.1.19"
+      "package": "path+file://./crates/wtime-decode#0.1.20",
+      "version": "0.1.20"
     },
     {
       "dependencies": [
@@ -782,7 +795,7 @@
             }
           ],
           "name": "wtime_types",
-          "package": "path+file://./crates/wtime-types#0.1.19"
+          "package": "path+file://./crates/wtime-types#0.1.20"
         },
         {
           "kinds": [
@@ -792,22 +805,22 @@
             }
           ],
           "name": "wtime_validate",
-          "package": "path+file://./crates/wtime-validate#0.1.19"
+          "package": "path+file://./crates/wtime-validate#0.1.20"
         }
       ],
       "features": [
         "default"
       ],
       "name": "wtime-runtime",
-      "package": "path+file://./crates/wtime-runtime#0.1.19",
-      "version": "0.1.19"
+      "package": "path+file://./crates/wtime-runtime#0.1.20",
+      "version": "0.1.20"
     },
     {
       "dependencies": [],
       "features": [],
       "name": "wtime-types",
-      "package": "path+file://./crates/wtime-types#0.1.19",
-      "version": "0.1.19"
+      "package": "path+file://./crates/wtime-types#0.1.20",
+      "version": "0.1.20"
     },
     {
       "dependencies": [
@@ -819,7 +832,7 @@
             }
           ],
           "name": "wtime_decode",
-          "package": "path+file://./crates/wtime-decode#0.1.19"
+          "package": "path+file://./crates/wtime-decode#0.1.20"
         },
         {
           "kinds": [
@@ -829,13 +842,13 @@
             }
           ],
           "name": "wtime_types",
-          "package": "path+file://./crates/wtime-types#0.1.19"
+          "package": "path+file://./crates/wtime-types#0.1.20"
         }
       ],
       "features": [],
       "name": "wtime-validate",
-      "package": "path+file://./crates/wtime-validate#0.1.19",
-      "version": "0.1.19"
+      "package": "path+file://./crates/wtime-validate#0.1.20",
+      "version": "0.1.20"
     },
     {
       "dependencies": [
@@ -847,7 +860,7 @@
             }
           ],
           "name": "wtime_decode",
-          "package": "path+file://./crates/wtime-decode#0.1.19"
+          "package": "path+file://./crates/wtime-decode#0.1.20"
         },
         {
           "kinds": [
@@ -857,7 +870,7 @@
             }
           ],
           "name": "wtime_runtime",
-          "package": "path+file://./crates/wtime-runtime#0.1.19"
+          "package": "path+file://./crates/wtime-runtime#0.1.20"
         },
         {
           "kinds": [
@@ -867,7 +880,7 @@
             }
           ],
           "name": "wtime_types",
-          "package": "path+file://./crates/wtime-types#0.1.19"
+          "package": "path+file://./crates/wtime-types#0.1.20"
         },
         {
           "kinds": [
@@ -898,8 +911,8 @@
         "default"
       ],
       "name": "wtime-conformance",
-      "package": "path+file://./tools/wtime-conformance#0.1.19",
-      "version": "0.1.19"
+      "package": "path+file://./tools/wtime-conformance#0.1.20",
+      "version": "0.1.20"
     },
     {
       "dependencies": [],
@@ -1343,12 +1356,12 @@
       "version": "261.0.0"
     }
   ],
-  "runtime_leaf_seconds": 0.24508405799861066,
+  "runtime_leaf_seconds": 0.24917805200675502,
   "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: x86_64-unknown-linux-gnu\nrelease: 1.99.0\nLLVM version: 23.1.1",
   "schema_version": 2,
   "source_inputs": {
-    "Cargo.lock": "7fc4f018a1c00cea729116453814c25a000ea3478e0b53706408f9accad261b6",
-    "Cargo.toml": "286eae7e73a7da48ef40861b04cbb8f025824868ceaf2967e9a6cf952a0dd1de",
+    "Cargo.lock": "86a6d3a78916d06c208ff07bf129a4bf2a001cbf01dde56cc71f7a07b9936d68",
+    "Cargo.toml": "48022f6e2850755afb10cb474ee60510354f88f4fe0e3006b44384e1809a9971",
     "crates/wtime-cli/Cargo.toml": "769e2c4226ec8be46d06ed02807b2e367924501226ff57a6a7aeaeb36e93703a",
     "crates/wtime-cli/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
     "crates/wtime-cli/LICENSE-MIT": "a43aeeeebe46eda1a6fea77337eb7f9f37341b94afe7251d1f6d14fe03e702c5",
@@ -1401,7 +1414,20 @@
     "crates/wtime-runtime/src/execution/register/control.rs": "cd86dd0bba5ec78e99423a96cc026ddc21c1e6d829fe3b6d0c7b40a0324b503d",
     "crates/wtime-runtime/src/execution/register/execute.rs": "516431749965aef9ee731888bf45ffa95da7b721d9cc0bd9e99afaf7ce2171f8",
     "crates/wtime-runtime/src/execution/register/exits.rs": "6706e3c70c9cac9ec8af639a854fc8c0d139f4d9139b952a19e125a39eb9101c",
-    "crates/wtime-runtime/src/execution/register/fast.rs": "7ca438bec14dd6f86a5654520cec42263dcbb27790d3e81dacc5bdc9e71e8a31",
+    "crates/wtime-runtime/src/execution/register/fast/admission.rs": "eb82aaaa7af73d1e6f925d7170eae6704de5ad16ee4707f60b996cb5c9b00fbf",
+    "crates/wtime-runtime/src/execution/register/fast/compile.rs": "26ff11754553d11b1961995627f85d09af8545fd69c714aff89b0d00838ab51d",
+    "crates/wtime-runtime/src/execution/register/fast/dispatch.rs": "a866bcd1af6030fa3d56f1cb66783f4706543116ef72da82e854f6663b2c40fc",
+    "crates/wtime-runtime/src/execution/register/fast/frames.rs": "6c200ccff4ef7d2c7a2993fa0a7a8be02ae5421ebbd2582a160722043297b976",
+    "crates/wtime-runtime/src/execution/register/fast/memory.rs": "3b0cf5accab4464f77cc696b96d757bfdaab64489ceba18df2e901a2593265f4",
+    "crates/wtime-runtime/src/execution/register/fast/mod.rs": "4ad84953b812a9f907f6847376eb41f0880686b8851096dd54e53f4087993f13",
+    "crates/wtime-runtime/src/execution/register/fast/op.rs": "58fc645280c598a6bbb5d97b0b3ab4822c1c8940ccc80399e1feadd25050a8e5",
+    "crates/wtime-runtime/src/execution/register/fast/scalar.rs": "e10ca6e84c35ed4bcaa2555e0d1c712e866d238329da55370d37735811d09743",
+    "crates/wtime-runtime/src/execution/register/fast/simd.rs": "d8736ed0bd6b903330ac9fd41c9ee2d2086a6c2f12e800964f13ae317e3d9672",
+    "crates/wtime-runtime/src/execution/register/fast/tests/differential.rs": "71cfb175edb41cb58a09bc0ec080aa5cc9676d9146d5335ea7352b5ed198ba80",
+    "crates/wtime-runtime/src/execution/register/fast/tests/execution.rs": "20569aabc3e9b1decb65d565ccad24b6ce364cd457166ff9323f204279429fdc",
+    "crates/wtime-runtime/src/execution/register/fast/tests/memory.rs": "0dfa37e1ea306aa103e91cb94937a9c2fd825e6aa01b2160d85e390a6bbd806c",
+    "crates/wtime-runtime/src/execution/register/fast/tests/mod.rs": "f094eab4535ffd1ba0e0559a99c5eaf0056ae4b775cc39023ae61e775f968fab",
+    "crates/wtime-runtime/src/execution/register/fast/tests/simd.rs": "679c04c7a5752d9167c947cb1badd84367b59c4ed49713d95d49acce540d53f3",
     "crates/wtime-runtime/src/execution/register/float.rs": "23edf66a1de74565e8c1672456464c538991105a36cc37c522f3d9e7ecb73632",
     "crates/wtime-runtime/src/execution/register/integer.rs": "c39b44b8341e69aa8b842854c8ba0fa6517e41906e0c8d2595e4b6fc0027126e",
     "crates/wtime-runtime/src/execution/register/ir.rs": "275f219d8f618dbd49293e485587441b63c7a7f0785e47f882698f991858f387",
@@ -2039,8 +2065,8 @@
     "tools/wtime-conformance/tests/p121_compact_counts.rs": "262dfd55b09c82886575a2bcac8a737e545ac9f8865336264a6bc197453cd14a"
   },
   "source_inputs_after": {
-    "Cargo.lock": "7fc4f018a1c00cea729116453814c25a000ea3478e0b53706408f9accad261b6",
-    "Cargo.toml": "286eae7e73a7da48ef40861b04cbb8f025824868ceaf2967e9a6cf952a0dd1de",
+    "Cargo.lock": "86a6d3a78916d06c208ff07bf129a4bf2a001cbf01dde56cc71f7a07b9936d68",
+    "Cargo.toml": "48022f6e2850755afb10cb474ee60510354f88f4fe0e3006b44384e1809a9971",
     "crates/wtime-cli/Cargo.toml": "769e2c4226ec8be46d06ed02807b2e367924501226ff57a6a7aeaeb36e93703a",
     "crates/wtime-cli/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
     "crates/wtime-cli/LICENSE-MIT": "a43aeeeebe46eda1a6fea77337eb7f9f37341b94afe7251d1f6d14fe03e702c5",
@@ -2093,7 +2119,20 @@
     "crates/wtime-runtime/src/execution/register/control.rs": "cd86dd0bba5ec78e99423a96cc026ddc21c1e6d829fe3b6d0c7b40a0324b503d",
     "crates/wtime-runtime/src/execution/register/execute.rs": "516431749965aef9ee731888bf45ffa95da7b721d9cc0bd9e99afaf7ce2171f8",
     "crates/wtime-runtime/src/execution/register/exits.rs": "6706e3c70c9cac9ec8af639a854fc8c0d139f4d9139b952a19e125a39eb9101c",
-    "crates/wtime-runtime/src/execution/register/fast.rs": "7ca438bec14dd6f86a5654520cec42263dcbb27790d3e81dacc5bdc9e71e8a31",
+    "crates/wtime-runtime/src/execution/register/fast/admission.rs": "eb82aaaa7af73d1e6f925d7170eae6704de5ad16ee4707f60b996cb5c9b00fbf",
+    "crates/wtime-runtime/src/execution/register/fast/compile.rs": "26ff11754553d11b1961995627f85d09af8545fd69c714aff89b0d00838ab51d",
+    "crates/wtime-runtime/src/execution/register/fast/dispatch.rs": "a866bcd1af6030fa3d56f1cb66783f4706543116ef72da82e854f6663b2c40fc",
+    "crates/wtime-runtime/src/execution/register/fast/frames.rs": "6c200ccff4ef7d2c7a2993fa0a7a8be02ae5421ebbd2582a160722043297b976",
+    "crates/wtime-runtime/src/execution/register/fast/memory.rs": "3b0cf5accab4464f77cc696b96d757bfdaab64489ceba18df2e901a2593265f4",
+    "crates/wtime-runtime/src/execution/register/fast/mod.rs": "4ad84953b812a9f907f6847376eb41f0880686b8851096dd54e53f4087993f13",
+    "crates/wtime-runtime/src/execution/register/fast/op.rs": "58fc645280c598a6bbb5d97b0b3ab4822c1c8940ccc80399e1feadd25050a8e5",
+    "crates/wtime-runtime/src/execution/register/fast/scalar.rs": "e10ca6e84c35ed4bcaa2555e0d1c712e866d238329da55370d37735811d09743",
+    "crates/wtime-runtime/src/execution/register/fast/simd.rs": "d8736ed0bd6b903330ac9fd41c9ee2d2086a6c2f12e800964f13ae317e3d9672",
+    "crates/wtime-runtime/src/execution/register/fast/tests/differential.rs": "71cfb175edb41cb58a09bc0ec080aa5cc9676d9146d5335ea7352b5ed198ba80",
+    "crates/wtime-runtime/src/execution/register/fast/tests/execution.rs": "20569aabc3e9b1decb65d565ccad24b6ce364cd457166ff9323f204279429fdc",
+    "crates/wtime-runtime/src/execution/register/fast/tests/memory.rs": "0dfa37e1ea306aa103e91cb94937a9c2fd825e6aa01b2160d85e390a6bbd806c",
+    "crates/wtime-runtime/src/execution/register/fast/tests/mod.rs": "f094eab4535ffd1ba0e0559a99c5eaf0056ae4b775cc39023ae61e775f968fab",
+    "crates/wtime-runtime/src/execution/register/fast/tests/simd.rs": "679c04c7a5752d9167c947cb1badd84367b59c4ed49713d95d49acce540d53f3",
     "crates/wtime-runtime/src/execution/register/float.rs": "23edf66a1de74565e8c1672456464c538991105a36cc37c522f3d9e7ecb73632",
     "crates/wtime-runtime/src/execution/register/integer.rs": "c39b44b8341e69aa8b842854c8ba0fa6517e41906e0c8d2595e4b6fc0027126e",
     "crates/wtime-runtime/src/execution/register/ir.rs": "275f219d8f618dbd49293e485587441b63c7a7f0785e47f882698f991858f387",
@@ -2730,11 +2769,11 @@
     "tools/wtime-conformance/tests/interactions.rs": "fd36710c8cd2ef7f3a2883d3f0ab6cbfecace3ae80adf693095228e4f4641938",
     "tools/wtime-conformance/tests/p121_compact_counts.rs": "262dfd55b09c82886575a2bcac8a737e545ac9f8865336264a6bc197453cd14a"
   },
-  "source_sha256": "a2b739787b674b8cbbe7d861643d84cbe11ac49fd8adfb3b4fee754a7bebf1b1",
-  "source_sha256_after": "a2b739787b674b8cbbe7d861643d84cbe11ac49fd8adfb3b4fee754a7bebf1b1",
+  "source_sha256": "6f0355b45313e4308757cdfd5c8cb239dc63af3493b9238362ecc91507dc56cd",
+  "source_sha256_after": "6f0355b45313e4308757cdfd5c8cb239dc63af3493b9238362ecc91507dc56cd",
   "source_stable": true,
-  "stripped_bytes": 2409536,
+  "stripped_bytes": 2409504,
   "target_initially_empty": true,
-  "unchanged_peak_rss_kib": 28200,
-  "unchanged_seconds": 0.024016096998821013
+  "unchanged_peak_rss_kib": 27924,
+  "unchanged_seconds": 0.024464507005177438
 }
