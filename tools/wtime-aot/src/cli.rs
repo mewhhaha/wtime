@@ -199,7 +199,9 @@ pub fn main() {
         exit(2)
     };
     if optimize_for_size && !matches!(backend, build::Backend::X64 | build::Backend::Aarch64) {
-        eprintln!("wtime-aot: --opt-size is only supported with --backend x64 or --backend aarch64");
+        eprintln!(
+            "wtime-aot: --opt-size is only supported with --backend x64 or --backend aarch64"
+        );
         exit(2);
     }
     if c_opt_explicit && backend != build::Backend::C {

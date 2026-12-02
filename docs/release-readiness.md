@@ -17,10 +17,11 @@ missing, stale, unsupported, empty, or hash-mismatched item exits nonzero.
 - **Supported target**: `x86_64-unknown-linux-gnu` (`rustc 1.99.0`).
 - **CI & release binaries**: Native `ubuntu-24.04` (`x86_64-unknown-linux-gnu`)
   and `ubuntu-24.04-arm` (`aarch64-unknown-linux-gnu`) CI checks run for both
-  `core` and `wtime-aot` in `.github/workflows/ci.yml`, and
+  `core` and `wtime-aot` in `.github/workflows/ci.yml`, `macos-15`
+  (`aarch64-apple-darwin`) runs `wtime-aot-host` native CI checks, and
   `.github/workflows/release.yml` publishes signed-checksum tarballs for both
-  architectures (`wtime-aot` and `wtime-cli`). Local `v0.1.19` release-manifest
-  evidence remains scoped to `x86_64-unknown-linux-gnu`.
+  Linux architectures (`wtime-aot` and `wtime-cli`). Local `v0.1.19`
+  release-manifest evidence remains scoped to `x86_64-unknown-linux-gnu`.
 - **Excluded scope**: JS/browser embedding APIs (`content-security-policy`,
   `ecmascript_module_integration`, `javascript_bigint_to_webassembly_i64_integration`,
   `js-promise-integration`, `js-string-builtins`), custom-descriptor JS

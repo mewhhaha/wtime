@@ -3755,7 +3755,10 @@ pub(crate) fn collect_pure_worker_targets(module: &X64Module) -> (u32, Vec<(u32,
             let Ok(off) = usize::try_from(base_off) else {
                 continue;
             };
-            if off.checked_add(seg.entries.len()).is_none_or(|e| e > slots.len()) {
+            if off
+                .checked_add(seg.entries.len())
+                .is_none_or(|e| e > slots.len())
+            {
                 continue;
             }
             for (k, &enc) in seg.entries.iter().enumerate() {

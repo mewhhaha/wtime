@@ -74,12 +74,7 @@ pub(super) fn stack_effect(op: u16) -> Option<(usize, usize)> {
     })
 }
 
-pub(super) fn emit(
-    module: &Module,
-    e: &mut CEmitter,
-    ml: &str,
-    insn: &Instruction,
-) -> Res<()> {
+pub(super) fn emit(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) -> Res<()> {
     use ValType::{F32, F64, I32, I64, V128};
     let op = insn.opcode;
     match op {
@@ -251,7 +246,9 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
         (base, len, "WT_L_VIEW", "WT_S_VIEW")
     };
     let args = if is64 {
-        format!("{bytes}ULL, {unaligned_ty}, {mem_base}, {mem_len}, (uint64_t)({addr}), {offset}ULL")
+        format!(
+            "{bytes}ULL, {unaligned_ty}, {mem_base}, {mem_len}, (uint64_t)({addr}), {offset}ULL"
+        )
     } else {
         format!("{bytes}ULL, {unaligned_ty}, {mem_base}, {mem_len}, (uint32_t)({addr}), {offset}u")
     };

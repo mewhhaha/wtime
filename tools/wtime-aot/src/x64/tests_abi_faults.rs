@@ -3492,7 +3492,7 @@ fn blot_memory64_x64_and_c_parity() {
     let ty_body = vec![1u8, 0x60, 1, 0x7e, 1, 0x7e]; // (i64) -> i64
     let f0 = [
         0x20, 0, // local.get 0 (i64 addr)
-        0x28, 2, 0, // i32.load align=4 offset=0
+        0x28, 2, 0,    // i32.load align=4 offset=0
         0xad, // i64.extend_i32_u
     ];
     let mut f1 = Vec::new();
@@ -3731,11 +3731,7 @@ fn blot_call_pure_worker_multithreaded_x64_and_c_parity() {
         func_sec(&[1, 1, 1, 1, 2]),
         section(4, &table_p),
         section(5, &mem_p),
-        export_sec(&[
-            ("memory", 2, 0),
-            ("squid:host_ro", 2, 1),
-            ("run", 0, 6),
-        ]),
+        export_sec(&[("memory", 2, 0), ("squid:host_ro", 2, 1), ("run", 0, 6)]),
         section(9, &elem_p),
         code_sec(&[
             enc_body(&[(2, 0x7f)], &b_sum),
@@ -4027,7 +4023,12 @@ int main(int argc, char **argv) {
     return 0;
 }
 "#;
-    let Some(driver) = compile_c_test_bin(&root.0, "pure_worker_driver", DRIVER_C, &["-ldl", "-lpthread"]) else {
+    let Some(driver) = compile_c_test_bin(
+        &root.0,
+        "pure_worker_driver",
+        DRIVER_C,
+        &["-ldl", "-lpthread"],
+    ) else {
         return;
     };
     let out = Command::new(&driver)
