@@ -24,6 +24,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -41,9 +43,13 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
       - name: Build release binaries
         run: |
+          set -euo pipefail
           cargo build --release --locked -p wtime-cli
           cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
           strip target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot
+          fi
       - name: Smoke test built binaries
         run: |
           ./target/release/wtime-cli --help >/dev/null
@@ -65,7 +71,11 @@ jobs:
 
           (
             cd dist
-            sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+            else
+              shasum -a 256 "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+            fi
           )
       - uses: actions/upload-artifact@v4
         with:

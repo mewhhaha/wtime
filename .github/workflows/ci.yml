@@ -13,6 +13,8 @@ jobs:
           toolchain: 1.99.0
           components: rustfmt, clippy
       - run: cargo test --locked --workspace --all-features
+      - run: cargo test --locked -p wtime-runtime --features register-executor
+      - run: cargo test --locked -p wtime-runtime --features compact-executor
       - run: cargo test --locked --doc --workspace
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
@@ -75,6 +77,36 @@ jobs:
       - run: cargo fmt --manifest-path tools/wtime-aot/host/Cargo.toml -- --check
       - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-aot/host/Cargo.toml -- -D warnings
       - run: cargo test --locked --manifest-path tools/wtime-aot/host/Cargo.toml
+      - name: Verify Apple Silicon host tests under macOS Hardened Runtime
+        run: |
+          set -euo pipefail
+          bins="$(cargo test --locked --manifest-path tools/wtime-aot/host/Cargo.toml \
+            --test jit_arena --test store_suite --no-run --message-format=json \
+            | python3 -B -c '
+          import json, sys
+          for line in sys.stdin:
+              msg = json.loads(line)
+              if msg.get("reason") == "compiler-artifact" and msg.get("executable"):
+                  print(msg["executable"])
+          ')"
+          test -n "$bins"
+          while IFS= read -r bin; do
+            codesign --force --sign - --options runtime \
+              --entitlements tools/wtime-aot/host/tests/hardened-jit.entitlements "$bin"
+            codesign -dvv "$bin" 2>&1 | grep -q 'runtime'
+            codesign -d --entitlements :- "$bin" 2>/dev/null | grep -q 'com.apple.security.cs.allow-jit'
+            "$bin"
+          done <<< "$bins"
+      - name: Verify macOS ARM64 release binary builds and smoke tests
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --all-targets --manifest-path tools/wtime-aot/Cargo.toml -- -D warnings
+          cargo build --release --locked -p wtime-cli
+          cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
+          strip target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot
+          codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot
+          ./target/release/wtime-cli --help >/dev/null
+          ./tools/wtime-aot/target/release/wtime-aot --help >/dev/null
   wtime-goose:
     runs-on: ubuntu-24.04
     steps:
