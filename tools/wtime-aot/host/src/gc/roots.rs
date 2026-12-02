@@ -81,14 +81,15 @@ impl<T: GcRefType> OwnedRooted<T> {
 
     pub fn to_rooted(&self, mut store: impl AsContextMut) -> Rooted<T> {
         let inner = store.as_store_inner_mut();
-        assert_eq!(
-            inner.id, self.store_id,
-            "OwnedRooted belongs to another Store"
-        );
-        let val = inner
-            .gc
-            .read_host_root(self.token.slot_idx, self.token.generation)
-            .expect("live OwnedRooted");
+        let stale_handle = Rooted {
+            store_id: self.store_id,
+            slot_idx: self.token.slot_idx,
+            generation: self.token.generation,
+            _marker: PhantomData,
+        };
+        let Ok(val) = stale_handle.read_abi_word(inner) else {
+            return stale_handle;
+        };
         let slot = &inner.gc.host_roots[self.token.slot_idx as usize];
         let (is_ext, is_exn) = (slot.is_extern, slot.is_exn);
         let (idx, gen_id) = inner.gc.alloc_host_root(val, is_ext, is_exn, false);

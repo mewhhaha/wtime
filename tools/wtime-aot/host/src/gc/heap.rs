@@ -141,9 +141,11 @@ impl GcHeap {
             scoped_roots: Vec::new(),
             weak_refs: Vec::new(),
             weak_refs_free: Vec::new(),
+            snapshot_weak_generations: Default::default(),
             weak_retire_count: 0,
             ephemerons: Vec::new(),
             ephemerons_free: Vec::new(),
+            snapshot_ephemeron_generations: Default::default(),
             old_weak_tables: Vec::new(),
             old_weak_table_set: HashSet::new(),
             young_weak_tables: HashSet::new(),
@@ -215,6 +217,32 @@ impl GcHeap {
                 std::ptr::write_bytes(self.card_table_start(false) as *mut u8, 0, len);
             }
         }
+    }
+
+    pub(crate) fn nursery_limit(&self) -> u64 {
+        self.nursery_limit_with_reserve(0)
+    }
+
+    pub(crate) fn nursery_limit_with_reserve(&self, reserve: usize) -> u64 {
+        let old_used = (self.old_alloc_ptr - self.active_old_base()) as usize;
+        let remaining = self
+            .heap_cap
+            .saturating_sub(old_used)
+            .saturating_sub(reserve);
+        self.nursery_base() + self.nursery_cap.min(remaining) as u64
+    }
+
+    pub(crate) fn invalidate_host_roots(&mut self) {
+        self.host_roots_free.clear();
+        for (index, slot) in self.host_roots.iter_mut().enumerate() {
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.value = 0;
+            slot.alive = false;
+            slot.is_extern = false;
+            slot.is_exn = false;
+            self.host_roots_free.push(index as u32);
+        }
+        self.host_roots_may_have_young = false;
     }
 
     #[inline]

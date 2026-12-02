@@ -2,8 +2,8 @@
 
 use super::safepoints::{SafepointPcCacheEntry, lookup_safepoint_cached};
 use super::{
-    CARD_BYTES, CARD_SHIFT, HostRootSlot, NURSERY_RESERVE_BYTES, SPACE_START_PAD, StoreExnBox,
-    page_extent,
+    CARD_BYTES, CARD_SHIFT, HostRootSlot, NURSERY_RESERVE_BYTES, SEMI_SPACE_RESERVE_BYTES,
+    SPACE_START_PAD, StoreExnBox, page_extent,
 };
 
 use crate::abi::{GcStackChainNode, StoreState, decode_host_extern_slot};
@@ -42,7 +42,6 @@ struct Collector<'a> {
     /// Surviving WeakMap table addresses (in Minor GC, starts pre-populated with Old WeakMaps).
     live_weak_tables: &'a mut Vec<u64>,
     live_weak_table_set: &'a mut HashSet<u64>,
-    oom: bool,
 }
 
 impl<'a> Collector<'a> {
@@ -116,10 +115,10 @@ impl<'a> Collector<'a> {
             other => unreachable!("corrupt GC object header kind {other} at {old_ptr:#x}"),
         };
 
-        if self.to_alloc + obj_bytes > self.to_limit {
-            self.oom = true;
-            return old_ptr;
-        }
+        assert!(
+            self.to_alloc + obj_bytes <= self.to_limit,
+            "GC evacuation exceeded its reserved source footprint"
+        );
         let new_ptr = self.to_alloc;
         self.to_alloc += obj_bytes;
         unsafe {
@@ -214,7 +213,7 @@ impl<'a> Collector<'a> {
 
     /// Drains the Cheney BFS scan queue `[to_scan .. to_alloc)` to quiescence.
     unsafe fn scan_to_completion(&mut self) {
-        while self.to_scan < self.to_alloc && !self.oom {
+        while self.to_scan < self.to_alloc {
             let obj = self.to_scan;
             let sz = unsafe { self.scan_object_fields(obj) };
             self.to_scan += sz;
@@ -477,7 +476,6 @@ pub(super) unsafe fn collect_minor_gc(
         from_weak_tables_extra: None,
         live_weak_tables: &mut live_weak_tables,
         live_weak_table_set: &mut live_weak_table_set,
-        oom: false,
     };
 
     // 1. Trace all strong roots (stack, globals, tables, host roots, exceptions).
@@ -704,7 +702,6 @@ pub(super) unsafe fn collect_minor_gc(
         }
     }
 
-    debug_assert!(!col.oom, "Minor GC headroom precondition violated");
     let final_old_alloc = col.to_alloc;
     let _ = col;
     drop(types_snap);
@@ -769,7 +766,7 @@ pub(super) unsafe fn collect_minor_gc(
         store.gc.nursery_cap = min_needed_cap;
     }
     store.state.gc_alloc_ptr = nursery_base;
-    store.state.gc_alloc_limit = nursery_base + store.gc.nursery_cap as u64;
+    store.state.gc_alloc_limit = store.gc.nursery_limit();
     store.state.gc_count = store.state.gc_count.wrapping_add(1);
     store.gc.minor_gc_count = store.gc.minor_gc_count.wrapping_add(1);
 }
@@ -792,12 +789,17 @@ pub(super) unsafe fn collect_major_gc(
     let heap_cap = store.gc.heap_cap as u64;
 
     let total_from_bytes = (from_old_end - from_old_base) + (from_nursery_end - nursery_base);
-    let copy_cap = ((total_from_bytes as usize)
-        .max(store.gc.old_cap)
-        .max(64 * 1024)
-        + 4095)
-        & !4095;
-    let target_cap = copy_cap.min(heap_cap as usize);
+    // A collection may follow a limit reduction. Reserve the entire source footprint
+    // before installing forwarding headers, then enforce the new limit on survivors.
+    let max_copy_bytes = (SEMI_SPACE_RESERVE_BYTES - SPACE_START_PAD) as u64;
+    if total_from_bytes > max_copy_bytes {
+        return Err(GcHeapOutOfMemory::new((), req_bytes));
+    }
+    let target_cap = store
+        .gc
+        .old_cap
+        .min(heap_cap as usize)
+        .max(total_from_bytes as usize);
 
     let prev_to_card = *store.gc.old_card_commit_mut(to_is_b);
     if !store.gc.ensure_old_committed(to_is_b, target_cap) {
@@ -818,7 +820,7 @@ pub(super) unsafe fn collect_major_gc(
     let code_ranges = store.sync_code_ranges();
 
     let mut extern_live = vec![false; store.gc.extern_arena.len()];
-    let prev_old_weak_tables = std::mem::take(&mut store.gc.old_weak_tables);
+    store.gc.old_weak_tables.clear();
     let prev_old_weak_table_set = std::mem::take(&mut store.gc.old_weak_table_set);
     let prev_young_weak_tables = std::mem::take(&mut store.gc.young_weak_tables);
     let mut live_weak_tables: Vec<u64> = Vec::new();
@@ -842,7 +844,6 @@ pub(super) unsafe fn collect_major_gc(
             .then_some(&prev_young_weak_tables),
         live_weak_tables: &mut live_weak_tables,
         live_weak_table_set: &mut live_weak_table_set,
-        oom: false,
     };
 
     // ---- 1. Trace ALL strong roots ----
@@ -871,7 +872,7 @@ pub(super) unsafe fn collect_major_gc(
         e.activated = false;
     }
     let mut progress = true;
-    while progress && !col.oom {
+    while progress {
         progress = false;
 
         // (a) Explicit `GcEphemeron` entries.
@@ -898,7 +899,7 @@ pub(super) unsafe fn collect_major_gc(
 
         // (b) Registered WeakMap reference arrays (`(key, value)` interleaved pairs).
         let mut ti = 0usize;
-        while ti < col.live_weak_tables.len() && !col.oom {
+        while ti < col.live_weak_tables.len() {
             let arr_ptr = col.live_weak_tables[ti];
             ti += 1;
             let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
@@ -945,16 +946,7 @@ pub(super) unsafe fn collect_major_gc(
         }
     }
 
-    // ---- 4. Finalize weak tables, ephemerons, weak refs, and check OOM ----
-    if col.oom {
-        let _ = col;
-        store.gc.old_weak_tables = prev_old_weak_tables;
-        store.gc.old_weak_table_set = prev_old_weak_table_set;
-        store.gc.young_weak_tables = prev_young_weak_tables;
-        store.gc.shrink_old_space(to_is_b, 0);
-        return Err(GcHeapOutOfMemory::new((), req_bytes));
-    }
-
+    // ---- 4. Finalize weak tables, ephemerons, and weak refs ----
     for &arr_ptr in col.live_weak_tables.iter() {
         let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
         let pairs = len / 2;
@@ -1063,6 +1055,7 @@ pub(super) unsafe fn collect_major_gc(
         .max(nursery_used_pages)
         .min(store.gc.nursery_commit);
     store.state.gc_alloc_ptr = nursery_base;
+    store.state.gc_alloc_limit = store.gc.nursery_limit();
     store.state.gc_count = store.state.gc_count.wrapping_add(1);
     store.gc.major_gc_count = store.gc.major_gc_count.wrapping_add(1);
 
@@ -1077,7 +1070,7 @@ pub(super) unsafe fn collect_major_gc(
         let reset_cap = store.gc.nursery_init_cap.min(store.gc.heap_cap);
         store.gc.shrink_nursery(reset_cap);
         store.gc.nursery_cap = reset_cap;
-        store.state.gc_alloc_limit = nursery_base + reset_cap as u64;
+        store.state.gc_alloc_limit = store.gc.nursery_limit();
         return Err(GcHeapOutOfMemory::new((), req_bytes));
     }
 
@@ -1137,7 +1130,7 @@ pub(super) unsafe fn collect_major_gc(
         }
         store.gc.nursery_dirty = 0;
     }
-    store.state.gc_alloc_limit = nursery_base + store.gc.nursery_cap as u64;
+    store.state.gc_alloc_limit = store.gc.nursery_limit();
 
     Ok(())
 }

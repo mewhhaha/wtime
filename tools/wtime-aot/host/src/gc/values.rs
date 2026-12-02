@@ -4,9 +4,13 @@ use super::{AnyRef, ArrayRef, EqRef, ExnRef, ExternRef, I31, Rooted, StructRef, 
 
 use crate::error::{Error, Result};
 use crate::store::StoreInner;
-use crate::types::CanonComposite;
+use crate::types::{CanonComposite, CanonTypeInfo, HeapType, ValType};
 
-use wtime_aot::x64::module::GcStorageKind;
+use wtime_types::{HeapType as WH, RefType as WR, TypeIdx, ValType as WV};
+
+use wtime_aot::x64::module::{
+    GC_HDR_KIND_ARRAY, GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT, GcStorageKind,
+};
 
 impl I31 {
     pub const fn wrapping_i32(v: i32) -> Self {
@@ -44,7 +48,7 @@ impl I31 {
 
     #[inline]
     pub(crate) const fn from_abi_word(w: u64) -> Option<Self> {
-        if (w & 1) != 0 {
+        if w <= u32::MAX as u64 && (w & 1) != 0 {
             Some(Self(((w as u32) >> 1) & 0x7fff_ffff))
         } else {
             None
@@ -139,6 +143,78 @@ impl From<crate::instance::Func> for Val {
     }
 }
 
+pub(crate) fn host_type_to_wasm(store: &StoreInner, ty: &ValType) -> Result<WV> {
+    if let ValType::Ref(rt) = ty {
+        let engine = match rt.heap_type() {
+            HeapType::ConcreteFunc(ty) => &ty.engine,
+            HeapType::ConcreteStruct(ty) => &ty.engine,
+            HeapType::ConcreteArray(ty) => &ty.engine,
+            _ => return Ok(ty.to_wasm()),
+        };
+        if engine.id != store.engine.inner.id {
+            return Err(Error::msg("reference type belongs to another Engine"));
+        }
+    }
+    Ok(ty.to_wasm())
+}
+
+pub(crate) fn heap_family(types: &[CanonTypeInfo], heap: WH) -> Option<WH> {
+    match heap {
+        WH::Defined(idx) | WH::ExactDefined(idx) => match &types.get(idx.0 as usize)?.composite {
+            CanonComposite::Func { .. } => Some(WH::Func),
+            CanonComposite::Struct { .. } => Some(WH::Struct),
+            CanonComposite::Array { .. } => Some(WH::Array),
+        },
+        _ => Some(heap),
+    }
+}
+
+pub(crate) fn ref_type_matches(types: &[CanonTypeInfo], sub: WR, sup: WR) -> bool {
+    if sub.nullable && !sup.nullable {
+        return false;
+    }
+    let Some(sub_family) = heap_family(types, sub.heap) else {
+        return false;
+    };
+    let Some(sup_family) = heap_family(types, sup.heap) else {
+        return false;
+    };
+    if sub.heap == sup.heap {
+        return true;
+    }
+    match (sub.heap, sup.heap) {
+        (WH::ExactDefined(a), WH::ExactDefined(b)) => a == b,
+        (WH::Defined(a) | WH::ExactDefined(a), WH::Defined(b)) => {
+            let sub = &types[a.0 as usize];
+            let sup = &types[b.0 as usize];
+            let depth = sup.depth as usize;
+            sub.depth >= sup.depth
+                && sub
+                    .display
+                    .get(depth)
+                    .or_else(|| sub.supertypes_all.get(depth))
+                    == Some(&b.0)
+        }
+        (_, WH::Defined(_) | WH::ExactDefined(_)) => matches!(
+            (sub.heap, sup_family),
+            (WH::NoFunc, WH::Func) | (WH::None, WH::Struct | WH::Array)
+        ),
+        _ => {
+            matches!(
+                (sub_family, sup_family),
+                (
+                    WH::None,
+                    WH::Any | WH::Eq | WH::I31 | WH::Struct | WH::Array
+                ) | (WH::NoFunc, WH::Func)
+                    | (WH::NoExtern, WH::Extern)
+                    | (WH::NoExn, WH::Exn)
+                    | (WH::Eq, WH::Any)
+                    | (WH::I31 | WH::Struct | WH::Array, WH::Any | WH::Eq)
+            ) || sub_family == sup_family
+        }
+    }
+}
+
 impl Val {
     pub fn unwrap_i32(&self) -> i32 {
         match *self {
@@ -219,27 +295,68 @@ impl Val {
         }
     }
 
-    pub(crate) fn to_abi_word(self, store: &StoreInner) -> Result<u64> {
-        match &self {
-            Self::I32(v) => Ok(u64::from(*v as u32)),
-            Self::I64(v) => Ok(*v as u64),
-            Self::F32(b) => Ok(u64::from(*b)),
-            Self::F64(b) => Ok(*b),
-            Self::V128(v) => Ok(*v as u64),
-            Self::FuncRef(None) => Ok(0),
-            Self::FuncRef(Some(f)) => {
-                if f.store_id != store.id {
-                    return Err(Error::msg("Func belongs to another Store"));
+    pub(crate) fn encode(self, store: &StoreInner, ty: WV) -> Result<[u64; 2]> {
+        let mismatch = || Error::msg("host value does not match the Wasm type");
+        let word = match (self, ty) {
+            (Self::I32(v), WV::I32) => u64::from(v as u32),
+            (Self::I64(v), WV::I64) => v as u64,
+            (Self::F32(v), WV::F32) => u64::from(v),
+            (Self::F64(v), WV::F64) => v,
+            (Self::V128(v), WV::V128) => return Ok([v as u64, (v >> 64) as u64]),
+            (val, WV::Ref(expected)) => {
+                let (word, heap) = match val {
+                    Self::FuncRef(Some(f)) => {
+                        if f.store_id != store.id {
+                            return Err(Error::msg("Func belongs to another Store"));
+                        }
+                        let cid = unsafe { (*f.func_ref_ptr).canon_type_id };
+                        (f.func_ref_ptr as u64, WH::ExactDefined(TypeIdx(cid)))
+                    }
+                    Self::FuncRef(None) => (0, WH::NoFunc),
+                    Self::ExternRef(r) => {
+                        let word = r.map(|r| r.read_abi_word(store)).transpose()?.unwrap_or(0);
+                        (word, if word == 0 { WH::NoExtern } else { WH::Extern })
+                    }
+                    Self::ExnRef(r) => {
+                        let word = r.map(|r| r.read_abi_word(store)).transpose()?.unwrap_or(0);
+                        (word, if word == 0 { WH::NoExn } else { WH::Exn })
+                    }
+                    Self::AnyRef(r) => {
+                        let word = r.map(|r| r.read_abi_word(store)).transpose()?.unwrap_or(0);
+                        let heap = if word == 0 {
+                            WH::None
+                        } else if I31::from_abi_word(word).is_some() {
+                            WH::I31
+                        } else if store.gc.is_valid_active_heap_ptr(word, &store.state) {
+                            let hdr = unsafe { *(word as *const u32) };
+                            match hdr & 7 {
+                                GC_HDR_KIND_STRUCT | GC_HDR_KIND_ARRAY => {
+                                    WH::ExactDefined(TypeIdx(hdr >> 3))
+                                }
+                                GC_HDR_KIND_INTERNAL_EXTERN => WH::Any,
+                                _ => return Err(mismatch()),
+                            }
+                        } else {
+                            return Err(mismatch());
+                        };
+                        (word, heap)
+                    }
+                    _ => return Err(mismatch()),
+                };
+                let registry = store
+                    .engine
+                    .inner
+                    .types
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if !ref_type_matches(&registry.infos, WR::new(word == 0, heap), expected) {
+                    return Err(mismatch());
                 }
-                Ok(f.func_ref_ptr as u64)
+                word
             }
-            Self::ExternRef(None) => Ok(0),
-            Self::ExternRef(Some(r)) => r.read_abi_word(store),
-            Self::AnyRef(None) => Ok(0),
-            Self::AnyRef(Some(r)) => r.read_abi_word(store),
-            Self::ExnRef(None) => Ok(0),
-            Self::ExnRef(Some(r)) => r.read_abi_word(store),
-        }
+            _ => return Err(mismatch()),
+        };
+        Ok([word, 0])
     }
 
     pub(crate) fn from_abi_words(
@@ -314,45 +431,21 @@ pub(super) unsafe fn read_gc_storage(
     store: &mut StoreInner,
     ptr: *const u8,
     sk: GcStorageKind,
+    ty: wtime_types::StorageType,
 ) -> Result<Val> {
-    unsafe {
+    let words = unsafe {
         match sk {
-            GcStorageKind::I8 => Ok(Val::I32(i32::from(*ptr))),
-            GcStorageKind::I16 => Ok(Val::I32(i32::from(*(ptr as *const u16)))),
-            GcStorageKind::I32 => Ok(Val::I32(*(ptr as *const i32))),
-            GcStorageKind::I64 => Ok(Val::I64(*(ptr as *const i64))),
-            GcStorageKind::F32 => Ok(Val::F32(*(ptr as *const u32))),
-            GcStorageKind::F64 => Ok(Val::F64(*(ptr as *const u64))),
-            GcStorageKind::V128 => Ok(Val::V128(*(ptr as *const u128))),
-            GcStorageKind::GcRef => {
-                let w = *(ptr as *const u64);
-                Ok(Val::AnyRef(if w == 0 {
-                    None
-                } else {
-                    Some(Rooted::from_abi_word(store, w, false, false))
-                }))
+            GcStorageKind::I8 => [u64::from(*ptr), 0],
+            GcStorageKind::I16 => [u64::from(ptr.cast::<u16>().read()), 0],
+            GcStorageKind::I32 | GcStorageKind::F32 => [u64::from(ptr.cast::<u32>().read()), 0],
+            GcStorageKind::V128 => {
+                let v = ptr.cast::<u128>().read_unaligned();
+                [v as u64, (v >> 64) as u64]
             }
-            GcStorageKind::ExternRef => {
-                let w = *(ptr as *const u64);
-                Ok(Val::ExternRef(if w == 0 {
-                    None
-                } else {
-                    Some(Rooted::from_abi_word(store, w, true, false))
-                }))
-            }
-            GcStorageKind::OtherRef => {
-                let w = *(ptr as *const u64);
-                Ok(Val::FuncRef(if w == 0 {
-                    None
-                } else {
-                    Some(crate::instance::Func::from_raw_ptr(
-                        store.id,
-                        w as *const crate::abi::StoreFuncRef,
-                    ))
-                }))
-            }
+            _ => [ptr.cast::<u64>().read(), 0],
         }
-    }
+    };
+    Val::from_abi_words(store, ty.unpacked(), &words)
 }
 
 pub(super) unsafe fn write_gc_storage(
@@ -360,61 +453,22 @@ pub(super) unsafe fn write_gc_storage(
     obj_ptr: u64,
     ptr: *mut u8,
     sk: GcStorageKind,
-    val: &Val,
-) -> Result<()> {
+    [lo, hi]: [u64; 2],
+) {
     unsafe {
         match sk {
-            GcStorageKind::I8 => {
-                let Val::I32(v) = *val else {
-                    return Err(Error::msg("expected I32 for i8 GC storage"));
-                };
-                *ptr = v as u8;
-            }
-            GcStorageKind::I16 => {
-                let Val::I32(v) = *val else {
-                    return Err(Error::msg("expected I32 for i16 GC storage"));
-                };
-                *(ptr as *mut u16) = v as u16;
-            }
-            GcStorageKind::I32 => {
-                let Val::I32(v) = *val else {
-                    return Err(Error::msg("expected I32 for i32 GC storage"));
-                };
-                *(ptr as *mut i32) = v;
-            }
-            GcStorageKind::I64 => {
-                let Val::I64(v) = *val else {
-                    return Err(Error::msg("expected I64 for i64 GC storage"));
-                };
-                *(ptr as *mut i64) = v;
-            }
-            GcStorageKind::F32 => {
-                let Val::F32(b) = *val else {
-                    return Err(Error::msg("expected F32 for f32 GC storage"));
-                };
-                *(ptr as *mut u32) = b;
-            }
-            GcStorageKind::F64 => {
-                let Val::F64(b) = *val else {
-                    return Err(Error::msg("expected F64 for f64 GC storage"));
-                };
-                *(ptr as *mut u64) = b;
-            }
+            GcStorageKind::I8 => ptr.write(lo as u8),
+            GcStorageKind::I16 => ptr.cast::<u16>().write(lo as u16),
+            GcStorageKind::I32 | GcStorageKind::F32 => ptr.cast::<u32>().write(lo as u32),
             GcStorageKind::V128 => {
-                let Val::V128(v) = *val else {
-                    return Err(Error::msg("expected V128 for v128 GC storage"));
-                };
-                *(ptr as *mut u128) = v;
+                ptr.cast::<u128>()
+                    .write_unaligned(u128::from(lo) | (u128::from(hi) << 64));
             }
             GcStorageKind::GcRef | GcStorageKind::ExternRef => {
-                let word = val.to_abi_word(store)?;
-                *(ptr as *mut u64) = word;
-                store.gc.write_barrier(obj_ptr, word);
+                ptr.cast::<u64>().write(lo);
+                store.gc.write_barrier(obj_ptr, lo);
             }
-            GcStorageKind::OtherRef => {
-                *(ptr as *mut u64) = val.to_abi_word(store)?;
-            }
+            _ => ptr.cast::<u64>().write(lo),
         }
     }
-    Ok(())
 }

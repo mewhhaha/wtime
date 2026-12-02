@@ -60,7 +60,7 @@ impl Rooted<StructRef> {
         }
         let hdr = unsafe { *(word as *const u64) };
         let cid = (hdr as u32) >> 3;
-        let (offset, storage) = {
+        let (offset, storage, ty) = {
             let CanonComposite::Struct { fields, .. } = &inner.ensure_type_info(cid).composite
             else {
                 return Err(Error::msg("GC object is not a struct"));
@@ -68,9 +68,9 @@ impl Rooted<StructRef> {
             let f = fields
                 .get(index)
                 .ok_or_else(|| Error::msg("struct field index out of bounds"))?;
-            (f.offset, f.storage)
+            (f.offset, f.storage, f.wasm_storage)
         };
-        unsafe { read_gc_storage(inner, (word + u64::from(offset)) as *const u8, storage) }
+        unsafe { read_gc_storage(inner, (word + u64::from(offset)) as *const u8, storage, ty) }
     }
 
     pub fn set_field(&self, mut store: impl AsContextMut, index: usize, val: Val) -> Result<()> {
@@ -81,7 +81,7 @@ impl Rooted<StructRef> {
         }
         let hdr = unsafe { *(word as *const u64) };
         let cid = (hdr as u32) >> 3;
-        let (offset, storage, mutable) = {
+        let (offset, storage, mutable, ty) = {
             let CanonComposite::Struct { fields, .. } = &inner.ensure_type_info(cid).composite
             else {
                 return Err(Error::msg("GC object is not a struct"));
@@ -89,20 +89,22 @@ impl Rooted<StructRef> {
             let f = fields
                 .get(index)
                 .ok_or_else(|| Error::msg("struct field index out of bounds"))?;
-            (f.offset, f.storage, f.mutable)
+            (f.offset, f.storage, f.mutable, f.wasm_storage)
         };
         if !mutable {
             return Err(Error::msg("cannot mutate immutable struct field"));
         }
+        let encoded = val.encode(inner, ty.unpacked())?;
         unsafe {
             write_gc_storage(
                 inner,
                 word,
                 (word + u64::from(offset)) as *mut u8,
                 storage,
-                &val,
+                encoded,
             )
-        }
+        };
+        Ok(())
     }
 }
 
@@ -146,15 +148,18 @@ impl Rooted<ArrayRef> {
         let len = unsafe { *((word + 4) as *const u32) };
         let hdr = unsafe { *(word as *const u64) };
         let cid = (hdr as u32) >> 3;
-        let CanonComposite::Array { elem, .. } = &inner.ensure_type_info(cid).composite else {
+        let CanonComposite::Array {
+            elem, wasm_storage, ..
+        } = &inner.ensure_type_info(cid).composite
+        else {
             return Err(Error::msg("GC object is not an array"));
         };
-        let elem = *elem;
+        let (elem, ty) = (*elem, *wasm_storage);
         let elem_sz = u64::from(elem.byte_size());
         let mut out = Vec::with_capacity(len as usize);
         for i in 0..len {
             let off = 8u64 + u64::from(i) * elem_sz;
-            out.push(unsafe { read_gc_storage(inner, (word + off) as *const u8, elem)? });
+            out.push(unsafe { read_gc_storage(inner, (word + off) as *const u8, elem, ty)? });
         }
         Ok(out.into_iter())
     }
@@ -178,12 +183,15 @@ impl Rooted<ArrayRef> {
         }
         let hdr = unsafe { *(word as *const u64) };
         let cid = (hdr as u32) >> 3;
-        let CanonComposite::Array { elem, .. } = &inner.ensure_type_info(cid).composite else {
+        let CanonComposite::Array {
+            elem, wasm_storage, ..
+        } = &inner.ensure_type_info(cid).composite
+        else {
             return Err(Error::msg("GC object is not an array"));
         };
-        let elem = *elem;
+        let (elem, ty) = (*elem, *wasm_storage);
         let off = 8u64 + u64::from(index) * u64::from(elem.byte_size());
-        unsafe { read_gc_storage(inner, (word + off) as *const u8, elem) }
+        unsafe { read_gc_storage(inner, (word + off) as *const u8, elem, ty) }
     }
 
     pub fn set(&self, mut store: impl AsContextMut, index: u32, val: Val) -> Result<()> {
@@ -195,16 +203,22 @@ impl Rooted<ArrayRef> {
         }
         let hdr = unsafe { *(word as *const u64) };
         let cid = (hdr as u32) >> 3;
-        let CanonComposite::Array { elem, mutable, .. } = &inner.ensure_type_info(cid).composite
+        let CanonComposite::Array {
+            elem,
+            mutable,
+            wasm_storage,
+        } = &inner.ensure_type_info(cid).composite
         else {
             return Err(Error::msg("GC object is not an array"));
         };
-        let (elem, mutable) = (*elem, *mutable);
+        let (elem, mutable, ty) = (*elem, *mutable, *wasm_storage);
         if !mutable {
             return Err(Error::msg("cannot mutate immutable array element"));
         }
         let off = 8u64 + u64::from(index) * u64::from(elem.byte_size());
-        unsafe { write_gc_storage(inner, word, (word + off) as *mut u8, elem, &val) }
+        let encoded = val.encode(inner, ty.unpacked())?;
+        unsafe { write_gc_storage(inner, word, (word + off) as *mut u8, elem, encoded) };
+        Ok(())
     }
 
     /// Bulk-copies `[start..start + dst.len()]` of an `i8`-packed GC array into `dst`.
@@ -337,7 +351,7 @@ impl StructRefPre {
             (
                 fields
                     .iter()
-                    .map(|field| (field.offset, field.storage))
+                    .map(|field| (field.offset, field.storage, field.wasm_storage))
                     .collect(),
                 *total_bytes,
             )
@@ -366,6 +380,9 @@ impl StructRef {
         let cid = pre.ty.canon_id;
         // A prevalidated layout may come from another Store on this Engine.
         inner.ensure_type_info(cid);
+        for (&(_, _, ty), val) in pre.fields.iter().zip(fields) {
+            val.encode(inner, ty.unpacked())?;
+        }
         let ptr =
             unsafe { gc_bump_alloc(inner, u64::from(pre.total_bytes)) }.map_err(Error::from)?;
         let hdr = u64::from((cid << 3) | GC_HDR_KIND_STRUCT);
@@ -375,8 +392,9 @@ impl StructRef {
         }
         // Values are already rooted. Read the fields after allocation so a
         // collection during allocation can move references safely.
-        for (&(off, sk), val) in pre.fields.iter().zip(fields) {
-            unsafe { write_gc_storage(inner, ptr, (ptr + u64::from(off)) as *mut u8, sk, val)? };
+        for (&(off, sk, ty), val) in pre.fields.iter().zip(fields) {
+            let encoded = val.encode(inner, ty.unpacked())?;
+            unsafe { write_gc_storage(inner, ptr, (ptr + u64::from(off)) as *mut u8, sk, encoded) };
         }
         Ok(Rooted::from_abi_word(inner, ptr, false, false))
     }
@@ -396,12 +414,18 @@ impl ArrayRef {
         len: u32,
     ) -> Result<Rooted<ArrayRef>> {
         let inner = store.as_store_inner_mut();
+        if pre.ty.engine.id != inner.engine.inner.id {
+            return Err(Error::msg("ArrayRefPre belongs to another Engine"));
+        }
         let cid = pre.ty.canon_id;
-        let elem = {
-            let CanonComposite::Array { elem, .. } = &inner.ensure_type_info(cid).composite else {
+        let (elem, ty) = {
+            let CanonComposite::Array {
+                elem, wasm_storage, ..
+            } = &inner.ensure_type_info(cid).composite
+            else {
                 return Err(Error::msg("ArrayRefPre is not an array type"));
             };
-            *elem
+            (*elem, wasm_storage.unpacked())
         };
         let elem_sz = u64::from(elem.byte_size());
         let data_bytes = u64::from(len)
@@ -413,6 +437,7 @@ impl ArrayRef {
             .map(|v| v & !7)
             .ok_or_else(|| Error::from(GcHeapOutOfMemory::new((), u64::MAX)))?;
 
+        let encoded = init.encode(inner, ty)?;
         let ptr = unsafe { gc_bump_alloc(inner, total_bytes) }.map_err(Error::from)?;
         let hdr_u32 = (cid << 3) | GC_HDR_KIND_ARRAY;
         unsafe {
@@ -421,14 +446,7 @@ impl ArrayRef {
         }
         if len > 0 {
             // Fast path for zero-filled byte/scalar arrays.
-            if matches!(
-                init,
-                Val::I32(0)
-                    | Val::I64(0)
-                    | Val::AnyRef(None)
-                    | Val::ExternRef(None)
-                    | Val::FuncRef(None)
-            ) {
+            if encoded == [0, 0] {
                 let data_start = ptr + 8;
                 // Zero any bytes overlapping the current partial page OR this semi-space's
                 // warm-reuse dirty watermark; pages strictly beyond both are freshly committed /
@@ -446,9 +464,10 @@ impl ArrayRef {
                     }
                 }
             } else {
+                let encoded = init.encode(inner, ty)?;
                 for i in 0..len {
                     let off = 8u64 + u64::from(i) * elem_sz;
-                    unsafe { write_gc_storage(inner, ptr, (ptr + off) as *mut u8, elem, init)? };
+                    unsafe { write_gc_storage(inner, ptr, (ptr + off) as *mut u8, elem, encoded) };
                 }
             }
         }
@@ -464,12 +483,18 @@ impl ArrayRef {
         let len = u32::try_from(elems.len())
             .map_err(|_| Error::from(GcHeapOutOfMemory::new((), elems.len() as u64)))?;
         let inner = store.as_store_inner_mut();
+        if pre.ty.engine.id != inner.engine.inner.id {
+            return Err(Error::msg("ArrayRefPre belongs to another Engine"));
+        }
         let cid = pre.ty.canon_id;
-        let elem = {
-            let CanonComposite::Array { elem, .. } = &inner.ensure_type_info(cid).composite else {
+        let (elem, ty) = {
+            let CanonComposite::Array {
+                elem, wasm_storage, ..
+            } = &inner.ensure_type_info(cid).composite
+            else {
                 return Err(Error::msg("ArrayRefPre is not an array type"));
             };
-            *elem
+            (*elem, wasm_storage.unpacked())
         };
         let elem_sz = u64::from(elem.byte_size());
         let data_bytes = u64::from(len)
@@ -481,6 +506,9 @@ impl ArrayRef {
             .map(|v| v & !7)
             .ok_or_else(|| Error::from(GcHeapOutOfMemory::new((), u64::MAX)))?;
 
+        for val in elems {
+            val.encode(inner, ty)?;
+        }
         let ptr = unsafe { gc_bump_alloc(inner, total_bytes) }.map_err(Error::from)?;
         let hdr_u32 = (cid << 3) | GC_HDR_KIND_ARRAY;
         unsafe {
@@ -489,7 +517,8 @@ impl ArrayRef {
         }
         for (i, val) in elems.iter().enumerate() {
             let off = 8u64 + (i as u64) * elem_sz;
-            unsafe { write_gc_storage(inner, ptr, (ptr + off) as *mut u8, elem, val)? };
+            let encoded = val.encode(inner, ty)?;
+            unsafe { write_gc_storage(inner, ptr, (ptr + off) as *mut u8, elem, encoded) };
         }
         Ok(Rooted::from_abi_word(inner, ptr, false, false))
     }
@@ -532,6 +561,9 @@ impl ArrayRef {
         len: u32,
     ) -> Result<Rooted<ArrayRef>> {
         let inner = store.as_store_inner_mut();
+        if pre.ty.engine.id != inner.engine.inner.id {
+            return Err(Error::msg("ArrayRefPre belongs to another Engine"));
+        }
         let cid = pre.ty.canon_id;
         let is_i8 = matches!(
             &inner.ensure_type_info(cid).composite,
@@ -569,6 +601,9 @@ impl ArrayRef {
         let len = u32::try_from(units.len())
             .map_err(|_| Error::from(GcHeapOutOfMemory::new((), units.len() as u64 * 2)))?;
         let inner = store.as_store_inner_mut();
+        if pre.ty.engine.id != inner.engine.inner.id {
+            return Err(Error::msg("ArrayRefPre belongs to another Engine"));
+        }
         let cid = pre.ty.canon_id;
         let is_i16 = matches!(
             &inner.ensure_type_info(cid).composite,
@@ -625,6 +660,11 @@ impl ExnRef {
             .get(tag.index)
             .ok_or_else(|| Error::msg("invalid tag handle"))?
             .clone();
+        let encoded_fields = fields
+            .iter()
+            .zip(&tag_info.param_types)
+            .map(|(val, ty)| val.encode(inner, ty.to_wasm()))
+            .collect::<Result<Vec<_>>>()?;
         let rec_size = tag_info.rec_size.max(8) as usize;
         let layout = std::alloc::Layout::from_size_align(rec_size, 16)
             .map_err(|_| Error::msg("invalid exception layout"))?;
@@ -636,33 +676,21 @@ impl ExnRef {
             *(ptr as *mut u32) = tag_info.global_tag_id;
         }
         let mut traced_fields = Vec::new();
-        for ((&(ty_code, foff, ref_kind), val), _vt) in tag_info
-            .fields
-            .iter()
-            .zip(fields.iter())
-            .zip(param_tys.iter())
-        {
+        for (&(ty_code, foff, ref_kind), [lo, hi]) in tag_info.fields.iter().zip(encoded_fields) {
             if ref_kind == 1 || ref_kind == 2 {
                 traced_fields.push((foff, ref_kind == 2));
             }
             let dst = unsafe { ptr.offset(foff as isize) };
-            let raw_word = val.to_abi_word(inner)?;
             unsafe {
                 match ty_code {
                     wtime_aot::x64::store_rt::TY_I32 | wtime_aot::x64::store_rt::TY_F32 => {
-                        *(dst as *mut u32) = raw_word as u32;
-                    }
-                    wtime_aot::x64::store_rt::TY_I64 | wtime_aot::x64::store_rt::TY_F64 => {
-                        *(dst as *mut u64) = raw_word;
+                        dst.cast::<u32>().write(lo as u32);
                     }
                     wtime_aot::x64::store_rt::TY_V128 => {
-                        let v128 = match val {
-                            Val::V128(v) => *v,
-                            _ => return Err(Error::msg("expected V128 exception payload")),
-                        };
-                        *(dst as *mut u128) = v128;
+                        dst.cast::<u128>()
+                            .write_unaligned(u128::from(lo) | (u128::from(hi) << 64));
                     }
-                    _ => return Err(Error::msg("invalid exception field type code")),
+                    _ => dst.cast::<u64>().write(lo),
                 }
             }
         }
@@ -718,36 +746,24 @@ impl Rooted<ExnRef> {
             .find(|t| t.global_tag_id == gid)
             .ok_or_else(|| Error::msg("ExnRef tag not found"))?
             .clone();
-        let &(ty_code, foff, ref_kind) = tag_info
+        let &(_, offset, _) = tag_info
             .fields
             .get(index)
             .ok_or_else(|| Error::msg("ExnRef field index out of bounds"))?;
-        let src = unsafe { ptr.offset(foff as isize) };
-        let vt = tag_info.param_types.get(index).cloned();
-        unsafe {
-            match (ty_code, ref_kind, vt) {
-                (wtime_aot::x64::store_rt::TY_I32, _, _) => Ok(Val::I32(*(src as *const i32))),
-                (wtime_aot::x64::store_rt::TY_F32, _, _) => Ok(Val::F32(*(src as *const u32))),
-                (wtime_aot::x64::store_rt::TY_F64, _, _) => Ok(Val::F64(*(src as *const u64))),
-                (wtime_aot::x64::store_rt::TY_V128, _, _) => Ok(Val::V128(*(src as *const u128))),
-                (_, 1, _) => {
-                    let w = *(src as *const u64);
-                    Ok(Val::AnyRef(if w == 0 {
-                        None
-                    } else {
-                        Some(Rooted::from_abi_word(inner, w, false, false))
-                    }))
+        let vt = tag_info.param_types[index].to_wasm();
+        let src = unsafe { ptr.offset(offset as isize) };
+        let words = unsafe {
+            match vt {
+                wtime_types::ValType::I32 | wtime_types::ValType::F32 => {
+                    [u64::from(src.cast::<u32>().read()), 0]
                 }
-                (_, 2, _) => {
-                    let w = *(src as *const u64);
-                    Ok(Val::ExternRef(if w == 0 {
-                        None
-                    } else {
-                        Some(Rooted::from_abi_word(inner, w, true, false))
-                    }))
+                wtime_types::ValType::V128 => {
+                    let v = src.cast::<u128>().read_unaligned();
+                    [v as u64, (v >> 64) as u64]
                 }
-                _ => Ok(Val::I64(*(src as *const i64))),
+                _ => [src.cast::<u64>().read(), 0],
             }
-        }
+        };
+        Val::from_abi_words(inner, vt, &words)
     }
 }

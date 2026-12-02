@@ -22,7 +22,10 @@ use crate::abi::{
 };
 use crate::config::Engine;
 use crate::error::{Error, Result, Trap};
-use crate::gc::{AnyRef, ArrayRef, EqRef, ExnRef, ExternRef, Rooted, StructRef, Val, ValRaw};
+use crate::gc::{
+    AnyRef, ArrayRef, EqRef, ExnRef, ExternRef, Rooted, StructRef, Val, ValRaw, host_type_to_wasm,
+    ref_type_matches,
+};
 use crate::memory::{PrivateMemoryData, SharedMemory, WASM_PAGE_BYTES};
 use crate::module::Module;
 use crate::signal::{ActiveWasmFrame, pop_active_frame, push_active_frame, sigsetjmp};
@@ -185,7 +188,7 @@ pub struct Global {
 impl Global {
     pub fn new(mut store: impl AsContextMut, ty: GlobalType, val: Val) -> Result<Self> {
         let inner = store.as_store_inner_mut();
-        let wvt = ty.content().to_wasm();
+        let wvt = host_type_to_wasm(inner, ty.content())?;
         let is_traced = is_wasm_val_traced(inner, wvt);
         let mut cell = Box::new([0u64; 2]);
         write_val_to_cell(inner, cell.as_mut_ptr().cast::<u8>(), wvt, &val)?;
@@ -240,9 +243,11 @@ pub struct Table {
 impl Table {
     pub fn new(mut store: impl AsContextMut, ty: TableType, init: Val) -> Result<Self> {
         let inner = store.as_store_inner_mut();
-        let init_word = init.to_abi_word(inner)?;
+        inner.check_table_count(1)?;
+        let wvt = host_type_to_wasm(inner, &ValType::Ref(ty.element().clone()))?;
+        let [init_word, _] = init.encode(inner, wvt)?;
         let fam = ref_family_of_reftype(inner, ty.element());
-        let data = DynamicTableData::new(ty, init_word, fam)?;
+        let data = DynamicTableData::new(ty, init_word, fam, inner.table_elements_limit)?;
         let index = inner.tables.len();
         inner.tables.push(data);
         Ok(Self {
@@ -268,7 +273,8 @@ impl Table {
         if inner.id != self.store_id {
             return Err(Error::msg("Table belongs to another Store"));
         }
-        let init_word = init.to_abi_word(inner)?;
+        let wvt = wtime_types::ValType::Ref(inner.tables[self.index].ty.element().to_wasm());
+        let [init_word, _] = init.encode(inner, wvt)?;
         let limit = inner.table_elements_limit;
         inner.tables[self.index]
             .grow(init_word, delta, limit)
@@ -293,7 +299,8 @@ impl Table {
         if inner.id != self.store_id {
             return Err(Error::msg("Table belongs to another Store"));
         }
-        let word = val.to_abi_word(inner)?;
+        let wvt = wtime_types::ValType::Ref(inner.tables[self.index].ty.element().to_wasm());
+        let [word, _] = val.encode(inner, wvt)?;
         let tbl = &mut inner.tables[self.index];
         if index >= u64::from(tbl.desc.cur_len) {
             return Err(Trap::TableOutOfBounds.into());
@@ -312,6 +319,9 @@ pub struct Tag {
 impl Tag {
     pub fn new(mut store: impl AsContextMut, ty: &TagType) -> Result<Self> {
         let inner = store.as_store_inner_mut();
+        if ty.ty().engine.id != inner.engine.inner.id {
+            return Err(Error::msg("TagType belongs to another Engine"));
+        }
         let index = inner.tags.len();
         inner.alloc_tag(ty.clone());
         Ok(Self {
@@ -372,6 +382,9 @@ impl Func {
         func: impl Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
     ) -> Result<Self> {
         let inner = store.as_store_inner_mut();
+        if ty.engine.id != inner.engine.inner.id {
+            return Err(Error::msg("FuncType belongs to another Engine"));
+        }
         let cb = make_dynamic_host_callback::<T>(&ty, func);
         Ok(register_host_func_in_store(inner, ty, cb))
     }
@@ -485,8 +498,8 @@ impl Func {
         let fr = unsafe { *self.func_ref_ptr };
         let ft = FuncType::from_canon(Arc::clone(&inner.engine.inner), fr.canon_type_id);
         let (wparams, wresults) = ft.wasm_params_results();
-        Params::check_types(&wparams)?;
-        Results::check_types(&wresults)?;
+        check_typed_signature(inner, &Params::val_types(), &wparams, true)?;
+        check_typed_signature(inner, &Results::val_types(), &wresults, false)?;
         let tramp = if fr.host_func_id == u32::MAX {
             inner.find_export_tramp_for_func_type(&ft)
         } else {
@@ -498,6 +511,39 @@ impl Func {
             _marker: PhantomData,
         })
     }
+}
+
+fn check_typed_signature(
+    store: &StoreInner,
+    host_types: &[ValType],
+    guest_types: &[wtime_types::ValType],
+    params: bool,
+) -> Result<()> {
+    use wtime_types::ValType as WasmValType;
+
+    if host_types.len() != guest_types.len() {
+        return Err(Error::msg("typed function arity mismatch"));
+    }
+    let registry = store
+        .engine
+        .inner
+        .types
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    for (host, &guest) in host_types.iter().zip(guest_types) {
+        let host = host_type_to_wasm(store, host)?;
+        let (sub, sup) = if params { (host, guest) } else { (guest, host) };
+        let compatible = match (sub, sup) {
+            (WasmValType::Ref(sub), WasmValType::Ref(sup)) => {
+                ref_type_matches(&registry.infos, sub, sup)
+            }
+            _ => sub == sup,
+        };
+        if !compatible {
+            return Err(Error::msg("typed function value type mismatch"));
+        }
+    }
+    Ok(())
 }
 
 /// Statically typed function handle (`TypedFunc<Params, Results>`).
@@ -955,10 +1001,14 @@ impl Instance {
         if !Engine::same(&inner.engine, module.engine()) {
             return Err(Error::msg("Instance::new module belongs to another Engine"));
         }
+        if inner.instances.len() >= inner.instance_count_limit {
+            return Err(Error::msg("instance count exceeds StoreLimits"));
+        }
+        let meta = &module.inner.meta;
+        inner.check_table_count(meta.defined_tables.len())?;
         if inner._pool_guard.is_none() {
             inner._pool_guard = inner.engine.acquire_store_slot()?;
         }
-        let meta = &module.inner.meta;
         if imports.len() != meta.import_order.len() {
             return Err(Error::msg(format!(
                 "import count mismatch: expected {}, got {}",
@@ -1180,7 +1230,7 @@ impl Instance {
                 2 => GcRefFamily::Any,
                 _ => GcRefFamily::Exn,
             };
-            let data = DynamicTableData::new(tt, 0, fam)?;
+            let data = DynamicTableData::new(tt, 0, fam, inner.table_elements_limit)?;
             let idx = inner.tables.len();
             inner.tables.push(data);
             table_indices.push(idx);
@@ -1690,6 +1740,9 @@ impl<T: 'static> Linker<T> {
         ty: FuncType,
         func: impl Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
     ) -> Result<&mut Self> {
+        if ty.engine.id != self.engine.inner.id {
+            return Err(Error::msg("FuncType belongs to another Engine"));
+        }
         let cb = make_dynamic_host_callback::<T>(&ty, func);
         self.insert_def(module, name, LinkerDef::HostFunc { ty, cb })
     }
@@ -2137,14 +2190,10 @@ fn append_flat_words(
     vt: wtime_types::ValType,
     mut append: impl FnMut(u64),
 ) -> Result<()> {
+    let [lo, hi] = val.encode(inner, vt)?;
+    append(lo);
     if vt == wtime_types::ValType::V128 {
-        let Val::V128(v) = *val else {
-            return Err(Error::msg("expected V128 argument"));
-        };
-        append(v as u64);
-        append((v >> 64) as u64);
-    } else {
-        append(val.to_abi_word(inner)?);
+        append(hi);
     }
     Ok(())
 }
@@ -2198,41 +2247,17 @@ fn write_val_to_cell(
     vt: wtime_types::ValType,
     val: &Val,
 ) -> Result<()> {
+    let [lo, hi] = val.encode(inner, vt)?;
     unsafe {
         match vt {
-            wtime_types::ValType::I32 => {
-                let Val::I32(v) = *val else {
-                    return Err(Error::msg("global type mismatch: expected i32"));
-                };
-                *(cell as *mut i32) = v;
-            }
-            wtime_types::ValType::I64 => {
-                let Val::I64(v) = *val else {
-                    return Err(Error::msg("global type mismatch: expected i64"));
-                };
-                *(cell as *mut i64) = v;
-            }
-            wtime_types::ValType::F32 => {
-                let Val::F32(b) = *val else {
-                    return Err(Error::msg("global type mismatch: expected f32"));
-                };
-                *(cell as *mut u32) = b;
-            }
-            wtime_types::ValType::F64 => {
-                let Val::F64(b) = *val else {
-                    return Err(Error::msg("global type mismatch: expected f64"));
-                };
-                *(cell as *mut u64) = b;
+            wtime_types::ValType::I32 | wtime_types::ValType::F32 => {
+                cell.cast::<u32>().write(lo as u32)
             }
             wtime_types::ValType::V128 => {
-                let Val::V128(v) = *val else {
-                    return Err(Error::msg("global type mismatch: expected v128"));
-                };
-                *(cell as *mut u128) = v;
+                cell.cast::<u128>()
+                    .write_unaligned(u128::from(lo) | (u128::from(hi) << 64));
             }
-            wtime_types::ValType::Ref(_) => {
-                *(cell as *mut u64) = val.to_abi_word(inner)?;
-            }
+            _ => cell.cast::<u64>().write(lo),
         }
     }
     Ok(())
@@ -2245,7 +2270,7 @@ unsafe fn read_val_from_cell(
 ) -> Result<Val> {
     unsafe {
         if vt == wtime_types::ValType::V128 {
-            let v = *(cell as *const u128);
+            let v = cell.cast::<u128>().read_unaligned();
             Ok(Val::V128(v))
         } else if matches!(vt, wtime_types::ValType::I32 | wtime_types::ValType::F32) {
             let w = u64::from(*(cell as *const u32));

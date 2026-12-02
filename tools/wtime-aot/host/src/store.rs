@@ -148,14 +148,26 @@ pub(crate) struct DynamicTableData {
 }
 
 impl DynamicTableData {
-    pub(crate) fn new(ty: TableType, init_word: u64, ref_family: GcRefFamily) -> Result<Self> {
+    pub(crate) fn new(
+        ty: TableType,
+        init_word: u64,
+        ref_family: GcRefFamily,
+        max_elements: usize,
+    ) -> Result<Self> {
         let min =
             u32::try_from(ty.minimum()).map_err(|_| Error::msg("table minimum exceeds u32"))?;
+        if min as usize > max_elements {
+            return Err(Error::msg("table minimum exceeds StoreLimits"));
+        }
         let max = ty
             .maximum()
             .map(|m| u32::try_from(m).unwrap_or(u32::MAX))
             .unwrap_or(u32::MAX);
-        let mut storage = vec![init_word; min as usize];
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(min as usize)
+            .map_err(|_| Error::msg("cannot allocate table storage"))?;
+        storage.resize(min as usize, init_word);
         let ptr = if storage.is_empty() {
             std::ptr::null_mut()
         } else {
@@ -177,6 +189,23 @@ impl DynamicTableData {
         })
     }
 
+    pub(crate) fn reserve_slots(&mut self, slots: usize) -> Result<()> {
+        self.storage
+            .try_reserve(slots.saturating_sub(self.storage.len()))
+            .map_err(|_| Error::msg("cannot allocate table storage"))?;
+        self.update_storage_desc();
+        Ok(())
+    }
+
+    pub(crate) fn update_storage_desc(&mut self) {
+        self.desc.ptr = if self.storage.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            self.storage.as_mut_ptr()
+        };
+        self.desc.cap_slots = self.storage.capacity() as u64;
+    }
+
     pub(crate) fn grow(&mut self, init_val: u64, delta: u64, max_elements: usize) -> Option<u64> {
         let cur = u64::from(self.desc.cur_len);
         if delta == 0 {
@@ -186,11 +215,10 @@ impl DynamicTableData {
         if new_len > u64::from(self.desc.max_len) || (new_len as usize) > max_elements {
             return None;
         }
-        self.storage.try_reserve(delta as usize).ok()?;
+        self.reserve_slots(new_len as usize).ok()?;
         self.storage.resize(new_len as usize, init_val);
-        self.desc.ptr = self.storage.as_mut_ptr();
         self.desc.cur_len = new_len as u32;
-        self.desc.cap_slots = self.storage.capacity() as u64;
+        self.update_storage_desc();
         Some(cur)
     }
 }
@@ -275,6 +303,8 @@ pub struct StoreInner {
     pub(crate) memory_count_limit: usize,
     pub(crate) linear_memory_budget: Option<crate::LinearMemoryBudget>,
     pub(crate) table_elements_limit: usize,
+    pub(crate) instance_count_limit: usize,
+    pub(crate) table_count_limit: usize,
     pub(crate) instances: Vec<InstanceData>,
     pub(crate) memories: Vec<PrivateMemoryData>,
     pub(crate) shared_memories: Vec<Arc<SharedMemoryInner>>,
@@ -340,11 +370,10 @@ impl StoreInner {
         };
 
         let nursery_base = gc.nursery_base();
-        let nursery_cap = gc.nursery_cap as u64;
 
         let state = StoreState {
             gc_alloc_ptr: nursery_base,
-            gc_alloc_limit: nursery_base + nursery_cap,
+            gc_alloc_limit: gc.nursery_limit(),
             gc_from_base: gc.arena_base as u64,
             gc_from_cap: crate::gc::GC_ADDR_RANGE_BYTES as u64,
             gc_to_base: gc.card_table_base(),
@@ -385,7 +414,9 @@ impl StoreInner {
             memory_limit_bytes: usize::MAX,
             memory_count_limit: usize::MAX,
             linear_memory_budget: None,
-            table_elements_limit: 10_000_000,
+            table_elements_limit: StoreLimits::default().table_elements,
+            instance_count_limit: StoreLimits::default().instances,
+            table_count_limit: StoreLimits::default().tables,
             instances: Vec::new(),
             memories: Vec::new(),
             shared_memories: Vec::new(),
@@ -578,6 +609,8 @@ impl StoreInner {
         self.linear_memory_budget
             .clone_from(&limits.linear_memory_budget);
         self.table_elements_limit = limits.table_elements;
+        self.instance_count_limit = limits.instances;
+        self.table_count_limit = limits.tables;
         let cap = limits
             .memory_size
             .clamp(64 * 1024, crate::gc::SEMI_SPACE_RESERVE_BYTES - 4096);
@@ -597,9 +630,17 @@ impl StoreInner {
             let nursery_used = (self.state.gc_alloc_ptr - nursery_base) as usize;
             if nursery_used <= cap_aligned {
                 self.gc.nursery_cap = cap_aligned;
-                self.state.gc_alloc_limit = nursery_base + cap_aligned as u64;
             }
         }
+        self.state.gc_alloc_limit = self.gc.nursery_limit();
+    }
+
+    pub(crate) fn check_table_count(&self, additional: usize) -> Result<()> {
+        if additional != 0 && self.tables.len().saturating_add(additional) > self.table_count_limit
+        {
+            return Err(Error::msg("table count exceeds StoreLimits"));
+        }
+        Ok(())
     }
 
     /// Allocates a new unique `Tag` in this Store.
@@ -778,9 +819,18 @@ extern "C" fn store_gc_collect_cb(
     gc_call_ret_rsp: u64,
 ) -> u32 {
     let store = unsafe { &mut *(store_ptr as *mut StoreInner) };
-    match unsafe { collect_store_gc(store, req_bytes, gc_call_ret_rsp, false) } {
-        Ok(()) => 0,
-        Err(_) => u32::from(TRAP_ALLOC_FAILED),
+    // Keep room for one small object after a guest trap. A retry can use it
+    // to replace roots that kept the previous execution's heap live.
+    let reserve = if req_bytes <= 64 { req_bytes } else { 0 };
+    match unsafe { collect_store_gc(store, req_bytes + reserve, gc_call_ret_rsp, false) } {
+        Ok(()) => {
+            store.state.gc_alloc_limit = store.gc.nursery_limit_with_reserve(reserve as usize);
+            0
+        }
+        Err(_) => {
+            store.state.gc_alloc_limit = store.gc.nursery_limit();
+            u32::from(TRAP_ALLOC_FAILED)
+        }
     }
 }
 
@@ -1051,8 +1101,7 @@ impl<T> Store<T> {
         let nursery_empty = self.inner.state.gc_alloc_ptr == self.inner.gc.nursery_base();
         self.inner.gc.reclaim_inactive_space(nursery_empty);
         if nursery_empty {
-            self.inner.state.gc_alloc_limit =
-                self.inner.gc.nursery_base() + self.inner.gc.nursery_cap as u64;
+            self.inner.state.gc_alloc_limit = self.inner.gc.nursery_limit();
         }
     }
 
@@ -1138,7 +1187,11 @@ impl<T> Store<T> {
         crate::gc::GcEphemeron {
             store_id: self.inner.id,
             slot_idx,
-            generation,
+            generation: self
+                .inner
+                .gc
+                .snapshot_ephemeron_generations
+                .resolve(slot_idx, generation),
         }
     }
 
@@ -1148,7 +1201,11 @@ impl<T> Store<T> {
         crate::gc::WeakAnyRef {
             store_id: self.inner.id,
             slot_idx,
-            generation,
+            generation: self
+                .inner
+                .gc
+                .snapshot_weak_generations
+                .resolve(slot_idx, generation),
         }
     }
 

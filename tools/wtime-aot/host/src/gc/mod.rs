@@ -21,6 +21,8 @@ mod objects;
 mod roots;
 mod safepoints;
 mod values;
+
+pub(crate) use values::{heap_family, host_type_to_wasm, ref_type_matches};
 mod weak;
 
 use collect::{collect_major_gc, collect_minor_gc};
@@ -44,11 +46,11 @@ const NURSERY_OFFSET: usize = SEMI_SPACE_RESERVE_BYTES * 2; // 13 GiB
 const NURSERY_RESERVE_BYTES: usize = 3usize << 30; // 3 GiB Young Nursery
 const CARD_TABLE_OFFSET: usize = NURSERY_OFFSET + NURSERY_RESERVE_BYTES; // 16 GiB
 const CARD_SHIFT: usize = 9; // 512 bytes per card
-const CARD_BYTES: usize = 1usize << CARD_SHIFT;
+pub(crate) const CARD_BYTES: usize = 1usize << CARD_SHIFT;
 const OLD_SPACE_CARDS_BYTES: usize = SEMI_SPACE_RESERVE_BYTES >> CARD_SHIFT; // 13 MiB per Old space
 pub(crate) const GC_ADDR_RANGE_BYTES: usize = CARD_TABLE_OFFSET; // 16 GiB (OLD_A + OLD_B + NURSERY)
 const ARENA_TOTAL_BYTES: usize = CARD_TABLE_OFFSET + OLD_SPACE_CARDS_BYTES * 2; // 16 GiB + 26 MiB
-const SPACE_START_PAD: usize = 64;
+pub(crate) const SPACE_START_PAD: usize = 64;
 
 pub(crate) fn page_extent(bytes: usize) -> usize {
     bytes.next_multiple_of(crate::memory::host_page_size())
@@ -163,11 +165,13 @@ pub(crate) struct GcHeap {
     /// Generational `WeakAnyRef` table.
     pub(crate) weak_refs: Vec<WeakRefEntry>,
     pub(crate) weak_refs_free: Vec<u32>,
+    pub(crate) snapshot_weak_generations: crate::snapshot::SnapshotGenerations,
     /// Incremented whenever GC retires at least one `WeakAnyRef`.
     pub(crate) weak_retire_count: u64,
     /// Generational `GcEphemeron` table.
     pub(crate) ephemerons: Vec<EphemeronEntry>,
     pub(crate) ephemerons_free: Vec<u32>,
+    pub(crate) snapshot_ephemeron_generations: crate::snapshot::SnapshotGenerations,
     /// Active-heap addresses of WeakMap reference arrays already residing in Old Space.
     /// Maintained as both a dense `Vec` (for Minor GC fixed-point iteration) and a `HashSet`
     /// (for O(1) dedup and Major GC lookup) so Minor GC never rebuilds Old WeakMap sets.
@@ -214,6 +218,10 @@ pub(crate) unsafe fn collect_store_gc(
     gc_call_ret_rsp: u64,
     reclaim_old: bool,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
+    if req_bytes > store.gc.heap_cap.min(NURSERY_RESERVE_BYTES - 4096) as u64 {
+        return Err(GcHeapOutOfMemory::new((), req_bytes));
+    }
+
     // Free any `OwnedRooted<T>` handles dropped since the last GC before tracing roots.
     store.drain_dropped_owned_roots();
 
@@ -321,7 +329,7 @@ pub struct RootScope<'a, S: AsContextMut> {
 #[derive(Clone, Debug)]
 pub struct StructRefPre {
     pub(crate) ty: StructType,
-    fields: Arc<[(u32, GcStorageKind)]>,
+    fields: Arc<[(u32, GcStorageKind, wtime_types::StorageType)]>,
     total_bytes: u32,
 }
 
