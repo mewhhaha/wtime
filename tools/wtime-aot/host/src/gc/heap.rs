@@ -1,0 +1,557 @@
+//! Heap reservation, page management, and host root storage.
+
+#[cfg(target_os = "linux")]
+use super::NURSERY_RESERVE_BYTES;
+use super::{
+    ARENA_TOTAL_BYTES, CARD_BYTES, CARD_SHIFT, CARD_TABLE_OFFSET, ExternArenaSlot,
+    GC_ADDR_RANGE_BYTES, GcHeap, HostRootSlot, NURSERY_OFFSET, OLD_A_OFFSET, OLD_B_OFFSET,
+    OLD_SPACE_CARDS_BYTES, SEMI_SPACE_RESERVE_BYTES, SPACE_START_PAD, StoreExnBox, page_extent,
+};
+
+use crate::abi::{StoreState, decode_host_extern_slot, encode_host_extern_raw};
+use crate::error::{Error, Result};
+use crate::signal::InterruptHandle;
+
+use std::any::Any;
+use std::collections::{HashMap, HashSet};
+
+impl Drop for StoreExnBox {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                std::alloc::dealloc(self.ptr, self.layout);
+            }
+        }
+    }
+}
+
+impl Drop for GcHeap {
+    fn drop(&mut self) {
+        if self.arena_base != 0 {
+            self.interrupt.remove_region(self.old_space_start(false));
+            self.interrupt.remove_region(self.old_space_start(true));
+            self.interrupt.remove_region(self.nursery_start());
+            unsafe {
+                let _ = libc::munmap(self.arena_base as *mut libc::c_void, ARENA_TOTAL_BYTES);
+            }
+        }
+    }
+}
+
+impl GcHeap {
+    pub(crate) fn new(
+        init_bytes: usize,
+        heap_cap: usize,
+        interrupt: InterruptHandle,
+    ) -> Result<Self> {
+        let max_allowed = SEMI_SPACE_RESERVE_BYTES - 4096;
+        let heap_cap = heap_cap.clamp(64 * 1024, max_allowed);
+        let init_cap = ((init_bytes.min(heap_cap) + 4095) & !4095).max(64 * 1024);
+        let nursery_init_cap =
+            (((init_cap / 2).clamp(32 * 1024, 1024 * 1024).min(heap_cap) + 4095) & !4095)
+                .max(32 * 1024);
+
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ARENA_TOTAL_BYTES,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if base == libc::MAP_FAILED {
+            return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
+        }
+        let arena_base = base as usize;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            // Keep Young Nursery and Card Table on 4 KiB base pages so sparse young
+            // allocations and 512-byte card marks do not fault 2 MiB THPs per idle Store.
+            // OLD_A and OLD_B retain default THP for fast snapshot memcpy and dTLB hits.
+            let _ = libc::madvise(
+                (arena_base + NURSERY_OFFSET) as *mut libc::c_void,
+                NURSERY_RESERVE_BYTES + OLD_SPACE_CARDS_BYTES * 2,
+                libc::MADV_NOHUGEPAGE,
+            );
+        }
+
+        // Commit `OLD_A`, its 512-byte card table, and the Young Nursery.
+        let old_a_commit = page_extent(SPACE_START_PAD + init_cap);
+        let old_a_card_commit = page_extent(old_a_commit >> CARD_SHIFT);
+        let nursery_commit = page_extent(SPACE_START_PAD + nursery_init_cap);
+        let nursery_start = arena_base + NURSERY_OFFSET;
+        let card_a_start = arena_base + CARD_TABLE_OFFSET;
+
+        let rc1 = unsafe {
+            libc::mprotect(
+                arena_base as *mut libc::c_void,
+                old_a_commit,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        let rc2 = unsafe {
+            libc::mprotect(
+                card_a_start as *mut libc::c_void,
+                old_a_card_commit,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        let rc3 = unsafe {
+            libc::mprotect(
+                nursery_start as *mut libc::c_void,
+                nursery_commit,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        };
+        if rc1 != 0 || rc2 != 0 || rc3 != 0 {
+            unsafe {
+                let _ = libc::munmap(base, ARENA_TOTAL_BYTES);
+            }
+            return Err(Error::msg(
+                "failed to commit initial generational GC spaces",
+            ));
+        }
+        interrupt.set_region(arena_base, old_a_commit);
+        interrupt.set_region(nursery_start, nursery_commit);
+
+        Ok(Self {
+            arena_base,
+            old_active_is_b: false,
+            init_cap,
+            old_cap: init_cap,
+            old_alloc_ptr: (arena_base + OLD_A_OFFSET + SPACE_START_PAD) as u64,
+            heap_cap,
+            old_a_commit,
+            old_b_commit: 0,
+            old_a_card_commit,
+            old_b_card_commit: 0,
+            old_card_first_obj: Vec::new(),
+            nursery_init_cap,
+            nursery_cap: nursery_init_cap,
+            nursery_commit,
+            nursery_dirty: 0,
+            minor_gc_count: 0,
+            major_gc_count: 0,
+            interrupt,
+            host_roots: Vec::new(),
+            host_roots_free: Vec::new(),
+            scope_starts: Vec::new(),
+            scoped_roots: Vec::new(),
+            weak_refs: Vec::new(),
+            weak_refs_free: Vec::new(),
+            weak_retire_count: 0,
+            ephemerons: Vec::new(),
+            ephemerons_free: Vec::new(),
+            old_weak_tables: Vec::new(),
+            old_weak_table_set: HashSet::new(),
+            young_weak_tables: HashSet::new(),
+            extern_arena: Vec::new(),
+            extern_free: Vec::new(),
+            exn_objects: Vec::new(),
+            exn_by_ptr: HashMap::new(),
+            host_roots_may_have_young: false,
+            weak_refs_may_have_young: false,
+            ephemerons_may_have_young: false,
+            exn_objects_may_have_young: false,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn old_space_start(&self, is_b: bool) -> usize {
+        self.arena_base + if is_b { OLD_B_OFFSET } else { OLD_A_OFFSET }
+    }
+
+    #[inline]
+    pub(crate) fn old_base(&self, is_b: bool) -> u64 {
+        (self.old_space_start(is_b) + SPACE_START_PAD) as u64
+    }
+
+    #[inline]
+    pub(crate) fn active_old_base(&self) -> u64 {
+        self.old_base(self.old_active_is_b)
+    }
+
+    #[inline]
+    pub(crate) fn nursery_start(&self) -> usize {
+        self.arena_base + NURSERY_OFFSET
+    }
+
+    #[inline]
+    pub(crate) fn nursery_base(&self) -> u64 {
+        (self.nursery_start() + SPACE_START_PAD) as u64
+    }
+
+    #[inline]
+    pub(crate) fn card_table_base(&self) -> u64 {
+        (self.arena_base + CARD_TABLE_OFFSET) as u64
+    }
+
+    #[inline]
+    pub(crate) fn card_table_start(&self, is_b: bool) -> usize {
+        self.arena_base + CARD_TABLE_OFFSET + if is_b { OLD_SPACE_CARDS_BYTES } else { 0 }
+    }
+
+    /// Zeroes the potentially dirty prefix of `OLD_A`'s card table before restoring a snapshot.
+    /// When `OLD_A` is active, only cards covering `[old_space_start .. old_alloc_ptr)` can be
+    /// non-zero; when `OLD_B` is active, `OLD_A` may retain warm pre-Major-GC cards, so the full
+    /// committed `OLD_A` card prefix is cleared.
+    pub(crate) fn clear_old_a_dirty_cards(&mut self) {
+        if self.old_a_card_commit == 0 {
+            return;
+        }
+        let len = if self.old_active_is_b {
+            self.old_a_card_commit
+        } else if self.old_alloc_ptr == self.old_base(false) {
+            return;
+        } else {
+            let used = (self.old_alloc_ptr as usize).saturating_sub(self.old_space_start(false));
+            let dirty_cards = (used + CARD_BYTES - 1) >> CARD_SHIFT;
+            dirty_cards.min(self.old_a_card_commit)
+        };
+        if len > 0 {
+            unsafe {
+                std::ptr::write_bytes(self.card_table_start(false) as *mut u8, 0, len);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn heap_capacity(&self) -> usize {
+        self.old_cap.max(self.nursery_cap)
+    }
+
+    #[inline]
+    pub(super) fn old_commit_mut(&mut self, is_b: bool) -> &mut usize {
+        if is_b {
+            &mut self.old_b_commit
+        } else {
+            &mut self.old_a_commit
+        }
+    }
+
+    #[inline]
+    pub(super) fn old_card_commit_mut(&mut self, is_b: bool) -> &mut usize {
+        if is_b {
+            &mut self.old_b_card_commit
+        } else {
+            &mut self.old_a_card_commit
+        }
+    }
+
+    /// Commits RW pages in Old Space `is_b` and its matching card table to cover `cap` bytes.
+    pub(crate) fn ensure_old_committed(&mut self, is_b: bool, cap: usize) -> bool {
+        let space_start = self.old_space_start(is_b);
+        let commit_needed = page_extent(SPACE_START_PAD + cap);
+        let prev_commit = *self.old_commit_mut(is_b);
+        if commit_needed > prev_commit {
+            let delta_ptr = (space_start + prev_commit) as *mut libc::c_void;
+            let delta_len = commit_needed - prev_commit;
+            let rc =
+                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) };
+            if rc != 0 {
+                return false;
+            }
+            *self.old_commit_mut(is_b) = commit_needed;
+            self.interrupt.set_region(space_start, commit_needed);
+        }
+        let card_needed = page_extent(commit_needed >> CARD_SHIFT);
+        let prev_card = *self.old_card_commit_mut(is_b);
+        if card_needed > prev_card {
+            let card_start = self.card_table_start(is_b);
+            let delta_ptr = (card_start + prev_card) as *mut libc::c_void;
+            let delta_len = card_needed - prev_card;
+            let rc =
+                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) };
+            if rc != 0 {
+                return false;
+            }
+            *self.old_card_commit_mut(is_b) = card_needed;
+        }
+        true
+    }
+
+    /// Reclaims pages above `keep_commit` (or all pages if `keep_commit == 0`) from Old Space `is_b`
+    /// and its card table by discarding and protecting their pages.
+    pub(crate) fn shrink_old_space(&mut self, is_b: bool, keep_commit: usize) {
+        let space_start = self.old_space_start(is_b);
+        let cur_commit = *self.old_commit_mut(is_b);
+        if cur_commit > keep_commit {
+            if keep_commit == 0 {
+                self.interrupt.remove_region(space_start);
+            }
+            let tail_ptr = (space_start + keep_commit) as *mut libc::c_void;
+            let tail_len = cur_commit - keep_commit;
+            unsafe {
+                crate::memory::reset_private_pages(tail_ptr, tail_len);
+                let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
+            }
+            *self.old_commit_mut(is_b) = keep_commit;
+            if keep_commit > 0 {
+                self.interrupt.set_region(space_start, keep_commit);
+            }
+        }
+        let keep_card = if keep_commit == 0 {
+            0
+        } else {
+            page_extent(keep_commit >> CARD_SHIFT)
+        };
+        let cur_card = *self.old_card_commit_mut(is_b);
+        let card_start = self.card_table_start(is_b);
+        if cur_card > keep_card {
+            let tail_ptr = (card_start + keep_card) as *mut libc::c_void;
+            let tail_len = cur_card - keep_card;
+            unsafe {
+                crate::memory::reset_private_pages(tail_ptr, tail_len);
+                let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
+            }
+            *self.old_card_commit_mut(is_b) = keep_card;
+        }
+        if keep_card > 0 {
+            unsafe {
+                std::ptr::write_bytes(card_start as *mut u8, 0, keep_card);
+            }
+        }
+    }
+
+    /// Commits RW pages in the Young Nursery to cover `cap` bytes.
+    pub(crate) fn ensure_nursery_committed(&mut self, cap: usize) -> bool {
+        let start = self.nursery_start();
+        let needed = page_extent(SPACE_START_PAD + cap);
+        if needed > self.nursery_commit {
+            let delta_ptr = (start + self.nursery_commit) as *mut libc::c_void;
+            let delta_len = needed - self.nursery_commit;
+            let rc =
+                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) };
+            if rc != 0 {
+                return false;
+            }
+            self.nursery_commit = needed;
+            self.interrupt.set_region(start, needed);
+        }
+        true
+    }
+
+    /// Shrinks the Young Nursery committed tail down to `cap` bytes (when Nursery is empty).
+    pub(crate) fn shrink_nursery(&mut self, cap: usize) {
+        let start = self.nursery_start();
+        let keep_commit = page_extent(SPACE_START_PAD + cap);
+        if self.nursery_commit > keep_commit {
+            let tail_ptr = (start + keep_commit) as *mut libc::c_void;
+            let tail_len = self.nursery_commit - keep_commit;
+            unsafe {
+                crate::memory::reset_private_pages(tail_ptr, tail_len);
+                let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
+            }
+            self.nursery_commit = keep_commit;
+            self.nursery_dirty = self.nursery_dirty.min(keep_commit);
+            self.interrupt.set_region(start, keep_commit);
+        }
+    }
+
+    /// Releases physical pages of the inactive Old Space (and its card table), the unused
+    /// committed tail of the active Old Space above `old_alloc_ptr`, and dirty physical pages
+    /// of the Young Nursery (when empty) back to the OS.
+    pub(crate) fn reclaim_inactive_space(&mut self, nursery_is_empty: bool) {
+        let inactive_is_b = !self.old_active_is_b;
+        self.shrink_old_space(inactive_is_b, 0);
+        let active_is_b = self.old_active_is_b;
+        let active_start = self.old_space_start(active_is_b);
+        let active_commit = *self.old_commit_mut(active_is_b);
+        let used_aligned = page_extent((self.old_alloc_ptr as usize).saturating_sub(active_start));
+        if active_commit > used_aligned {
+            unsafe {
+                crate::memory::reset_private_pages(
+                    (active_start + used_aligned) as *mut libc::c_void,
+                    active_commit - used_aligned,
+                );
+            }
+        }
+        if nursery_is_empty {
+            self.shrink_nursery(self.nursery_init_cap);
+            self.nursery_cap = self.nursery_init_cap;
+            if self.nursery_dirty > 0 {
+                let len = self.nursery_dirty.min(self.nursery_commit);
+                unsafe {
+                    crate::memory::reset_private_pages(
+                        self.nursery_start() as *mut libc::c_void,
+                        len,
+                    );
+                }
+                self.nursery_dirty = 0;
+            }
+        }
+    }
+
+    /// Host-side generational write barrier: marks the 512-byte card of an Old Space object header
+    /// when a Young Nursery reference is written into one of its traced fields.
+    #[inline]
+    pub(crate) fn write_barrier(&self, obj_ptr: u64, val_word: u64) {
+        let nursery_base = self.nursery_base();
+        if obj_ptr != 0 && obj_ptr < nursery_base && val_word >= nursery_base {
+            let card_idx = ((obj_ptr - self.arena_base as u64) >> CARD_SHIFT) as usize;
+            unsafe {
+                *(self.card_table_base() as *mut u8).add(card_idx) = 1;
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_in_gc_arena(&self, ptr: u64) -> bool {
+        let base = self.arena_base as u64;
+        ptr >= base && ptr < base.wrapping_add(GC_ADDR_RANGE_BYTES as u64) && (ptr & 7) == 0
+    }
+
+    /// Converts an active-heap 64-bit GC pointer / i31 / null into a compact 32-bit raw handle.
+    #[inline]
+    pub(crate) fn abi_word_to_raw_u32(&self, word: u64) -> u32 {
+        if word == 0 {
+            0
+        } else if (word & 1) != 0 {
+            word as u32
+        } else {
+            let off = word.wrapping_sub(self.arena_base as u64);
+            debug_assert!(
+                off >= SPACE_START_PAD as u64
+                    && off < (GC_ADDR_RANGE_BYTES as u64)
+                    && (off & 7) == 0
+            );
+            let raw = (off >> 2) as u32;
+            debug_assert!(raw != 0 && (raw & 1) == 0);
+            raw
+        }
+    }
+
+    /// Converts a compact 32-bit raw GC handle back to a 64-bit ABI word.
+    #[inline]
+    pub(crate) fn raw_u32_to_abi_word(&self, raw: u32) -> u64 {
+        if raw == 0 {
+            0
+        } else if (raw & 1) != 0 {
+            u64::from(raw)
+        } else {
+            (self.arena_base as u64).wrapping_add(u64::from(raw) << 2)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_valid_active_heap_ptr(&self, ptr: u64, state: &StoreState) -> bool {
+        if ptr == 0 || (ptr & 7) != 0 {
+            return false;
+        }
+        let old_base = self.active_old_base();
+        let nursery_base = self.nursery_base();
+        (ptr >= old_base && ptr < self.old_alloc_ptr)
+            || (ptr >= nursery_base && ptr < state.gc_alloc_ptr)
+    }
+
+    #[inline]
+    pub(crate) fn word_is_young(&self, w: u64) -> bool {
+        w != 0 && (w & 1) == 0 && w >= self.nursery_base()
+    }
+
+    #[inline]
+    pub(crate) fn push_root_scope(&mut self) {
+        self.scope_starts.push(self.scoped_roots.len());
+    }
+
+    #[inline]
+    pub(crate) fn pop_root_scope(&mut self) {
+        let Some(start) = self.scope_starts.pop() else {
+            return;
+        };
+        let len = self.scoped_roots.len();
+        if start < len {
+            for index in start..len {
+                let (slot, generation) = self.scoped_roots[index];
+                self.free_host_root(slot, generation);
+            }
+            self.scoped_roots.truncate(start);
+        }
+        // Keep enough capacity for ordinary calls. Large nested calls can
+        // grow the stack while active and release it after the outer scope.
+        if self.scope_starts.is_empty() && self.scoped_roots.capacity() > 128 {
+            self.scoped_roots = Vec::new();
+        }
+    }
+
+    /// Allocates a host root slot; if a `RootScope` is active, attaches it to the innermost scope.
+    #[inline]
+    pub(crate) fn alloc_host_root(
+        &mut self,
+        value: u64,
+        is_extern: bool,
+        is_exn: bool,
+        owned: bool,
+    ) -> (u32, u32) {
+        if !is_exn && self.word_is_young(value) {
+            self.host_roots_may_have_young = true;
+        }
+        let (idx, generation) = if let Some(idx) = self.host_roots_free.pop() {
+            let slot = &mut self.host_roots[idx as usize];
+            slot.generation = slot.generation.wrapping_add(1).max(1);
+            slot.value = value;
+            slot.is_extern = is_extern;
+            slot.is_exn = is_exn;
+            slot.alive = true;
+            (idx, slot.generation)
+        } else {
+            let idx = self.host_roots.len() as u32;
+            self.host_roots.push(HostRootSlot {
+                value,
+                generation: 1,
+                is_extern,
+                is_exn,
+                alive: true,
+            });
+            (idx, 1)
+        };
+        if !owned && !self.scope_starts.is_empty() {
+            self.scoped_roots.push((idx, generation));
+        }
+        (idx, generation)
+    }
+
+    #[inline]
+    pub(crate) fn free_host_root(&mut self, idx: u32, generation: u32) {
+        if let Some(slot) = self.host_roots.get_mut(idx as usize)
+            && slot.alive
+            && slot.generation == generation
+        {
+            slot.alive = false;
+            slot.value = 0;
+            self.host_roots_free.push(idx);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn read_host_root(&self, idx: u32, generation: u32) -> Result<u64> {
+        let Some(slot) = self.host_roots.get(idx as usize) else {
+            return Err(Error::msg("invalid rooted GC handle"));
+        };
+        if !slot.alive || slot.generation != generation {
+            return Err(Error::msg("rooted GC handle has expired"));
+        }
+        Ok(slot.value)
+    }
+
+    pub(crate) fn alloc_extern_data(&mut self, data: Box<dyn Any + Send + Sync>) -> u64 {
+        let idx = if let Some(idx) = self.extern_free.pop() {
+            self.extern_arena[idx as usize].data = Some(data);
+            idx
+        } else {
+            let idx = self.extern_arena.len() as u32;
+            self.extern_arena.push(ExternArenaSlot { data: Some(data) });
+            idx
+        };
+        encode_host_extern_raw(idx)
+    }
+
+    pub(crate) fn get_extern_data(&self, raw: u64) -> Option<&(dyn Any + Send + Sync)> {
+        let slot = decode_host_extern_slot(raw)?;
+        self.extern_arena
+            .get(slot as usize)
+            .and_then(|s| s.data.as_deref())
+    }
+}

@@ -38,6 +38,8 @@ fn is_supported_store_abi(desc_version: u32) -> bool {
 use crate::abi::{StoreModuleDesc, WtStoreExportTrampFn, WtStoreGetDescFn, WtStoreInitInstanceFn};
 use crate::config::{Engine, OptLevel, RegisteredCodeRange};
 use crate::error::{Error, Result};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use crate::jit_arena::JitArenaLease as MmapRegion;
 use crate::memory::host_page_size;
 use crate::types::{
     ExportKind, ExportType, ExternType, FuncType, GlobalType, ImportType, MemoryType, ModuleExport,
@@ -54,8 +56,7 @@ const SERIALIZED_MAGIC_V2: [u8; 8] = *b"WTMS0002";
 
 pub(crate) enum SoMapping {
     Mmap {
-        base: *mut u8,
-        map_len: usize,
+        region: MmapRegion,
         /// Reported byte length for `Module::image_range()` (matches serialized artifact length
         /// when loaded via `deserialize*`, or `map_len` for in-memory compiled modules).
         image_len: usize,
@@ -97,15 +98,8 @@ impl Drop for LoadedSo {
         self.engine
             .unregister_code_range(self.desc.code_start, self.desc.code_end);
         match &mut self.mapping {
-            SoMapping::Mmap { base, map_len, .. } => {
-                if !base.is_null() && *map_len > 0 {
-                    // SAFETY: `[base, base + map_len)` was reserved by `libc::mmap` and no live
-                    // `Store` retains a reference because every `Instance` holds an `Arc<ModuleInner>`.
-                    unsafe {
-                        let _ = libc::munmap((*base).cast(), *map_len);
-                    }
-                }
-            }
+            // The region is released after the code range is unregistered.
+            SoMapping::Mmap { .. } => {}
             #[cfg(not(target_os = "macos"))]
             SoMapping::Dlopen {
                 dl_handle,
@@ -799,9 +793,9 @@ impl Module {
     pub fn image_range(&self) -> std::ops::Range<*const u8> {
         match &self.inner.so.mapping {
             SoMapping::Mmap {
-                base, image_len, ..
-            } if !base.is_null() && *image_len > 0 => {
-                let start = *base as *const u8;
+                region, image_len, ..
+            } if !region.base().is_null() && *image_len > 0 => {
+                let start = region.base().cast_const();
                 // SAFETY: `start..start.wrapping_add(image_len)` describes the module's mapped image span.
                 let end = start.wrapping_add(*image_len);
                 start..end
@@ -1377,22 +1371,25 @@ fn parse_store_elf_headers(header_and_phdrs: &[u8], so_len: usize) -> Option<Par
     })
 }
 
-struct MmapGuard {
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub(crate) struct MmapRegion {
     base: *mut u8,
     len: usize,
 }
 
-impl MmapGuard {
-    fn disarm(mut self) -> *mut u8 {
-        let ptr = self.base;
-        self.base = std::ptr::null_mut();
-        ptr
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+impl MmapRegion {
+    fn base(&self) -> *mut u8 {
+        self.base
     }
 }
 
-impl Drop for MmapGuard {
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+impl Drop for MmapRegion {
     fn drop(&mut self) {
         if !self.base.is_null() && self.len > 0 {
+            // SAFETY: This region owns the full mmap reservation. Any instance
+            // that can access it keeps the loaded module alive.
             unsafe {
                 let _ = libc::munmap(self.base.cast(), self.len);
             }
@@ -1400,6 +1397,7 @@ impl Drop for MmapGuard {
     }
 }
 
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 #[inline]
 fn elf_flags_to_prot(flags: u32) -> libc::c_int {
     let mut prot = 0;
@@ -1581,7 +1579,7 @@ fn load_so_mmap_file(
     if raw_base == libc::MAP_FAILED {
         return Err(Error::msg("mmap reserve for StoreCdylib failed"));
     }
-    let guard = MmapGuard {
+    let region = MmapRegion {
         base: raw_base.cast::<u8>(),
         len: parsed.map_len,
     };
@@ -1591,7 +1589,7 @@ fn load_so_mmap_file(
         if seg.filesz == 0 {
             continue;
         }
-        let dst = unsafe { guard.base.add(seg.vaddr) };
+        let dst = unsafe { region.base().add(seg.vaddr) };
         let foff = libc::off_t::try_from(so_file_offset + seg.offset as u64)
             .map_err(|_| Error::msg("StoreCdylib mmap file offset overflow"))?;
         let ptr = unsafe {
@@ -1609,7 +1607,7 @@ fn load_so_mmap_file(
         }
     }
 
-    let Some(get_desc) = (unsafe { resolve_mapped_get_desc(guard.base, &parsed) }) else {
+    let Some(get_desc) = (unsafe { resolve_mapped_get_desc(region.base(), &parsed) }) else {
         return Ok(None);
     };
     let mut desc = StoreModuleDesc::default();
@@ -1628,11 +1626,9 @@ fn load_so_mmap_file(
         code_end: desc.code_end,
         safepoint_header: desc.safepoint_header,
     });
-    let base = guard.disarm();
     Ok(Some(LoadedSo {
         mapping: SoMapping::Mmap {
-            base,
-            map_len: parsed.map_len,
+            region,
             image_len: reported_image_len.unwrap_or(parsed.map_len),
             backing: Some((file, so_file_offset, so_len)),
         },
@@ -1642,16 +1638,11 @@ fn load_so_mmap_file(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn populate_segments(guard: &MmapGuard, parsed: &ParsedElfSo, so_bytes: &[u8]) -> Result<()> {
-    unsafe extern "C" {
-        fn sys_icache_invalidate(start: *mut libc::c_void, len: usize);
-    }
-    struct RestoreExecute;
-    impl Drop for RestoreExecute {
-        fn drop(&mut self) {
-            unsafe { libc::pthread_jit_write_protect_np(1) };
-        }
-    }
+fn populate_jit_segments(
+    region: &mut MmapRegion,
+    parsed: &ParsedElfSo,
+    so_bytes: &[u8],
+) -> Result<()> {
     // StoreCdylib uses Ctx/Store for mutable runtime state. Its sole writable
     // PT_LOAD contains the six immutable .dynamic entries, with no GuardState.
     // Reject a new writable layout until it has a separate writable mapping.
@@ -1664,22 +1655,20 @@ fn populate_segments(guard: &MmapGuard, parsed: &ParsedElfSo, so_bytes: &[u8]) -
             ));
         }
     }
-    unsafe { libc::pthread_jit_write_protect_np(0) };
-    let _restore = RestoreExecute;
-    for seg in &parsed.loads {
-        let dst = unsafe { guard.base.add(seg.vaddr) };
-        unsafe {
-            std::ptr::copy_nonoverlapping(so_bytes.as_ptr().add(seg.offset), dst, seg.filesz);
-            if elf_flags_to_prot(seg.flags) & libc::PROT_EXEC != 0 {
-                sys_icache_invalidate(dst.cast(), seg.filesz);
-            }
-        }
-    }
+    let segments: Vec<_> = parsed
+        .loads
+        .iter()
+        .map(|seg| {
+            let bytes = &so_bytes[seg.offset..seg.offset + seg.filesz];
+            (seg.vaddr, bytes, seg.flags & 1 != 0)
+        })
+        .collect();
+    region.write_segments(&segments);
     Ok(())
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-fn populate_segments(guard: &MmapGuard, parsed: &ParsedElfSo, so_bytes: &[u8]) -> Result<()> {
+fn populate_segments(region: &MmapRegion, parsed: &ParsedElfSo, so_bytes: &[u8]) -> Result<()> {
     let page_size = host_page_size();
     for seg in &parsed.loads {
         if seg.filesz == 0 {
@@ -1687,7 +1676,7 @@ fn populate_segments(guard: &MmapGuard, parsed: &ParsedElfSo, so_bytes: &[u8]) -
         }
         let seg_map_len = align_up(seg.filesz, page_size)
             .ok_or_else(|| Error::msg("StoreCdylib segment size overflow"))?;
-        let dst = unsafe { guard.base.add(seg.vaddr) };
+        let dst = unsafe { region.base().add(seg.vaddr) };
         let rc =
             unsafe { libc::mprotect(dst.cast(), seg_map_len, libc::PROT_READ | libc::PROT_WRITE) };
         if rc != 0 {
@@ -1721,28 +1710,40 @@ fn load_so_mmap_slice(
     let Some(parsed) = parse_store_elf_headers(so_bytes, so_bytes.len()) else {
         return Ok(None);
     };
+    let image_len = reported_image_len.unwrap_or(parsed.map_len);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    let (prot, flags) = (
-        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_JIT,
-    );
+    let region = {
+        let mut region = MmapRegion::allocate(parsed.map_len.max(image_len))?;
+        populate_jit_segments(&mut region, &parsed, so_bytes)?;
+        region
+    };
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-    let (prot, flags) = (libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS);
-    let raw_base = unsafe { libc::mmap(std::ptr::null_mut(), parsed.map_len, prot, flags, -1, 0) };
-    if raw_base == libc::MAP_FAILED {
-        return Err(Error::msg(format!(
-            "mmap for StoreCdylib slice failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let guard = MmapGuard {
-        base: raw_base.cast::<u8>(),
-        len: parsed.map_len,
+    let region = {
+        let raw_base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                parsed.map_len,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw_base == libc::MAP_FAILED {
+            return Err(Error::msg(format!(
+                "mmap for StoreCdylib slice failed: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let region = MmapRegion {
+            base: raw_base.cast::<u8>(),
+            len: parsed.map_len,
+        };
+        populate_segments(&region, &parsed, so_bytes)?;
+        region
     };
 
-    populate_segments(&guard, &parsed, so_bytes)?;
-
-    let Some(get_desc) = (unsafe { resolve_mapped_get_desc(guard.base, &parsed) }) else {
+    let Some(get_desc) = (unsafe { resolve_mapped_get_desc(region.base(), &parsed) }) else {
         return Ok(None);
     };
     let mut desc = StoreModuleDesc::default();
@@ -1761,12 +1762,10 @@ fn load_so_mmap_slice(
         code_end: desc.code_end,
         safepoint_header: desc.safepoint_header,
     });
-    let base = guard.disarm();
     Ok(Some(LoadedSo {
         mapping: SoMapping::Mmap {
-            base,
-            map_len: parsed.map_len,
-            image_len: reported_image_len.unwrap_or(parsed.map_len),
+            region,
+            image_len,
             backing,
         },
         desc,

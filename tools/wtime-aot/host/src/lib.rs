@@ -1,13 +1,15 @@
 //! `wtime-aot-host`: Multi-module Wasm Store, Cheney GC, Weak/Ephemeron, Threads,
 //! Exceptions, and Fault-Based Interrupt runtime for native `StoreCdylib` modules on Linux and macOS (x86-64 and AArch64).
-//! Apple Silicon uses one `MAP_JIT` mapping per loaded module. Hardened applications
-//! need the allow-jit entitlement and are subject to the OS limit on JIT mappings.
+//! Apple Silicon shares one process-wide `MAP_JIT` arena across loaded modules.
+//! Hardened applications need the `com.apple.security.cs.allow-jit` entitlement.
 
 pub mod abi;
 pub mod config;
 pub mod error;
 pub mod gc;
 pub mod instance;
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+mod jit_arena;
 pub mod memory;
 pub mod module;
 pub mod signal;

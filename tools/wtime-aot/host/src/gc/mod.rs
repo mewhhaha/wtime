@@ -1,0 +1,390 @@
+//! Cheney semi-space copying GC, multi-module return-address stack walker,
+//! `WeakAnyRef`, `GcEphemeron` + registered WeakMap tables, `ExternRef` finalization sweep,
+//! and rooted GC reference API (`RootScope`, `Rooted`, `OwnedRooted`, `AnyRef`, `EqRef`,
+//! `StructRef`, `ArrayRef`, `ExternRef`, `ExnRef`).
+
+use crate::abi::StoreState;
+use crate::error::GcHeapOutOfMemory;
+use crate::signal::InterruptHandle;
+use crate::store::{AsContextMut, StoreInner};
+use crate::types::{ArrayType, ExnType, StructType};
+use std::any::Any;
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
+use std::sync::Arc;
+
+use wtime_aot::x64::module::GcStorageKind;
+
+mod collect;
+mod heap;
+mod objects;
+mod roots;
+mod safepoints;
+mod values;
+mod weak;
+
+use collect::{collect_major_gc, collect_minor_gc};
+
+/// Generational GC arena layout (16 GiB object address space + 26 MiB card table):
+/// - `OLD_A`:      `[arena_base + 0 GiB + 64,    arena_base + 6.5 GiB)` (6.5 GiB Old semi-space A)
+/// - `OLD_B`:      `[arena_base + 6.5 GiB + 64,  arena_base + 13 GiB)`  (6.5 GiB Old semi-space B)
+/// - `NURSERY`:    `[arena_base + 13 GiB + 64,   arena_base + 16 GiB)`  (3 GiB young bump-alloc space)
+/// - `CARD_TABLE`: `[arena_base + 16 GiB,        arena_base + 16 GiB + 26 MiB)` (1 B / 512 B Old card)
+///
+/// Skipping the first 64 bytes of each space guarantees every live 8-byte-aligned GC object pointer
+/// `p` has an offset `off = p - arena_base` in `[64, 16 GiB)` with `off & 7 == 0`. Encoding its
+/// 32-bit raw handle as `raw = (off >> 2) as u32` (decoded as `arena_base + ((raw as u64) << 2)`)
+/// guarantees `raw != 0`, `raw & 1 == 0` (distinct from null `0` and `i31` `bit 0 == 1`).
+/// `OLD_A`, `OLD_B`, and `NURSERY` occupy disjoint address ranges, so both Nursery promotion and
+/// Major GC (`OLD_A <-> OLD_B`) always move every surviving object to a distinct raw handle.
+pub const SEMI_SPACE_RESERVE_BYTES: usize = 13usize << 29; // 6.5 GiB per Old semi-space
+const OLD_A_OFFSET: usize = 0;
+const OLD_B_OFFSET: usize = SEMI_SPACE_RESERVE_BYTES; // 6.5 GiB
+const NURSERY_OFFSET: usize = SEMI_SPACE_RESERVE_BYTES * 2; // 13 GiB
+const NURSERY_RESERVE_BYTES: usize = 3usize << 30; // 3 GiB Young Nursery
+const CARD_TABLE_OFFSET: usize = NURSERY_OFFSET + NURSERY_RESERVE_BYTES; // 16 GiB
+const CARD_SHIFT: usize = 9; // 512 bytes per card
+const CARD_BYTES: usize = 1usize << CARD_SHIFT;
+const OLD_SPACE_CARDS_BYTES: usize = SEMI_SPACE_RESERVE_BYTES >> CARD_SHIFT; // 13 MiB per Old space
+pub(crate) const GC_ADDR_RANGE_BYTES: usize = CARD_TABLE_OFFSET; // 16 GiB (OLD_A + OLD_B + NURSERY)
+const ARENA_TOTAL_BYTES: usize = CARD_TABLE_OFFSET + OLD_SPACE_CARDS_BYTES * 2; // 16 GiB + 26 MiB
+const SPACE_START_PAD: usize = 64;
+
+pub(crate) fn page_extent(bytes: usize) -> usize {
+    bytes.next_multiple_of(crate::memory::host_page_size())
+}
+
+/// A 31-bit signed integer stored unboxed in Wasm GC `i31ref` slots (`(val << 1) | 1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct I31(u32);
+
+/// Raw ABI value slot matching `wasmtime::ValRaw` (used by `func_new_unchecked` fast paths).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union ValRaw {
+    i32: i32,
+    i64: i64,
+    f32: u32,
+    f64: u64,
+    v128: u128,
+    anyref: u32,
+    externref: u32,
+    funcref: usize,
+    raw_u64: u64,
+}
+
+/// One slot in the Store's generational host root table (traced & updated by `store_gc_collect`).
+pub(crate) struct HostRootSlot {
+    pub(crate) value: u64,
+    pub(crate) generation: u32,
+    pub(crate) is_extern: bool,
+    pub(crate) is_exn: bool,
+    pub(crate) alive: bool,
+}
+
+/// Generational `WeakAnyRef` entry inside `GcHeap`.
+pub(crate) struct WeakRefEntry {
+    pub(crate) owner: u64,
+    pub(crate) target: u64,
+    pub(crate) generation: u32,
+    pub(crate) live: bool,
+}
+
+/// Generational `GcEphemeron` entry inside `GcHeap`.
+pub(crate) struct EphemeronEntry {
+    pub(crate) owner: u64,
+    pub(crate) key: u64,
+    pub(crate) value: u64, // 0 = None, i31, or GC heap ptr
+    pub(crate) generation: u32,
+    pub(crate) live: bool,
+    pub(crate) activated: bool,
+}
+
+/// Host-data arena slot backing `ExternRef::new(store, data)`.
+pub(crate) struct ExternArenaSlot {
+    pub(crate) data: Option<Box<dyn Any + Send + Sync>>,
+}
+
+/// Host-allocated Wasm exception object (`StoreExnObject`: `[u32 global_tag_id, u32 pad, payload...]`).
+pub(crate) struct StoreExnBox {
+    pub(crate) ptr: *mut u8,
+    pub(crate) layout: std::alloc::Layout,
+    pub(crate) global_tag_id: u32,
+    /// `(byte_offset, is_extern)` for traced GC/Extern payload fields inside this exception.
+    pub(crate) traced_fields: Vec<(i32, bool)>,
+}
+
+// SAFETY: Owned exclusively by `StoreInner` (accessed under `&mut Store`).
+unsafe impl Send for StoreExnBox {}
+
+/// Per-`Store` generational GC heap (Young Nursery + dual-semi-space Old Space + 512 B card table)
+/// plus root tables and Weak/Ephemeron/Extern arenas.
+pub(crate) struct GcHeap {
+    pub(crate) arena_base: usize,
+    /// Which Old semi-space is currently active (`false` = `OLD_A` @ +0, `true` = `OLD_B` @ +4 GiB).
+    pub(crate) old_active_is_b: bool,
+    /// Initial committed bytes of Old Space (floor when shrinking back after bursts).
+    pub(crate) init_cap: usize,
+    /// Active Old Space capacity (4 KiB-aligned, bounded by `heap_cap`).
+    pub(crate) old_cap: usize,
+    /// Active Old Space bump pointer (`[active_old_base() .. active_old_base() + old_cap]`).
+    pub(crate) old_alloc_ptr: u64,
+    /// Hard cap for live heap + request bytes (bounded by `StoreLimits` & `SEMI_SPACE_RESERVE_BYTES - 4096`).
+    pub(crate) heap_cap: usize,
+    /// Currently committed RW prefix bytes (4 KiB-aligned) of `OLD_A` and `OLD_B`.
+    pub(crate) old_a_commit: usize,
+    pub(crate) old_b_commit: usize,
+    /// Currently committed RW prefix bytes (4 KiB-aligned) of `OLD_A` and `OLD_B` card tables.
+    pub(crate) old_a_card_commit: usize,
+    pub(crate) old_b_card_commit: usize,
+    /// For each 512-byte card in the active Old Space, the byte offset (`0..511`) of the first
+    /// object header starting inside that card, or `u16::MAX` if no object header starts in it.
+    pub(crate) old_card_first_obj: Vec<u16>,
+    /// Steady-state Young Nursery capacity (4 KiB-aligned, `32 KiB..=1 MiB`).
+    pub(crate) nursery_init_cap: usize,
+    /// Current Young Nursery capacity (may grow temporarily for single allocations `> nursery_init_cap`).
+    pub(crate) nursery_cap: usize,
+    /// Currently committed RW prefix bytes (4 KiB-aligned) of the Young Nursery.
+    pub(crate) nursery_commit: usize,
+    /// High-water 4 KiB-aligned dirty byte offset (relative to `nursery_start()`) that may hold
+    /// non-zero bytes from prior cycles; pages at/beyond this offset are guaranteed OS-zeroed.
+    pub(crate) nursery_dirty: usize,
+    /// Count of Minor (nursery-only) and Major (full old+nursery) collections.
+    pub(crate) minor_gc_count: u64,
+    pub(crate) major_gc_count: u64,
+    /// Active interrupt handle to keep GC heap regions registered for `mprotect`.
+    pub(crate) interrupt: InterruptHandle,
+    /// Generational host root table (`Rooted` & `OwnedRooted`).
+    pub(crate) host_roots: Vec<HostRootSlot>,
+    pub(crate) host_roots_free: Vec<u32>,
+    /// Each frame lists the first root it owns in the shared stack.
+    scope_starts: Vec<usize>,
+    scoped_roots: Vec<(u32, u32)>,
+    /// Generational `WeakAnyRef` table.
+    pub(crate) weak_refs: Vec<WeakRefEntry>,
+    pub(crate) weak_refs_free: Vec<u32>,
+    /// Incremented whenever GC retires at least one `WeakAnyRef`.
+    pub(crate) weak_retire_count: u64,
+    /// Generational `GcEphemeron` table.
+    pub(crate) ephemerons: Vec<EphemeronEntry>,
+    pub(crate) ephemerons_free: Vec<u32>,
+    /// Active-heap addresses of WeakMap reference arrays already residing in Old Space.
+    /// Maintained as both a dense `Vec` (for Minor GC fixed-point iteration) and a `HashSet`
+    /// (for O(1) dedup and Major GC lookup) so Minor GC never rebuilds Old WeakMap sets.
+    pub(crate) old_weak_tables: Vec<u64>,
+    pub(crate) old_weak_table_set: HashSet<u64>,
+    /// Active-heap addresses of WeakMap reference arrays currently in Young Nursery.
+    pub(crate) young_weak_tables: HashSet<u64>,
+    /// Arena of host-owned `ExternRef` payloads (swept after ephemeron fixed-point on Major GC).
+    pub(crate) extern_arena: Vec<ExternArenaSlot>,
+    pub(crate) extern_free: Vec<u32>,
+    /// All Store-allocated `StoreExnObject`s (kept alive while Store lives, traced during GC).
+    pub(crate) exn_objects: Vec<StoreExnBox>,
+    pub(crate) exn_by_ptr: HashMap<usize, usize>,
+    /// Conservative Minor-GC dirty flags cleared whenever a collection or snapshot restore
+    /// guarantees all pointers in the corresponding root set live in Old Space (or are immediates).
+    pub(crate) host_roots_may_have_young: bool,
+    pub(crate) weak_refs_may_have_young: bool,
+    pub(crate) ephemerons_may_have_young: bool,
+    pub(crate) exn_objects_may_have_young: bool,
+}
+
+// =========================================================================
+// Generational Copying Garbage Collector
+// (Young Nursery Minor GC with 512 B Old Card Table + Full Semi-Space Major GC)
+// =========================================================================
+
+/// Performs either a fast Young-Nursery Minor GC or a full Old+Nursery Major GC for `store`,
+/// ensuring at least `req_bytes` of free bump-allocation space in the Young Nursery.
+///
+/// When `reclaim_old` is `true` (explicit host `Store::gc()`), ALWAYS runs a Major GC so that
+/// unreachable `ExternRef` payloads are swept, dead Old weak/ephemeron entries are retired,
+/// Old Space is compacted and flipped (`OLD_A <-> OLD_B`), and inactive Old + empty Nursery
+/// physical pages are immediately returned to the OS.
+///
+/// When `reclaim_old` is `false` (automatic bump-alloc GC during active execution), runs a
+/// zero-syscall Minor GC whenever the Nursery can safely promote into already-committed active
+/// Old Space headroom (`old_used + nursery_used <= old_cap`), scanning only dirty 512-byte Old
+/// cards instead of copying the entire Old Space heap.
+///
+/// Returns `Ok(())` on success, or `Err(GcHeapOutOfMemory)` if `live_bytes + req_bytes > heap_cap`.
+pub(crate) unsafe fn collect_store_gc(
+    store: &mut StoreInner,
+    req_bytes: u64,
+    gc_call_ret_rsp: u64,
+    reclaim_old: bool,
+) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
+    // Free any `OwnedRooted<T>` handles dropped since the last GC before tracing roots.
+    store.drain_dropped_owned_roots();
+
+    // Ensure GC arena pages are writable before copying (O(1) atomic fast-path when un-interrupted).
+    store.interrupt.restore_all_rw();
+
+    let old_base = store.gc.active_old_base();
+    let old_used = (store.gc.old_alloc_ptr - old_base) as usize;
+    let nursery_base = store.gc.nursery_base();
+    let nursery_used = (store.state.gc_alloc_ptr - nursery_base) as usize;
+    let req_usize = usize::try_from(req_bytes).unwrap_or(usize::MAX);
+
+    let can_minor = !reclaim_old
+        && nursery_used > 0
+        && req_usize <= store.gc.nursery_cap
+        && old_used.saturating_add(nursery_used) <= store.gc.old_cap
+        && old_used
+            .saturating_add(nursery_used)
+            .saturating_add(req_usize)
+            <= store.gc.heap_cap;
+
+    let res = if can_minor {
+        unsafe { collect_minor_gc(store, req_usize, gc_call_ret_rsp) };
+        Ok(())
+    } else {
+        unsafe { collect_major_gc(store, req_bytes, gc_call_ret_rsp, reclaim_old) }
+    };
+    if res.is_ok() {
+        assert!(
+            store.state.gc_alloc_ptr.saturating_add(req_bytes) <= store.state.gc_alloc_limit
+                && store.gc.nursery_commit >= SPACE_START_PAD + store.gc.nursery_cap,
+            "collect_store_gc returned Ok without committed nursery headroom for req_bytes={req_bytes}"
+        );
+    }
+    res
+}
+
+/// Allocates `size_bytes` (8-byte aligned) in the Store's active GC semi-space, triggering GC
+/// if necessary and returning `Err(GcHeapOutOfMemory)` on recoverable OOM.
+pub(crate) unsafe fn gc_bump_alloc(
+    store: &mut StoreInner,
+    size_bytes: u64,
+) -> std::result::Result<u64, GcHeapOutOfMemory<()>> {
+    debug_assert!((size_bytes & 7) == 0 && size_bytes >= 8);
+    if store.state.gc_alloc_ptr.saturating_add(size_bytes) > store.state.gc_alloc_limit {
+        unsafe { collect_store_gc(store, size_bytes, 0, false)? };
+    }
+    let ptr = store.state.gc_alloc_ptr;
+    store.state.gc_alloc_ptr = ptr + size_bytes;
+    Ok(ptr)
+}
+
+// =========================================================================
+// Public Rooted GC Reference Types (`RootScope`, `Rooted<T>`, `OwnedRooted<T>`, ...)
+// =========================================================================
+
+pub trait GcRefType: Copy + 'static {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AnyRef;
+#[derive(Clone, Copy, Debug)]
+pub struct EqRef;
+#[derive(Clone, Copy, Debug)]
+pub struct StructRef;
+#[derive(Clone, Copy, Debug)]
+pub struct ArrayRef;
+#[derive(Clone, Copy, Debug)]
+pub struct ExternRef;
+#[derive(Clone, Copy, Debug)]
+pub struct ExnRef;
+
+/// A GC reference rooted for the lifetime of the enclosing `RootScope` (or `Store` if created outside a scope).
+#[derive(Debug)]
+pub struct Rooted<T: GcRefType> {
+    pub(crate) store_id: u64,
+    pub(crate) slot_idx: u32,
+    pub(crate) generation: u32,
+    pub(crate) _marker: PhantomData<T>,
+}
+
+struct OwnedRootToken {
+    slot_idx: u32,
+    generation: u32,
+    cleanup: Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+}
+
+/// An owned GC root that stays alive across `RootScope`s until all clones are dropped.
+pub struct OwnedRooted<T: GcRefType> {
+    pub(crate) store_id: u64,
+    token: Arc<OwnedRootToken>,
+    pub(crate) _marker: PhantomData<T>,
+}
+
+/// Trait allowing `Rooted::ref_eq` and `WeakAnyRef::new` to accept both `Rooted<T>` and `OwnedRooted<T>`.
+pub trait RootedRef<T: GcRefType> {
+    fn root_handle(&self) -> (u64, u32, u32);
+}
+
+/// Lexically scoped GC root frame: frees all `Rooted<T>` created inside it on `Drop`.
+pub struct RootScope<'a, S: AsContextMut> {
+    pub(crate) store: &'a mut S,
+}
+
+/// Pre-validated struct allocator (`StructRefPre`).
+#[derive(Clone, Debug)]
+pub struct StructRefPre {
+    pub(crate) ty: StructType,
+    fields: Arc<[(u32, GcStorageKind)]>,
+    total_bytes: u32,
+}
+
+/// Pre-validated array allocator (`ArrayRefPre`).
+#[derive(Clone, Debug)]
+pub struct ArrayRefPre {
+    pub(crate) ty: ArrayType,
+}
+
+/// Pre-validated exception allocator (`ExnRefPre`).
+#[derive(Clone, Debug)]
+pub struct ExnRefPre {
+    pub(crate) ty: ExnType,
+}
+
+// =========================================================================
+// `WeakAnyRef` and `GcEphemeron` + `RawGcEphemerons`
+// =========================================================================
+
+/// Weak reference to a GC heap object owned by an `owner` object; clears if either dies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WeakAnyRef {
+    pub(crate) store_id: u64,
+    pub(crate) slot_idx: u32,
+    pub(crate) generation: u32,
+}
+
+/// Outcome of `RawGcEphemerons::set_value_if_matches_raw`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GcEphemeronUpdate {
+    Updated,
+    Mismatch,
+    Retired,
+}
+
+/// Collector-managed ephemeron edge `(owner, key) -> Option<value>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GcEphemeron {
+    pub(crate) store_id: u64,
+    pub(crate) slot_idx: u32,
+    pub(crate) generation: u32,
+}
+
+/// Borrowed non-collecting view of a Store's ephemeron table (passed to `GcEphemeron::with_raw_access`).
+pub struct RawGcEphemerons<'a> {
+    store_id: u64,
+    gc: &'a mut GcHeap,
+    state: &'a StoreState,
+}
+
+// =========================================================================
+// Dynamic `Val` Enum + GC Storage Helpers
+// =========================================================================
+
+#[derive(Clone, Copy, Debug)]
+pub enum Val {
+    I32(i32),
+    I64(i64),
+    F32(u32),
+    F64(u64),
+    V128(u128),
+    FuncRef(Option<crate::instance::Func>),
+    ExternRef(Option<Rooted<ExternRef>>),
+    AnyRef(Option<Rooted<AnyRef>>),
+    ExnRef(Option<Rooted<ExnRef>>),
+}
