@@ -243,10 +243,10 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   `in_call != 0`, or limit failure), `blot_aot_get_global` (returns `1` on
   `NULL` handle or while `in_call != 0`), `blot_aot_set_global` (returns `1` on
   `NULL` handle or while `in_call != 0`).
-- **Host views.** C, Rust, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
+- **Host memories.** C, Rust, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
   pages, minimum zero and an explicit maximum. A memory export named
-  `squid:host_ro` or prefixed `squid:host_ro_` declares a read-only view;
-  `squid:host_rw` or `squid:host_rw_` declares an exclusive writable view.
+  `squid:host_ro` or prefixed `squid:host_ro_` declares a read-only host view;
+  `squid:host_rw` or `squid:host_rw_` declares exclusive writable destination memory.
   Each index has one role. Host memories reject active data, `memory.init`
   and `memory.grow`. Writes to RO are rejected during compilation.
   Store rejects RW modules.
