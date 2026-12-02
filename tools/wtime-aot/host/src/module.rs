@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 #[cfg(target_arch = "aarch64")]
-use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so_with_layout};
+use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so_with_layout_and_outline};
 #[cfg(target_arch = "x86_64")]
 use wtime_aot::x64::X64CompileOptions;
 #[cfg(target_arch = "x86_64")]
@@ -337,17 +337,13 @@ impl Module {
         }
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
         {
-            if !outline.is_empty() {
-                return Err(Error::msg(
-                    "native outlining requires x86-64 on Linux or macOS",
-                ));
-            }
             let opts = aarch64_store_options(engine, policy);
             let (bytes, ranges) =
-                wtime_aot::aarch64::compile_wasm_to_aarch64_so_with_startup_layout(
+                wtime_aot::aarch64::compile_wasm_to_aarch64_so_with_startup_layout_and_outline(
                     wasm,
                     &opts,
                     defined_order,
+                    outline,
                     startup,
                 )
                 .map_err(|e| Error::msg(format!("wtime-aot aarch64 layout failed: {e}")))?;
@@ -1000,12 +996,12 @@ pub(crate) fn compile_wasm_so(
     outline: &crate::NativeOutlinePlan,
 ) -> Result<Vec<u8>> {
     if !cfg!(all(
-        target_arch = "x86_64",
+        any(target_arch = "x86_64", target_arch = "aarch64"),
         any(target_os = "linux", target_os = "macos")
     )) && !outline.is_empty()
     {
         return Err(Error::msg(
-            "native outlining requires x86-64 on Linux or macOS",
+            "native outlining requires x86-64 or AArch64 on Linux or macOS",
         ));
     }
     #[cfg(target_arch = "x86_64")]
@@ -1021,10 +1017,11 @@ pub(crate) fn compile_wasm_so(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        compile_wasm_to_aarch64_so_with_layout(
+        compile_wasm_to_aarch64_so_with_layout_and_outline(
             wasm_bytes,
             &aarch64_store_options(engine, policy),
             defined_order,
+            outline,
         )
         .map_err(|e| Error::msg(format!("wtime-aot aarch64 compile failed: {e}")))
     }

@@ -269,17 +269,32 @@ fn host_rw_admission_cold_and_warm() {
             .to_string()
             .contains("host_rw")
     );
+    let rust_out = root.0.join("rust_rw_blot");
     assert!(
         crate::codegen::generate_target(
             &bindings_module(),
-            &root.0,
+            &rust_out,
             "rw",
             &root.0,
             "rw",
             false,
             crate::codegen::Target::BlotCdylib
         )
-        .unwrap_err()
-        .contains("Rust backend")
+        .is_ok(),
+        "Rust BlotCdylib backend should generate valid squid:host_rw modules"
+    );
+    let rust_goose = root.0.join("rust_rw_goose");
+    assert!(
+        crate::codegen::generate_target(
+            &bindings_module(),
+            &rust_goose,
+            "rw",
+            &root.0,
+            "rw",
+            false,
+            crate::codegen::Target::GooseBin
+        )
+        .is_err(),
+        "Rust non-Blot targets must reject squid:host_rw modules"
     );
 }
