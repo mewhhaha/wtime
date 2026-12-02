@@ -214,9 +214,9 @@ pub fn emit_a64_safepoint_table_rodata(
         pos += 4;
     };
 
-    // Header (16 bytes): num_entries, pad, entries_rel_off, slots_rel_off.
+    // Header (16 bytes): num_entries, encoding, entries_rel_off, slots_rel_off.
     write_u32(rodata, num_entries);
-    write_u32(rodata, 0);
+    write_u32(rodata, crate::x64::gc_rt::STORE_WIDE_SAFEPOINTS_V2);
     write_u32(rodata, entries_rel_off as u32);
     write_u32(rodata, slots_rel_off as u32);
 
@@ -233,7 +233,15 @@ pub fn emit_a64_safepoint_table_rodata(
         write_u32(rodata, pc_rel);
         write_u32(rodata, frame_ret_off);
         write_u32(rodata, first_idx);
-        write_u32(rodata, n_sp_slots);
+        if n_sp_slots > 0x003f_ffff {
+            return Err("aarch64: safepoint root count exceeds wide V2 encoding".into());
+        }
+        write_u32(
+            rodata,
+            n_sp_slots
+                | (u32::from(sp.live_callee_mask) << 22)
+                | (u32::from(sp.pushed_callee_mask) << 27),
+        );
     }
 
     // Shared deduplicated slots (`[i32]`).
@@ -274,7 +282,9 @@ pub fn emit_a64_store_get_desc(
             0
         };
     let desc_version = if module.uses_gc {
-        STORE_ABI_VERSION | crate::x64::store_rt::STORE_HEADER_TABLE_BIT
+        STORE_ABI_VERSION
+            | crate::x64::store_rt::STORE_HEADER_TABLE_BIT
+            | crate::x64::store_rt::STORE_CALLEE_SAFEPOINT_BIT
     } else {
         STORE_ABI_VERSION
     };
@@ -325,6 +335,7 @@ pub fn emit_a64_store_helpers(
     module: &X64Module,
     layout: &CtxLayout,
     tables: &RuntimeTables,
+    outline_bump: bool,
 ) -> Result<Vec<(u32, A64Asm)>, String> {
     let mut out = Vec::with_capacity(24);
     out.push((HELPER_MEM_GROW, emit_a64_store_mem_grow(module.memory64)?));
@@ -351,7 +362,21 @@ pub fn emit_a64_store_helpers(
     out.push((HELPER_TABLE_FILL, emit_a64_store_table_fill()?));
 
     if module.uses_gc {
-        out.push((HELPER_GC_COLLECT, emit_a64_store_gc_collect_stub()?));
+        if outline_bump {
+            out.push((super::HELPER_STORE_BUMP, emit_store_bump()?));
+            // Tail branches keep the guest allocation site's LR and SP intact.
+            let mut a = A64Asm::new();
+            a.movz(false, SGP1, 0, 0);
+            a.b_reloc(A64RelocTarget::Helper(super::HELPER_STORE_COLLECT_COMMON));
+            a.finish()?;
+            out.push((HELPER_GC_COLLECT, a));
+            out.push((
+                super::HELPER_STORE_COLLECT_COMMON,
+                emit_a64_store_gc_collect_stub(true)?,
+            ));
+        } else {
+            out.push((HELPER_GC_COLLECT, emit_a64_store_gc_collect_stub(false)?));
+        }
         out.push((HELPER_GC_ARRAY_FILL_RAW, emit_a64_gc_array_fill_raw()?));
         out.push((HELPER_GC_ARRAY_FILL, emit_a64_gc_array_fill()?));
         out.push((HELPER_GC_ARRAY_COPY, emit_a64_gc_array_copy()?));
@@ -386,19 +411,61 @@ pub fn emit_a64_store_helpers(
     Ok(out)
 }
 
+// X17 holds the requested size on entry and the allocated address on return.
+fn emit_store_bump() -> Result<A64Asm, String> {
+    let mut a = A64Asm::new();
+    let collect = a.new_label();
+    a.ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
+    a.ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
+    a.add_r(true, SGP3, SGP3, SGP2);
+    a.ldr_uimm(true, SGP1, SGP1, GC_OFF_ALLOC_LIMIT as u32);
+    a.cmp_r(true, SGP3, SGP1);
+    a.b_cond(Cond::Hi, collect);
+    a.ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
+    a.str_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
+    a.sub_r(true, SGP2, SGP3, SGP2);
+    a.movz(false, SGP1, 0, 0);
+    a.ret();
+    a.bind(collect);
+    a.mov_imm32(SGP1, 1);
+    a.b_reloc(A64RelocTarget::Helper(super::HELPER_STORE_COLLECT_COMMON));
+    a.finish()?;
+    Ok(a)
+}
+
+// The host walker starts with all five physical roots in these slots. Forwarded
+// pointers must return to the guest even for registers preserved by the C ABI.
+fn emit_root_registers(a: &mut A64Asm, fp_lr_off: i32, restore: bool) {
+    for (pos, r) in [Reg::X19, Reg::X20, Reg::X21, Reg::X22, Reg::X23]
+        .into_iter()
+        .enumerate()
+    {
+        let off = fp_lr_off - 8 * (pos as i32 + 1);
+        if restore {
+            emit_load_off(a, Ty::I64, Some(r), None, Reg::SP, off, SGP3);
+        } else {
+            emit_store_off(a, Ty::I64, Some(r), None, Reg::SP, off, SGP3);
+        }
+    }
+}
+
 /// Preserve-all wrapper for `HELPER_GC_COLLECT`:
 /// - Entry: `X17 (SGP2) = req_bytes`, `X28 (CTX_REG) = Ctx*`, `LR = caller Wasm return PC`.
 /// - Saves `(FP, LR)` at `[SP_caller - 16]` so `[SP_caller - 8]` holds `LR` (exact match for
-///   `wtime-aot-host/src/gc.rs::walk_stack_segment`), saves `X0..X15, X17, X18` and full 128-bit `Q0..Q31`.
+///   `wtime-aot-host/src/gc.rs::walk_stack_segment`), saves `X0..X15, X17, X19..X23` and full 128-bit `Q0..Q31`.
 /// - Calls `store->gc_collect_fn(store_ptr [X0], req_bytes [X1], gc_call_ret_rsp [X2]) -> u32 [W0]`.
 /// - Returns trap code in `W16 (SGP1)`; preserves ALL other GP registers and ALL `Q0..Q31`.
-fn emit_a64_store_gc_collect_stub() -> Result<A64Asm, String> {
+fn emit_a64_store_gc_collect_stub(outline_bump: bool) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     // Place (FP, LR) at [SP_caller - 16 .. SP_caller] so LR sits at [SP_caller - 8].
     a.stp_x_pre(Reg::FP, Reg::LR, Reg::SP, -16);
     a.mov_r(true, Reg::FP, Reg::SP);
-    // Reserve 656B (16B aligned): [SP+0..144] = X0..X15, X17, X18; [SP+144..656] = Q0..Q31.
-    a.sub_imm(true, Reg::SP, Reg::SP, 656);
+    // Save volatile registers below the five root slots and the FP/LR pair.
+    a.sub_imm(true, Reg::SP, Reg::SP, 704);
+    if outline_bump {
+        a.str_uimm(true, SGP1, Reg::SP, 136);
+        a.str_uimm(true, SGP3, Reg::SP, 656);
+    }
     a.stp_x(Reg::X0, Reg::X1, Reg::SP, 0);
     a.stp_x(Reg::X2, Reg::X3, Reg::SP, 16);
     a.stp_x(Reg::X4, Reg::X5, Reg::SP, 32);
@@ -407,12 +474,13 @@ fn emit_a64_store_gc_collect_stub() -> Result<A64Asm, String> {
     a.stp_x(Reg::X10, Reg::X11, Reg::SP, 80);
     a.stp_x(Reg::X12, Reg::X13, Reg::SP, 96);
     a.stp_x(Reg::X14, Reg::X15, Reg::SP, 112);
-    a.stp_x(Reg::X17, Reg::X18, Reg::SP, 128);
+    a.str_uimm(true, Reg::X17, Reg::SP, 128);
+    emit_root_registers(&mut a, 704, false);
     emit_save_q0_31(&mut a, 144);
 
     a.ldr_uimm(true, Reg::X0, CTX_REG, OFF_STORE_PTR as u32);
     a.mov_r(true, Reg::X1, SGP2);
-    a.add_imm(true, Reg::X2, Reg::SP, 664); // SP + 656 + 8 == SP_caller - 8 (LR slot!)
+    a.add_imm(true, Reg::X2, Reg::SP, 712); // SP + 704 + 8 == SP_caller - 8 (LR slot!)
     a.ldr_uimm(true, Reg::X9, Reg::X0, STORE_OFF_GC_COLLECT_FN as u32);
     a.blr(Reg::X9);
     a.mov_r(false, SGP1, Reg::X0);
@@ -426,8 +494,23 @@ fn emit_a64_store_gc_collect_stub() -> Result<A64Asm, String> {
     a.ldp_x(Reg::X10, Reg::X11, Reg::SP, 80);
     a.ldp_x(Reg::X12, Reg::X13, Reg::SP, 96);
     a.ldp_x(Reg::X14, Reg::X15, Reg::SP, 112);
-    a.ldp_x(Reg::X17, Reg::X18, Reg::SP, 128);
-    a.add_imm(true, Reg::SP, Reg::SP, 656);
+    a.ldr_uimm(true, Reg::X17, Reg::SP, 128);
+    emit_root_registers(&mut a, 704, true);
+    if outline_bump {
+        let done = a.new_label();
+        a.cbnz(false, SGP1, done);
+        a.ldr_uimm(true, SGP3, Reg::SP, 136);
+        a.cbz(false, SGP3, done);
+        a.ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
+        a.ldr_uimm(true, SGP3, SGP1, GC_OFF_ALLOC_PTR as u32);
+        a.add_r(true, SGP2, SGP3, SGP2);
+        a.str_uimm(true, SGP2, SGP1, GC_OFF_ALLOC_PTR as u32);
+        a.mov_r(true, SGP2, SGP3);
+        a.movz(false, SGP1, 0, 0);
+        a.bind(done);
+        a.ldr_uimm(true, SGP3, Reg::SP, 656);
+    }
+    a.add_imm(true, Reg::SP, Reg::SP, 704);
     a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
     a.ret();
     a.finish()?;
@@ -452,7 +535,6 @@ fn emit_a64_store_exn_alloc_stub() -> Result<A64Asm, String> {
     a.stp_x(Reg::X10, Reg::X11, Reg::SP, 80);
     a.stp_x(Reg::X12, Reg::X13, Reg::SP, 96);
     a.stp_x(Reg::X14, Reg::X15, Reg::SP, 112);
-    a.str_uimm(true, Reg::X18, Reg::SP, 128);
     emit_save_q0_31(&mut a, 144);
 
     a.ldr_uimm(true, Reg::X0, CTX_REG, OFF_STORE_PTR as u32);
@@ -475,7 +557,6 @@ fn emit_a64_store_exn_alloc_stub() -> Result<A64Asm, String> {
     a.ldp_x(Reg::X10, Reg::X11, Reg::SP, 80);
     a.ldp_x(Reg::X12, Reg::X13, Reg::SP, 96);
     a.ldp_x(Reg::X14, Reg::X15, Reg::SP, 112);
-    a.ldr_uimm(true, Reg::X18, Reg::SP, 128);
     a.add_imm(true, Reg::SP, Reg::SP, 656);
     a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
     a.ret();
@@ -2545,7 +2626,7 @@ pub fn emit_a64_store_host_trampoline(
     //   +chain_off .. +24       : GcStackChainNode { prev_chain, outer_stop_rsp, outer_paused_ret_rsp }
     //   +ret_spill_save_off     : saved `store->ret_spill_ptr` (8B)
     //   +q_save_off .. +128     : full 128-bit Wasm callee-saved `Q8..Q15`
-    //   +gp_save_off .. +16     : saved `X19, X20` (AAPCS64 preserves `X21..X28`)
+    //   +gp_save_off .. +48     : padding, then saved `X23..X19`
     //   +fp_lr_off .. +16       : saved `(FP, LR)` at TOP of frame so LR sits at `[SP_caller - 8]`!
     let args_bytes_al = (arg_flat_bytes + 15) & !15;
     let rets_off = args_bytes_al;
@@ -2554,7 +2635,7 @@ pub fn emit_a64_store_host_trampoline(
     let ret_spill_save_off = chain_off + 24;
     let q_save_off = chain_off + 32;
     let gp_save_off = q_save_off + 128;
-    let fp_lr_off = gp_save_off + 16;
+    let fp_lr_off = gp_save_off + 48;
     let frame_sz = fp_lr_off + 16;
     let entry_ret_rsp_off = fp_lr_off + 8; // == frame_sz - 8 == SP_caller - 8!
 
@@ -2564,24 +2645,7 @@ pub fn emit_a64_store_host_trampoline(
     a.add_i32_checked(true, Reg::SP, Reg::SP, -frame_sz, SGP3);
     emit_save_fp_lr(&mut a, fp_lr_off);
     a.add_i32_checked(true, Reg::FP, Reg::SP, fp_lr_off, SGP3);
-    emit_store_off(
-        &mut a,
-        Ty::I64,
-        Some(Reg::X19),
-        None,
-        Reg::SP,
-        gp_save_off,
-        SGP3,
-    );
-    emit_store_off(
-        &mut a,
-        Ty::I64,
-        Some(Reg::X20),
-        None,
-        Reg::SP,
-        gp_save_off + 8,
-        SGP3,
-    );
+    emit_root_registers(&mut a, fp_lr_off, false);
 
     // X20 = HostFuncCtx*, X19 = store_ptr (preserved across C call!).
     a.mov_r(true, Reg::X20, CTX_REG);
@@ -2746,24 +2810,7 @@ pub fn emit_a64_store_host_trampoline(
 
     a.bind(lbl_trapped);
     emit_restore_callee_q8_15(&mut a, q_save_off);
-    emit_load_off(
-        &mut a,
-        Ty::I64,
-        Some(Reg::X19),
-        None,
-        Reg::SP,
-        gp_save_off,
-        SGP3,
-    );
-    emit_load_off(
-        &mut a,
-        Ty::I64,
-        Some(Reg::X20),
-        None,
-        Reg::SP,
-        gp_save_off + 8,
-        SGP3,
-    );
+    emit_root_registers(&mut a, fp_lr_off, true);
     emit_restore_fp_lr(&mut a, fp_lr_off);
     a.add_i32_checked(true, Reg::SP, Reg::SP, frame_sz, SGP3);
     a.ret();

@@ -21,7 +21,7 @@
 //!   - Callee-saved (8): `V8..V15` (full 128-bit saved in internal Wasm convention!)
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 
 use super::asm::{Reg, VReg};
 use crate::x64::ir::{
@@ -31,7 +31,15 @@ use crate::x64::module::GC_EXT_I31_TAG_HI;
 use crate::x64::module::{
     CompileBudget, MAX_FRAME_BYTES, MAX_LIVENESS_BYTES, MAX_LIVENESS_WORK_UNITS,
 };
-use crate::x64::regalloc::SafepointPlan;
+#[derive(Debug)]
+pub struct SafepointPlan {
+    pub block_id: u32,
+    pub inst_idx: u32,
+    pub gc_slots: Vec<i32>,
+    pub ext_slots: Vec<i32>,
+    pub live_callee_mask: u8,
+    pub pushed_callee_mask: u8,
+}
 
 pub const CALL_GP_ARGS: [Reg; 8] = [
     Reg::X0,
@@ -192,11 +200,15 @@ pub fn layout_rets(tys: &[Ty]) -> Result<A64AbiLayout, String> {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct A64AllocConfig {
+    pub host_ro_mask: u64,
+    pub optimize_for_size: bool,
     pub is_store: bool,
     pub n_imports: usize,
 }
 
 pub struct A64AllocResult {
+    pub cached_host_ro: Option<u32>,
+    pub optimize_for_size: bool,
     pub locs: Vec<A64Loc>,
     pub block_order: Vec<u32>,
     pub used_callee_gp: Vec<Reg>,
@@ -228,6 +240,9 @@ impl A64AllocResult {
 
 #[derive(Clone, Copy)]
 struct Interval {
+    seg_off: u32,
+    seg_len: u32,
+    traced: bool,
     val: u32,
     start: u32,
     end: u32,
@@ -246,7 +261,6 @@ struct ActiveEntry {
     reg_idx: usize,
     val: u32,
     start: u32,
-    ty: Ty,
     score: u64,
     remat: Option<A64RematConst>,
     remat_addr: Option<(u32, i32, bool)>,
@@ -254,6 +268,248 @@ struct ActiveEntry {
 }
 
 const GP_CALLER_COUNT: usize = 16;
+
+// During the register scans, spills are assigned values without a physical slot yet.
+const PENDING_SPILL: i32 = -1;
+
+#[derive(Default)]
+struct SpillColor {
+    end: u32,
+    offset: i32,
+    traced: bool,
+    width: i32,
+    // Empty for a single contiguous live range. Once a color has holes, keep a
+    // disjoint set of exact segments so checking a hole never scans its history.
+    occupied: BTreeMap<u32, u32>,
+}
+
+impl SpillColor {
+    fn fits(&self, start: u32, ranges: &[(u32, u32)]) -> bool {
+        // Of the disjoint occupied ranges, only the one starting last before
+        // the candidate's end needs to be checked for overlap.
+        self.end <= start
+            || (!self.occupied.is_empty()
+                && ranges.iter().all(|&(start, end)| {
+                    self.occupied
+                        .range(..end)
+                        .next_back()
+                        .is_none_or(|(_, &prev_end)| prev_end <= start)
+                }))
+    }
+
+    fn occupy(&mut self, iv: &Interval, ranges: &[(u32, u32)]) {
+        if self.end <= iv.start {
+            self.occupied.clear();
+        } else {
+            // A long-lived color may lend the same hole to many short-lived
+            // values. Retire their segments as the scan moves past them.
+            while self
+                .occupied
+                .first_key_value()
+                .is_some_and(|(_, &end)| end <= iv.start)
+            {
+                self.occupied.pop_first();
+            }
+        }
+        if iv.seg_len != 0 || !self.occupied.is_empty() {
+            self.occupied.extend(ranges.iter().copied());
+        }
+        self.end = self.end.max(iv.end);
+    }
+}
+
+fn color_spills(
+    spills: &mut [&Interval],
+    pool: &[(u32, u32)],
+    hint_peers: &[[u32; 4]],
+    locs: &mut [A64Loc],
+    budget: Option<&CompileBudget>,
+) -> Result<i32, String> {
+    spills.sort_unstable_by_key(|iv| (iv.start, iv.end, iv.val));
+    let mut heaps = [BinaryHeap::new(), BinaryHeap::new(), BinaryHeap::new()];
+    let mut colors: Vec<SpillColor> = Vec::new();
+    let mut bytes = 0;
+    for (idx, &iv) in spills.iter().enumerate() {
+        if let Some(budget) = budget
+            && ((idx & 4095) == 0 || iv.seg_len >= 256)
+        {
+            budget.check_deadline()?;
+        }
+        // Keep traced roots, scalars and vectors in separate color classes.
+        let vector = iv.ty == Ty::V128;
+        let width = if vector { 16 } else { 8 };
+        let heap: &mut BinaryHeap<Reverse<(u32, usize)>> =
+            &mut heaps[if iv.traced { 2 } else { usize::from(vector) }];
+        let single = [(iv.start, iv.end)];
+        let ranges = if iv.seg_len == 0 {
+            &single[..]
+        } else {
+            &pool[iv.seg_off as usize..][..iv.seg_len as usize]
+        };
+        // A temporary color uses -2 and below, distinct from pending spills and
+        // the default location of values in unreachable blocks.
+        let peer = hint_peers[iv.val as usize].iter().find_map(|&peer| {
+            if peer != u32::MAX
+                && let A64Loc::Spill(id) = locs[peer as usize]
+                && id < PENDING_SPILL
+            {
+                let color = (-2 - id) as usize;
+                if colors[color].traced == iv.traced
+                    && colors[color].width == width
+                    && colors[color].fits(iv.start, ranges)
+                {
+                    return Some(color);
+                }
+            }
+            None
+        });
+        // An update can leave old heap entries behind. Each stale entry is
+        // removed at most once and the first current entry is the earliest end.
+        while let Some(&Reverse((end, color))) = heap.peek() {
+            if colors[color].end == end {
+                break;
+            }
+            heap.pop();
+        }
+        let earliest = heap.peek().copied();
+        let reuse = peer
+            .or_else(|| {
+                earliest
+                    .filter(|&Reverse((end, _))| end <= iv.start)
+                    .map(|Reverse((_, color))| color)
+            })
+            .or_else(|| {
+                // Sample a bounded prefix of the active heap. Segment queries
+                // use a predecessor lookup even for colors with many occupants.
+                heap.as_slice()
+                    .iter()
+                    .take(16)
+                    .map(|&Reverse((_, color))| color)
+                    .find(|&color| colors[color].fits(iv.start, ranges))
+            });
+        let color = if let Some(color) = reuse {
+            color
+        } else {
+            bytes += width;
+            if bytes > MAX_FRAME_BYTES {
+                return Err(format!(
+                    "aarch64: spill area ({bytes} B) exceeds frame cap {MAX_FRAME_BYTES} B"
+                ));
+            }
+            let color = colors.len();
+            colors.push(SpillColor {
+                width,
+                traced: iv.traced,
+                ..SpillColor::default()
+            });
+            color
+        };
+        let slot = &mut colors[color];
+        let old_end = slot.end;
+        slot.occupy(iv, ranges);
+        if reuse.is_none() || slot.end != old_end {
+            let entry = Reverse((slot.end, color));
+            if earliest == Some(Reverse((old_end, color))) {
+                *heap.peek_mut().unwrap() = entry;
+            } else {
+                heap.push(entry);
+            }
+        }
+        locs[iv.val as usize] = A64Loc::Spill(-2 - color as i32);
+    }
+
+    // Assign aligned offsets before ranking slots by access frequency.
+    let mut offset = 0;
+    for width in [16, 8] {
+        for slot in colors.iter_mut().filter(|slot| slot.width == width) {
+            slot.offset = offset;
+            offset += width;
+        }
+    }
+    for iv in spills {
+        let loc = &mut locs[iv.val as usize];
+        if let A64Loc::Spill(id) = *loc {
+            *loc = A64Loc::Spill(colors[(-2 - id) as usize].offset);
+        }
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy, Default)]
+struct SpillSlot {
+    first: usize,
+    weight: u64,
+    width: i32,
+    offset: i32,
+}
+
+fn pack_spill_slots(
+    spills: &[&Interval],
+    locs: &mut [A64Loc],
+    val_weight: &[u32],
+    spill_bytes: i32,
+    budget: Option<&CompileBudget>,
+) -> Result<i32, String> {
+    if spill_bytes == 0 {
+        return Ok(0);
+    }
+    let mut slots = vec![SpillSlot::default(); spill_bytes as usize / 8];
+    for (idx, &iv) in spills.iter().enumerate() {
+        if let Some(budget) = budget
+            && (idx & 4095) == 0
+        {
+            budget.check_deadline()?;
+        }
+        let vi = iv.val as usize;
+        if let A64Loc::Spill(off) = locs[vi] {
+            let slot = &mut slots[off as usize / 8];
+            if slot.width == 0 {
+                slot.first = idx;
+            }
+            slot.width = if iv.ty == Ty::V128 { 16 } else { 8 };
+            // Count definitions and uses with their block weights. The register
+            // eviction score also divides by lifetime, which is irrelevant here.
+            slot.weight += u64::from(val_weight[vi]);
+        }
+    }
+    let mut order: Vec<_> = (0..slots.len()).filter(|&i| slots[i].width != 0).collect();
+    // Break ties deterministically by first occupant in scan order.
+    order.sort_unstable_by_key(|&i| (Reverse(slots[i].weight), slots[i].first));
+    if let Some(budget) = budget {
+        budget.check_deadline()?;
+    }
+    // A vector can leave an 8-byte alignment gap for the next scalar. With
+    // an odd scalar count, keep the coldest scalar paired with the frame tail
+    // so that packing never increases the size of the spill area.
+    if order.iter().filter(|&&i| slots[i].width == 8).count() % 2 == 1
+        && let Some(last_scalar) = order.iter().rposition(|&i| slots[i].width == 8)
+    {
+        order[last_scalar..].rotate_left(1);
+    }
+    let mut end = 0;
+    let mut gap = None;
+    for i in order {
+        let slot = &mut slots[i];
+        if slot.width == 16 && end & 15 != 0 {
+            gap = Some(end);
+            end += 8;
+        }
+        slot.offset = if let Some(off) = gap.take_if(|_| slot.width == 8) {
+            off
+        } else {
+            let off = end;
+            end += slot.width;
+            off
+        };
+    }
+    for iv in spills {
+        if let A64Loc::Spill(off) = &mut locs[iv.val as usize] {
+            *off = slots[*off as usize / 8].offset;
+        }
+    }
+    debug_assert!(end <= spill_bytes);
+    Ok(end)
+}
 
 pub fn allocate(ir: &IrFunc, budget: Option<&CompileBudget>) -> Result<A64AllocResult, String> {
     allocate_with_config(ir, A64AllocConfig::default(), budget)
@@ -842,6 +1098,7 @@ pub fn allocate_with_config(
     let mut iv_start = def_pos.clone();
     let mut iv_end = last_use;
     let n_cb = cb_vals.len();
+    let mut cb_segments = vec![Vec::<(u32, u32)>::new(); n_cb];
     let mut saved_live_out: Vec<u64> = Vec::new();
     let mut saved_live_words = 0usize;
     if n_cb > 0 {
@@ -972,18 +1229,61 @@ pub fn allocate_with_config(
                 }
             }
         }
+        // Preserve holes between live blocks. Bound auxiliary segment storage
+        // independently of the dataflow matrices on highly fragmented CFGs.
+        let mut segment_count = 0usize;
+        let mut retain_segments = true;
+        let mut block_last = vec![0; n_cb];
         for oi in 0..n_ord {
             let base = oi * words;
             let bs = block_start[oi];
             let be = block_end[oi];
+            let bb = &ir.blocks[block_order[oi] as usize];
+            let mut last = |v: Val, pos| {
+                let ci = cb_id[v.0 as usize];
+                if ci != u32::MAX {
+                    block_last[ci as usize] = pos;
+                }
+            };
+            for (i, inst) in bb.insts.iter().enumerate() {
+                inst.op
+                    .for_each_use(&ir.val_pool, |v| last(v, bs + 2 + i as u32 * 2));
+            }
+            bb.term
+                .for_each_use(&ir.val_pool, &ir.br_tables, |v| last(v, be - 1));
             for w in 0..words {
-                let mut bits = live_in[base + w] | live_out[base + w];
+                let mut bits = live_in[base + w] | live_out[base + w] | live_def[base + w];
                 while bits != 0 {
                     let tz = bits.trailing_zeros() as usize;
                     bits &= bits - 1;
                     let ci = (w << 6) + tz;
                     if ci < n_cb {
                         let vi = cb_vals[ci] as usize;
+                        if retain_segments {
+                            let start = if live_in[base + w] & (1 << tz) != 0 {
+                                bs
+                            } else {
+                                def_pos[vi].max(bs)
+                            };
+                            let end = if live_out[base + w] & (1 << tz) != 0 {
+                                be
+                            } else {
+                                block_last[ci].max(start + 1)
+                            };
+                            let segments = &mut cb_segments[ci];
+                            if let Some(prev) = segments.last_mut()
+                                && prev.1 == start
+                            {
+                                prev.1 = end;
+                            } else {
+                                segments.push((start, end));
+                                segment_count += 1;
+                                if segment_count >= MAX_LIVENESS_BYTES / 32 {
+                                    retain_segments = false;
+                                    cb_segments.clear();
+                                }
+                            }
+                        }
                         if (live_in[base + w] & (1u64 << tz)) != 0 && bs < iv_start[vi] {
                             iv_start[vi] = bs;
                         }
@@ -1049,6 +1349,40 @@ pub fn allocate_with_config(
             }
         }
     }
+
+    // Reserve registers only if there are host reads inside a loop. Cache the
+    // memory with the most loop reads, weighting nested loops more heavily.
+    let cached_host_ro = if cfg.host_ro_mask != 0 {
+        let mut weights = [0u32; 64];
+        for (&bid, &depth) in block_order.iter().zip(&loop_depth) {
+            if depth == 0 {
+                continue;
+            }
+            for ins in &ir.blocks[bid as usize].insts {
+                let mem = match ins.op {
+                    Op::LoadMem { mem, .. } | Op::V128LoadLaneMem { mem, .. } => mem,
+                    _ => continue,
+                };
+                if mem != 0 && (cfg.host_ro_mask & (1u64 << (mem - 1))) != 0 {
+                    let w = &mut weights[mem as usize - 1];
+                    *w = w.saturating_add(1 << depth.min(7));
+                }
+            }
+        }
+        weights
+            .into_iter()
+            .enumerate()
+            .max_by_key(|&(idx, weight)| (weight, Reverse(idx)))
+            .filter(|&(_, weight)| weight != 0)
+            .map(|(idx, _)| idx as u32 + 1)
+    } else {
+        None
+    };
+    let reserved_gp = if cached_host_ro.is_some() {
+        (1 << 22) | (1 << 23)
+    } else {
+        0
+    };
 
     let mut val_weight = vec![0u32; n_vals];
     let mut max_use_loop_depth = vec![0u8; n_vals];
@@ -1301,6 +1635,7 @@ pub fn allocate_with_config(
         let hi = gc_safepoint_pos.partition_point(|&p| p < e);
         lo < hi
     };
+    let mut segs_pool = Vec::new();
     let mut gp_ivs = Vec::new();
     let mut fp_ivs = Vec::new();
     for vi in 0..n_vals {
@@ -1324,19 +1659,40 @@ pub fn allocate_with_config(
             && ir.val_ref_kind(Val(vi as u32)).is_traced()
             && (used_by_gc_alloc[vi] || range_crosses_sp(s, e))
         {
-            // Force traced non-remat GC/extern refs live across any GC safepoint (or consumed
-            // by an allocating GC op) into a spill slot so the precise copying GC can relocate
-            // them directly in `[sp + off]`.
-            cgp = u32::MAX;
+            cgp |= if cfg.is_store {
+                MASK_GP_CALLER
+            } else {
+                u32::MAX
+            };
         }
         val_clob_gp[vi] = cgp;
         val_clob_fp[vi] = cfp;
         let ty = ir.val_tys[vi];
         let len = u64::from((e - s).max(1));
         let depth_tier = u64::from(max_use_loop_depth[vi].min(7));
-        let dampened_len = len.isqrt().saturating_add(16);
-        let density = ((u64::from(val_weight[vi].max(1)) << 12) / dampened_len)
-            .clamp(2, (1u64 << 52) - 1);
+        let ranges = cb_segments
+            .get(cb_id[vi] as usize)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let seg_off = segs_pool.len() as u32;
+        let seg_len = if ranges.len() > 1 {
+            segs_pool.extend_from_slice(ranges);
+            ranges.len() as u32
+        } else {
+            0
+        };
+        let active_len = if ranges.is_empty() {
+            len
+        } else {
+            ranges.iter().map(|&(s, e)| u64::from(e - s)).sum()
+        };
+        let dampened_len = if ty.is_fp() {
+            active_len.max(1)
+        } else {
+            len.isqrt().saturating_add(16)
+        };
+        let density =
+            ((u64::from(val_weight[vi].max(1)) << 12) / dampened_len).clamp(2, (1u64 << 52) - 1);
         let score = (depth_tier << 52) | density;
         let remat = val_remat[vi];
         let def_ld = if def_block[vi] != u32::MAX {
@@ -1346,6 +1702,9 @@ pub fn allocate_with_config(
         };
         let remat_hoisted = remat.is_some() && max_use_loop_depth[vi] > def_ld;
         let iv = Interval {
+            seg_off,
+            seg_len,
+            traced: ir.val_ref_kind(Val(vi as u32)).is_traced(),
             val: vi as u32,
             start: s,
             end: e,
@@ -1369,40 +1728,6 @@ pub fn allocate_with_config(
     // 5. Linear scan for GP and FP/V128 with vote-counted coalescing, ABI hints, remat, and weighted eviction.
     let mut locs = vec![A64Loc::Gp(Reg::X0); n_vals];
     let mut assigned = vec![false; n_vals];
-    let mut next_spill = 0i32;
-    let mut free8: BinaryHeap<Reverse<(u32, i32)>> = BinaryHeap::new();
-    let mut free16: BinaryHeap<Reverse<(u32, i32)>> = BinaryHeap::new();
-
-    let alloc_spill = |ty: Ty,
-                       start: u32,
-                       end: u32,
-                       free8: &mut BinaryHeap<Reverse<(u32, i32)>>,
-                       free16: &mut BinaryHeap<Reverse<(u32, i32)>>,
-                       next: &mut i32|
-     -> Result<i32, String> {
-        let (heap, sz, al) = if ty == Ty::V128 {
-            (free16, 16, 16)
-        } else {
-            (free8, 8, 8)
-        };
-        if let Some(&Reverse((e, _))) = heap.peek()
-            && e <= start
-        {
-            let Reverse((_, off)) = heap.pop().unwrap();
-            heap.push(Reverse((end, off)));
-            Ok(off)
-        } else {
-            let off = align_i32(*next, al)?;
-            let after = off.checked_add(sz).ok_or("aarch64: spill overflow")?;
-            if after > MAX_FRAME_BYTES {
-                return Err(format!("aarch64: spill area exceeds {MAX_FRAME_BYTES} B"));
-            }
-            *next = after;
-            heap.push(Reverse((end, off)));
-            Ok(off)
-        }
-    };
-
     // 5a. GP scan
     let mut active_gp: Vec<ActiveEntry> = Vec::new();
     for iv in &gp_ivs {
@@ -1411,7 +1736,7 @@ pub fn allocate_with_config(
         for a in &active_gp {
             used |= 1u32 << GP_ALLOC[a.reg_idx].0;
         }
-        let forbid = used | iv.clob_gp;
+        let forbid = used | iv.clob_gp | reserved_gp;
         let max_ri = if iv.remat.is_some() && !iv.remat_hoisted {
             GP_CALLER_COUNT
         } else {
@@ -1500,7 +1825,6 @@ pub fn allocate_with_config(
                 reg_idx: ri,
                 val: iv.val,
                 start: iv.start,
-                ty: iv.ty,
                 score: iv.score,
                 remat: iv.remat,
                 remat_addr: iv.remat_addr,
@@ -1595,15 +1919,7 @@ pub fn allocate_with_config(
                 ) {
                     locs[ev.val as usize] = ra_loc;
                 } else {
-                    let sp = alloc_spill(
-                        ev.ty,
-                        ev.start,
-                        ev.end,
-                        &mut free8,
-                        &mut free16,
-                        &mut next_spill,
-                    )?;
-                    locs[ev.val as usize] = A64Loc::Spill(sp);
+                    locs[ev.val as usize] = A64Loc::Spill(PENDING_SPILL);
                 }
                 locs[iv.val as usize] = A64Loc::Gp(r);
                 assigned[iv.val as usize] = true;
@@ -1612,22 +1928,13 @@ pub fn allocate_with_config(
                     reg_idx: ev.reg_idx,
                     val: iv.val,
                     start: iv.start,
-                    ty: iv.ty,
                     score: iv.score,
                     remat: None,
                     remat_addr: iv.remat_addr,
                     pinned_by_remat: false,
                 });
             } else {
-                let sp = alloc_spill(
-                    iv.ty,
-                    iv.start,
-                    iv.end,
-                    &mut free8,
-                    &mut free16,
-                    &mut next_spill,
-                )?;
-                locs[iv.val as usize] = A64Loc::Spill(sp);
+                locs[iv.val as usize] = A64Loc::Spill(PENDING_SPILL);
                 assigned[iv.val as usize] = true;
             }
         }
@@ -1722,7 +2029,6 @@ pub fn allocate_with_config(
                 reg_idx: ri,
                 val: iv.val,
                 start: iv.start,
-                ty: iv.ty,
                 score: iv.score,
                 remat: None,
                 remat_addr: None,
@@ -1749,15 +2055,7 @@ pub fn allocate_with_config(
             if let Some((ai, _, _)) = best_ai {
                 let ev = active_fp.swap_remove(ai);
                 let v = FP_ALLOC[ev.reg_idx];
-                let sp = alloc_spill(
-                    ev.ty,
-                    ev.start,
-                    ev.end,
-                    &mut free8,
-                    &mut free16,
-                    &mut next_spill,
-                )?;
-                locs[ev.val as usize] = A64Loc::Spill(sp);
+                locs[ev.val as usize] = A64Loc::Spill(PENDING_SPILL);
                 locs[iv.val as usize] = A64Loc::Fp(v);
                 assigned[iv.val as usize] = true;
                 active_fp.push(ActiveEntry {
@@ -1765,35 +2063,35 @@ pub fn allocate_with_config(
                     reg_idx: ev.reg_idx,
                     val: iv.val,
                     start: iv.start,
-                    ty: iv.ty,
                     score: iv.score,
                     remat: None,
                     remat_addr: None,
                     pinned_by_remat: false,
                 });
             } else {
-                let sp = alloc_spill(
-                    iv.ty,
-                    iv.start,
-                    iv.end,
-                    &mut free8,
-                    &mut free16,
-                    &mut next_spill,
-                )?;
-                locs[iv.val as usize] = A64Loc::Spill(sp);
+                locs[iv.val as usize] = A64Loc::Spill(PENDING_SPILL);
                 assigned[iv.val as usize] = true;
             }
         }
     }
+
+    let mut spills: Vec<_> = gp_ivs
+        .iter()
+        .chain(&fp_ivs)
+        .filter(|iv| locs[iv.val as usize] == A64Loc::Spill(PENDING_SPILL))
+        .collect();
+    let bytes = color_spills(&mut spills, &segs_pool, &hint_peers, &mut locs, budget)?;
+    let next_spill = pack_spill_slots(&spills, &mut locs, &val_weight, bytes, budget)?;
 
     // 6. Compute exact callee-saved GP/FP sets and 16-byte aligned stack frame layout:
     //   [sp + 0 .. max_out_args]                  : outgoing stack args
     //   [sp + ret_buf_off .. + max_ret_buf]       : overflow return buffer
     //   [sp + spill_base .. + next_spill]         : SSA spills
     //   [sp + saved_ret_ptr_off]                  : optional saved caller ret_spill_ptr
-    //   [sp + saved_gp_base ..]                   : saved FP/LR (if has_calls) + X19..X23
     //   [sp + saved_fp_base ..]                   : saved V8..V15 (16 bytes each)
-    let mut used_gp_mask = 0u32;
+    //   [sp + saved_gp_base ..]                   : saved GP subset, highest register first
+    //   [sp + saved_fp_lr_off ..]                 : FP and LR (when has_calls)
+    let mut used_gp_mask = reserved_gp;
     let mut used_fp_mask = 0u32;
     for (vi, &loc) in locs.iter().enumerate() {
         if !assigned[vi] {
@@ -1858,12 +2156,11 @@ pub fn allocate_with_config(
     };
 
     cur = align_i32(cur, 16)?;
-    let saved_gp_base = cur;
-    cur += (used_callee_gp.len() as i32) * 8;
-    cur = align_i32(cur, 16)?;
     let saved_fp_base = cur;
-    cur += (used_callee_fp.len() as i32) * 16;
-    cur = align_i32(cur, 16)?;
+    cur += used_callee_fp.len() as i32 * 16;
+    let gp_bytes = used_callee_gp.len() as i32 * 8;
+    cur = align_i32(cur + gp_bytes, 16)?;
+    let saved_gp_base = cur - gp_bytes;
     let saved_fp_lr_off = if has_calls {
         let off = cur;
         cur += 16;
@@ -1905,11 +2202,16 @@ pub fn allocate_with_config(
          -> Result<(), String> {
             let mut gc_slots = Vec::new();
             let mut ext_slots = Vec::new();
+            let mut live_callee_mask = 0u8;
             live_vals.retain(|&vi| live_stamp[vi as usize] == cur_stamp);
             for &vi in live_vals.iter() {
                 let kind = ir.val_ref_kind(Val(vi));
                 let off = match locs[vi as usize] {
                     A64Loc::Spill(off) => off,
+                    A64Loc::Gp(r) if cfg.is_store && (19..=23).contains(&r.0) => {
+                        live_callee_mask |= 1 << (r.0 - 19);
+                        continue;
+                    }
                     other => {
                         return Err(format!(
                             "aarch64: GC safepoint fn {} bb{block_id} inst {inst_idx}: live traced v{vi} ({kind:?}) in {other:?}",
@@ -1932,8 +2234,8 @@ pub fn allocate_with_config(
                 inst_idx,
                 gc_slots,
                 ext_slots,
-                gc_regs: Vec::new(),
-                ext_regs: Vec::new(),
+                live_callee_mask,
+                pushed_callee_mask: (used_gp_mask >> 19) as u8,
             });
             Ok(())
         };
@@ -2020,8 +2322,8 @@ pub fn allocate_with_config(
                             inst_idx: u32::MAX,
                             gc_slots: Vec::new(),
                             ext_slots: Vec::new(),
-                            gc_regs: Vec::new(),
-                            ext_regs: Vec::new(),
+                            live_callee_mask: 0,
+                            pushed_callee_mask: (used_gp_mask >> 19) as u8,
                         });
                     }
                     bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
@@ -2075,6 +2377,8 @@ pub fn allocate_with_config(
     }
 
     Ok(A64AllocResult {
+        cached_host_ro,
+        optimize_for_size: cfg.optimize_for_size,
         locs,
         block_order,
         used_callee_gp,
@@ -2089,4 +2393,69 @@ pub fn allocate_with_config(
         has_calls,
         safepoints,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_colors_follow_liveness_order_and_prefer_peers() {
+        let interval = |val, start, end, ty| Interval {
+            val,
+            start,
+            end,
+            traced: false,
+            seg_off: 0,
+            seg_len: 0,
+            ty,
+            clob_gp: 0,
+            clob_fp: 0,
+            score: 0,
+            remat: None,
+            remat_addr: None,
+            remat_hoisted: false,
+        };
+        // v1 was evicted after v2 spilled, but expires before v0 starts.
+        // v2 fits v0's hole. v3 conflicts with both occupants of that color.
+        // v6 picks its peer v0 even though v3's color expired first.
+        let mut intervals = [
+            interval(0, 10, 50, Ty::I64),
+            interval(2, 22, 39, Ty::I32),
+            interval(1, 0, 10, Ty::F64),
+            interval(3, 30, 41, Ty::F32),
+            interval(4, 20, 48, Ty::V128),
+            interval(5, 22, 40, Ty::V128),
+            interval(6, 50, 54, Ty::I64),
+            interval(7, 54, 60, Ty::I64),
+        ];
+        intervals[7].traced = true;
+        intervals[0].seg_len = 2;
+        intervals[4].seg_off = 2;
+        intervals[4].seg_len = 2;
+        let pool = [(10, 22), (40, 50), (20, 22), (40, 48)];
+        let mut peers = [[u32::MAX; 4]; 8];
+        peers[2][0] = 0;
+        peers[3][0] = 0;
+        peers[6][0] = 0;
+
+        let mut locs = [A64Loc::Spill(PENDING_SPILL); 8];
+        let mut spills = intervals.each_ref();
+        let bytes = color_spills(&mut spills, &pool, &peers, &mut locs, None).unwrap();
+        assert_eq!(bytes, 40);
+        assert_ne!(locs[6], locs[7]);
+        assert_eq!(locs[0], locs[1]);
+        assert_eq!(locs[0], locs[2]);
+        assert_ne!(locs[0], locs[3]);
+        assert_eq!(locs[0], locs[6]);
+        assert_eq!(locs[4], locs[5]);
+        assert_ne!(locs[0], locs[4]);
+
+        let weights = [10, 10, 10, 1, 10, 10, 10, 1];
+        let packed = pack_spill_slots(&spills, &mut locs, &weights, bytes, None).unwrap();
+        assert_eq!(packed, bytes);
+        assert_eq!(locs[0], A64Loc::Spill(0));
+        assert_eq!(locs[4], A64Loc::Spill(16));
+        assert_eq!(locs[3], A64Loc::Spill(8)); // Fill the alignment gap before v4.
+    }
 }

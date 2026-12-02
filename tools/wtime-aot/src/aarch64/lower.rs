@@ -568,10 +568,12 @@ struct LowerA64<'a> {
     trap_prop: Option<Label>,
     epilogue_ok: Option<Label>,
     epilogue_trap: Option<Label>,
+    restore_ctx_stub: Option<Label>,
     edge_tramps: Vec<(Label, u32, ValRange)>,
     edge_tramp_cache: HashMap<(u32, u32, u32), Label>,
     cur_bb: u32,
     cur_inst: u32,
+    outline_blocks: Vec<bool>,
     elided_gc_null_checks: Vec<Vec<u32>>,
     /// Lazily populated map of SSA `Val`s whose AArch64 defining write guarantees bits `32..63 == 0`,
     /// allowing redundant `uxtw` on `I32WrapI64`/`I64ExtendI32U` to be elided.
@@ -1116,6 +1118,8 @@ impl<'a> LowerA64<'a> {
             frame_caller_ret_off,
             plan.gc_slots.clone(),
             plan.ext_slots.clone(),
+            plan.live_callee_mask,
+            plan.pushed_callee_mask,
         );
         Ok(())
     }
@@ -1217,6 +1221,13 @@ impl<'a> LowerA64<'a> {
     }
 
     fn emit_store_save_ctx(&mut self) {
+        if self.layout.store_context_restore == crate::x64::StoreContextRestore::Shared {
+            return;
+        }
+        self.save_ctx_slot();
+    }
+
+    fn save_ctx_slot(&mut self) {
         let slot = self
             .alloc
             .store_saved_ctx_off
@@ -1235,6 +1246,26 @@ impl<'a> LowerA64<'a> {
     /// Restores caller's `X28`, `X27`, and `X26` immediately after a cross-module or indirect call.
     /// Uses ONLY `X28, X27, X26, SGP2, SGP3` — preserves `W16` (`SGP1` trap code) and all return regs!
     fn emit_store_restore_ctx(&mut self) {
+        if self.layout.store_context_restore == crate::x64::StoreContextRestore::Shared {
+            // Fragment-local BL uses LR and leaves SP at the caller's frame base.
+            let stub = *self
+                .restore_ctx_stub
+                .get_or_insert_with(|| self.asm.active.new_label());
+            self.asm.active.bl_label(stub);
+        } else {
+            self.restore_ctx_from_slot();
+        }
+    }
+
+    fn finish_restore_ctx_stub(&mut self) {
+        if let Some(label) = self.restore_ctx_stub.take() {
+            self.asm.active.bind(label);
+            self.restore_ctx_from_slot();
+            self.asm.ret();
+        }
+    }
+
+    fn restore_ctx_from_slot(&mut self) {
         let slot = self
             .alloc
             .store_saved_ctx_off
@@ -1248,6 +1279,9 @@ impl<'a> LowerA64<'a> {
             slot,
             SGP3,
         );
+        if self.module.memory.is_none() {
+            return;
+        }
         self.asm
             .ldr_uimm(true, MEM_BASE_REG, CTX_REG, OFF_MEM_BASE as u32);
         self.asm
@@ -1277,25 +1311,24 @@ impl<'a> LowerA64<'a> {
             }
         }
         let mut gp_off = self.alloc.saved_gp_base;
-        let gps = &self.alloc.used_callee_gp;
-        let mut gi = 0usize;
-        while gi < gps.len() {
-            if gi + 1 < gps.len() && (gp_off & 7) == 0 && (-512..=504).contains(&gp_off) {
-                self.asm.ldp_x(gps[gi], gps[gi + 1], Reg::SP, gp_off);
+        let mut regs = self.alloc.used_callee_gp.iter().rev().copied();
+        while let Some(low) = regs.next() {
+            if gp_off <= 504
+                && let Some(high) = regs.next()
+            {
+                self.asm.ldp_x(low, high, Reg::SP, gp_off);
                 gp_off += 16;
-                gi += 2;
             } else {
                 emit_load_off(
                     &mut self.asm,
                     Ty::I64,
-                    Some(gps[gi]),
+                    Some(low),
                     None,
                     Reg::SP,
                     gp_off,
                     SGP3,
                 );
                 gp_off += 8;
-                gi += 1;
             }
         }
         if self.alloc.has_calls {
@@ -1509,7 +1542,54 @@ impl<'a> LowerA64<'a> {
             self.asm.add_r(true, SGP2, SGP2, SGP1);
             return;
         }
+        if self.alloc.cached_host_ro == Some(mem) {
+            // Host views are memory32. Reject an unrepresentable static range before
+            // computing the last byte, so neither the sum nor the host address wraps.
+            let Some(last) = offset
+                .checked_add(access_bytes - 1)
+                .filter(|&v| v <= u64::from(u32::MAX))
+            else {
+                self.asm.b(oob);
+                return;
+            };
+            self.asm.mov_imm64(SGP3, last);
+            self.asm.add_r(true, SGP3, SGP1, SGP3);
+            self.asm.cmp_r(true, SGP3, Reg::X23);
+            self.asm.b_cond(Cond::Hs, oob);
+            self.emit_speculation_barrier();
+            self.asm.add_r(true, SGP2, Reg::X22, SGP1);
+            if offset != 0 {
+                self.asm.mov_imm64(SGP3, offset);
+                self.asm.add_r(true, SGP2, SGP2, SGP3);
+            }
+            return;
+        }
         let desc_off = self.layout.mem_desc_off(mem);
+        if offset == 0 && access_bytes == 1 {
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP2),
+                None,
+                CTX_REG,
+                desc_off + 8,
+                SGP3,
+            );
+            self.asm.cmp_r(true, SGP1, SGP2);
+            self.asm.b_cond(Cond::Hs, oob);
+            self.emit_speculation_barrier();
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP2),
+                None,
+                CTX_REG,
+                desc_off,
+                SGP3,
+            );
+            self.asm.add_r(true, SGP2, SGP2, SGP1);
+            return;
+        }
         if self.layout.spectre_mitigations
             && (1..4096).contains(&access_bytes)
             && self.layout.mem_min_bytes_idx(mem) >= access_bytes
@@ -1870,6 +1950,15 @@ impl<'a> LowerA64<'a> {
     /// with a cold preserve-all `HELPER_GC_COLLECT` safepoint.
     /// Returns the new object pointer in `SGP2 (X17)` while preserving all allocatable GP/FP regs.
     fn emit_gc_alloc_fixed(&mut self, size_bytes: u32) -> Result<(), String> {
+        if self.outline_blocks.get(self.cur_bb as usize) == Some(&true) {
+            self.asm.mov_imm64(SGP2, u64::from(size_bytes));
+            self.asm
+                .bl_reloc(A64RelocTarget::Helper(super::HELPER_STORE_BUMP));
+            self.record_gc_safepoint(self.cur_inst)?;
+            let trap = self.trap_label(TRAP_ALLOC_FAILED);
+            self.asm.cbnz(false, SGP1, trap);
+            return Ok(());
+        }
         let gc_off = self
             .layout
             .gc
@@ -1968,6 +2057,21 @@ impl<'a> LowerA64<'a> {
     /// with a cold preserve-all `HELPER_GC_COLLECT` safepoint, preserving ALL allocatable regs.
     /// Stores the freshly allocated `new_obj` pointer into `[CTX_REG + OFF_SCRATCH_TMP]`.
     fn emit_gc_alloc_array_dyn(&mut self, len_val: Val, elem_sz: u32) -> Result<(), String> {
+        if self.outline_blocks.get(self.cur_bb as usize) == Some(&true)
+            && let Some(bytes) = constant_array_bytes(self.loc(len_val), elem_sz)
+        {
+            self.emit_gc_alloc_fixed(bytes)?;
+            emit_store_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP2),
+                None,
+                CTX_REG,
+                OFF_SCRATCH_TMP,
+                SGP3,
+            );
+            return Ok(());
+        }
         let gc_off = self
             .layout
             .gc
@@ -5234,6 +5338,36 @@ impl<'a> LowerA64<'a> {
                 offset,
             } => {
                 let r = res.unwrap();
+                if self.alloc.cached_host_ro == Some(mem)
+                    && offset == 0
+                    && matches!(
+                        kind,
+                        LoadKind::I32Load8S
+                            | LoadKind::I64Load8S
+                            | LoadKind::I32Load8U
+                            | LoadKind::I64Load8U
+                    )
+                {
+                    let index = self.gp_read(addr, SGP1);
+                    self.asm.uxtw(SGP1, index);
+                    self.asm.cmp_r(true, SGP1, Reg::X23);
+                    let oob = self.trap_label(TRAP_OOB);
+                    self.asm.b_cond(Cond::Hs, oob);
+                    self.emit_speculation_barrier();
+                    let dst = self.gp_write_reg(r);
+                    match kind {
+                        LoadKind::I32Load8S | LoadKind::I64Load8S => self.asm.ldrsb_reg(
+                            matches!(kind, LoadKind::I64Load8S),
+                            dst,
+                            Reg::X22,
+                            SGP1,
+                            false,
+                        ),
+                        _ => self.asm.ldrb_reg(dst, Reg::X22, SGP1, false),
+                    }
+                    self.gp_commit(r, dst);
+                    return Ok(());
+                }
                 self.emit_extra_mem_ptr(mem, addr, offset, kind.bytes());
                 let ptr = SGP2;
                 let uimm = 0u32;
@@ -7951,29 +8085,12 @@ impl<'a> LowerA64<'a> {
                     self.asm.b_cond(Cond::Lo, lbl_done);
                 }
                 self.asm.bind(lbl_box);
-                emit_store_off(
-                    &mut self.asm,
-                    Ty::I64,
-                    Some(SGP2),
-                    None,
-                    CTX_REG,
-                    OFF_SCRATCH_TMP,
-                    SGP3,
-                );
                 self.emit_gc_alloc_fixed(16)?;
                 self.asm
                     .mov_imm64(SGP1, u64::from(GC_HDR_KIND_INTERNAL_EXTERN));
                 self.asm.str_uimm(true, SGP1, SGP2, 0);
-                emit_load_off(
-                    &mut self.asm,
-                    Ty::I64,
-                    Some(SGP1),
-                    None,
-                    CTX_REG,
-                    OFF_SCRATCH_TMP,
-                    SGP3,
-                );
-                self.asm.str_uimm(true, SGP1, SGP2, 8);
+                let forwarded = self.gp_read(v, SGP1);
+                self.asm.str_uimm(true, forwarded, SGP2, 8);
                 self.asm.b(lbl_done);
 
                 self.asm.bind(lbl_untag_i31);
@@ -9318,6 +9435,75 @@ fn elided_gc_null_checks(
     Ok(elided)
 }
 
+fn constant_array_bytes(len: A64Loc, elem_bytes: u32) -> Option<u32> {
+    let A64Loc::Remat(A64RematConst::I32(n)) = len else {
+        return None;
+    };
+    let bytes = (n as u32).checked_mul(elem_bytes)?.checked_add(15)? & !7;
+    (bytes <= 65536).then_some(bytes)
+}
+
+fn outline_fixed_alloc_blocks(
+    ir: &IrFunc,
+    alloc: &A64AllocResult,
+    layout: &CtxLayout,
+    module: &X64Module,
+) -> Vec<bool> {
+    if !layout.is_store || !ir.uses_gc {
+        return Vec::new();
+    }
+    if module.is_squid_cold(ir.func_index - module.imports.len()) {
+        return vec![true; ir.blocks.len()];
+    }
+
+    const MIN_SITES: usize = 8;
+    if !alloc.optimize_for_size && alloc.safepoints.len() < MIN_SITES {
+        return Vec::new();
+    }
+    let edges: Vec<_> = ir
+        .blocks
+        .iter()
+        .map(|b| {
+            let mut edges = Vec::new();
+            b.term
+                .for_each_succ(&ir.br_tables, |s| edges.push(s.0 as usize));
+            edges
+        })
+        .collect();
+    let Some((cyclic, _)) = crate::x64::opt::try_call_graph_sccs_from_edges(&edges) else {
+        return Vec::new();
+    };
+    let fixed = |inst: &Inst| match inst.op {
+        Op::StructNew { .. }
+        | Op::StructNewDefault(_)
+        | Op::ArrayNewFixed { .. }
+        | Op::AnyConvertExtern(_) => true,
+        Op::ArrayNew { ty, len, .. }
+        | Op::ArrayNewDefault { ty, len }
+        | Op::ArrayNewData { ty, len, .. }
+        | Op::ArrayNewElem { ty, len, .. } => {
+            matches!(module.gc_type(ty).composite, GcCompositeInfo::Array { elem, .. }
+                if constant_array_bytes(alloc.locs[len.0 as usize],elem.byte_size()).is_some())
+        }
+        _ => false,
+    };
+    if !alloc.optimize_for_size
+        && alloc
+            .block_order
+            .iter()
+            .copied()
+            .filter(|&b| !cyclic[b as usize])
+            .flat_map(|b| &ir.blocks[b as usize].insts)
+            .filter(|i| fixed(i))
+            .take(MIN_SITES)
+            .count()
+            < MIN_SITES
+    {
+        return Vec::new();
+    }
+    cyclic.into_iter().map(|c| !c).collect()
+}
+
 /// Lowers a single verified `IrFunc` + `A64AllocResult` into AArch64 machine code.
 pub fn lower_ir_to_aarch64(
     ir: &IrFunc,
@@ -9387,6 +9573,7 @@ pub(super) fn lower_ir_to_aarch64_with_startup(
         })
         .collect();
     let mut l = LowerA64 {
+        outline_blocks: outline_fixed_alloc_blocks(ir, alloc, layout, module),
         ir,
         alloc,
         layout,
@@ -9399,6 +9586,7 @@ pub(super) fn lower_ir_to_aarch64_with_startup(
         trap_prop: None,
         epilogue_ok: None,
         epilogue_trap: None,
+        restore_ctx_stub: None,
         edge_tramps: Vec::new(),
         edge_tramp_cache: HashMap::new(),
         cur_bb: 0,
@@ -9470,25 +9658,16 @@ pub(super) fn lower_ir_to_aarch64_with_startup(
     }
     {
         let mut gp_off = l.alloc.saved_gp_base;
-        let gps = &l.alloc.used_callee_gp;
-        let mut gi = 0usize;
-        while gi < gps.len() {
-            if gi + 1 < gps.len() && (gp_off & 7) == 0 && (-512..=504).contains(&gp_off) {
-                l.asm.stp_x(gps[gi], gps[gi + 1], Reg::SP, gp_off);
+        let mut regs = l.alloc.used_callee_gp.iter().rev().copied();
+        while let Some(low) = regs.next() {
+            if gp_off <= 504
+                && let Some(high) = regs.next()
+            {
+                l.asm.stp_x(low, high, Reg::SP, gp_off);
                 gp_off += 16;
-                gi += 2;
             } else {
-                emit_store_off(
-                    &mut l.asm,
-                    Ty::I64,
-                    Some(gps[gi]),
-                    None,
-                    Reg::SP,
-                    gp_off,
-                    SGP3,
-                );
+                emit_store_off(&mut l.asm, Ty::I64, Some(low), None, Reg::SP, gp_off, SGP3);
                 gp_off += 8;
-                gi += 1;
             }
         }
         let fps = &l.alloc.used_callee_fp;
@@ -9511,6 +9690,32 @@ pub(super) fn lower_ir_to_aarch64_with_startup(
                 fi += 1;
             }
         }
+    }
+    if let Some(mem) = alloc.cached_host_ro {
+        let off = layout.mem_desc_off(mem);
+        emit_load_off(
+            &mut l.asm,
+            Ty::I64,
+            Some(Reg::X22),
+            None,
+            CTX_REG,
+            off,
+            SGP3,
+        );
+        emit_load_off(
+            &mut l.asm,
+            Ty::I64,
+            Some(Reg::X23),
+            None,
+            CTX_REG,
+            off + 8,
+            SGP3,
+        );
+    }
+    if layout.store_context_restore == crate::x64::StoreContextRestore::Shared
+        && alloc.store_saved_ctx_off.is_some()
+    {
+        l.save_ctx_slot();
     }
     if let Some(saved_off) = l.alloc.saved_ret_ptr_off {
         if l.layout.is_store {
@@ -9621,6 +9826,7 @@ pub(super) fn lower_ir_to_aarch64_with_startup(
             let ep = l.epilogue_ok_lbl();
             l.asm.bind(ep);
             l.emit_epilogue_body();
+            l.finish_restore_ctx_stub();
             l.asm.start_cold();
         }
         if trap_block_codes[bid as usize].is_some() {
@@ -9777,6 +9983,7 @@ pub(super) fn lower_ir_to_aarch64_with_startup(
         l.asm.bind(ep_trap);
         l.emit_epilogue_body();
     }
+    l.finish_restore_ctx_stub();
     // The prologue trap runs before the frame exists; explicit Trap(CALL_STACK)
     // instructions still need the regular framed trap epilogue.
     if let Some(lbl) = l.stack_check_trap {

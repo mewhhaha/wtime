@@ -243,13 +243,13 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   `in_call != 0`, or limit failure), `blot_aot_get_global` (returns `1` on
   `NULL` handle or while `in_call != 0`), `blot_aot_set_global` (returns `1` on
   `NULL` handle or while `in_call != 0`).
-- **Host views.** C and x64 support non-shared 32-bit extra memories with 64 KiB
+- **Host views.** C, AArch64 and x64 support non-shared 32-bit extra memories with 64 KiB
   pages, minimum zero and an explicit maximum. A memory export named
   `squid:host_ro` or prefixed `squid:host_ro_` declares a read-only view;
   `squid:host_rw` or `squid:host_rw_` declares an exclusive writable view.
   Each index has one role. Host memories reject active data, `memory.init`
   and `memory.grow`. Writes to RO are rejected during compilation.
-  AArch64 and Rust reject RW modules and expose failing RW binding stubs.
+  Rust rejects RW modules and exposes failing RW binding stubs.
   Store rejects RW modules.
   ```c
   int32_t blot_aot_bind_ro_memory(BlotHandle *, uint32_t mem_index, const uint8_t *ptr, size_t byte_len);
@@ -259,7 +259,7 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   ```
   Bind and unbind require an idle handle and a matching role. Binding checks
   the declared maximum, permits a null pointer only for an empty slice, and
-  rejects native address wrap. On C and x64, host spans must be outside the
+  rejects native address wrap. On C, AArch64 and x64, host spans must be outside the
   guest memory reservations. RO slices may overlap each other. Each nonempty
   RW slice must be disjoint from all other bindings. Adjacent spans are valid.
   Success returns zero. Failure returns one and preserves the previous binding.
@@ -271,7 +271,7 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
 - **Parallel pure worker dispatch**: `blot_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
   invokes a static `table 0` defined function matching `(i32×4) -> i32` or `(i64×4) -> i64`
   on any host worker thread while the parent thread is synchronously inside a `host_fn`
-  callback (`ac->ctx->in_call != 0`). On C and x64 any bound RW slot, including
+  callback (`ac->ctx->in_call != 0`). On C, AArch64 and x64 any bound RW slot, including
   an empty binding, blocks this entry point and the `squid:par.dispatch` import
   with host failure 2 and `TRAP_HOST` (19). Each allowed call copies `ac->ctx` onto the worker thread's
   own stack, clamps `stack_floor` to the worker stack, disables `host_fn` (`TRAP_HOST`) and
@@ -347,3 +347,17 @@ Descriptor flag `STORE_FLAG_SKIP_START` means the native initializer honors the
 The host sets it when rebuilding the instance graph for an existing snapshot:
 the module's start function already ran and may have called the host. Restoring a
 module with a start function requires a native image advertising this flag.
+
+### AArch64 Store GC register roots
+
+GC-enabled AArch64 Store images set descriptor version bit 29. In a wide V2
+safepoint entry, bits 0–21 of `num_slots` hold the stack slot count, bits
+22–26 hold the live traced register mask, and bits 27–31 hold the pushed
+register mask. Bits 0 through 4 in each mask correspond to X19 through X23.
+At entry to the collector or host callback the starting return-address slot
+holds LR, with FP eight bytes below. Register `i` is saved at
+`start_ret_rsp - 16 - 8*i`. In a Wasm frame, `frame_caller_ret_off` points
+from SP to the saved caller LR. The prologue saves the pushed subset in
+ascending mask-bit order at `caller_ret_rsp - 16 - 8*pos`, where `pos`
+counts set bits preceding the register. Both the callback stubs and Wasm
+epilogues reload those slots so forwarded pointers reach the guest.

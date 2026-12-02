@@ -423,8 +423,10 @@ pub fn emit_a64_helpers(
         emit_a64_spec_barrier(&mut a, spectre);
         a.add_r(true, Reg::X0, MEM_BASE_REG, Reg::X0);
         a.add_r(true, Reg::X1, MEM_BASE_REG, Reg::X1);
-        a.cmp_r(true, Reg::X0, Reg::X1);
-        a.b_cond(Cond::Hi, bwd);
+        // A backward copy is required only when dst starts inside the source.
+        a.sub_r(true, Reg::X3, Reg::X0, Reg::X1);
+        a.cmp_r(true, Reg::X3, Reg::X2);
+        a.b_cond(Cond::Lo, bwd);
         // Forward
         a.movz(true, Reg::X3, 0, 0);
         a.bind(fwd_loop);
@@ -784,8 +786,11 @@ pub fn emit_a64_helpers(
             a.ldr_uimm(true, Reg::X12, Reg::X10, 0); // src_base
             a.add_r(true, Reg::X0, Reg::X11, Reg::X0);
             a.add_r(true, Reg::X1, Reg::X12, Reg::X1);
-            a.cmp_r(true, Reg::X0, Reg::X1);
-            a.b_cond(Cond::Hi, bwd);
+            // The unsigned distance also handles disjoint bindings in either
+            // address order. Both ranges have already been checked for wrap.
+            a.sub_r(true, Reg::X3, Reg::X0, Reg::X1);
+            a.cmp_r(true, Reg::X3, Reg::X2);
+            a.b_cond(Cond::Lo, bwd);
             a.movz(true, Reg::X3, 0, 0);
             a.bind(fwd_loop);
             emit_a64_spec_barrier(&mut a, spectre);
@@ -1342,12 +1347,29 @@ pub fn emit_a64_helper_host_call(module: &X64Module, layout: &CtxLayout) -> Resu
 }
 
 /// Emits internal AArch64 Wasm ABI trampoline for Blot cdylib import `k`.
-pub fn emit_a64_blot_import_trampoline(module: &X64Module, k: usize) -> Result<A64Asm, String> {
+pub fn emit_a64_blot_import_trampoline(
+    module: &X64Module,
+    layout: &CtxLayout,
+    k: usize,
+) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let ty = module
         .func_type(k)
         .ok_or("aarch64: import type index out of range")?;
 
+    if module.imports[k].0 == "squid:par"
+        && module.imports[k].1 == "dispatch"
+        && module.extra_memories.iter().any(|m| m.host_rw)
+    {
+        let fail = a.new_label();
+        let ok = a.new_label();
+        branch_if_rw_bound(&mut a, module, layout, CTX_REG, fail);
+        a.b(ok);
+        a.bind(fail);
+        a.mov_imm32(SGP1, u32::from(TRAP_HOST));
+        a.ret();
+        a.bind(ok);
+    }
     match ty.params.as_slice() {
         [] => {
             a.movz(true, Reg::X1, 0, 0);
@@ -2036,6 +2058,125 @@ fn emit_a64_export_active_fixed(
     Ok(a)
 }
 
+// Host bindings use the native descriptor's unused max-pages word for the bound bit.
+const HOST_RW_BOUND: u32 = 16;
+
+fn branch_if_rw_bound(
+    a: &mut A64Asm,
+    module: &X64Module,
+    layout: &CtxLayout,
+    ctx: Reg,
+    fail: super::asm::Label,
+) {
+    for (i, mem) in module.extra_memories.iter().enumerate() {
+        if mem.host_rw {
+            a.add_i32_checked(true, Reg::X10, ctx, layout.extra_mem_offs[i], Reg::X11);
+            a.ldrb_uimm(Reg::X10, Reg::X10, HOST_RW_BOUND);
+            a.cbnz(false, Reg::X10, fail);
+        }
+    }
+}
+
+fn emit_host_binding(
+    module: &X64Module,
+    layout: &CtxLayout,
+    rw: bool,
+    bind: bool,
+) -> Result<A64Asm, String> {
+    let mut a = A64Asm::new();
+    let matches_role =
+        |m: &crate::x64::module::ExtraMemMeta| if rw { m.host_rw } else { m.host_ro };
+    if !module.extra_memories.iter().any(matches_role) {
+        a.mov_imm32(Reg::X0, 1);
+        a.ret();
+        a.finish()?;
+        return Ok(a);
+    }
+    let fail = a.new_label();
+    let selected = a.new_label();
+    let publish = a.new_label();
+    a.cbz(true, Reg::X0, fail);
+    a.ldrb_uimm(Reg::X9, Reg::X0, OFF_IN_CALL as u32);
+    a.cbnz(false, Reg::X9, fail);
+    for (i, mem) in module.extra_memories.iter().enumerate() {
+        if !matches_role(mem) {
+            continue;
+        }
+        let next = a.new_label();
+        a.mov_imm32(Reg::X9, (i + 1) as u32);
+        a.cmp_r(false, Reg::X1, Reg::X9);
+        a.b_cond(Cond::Ne, next);
+        a.add_i32_checked(true, Reg::X9, Reg::X0, layout.extra_mem_offs[i], Reg::X10);
+        if bind {
+            a.mov_imm64(Reg::X10, mem.host_binding_limit());
+        }
+        a.b(selected);
+        a.bind(next);
+    }
+    a.bind(fail);
+    a.mov_imm32(Reg::X0, 1);
+    a.ret();
+    a.bind(selected);
+    if bind {
+        a.cmp_r(true, Reg::X3, Reg::X10);
+        a.b_cond(Cond::Hi, fail);
+        a.cbz(true, Reg::X3, publish);
+        a.cbz(true, Reg::X2, fail);
+        a.adds_r(true, Reg::X10, Reg::X2, Reg::X3);
+        a.b_cond(Cond::Hs, fail);
+        let mut check = |base, len, skip_self| {
+            let next = a.new_label();
+            a.add_i32_checked(true, Reg::X11, Reg::X0, base, Reg::X12);
+            if skip_self {
+                a.cmp_r(true, Reg::X11, Reg::X9);
+                a.b_cond(Cond::Eq, next);
+            }
+            emit_load_off(
+                &mut a,
+                Ty::I64,
+                Some(Reg::X12),
+                None,
+                Reg::X0,
+                len,
+                Reg::X13,
+            );
+            a.cbz(true, Reg::X12, next);
+            a.ldr_uimm(true, Reg::X11, Reg::X11, 0);
+            a.cmp_r(true, Reg::X10, Reg::X11);
+            a.b_cond(Cond::Ls, next);
+            a.add_r(true, Reg::X12, Reg::X11, Reg::X12);
+            a.cmp_r(true, Reg::X2, Reg::X12);
+            a.b_cond(Cond::Lo, fail);
+            a.bind(next);
+        };
+        check(OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, false);
+        for (i, mem) in module.extra_memories.iter().enumerate() {
+            if !rw && mem.host_ro {
+                continue;
+            }
+            let off = layout.extra_mem_offs[i];
+            check(
+                off,
+                off + if mem.host_rw || mem.host_ro { 8 } else { 24 },
+                rw && mem.host_rw,
+            );
+        }
+    } else {
+        a.movz(true, Reg::X2, 0, 0);
+        a.movz(true, Reg::X3, 0, 0);
+    }
+    a.bind(publish);
+    a.stp_x(Reg::X2, Reg::X3, Reg::X9, 0);
+    if rw {
+        a.mov_imm32(Reg::X10, u32::from(bind));
+        a.strb_uimm(Reg::X10, Reg::X9, HOST_RW_BOUND);
+    }
+    a.movz(false, Reg::X0, 0, 0);
+    a.ret();
+    a.finish()?;
+    Ok(a)
+}
+
 /// Emits Blot ABI 8 exported C functions on AArch64 (`EXPORT_NAMES` parity with x64/C/Rust).
 pub fn emit_a64_exports(
     module: &X64Module,
@@ -2389,8 +2530,8 @@ pub fn emit_a64_exports(
 
         // Additional linear memories `1..N` (`multi-memory`).
         for (mi, em) in module.extra_memories.iter().enumerate() {
-            if em.host_ro {
-                // Host-bound read-only view memory (`squid:host_ro*`): never mmap'd or unmapped by guest.
+            if em.host_ro || em.host_rw {
+                // Host-bound view memory: never mmap'd or unmapped by guest.
                 continue;
             }
             let desc_off = layout.extra_mem_offs[mi];
@@ -3458,104 +3599,13 @@ pub fn emit_a64_exports(
         out.push(("blot_aot_active_get_global", a));
     }
 
-    // 19. blot_aot_bind_ro_memory(h, mem_index: u32, ptr: *const u8, byte_len: usize) -> i32
-    {
-        let mut a = A64Asm::new();
-        if !layout.extra_mem_host_ro.iter().any(|&v| v) {
-            a.mov_imm32(Reg::X0, 1);
-            a.ret();
-        } else {
-            let fail = a.new_label();
-            let ptr_ok = a.new_label();
-            a.cbz(true, Reg::X0, fail);
-            a.ldrb_uimm(Reg::X9, Reg::X0, OFF_IN_CALL as u32);
-            a.cbnz(false, Reg::X9, fail);
-            a.cbz(true, Reg::X3, ptr_ok);
-            a.cbz(true, Reg::X2, fail);
-            a.bind(ptr_ok);
-            for (mi, &is_ro) in layout.extra_mem_host_ro.iter().enumerate() {
-                if !is_ro {
-                    continue;
-                }
-                let next = a.new_label();
-                a.mov_imm32(Reg::X9, (mi + 1) as u32);
-                a.cmp_r(false, Reg::X1, Reg::X9);
-                a.b_cond(Cond::Ne, next);
-                let max_bytes = module.extra_memories[mi].host_binding_limit();
-                a.mov_imm64(Reg::X9, max_bytes);
-                a.cmp_r(true, Reg::X3, Reg::X9);
-                a.b_cond(Cond::Hi, fail);
-                let desc_off = layout.extra_mem_offs[mi];
-                emit_store_off(&mut a, Ty::I64, Some(Reg::X2), None, Reg::X0, desc_off, SGP3);
-                emit_store_off(
-                    &mut a,
-                    Ty::I64,
-                    Some(Reg::X3),
-                    None,
-                    Reg::X0,
-                    desc_off + 8,
-                    SGP3,
-                );
-                a.movz(false, Reg::X0, 0, 0);
-                a.ret();
-                a.bind(next);
-            }
-            a.bind(fail);
-            a.mov_imm32(Reg::X0, 1);
-            a.ret();
-        }
-        a.finish()?;
-        out.push(("blot_aot_bind_ro_memory", a));
-    }
-
-    // 20. blot_aot_unbind_ro_memory(h, mem_index: u32) -> i32
-    {
-        let mut a = A64Asm::new();
-        if !layout.extra_mem_host_ro.iter().any(|&v| v) {
-            a.mov_imm32(Reg::X0, 1);
-            a.ret();
-        } else {
-            let fail = a.new_label();
-            a.cbz(true, Reg::X0, fail);
-            a.ldrb_uimm(Reg::X9, Reg::X0, OFF_IN_CALL as u32);
-            a.cbnz(false, Reg::X9, fail);
-            for (mi, &is_ro) in layout.extra_mem_host_ro.iter().enumerate() {
-                if !is_ro {
-                    continue;
-                }
-                let next = a.new_label();
-                a.mov_imm32(Reg::X9, (mi + 1) as u32);
-                a.cmp_r(false, Reg::X1, Reg::X9);
-                a.b_cond(Cond::Ne, next);
-                let desc_off = layout.extra_mem_offs[mi];
-                emit_store_off(
-                    &mut a,
-                    Ty::I64,
-                    Some(Reg::XZR),
-                    None,
-                    Reg::X0,
-                    desc_off,
-                    SGP3,
-                );
-                emit_store_off(
-                    &mut a,
-                    Ty::I64,
-                    Some(Reg::XZR),
-                    None,
-                    Reg::X0,
-                    desc_off + 8,
-                    SGP3,
-                );
-                a.movz(false, Reg::X0, 0, 0);
-                a.ret();
-                a.bind(next);
-            }
-            a.bind(fail);
-            a.mov_imm32(Reg::X0, 1);
-            a.ret();
-        }
-        a.finish()?;
-        out.push(("blot_aot_unbind_ro_memory", a));
+    for (name, rw, bind) in [
+        ("blot_aot_bind_ro_memory", false, true),
+        ("blot_aot_unbind_ro_memory", false, false),
+        ("blot_aot_bind_rw_memory", true, true),
+        ("blot_aot_unbind_rw_memory", true, false),
+    ] {
+        out.push((name, emit_host_binding(module, layout, rw, bind)?));
     }
 
     // 21. blot_aot_call_pure_worker(ac, table_slot: u32, args4: *const u64, res_out: *mut u64, trap_out: *mut u8) -> i32
@@ -3571,6 +3621,8 @@ pub fn emit_a64_exports(
         a.cbz(true, Reg::X9, fail_host);
         a.ldrb_uimm(Reg::X10, Reg::X9, OFF_IN_CALL as u32);
         a.cbz(false, Reg::X10, fail_host);
+
+        branch_if_rw_bound(&mut a, module, layout, Reg::X9, fail_host);
 
         if workers.is_empty() || ctx_sz > 65_536 {
             if ctx_sz > 65_536 {
@@ -3622,8 +3674,7 @@ pub fn emit_a64_exports(
             a.stp_x(Reg::X23, Reg::X24, Reg::SP, 48);
             a.stp_x(Reg::X25, Reg::X26, Reg::SP, 64);
             a.stp_x(Reg::X27, Reg::X28, Reg::SP, 80);
-            a.mov_imm64(Reg::X10, locals_sz as u64);
-            a.sub_r(true, Reg::SP, Reg::SP, Reg::X10);
+            a.add_i32_checked(true, Reg::SP, Reg::SP, -(locals_sz as i32), Reg::X10);
 
             if layout.use_guard_pages {
                 a.stp_q(VReg::V8, VReg::V9, Reg::SP, 32);
@@ -3668,9 +3719,25 @@ pub fn emit_a64_exports(
 
             if layout.use_guard_pages {
                 a.adr(Reg::X10, lbl_guard_oob);
-                emit_store_off(&mut a, Ty::I64, Some(Reg::X10), None, CTX_REG, OFF_GUARD_RESUME_PC, SGP3);
+                emit_store_off(
+                    &mut a,
+                    Ty::I64,
+                    Some(Reg::X10),
+                    None,
+                    CTX_REG,
+                    OFF_GUARD_RESUME_PC,
+                    SGP3,
+                );
                 a.mov_r(true, Reg::X10, Reg::SP);
-                emit_store_off(&mut a, Ty::I64, Some(Reg::X10), None, CTX_REG, OFF_GUARD_RESUME_SP, SGP3);
+                emit_store_off(
+                    &mut a,
+                    Ty::I64,
+                    Some(Reg::X10),
+                    None,
+                    CTX_REG,
+                    OFF_GUARD_RESUME_SP,
+                    SGP3,
+                );
             }
             emit_a64_pinned_load(&mut a, module, layout);
 
@@ -3704,13 +3771,29 @@ pub fn emit_a64_exports(
             a.mov_imm32(Reg::X10, u32::from(TRAP_TABLE_OOB));
             a.csel(false, SGP1, Reg::X10, SGP1, Cond::Hs);
             if layout.use_guard_pages {
-                emit_store_off(&mut a, Ty::I64, Some(Reg::XZR), None, CTX_REG, OFF_GUARD_RESUME_PC, SGP3);
+                emit_store_off(
+                    &mut a,
+                    Ty::I64,
+                    Some(Reg::XZR),
+                    None,
+                    CTX_REG,
+                    OFF_GUARD_RESUME_PC,
+                    SGP3,
+                );
             }
             a.b(lbl_trapped);
 
             a.bind(lbl_after);
             if layout.use_guard_pages {
-                emit_store_off(&mut a, Ty::I64, Some(Reg::XZR), None, CTX_REG, OFF_GUARD_RESUME_PC, SGP3);
+                emit_store_off(
+                    &mut a,
+                    Ty::I64,
+                    Some(Reg::XZR),
+                    None,
+                    CTX_REG,
+                    OFF_GUARD_RESUME_PC,
+                    SGP3,
+                );
             }
             a.cbnz(false, SGP1, lbl_trapped);
             a.ldr_uimm(true, Reg::X9, Reg::SP, 8);
@@ -3722,7 +3805,15 @@ pub fn emit_a64_exports(
 
             if layout.use_guard_pages {
                 a.bind(lbl_guard_oob);
-                emit_store_off(&mut a, Ty::I64, Some(Reg::XZR), None, CTX_REG, OFF_GUARD_RESUME_PC, SGP3);
+                emit_store_off(
+                    &mut a,
+                    Ty::I64,
+                    Some(Reg::XZR),
+                    None,
+                    CTX_REG,
+                    OFF_GUARD_RESUME_PC,
+                    SGP3,
+                );
             }
 
             a.bind(lbl_trapped);
@@ -3747,8 +3838,7 @@ pub fn emit_a64_exports(
                 a.ldp_q(VReg::V12, VReg::V13, Reg::SP, 96);
                 a.ldp_q(VReg::V14, VReg::V15, Reg::SP, 128);
             }
-            a.mov_imm64(Reg::X10, locals_sz as u64);
-            a.add_r(true, Reg::SP, Reg::SP, Reg::X10);
+            a.add_i32_checked(true, Reg::SP, Reg::SP, locals_sz as i32, Reg::X10);
             a.ldp_x(Reg::X19, Reg::X20, Reg::SP, 16);
             a.ldp_x(Reg::X21, Reg::X22, Reg::SP, 32);
             a.ldp_x(Reg::X23, Reg::X24, Reg::SP, 48);
@@ -3767,14 +3857,6 @@ pub fn emit_a64_exports(
         }
         a.finish()?;
         out.push(("blot_aot_call_pure_worker", a));
-    }
-
-    for name in ["blot_aot_bind_rw_memory", "blot_aot_unbind_rw_memory"] {
-        let mut a = A64Asm::new();
-        a.mov_imm32(Reg::X0, 1);
-        a.ret();
-        a.finish()?;
-        out.push((name, a));
     }
 
     // Reorder strictly to match `EXPORT_NAMES` order expected by `A64ElfSoLayout::plan`.

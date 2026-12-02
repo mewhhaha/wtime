@@ -31,6 +31,7 @@ impl Reg {
     pub const X15: Self = Self(15);
     pub const X16: Self = Self(16);
     pub const X17: Self = Self(17);
+    /// Reserved platform register on Darwin.
     pub const X18: Self = Self(18);
     pub const X19: Self = Self(19);
     pub const X20: Self = Self(20);
@@ -237,14 +238,16 @@ impl A64Asm {
         frame_caller_ret_off: u32,
         gc_slots: Vec<i32>,
         ext_slots: Vec<i32>,
+        live_callee_mask: u8,
+        pushed_callee_mask: u8,
     ) {
         self.safepoints.push(crate::x64::asm::SafepointRecord {
             code_off: self.code.len() as u32,
             frame_caller_ret_off,
             gc_slots,
             ext_slots,
-            live_callee_mask: 0,
-            pushed_callee_mask: 0,
+            live_callee_mask,
+            pushed_callee_mask,
         });
     }
 

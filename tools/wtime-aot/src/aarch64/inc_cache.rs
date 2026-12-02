@@ -33,7 +33,7 @@ use crate::x64::{CtxLayout, NUM_HELPERS, RodataConsts};
 use super::asm::{A64Asm, A64Reloc, A64RelocKind, A64RelocTarget};
 
 const MAGIC: &[u8; 8] = b"WTA64INC";
-const FORMAT_VERSION: u32 = 22;
+const FORMAT_VERSION: u32 = 23;
 const MAX_CACHE_FILE_BYTES: usize = 128 << 20;
 
 static NEXT_A64_INC_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -74,9 +74,7 @@ pub struct A64IncCacheData {
 
 /// Computes the exact module-wide AArch64 ABI & layout fingerprint binding every cached function.
 pub fn compute_a64_abi_hash(
-    gen_fingerprint: &[u8; 32],
-    opt: bool,
-    spectre_mitigations: bool,
+    opts: &super::A64CompileOptions,
     n_defs: usize,
     module: &X64Module,
     layout: &CtxLayout,
@@ -84,15 +82,19 @@ pub fn compute_a64_abi_hash(
     let mut salt_h = Sha256::new();
     salt_h.update(MAGIC);
     salt_h.update(&FORMAT_VERSION.to_le_bytes());
-    salt_h.update(gen_fingerprint);
+    salt_h.update(&opts.gen_fingerprint);
+    salt_h.update(&[
+        u8::from(opts.optimize_for_size),
+        u8::from(opts.store_context_restore == crate::x64::StoreContextRestore::Shared),
+    ]);
     salt_h.update(&[u8::from(layout.use_guard_pages)]);
     let salt = salt_h.finish();
     compute_abi_hash(
         &salt,
         TargetIsa::default(),
-        opt,
+        opts.optimize,
         true,
-        spectre_mitigations,
+        opts.spectre_mitigations,
         n_defs,
         module,
         layout,

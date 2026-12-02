@@ -73,11 +73,18 @@ use crate::x64::{
     NativeStartupFunctionRange, NativeStartupLayout, NativeStartupPlan, X64CompileError,
 };
 
+const HELPER_STORE_BUMP: u32 = NUM_HELPERS as u32;
+const HELPER_STORE_COLLECT_COMMON: u32 = HELPER_STORE_BUMP + 1;
+
 /// Compilation options for `--backend aarch64`.
 #[derive(Clone, Debug)]
 pub struct A64CompileOptions {
     pub target: X64Target,
     pub optimize: bool,
+    /// Limit inlining and share non-loop fixed allocation sequences.
+    pub optimize_for_size: bool,
+    /// Store cross-instance call context restoration strategy.
+    pub store_context_restore: crate::x64::StoreContextRestore,
     /// Worker thread count (`0` = automatic up to available CPU cores).
     pub jobs: usize,
     pub deadline: Option<Instant>,
@@ -105,6 +112,8 @@ impl Default for A64CompileOptions {
         Self {
             target: X64Target::BlotCdylib,
             optimize: true,
+            optimize_for_size: false,
+            store_context_restore: crate::x64::StoreContextRestore::Inline,
             jobs: 0,
             deadline: None,
             guard_pages: false,
@@ -117,6 +126,35 @@ impl Default for A64CompileOptions {
             gc_max_heap_bytes: 0,
         }
     }
+}
+
+// The shared inliner accepts a per-callee exclusion mask. Keep the actual SCC
+// membership for interprocedural analysis and cache topology.
+fn inline_exclusions<'a>(
+    cyclic: &'a [bool],
+    eligible: &[bool],
+    size: bool,
+) -> std::borrow::Cow<'a, [bool]> {
+    if size {
+        cyclic
+            .iter()
+            .zip(eligible)
+            .map(|(&cycle, &ok)| cycle || !ok)
+            .collect()
+    } else {
+        cyclic.into()
+    }
+}
+
+fn host_ro_mask(layout: &CtxLayout, optimize: bool) -> u64 {
+    if !optimize || layout.is_store {
+        return 0;
+    }
+    layout
+        .extra_mem_host_ro
+        .iter()
+        .enumerate()
+        .fold(0, |mask, (i, &ro)| mask | (u64::from(ro) << i))
 }
 
 fn resolve_a64_jobs(jobs: usize) -> usize {
@@ -441,12 +479,12 @@ fn try_compile_a64_incremental(
             .map_err(X64CompileError::AdmissionRejected)?;
             opt::prune_early_block_params(&mut ir, Some(budget))
                 .map_err(X64CompileError::Failed)?;
-            let Some((_ic, inl, callees)) =
+            let Some((ic, inl, callees)) =
                 opt::try_collect_pre_inline_summary(&ir, n_imports, n_defs)
             else {
                 return Ok(None);
             };
-            new_inlinable[bi] = inl;
+            new_inlinable[bi] = inl && (!opts.optimize_for_size || ic <= 4);
             new_pre_callees[bi] = Some(callees);
             lowered_irs[bi] = Some(ir);
         }
@@ -555,15 +593,18 @@ fn try_compile_a64_incremental(
         .filter(|&i| !inline_dirty[i])
         .map(|i| prev_cache.funcs[i].inline_added_insts as usize)
         .sum();
-    let Some(inl_track) = opt::inline_small_helpers_subset_parallel(
+    let Some(inl_track) = opt::inline_small_helpers_subset_parallel_with_pre(
         &mut lowered_irs,
-        &in_cycle,
+        &inline_exclusions(&in_cycle, &new_inlinable, opts.optimize_for_size),
         &topo,
         &new_counts,
         module,
         reused_added,
         InlineMode::WarmSpeculative,
         n_workers,
+        None,
+        None,
+        Some(&new_inlinable),
         Some(budget),
     )
     .map_err(X64CompileError::Failed)?
@@ -647,6 +688,8 @@ fn try_compile_a64_incremental(
                 .map_err(X64CompileError::Failed)?;
                 verify_ir(&ir, module).map_err(X64CompileError::Failed)?;
                 let alloc_cfg = A64AllocConfig {
+                    host_ro_mask: host_ro_mask(layout, opts.optimize),
+                    optimize_for_size: opts.optimize_for_size,
                     is_store: layout.is_store,
                     n_imports,
                 };
@@ -667,6 +710,8 @@ fn try_compile_a64_incremental(
             let run_w = || {
                 let mut scratch = Stage2Scratch::default();
                 let alloc_cfg = A64AllocConfig {
+                    host_ro_mask: host_ro_mask(layout, opts.optimize),
+                    optimize_for_size: opts.optimize_for_size,
                     is_store: layout.is_store,
                     n_imports,
                 };
@@ -911,11 +956,6 @@ fn compile_wasm_to_aarch64_detailed(
         inc_enabled,
     )
     .map_err(X64CompileError::AdmissionRejected)?;
-    if module.extra_memories.iter().any(|m| m.host_rw) {
-        return Err(X64CompileError::AdmissionRejected(
-            "aarch64: squid:host_rw is unsupported".into(),
-        ));
-    }
     if module.uses_gc && opts.target != X64Target::StoreCdylib {
         return Err(X64CompileError::AdmissionRejected(
             "aarch64: Wasm GC is only supported for StoreCdylib target".into(),
@@ -1109,6 +1149,9 @@ fn compile_wasm_to_aarch64_detailed(
         .map_err(X64CompileError::AdmissionRejected)?
         .with_spectre_mitigations(opts.spectre_mitigations)
         .with_guard_pages(opts.guard_pages, module.memory.is_some());
+    if layout.is_store {
+        layout.store_context_restore = opts.store_context_restore;
+    }
     for (ci_sig, ci_lay) in module.ci_sigs.iter().zip(&mut layout.ci_tables) {
         if ci_sig.is_dynamic {
             ci_lay.dyn_table_desc_off = layout.dyn_tables[&ci_sig.table].0;
@@ -1365,14 +1408,7 @@ fn compile_wasm_to_aarch64_detailed(
     let n_total = n_imports + n_defs;
     let n_workers = resolve_a64_jobs(opts.jobs).min(n_defs.max(1));
     let global_words = module.globals.len().div_ceil(64);
-    let abi_hash = compute_a64_abi_hash(
-        &opts.gen_fingerprint,
-        opts.optimize,
-        opts.spectre_mitigations,
-        n_defs,
-        &module,
-        &layout,
-    );
+    let abi_hash = compute_a64_abi_hash(opts, n_defs, &module, &layout);
 
     let mut inc_reused_funcs = 0usize;
     let mut fn_asms_opt: Option<Vec<A64Asm>> = None;
@@ -1593,7 +1629,7 @@ fn compile_wasm_to_aarch64_detailed(
         let (effects, own_effs_save) = if opts.optimize && n_defs > 0 {
             if layout.pgo_gen.is_some() {
                 // Keep exact un-inlined call-entry counts during `--pgo-gen`.
-            } else if opts.pgo_use.is_some() {
+            } else if opts.pgo_use.is_some() && !opts.optimize_for_size {
                 opt::inline_small_helpers_with_pgo(
                     &mut irs,
                     &module,
@@ -1612,7 +1648,7 @@ fn compile_wasm_to_aarch64_detailed(
                         opt::try_collect_pre_inline_summary(ir, n_imports, n_defs)
                     {
                         pre_inst_counts.push(ic);
-                        pre_was_inlinable.push(inl);
+                        pre_was_inlinable.push(inl && (!opts.optimize_for_size || ic <= 4));
                         pre_callees.push(cs);
                     } else {
                         ok_pre = false;
@@ -1637,7 +1673,7 @@ fn compile_wasm_to_aarch64_detailed(
                     };
                     let res = opt::inline_small_helpers_subset_parallel_with_pre(
                         &mut opt_irs,
-                        &in_cycle,
+                        &inline_exclusions(&in_cycle, &pre_was_inlinable, opts.optimize_for_size),
                         &topo,
                         &counts,
                         &module,
@@ -1663,8 +1699,10 @@ fn compile_wasm_to_aarch64_detailed(
                     }
                     irs = opt_irs.into_iter().map(|o| o.unwrap()).collect();
                 } else {
-                    inline_small_helpers(&mut irs, &module, Some(&budget))
-                        .map_err(X64CompileError::Failed)?;
+                    if !opts.optimize_for_size {
+                        inline_small_helpers(&mut irs, &module, Some(&budget))
+                            .map_err(X64CompileError::Failed)?;
+                    }
                     hit_inline_cap = true;
                 }
             }
@@ -1690,6 +1728,8 @@ fn compile_wasm_to_aarch64_detailed(
         }
 
         let alloc_cfg = A64AllocConfig {
+            host_ro_mask: host_ro_mask(&layout, opts.optimize),
+            optimize_for_size: opts.optimize_for_size,
             is_store: layout.is_store,
             n_imports,
         };
@@ -1925,7 +1965,21 @@ fn compile_wasm_to_aarch64_detailed(
     };
 
     let mut helper_asms = if opts.target == X64Target::StoreCdylib {
-        store_rt::emit_a64_store_helpers(&module, &layout, &tables)
+        let uses = |id| {
+            fn_asms
+                .iter()
+                .chain(
+                    startup_code
+                        .iter()
+                        .filter_map(|s| s.cold.as_ref().map(|c| &c.asm)),
+                )
+                .any(|a| {
+                    a.relocs
+                        .iter()
+                        .any(|r| r.target == A64RelocTarget::Helper(id))
+                })
+        };
+        store_rt::emit_a64_store_helpers(&module, &layout, &tables, uses(HELPER_STORE_BUMP))
             .map_err(X64CompileError::Failed)?
     } else {
         emit_a64_helpers(&module, &layout, &tables).map_err(X64CompileError::Failed)?
@@ -2018,7 +2072,7 @@ fn compile_wasm_to_aarch64_detailed(
             import_asms.reserve(n_imports);
             for k in 0..n_imports {
                 import_asms.push(
-                    emit_a64_blot_import_trampoline(&module, k)
+                    emit_a64_blot_import_trampoline(&module, &layout, k)
                         .map_err(X64CompileError::AdmissionRejected)?,
                 );
             }
@@ -2205,7 +2259,7 @@ fn compile_wasm_to_aarch64_detailed(
         None
     };
 
-    let mut helper_offs: Vec<Option<usize>> = vec![None; NUM_HELPERS];
+    let mut helper_offs: Vec<Option<usize>> = vec![None; HELPER_STORE_COLLECT_COMMON as usize + 1];
     for (hid, a) in &helper_asms {
         pad_text(&mut text);
         let off = text.len();
