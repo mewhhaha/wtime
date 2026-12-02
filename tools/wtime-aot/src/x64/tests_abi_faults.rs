@@ -3149,6 +3149,7 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
     //   export "read_simd_lane15"(off: i32) -> i32: i8x16.extract_lane_u 15 (v128.load mem=1)
     //   export "copy_to_m0"(len: i32) -> i32: memory.copy dst=0 src=1 (0, 0, len); returns byte 0
     //   export "call_cb"(x: i32) -> i32: call import 0
+    //   export "scan_span"(limit: i32) -> i32: early-hit SIMD scan of two shifted reads
     let push_sec = |out: &mut Vec<u8>, id: u8, body: &[u8]| {
         out.extend_from_slice(&section(id, body));
     };
@@ -3161,13 +3162,13 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
         2,
         &[1, 3, b'e', b'n', b'v', 2, b'c', b'b', 0x00, 0],
     );
-    // Function section (3): 4 defined functions of type 0
-    push_sec(&mut wasm, 3, &[4, 0, 0, 0, 0]);
+    // Function section (3): 5 defined functions of type 0
+    push_sec(&mut wasm, 3, &[5, 0, 0, 0, 0, 0]);
     // Memory section (5): mem 0 = (min=1, max=2), mem 1 = (min=0, max=1)
     push_sec(&mut wasm, 5, &[2, 0x01, 1, 2, 0x01, 0, 1]);
-    // Export section (7): memory(0), squid:host_ro(1), and 4 funcs (1..=4)
+    // Export section (7): memory(0), squid:host_ro(1), and 5 funcs (1..=5)
     {
-        let mut s = vec![6];
+        let mut s = vec![7];
         let push_exp = |buf: &mut Vec<u8>, name: &str, kind: u8, idx: u32| {
             buf.push(name.len() as u8);
             buf.extend_from_slice(name.as_bytes());
@@ -3180,6 +3181,7 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
         push_exp(&mut s, "read_simd_lane15", 0, 2);
         push_exp(&mut s, "copy_to_m0", 0, 3);
         push_exp(&mut s, "call_cb", 0, 4);
+        push_exp(&mut s, "scan_span", 0, 5);
         push_sec(&mut wasm, 7, &s);
     }
     // Code section (10):
@@ -3194,8 +3196,22 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
         ];
         // f4: call_cb(x) -> call 0
         let b4 = vec![0, 0x20, 0, 0x10, 0, 0x0b];
-        let mut s = vec![4];
-        for b in [b1, b2, b3, b4] {
+        // f5: scan_span(limit), with locals 1=cursor, 2=sum, 3=first lane.
+        let b5 = vec![
+            1, 3, 0x7f, // three i32 locals
+            0x02, 0x40, 0x03, 0x40, // block $done, loop $scan
+            0x20, 1, 0x41, 16, 0x6a, 0x20, 0, 0x4b, // cursor + 16 >u limit
+            0x04, 0x40, 0x0c, 2, 0x0b, // if then br $done
+            0x20, 1, 0xfd, 0, 0x40, 1, 0, 0xfd, 0x16, 0, // load mem1 and extract lane 0
+            0x22, 3, 0x41, 10, 0x46, // lane 0 == 10
+            0x04, 0x40, 0x20, 3, 0x0f, 0x0b, // return the first match
+            0x20, 2, 0x20, 1, 0xfd, 0, 0x40, 1, 3, 0xfd, 0x16, 15, // sum + mem1[cursor+18]
+            0x6a, 0x21, 2, // save the sum
+            0x20, 1, 0x41, 16, 0x6a, 0x21, 1, // cursor += 16
+            0x0c, 0, 0x0b, 0x0b, 0x20, 2, 0x0b, // continue or return the sum
+        ];
+        let mut s = vec![5];
+        for b in [b1, b2, b3, b4, b5] {
             s.push(b.len() as u8);
             s.extend_from_slice(&b);
         }
@@ -3385,6 +3401,20 @@ static int run_one(const char *so_path, const char *label) {
     if (f_unbind(h, 1) != 0) return 22;
     tr = 0;
     if (f_call(h, (const uint8_t *)"read_u8", 7, 0, &res, &tr) != 1 || tr != 2) return 23;
+
+    // The full span fits exactly. The second vector in each iteration has
+    // a three-byte memory offset.
+    uint8_t span[35] = {0};
+    span[18] = 11;
+    span[34] = 17;
+    if (f_bind(h, 1, span, sizeof span) != 0) return 31;
+    if (f_call(h, (const uint8_t *)"scan_span", 9, 32, &res, &tr) != 0 || res != 28) return 32;
+    // The checked path may still succeed early on a short binding.
+    if (f_bind(h, 1, buf, sizeof buf) != 0) return 33;
+    if (f_call(h, (const uint8_t *)"scan_span", 9, 32, &res, &tr) != 0 || res != 10) return 34;
+    // Otherwise the first out-of-bounds vector traps.
+    if (f_bind(h, 1, span, sizeof span - 1) != 0) return 35;
+    if (f_call(h, (const uint8_t *)"scan_span", 9, 32, &res, &tr) != 1 || tr != 2) return 36;
 
     f_drop(h);
     dlclose(dl);

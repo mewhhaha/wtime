@@ -29,6 +29,7 @@ use crate::codegen::{
 };
 use crate::sha256::Sha256;
 
+mod host_range;
 mod simd;
 
 type Res<T> = Result<T, String>;
@@ -1839,6 +1840,18 @@ fn emit_c_function(
             .count()
             == 2;
     while pc < code.len() {
+        if code[pc].opcode == 0x03 {
+            host_range::try_emit(
+                module,
+                multi,
+                &locals,
+                &ml_expr,
+                &mut e,
+                code,
+                pc,
+                &loop_written_globals,
+            )?;
+        }
         if coalesce_simd_loads
             && e.frames.last().is_some_and(|f| !f.unreachable)
             && let Some(end) = simd::match_load_run(code, pc, &locals)
@@ -3058,6 +3071,18 @@ fn try_outline_c_function(
         let mut cstore_id = 0usize;
         let mut coalesced = 0usize;
         while spc < slice.len() {
+            if slice[spc].opcode == 0x03 {
+                host_range::try_emit(
+                    module,
+                    multi,
+                    locals,
+                    &ml_expr,
+                    &mut ce,
+                    slice,
+                    spc,
+                    &loop_written_globals,
+                )?;
+            }
             if ce.frames.last().is_some_and(|f| !f.unreachable)
                 && !module.memory64
                 && let Some((next_spc, ops)) = try_emit_coalesced_mem_run(
