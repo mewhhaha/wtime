@@ -151,18 +151,21 @@ impl PoolingAllocatorMetrics {
     }
 }
 
-/// Pooling allocator configuration (concurrency limit + resident reset policy).
+/// Limits concurrent Stores that have started instantiation. Each such Store holds
+/// one `total_gc_heaps` slot until drop. Memories, heaps and stacks are allocated
+/// per Store. Resident and warm-slot hints have no effect without cross-Store reuse.
+/// Cross-Store memory, table, instance and stack counts are unsupported.
 #[derive(Clone, Debug)]
 pub struct PoolingAllocationConfig {
-    pub(crate) total_memories: u32,
+    unsupported_pool_count: Option<&'static str>,
+    memory_protection_keys: Enabled,
+    pub(crate) max_gc_heap_size: usize,
     pub(crate) total_gc_heaps: u32,
-    pub(crate) total_core_instances: u32,
-    pub(crate) max_memory_size: usize,
+    pub(crate) max_memory_size: Option<usize>,
     pub(crate) max_core_instance_size: usize,
     pub(crate) memory_keep_resident: usize,
     pub(crate) gc_heap_keep_resident: usize,
-    pub(crate) total_tables: u32,
-    pub(crate) table_elements: usize,
+    pub(crate) table_elements: Option<usize>,
     pub(crate) max_memories_per_module: u32,
     pub(crate) max_tables_per_module: u32,
 }
@@ -176,26 +179,85 @@ impl Default for PoolingAllocationConfig {
 impl PoolingAllocationConfig {
     pub fn new() -> Self {
         Self {
-            total_memories: 1000,
+            unsupported_pool_count: None,
+            memory_protection_keys: Enabled::No,
+            max_gc_heap_size: crate::gc::SEMI_SPACE_RESERVE_BYTES,
             total_gc_heaps: 1000,
-            total_core_instances: 1000,
-            max_memory_size: 1 << 30,
+            max_memory_size: None,
             max_core_instance_size: 64 << 20,
             memory_keep_resident: 0,
             gc_heap_keep_resident: 0,
-            total_tables: 1000,
-            table_elements: 100_000,
+            table_elements: None,
             max_memories_per_module: 4,
             max_tables_per_module: 4,
         }
+    }
+
+    pub(crate) fn check_memory_max(&self, max_pages: Option<u64>) -> Result<()> {
+        let Some(limit) = self.max_memory_size else {
+            return Ok(());
+        };
+        let pages = limit as u64 / crate::memory::WASM_PAGE_BYTES;
+        if max_pages.is_none_or(|max| max > pages) {
+            return Err(Error::msg(
+                "pool requires a declared memory maximum within max_memory_size",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_module_limits(
+        &self,
+        meta: &wtime_aot::x64::store_rt::StoreModuleMeta,
+    ) -> Result<()> {
+        if meta.ctx_total_bytes > self.max_core_instance_size as u64 {
+            return Err(Error::msg("pool max_core_instance_size exceeded"));
+        }
+        if meta.imported_mems.len() + meta.defined_mems.len()
+            > self.max_memories_per_module as usize
+        {
+            return Err(Error::msg("pool max_memories_per_module exceeded"));
+        }
+        for max in meta
+            .imported_mems
+            .iter()
+            .map(|m| m.4)
+            .chain(meta.defined_mems.iter().map(|m| m.3))
+        {
+            self.check_memory_max(max)?;
+        }
+        if meta.imported_tables.len() + meta.defined_tables.len()
+            > self.max_tables_per_module as usize
+        {
+            return Err(Error::msg("pool max_tables_per_module exceeded"));
+        }
+        if let Some(cap) = self.table_elements {
+            // The Store accepts table handles without checking their declared
+            // maximum. A module declaration alone cannot bound an imported table.
+            if !meta.imported_tables.is_empty() {
+                return Err(Error::msg(
+                    "pool table_elements cannot bound an imported table",
+                ));
+            }
+            if meta
+                .defined_tables
+                .iter()
+                .any(|t| t.6.limits.max.is_none_or(|max| max > cap as u64))
+            {
+                return Err(Error::msg(
+                    "pool requires a declared table maximum within table_elements",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_pagemap_scan_available() -> bool {
         false
     }
 
-    pub fn total_memories(&mut self, count: u32) -> &mut Self {
-        self.total_memories = count;
+    pub fn total_memories(&mut self, _count: u32) -> &mut Self {
+        self.unsupported_pool_count = Some("total_memories");
         self
     }
 
@@ -204,13 +266,15 @@ impl PoolingAllocationConfig {
         self
     }
 
-    pub fn total_core_instances(&mut self, count: u32) -> &mut Self {
-        self.total_core_instances = count;
+    pub fn total_core_instances(&mut self, _count: u32) -> &mut Self {
+        self.unsupported_pool_count = Some("total_core_instances");
         self
     }
 
+    /// Largest declared memory maximum admitted for module imports, definitions
+    /// and directly created shared memories. An explicit cap requires a bounded memory type.
     pub fn max_memory_size(&mut self, bytes: usize) -> &mut Self {
-        self.max_memory_size = bytes;
+        self.max_memory_size = Some(bytes);
         self
     }
 
@@ -228,13 +292,15 @@ impl PoolingAllocationConfig {
         self
     }
 
-    pub fn total_tables(&mut self, count: u32) -> &mut Self {
-        self.total_tables = count;
+    pub fn total_tables(&mut self, _count: u32) -> &mut Self {
+        self.unsupported_pool_count = Some("total_tables");
         self
     }
 
+    /// Bounds each defined table by its declared maximum. An Engine with this
+    /// cap rejects table imports, whose backing size it cannot enforce.
     pub fn table_elements(&mut self, count: usize) -> &mut Self {
-        self.table_elements = count;
+        self.table_elements = Some(count);
         self
     }
 
@@ -253,6 +319,7 @@ impl PoolingAllocationConfig {
     }
 
     pub fn total_stacks(&mut self, _count: u32) -> &mut Self {
+        self.unsupported_pool_count = Some("total_stacks");
         self
     }
 
@@ -260,8 +327,11 @@ impl PoolingAllocationConfig {
         self
     }
 
+    /// Caps the GC heap reservation and initial size in the Engine's Config.
+    /// The heap requires at least 64 KiB. An explicit Store limiter subsequently
+    /// applies its own heap policy.
     pub fn max_gc_heap_size(&mut self, bytes: usize) -> &mut Self {
-        self.max_memory_size = bytes;
+        self.max_gc_heap_size = bytes;
         self
     }
 
@@ -274,7 +344,10 @@ impl PoolingAllocationConfig {
         self
     }
 
-    pub fn memory_protection_keys(&mut self, _enabled: Enabled) -> &mut Self {
+    /// `Enabled::Yes` requires MPK isolation and causes Engine creation to
+    /// fail on this host. The default and `Enabled::No` allow ordinary mappings.
+    pub fn memory_protection_keys(&mut self, enabled: Enabled) -> &mut Self {
+        self.memory_protection_keys = enabled;
         self
     }
 
@@ -633,6 +706,9 @@ impl Config {
         self
     }
 
+    /// Charges one unit per guest entry or instance initialization. Use
+    /// [`crate::InterruptHandle`] to preempt running native code, or `wtime-runtime`
+    /// for deterministic source-level instruction fuel.
     pub fn consume_fuel(&mut self, enable: bool) -> &mut Self {
         self.consume_fuel = enable;
         self
@@ -725,15 +801,41 @@ impl Default for Engine {
 
 impl Engine {
     pub fn new(config: &Config) -> Result<Self> {
+        let mut config = config.clone();
+        config.wasm_function_references &= config.wasm_reference_types;
+        config.wasm_gc &= config.gc_support && config.wasm_function_references;
+        config.wasm_relaxed_simd &= config.wasm_simd;
+        config.shared_memory &= config.wasm_threads;
         let max_pooled_stores = match &config.allocation_strategy {
             InstanceAllocationStrategy::OnDemand => None,
-            InstanceAllocationStrategy::Pooling(p) => Some(p.total_gc_heaps.max(1) as usize),
+            InstanceAllocationStrategy::Pooling(p) => {
+                if p.memory_protection_keys == Enabled::Yes {
+                    return Err(Error::msg("memory protection keys (MPK) are unsupported"));
+                }
+                if let Some(setting) = p.unsupported_pool_count {
+                    return Err(Error::msg(format!(
+                        "cross-Store pool count {setting} is unsupported; use total_gc_heaps to limit concurrent Stores"
+                    )));
+                }
+                if p.max_gc_heap_size < 64 * 1024 {
+                    return Err(Error::msg("pool GC heap cap is below the 64 KiB minimum"));
+                }
+                config.gc_heap_reservation = config
+                    .gc_heap_reservation
+                    .min((p.max_gc_heap_size & !4095) as u64);
+                config.gc_heap_initial_size =
+                    config.gc_heap_initial_size.min(config.gc_heap_reservation);
+                if let Some(limit) = p.max_memory_size {
+                    config.memory_reservation = config.memory_reservation.min(limit as u64);
+                }
+                Some(p.total_gc_heaps as usize)
+            }
         };
         let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
             inner: Arc::new(EngineInner {
                 id,
-                config: config.clone(),
+                config,
                 types: RwLock::new(CanonicalTypeRegistry::new()),
                 types_snapshot: RwLock::new(Arc::from([])),
                 types_version: AtomicU64::new(0),
@@ -803,6 +905,24 @@ impl Engine {
         self.inner.config.async_stack_size
     }
 
+    pub(crate) fn validation_features(&self) -> wtime_types::FeatureSet {
+        let c = self.config();
+        wtime_types::FeatureSet {
+            reference_types: c.wasm_reference_types,
+            function_references: c.wasm_function_references,
+            gc: c.wasm_gc,
+            exception_handling: c.wasm_exceptions,
+            threads: c.wasm_threads && c.shared_memory,
+            multi_memory: c.wasm_multi_memory,
+            tail_call: c.wasm_tail_call,
+            branch_hinting: c.wasm_branch_hinting,
+            simd: c.wasm_simd,
+            relaxed_simd: c.wasm_relaxed_simd,
+            memory64: c.wasm_memory64,
+            ..wtime_aot::x64::module::x64_validate_features()
+        }
+    }
+
     pub fn get_wasm_features(&self) -> WasmFeatures {
         let c = &self.inner.config;
         WasmFeatures {
@@ -864,6 +984,10 @@ impl Engine {
         c.wasm_simd.hash(&mut h);
         c.wasm_relaxed_simd.hash(&mut h);
         c.wasm_memory64.hash(&mut h);
+        // Older producers accepted the full backend profile even with features disabled.
+        if self.validation_features() != wtime_aot::x64::module::x64_validate_features() {
+            b"validated-feature-policy-v1".hash(&mut h);
+        }
         c.consume_fuel.hash(&mut h);
         match &c.module_version {
             ModuleVersionStrategy::WasmtimeVersion => {
@@ -926,7 +1050,8 @@ impl Engine {
         }
     }
 
-    pub(crate) fn register_code_range(&self, range: RegisteredCodeRange) {
+    pub(crate) fn register_code_range(&self, range: RegisteredCodeRange) -> Result<usize> {
+        let slot = crate::signal::register_global_code_range(range.code_start, range.code_end)?;
         let mut ranges = self
             .inner
             .code_ranges
@@ -943,10 +1068,10 @@ impl Engine {
         self.inner
             .code_ranges_version
             .fetch_add(1, Ordering::Release);
-        crate::signal::register_global_code_range(range.code_start, range.code_end);
+        Ok(slot)
     }
 
-    pub(crate) fn unregister_code_range(&self, code_start: usize, code_end: usize) {
+    pub(crate) fn unregister_code_range(&self, slot: usize, code_start: usize, code_end: usize) {
         let mut ranges = self
             .inner
             .code_ranges
@@ -967,7 +1092,7 @@ impl Engine {
         self.inner
             .code_ranges_version
             .fetch_add(1, Ordering::Release);
-        crate::signal::unregister_global_code_range(code_start, code_end);
+        crate::signal::unregister_global_code_range(slot);
     }
 }
 

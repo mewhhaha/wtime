@@ -969,7 +969,21 @@ impl std::fmt::Debug for SharedMemory {
 }
 
 impl SharedMemory {
-    pub fn new(_engine: &Engine, ty: MemoryType) -> Result<Self> {
+    pub fn new(engine: &Engine, ty: MemoryType) -> Result<Self> {
+        let config = engine.config();
+        if !config.wasm_threads || !config.shared_memory {
+            return Err(Error::msg(
+                "shared memory requires Engine threads and shared memory support",
+            ));
+        }
+        if ty.is_64() && !config.wasm_memory64 {
+            return Err(Error::msg(
+                "64-bit shared memory requires Engine memory64 support",
+            ));
+        }
+        if let crate::InstanceAllocationStrategy::Pooling(pool) = &config.allocation_strategy {
+            pool.check_memory_max(ty.maximum())?;
+        }
         Ok(Self {
             inner: SharedMemoryInner::new(ty, None)?,
         })

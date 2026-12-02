@@ -12,7 +12,7 @@
 //!   cleanly (the deadline thread re-applies `interrupt()` shortly after).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, Once};
 
 use crate::abi::{StoreState, TRAP_INTERRUPT_CODE};
@@ -79,6 +79,7 @@ const MAX_GLOBAL_CODE_RANGES: usize = 4096;
 const MAX_INTERRUPT_RANGES: usize = 4096;
 
 struct AddrRange {
+    seq: AtomicU64,
     start: AtomicUsize,
     end: AtomicUsize,
 }
@@ -86,59 +87,71 @@ struct AddrRange {
 impl AddrRange {
     const fn empty() -> Self {
         Self {
+            seq: AtomicU64::new(0),
             start: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
         }
     }
+
+    // Only the writer holding FREE_CODE_SLOTS may publish this slot.
+    fn publish(&self, start: usize, end: usize) {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        fence(Ordering::Release);
+        self.start.store(start, Ordering::Relaxed);
+        self.end.store(end, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn contains(&self, pc: usize) -> bool {
+        // A signal can interrupt the writer itself, so retries must be bounded.
+        for _ in 0..64 {
+            let seq = self.seq.load(Ordering::Acquire);
+            if seq & 1 == 0 {
+                let start = self.start.load(Ordering::Relaxed);
+                let end = self.end.load(Ordering::Relaxed);
+                fence(Ordering::Acquire);
+                if self.seq.load(Ordering::Acquire) == seq {
+                    return start != 0 && start <= pc && pc < end;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        false
+    }
 }
 
-struct GlobalCodeTable {
-    count: AtomicUsize,
-    entries: [AddrRange; MAX_GLOBAL_CODE_RANGES],
-}
+static CODE_TABLE: [AddrRange; MAX_GLOBAL_CODE_RANGES] =
+    [const { AddrRange::empty() }; MAX_GLOBAL_CODE_RANGES];
+static CODE_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+static FREE_CODE_SLOTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-static CODE_TABLE: GlobalCodeTable = GlobalCodeTable {
-    count: AtomicUsize::new(0),
-    entries: [const { AddrRange::empty() }; MAX_GLOBAL_CODE_RANGES],
-};
-static CODE_TABLE_MU: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
-
-pub(crate) fn register_global_code_range(start: usize, end: usize) {
+pub(crate) fn register_global_code_range(start: usize, end: usize) -> crate::Result<usize> {
     ensure_signal_handlers_installed();
-    let mut list = CODE_TABLE_MU.lock().unwrap_or_else(|e| e.into_inner());
-    list.push((start, end));
-    let n = list.len().min(MAX_GLOBAL_CODE_RANGES);
-    for (i, &(s, e)) in list.iter().take(n).enumerate() {
-        CODE_TABLE.entries[i].start.store(s, Ordering::Relaxed);
-        CODE_TABLE.entries[i].end.store(e, Ordering::Relaxed);
+    let mut free = FREE_CODE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let high_water = CODE_HIGH_WATER.load(Ordering::Relaxed);
+    let slot = free.pop().unwrap_or(high_water);
+    let range = CODE_TABLE
+        .get(slot)
+        .ok_or_else(|| crate::Error::msg("StoreCdylib signal code range registry is full"))?;
+    range.publish(start, end);
+    if slot == high_water {
+        CODE_HIGH_WATER.store(slot + 1, Ordering::Release);
     }
-    CODE_TABLE.count.store(n, Ordering::Release);
+    Ok(slot)
 }
 
-pub(crate) fn unregister_global_code_range(start: usize, end: usize) {
-    let mut list = CODE_TABLE_MU.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(pos) = list.iter().position(|&(s, e)| s == start && e == end) {
-        list.swap_remove(pos);
-    }
-    let n = list.len().min(MAX_GLOBAL_CODE_RANGES);
-    for (i, &(s, e)) in list.iter().take(n).enumerate() {
-        CODE_TABLE.entries[i].start.store(s, Ordering::Relaxed);
-        CODE_TABLE.entries[i].end.store(e, Ordering::Relaxed);
-    }
-    CODE_TABLE.count.store(n, Ordering::Release);
+pub(crate) fn unregister_global_code_range(slot: usize) {
+    let mut free = FREE_CODE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    CODE_TABLE[slot].publish(0, 0);
+    free.push(slot);
 }
 
 #[inline]
-fn is_in_wasm_code(rip: usize) -> bool {
-    let n = CODE_TABLE.count.load(Ordering::Acquire);
-    for i in 0..n {
-        let s = CODE_TABLE.entries[i].start.load(Ordering::Relaxed);
-        let e = CODE_TABLE.entries[i].end.load(Ordering::Relaxed);
-        if rip >= s && rip < e {
-            return true;
-        }
-    }
-    false
+fn is_in_wasm_code(pc: usize) -> bool {
+    CODE_TABLE[..CODE_HIGH_WATER.load(Ordering::Acquire)]
+        .iter()
+        .any(|r| r.contains(pc))
 }
 
 /// Signal-safe entry representing one currently `PROT_NONE`-protected Store memory region.
@@ -200,16 +213,14 @@ struct InterruptRegion {
     base: usize,
     /// Committed RW prefix bytes that `interrupt()` revokes and `cancel()` restores.
     rw_len: usize,
-    slot_idx: Option<usize>,
+    slot_idx: usize,
 }
 
 impl Drop for InterruptState {
     fn drop(&mut self) {
         let regions = self.mu.get_mut().unwrap_or_else(|e| e.into_inner());
         for r in regions.drain(..) {
-            if let Some(idx) = r.slot_idx {
-                free_interrupt_slot(idx);
-            }
+            free_interrupt_slot(r.slot_idx);
         }
     }
 }
@@ -242,14 +253,16 @@ impl InterruptHandle {
         let mut regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = regions.iter_mut().find(|r| r.base == base) {
             r.rw_len = rw_len;
-            if let Some(idx) = r.slot_idx {
-                INTERRUPT_SLOTS[idx]
-                    .len
-                    .store(rw_len.max(1), Ordering::Release);
-            }
+            INTERRUPT_SLOTS[r.slot_idx]
+                .len
+                .store(rw_len.max(1), Ordering::Release);
             return;
         }
-        let slot_idx = alloc_interrupt_slot(base, rw_len);
+        // Without a recovery slot this region must stay accessible. Native loop
+        // polling still preempts execution, and the next growth can retry.
+        let Some(slot_idx) = alloc_interrupt_slot(base, rw_len) else {
+            return;
+        };
         regions.push(InterruptRegion {
             base,
             rw_len,
@@ -262,9 +275,7 @@ impl InterruptHandle {
         let mut regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = regions.iter().position(|r| r.base == base) {
             let r = regions.swap_remove(pos);
-            if let Some(idx) = r.slot_idx {
-                free_interrupt_slot(idx);
-            }
+            free_interrupt_slot(r.slot_idx);
         }
     }
 
@@ -280,11 +291,10 @@ impl InterruptHandle {
             if r.base == 0 || r.rw_len == 0 {
                 continue;
             }
-            if let Some(idx) = r.slot_idx {
-                INTERRUPT_SLOTS[idx].start.store(r.base, Ordering::Relaxed);
-                INTERRUPT_SLOTS[idx].len.store(r.rw_len, Ordering::Relaxed);
-                INTERRUPT_SLOTS[idx].armed.store(true, Ordering::Release);
-            }
+            let slot = &INTERRUPT_SLOTS[r.slot_idx];
+            slot.start.store(r.base, Ordering::Relaxed);
+            slot.len.store(r.rw_len, Ordering::Relaxed);
+            slot.armed.store(true, Ordering::Release);
             // SAFETY: `[r.base, r.base + r.rw_len)` is a live committed RW region owned by the Store.
             unsafe {
                 let _ = libc::mprotect(r.base as *mut libc::c_void, r.rw_len, libc::PROT_NONE);
@@ -303,9 +313,9 @@ impl InterruptHandle {
             if r.base == 0 || r.rw_len == 0 {
                 continue;
             }
-            if let Some(idx) = r.slot_idx {
-                INTERRUPT_SLOTS[idx].armed.store(false, Ordering::Release);
-            }
+            INTERRUPT_SLOTS[r.slot_idx]
+                .armed
+                .store(false, Ordering::Release);
             // SAFETY: Restores RW permissions on the Store's own committed mapping.
             unsafe {
                 let _ = libc::mprotect(
@@ -332,9 +342,9 @@ impl InterruptHandle {
             if r.base == 0 || r.rw_len == 0 {
                 continue;
             }
-            if let Some(idx) = r.slot_idx {
-                INTERRUPT_SLOTS[idx].armed.store(false, Ordering::Release);
-            }
+            INTERRUPT_SLOTS[r.slot_idx]
+                .armed
+                .store(false, Ordering::Release);
             unsafe {
                 let _ = libc::mprotect(
                     r.base as *mut libc::c_void,
@@ -501,20 +511,74 @@ unsafe extern "C" fn trap_signal_handler(
         libc::SIGTRAP => unsafe { PREV_SIGTRAP },
         _ => unsafe { std::mem::zeroed() },
     };
-    if (prev.sa_flags & libc::SA_SIGINFO) != 0 && prev.sa_sigaction != 0 {
+    if prev.sa_sigaction == libc::SIG_IGN {
+        return;
+    }
+    if prev.sa_sigaction == libc::SIG_DFL {
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+        return;
+    }
+    if (prev.sa_flags & libc::SA_SIGINFO) != 0 {
         let f: unsafe extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
             unsafe { std::mem::transmute(prev.sa_sigaction) };
         unsafe { f(sig, info, ucontext) };
-        return;
-    }
-    if prev.sa_sigaction != libc::SIG_DFL && prev.sa_sigaction != libc::SIG_IGN {
+    } else {
         let f: unsafe extern "C" fn(libc::c_int) =
             unsafe { std::mem::transmute(prev.sa_sigaction) };
         unsafe { f(sig) };
-        return;
     }
-    unsafe {
-        libc::signal(sig, libc::SIG_DFL);
-        libc::raise(sig);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reusing_a_slot_never_classifies_the_gap_between_its_ranges_as_code() {
+        let slot = AddrRange::empty();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..100_000 {
+                    slot.publish(10, 20);
+                    slot.publish(0, 0);
+                    slot.publish(30, 40);
+                }
+            });
+            start.wait();
+            for _ in 0..100_000 {
+                assert!(!slot.contains(25));
+            }
+        });
+        assert!(slot.contains(30));
+        assert!(!slot.contains(40));
+    }
+
+    #[test]
+    fn interrupt_skips_regions_without_a_recovery_slot() {
+        let handle = InterruptHandle::new();
+        // Empty committed prefixes occupy recovery slots without revoking any
+        // access. The last region must stay out of the list used by mprotect.
+        for base in 1..=MAX_INTERRUPT_RANGES {
+            handle.set_region(base, 0);
+        }
+        let last = MAX_INTERRUPT_RANGES + 1;
+        handle.set_region(last, 1);
+        assert!(
+            handle
+                .state
+                .mu
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|r| r.base != last)
+        );
+        handle.interrupt();
+        assert!(handle.is_interrupted());
+        handle.cancel();
     }
 }

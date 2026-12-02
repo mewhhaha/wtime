@@ -3,7 +3,7 @@
 //! canonical types.
 
 use std::collections::HashMap;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -64,7 +64,7 @@ pub(crate) enum SoMapping {
         /// so `Module::serialize()` works without retaining a duplicate heap `Vec<u8>`.
         backing: Option<(Arc<File>, u64, usize)>,
     },
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     Dlopen {
         dl_handle: *mut libc::c_void,
         /// Optional temp file path if `memfd_create` was unavailable.
@@ -74,6 +74,7 @@ pub(crate) enum SoMapping {
 }
 
 pub(crate) struct LoadedSo {
+    code_slot: usize,
     mapping: SoMapping,
     pub(crate) desc: StoreModuleDesc,
     pub(crate) engine: Engine,
@@ -83,7 +84,7 @@ impl LoadedSo {
     fn backing(&self) -> Option<&(Arc<File>, u64, usize)> {
         match &self.mapping {
             SoMapping::Mmap { backing, .. } => backing.as_ref(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             SoMapping::Dlopen { backing, .. } => backing.as_ref(),
         }
     }
@@ -96,11 +97,11 @@ unsafe impl Sync for LoadedSo {}
 impl Drop for LoadedSo {
     fn drop(&mut self) {
         self.engine
-            .unregister_code_range(self.desc.code_start, self.desc.code_end);
+            .unregister_code_range(self.code_slot, self.desc.code_start, self.desc.code_end);
         match &mut self.mapping {
             // The region is released after the code range is unregistered.
             SoMapping::Mmap { .. } => {}
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
             SoMapping::Dlopen {
                 dl_handle,
                 temp_path,
@@ -239,14 +240,23 @@ impl Module {
     }
 
     /// Validates Wasm binary bytes against the Engine's feature set without compiling.
-    pub fn validate(_engine: &Engine, wasm_bytes: impl AsRef<[u8]>) -> Result<()> {
-        wtime_validate::validate(
+    pub fn validate(engine: &Engine, wasm_bytes: impl AsRef<[u8]>) -> Result<()> {
+        let module = wtime_validate::validate(
             wasm_bytes.as_ref(),
-            &wtime_aot::x64::module::x64_validate_features(),
+            &engine.validation_features(),
             &wtime_aot::x64::module::x64_validate_limits(),
         )
-        .map(|_| ())
-        .map_err(|e| Error::msg(format!("wasm validation failed: {e}")))
+        .map_err(|e| Error::msg(format!("wasm validation failed: {e}")))?;
+        if !engine.config().wasm_branch_hinting
+            && module
+                .decoded()
+                .customs
+                .iter()
+                .any(|s| s.name == "metadata.code.branch_hint")
+        {
+            return Err(Error::msg("branch hinting is disabled"));
+        }
+        Ok(())
     }
 
     /// Compiles Wasm binary bytes into a native `StoreCdylib` module and loads it.
@@ -299,7 +309,8 @@ impl Module {
             ));
         }
         let so_bytes = compile_wasm_so(engine, wasm_bytes, policy, defined_order, outline)?;
-        Self::from_so_bytes(engine, so_bytes)
+        // SAFETY: the trusted compiler just produced this image for this Engine.
+        unsafe { Self::from_so_bytes(engine, so_bytes) }
     }
 
     /// Compile and return exact linked file ranges for profiling. An absent
@@ -322,6 +333,7 @@ impl Module {
                 "cannot compile Wasm module: compiler is disabled on this Engine",
             ));
         }
+        Self::validate(engine, wasm)?;
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
         {
             let opts = x64_store_options(engine, policy);
@@ -333,7 +345,8 @@ impl Module {
                 startup,
             )
             .map_err(|e| Error::msg(format!("wtime-aot x64 layout failed: {e}")))?;
-            Ok((Self::from_so_bytes(engine, bytes)?, ranges))
+            // SAFETY: the trusted compiler just produced this image for this Engine.
+            Ok((unsafe { Self::from_so_bytes(engine, bytes)? }, ranges))
         }
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
         {
@@ -347,7 +360,8 @@ impl Module {
                     startup,
                 )
                 .map_err(|e| Error::msg(format!("wtime-aot aarch64 layout failed: {e}")))?;
-            Ok((Self::from_so_bytes(engine, bytes)?, ranges))
+            // SAFETY: the trusted compiler just produced this image for this Engine.
+            Ok((unsafe { Self::from_so_bytes(engine, bytes)? }, ranges))
         }
         #[cfg(not(all(
             any(target_os = "linux", target_os = "macos"),
@@ -362,7 +376,18 @@ impl Module {
     }
 
     /// Loads a raw `StoreCdylib` ELF64 `.so` image into `engine`.
-    pub fn from_so_bytes(engine: &Engine, so_bytes: Vec<u8>) -> Result<Self> {
+    ///
+    /// # Safety
+    /// The caller must guarantee these bytes are a trusted `wtime-aot` `StoreCdylib`
+    /// ELF image compiled for this Engine's ABI, target and enabled features.
+    ///
+    /// ```compile_fail,E0133
+    /// use wtime_aot_host::{Engine, Module};
+    /// fn load(engine: &Engine, bytes: Vec<u8>) {
+    ///     let _ = Module::from_so_bytes(engine, bytes);
+    /// }
+    /// ```
+    pub unsafe fn from_so_bytes(engine: &Engine, so_bytes: Vec<u8>) -> Result<Self> {
         let so = load_so_from_slice(engine, &so_bytes, None, None)?;
         Self::from_loaded_so(engine, so, Some(so_bytes.into()))
     }
@@ -378,6 +403,12 @@ impl Module {
                 "StoreCdylib ABI version mismatch: got {}, expected {STORE_ABI_VERSION}",
                 meta.abi_version
             )));
+        }
+
+        if let crate::InstanceAllocationStrategy::Pooling(pool) =
+            &engine.config().allocation_strategy
+        {
+            pool.check_module_limits(&meta)?;
         }
 
         // Older native Store artifacts could have treated this reserved export as
@@ -667,10 +698,9 @@ impl Module {
         // Zero-copy direct `mmap` path when the ELF payload starts on a host page boundary
         // (always true for `WTMS0002`, where `so_rel_off == 0`).
         #[cfg(target_os = "linux")]
-        if so_file_offset.is_multiple_of(page_size as u64)
-            && let Some(so) =
-                load_so_mmap_file(engine, Arc::clone(&file), so_file_offset, so_len, Some(len))?
-        {
+        if so_file_offset.is_multiple_of(page_size as u64) {
+            let so =
+                load_so_mmap_file(engine, Arc::clone(&file), so_file_offset, so_len, Some(len))?;
             return Self::from_loaded_so(engine, so, None);
         }
         // Fallback (e.g. legacy `WTMS0001` whose payload starts after a variable-length header):
@@ -1007,6 +1037,7 @@ pub(crate) fn compile_wasm_so(
     defined_order: &[u32],
     outline: &crate::NativeOutlinePlan,
 ) -> Result<Vec<u8>> {
+    Module::validate(engine, wasm_bytes)?;
     if !cfg!(all(
         any(target_arch = "x86_64", target_arch = "aarch64"),
         any(target_os = "linux", target_os = "macos")
@@ -1300,7 +1331,19 @@ fn host_elf_machine() -> Option<u16> {
     }
 }
 
-fn parse_store_elf_headers(header_and_phdrs: &[u8], so_len: usize) -> Option<ParsedElfSo> {
+fn parse_store_elf_headers(bytes: &[u8], so_len: usize) -> Result<ParsedElfSo> {
+    let parsed = decode_store_elf_layout(bytes, so_len)
+        .ok_or_else(|| Error::msg("invalid StoreCdylib ELF layout"))?;
+    if parsed.loads.iter().any(|seg| seg.flags & 3 == 3) {
+        return Err(Error::msg("writable executable StoreCdylib segment"));
+    }
+    if parsed.loads[0].flags & 4 == 0 {
+        return Err(Error::msg("StoreCdylib header segment must be readable"));
+    }
+    Ok(parsed)
+}
+
+fn decode_store_elf_layout(header_and_phdrs: &[u8], so_len: usize) -> Option<ParsedElfSo> {
     const PT_LOAD: u32 = 1;
     const PT_DYNAMIC: u32 = 2;
 
@@ -1363,7 +1406,7 @@ fn parse_store_elf_headers(header_and_phdrs: &[u8], so_len: usize) -> Option<Par
     }
     // Verify `PT_LOAD` segments are strictly ordered and page-disjoint, and segment 0 starts at 0.
     loads.sort_by_key(|s| s.vaddr);
-    if loads[0].vaddr != 0 {
+    if loads[0].vaddr != 0 || loads[0].filesz < ph_end {
         return None;
     }
     for pair in loads.windows(2) {
@@ -1564,16 +1607,11 @@ fn load_so_mmap_file(
     so_file_offset: u64,
     so_len: usize,
     reported_image_len: Option<usize>,
-) -> Result<Option<LoadedSo>> {
-    if so_len < 64 {
-        return Ok(None);
-    }
+) -> Result<LoadedSo> {
     let probe_len = so_len.min(64 + 16 * 56);
     let mut probe = vec![0u8; probe_len];
     file.read_exact_at(&mut probe, so_file_offset)?;
-    let Some(parsed) = parse_store_elf_headers(&probe, so_len) else {
-        return Ok(None);
-    };
+    let parsed = parse_store_elf_headers(&probe, so_len)?;
 
     let raw_base = unsafe {
         libc::mmap(
@@ -1616,9 +1654,8 @@ fn load_so_mmap_file(
         }
     }
 
-    let Some(get_desc) = (unsafe { resolve_mapped_get_desc(region.base(), &parsed) }) else {
-        return Ok(None);
-    };
+    let get_desc = unsafe { resolve_mapped_get_desc(region.base(), &parsed) }
+        .ok_or_else(|| Error::msg("invalid StoreCdylib dynamic symbol layout"))?;
     let mut desc = StoreModuleDesc::default();
     unsafe {
         get_desc(&mut desc);
@@ -1630,12 +1667,13 @@ fn load_so_mmap_file(
         )));
     }
 
-    engine.register_code_range(RegisteredCodeRange {
+    let code_slot = engine.register_code_range(RegisteredCodeRange {
         code_start: desc.code_start,
         code_end: desc.code_end,
         safepoint_header: desc.safepoint_header,
-    });
-    Ok(Some(LoadedSo {
+    })?;
+    Ok(LoadedSo {
+        code_slot,
         mapping: SoMapping::Mmap {
             region,
             image_len: reported_image_len.unwrap_or(parsed.map_len),
@@ -1643,7 +1681,7 @@ fn load_so_mmap_file(
         },
         desc,
         engine: engine.clone(),
-    }))
+    })
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1715,10 +1753,8 @@ fn load_so_mmap_slice(
     so_bytes: &[u8],
     backing: Option<(Arc<File>, u64, usize)>,
     reported_image_len: Option<usize>,
-) -> Result<Option<LoadedSo>> {
-    let Some(parsed) = parse_store_elf_headers(so_bytes, so_bytes.len()) else {
-        return Ok(None);
-    };
+) -> Result<LoadedSo> {
+    let parsed = parse_store_elf_headers(so_bytes, so_bytes.len())?;
     let image_len = reported_image_len.unwrap_or(parsed.map_len);
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     let region = {
@@ -1752,9 +1788,8 @@ fn load_so_mmap_slice(
         region
     };
 
-    let Some(get_desc) = (unsafe { resolve_mapped_get_desc(region.base(), &parsed) }) else {
-        return Ok(None);
-    };
+    let get_desc = unsafe { resolve_mapped_get_desc(region.base(), &parsed) }
+        .ok_or_else(|| Error::msg("invalid StoreCdylib dynamic symbol layout"))?;
     let mut desc = StoreModuleDesc::default();
     unsafe {
         get_desc(&mut desc);
@@ -1766,12 +1801,13 @@ fn load_so_mmap_slice(
         )));
     }
 
-    engine.register_code_range(RegisteredCodeRange {
+    let code_slot = engine.register_code_range(RegisteredCodeRange {
         code_start: desc.code_start,
         code_end: desc.code_end,
         safepoint_header: desc.safepoint_header,
-    });
-    Ok(Some(LoadedSo {
+    })?;
+    Ok(LoadedSo {
+        code_slot,
         mapping: SoMapping::Mmap {
             region,
             image_len,
@@ -1779,7 +1815,7 @@ fn load_so_mmap_slice(
         },
         desc,
         engine: engine.clone(),
-    }))
+    })
 }
 
 fn load_so_from_slice(
@@ -1790,19 +1826,13 @@ fn load_so_from_slice(
 ) -> Result<LoadedSo> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        let backing_clone = backing.clone();
-        if let Some(loaded) =
-            load_so_mmap_slice(engine, so_bytes, backing_clone, reported_image_len)?
-        {
-            return Ok(loaded);
-        }
+        load_so_mmap_slice(engine, so_bytes, backing, reported_image_len)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        Err(Error::msg("unsupported StoreCdylib ELF layout"))
+        parse_store_elf_headers(so_bytes, so_bytes.len())?;
+        load_so_dlopen(engine, so_bytes, backing)
     }
-    #[cfg(not(target_os = "macos"))]
-    load_so_dlopen(engine, so_bytes, backing)
 }
 
 fn engine_version_bytes(engine: &Engine) -> Vec<u8> {
@@ -1828,7 +1858,7 @@ fn engine_version_bytes(engine: &Engine) -> Vec<u8> {
 
 /// Fallback ELF64 `.so` loader using a globally unique tmpfs (`/dev/shm`, fallback `temp_dir`)
 /// path + `dlopen`, then immediately unlinking the path once mapped.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn load_so_dlopen(
     engine: &Engine,
     so_bytes: &[u8],
@@ -1895,13 +1925,18 @@ fn load_so_dlopen(
         )));
     }
 
-    engine.register_code_range(RegisteredCodeRange {
-        code_start: desc.code_start,
-        code_end: desc.code_end,
-        safepoint_header: desc.safepoint_header,
-    });
+    let code_slot = engine
+        .register_code_range(RegisteredCodeRange {
+            code_start: desc.code_start,
+            code_end: desc.code_end,
+            safepoint_header: desc.safepoint_header,
+        })
+        .inspect_err(|_| unsafe {
+            libc::dlclose(dl_handle);
+        })?;
 
     Ok(LoadedSo {
+        code_slot,
         mapping: SoMapping::Dlopen {
             dl_handle,
             temp_path,
