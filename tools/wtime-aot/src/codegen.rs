@@ -188,9 +188,9 @@ pub fn generate_target_with_deadline(
                 .into(),
         );
     }
-    if !module.host_ro_mems.is_empty() {
+    if !module.host_ro_mems.is_empty() || !module.host_rw_mems.is_empty() {
         return Err(
-            "Rust backend does not support multi-memory host_ro views; use --backend x64 or --backend c"
+            "Rust backend does not support multi-memory host views; use --backend x64 or --backend c"
                 .into(),
         );
     }
@@ -2035,6 +2035,7 @@ pub(crate) struct Module {
     pub(crate) fixed64: Option<u64>,
     /// Binding limits in bytes for read-only extra memories (`squid:host_ro*`).
     pub(crate) host_ro_mems: BTreeMap<u32, u64>,
+    pub(crate) host_rw_mems: BTreeMap<u32, u64>,
     /// Per-defined-function cold hint mask from the optional `"squid:cold"` v1 custom section.
     pub(crate) squid_cold_funcs: Vec<bool>,
     /// Static `table 0` length and `(slot, func_idx, is64)` entries eligible for
@@ -2080,43 +2081,58 @@ impl Module {
                 rust_type(*v)?;
             }
         }
+        use crate::x64::module::{is_host_ro_export_name, is_host_rw_export_name};
         let mut host_ro_mems = BTreeMap::new();
+        let mut host_rw_mems = BTreeMap::new();
+        if m.exports.iter().any(|e| {
+            e.kind == ExternalKind::Memory
+                && e.index == 0
+                && (is_host_ro_export_name(&e.name) || is_host_rw_export_name(&e.name))
+        }) {
+            return Err("host view must target extra memory >= 1".into());
+        }
         if m.memories.len() > 1 {
             if target != Target::BlotCdylib {
                 return Err("more than one memory is not supported".into());
             }
             for (mi, mt) in m.memories.iter().enumerate().skip(1) {
-                let is_ro = m.exports.iter().any(|e| {
-                    e.kind == ExternalKind::Memory
-                        && e.index as usize == mi
-                        && crate::x64::module::is_host_ro_export_name(&e.name)
-                });
-                if !is_ro {
-                    return Err("more than one memory is not supported".into());
-                }
-                if mt.index_type == wtime_types::IndexType::I64
+                let has_role = |role: fn(&str) -> bool| {
+                    m.exports.iter().any(|e| {
+                        e.kind == ExternalKind::Memory && e.index as usize == mi && role(&e.name)
+                    })
+                };
+                let roles = match (
+                    has_role(is_host_ro_export_name),
+                    has_role(is_host_rw_export_name),
+                ) {
+                    (true, false) => &mut host_ro_mems,
+                    (false, true) => &mut host_rw_mems,
+                    (true, true) => {
+                        return Err(format!("conflicting host memory roles on memory {mi}"));
+                    }
+                    _ => return Err("more than one memory is not supported".into()),
+                };
+                if mt.index_type != wtime_types::IndexType::I32
                     || mt.page_size_log2 != 16
                     || mt.shared
                     || mt.limits.min != 0
                 {
                     return Err(format!(
-                        "read-only host memory {mi} must be 32-bit, non-shared, 64 KiB page, min_pages == 0"
+                        "host memory {mi} requires non-shared memory32 with 64 KiB pages and min 0"
                     ));
                 }
-                let addressable_pages = mt.addressable_pages();
-                let max_pages = mt
+                let max = mt
                     .limits
                     .max
-                    .unwrap_or(addressable_pages)
-                    .min(addressable_pages);
-                host_ro_mems.insert(mi as u32, max_pages * 65_536);
+                    .ok_or_else(|| format!("host memory {mi} requires an explicit max"))?;
+                roles.insert(mi as u32, max * 65_536);
             }
             for seg in &m.data {
                 if let SegmentMode::Active { index, .. } = &seg.mode
-                    && host_ro_mems.contains_key(index)
+                    && (host_ro_mems.contains_key(index) || host_rw_mems.contains_key(index))
                 {
                     return Err(format!(
-                        "active data segment cannot initialize read-only host memory {index}"
+                        "active data segment cannot initialize host memory {index}"
                     ));
                 }
             }
@@ -2150,6 +2166,12 @@ impl Module {
                         },
                         _ => None,
                     };
+                    if let Some(mem) = written_mem
+                        && host_rw_mems.contains_key(&mem)
+                        && matches!(insn.opcode, 0x40 | 0xfc08)
+                    {
+                        return Err(format!("cannot grow or initialize host memory {mem}"));
+                    }
                     if let Some(mem) = written_mem
                         && host_ro_mems.contains_key(&mem)
                     {
@@ -2840,6 +2862,7 @@ impl Module {
             fixed32,
             fixed64,
             host_ro_mems,
+            host_rw_mems,
             squid_cold_funcs,
             pure_worker_table_len,
             pure_workers,
@@ -4237,6 +4260,14 @@ impl Module {
              }\n\n\
              #[unsafe(no_mangle)]\n\
              pub extern \"C\" fn blot_aot_unbind_ro_memory(_handle: *mut BlotHandle, _mem_index: u32) -> i32 {\n\
+                 1\n\
+             }\n\n\
+             #[unsafe(no_mangle)]\n\
+             pub extern \"C\" fn blot_aot_bind_rw_memory(_handle: *mut BlotHandle, _mem_index: u32, _ptr: *mut u8, _byte_len: usize) -> i32 {\n\
+                 1\n\
+             }\n\n\
+             #[unsafe(no_mangle)]\n\
+             pub extern \"C\" fn blot_aot_unbind_rw_memory(_handle: *mut BlotHandle, _mem_index: u32) -> i32 {\n\
                  1\n\
              }\n\n\
              #[unsafe(no_mangle)]\n\

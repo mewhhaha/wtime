@@ -1,9 +1,9 @@
 //! Shared runtime helpers, `wt_import{k}` trampolines, `wt_initialize`, and the
-//! complete 18-export Library Protocol v1 (Blot Guest ABI 8) C ABI wrappers.
+//! Library Protocol v1 (Blot Guest ABI 8) C ABI wrappers.
 
 use wtime_types::ValType;
 
-use super::asm::{Asm, Cond, Gp, Mem, RelocTarget, Xmm};
+use super::asm::{Asm, Cond, Gp, Label, Mem, RelocTarget, Xmm};
 use super::ir::TruncOp;
 use super::lower::TargetIsa;
 use super::module::{X64ConstVal, X64Module};
@@ -76,9 +76,9 @@ pub const TRAP_MESSAGES: [&str; 22] = [
 ];
 
 /// Exact ordered list of exported Library Protocol v1 (Blot Guest ABI 8) symbols,
-/// including additive zero-copy read-only host view bindings (`bind_ro_memory` / `unbind_ro_memory`)
+/// including additive zero-copy RO/RW host view bindings
 /// and thread-safe pure table-0 parallel worker dispatch (`call_pure_worker`).
-pub const EXPORT_NAMES: [&str; 21] = [
+pub const EXPORT_NAMES: [&str; 23] = [
     "blot_aot_abi_version",
     "blot_aot_trap_message",
     "blot_aot_import_count",
@@ -100,6 +100,8 @@ pub const EXPORT_NAMES: [&str; 21] = [
     "blot_aot_bind_ro_memory",
     "blot_aot_unbind_ro_memory",
     "blot_aot_call_pure_worker",
+    "blot_aot_bind_rw_memory",
+    "blot_aot_unbind_rw_memory",
 ];
 
 /// Fault-injection hooks for CPUID verification in tests.
@@ -1068,12 +1070,29 @@ pub fn emit_helper_host_call(
 }
 
 /// Emits internal Wasm ABI trampoline `wt_import{k}` for import `k`.
-pub fn emit_import_trampoline(module: &X64Module, k: usize) -> Result<Asm, String> {
+pub fn emit_import_trampoline(
+    module: &X64Module,
+    layout: &CtxLayout,
+    k: usize,
+) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(64);
     let ty = module
         .func_type(k)
         .ok_or("import type index out of range")?;
 
+    if module.imports[k].0 == "squid:par"
+        && module.imports[k].1 == "dispatch"
+        && module.extra_memories.iter().any(|m| m.host_rw)
+    {
+        let fail = a.new_label();
+        let ok = a.new_label();
+        branch_if_rw_bound(&mut a, module, layout, Gp::R15, fail);
+        a.jmp(ok);
+        a.bind(fail);
+        a.mov_ri32(Gp::R11, u32::from(TRAP_HOST));
+        a.ret();
+        a.bind(ok);
+    }
     // Marshal internal Wasm ABI args into (Edi = k, Rsi = tok, Rdx = arg_bits).
     match ty.params.as_slice() {
         [] => {
@@ -1996,8 +2015,8 @@ fn emit_export_new(
 
     // ---- Step C3b: Additional linear memories `1..N` (`multi-memory`) ----
     for (mi, em) in module.extra_memories.iter().enumerate() {
-        if em.host_ro {
-            // Host-bound read-only view memory (`squid:host_ro*`): never mmap'd or unmapped by guest.
+        if em.host_ro || em.host_rw {
+            // The caller owns the backing. Leave reserve_bytes zero even while bound.
             continue;
         }
         let desc_off = layout.extra_mem_offs[mi];
@@ -3591,84 +3610,124 @@ fn emit_export_active_get_global() -> Result<Asm, String> {
     Ok(a)
 }
 
-/// `int32_t blot_aot_bind_ro_memory(BlotHandle *h, uint32_t mem_index, const uint8_t *ptr, size_t byte_len)`
-fn emit_export_bind_ro_memory(module: &X64Module, layout: &CtxLayout) -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(96);
-    if !layout.extra_mem_host_ro.iter().any(|&v| v) {
-        a.mov_ri32(Gp::Rax, 1);
-        a.ret();
-        a.finish_labels()?;
-        return Ok(a);
-    }
-    let lbl_fail = a.new_label();
-    let lbl_ptr_ok = a.new_label();
-    a.test_rr(true, Gp::Rdi, Gp::Rdi);
-    a.jcc(Cond::E, lbl_fail);
-    a.movzx_rm8(false, Gp::Rax, Mem::base_disp(Gp::Rdi, OFF_IN_CALL));
-    a.test_rr(false, Gp::Rax, Gp::Rax);
-    a.jcc(Cond::Ne, lbl_fail);
-    // Reject `ptr == NULL` when `byte_len != 0`.
-    a.test_rr(true, Gp::Rcx, Gp::Rcx);
-    a.jcc(Cond::E, lbl_ptr_ok);
-    a.test_rr(true, Gp::Rdx, Gp::Rdx);
-    a.jcc(Cond::E, lbl_fail);
-    a.bind(lbl_ptr_ok);
-    for (mi, &is_ro) in layout.extra_mem_host_ro.iter().enumerate() {
-        if !is_ro {
-            continue;
+// Host descriptors cannot grow. Their unused max-pages word records an explicit RW
+// binding, including (NULL, 0). The reservation word stays zero for teardown.
+const HOST_RW_BOUND: i32 = 16;
+
+fn branch_if_rw_bound(a: &mut Asm, module: &X64Module, layout: &CtxLayout, ctx: Gp, fail: Label) {
+    for (i, m) in module.extra_memories.iter().enumerate() {
+        if m.host_rw {
+            a.cmp_mi(
+                false,
+                Mem::base_disp(ctx, layout.extra_mem_offs[i] + HOST_RW_BOUND),
+                0,
+            );
+            a.jcc(Cond::Ne, fail);
         }
-        let lbl_next = a.new_label();
-        a.cmp_ri(false, Gp::Rsi, (mi + 1) as i32);
-        a.jcc(Cond::Ne, lbl_next);
-        let max_bytes = module.extra_memories[mi].host_binding_limit();
-        a.mov_ri64(Gp::R8, max_bytes);
-        a.cmp_rr(true, Gp::Rcx, Gp::R8);
-        a.jcc(Cond::A, lbl_fail);
-        let desc_off = layout.extra_mem_offs[mi];
-        a.mov_mr(true, Mem::base_disp(Gp::Rdi, desc_off), Gp::Rdx);
-        a.mov_mr(true, Mem::base_disp(Gp::Rdi, desc_off + 8), Gp::Rcx);
-        a.xor_rr(false, Gp::Rax, Gp::Rax);
-        a.ret();
-        a.bind(lbl_next);
     }
-    a.bind(lbl_fail);
-    a.mov_ri32(Gp::Rax, 1);
-    a.ret();
-    a.finish_labels()?;
-    Ok(a)
 }
 
-/// `int32_t blot_aot_unbind_ro_memory(BlotHandle *h, uint32_t mem_index)`
-fn emit_export_unbind_ro_memory(layout: &CtxLayout) -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(64);
-    if !layout.extra_mem_host_ro.iter().any(|&v| v) {
+// Candidate [rdx, r8) is nonempty and cannot wrap. Stored intervals are native
+// reservations or bindings that previously passed the same non-wrapping check.
+fn reject_overlapping_span(a: &mut Asm, base: i32, len: i32, fail: Label) {
+    let next = a.new_label();
+    a.mov_rm(true, Gp::Rax, Mem::base_disp(Gp::Rdi, len));
+    a.test_rr(true, Gp::Rax, Gp::Rax);
+    a.jcc(Cond::E, next);
+    a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::Rdi, base));
+    a.cmp_rr(true, Gp::R8, Gp::R10);
+    a.jcc(Cond::Be, next);
+    a.add_rr(true, Gp::Rax, Gp::R10);
+    a.cmp_rr(true, Gp::Rdx, Gp::Rax);
+    a.jcc(Cond::B, fail);
+    a.bind(next);
+}
+
+fn emit_export_host_binding(
+    module: &X64Module,
+    layout: &CtxLayout,
+    rw: bool,
+    bind: bool,
+) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(160);
+    let matches_role = |m: &super::module::ExtraMemMeta| if rw { m.host_rw } else { m.host_ro };
+    if !module.extra_memories.iter().any(matches_role) {
         a.mov_ri32(Gp::Rax, 1);
         a.ret();
         a.finish_labels()?;
         return Ok(a);
     }
-    let lbl_fail = a.new_label();
+    let fail = a.new_label();
+    let selected = a.new_label();
+    let publish = a.new_label();
     a.test_rr(true, Gp::Rdi, Gp::Rdi);
-    a.jcc(Cond::E, lbl_fail);
+    a.jcc(Cond::E, fail);
     a.movzx_rm8(false, Gp::Rax, Mem::base_disp(Gp::Rdi, OFF_IN_CALL));
     a.test_rr(false, Gp::Rax, Gp::Rax);
-    a.jcc(Cond::Ne, lbl_fail);
-    for (mi, &is_ro) in layout.extra_mem_host_ro.iter().enumerate() {
-        if !is_ro {
+    a.jcc(Cond::Ne, fail);
+    for (i, m) in module.extra_memories.iter().enumerate() {
+        if !matches_role(m) {
             continue;
         }
-        let lbl_next = a.new_label();
-        a.cmp_ri(false, Gp::Rsi, (mi + 1) as i32);
-        a.jcc(Cond::Ne, lbl_next);
-        let desc_off = layout.extra_mem_offs[mi];
-        a.xor_rr(false, Gp::Rax, Gp::Rax);
-        a.mov_mr(true, Mem::base_disp(Gp::Rdi, desc_off), Gp::Rax);
-        a.mov_mr(true, Mem::base_disp(Gp::Rdi, desc_off + 8), Gp::Rax);
-        a.ret();
-        a.bind(lbl_next);
+        let next = a.new_label();
+        a.cmp_ri(false, Gp::Rsi, (i + 1) as i32);
+        a.jcc(Cond::Ne, next);
+        a.lea(
+            true,
+            Gp::R9,
+            Mem::base_disp(Gp::Rdi, layout.extra_mem_offs[i]),
+        );
+        if bind {
+            a.mov_ri64(Gp::R8, m.host_binding_limit());
+        }
+        a.jmp(selected);
+        a.bind(next);
     }
-    a.bind(lbl_fail);
+    a.bind(fail);
     a.mov_ri32(Gp::Rax, 1);
+    a.ret();
+
+    a.bind(selected);
+    if bind {
+        a.cmp_rr(true, Gp::Rcx, Gp::R8);
+        a.jcc(Cond::A, fail);
+        a.test_rr(true, Gp::Rcx, Gp::Rcx);
+        a.jcc(Cond::E, publish);
+        a.test_rr(true, Gp::Rdx, Gp::Rdx);
+        a.jcc(Cond::E, fail);
+        a.mov_rr(true, Gp::R8, Gp::Rdx);
+        a.add_rr(true, Gp::R8, Gp::Rcx);
+        a.jcc(Cond::B, fail);
+        reject_overlapping_span(&mut a, OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, fail);
+        for (i, m) in module.extra_memories.iter().enumerate() {
+            if m.host_ro && !rw {
+                continue;
+            }
+            let next = a.new_label();
+            let off = layout.extra_mem_offs[i];
+            if rw && m.host_rw {
+                a.cmp_ri(false, Gp::Rsi, (i + 1) as i32);
+                a.jcc(Cond::E, next);
+            }
+            let len = if m.host_rw || m.host_ro {
+                off + 8
+            } else {
+                off + 24
+            };
+            reject_overlapping_span(&mut a, off, len, fail);
+            a.bind(next);
+        }
+    } else {
+        a.xor_rr(false, Gp::Rdx, Gp::Rdx);
+        a.xor_rr(false, Gp::Rcx, Gp::Rcx);
+    }
+    a.bind(publish);
+    a.mov_mr(true, Mem::base(Gp::R9), Gp::Rdx);
+    a.mov_mr(true, Mem::base_disp(Gp::R9, 8), Gp::Rcx);
+    if rw {
+        a.mov_mi8(Mem::base_disp(Gp::R9, HOST_RW_BOUND), u8::from(bind));
+    }
+    a.xor_rr(false, Gp::Rax, Gp::Rax);
     a.ret();
     a.finish_labels()?;
     Ok(a)
@@ -3756,6 +3815,7 @@ fn emit_export_call_pure_worker(
     a.test_rr(false, Gp::Rax, Gp::Rax);
     a.jcc(Cond::E, lbl_fail_host);
 
+    branch_if_rw_bound(&mut a, module, layout, Gp::R9, lbl_fail_host);
     let ctx_sz = (layout.total_bytes + 15) & !15;
     if workers.is_empty() || ctx_sz > 65_536 {
         if ctx_sz > 65_536 {
@@ -3994,9 +4054,11 @@ pub fn emit_all_exports(
         emit_export_active_fixed(module, layout, ro, "blot:allocate", isa)?,
         emit_export_active_fixed(module, layout, ro, "blot:reset", isa)?,
         emit_export_active_get_global()?,
-        emit_export_bind_ro_memory(module, layout)?,
-        emit_export_unbind_ro_memory(layout)?,
+        emit_export_host_binding(module, layout, false, true)?,
+        emit_export_host_binding(module, layout, false, false)?,
         emit_export_call_pure_worker(module, layout, ro, isa)?,
+        emit_export_host_binding(module, layout, true, true)?,
+        emit_export_host_binding(module, layout, true, false)?,
     ])
 }
 
@@ -4424,8 +4486,13 @@ fn emit_helper_extra_mem_copy(spectre: bool) -> Result<Asm, String> {
     a.add_rm(true, Gp::Rdi, Mem::indexed(Gp::R15, Gp::Rcx, 1, 0));
     a.add_rm(true, Gp::Rsi, Mem::indexed(Gp::R15, Gp::R8, 1, 0));
     a.mov_rr(true, Gp::Rcx, Gp::Rdx);
-    a.cmp_rr(true, Gp::Rdi, Gp::Rsi);
-    a.jcc(Cond::A, lbl_bwd);
+    let forward = a.new_label();
+    a.mov_rr(true, Gp::Rax, Gp::Rdi);
+    a.sub_rr(true, Gp::Rax, Gp::Rsi);
+    a.jcc(Cond::Be, forward); // dst <= src
+    a.cmp_rr(true, Gp::Rax, Gp::Rdx);
+    a.jcc(Cond::B, lbl_bwd); // 0 < dst - src < len
+    a.bind(forward);
     a.rep_movsb();
     a.jmp(lbl_ok);
     a.bind(lbl_bwd);
@@ -4474,6 +4541,30 @@ fn emit_helper_extra_mem_fill(spectre: bool) -> Result<Asm, String> {
     a.ret();
     a.finish_labels()?;
     Ok(a)
+}
+
+#[cfg(test)]
+#[test]
+fn extra_mem_copy_uses_bulk_forward_for_disjoint_high_destinations() {
+    // Decode the two relaxed short jumps guarding REP MOVSB. Functional copies
+    // alone cannot distinguish the slow backwards loop on disjoint addresses.
+    for hardened in [false, true] {
+        let bytes = emit_helper_extra_mem_copy(hardened).unwrap().code;
+        let bulk = bytes.windows(2).position(|w| w == [0xf3, 0xa4]).unwrap();
+        let mut sub = Asm::new();
+        sub.sub_rr(true, Gp::Rax, Gp::Rsi);
+        let mut cmp = Asm::new();
+        cmp.cmp_rr(true, Gp::Rax, Gp::Rdx);
+        let jb = bulk - 2;
+        assert_eq!(&bytes[jb - cmp.code.len()..jb], cmp.code);
+        assert_eq!(bytes[jb], 0x72); // JB: unsigned distance < count
+        let backwards = (bulk as isize + bytes[jb + 1] as i8 as isize) as usize;
+        assert!(backwards > bulk + 2 && backwards < bytes.len());
+        let jbe = jb - cmp.code.len() - 2;
+        assert_eq!(&bytes[jbe - sub.code.len()..jbe], sub.code);
+        assert_eq!(bytes[jbe], 0x76); // JBE: low or equal addresses go forward
+        assert_eq!(jbe + 2 + bytes[jbe + 1] as usize, bulk);
+    }
 }
 
 /// Bulk `memory.init(Rdi = dst, Rsi = src, Rdx = len, Rcx = data_idx, R8 = mem_desc_off) -> R11d`.

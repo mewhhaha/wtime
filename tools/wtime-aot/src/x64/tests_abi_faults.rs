@@ -3230,7 +3230,7 @@ fn blot_host_ro_memory_zero_copy_bounds_and_static_rejection() {
     let mut bad_store_wasm = Vec::from(&b"\0asm\x01\0\0\0"[..]);
     push_sec(&mut bad_store_wasm, 1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
     push_sec(&mut bad_store_wasm, 3, &[1, 0]);
-    push_sec(&mut bad_store_wasm, 5, &[2, 0x01, 1, 2, 0x00, 0]);
+    push_sec(&mut bad_store_wasm, 5, &[2, 0x01, 1, 2, 0x01, 0, 1]);
     {
         let mut s = vec![2];
         s.push(13);
@@ -4042,3 +4042,5 @@ int main(int argc, char **argv) {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+mod host_rw;

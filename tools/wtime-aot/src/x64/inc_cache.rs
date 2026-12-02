@@ -30,7 +30,7 @@ use super::opt::{FnElideInput, FnOwnEffects, ModuleEffects};
 use super::{CtxLayout, NUM_HELPERS, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 39;
+const FORMAT_VERSION: u32 = 40;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 1;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -300,6 +300,7 @@ pub fn compute_abi_hash(
             u8::from(em.memory64),
             u8::from(em.shared),
             u8::from(em.host_ro),
+            u8::from(em.host_rw),
         ]);
     }
     hash_u32(&mut h, module.squid_cold_funcs.len() as u32);
@@ -1807,7 +1808,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
 // ============================================================================
 
 const VIDX_MAGIC: &[u8; 8] = b"WTX64VID";
-const VIDX_VERSION: u32 = 8;
+const VIDX_VERSION: u32 = 9;
 const MAX_VIDX_FILE_BYTES: usize = 32 << 20;
 
 /// Per-body cached validation and `x64` admission summary for incremental validation skip.

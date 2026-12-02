@@ -510,6 +510,8 @@ pub struct ExtraMemMeta {
     /// `true` iff exported as `"squid:host_ro"` / `"squid:host_ro_*"` (statically verified
     /// read-only extra memory bound zero-copy by the host via `blot_aot_bind_ro_memory`).
     pub host_ro: bool,
+    /// An exclusively writable Blot binding, disjoint from all other memories.
+    pub host_rw: bool,
 }
 
 impl ExtraMemMeta {
@@ -528,6 +530,10 @@ impl ExtraMemMeta {
 #[inline]
 pub fn is_host_ro_export_name(name: &str) -> bool {
     name == "squid:host_ro" || name.starts_with("squid:host_ro_")
+}
+
+pub fn is_host_rw_export_name(name: &str) -> bool {
+    name == "squid:host_rw" || name.starts_with("squid:host_rw_")
 }
 
 /// Parses optional `"squid:cold"` v1 custom section(s) (`[1u8, uleb(count), uleb(fn_idx)...]`)
@@ -1984,6 +1990,7 @@ pub fn admit_x64_module_for_target_with_summaries(
             memory64: m64,
             shared: is_shared,
             host_ro: false,
+            host_rw: false,
         });
     }
 
@@ -2612,21 +2619,30 @@ pub fn admit_x64_module_for_target_with_summaries(
                         exp.name, exp.index
                     ));
                 }
-                if !is_store && is_host_ro_export_name(&exp.name) {
-                    if exp.index == 0 {
+                let rw = is_host_rw_export_name(&exp.name);
+                if rw && target != X64Target::BlotCdylib {
+                    return Err("squid:host_rw requires a Blot cdylib".into());
+                }
+                if rw || (!is_store && is_host_ro_export_name(&exp.name)) {
+                    let mi = exp.index as usize;
+                    let em = mi
+                        .checked_sub(1)
+                        .and_then(|i| extra_memories.get_mut(i))
+                        .ok_or("host view must target extra memory >= 1")?;
+                    if em.min_pages != 0
+                        || em.shared
+                        || em.memory64
+                        || all_mem_declared_max[mi].is_none()
+                    {
                         return Err(format!(
-                            "x64: read-only host view export {:?} must target extra memory >= 1",
-                            exp.name
+                            "host memory {mi} requires non-shared memory32, min 0 and an explicit max"
                         ));
                     }
-                    let em = &mut extra_memories[(exp.index as usize) - 1];
-                    if em.min_pages != 0 || em.shared {
-                        return Err(format!(
-                            "x64: read-only host memory {} ({:?}) must be non-shared with min_pages == 0",
-                            exp.index, exp.name
-                        ));
+                    if (rw && em.host_ro) || (!rw && em.host_rw) {
+                        return Err(format!("conflicting host memory roles on memory {mi}"));
                     }
-                    em.host_ro = true;
+                    em.host_ro = !rw;
+                    em.host_rw = rw;
                 }
                 if is_store {
                     exported_mems.push((exp.name.clone(), exp.index));
@@ -2836,9 +2852,11 @@ pub fn admit_x64_module_for_target_with_summaries(
                         "x64: active data segment on out-of-range memory {index}"
                     ));
                 }
-                if m_idx >= 1 && extra_memories[m_idx - 1].host_ro {
+                if m_idx >= 1
+                    && (extra_memories[m_idx - 1].host_ro || extra_memories[m_idx - 1].host_rw)
+                {
                     return Err(format!(
-                        "x64: active data segment cannot initialize read-only host memory {index}"
+                        "x64: active data segment cannot initialize host memory {index}"
                     ));
                 }
                 let is_m64 = if m_idx == 0 {
@@ -3029,6 +3047,19 @@ pub fn admit_x64_module_for_target_with_summaries(
                     && (ii & 4095) == 4095
                 {
                     b.check_deadline()?;
+                }
+                let fixed_host_op = match (insn.opcode, &insn.immediate) {
+                    (0x40, Immediate::Index(m)) | (0xfc08, Immediate::Pair(_, m)) => *m,
+                    _ => 0,
+                };
+                if fixed_host_op != 0
+                    && extra_memories
+                        .get(fixed_host_op as usize - 1)
+                        .is_some_and(|m| m.host_rw)
+                {
+                    return Err(format!(
+                        "cannot grow or initialize host memory {fixed_host_op}"
+                    ));
                 }
                 check_supported_opcode(
                     insn.opcode,

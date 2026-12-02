@@ -554,16 +554,18 @@ typedef wt_v128  wt_u128u __attribute__((aligned(1), may_alias));
 #define wt_l32_u(p)    (*(const wt_u32u *)(p))
 #define WT_L(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); (dst) = *(const uty *)((mb) + _at); } while (0)
 #define WT_L64(sz, uty, mb, ml, a, off, dst) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); (dst) = *(const uty *)((mb) + _at); } while (0)
-#define WT_L_RO(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); (dst) = *(const uty *)((mb) + _at); } while (0)
+#define WT_L_VIEW(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); (dst) = *(const uty *)((mb) + _at); } while (0)
 #define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); *(uty *)((mb) + _at) = (v); } while (0)
+#define WT_S_VIEW(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); *(uty *)((mb) + _at) = (v); } while (0)
 #define WT_S64(sz, uty, mb, ml, a, off, v) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); *(uty *)((mb) + _at) = (v); } while (0)
 #else
 static inline void wt_s32_u(uint8_t *restrict p, uint32_t v) { memcpy(p, &v, 4); }
 static inline uint32_t wt_l32_u(const uint8_t *restrict p) { uint32_t v; memcpy(&v, p, 4); return v; }
 #define WT_L(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
 #define WT_L64(sz, uty, mb, ml, a, off, dst) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
-#define WT_L_RO(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
+#define WT_L_VIEW(sz, uty, mb, ml, a, off, dst) do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); memcpy(&(dst), (mb) + _at, (size_t)(sz)); } while (0)
 #define WT_S(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
+#define WT_S_VIEW(sz, uty, mb, ml, a, off, v)   do { uint64_t _at = (uint64_t)(a) + (uint64_t)(off); if (WT_UNLIKELY(_at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_BARRIER(); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
 #define WT_S64(sz, uty, mb, ml, a, off, v) do { uint64_t _a = (uint64_t)(a), _o = (uint64_t)(off), _at = _a + _o; if (WT_UNLIKELY(_at < _a || _at + (sz) < _at || _at + (sz) > (uint64_t)(ml))) goto wt_oob; WT_SPEC_CLAMP_MEM(_at, (sz), (ml)); uty _v = (v); memcpy((mb) + _at, &_v, (size_t)(sz)); } while (0)
 #endif
 
@@ -3969,8 +3971,11 @@ fn emit_c_insn(
                 } else {
                     e.push(ValType::I32, "(int32_t)(ml >> 16)")?;
                 }
-            } else if module.host_ro_mems.contains_key(&mem) {
-                e.push(ValType::I32, &format!("(int32_t)(wt_ro_len_{mem} >> 16)"))?;
+            } else if module.host_ro_mems.contains_key(&mem)
+                || module.host_rw_mems.contains_key(&mem)
+            {
+                let (_, len) = memory_operands(module, mem, ml);
+                e.push(ValType::I32, &format!("(int32_t)({len} >> 16)"))?;
             } else {
                 return Err(format!("memory.size on unsupported memory {mem}"));
             }
@@ -4050,40 +4055,28 @@ fn emit_c_insn(
                         e.line(&format!("if (WT_UNLIKELY(wt_mcopy(mb, {ml}, (uint32_t)({dst}), (uint32_t)({src}), (uint32_t)({n})))) {go}"));
                     }
                 }
-            } else if dst_mem == 0 && module.host_ro_mems.contains_key(&src_mem) {
-                if module.memory64 {
-                    e.declare("tu64_0", "uint64_t");
-                    e.declare("tu1", "uint32_t");
-                    e.declare("tu2", "uint32_t");
-                    e.line(&format!(
-                        "tu64_0 = (uint64_t)({dst}); tu1 = (uint32_t)({src}); tu2 = (uint32_t)({n});"
-                    ));
-                    e.line(&format!(
-                        "if (WT_UNLIKELY(tu64_0 > (uint64_t)({ml}) || (uint64_t)tu2 > (uint64_t)({ml}) - tu64_0 || (uint64_t)tu1 + (uint64_t)tu2 > (uint64_t)wt_ro_len_{src_mem})) {go}"
-                    ));
-                    e.line("WT_SPEC_BARRIER();");
-                    e.line(&format!(
-                        "if (tu2 != 0u) memcpy(mb + tu64_0, wt_ro_ptr_{src_mem} + tu1, (size_t)tu2);"
-                    ));
-                } else {
-                    e.declare("tu0", "uint32_t");
-                    e.declare("tu1", "uint32_t");
-                    e.declare("tu2", "uint32_t");
-                    e.line(&format!(
-                        "tu0 = (uint32_t)({dst}); tu1 = (uint32_t)({src}); tu2 = (uint32_t)({n});"
-                    ));
-                    e.line(&format!(
-                        "if (WT_UNLIKELY((uint64_t)tu0 + (uint64_t)tu2 > (uint64_t)({ml}) || (uint64_t)tu1 + (uint64_t)tu2 > (uint64_t)wt_ro_len_{src_mem})) {go}"
-                    ));
-                    e.line("WT_SPEC_BARRIER();");
-                    e.line(&format!(
-                        "if (tu2 != 0u) memcpy(mb + tu0, wt_ro_ptr_{src_mem} + tu1, (size_t)tu2);"
-                    ));
-                }
             } else {
-                return Err(format!(
-                    "memory.copy between unsupported memories ({dst_mem}, {src_mem})"
-                ));
+                let (db, dl) = memory_operands(module, dst_mem, ml);
+                let (sb, sl) = memory_operands(module, src_mem, ml);
+                let dst_type = if dst_mem == 0 && module.memory64 {
+                    "uint64_t"
+                } else {
+                    "uint32_t"
+                };
+                let src_type = if src_mem == 0 && module.memory64 {
+                    "uint64_t"
+                } else {
+                    "uint32_t"
+                };
+                let copy = if dst_mem == src_mem {
+                    "memmove"
+                } else {
+                    "memcpy"
+                };
+                e.line(&format!("{{ uint64_t d = ({dst_type})({dst}), s = ({src_type})({src}); uint32_t count = (uint32_t)({n});"));
+                e.line(&format!("if (WT_UNLIKELY(d > {dl} || count > {dl} - d || s > {sl} || count > {sl} - s)) {go}"));
+                e.line("WT_SPEC_BARRIER();");
+                e.line(&format!("if (count) {copy}({db} + d, {sb} + s, count); }}"));
             }
         }
         0xfc0b => {
@@ -4091,7 +4084,12 @@ fn emit_c_insn(
             let (val, _) = e.pop()?;
             let (dst, _) = e.pop()?;
             let go = e.trap_oob_goto();
-            if module.memory64 {
+            if let Immediate::Index(mem) = i.immediate
+                && mem != 0
+            {
+                let (base, len) = memory_operands(module, mem, ml);
+                e.line(&format!("if (WT_UNLIKELY(wt_mfill({base}, {len}, (uint32_t)({dst}), (uint8_t)({val}), (uint32_t)({n})))) {go}"));
+            } else if module.memory64 {
                 e.line(&format!("if (WT_UNLIKELY(wt_mfill64(mb, {ml}, (uint64_t)({dst}), (uint8_t)({val}), (uint64_t)({n})))) {go}"));
             } else {
                 let trimmed = n.trim_matches(['(', ')']);
@@ -4161,11 +4159,25 @@ fn emit_c_call_results(e: &mut CEmitter, results: &[ValType], abi: &CRetAbi, raw
     Ok(())
 }
 
+fn memory_operands(module: &Module, mem: u32, ml: &str) -> (String, String) {
+    if mem == 0 {
+        ("mb".into(), ml.into())
+    } else if module.host_ro_mems.contains_key(&mem) {
+        (format!("wt_ro_ptr_{mem}"), format!("wt_ro_len_{mem}"))
+    } else {
+        debug_assert!(module.host_rw_mems.contains_key(&mem));
+        (format!("ctx->rw_ptr_{mem}"), format!("ctx->rw_len_{mem}"))
+    }
+}
+
 fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instruction) -> Res<()> {
     let Immediate::MemArg { memory, offset, .. } = i.immediate else {
         return Err("memory load missing memarg".into());
     };
-    if memory != 0 && !module.host_ro_mems.contains_key(&memory) {
+    if memory != 0
+        && !module.host_ro_mems.contains_key(&memory)
+        && !module.host_rw_mems.contains_key(&memory)
+    {
         return Err("memory load on another memory".into());
     }
     let (a, _) = e.pop()?;
@@ -4304,24 +4316,25 @@ fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instruction) -> 
             ));
         }
     } else {
+        let (base, len) = memory_operands(module, memory, ml);
         e.line(&format!(
-            "WT_L_RO({bytes}ULL, {uty}, wt_ro_ptr_{memory}, wt_ro_len_{memory}, (uint32_t)({a}), {offset}u, {raw_var});"
+            "WT_L_VIEW({bytes}ULL, {uty}, {base}, {len}, (uint32_t)({a}), {offset}u, {raw_var});"
         ));
     }
     e.push(res_ty, &conv.replace("{}", raw_var))
 }
 
 fn emit_c_store(module: &Module, e: &mut CEmitter, ml: &str, i: &Instruction) -> Res<()> {
-    let Immediate::MemArg {
-        memory: 0, offset, ..
-    } = i.immediate
-    else {
-        return Err("memory store on another memory".into());
+    let Immediate::MemArg { memory, offset, .. } = i.immediate else {
+        return Err("memory store missing memarg".into());
     };
+    if memory != 0 && !module.host_rw_mems.contains_key(&memory) {
+        return Err("memory store on non-writable memory".into());
+    }
     let (v, _) = e.pop()?;
     let (a, _) = e.pop()?;
     let go = e.trap_oob_goto();
-    if !module.memory64 && offset > u32::MAX as u64 {
+    if (memory != 0 || !module.memory64) && offset > u32::MAX as u64 {
         e.line(go);
         e.set_unreachable();
         return Ok(());
@@ -4335,7 +4348,12 @@ fn emit_c_store(module: &Module, e: &mut CEmitter, ml: &str, i: &Instruction) ->
         0x3b | 0x3d => (2, "wt_u16u", format!("(uint16_t)({v})")),
         op => return Err(format!("store {op:#x}")),
     };
-    if module.memory64 {
+    if memory != 0 {
+        let (base, len) = memory_operands(module, memory, ml);
+        e.line(&format!(
+            "WT_S_VIEW({bytes}ULL, {uty}, {base}, {len}, (uint32_t)({a}), {offset}u, {val_expr});"
+        ));
+    } else if module.memory64 {
         e.line(&format!(
             "WT_S64({bytes}ULL, {uty}, mb, {ml}, (uint64_t)({a}), {offset}ULL, {val_expr});"
         ));
@@ -4694,6 +4712,13 @@ fn generate_c_sources(
     for &ro_m in module.host_ro_mems.keys() {
         writeln!(types_h, "  const uint8_t *ro_ptr_{ro_m};").unwrap();
         writeln!(types_h, "  size_t ro_len_{ro_m};").unwrap();
+    }
+    for &m in module.host_rw_mems.keys() {
+        writeln!(
+            types_h,
+            "  uint8_t *rw_ptr_{m}; size_t rw_len_{m}; uint8_t rw_bound_{m};"
+        )
+        .unwrap();
     }
     for (k, (t, _)) in module.globals.iter().enumerate() {
         if module.global_consts[k].is_none() {
@@ -5169,6 +5194,62 @@ fn assemble_shard(
     Ok(s)
 }
 
+fn emit_host_bindings(s: &mut String, module: &Module) {
+    if !module.host_rw_mems.is_empty() || !module.host_ro_mems.is_empty() {
+        s.push_str("static int wt_overlap(uintptr_t start, uintptr_t end, const void *other, size_t size) {\n  uintptr_t base = (uintptr_t)other;\n  return start != end && size && start < base + size && base < end;\n}\n");
+    }
+    for (role, slots, qualifier) in [
+        ("ro", &module.host_ro_mems, "const "),
+        ("rw", &module.host_rw_mems, ""),
+    ] {
+        writeln!(s, "WT_EXPORT int32_t blot_aot_bind_{role}_memory(BlotHandle *h, uint32_t mem_index, {qualifier}uint8_t *ptr, size_t byte_len) {{").unwrap();
+        if !slots.is_empty() {
+            s.push_str("  if (!h || h->ctx.in_call) return 1;\n  switch (mem_index) {\n");
+            for (m, limit) in slots {
+                writeln!(
+                    s,
+                    "    case {m}: if (byte_len > {limit}ULL) return 1; break;"
+                )
+                .unwrap();
+            }
+            s.push_str("    default: return 1;\n  }\n  uintptr_t start = (uintptr_t)ptr;\n  if ((!ptr && byte_len) || byte_len > UINTPTR_MAX - start) return 1;\n  uintptr_t end = start + byte_len;\n");
+            s.push_str("  if (wt_overlap(start, end, h->mem, wt_linear_memory_size(h->ctx.mem.max_pages))) return 1;\n");
+            for m in module.host_rw_mems.keys() {
+                writeln!(s, "  if (mem_index != {m} && wt_overlap(start, end, h->ctx.rw_ptr_{m}, h->ctx.rw_len_{m})) return 1;").unwrap();
+            }
+            if role == "rw" {
+                for m in module.host_ro_mems.keys() {
+                    writeln!(s, "  if (wt_overlap(start, end, h->ctx.ro_ptr_{m}, h->ctx.ro_len_{m})) return 1;").unwrap();
+                }
+            }
+        }
+        for m in slots.keys() {
+            let bound = if role == "rw" {
+                format!("h->ctx.rw_bound_{m} = 1; ")
+            } else {
+                String::new()
+            };
+            writeln!(s, "  if (mem_index == {m}) {{ h->ctx.{role}_ptr_{m} = ptr; h->ctx.{role}_len_{m} = byte_len; {bound}return 0; }}").unwrap();
+        }
+        s.push_str("  return 1;\n}\n");
+        writeln!(
+            s,
+            "WT_EXPORT int32_t blot_aot_unbind_{role}_memory(BlotHandle *h, uint32_t mem_index) {{"
+        )
+        .unwrap();
+        s.push_str("  if (!h || h->ctx.in_call) return 1;\n");
+        for m in slots.keys() {
+            let bound = if role == "rw" {
+                format!("h->ctx.rw_bound_{m} = 0; ")
+            } else {
+                String::new()
+            };
+            writeln!(s, "  if (mem_index == {m}) {{ h->ctx.{role}_ptr_{m} = NULL; h->ctx.{role}_len_{m} = 0; {bound}return 0; }}").unwrap();
+        }
+        s.push_str("  return 1;\n}\n");
+    }
+}
+
 fn emit_rt_exports_c(
     module: &Module,
     multi: &MultiRets,
@@ -5346,9 +5427,20 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
                 ));
             }
         };
+        let mut dispatch_guard = String::new();
+        if mod_name == "squid:par" && name == "dispatch" {
+            for m in module.host_rw_mems.keys() {
+                writeln!(
+                    dispatch_guard,
+                    "  if (ctx->rw_bound_{m}) return {};",
+                    c_ret_trap(&abi, "TRAP_HOST")
+                )
+                .unwrap();
+            }
+        }
         writeln!(
             s,
-            "__attribute__((noinline)) {} wt_import{k}({}) {{\n  R_u64 r = wt_host_call(ctx, mb, {k}u, {tok_expr}, {arg_expr});\n  if (WT_UNLIKELY(r.trap)) return {};\n  {ret_ok}\n}}\n",
+            "__attribute__((noinline)) {} wt_import{k}({}) {{\n{dispatch_guard}  R_u64 r = wt_host_call(ctx, mb, {k}u, {tok_expr}, {arg_expr});\n  if (WT_UNLIKELY(r.trap)) return {};\n  {ret_ok}\n}}\n",
             c_ret_type(&abi),
             c_import_params(module, k, true)?,
             c_ret_trap(&abi, "r.trap")
@@ -5910,38 +6002,18 @@ static inline void wt_linear_memory_free(uint8_t *memory, size_t size) {
          \x20 return wt_mem_grow(&h->ctx.mem, delta);\n\
          }\n\n",
     );
+    emit_host_bindings(&mut s, module);
     s.push_str(
-        "WT_EXPORT int32_t blot_aot_bind_ro_memory(BlotHandle *h, uint32_t mem_index, const uint8_t *ptr, size_t byte_len) {\n\
-         \x20 if (!h || h->ctx.in_call || (byte_len != 0 && !ptr)) return 1;\n",
-    );
-    for (&ro_m, &limit) in &module.host_ro_mems {
-        writeln!(
-            s,
-            "  if (mem_index == {ro_m}u) {{ if ((uint64_t)byte_len > {limit}ULL) return 1; h->ctx.ro_ptr_{ro_m} = ptr; h->ctx.ro_len_{ro_m} = byte_len; return 0; }}"
-        )
-        .unwrap();
-    }
-    s.push_str(
-        "  (void)mem_index; (void)ptr; (void)byte_len;\n\
-         \x20 return 1;\n\
-         }\n\
-         WT_EXPORT int32_t blot_aot_unbind_ro_memory(BlotHandle *h, uint32_t mem_index) {\n\
-         \x20 if (!h || h->ctx.in_call) return 1;\n",
-    );
-    for &ro_m in module.host_ro_mems.keys() {
-        writeln!(
-            s,
-            "  if (mem_index == {ro_m}u) {{ h->ctx.ro_ptr_{ro_m} = NULL; h->ctx.ro_len_{ro_m} = 0; return 0; }}"
-        )
-        .unwrap();
-    }
-    s.push_str(
-        "  (void)mem_index;\n\
-         \x20 return 1;\n\
-         }\n\n\
-         WT_EXPORT int32_t blot_aot_call_pure_worker(const ActiveCall *ac, uint32_t table_slot, const uint64_t *args4, uint64_t *res_out, uint8_t *trap_out) {\n\
+        "WT_EXPORT int32_t blot_aot_call_pure_worker(const ActiveCall *ac, uint32_t table_slot, const uint64_t *args4, uint64_t *res_out, uint8_t *trap_out) {\n\
          \x20 if (!ac || !ac->ctx || !ac->ctx->in_call || !args4) { if (trap_out) *trap_out = TRAP_HOST; return 2; }\n",
     );
+    for m in module.host_rw_mems.keys() {
+        writeln!(
+            s,
+            "  if (ac->ctx->rw_bound_{m}) {{ if (trap_out) *trap_out = TRAP_HOST; return 2; }}"
+        )
+        .unwrap();
+    }
     if module.pure_workers.is_empty() {
         writeln!(
             s,

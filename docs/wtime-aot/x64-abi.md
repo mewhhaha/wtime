@@ -228,8 +228,8 @@ the cached CLI default or setting `verify: false`). - Cached `build --cache` inv
     out-of-bounds exit-1 landing pad and re-raises any fault outside that window
     with `SIG_DFL`.
 
-### Blot ABI 8 Exports (21 Symbols)
-All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 3 additive symbols (zero-copy read-only host view bindings and thread-safe pure parallel worker dispatch):
+### Blot ABI 8 Exports (23 Symbols)
+All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Library Protocol v1 C-ABI symbols plus 5 additive symbols (RO and RW host view bind/unbind and parallel worker dispatch):
 - Metadata: `blot_aot_abi_version` (returns `1`), `blot_aot_trap_message`,
   `blot_aot_import_count`, `blot_aot_import_name` (exact byte lengths, preserving
   embedded NULs).
@@ -242,20 +242,38 @@ All four Blot backends (`x64`, `aarch64`, `c`, `rust`) expose the 18 core Librar
   while `in_call != 0`), `blot_aot_mem_grow` (returns `-1` on `NULL` handle,
   `in_call != 0`, or limit failure), `blot_aot_get_global` (returns `1` on
   `NULL` handle or while `in_call != 0`), `blot_aot_set_global` (returns `1` on
-  `NULL` handle or while `in_call != 0`), `blot_aot_bind_ro_memory(h, mem_index, ptr, byte_len)`
-  / `blot_aot_unbind_ro_memory(h, mem_index)` (bind/clear a host `*const u8` slice
-  directly into a statically verified read-only extra memory exported as
-  `"squid:host_ro"` or `"squid:host_ro_*"` with `min_pages == 0`.
-  The binding must fit the declared maximum, when present, as well as the
-  backend's address limit. Loads check the exact bound byte length. The
-  guest never unmaps or scrubs the host memory. Returns `0` on success and
-  `1` for an invalid handle, an active call, a non-RO memory, a span that
-  exceeds the limit, or a `NULL` pointer with nonzero length. A rejected
-  binding keeps the preceding binding intact).
+  `NULL` handle or while `in_call != 0`).
+- **Host views.** C and x64 support non-shared 32-bit extra memories with 64 KiB
+  pages, minimum zero and an explicit maximum. A memory export named
+  `squid:host_ro` or prefixed `squid:host_ro_` declares a read-only view;
+  `squid:host_rw` or `squid:host_rw_` declares an exclusive writable view.
+  Each index has one role. Host memories reject active data, `memory.init`
+  and `memory.grow`. Writes to RO are rejected during compilation.
+  AArch64 and Rust reject RW modules and expose failing RW binding stubs.
+  Store rejects RW modules.
+  ```c
+  int32_t blot_aot_bind_ro_memory(BlotHandle *, uint32_t mem_index, const uint8_t *ptr, size_t byte_len);
+  int32_t blot_aot_bind_rw_memory(BlotHandle *, uint32_t mem_index, uint8_t *ptr, size_t byte_len);
+  int32_t blot_aot_unbind_ro_memory(BlotHandle *, uint32_t mem_index);
+  int32_t blot_aot_unbind_rw_memory(BlotHandle *, uint32_t mem_index);
+  ```
+  Bind and unbind require an idle handle and a matching role. Binding checks
+  the declared maximum, permits a null pointer only for an empty slice, and
+  rejects native address wrap. On C and x64, host spans must be outside the
+  guest memory reservations. RO slices may overlap each other. Each nonempty
+  RW slice must be disjoint from all other bindings. Adjacent spans are valid.
+  Success returns zero. Failure returns one and preserves the previous binding.
+  The caller keeps each span valid and grants exclusive access to RW bytes
+  until unbind, including during callbacks. Unbind after return or trap
+  before releasing the storage. The guest never frees or scrubs a host span.
+  All accesses use the live byte length. Bulk operations check the complete
+  range of each operand before writing. A zero-byte access permits the end offset.
 - **Parallel pure worker dispatch**: `blot_aot_call_pure_worker(ac, table_slot, args4, res_out, trap_out)`
   invokes a static `table 0` defined function matching `(i32×4) -> i32` or `(i64×4) -> i64`
   on any host worker thread while the parent thread is synchronously inside a `host_fn`
-  callback (`ac->ctx->in_call != 0`). Each call copies `ac->ctx` onto the worker thread's
+  callback (`ac->ctx->in_call != 0`). On C and x64 any bound RW slot, including
+  an empty binding, blocks this entry point and the `squid:par.dispatch` import
+  with host failure 2 and `TRAP_HOST` (19). Each allowed call copies `ac->ctx` onto the worker thread's
   own stack, clamps `stack_floor` to the worker stack, disables `host_fn` (`TRAP_HOST`) and
   `memory.grow` (`-1`), and shares read/write `ac->mem` and bound `squid:host_ro*` views
   zero-copy across concurrent threads with independent per-thread guard-page trap recovery.

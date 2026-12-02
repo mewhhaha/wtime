@@ -2214,7 +2214,7 @@ fn compile_wasm_to_x64_so_inner(
             import_asms.reserve(module.imports.len());
             for k in 0..module.imports.len() {
                 let imp = match opts.target {
-                    X64Target::BlotCdylib => emit_import_trampoline(&module, k),
+                    X64Target::BlotCdylib => emit_import_trampoline(&module, &layout, k),
                     X64Target::StandaloneExec => emit_standalone_import_trampoline(&module, k),
                     X64Target::StoreCdylib => unreachable!(),
                 }

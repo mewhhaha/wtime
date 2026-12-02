@@ -206,7 +206,10 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
         _ => return Err("SIMD access on another memory or missing memory immediate".into()),
     };
     let is_store = matches!(op, 0xfd0b | 0xfd58..=0xfd5b);
-    if memory != 0 && (is_store || !module.host_ro_mems.contains_key(&memory)) {
+    if memory != 0
+        && !module.host_rw_mems.contains_key(&memory)
+        && (is_store || !module.host_ro_mems.contains_key(&memory))
+    {
         return Err("SIMD access on another memory or missing memory immediate".into());
     }
     let vector = if matches!(op, 0xfd0b | 0xfd54..=0xfd5b) {
@@ -244,12 +247,8 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
             ("mb".to_string(), ml.to_string(), "WT_L", "WT_S")
         }
     } else {
-        (
-            format!("wt_ro_ptr_{memory}"),
-            format!("wt_ro_len_{memory}"),
-            "WT_L_RO",
-            "WT_S",
-        )
+        let (base, len) = super::memory_operands(module, memory, ml);
+        (base, len, "WT_L_VIEW", "WT_S_VIEW")
     };
     let args = if is64 {
         format!("{bytes}ULL, {unaligned_ty}, {mem_base}, {mem_len}, (uint64_t)({addr}), {offset}ULL")

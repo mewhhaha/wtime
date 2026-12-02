@@ -3769,6 +3769,14 @@ pub fn emit_a64_exports(
         out.push(("blot_aot_call_pure_worker", a));
     }
 
+    for name in ["blot_aot_bind_rw_memory", "blot_aot_unbind_rw_memory"] {
+        let mut a = A64Asm::new();
+        a.mov_imm32(Reg::X0, 1);
+        a.ret();
+        a.finish()?;
+        out.push((name, a));
+    }
+
     // Reorder strictly to match `EXPORT_NAMES` order expected by `A64ElfSoLayout::plan`.
     let mut ordered = Vec::with_capacity(EXPORT_NAMES.len());
     for name in EXPORT_NAMES {

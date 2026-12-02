@@ -911,6 +911,11 @@ fn compile_wasm_to_aarch64_detailed(
         inc_enabled,
     )
     .map_err(X64CompileError::AdmissionRejected)?;
+    if module.extra_memories.iter().any(|m| m.host_rw) {
+        return Err(X64CompileError::AdmissionRejected(
+            "aarch64: squid:host_rw is unsupported".into(),
+        ));
+    }
     if module.uses_gc && opts.target != X64Target::StoreCdylib {
         return Err(X64CompileError::AdmissionRejected(
             "aarch64: Wasm GC is only supported for StoreCdylib target".into(),

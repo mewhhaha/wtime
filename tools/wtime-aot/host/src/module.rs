@@ -383,6 +383,16 @@ impl Module {
             )));
         }
 
+        // Older native Store artifacts could have treated this reserved export as
+        // ordinary Wasm memory. Apply the same role check on deserialization.
+        if meta
+            .exported_mems
+            .iter()
+            .any(|(name, _)| wtime_aot::x64::module::is_host_rw_export_name(name))
+        {
+            return Err(Error::msg("squid:host_rw requires a Blot cdylib"));
+        }
+
         // Register module's iso-recursive type groups into the Engine's global `CanonicalTypeRegistry`.
         let local_type_to_global_canon: Box<[u32]> = {
             let mut reg = engine
