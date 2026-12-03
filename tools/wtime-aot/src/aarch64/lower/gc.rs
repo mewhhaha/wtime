@@ -254,6 +254,7 @@ impl<'a> LowerA64<'a> {
     /// card-marking slow paths into the currently active fragment (`Entry` or `Cold`).
     pub(super) fn flush_gc_stubs(&mut self) -> Result<(), String> {
         let gc_stubs = std::mem::take(&mut self.gc_alloc_stubs);
+        let fuel_stubs = std::mem::take(&mut self.fuel_yield_stubs);
         let bump_order = std::mem::take(&mut self.bump_helper_order);
         self.bump_helpers.clear();
         let card_stubs = std::mem::take(&mut self.card_mark_stubs);
@@ -495,6 +496,48 @@ impl<'a> LowerA64<'a> {
                     self.asm.strb_uimm(SGP3, SGP1, 0);
                     self.asm.b(stub.done_lbl);
                 }
+            }
+        }
+
+        if !fuel_stubs.is_empty() {
+            let ep_trap = self.epilogue_trap_lbl();
+            for stub in fuel_stubs {
+                self.asm.bind(stub.slow_lbl);
+                if self.ir.uses_gc {
+                    let plan = self
+                        .alloc
+                        .safepoint_for(stub.bb, crate::x64::regalloc::SAFEPOINT_BLOCK_ENTRY)
+                        .ok_or_else(|| {
+                            format!(
+                                "aarch64: missing SafepointPlan for cold fuel stub fn {} bb{}",
+                                self.ir.func_index, stub.bb
+                            )
+                        })?;
+                    let gc_regs: Vec<u8> = plan.gc_regs.iter().map(|r| r.0).collect();
+                    let ext_regs: Vec<u8> = plan.ext_regs.iter().map(|r| r.0).collect();
+                    let pad = self.emit_spill_cold_gc_regs(&gc_regs, &ext_regs, false);
+                    self.asm.mov_imm64(SGP2, u64::from(stub.cost));
+                    self.asm
+                        .bl_reloc(A64RelocTarget::Helper(crate::x64::HELPER_STORE_FUEL_YIELD));
+                    self.record_cold_gc_safepoint(
+                        &plan.gc_slots,
+                        &plan.ext_slots,
+                        gc_regs.len(),
+                        ext_regs.len(),
+                        plan.live_callee_mask,
+                        pad,
+                    );
+                    self.emit_reload_cold_gc_regs(&gc_regs, &ext_regs, false, pad);
+                } else {
+                    self.asm.mov_imm64(SGP2, u64::from(stub.cost));
+                    self.asm
+                        .bl_reloc(A64RelocTarget::Helper(crate::x64::HELPER_STORE_FUEL_YIELD));
+                }
+                let lbl_ok = self.asm.new_label();
+                self.asm.cbz(false, SGP1, lbl_ok);
+                self.asm.b(ep_trap);
+                self.asm.bind(lbl_ok);
+                self.asm.b(stub.retry_lbl);
             }
         }
         Ok(())

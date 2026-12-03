@@ -74,6 +74,13 @@ pub(super) struct ColdCode {
     pub jump_tables: Vec<(FragmentOffset, Vec<FragmentOffset>)>,
 }
 
+pub(super) struct ColdFuelStub {
+    pub(super) slow_lbl: Label,
+    pub(super) retry_lbl: Label,
+    pub(super) bb: u32,
+    pub(super) cost: u32,
+}
+
 struct LowerA64<'a> {
     ir: &'a IrFunc,
     alloc: &'a A64AllocResult,
@@ -93,6 +100,7 @@ struct LowerA64<'a> {
     edge_tramps: Vec<(Label, u32, ValRange)>,
     edge_tramp_cache: HashMap<(u32, u32, u32), Label>,
     gc_alloc_stubs: Vec<ColdGcAllocStub>,
+    fuel_yield_stubs: Vec<ColdFuelStub>,
     bump_helpers: HashMap<SharedGcKey, Label>,
     bump_helper_order: Vec<(SharedGcKey, Label)>,
     card_mark_stubs: Vec<CardMarkStub>,

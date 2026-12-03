@@ -504,7 +504,8 @@ impl Module {
                 2 => {
                     let (ref m, ref n, min_p, _eff_max, declared_max, is64, shared) =
                         meta.imported_mems[idx];
-                    let mem_ty = MemoryType::from_raw(min_p, declared_max, is64, shared);
+                    let ps_log2 = meta.mem_page_size_log2(idx);
+                    let mem_ty = MemoryType::from_raw(min_p, declared_max, is64, shared, ps_log2);
                     imports_cache.push((m.clone(), n.clone(), ExternType::Memory(mem_ty)));
                 }
                 3 => {
@@ -574,6 +575,9 @@ impl Module {
             .previous_module = Arc::downgrade(&inner);
         if engine.config().profiler_perf_map {
             write_perf_map_entries(&inner);
+        }
+        if engine.config().profiler_jitdump {
+            write_jitdump_entries(&inner);
         }
         Ok(Self { inner })
     }
@@ -780,13 +784,14 @@ impl Module {
             }
             ExportKind::Memory => {
                 let mi = meta.exported_mems[i].1 as usize;
+                let ps_log2 = meta.mem_page_size_log2(mi);
                 let ty = if let Some((_, _, min, _, max, is64, shared)) = meta.imported_mems.get(mi)
                 {
-                    MemoryType::from_raw(*min, *max, *is64, *shared)
+                    MemoryType::from_raw(*min, *max, *is64, *shared, ps_log2)
                 } else {
                     let (_, min, _, max, is64, shared) =
                         meta.defined_mems[mi - meta.imported_mems.len()];
-                    MemoryType::from_raw(min, max, is64, shared)
+                    MemoryType::from_raw(min, max, is64, shared, ps_log2)
                 };
                 ExternType::Memory(ty)
             }
@@ -1022,10 +1027,11 @@ fn push_sanitized_perf_symbol(out: &mut String, name: &str) {
     }
 }
 
-/// Opens `/tmp/perf-<pid>.map` without following symlinks or blocking on FIFOs, then verifies
-/// via `fstat` that the open descriptor is a private regular file owned by the current EUID.
+/// Opens a `/tmp` profiler output file (`/tmp/perf-<pid>.map` or `/tmp/jit-<pid>.dump`)
+/// without following symlinks or blocking on FIFOs, then verifies via `fstat` that the open
+/// descriptor is a private regular file owned by the current EUID with link count 1.
 #[cfg(unix)]
-fn open_verified_perf_map_file(path: &str) -> Option<File> {
+fn open_verified_tmp_profiler_file(path: &str) -> Option<File> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
     let file = std::fs::OpenOptions::new()
@@ -1042,6 +1048,39 @@ fn open_verified_perf_map_file(path: &str) -> Option<File> {
         return None;
     }
     Some(file)
+}
+
+#[cfg(unix)]
+fn monotonic_timestamp_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `clock_gettime(CLOCK_MONOTONIC, &mut ts)` writes a valid `timespec`.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_tid() -> u32 {
+    // SAFETY: `SYS_gettid` takes no arguments and returns the caller thread ID.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    if tid > 0 {
+        tid as u32
+    } else {
+        std::process::id()
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn current_tid() -> u32 {
+    std::process::id()
 }
 
 /// Appends Linux `perf` map entries (`<hex_addr> <hex_size> <symbol>\n`) to `/tmp/perf-<pid>.map`.
@@ -1086,15 +1125,124 @@ fn write_perf_map_entries(inner: &ModuleInner) {
         let pid = std::process::id();
         let lock = PERF_MAP_FILE.get_or_init(|| {
             let path = format!("/tmp/perf-{pid}.map");
-            Mutex::new((pid, open_verified_perf_map_file(&path)))
+            Mutex::new((pid, open_verified_tmp_profiler_file(&path)))
         });
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if guard.0 != pid {
             let path = format!("/tmp/perf-{pid}.map");
-            *guard = (pid, open_verified_perf_map_file(&path));
+            *guard = (pid, open_verified_tmp_profiler_file(&path));
         }
         if let Some(ref mut f) = guard.1 {
             let _ = f.write_all(buf.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = inner;
+    }
+}
+
+/// Appends hardened Linux `perf` `jitdump` (`JITD` header + `JIT_CODE_LOAD` records) to
+/// `/tmp/jit-<pid>.dump` using the same `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `0o600`, EUID,
+/// and link-count checks as `/tmp/perf-<pid>.map`.
+fn write_jitdump_entries(inner: &ModuleInner) {
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        use std::sync::Mutex;
+
+        const JITHEADER_MAGIC: u32 = 0x4A69_5444;
+        const JITHEADER_VERSION: u32 = 1;
+        const JITHEADER_SIZE: u32 = 40;
+        const JIT_CODE_LOAD: u32 = 0;
+        #[cfg(target_arch = "x86_64")]
+        const ELF_MACH: u32 = 62;
+        #[cfg(target_arch = "aarch64")]
+        const ELF_MACH: u32 = 183;
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        const ELF_MACH: u32 = 0;
+
+        static JITDUMP_FILE: OnceLock<Mutex<(u32, u64, Option<File>)>> = OnceLock::new();
+
+        let syms = inner.symtab();
+        if syms.is_empty() {
+            return;
+        }
+        let pid = std::process::id();
+        let tid = current_tid();
+        let lock = JITDUMP_FILE.get_or_init(|| {
+            let path = format!("/tmp/jit-{pid}.dump");
+            Mutex::new((pid, 0, open_verified_tmp_profiler_file(&path)))
+        });
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != pid {
+            let path = format!("/tmp/jit-{pid}.dump");
+            *guard = (pid, 0, open_verified_tmp_profiler_file(&path));
+        }
+        let (_, ref mut next_code_idx, ref mut file_opt) = *guard;
+        let Some(file) = file_opt.as_mut() else {
+            return;
+        };
+        let need_header = file.metadata().map(|m| m.len() == 0).unwrap_or(false);
+        let mut out = Vec::with_capacity(syms.len() * 128 + if need_header { 40 } else { 0 });
+        if need_header {
+            let ts = monotonic_timestamp_ns();
+            out.extend_from_slice(&JITHEADER_MAGIC.to_le_bytes());
+            out.extend_from_slice(&JITHEADER_VERSION.to_le_bytes());
+            out.extend_from_slice(&JITHEADER_SIZE.to_le_bytes());
+            out.extend_from_slice(&ELF_MACH.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&pid.to_le_bytes());
+            out.extend_from_slice(&ts.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+        let mut sym_name = String::with_capacity(64);
+        for sym in syms {
+            let size = sym.end_addr.saturating_sub(sym.start_addr);
+            if size == 0 {
+                continue;
+            }
+            sym_name.clear();
+            if let Some(ref name) = sym.name {
+                let _ = write!(
+                    sym_name,
+                    "wasm[mod{}]::func[{}]::",
+                    inner.id, sym.func_index
+                );
+                push_sanitized_perf_symbol(&mut sym_name, name);
+            } else {
+                let _ = write!(sym_name, "wasm[mod{}]::func[{}]", inner.id, sym.func_index);
+            }
+            sym_name.push('\0');
+            let Some(total_size) = 16usize
+                .checked_add(40)
+                .and_then(|v| v.checked_add(sym_name.len()))
+                .and_then(|v| v.checked_add(size))
+                .and_then(|v| u32::try_from(v).ok())
+            else {
+                continue;
+            };
+            let ts = monotonic_timestamp_ns();
+            let code_index = *next_code_idx;
+            *next_code_idx = next_code_idx.wrapping_add(1);
+            // SAFETY: `sym.start_addr..sym.end_addr` is inside the immutable RX `.text` segment
+            // owned by `inner.so` for the duration of this call.
+            let code = unsafe { std::slice::from_raw_parts(sym.start_addr as *const u8, size) };
+            out.extend_from_slice(&JIT_CODE_LOAD.to_le_bytes());
+            out.extend_from_slice(&total_size.to_le_bytes());
+            out.extend_from_slice(&ts.to_le_bytes());
+            out.extend_from_slice(&pid.to_le_bytes());
+            out.extend_from_slice(&tid.to_le_bytes());
+            out.extend_from_slice(&(sym.start_addr as u64).to_le_bytes());
+            out.extend_from_slice(&(sym.start_addr as u64).to_le_bytes());
+            out.extend_from_slice(&(size as u64).to_le_bytes());
+            out.extend_from_slice(&code_index.to_le_bytes());
+            out.extend_from_slice(sym_name.as_bytes());
+            out.extend_from_slice(code);
+        }
+        if !out.is_empty() {
+            let _ = file.write_all(&out);
         }
     }
     #[cfg(not(unix))]
@@ -1244,7 +1392,8 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
         .cache
         .as_ref()
         .and_then(|c| c.config().directory().map(|p| p.to_path_buf()));
-    let cache_key_salt = inc_cache_dir.as_ref().map(|_| host_cache_salt());
+    let cache_key_salt =
+        (inc_cache_dir.is_some() || cfg.resident_incremental_cache).then(host_cache_salt);
     X64CompileOptions {
         target: X64Target::StoreCdylib,
         store_context_restore: policy,
@@ -1252,6 +1401,8 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
         opt: cfg.opt_level != OptLevel::None,
         optimize_for_size: cfg.opt_level == OptLevel::SpeedAndSize,
         spectre_mitigations: cfg.spectre_mitigations,
+        debug_info: cfg.debug_info,
+        consume_fuel: cfg.consume_fuel,
         verify: false,
         jobs: if cfg.parallel_compilation { 0 } else { 1 },
         inc_cache_dir,
@@ -1283,6 +1434,8 @@ fn aarch64_store_options(engine: &Engine, policy: crate::StoreContextRestore) ->
         optimize: cfg.opt_level != OptLevel::None,
         optimize_for_size: cfg.opt_level == OptLevel::SpeedAndSize,
         spectre_mitigations: cfg.spectre_mitigations,
+        debug_info: cfg.debug_info,
+        consume_fuel: cfg.consume_fuel,
         verify: false,
         jobs: if cfg.parallel_compilation { 0 } else { 1 },
         inc_cache_dir,
@@ -1313,6 +1466,14 @@ pub(crate) fn compile_wasm_so(
     #[cfg(target_arch = "x86_64")]
     {
         let opts = x64_store_options(engine, policy);
+        if defined_order.is_empty()
+            && outline.is_empty()
+            && let Some(ref session) = engine.inner.aot_session
+        {
+            return session
+                .compile_x64(wasm_bytes, &opts)
+                .map_err(|e| Error::msg(format!("wtime-aot x64 compile failed: {e}")));
+        }
         wtime_aot::x64::compile_wasm_to_x64_so_with_layout_and_outline(
             wasm_bytes,
             &opts,
@@ -2525,20 +2686,20 @@ mod tests {
         std::fs::write(&target, "keep").unwrap();
         let link = dir.join("symlink.map");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert!(open_verified_perf_map_file(link.to_str().unwrap()).is_none());
+        assert!(open_verified_tmp_profiler_file(link.to_str().unwrap()).is_none());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
 
         // 2. FIFO without reader -> rejected without blocking; FIFO with open reader -> rejected by fstat.
         let fifo = dir.join("fifo.map");
         let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-        assert!(open_verified_perf_map_file(fifo.to_str().unwrap()).is_none());
+        assert!(open_verified_tmp_profiler_file(fifo.to_str().unwrap()).is_none());
         let _reader = std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK)
             .open(&fifo)
             .unwrap();
-        assert!(open_verified_perf_map_file(fifo.to_str().unwrap()).is_none());
+        assert!(open_verified_tmp_profiler_file(fifo.to_str().unwrap()).is_none());
         drop(_reader);
 
         // 3. Hardlink (`nlink > 1`) -> rejected.
@@ -2546,16 +2707,16 @@ mod tests {
         let hard_b = dir.join("hard_b");
         std::fs::write(&hard_a, "x").unwrap();
         std::fs::hard_link(&hard_a, &hard_b).unwrap();
-        assert!(open_verified_perf_map_file(hard_b.to_str().unwrap()).is_none());
+        assert!(open_verified_tmp_profiler_file(hard_b.to_str().unwrap()).is_none());
 
         // 4. Directory -> rejected.
         let subdir = dir.join("subdir.map");
         std::fs::create_dir(&subdir).unwrap();
-        assert!(open_verified_perf_map_file(subdir.to_str().unwrap()).is_none());
+        assert!(open_verified_tmp_profiler_file(subdir.to_str().unwrap()).is_none());
 
         // 5. Fresh regular file -> accepted with private 0o600 permissions.
         let good = dir.join("good.map");
-        let file = open_verified_perf_map_file(good.to_str().unwrap())
+        let file = open_verified_tmp_profiler_file(good.to_str().unwrap())
             .expect("fresh regular file should open cleanly");
         let meta = file.metadata().unwrap();
         assert!(meta.is_file());

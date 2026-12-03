@@ -2082,12 +2082,6 @@ fn admit_x64_module_for_target_inner(
                 mt.page_size_log2
             ));
         }
-        if is_store && mt.page_size_log2 != 16 {
-            return Err(format!(
-                "x64: custom memory page size (2^{}) on memory {mi} is not supported for StoreCdylib",
-                mt.page_size_log2
-            ));
-        }
         let max_limit = if is_mem64 {
             MAX_MEM64_PAGES
         } else if mt.page_size_log2 == 0 {

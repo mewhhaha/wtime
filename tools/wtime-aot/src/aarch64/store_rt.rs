@@ -28,15 +28,15 @@ use crate::x64::{
     HELPER_EXTRA_MEM_FILL, HELPER_EXTRA_MEM_GROW, HELPER_GC_ARRAY_COPY, HELPER_GC_ARRAY_FILL,
     HELPER_GC_ARRAY_FILL_RAW, HELPER_GC_ARRAY_INIT_DATA, HELPER_GC_ARRAY_INIT_ELEM,
     HELPER_GC_COLLECT, HELPER_INITIALIZE, HELPER_MEM_COPY, HELPER_MEM_FILL, HELPER_MEM_GROW,
-    HELPER_MEM_INIT, HELPER_STORE_EXN_ALLOC, HELPER_TABLE_COPY, HELPER_TABLE_FILL,
-    HELPER_TABLE_GROW, HELPER_TABLE_INIT, OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, OFF_STORE_CANON_MAP,
-    OFF_STORE_ELEM_BUF_PTR, OFF_STORE_FUNC_REFS, OFF_STORE_MEM_DESCS, OFF_STORE_PTR,
-    OFF_STORE_TABLE_DESCS, STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN,
+    HELPER_MEM_INIT, HELPER_STORE_EXN_ALLOC, HELPER_STORE_FUEL_YIELD, HELPER_TABLE_COPY,
+    HELPER_TABLE_FILL, HELPER_TABLE_GROW, HELPER_TABLE_INIT, OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES,
+    OFF_STORE_CANON_MAP, OFF_STORE_ELEM_BUF_PTR, OFF_STORE_FUNC_REFS, OFF_STORE_MEM_DESCS,
+    OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN,
     STORE_OFF_EXN_ALLOC_FN, STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, STORE_OFF_MEM_GROW_FN,
     STORE_OFF_RET_SPILL_PTR, STORE_OFF_TABLE_GROW_FN, TRAP_ALLOC_FAILED, TRAP_INDIRECT_CALL,
     TRAP_OOB, TRAP_TABLE_OOB,
 };
-pub use crate::x64::{OFF_STORE_FUEL, TRAP_OUT_OF_FUEL};
+pub use crate::x64::{OFF_STORE_FUEL, STORE_OFF_FUEL_YIELD_FN, TRAP_OUT_OF_FUEL};
 
 const ALL_Q_REGS: [(VReg, VReg); 16] = [
     (VReg::V0, VReg::V1),
@@ -422,6 +422,10 @@ pub fn emit_a64_store_helpers(
         out.push((HELPER_STORE_EXN_ALLOC, emit_a64_store_exn_alloc_stub()?));
     }
 
+    if layout.consume_fuel {
+        out.push((HELPER_STORE_FUEL_YIELD, emit_a64_store_fuel_yield_stub()?));
+    }
+
     Ok(out)
 }
 
@@ -526,6 +530,68 @@ fn emit_a64_store_gc_collect_stub(outline_bump: bool) -> Result<A64Asm, String> 
     }
     a.add_imm(true, Reg::SP, Reg::SP, 704);
     a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
+    a.ret();
+    a.finish()?;
+    Ok(a)
+}
+
+/// Preserve-all wrapper for `HELPER_STORE_FUEL_YIELD`:
+/// - Entry: `X17 (SGP2) = cost`, `X28 (CTX_REG) = Ctx*`, `LR = caller Wasm return PC`.
+/// - If `ctx->store_ptr == NULL` or `store->fuel_yield_fn == NULL`, immediately returns
+///   `W16 (SGP1) = TRAP_OUT_OF_FUEL`.
+/// - Otherwise preserves ALL GP regs (including canonical `X19..X23` root slots below `(FP, LR)`
+///   matching `HELPER_GC_COLLECT` for GC-during-suspend stack walking) and `Q0..Q31`, calls
+///   `store->fuel_yield_fn(store_ptr [X0], ctx_ptr [X1], ret_rsp [X2], cost [X3]) -> u32 [W0]`,
+///   and returns the trap status (`0` = resumed, nonzero = trap) in `W16 (SGP1)`.
+fn emit_a64_store_fuel_yield_stub() -> Result<A64Asm, String> {
+    let mut a = A64Asm::new();
+    let lbl_trap_oof = a.new_label();
+
+    a.ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
+    a.cbz(true, SGP1, lbl_trap_oof);
+    a.ldr_uimm(true, SGP1, SGP1, STORE_OFF_FUEL_YIELD_FN as u32);
+    a.cbz(true, SGP1, lbl_trap_oof);
+
+    a.stp_x_pre(Reg::FP, Reg::LR, Reg::SP, -16);
+    a.mov_r(true, Reg::FP, Reg::SP);
+    a.sub_imm(true, Reg::SP, Reg::SP, 704);
+    a.stp_x(Reg::X0, Reg::X1, Reg::SP, 0);
+    a.stp_x(Reg::X2, Reg::X3, Reg::SP, 16);
+    a.stp_x(Reg::X4, Reg::X5, Reg::SP, 32);
+    a.stp_x(Reg::X6, Reg::X7, Reg::SP, 48);
+    a.stp_x(Reg::X8, Reg::X9, Reg::SP, 64);
+    a.stp_x(Reg::X10, Reg::X11, Reg::SP, 80);
+    a.stp_x(Reg::X12, Reg::X13, Reg::SP, 96);
+    a.stp_x(Reg::X14, Reg::X15, Reg::SP, 112);
+    a.str_uimm(true, Reg::X17, Reg::SP, 128);
+    emit_root_registers(&mut a, 704, false);
+    emit_save_q0_31(&mut a, 144);
+
+    a.ldr_uimm(true, Reg::X0, CTX_REG, OFF_STORE_PTR as u32);
+    a.mov_r(true, Reg::X1, CTX_REG);
+    a.add_imm(true, Reg::X2, Reg::SP, 712); // SP + 704 + 8 == SP_caller - 8 (LR slot!)
+    a.mov_r(true, Reg::X3, SGP2);
+    a.ldr_uimm(true, Reg::X9, Reg::X0, STORE_OFF_FUEL_YIELD_FN as u32);
+    a.blr(Reg::X9);
+    a.mov_r(false, SGP1, Reg::X0);
+
+    emit_restore_q0_31(&mut a, 144);
+    a.ldp_x(Reg::X0, Reg::X1, Reg::SP, 0);
+    a.ldp_x(Reg::X2, Reg::X3, Reg::SP, 16);
+    a.ldp_x(Reg::X4, Reg::X5, Reg::SP, 32);
+    a.ldp_x(Reg::X6, Reg::X7, Reg::SP, 48);
+    a.ldp_x(Reg::X8, Reg::X9, Reg::SP, 64);
+    a.ldp_x(Reg::X10, Reg::X11, Reg::SP, 80);
+    a.ldp_x(Reg::X12, Reg::X13, Reg::SP, 96);
+    a.ldp_x(Reg::X14, Reg::X15, Reg::SP, 112);
+    a.ldr_uimm(true, Reg::X17, Reg::SP, 128);
+    emit_root_registers(&mut a, 704, true);
+    a.add_imm(true, Reg::SP, Reg::SP, 704);
+    a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
+    a.ret();
+
+    a.bind(lbl_trap_oof);
+    a.mov_imm32(SGP1, TRAP_OUT_OF_FUEL);
     a.ret();
     a.finish()?;
     Ok(a)

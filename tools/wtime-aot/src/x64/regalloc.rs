@@ -88,6 +88,8 @@ pub struct AllocConfig {
     pub coalesce_joins: bool,
     /// Host-bound read-only memories eligible for per-function descriptor caching.
     pub host_ro_mem_mask: u64,
+    /// True when native `StoreCdylib` fuel metering (`OFF_STORE_FUEL`) is enabled.
+    pub consume_fuel: bool,
 }
 
 impl AllocConfig {
@@ -463,6 +465,10 @@ pub fn layout_rets(tys: &[Ty]) -> Result<AbiLayout, String> {
     let stack_bytes = for_each_ret_slot(tys.iter().copied(), |_, s| slots.push(s))?;
     Ok(AbiLayout { slots, stack_bytes })
 }
+
+/// Sentinel `SafepointPlan::inst_idx` denoting a block-entry safepoint (used by resumable
+/// native fuel-yield checks at function entry `bb0` and loop headers).
+pub const SAFEPOINT_BLOCK_ENTRY: u32 = u32::MAX - 1;
 
 /// Precise GC stack map plan for a single safepoint inside a function.
 ///
@@ -1466,6 +1472,18 @@ pub fn allocate_with_config_and_scratch(
             }
         }
         tick += 2;
+        if cfg.is_store && cfg.consume_fuel && (bid == 0 || bb.is_loop_header) {
+            // `HELPER_STORE_FUEL_YIELD` is preserve-all, but requires 16B stack alignment before `call`.
+            clobbers.push(Clobber {
+                pos: tick,
+                gp_mask: 0,
+                xmm_mask: 0,
+            });
+            if ir.uses_gc {
+                gc_safepoint_pos.push(tick);
+                gc_safepoint_blocks[oi] = true;
+            }
+        }
         for inst in &bb.insts {
             scan_steps += 1;
             if let Some(bg) = budget
@@ -3970,7 +3988,11 @@ pub fn allocate_with_config_and_scratch(
     // On function entry, `call` pushed an 8-byte return address so `rsp % 16 == 8`.
     // Pushing `k` callee-saved regs shifts `rsp` by `8*k`. We want `(8 + 8*k + frame_size) % 16 == 0`.
     let pushes_bytes = (1 + used_callee_gp.len()) as i32 * 8;
-    let frame_size = if raw_frame == 0 && clobbers.is_empty() && gc_safepoint_pos.is_empty() {
+    let frame_size = if raw_frame == 0
+        && clobbers.is_empty()
+        && gc_safepoint_pos.is_empty()
+        && !(cfg.is_store && cfg.consume_fuel)
+    {
         0
     } else {
         let total = pushes_bytes
@@ -4261,6 +4283,19 @@ pub fn allocate_with_config_and_scratch(
                         &mut safepoints,
                     )?;
                 }
+            }
+            if cfg.is_store && cfg.consume_fuel && (bid == 0 || bb.is_loop_header) {
+                snapshot_plan(
+                    bid,
+                    SAFEPOINT_BLOCK_ENTRY,
+                    true,
+                    true,
+                    live_vals,
+                    live_stamp,
+                    stamp,
+                    &locs,
+                    &mut safepoints,
+                )?;
             }
         }
         super::sort::sort_by_u64_u64_key(&mut safepoints, |sp| {

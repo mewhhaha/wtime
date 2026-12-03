@@ -104,6 +104,8 @@ struct Lower<'a> {
     wide_slow_tramps: Vec<(Label, Label, u32, ValRange)>,
     /// Cold out-of-line `HELPER_GC_COLLECT` slow-path stubs for inline GC bump allocation.
     gc_alloc_stubs: Vec<ColdGcAllocStub>,
+    /// Cold out-of-line `HELPER_STORE_FUEL_YIELD` stubs for resumable native fuel checks.
+    fuel_yield_stubs: Vec<ColdFuelStub>,
     bump_helpers: HashMap<SharedGcKey, Label>,
     outline_fixed_alloc: bool,
     outline_store_alloc: bool,
@@ -139,6 +141,13 @@ struct Lower<'a> {
     /// Incoming integer arguments still in their ABI registers after the
     /// prologue moves. These aliases expire as soon as body code is emitted.
     entry_call_args: Option<(usize, [Option<Val>; CALL_GP_ARGS.len()])>,
+}
+
+struct ColdFuelStub {
+    slow_lbl: Label,
+    retry_lbl: Label,
+    bb: u32,
+    cost: u32,
 }
 
 #[derive(Clone, Copy, Default)]

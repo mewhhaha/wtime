@@ -44,6 +44,7 @@ pub enum Inlining {
 pub enum Enabled {
     No,
     Yes,
+    Auto,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,7 +147,9 @@ pub struct PoolingAllocatorMetrics {
     pub(crate) active_instances: usize,
     pub(crate) active_memories: usize,
     pub(crate) active_tables: usize,
+    pub(crate) active_stacks: usize,
     pub(crate) warm_memory_slots: usize,
+    pub(crate) warm_stack_slots: usize,
 }
 
 impl PoolingAllocatorMetrics {
@@ -166,30 +169,41 @@ impl PoolingAllocatorMetrics {
         self.active_tables as isize
     }
 
+    pub fn stacks(&self) -> isize {
+        self.active_stacks as isize
+    }
+
     pub fn warm_memory_slots(&self) -> usize {
         self.warm_memory_slots
+    }
+
+    pub fn warm_stack_slots(&self) -> usize {
+        self.warm_stack_slots
     }
 }
 
 /// Cross-Store resource limits and warm virtual-memory reservation pooling configuration.
 ///
-/// Pooled engines reuse scrubbed `4 GiB + 32 MiB` anonymous linear-memory reservations across
-/// Stores without `mmap`/`munmap` churn and enforce `total_gc_heaps`, `total_core_instances`,
-/// `total_memories`, and `total_tables` concurrently across all Stores sharing the `Engine`.
+/// Pooled engines reuse scrubbed `4 GiB + 32 MiB` anonymous linear-memory reservations and
+/// guarded guest fiber stacks across Stores without `mmap`/`munmap` churn and enforce
+/// `total_gc_heaps`, `total_core_instances`, `total_memories`, `total_tables`, and
+/// `total_stacks` concurrently across all Stores sharing the `Engine`.
 #[derive(Clone, Debug)]
 pub struct PoolingAllocationConfig {
-    unsupported_pool_count: Option<&'static str>,
     memory_protection_keys: Enabled,
+    max_memory_protection_keys: usize,
     pub(crate) max_gc_heap_size: usize,
     pub(crate) total_gc_heaps: u32,
     pub(crate) total_core_instances: u32,
     pub(crate) total_memories: u32,
     pub(crate) total_tables: u32,
+    pub(crate) total_stacks: u32,
     pub(crate) max_unused_warm_slots: u32,
     pub(crate) max_memory_size: Option<usize>,
     pub(crate) max_core_instance_size: usize,
     pub(crate) memory_keep_resident: usize,
     pub(crate) gc_heap_keep_resident: usize,
+    pub(crate) async_stack_keep_resident: usize,
     pub(crate) table_elements: Option<usize>,
     pub(crate) max_memories_per_module: u32,
     pub(crate) max_tables_per_module: u32,
@@ -204,29 +218,31 @@ impl Default for PoolingAllocationConfig {
 impl PoolingAllocationConfig {
     pub fn new() -> Self {
         Self {
-            unsupported_pool_count: None,
             memory_protection_keys: Enabled::No,
+            max_memory_protection_keys: crate::mpk::MAX_HARDWARE_PKEYS,
             max_gc_heap_size: crate::gc::SEMI_SPACE_RESERVE_BYTES,
             total_gc_heaps: 1000,
             total_core_instances: 1000,
             total_memories: 1000,
             total_tables: 1000,
+            total_stacks: 1000,
             max_unused_warm_slots: 100,
             max_memory_size: None,
             max_core_instance_size: 64 << 20,
             memory_keep_resident: 0,
             gc_heap_keep_resident: 0,
+            async_stack_keep_resident: 0,
             table_elements: None,
             max_memories_per_module: 4,
             max_tables_per_module: 4,
         }
     }
 
-    pub(crate) fn check_memory_max(&self, max_pages: Option<u64>) -> Result<()> {
+    pub(crate) fn check_memory_max(&self, max_pages: Option<u64>, page_size: u64) -> Result<()> {
         let Some(limit) = self.max_memory_size else {
             return Ok(());
         };
-        let pages = limit as u64 / crate::memory::WASM_PAGE_BYTES;
+        let pages = (limit as u64) / page_size.max(1);
         if max_pages.is_none_or(|max| max > pages) {
             return Err(Error::msg(
                 "pool requires a declared memory maximum within max_memory_size",
@@ -247,13 +263,15 @@ impl PoolingAllocationConfig {
         {
             return Err(Error::msg("pool max_memories_per_module exceeded"));
         }
-        for max in meta
+        for (mi, max) in meta
             .imported_mems
             .iter()
             .map(|m| m.4)
             .chain(meta.defined_mems.iter().map(|m| m.3))
+            .enumerate()
         {
-            self.check_memory_max(max)?;
+            let page_size = 1u64 << meta.mem_page_size_log2(mi);
+            self.check_memory_max(max, page_size)?;
         }
         if meta.imported_tables.len() + meta.defined_tables.len()
             > self.max_tables_per_module as usize
@@ -348,12 +366,15 @@ impl PoolingAllocationConfig {
         self
     }
 
-    pub fn total_stacks(&mut self, _count: u32) -> &mut Self {
-        self.unsupported_pool_count = Some("total_stacks");
+    /// Maximum number of concurrent managed guest fiber stacks across all Stores sharing this
+    /// pooled `Engine`. Exceeding this cap fails with [`PoolConcurrencyLimitError`].
+    pub fn total_stacks(&mut self, count: u32) -> &mut Self {
+        self.total_stacks = count;
         self
     }
 
-    pub fn async_stack_keep_resident(&mut self, _bytes: usize) -> &mut Self {
+    pub fn async_stack_keep_resident(&mut self, bytes: usize) -> &mut Self {
+        self.async_stack_keep_resident = bytes;
         self
     }
 
@@ -370,12 +391,17 @@ impl PoolingAllocationConfig {
         self
     }
 
-    pub fn max_memory_protection_keys(&mut self, _count: usize) -> &mut Self {
+    pub fn max_memory_protection_keys(&mut self, count: usize) -> &mut Self {
+        self.max_memory_protection_keys = count.clamp(1, crate::mpk::MAX_HARDWARE_PKEYS);
         self
     }
 
-    /// `Enabled::Yes` requires MPK isolation and causes Engine creation to
-    /// fail on this host. The default and `Enabled::No` allow ordinary mappings.
+    /// Configures x86-64 Linux hardware Memory Protection Keys (MPK / PKU) for private linear
+    /// memory isolation.
+    ///
+    /// - `Enabled::Yes`: requires hardware MPK support; fails closed if unavailable.
+    /// - `Enabled::Auto`: enables hardware MPK when supported, falling back silently otherwise.
+    /// - `Enabled::No` (default): ordinary mappings without PKU tagging.
     pub fn memory_protection_keys(&mut self, enabled: Enabled) -> &mut Self {
         self.memory_protection_keys = enabled;
         self
@@ -408,6 +434,7 @@ pub struct WasmFeatures {
     pub simd: bool,
     pub relaxed_simd: bool,
     pub memory64: bool,
+    pub custom_page_sizes: bool,
 }
 
 impl WasmFeatures {
@@ -441,6 +468,9 @@ impl WasmFeatures {
     pub fn simd(&self) -> bool {
         self.simd
     }
+    pub fn custom_page_sizes(&self) -> bool {
+        self.custom_page_sizes
+    }
 }
 
 /// Configuration builder for `Engine`.
@@ -465,6 +495,7 @@ pub struct Config {
     pub(crate) wasm_simd: bool,
     pub(crate) wasm_relaxed_simd: bool,
     pub(crate) wasm_memory64: bool,
+    pub(crate) wasm_custom_page_sizes: bool,
     pub(crate) gc_heap_initial_size: u64,
     pub(crate) gc_heap_reservation: u64,
     pub(crate) gc_heap_guard_size: u64,
@@ -476,11 +507,15 @@ pub struct Config {
     pub(crate) module_version: ModuleVersionStrategy,
     pub(crate) parallel_compilation: bool,
     pub(crate) backtrace_details: WasmBacktraceDetails,
+    pub(crate) debug_info: bool,
     pub(crate) profiler_perf_map: bool,
+    pub(crate) profiler_jitdump: bool,
+    pub(crate) resident_incremental_cache: bool,
     pub(crate) cache: Option<Cache>,
     pub(crate) consume_fuel: bool,
     pub(crate) epoch_interruption: bool,
     pub(crate) spectre_mitigations: bool,
+    pub(crate) memory_protection_keys: Enabled,
 }
 
 impl Default for Config {
@@ -511,6 +546,7 @@ impl Config {
             wasm_simd: true,
             wasm_relaxed_simd: true,
             wasm_memory64: true,
+            wasm_custom_page_sizes: true,
             gc_heap_initial_size: 4 << 20,
             gc_heap_reservation: crate::gc::SEMI_SPACE_RESERVE_BYTES as u64,
             gc_heap_guard_size: 32 << 20,
@@ -522,11 +558,15 @@ impl Config {
             module_version: ModuleVersionStrategy::WasmtimeVersion,
             parallel_compilation: true,
             backtrace_details: WasmBacktraceDetails::Disable,
+            debug_info: false,
             profiler_perf_map: false,
+            profiler_jitdump: false,
+            resident_incremental_cache: false,
             cache: None,
             consume_fuel: false,
             epoch_interruption: false,
             spectre_mitigations: false,
+            memory_protection_keys: Enabled::No,
         }
     }
 
@@ -547,6 +587,13 @@ impl Config {
     /// and bulk memory/table helpers) for compiled `StoreCdylib` modules. Default is `false`.
     pub fn spectre_mitigations(&mut self, enable: bool) -> &mut Self {
         self.spectre_mitigations = enable;
+        self
+    }
+
+    /// Opt-in x86-64 Linux hardware Memory Protection Keys (MPK / PKU) linear-memory isolation
+    /// (`Enabled::Yes` fails closed when unavailable; `Enabled::Auto` enables opportunistically).
+    pub fn memory_protection_keys(&mut self, enabled: Enabled) -> &mut Self {
+        self.memory_protection_keys = enabled;
         self
     }
 
@@ -653,6 +700,12 @@ impl Config {
         self
     }
 
+    /// Enables or disables the WebAssembly `custom-page-sizes` proposal (`pagesize 1` / `65536`).
+    pub fn wasm_custom_page_sizes(&mut self, enable: bool) -> &mut Self {
+        self.wasm_custom_page_sizes = enable;
+        self
+    }
+
     pub fn gc_heap_initial_size(&mut self, bytes: u64) -> &mut Self {
         self.gc_heap_initial_size = bytes.max(64 * 1024);
         self
@@ -753,7 +806,10 @@ impl Config {
         Ok(self)
     }
 
-    pub fn debug_info(&mut self, _enable: bool) -> &mut Self {
+    /// Emits DWARF `.eh_frame` (CIE/FDE unwind records) and `.debug_line` (Wasm byte-offset
+    /// line tables) in compiled `StoreCdylib` ELF images for native debuggers and profilers.
+    pub fn debug_info(&mut self, enable: bool) -> &mut Self {
+        self.debug_info = enable;
         self
     }
 
@@ -768,9 +824,25 @@ impl Config {
         self
     }
 
-    /// Charges one unit per guest entry or instance initialization. Use
-    /// [`crate::InterruptHandle`] to preempt running native code, or `wtime-runtime`
-    /// for deterministic source-level instruction fuel.
+    /// When enabled on Unix hosts, writes hardened Linux `perf` `jitdump` (`JITD` header +
+    /// `JIT_CODE_LOAD` records) to `/tmp/jit-<pid>.dump` when a [`crate::Module`] is loaded.
+    pub fn profiler_jitdump(&mut self, enable: bool) -> &mut Self {
+        self.profiler_jitdump = enable;
+        self
+    }
+
+    /// Attaches a resident in-RAM `wtime_aot::x64::WtimeAotSession` to the [`Engine`] so
+    /// repeated `Module::new` rebuilds on x86-64 reuse unchanged compiled functions directly
+    /// from memory without disk cache reload I/O.
+    pub fn enable_resident_incremental_cache(&mut self, enable: bool) -> &mut Self {
+        self.resident_incremental_cache = enable;
+        self
+    }
+
+    /// Enables native backedge and entry fuel metering (`[CTX + OFF_STORE_FUEL]`) on compiled
+    /// `StoreCdylib` modules. Exhausting fuel traps with [`crate::Trap::OutOfFuel`] while leaving
+    /// remaining fuel intact; combine with [`crate::Store::fuel_async_yield_interval`] for
+    /// cooperative async slicing on guest fibers.
     pub fn consume_fuel(&mut self, enable: bool) -> &mut Self {
         self.consume_fuel = enable;
         self
@@ -819,12 +891,16 @@ pub(crate) struct EnginePool {
     pub(crate) max_instances: usize,
     pub(crate) max_memories: usize,
     pub(crate) max_tables: usize,
+    pub(crate) max_stacks: usize,
     pub(crate) max_unused_warm_slots: usize,
+    pub(crate) async_stack_keep_resident: usize,
     pub(crate) active_stores: AtomicUsize,
     pub(crate) active_instances: AtomicUsize,
     pub(crate) active_memories: AtomicUsize,
     pub(crate) active_tables: AtomicUsize,
+    pub(crate) active_stacks: AtomicUsize,
     pub(crate) free_memories: Mutex<Vec<PooledMemoryReservation>>,
+    pub(crate) free_stacks: Mutex<Vec<crate::fiber::FiberStack>>,
 }
 
 impl EnginePool {
@@ -834,12 +910,16 @@ impl EnginePool {
             max_instances: p.total_core_instances as usize,
             max_memories: p.total_memories as usize,
             max_tables: p.total_tables as usize,
+            max_stacks: p.total_stacks as usize,
             max_unused_warm_slots: p.max_unused_warm_slots as usize,
+            async_stack_keep_resident: p.async_stack_keep_resident,
             active_stores: AtomicUsize::new(0),
             active_instances: AtomicUsize::new(0),
             active_memories: AtomicUsize::new(0),
             active_tables: AtomicUsize::new(0),
+            active_stacks: AtomicUsize::new(0),
             free_memories: Mutex::new(Vec::new()),
+            free_stacks: Mutex::new(Vec::new()),
         }
     }
 
@@ -874,6 +954,25 @@ impl EnginePool {
         }
         // Otherwise `slot` drops here and calls `munmap`.
     }
+
+    pub(crate) fn pop_warm_stack(&self, usable_bytes: usize) -> Option<crate::fiber::FiberStack> {
+        let mut free = self.free_stacks.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = free
+            .iter()
+            .rposition(|slot| slot.usable_bytes >= usable_bytes)?;
+        Some(free.swap_remove(pos))
+    }
+
+    pub(crate) fn push_warm_stack(&self, slot: crate::fiber::FiberStack) {
+        if self.max_unused_warm_slots == 0 {
+            return;
+        }
+        let mut free = self.free_stacks.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < self.max_unused_warm_slots {
+            free.push(slot);
+        }
+        // Otherwise `slot` drops here and calls `munmap`.
+    }
 }
 
 pub(crate) struct EpochStoreEntry {
@@ -891,10 +990,15 @@ pub(crate) struct EngineInner {
     pub(crate) types_version: AtomicU64,
     /// Cross-Store pooling state (`None` for OnDemand).
     pub(crate) pool: Option<Arc<EnginePool>>,
+    /// Opt-in x86-64 Linux hardware Memory Protection Key pool (`None` when disabled/unsupported).
+    pub(crate) mpk_pool: Option<Arc<crate::mpk::MpkPool>>,
     /// Monotonic Engine epoch counter incremented via `Engine::increment_epoch`.
     pub(crate) epoch: AtomicU64,
     /// Active Stores registered for epoch interruption (removed automatically on `Store::drop`).
     pub(crate) epoch_stores: Mutex<Vec<EpochStoreEntry>>,
+    /// Opt-in resident in-RAM incremental compilation session (`Config::enable_resident_incremental_cache`).
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) aot_session: Option<wtime_aot::x64::WtimeAotSession>,
     /// Cached compiled `.so` modules keyed by blake/fnv/sha hash when needed.
     pub(crate) _extra: Mutex<HashMap<u64, ()>>,
 }
@@ -954,17 +1058,13 @@ impl Engine {
         config.wasm_gc &= config.gc_support && config.wasm_function_references;
         config.wasm_relaxed_simd &= config.wasm_simd;
         config.shared_memory &= config.wasm_threads;
-        let pool = match &config.allocation_strategy {
-            InstanceAllocationStrategy::OnDemand => None,
+        let (pool, mpk_mode, max_mpk_keys) = match &config.allocation_strategy {
+            InstanceAllocationStrategy::OnDemand => (
+                None,
+                config.memory_protection_keys,
+                crate::mpk::MAX_HARDWARE_PKEYS,
+            ),
             InstanceAllocationStrategy::Pooling(p) => {
-                if p.memory_protection_keys == Enabled::Yes {
-                    return Err(Error::msg("memory protection keys (MPK) are unsupported"));
-                }
-                if let Some(setting) = p.unsupported_pool_count {
-                    return Err(Error::msg(format!(
-                        "cross-Store pool count {setting} is unsupported"
-                    )));
-                }
                 if p.max_gc_heap_size < 64 * 1024 {
                     return Err(Error::msg("pool GC heap cap is below the 64 KiB minimum"));
                 }
@@ -976,10 +1076,28 @@ impl Engine {
                 if let Some(limit) = p.max_memory_size {
                     config.memory_reservation = config.memory_reservation.min(limit as u64);
                 }
-                Some(Arc::new(EnginePool::new(p)))
+                let effective_mpk = if p.memory_protection_keys != Enabled::No {
+                    p.memory_protection_keys
+                } else {
+                    config.memory_protection_keys
+                };
+                (
+                    Some(Arc::new(EnginePool::new(p))),
+                    effective_mpk,
+                    p.max_memory_protection_keys,
+                )
             }
         };
+        let mpk_pool = match mpk_mode {
+            Enabled::No => None,
+            Enabled::Yes => Some(crate::mpk::MpkPool::new(max_mpk_keys)?),
+            Enabled::Auto => crate::mpk::MpkPool::new(max_mpk_keys).ok(),
+        };
         let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_arch = "x86_64")]
+        let aot_session = config
+            .resident_incremental_cache
+            .then(wtime_aot::x64::WtimeAotSession::new);
         Ok(Self {
             inner: Arc::new(EngineInner {
                 id,
@@ -988,8 +1106,11 @@ impl Engine {
                 types_snapshot: RwLock::new(Arc::from([])),
                 types_version: AtomicU64::new(0),
                 pool,
+                mpk_pool,
                 epoch: AtomicU64::new(0),
                 epoch_stores: Mutex::new(Vec::new()),
+                #[cfg(target_arch = "x86_64")]
+                aot_session,
                 _extra: Mutex::new(HashMap::new()),
             }),
         })
@@ -997,6 +1118,12 @@ impl Engine {
 
     pub fn same(a: &Engine, b: &Engine) -> bool {
         a.inner.id == b.inner.id
+    }
+
+    /// Returns `true` if x86-64 Linux hardware Memory Protection Keys (MPK / PKU) isolation is
+    /// active on this `Engine`.
+    pub fn is_mpk_active(&self) -> bool {
+        self.inner.mpk_pool.is_some()
     }
 
     pub fn weak(&self) -> EngineWeak {
@@ -1030,6 +1157,24 @@ impl Engine {
 
     pub fn get_spectre_mitigations(&self) -> bool {
         self.inner.config.spectre_mitigations
+    }
+
+    /// Returns the number of defined functions reused from the resident in-RAM incremental
+    /// compilation session on the most recent `Module::new` build (`0` when disabled or cold).
+    pub fn last_incremental_reused_funcs(&self) -> usize {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(ref session) = self.inner.aot_session {
+            return session.last_reused_funcs();
+        }
+        0
+    }
+
+    /// Evicts all cached snapshots held by this `Engine`'s resident incremental compilation session.
+    pub fn clear_resident_incremental_cache(&self) {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(ref session) = self.inner.aot_session {
+            session.clear();
+        }
     }
 
     pub fn get_epoch_interruption(&self) -> bool {
@@ -1160,6 +1305,7 @@ impl Engine {
             simd: c.wasm_simd,
             relaxed_simd: c.wasm_relaxed_simd,
             memory64: c.wasm_memory64,
+            custom_page_sizes: c.wasm_custom_page_sizes,
             ..wtime_aot::x64::module::x64_validate_features()
         }
     }
@@ -1180,6 +1326,7 @@ impl Engine {
             simd: c.wasm_simd,
             relaxed_simd: c.wasm_relaxed_simd,
             memory64: c.wasm_memory64,
+            custom_page_sizes: c.wasm_custom_page_sizes,
         }
     }
 
@@ -1234,6 +1381,12 @@ impl Engine {
             b"validated-feature-policy-v1".hash(&mut h);
         }
         c.consume_fuel.hash(&mut h);
+        if c.debug_info {
+            b"debug-info-v1".hash(&mut h);
+        }
+        if !c.wasm_custom_page_sizes {
+            b"no-custom-page-sizes-v1".hash(&mut h);
+        }
         if c.spectre_mitigations {
             b"spectre-mitigations-v1".hash(&mut h);
         }
@@ -1271,14 +1424,50 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len();
+            let warm_stack_slots = pool
+                .free_stacks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
             PoolingAllocatorMetrics {
                 active_stores: pool.active_stores.load(Ordering::Relaxed),
                 active_instances: pool.active_instances.load(Ordering::Relaxed),
                 active_memories: pool.active_memories.load(Ordering::Relaxed),
                 active_tables: pool.active_tables.load(Ordering::Relaxed),
+                active_stacks: pool.active_stacks.load(Ordering::Relaxed),
                 warm_memory_slots,
+                warm_stack_slots,
             }
         })
+    }
+
+    /// Acquires a guarded guest fiber stack, enforcing `total_stacks` and reusing warm scrubbed
+    /// stacks when this Engine uses `InstanceAllocationStrategy::Pooling`.
+    pub(crate) fn acquire_fiber_stack(&self) -> Result<crate::fiber::PooledFiberStack> {
+        let req_bytes = self.inner.config.async_stack_size;
+        let Some(pool) = &self.inner.pool else {
+            let stack = crate::fiber::FiberStack::allocate(req_bytes)?;
+            return Ok(crate::fiber::PooledFiberStack::new(stack, None));
+        };
+        EnginePool::try_acquire(&pool.active_stacks, pool.max_stacks, "stacks")?;
+        let page = crate::memory::host_page_size();
+        let min_usable = (64 * 1024).max(page * 4);
+        let aligned_req = req_bytes.max(min_usable).saturating_add(page - 1) & !(page - 1);
+        let stack = if let Some(warm) = pool.pop_warm_stack(aligned_req) {
+            warm
+        } else {
+            match crate::fiber::FiberStack::allocate(req_bytes) {
+                Ok(s) => s,
+                Err(err) => {
+                    pool.active_stacks.fetch_sub(1, Ordering::AcqRel);
+                    return Err(err);
+                }
+            }
+        };
+        Ok(crate::fiber::PooledFiberStack::new(
+            stack,
+            Some(Arc::clone(pool)),
+        ))
     }
 
     /// Acquires a pooled Store slot (`total_gc_heaps`) if pooling is configured.

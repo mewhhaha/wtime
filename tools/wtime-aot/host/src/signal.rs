@@ -152,12 +152,26 @@ impl Drop for ThreadAltStack {
     }
 }
 
+static NEXT_THREAD_ALTSTACK_TOKEN: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     static ACTIVE_FRAME: Cell<*mut ActiveWasmFrame> = const { Cell::new(std::ptr::null_mut()) };
     #[cfg(unix)]
     static ALTSTACK_READY: Cell<bool> = const { Cell::new(false) };
     #[cfg(unix)]
     static THREAD_ALTSTACK: ThreadAltStack = ThreadAltStack::install_if_needed();
+    static THREAD_ALTSTACK_TOKEN: u64 = {
+        ensure_thread_altstack();
+        NEXT_THREAD_ALTSTACK_TOKEN.fetch_add(1, Ordering::Relaxed)
+    };
+}
+
+/// Returns a unique per-OS-thread non-zero token, installing this thread's alternate signal
+/// stack lazily on first call. Used by `StoreInner::prepare_guest_entry` so steady-state calls
+/// validate both OS-thread identity and altstack readiness in a single TLS load.
+#[inline(always)]
+pub(crate) fn current_thread_altstack_token() -> u64 {
+    THREAD_ALTSTACK_TOKEN.with(|&tok| tok)
 }
 
 /// Ensures the current OS thread has an alternate signal stack installed before entering guest code.
@@ -192,6 +206,35 @@ pub(crate) unsafe fn pop_active_frame(frame: *mut ActiveWasmFrame) {
         // SAFETY: `frame` was pushed by `push_active_frame`.
         let prev = unsafe { (*frame).prev };
         slot.set(prev);
+    });
+}
+
+/// Temporarily detaches the active-frame chain segment `[ACTIVE_FRAME ..= base_frame]` belonging
+/// to a suspending guest fiber, restoring the enclosing host thread's `ACTIVE_FRAME` pointer.
+#[inline]
+pub(crate) unsafe fn suspend_active_frame_to(
+    base_frame: *mut ActiveWasmFrame,
+) -> *mut ActiveWasmFrame {
+    ACTIVE_FRAME.with(|slot| {
+        let head = slot.get();
+        let host_prev = unsafe { (*base_frame).prev };
+        unsafe { (*base_frame).prev = std::ptr::null_mut() };
+        slot.set(host_prev);
+        head
+    })
+}
+
+/// Re-attaches a suspended guest fiber's detached active-frame segment `[head ..= base_frame]`
+/// onto the current OS thread's `ACTIVE_FRAME` chain on fiber resume.
+#[inline]
+pub(crate) unsafe fn resume_active_frame_chain(
+    head: *mut ActiveWasmFrame,
+    base_frame: *mut ActiveWasmFrame,
+) {
+    ACTIVE_FRAME.with(|slot| {
+        let host_prev = slot.get();
+        unsafe { (*base_frame).prev = host_prev };
+        slot.set(head);
     });
 }
 

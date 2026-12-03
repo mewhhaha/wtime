@@ -169,6 +169,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             let next_frame_size = if alloc.frame_size == 0
                 && alloc.safepoints.is_empty()
                 && !has_clobbering_call_or_helper
+                && !(layout.is_store && layout.consume_fuel)
             {
                 0
             } else {
@@ -229,6 +230,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         edge_tramp_cache: HashMap::new(),
         wide_slow_tramps: Vec::new(),
         gc_alloc_stubs: Vec::new(),
+        fuel_yield_stubs: Vec::new(),
         bump_helpers: HashMap::new(),
         outline_fixed_alloc: false,
         outline_store_alloc: false,
@@ -577,8 +579,10 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     }
     if layout.consume_fuel && !ir.blocks[0].is_loop_header {
         let entry_cost = (ir.blocks[0].insts.len() as u32).clamp(1, i32::MAX as u32);
-        l.emit_fuel_check(entry_cost);
-        if let Some((ref mut code_len, _)) = l.entry_call_args {
+        l.emit_fuel_check(0, entry_cost);
+        if ir.uses_gc {
+            l.entry_call_args = None;
+        } else if let Some((ref mut code_len, _)) = l.entry_call_args {
             *code_len = l.asm.code.len();
         }
     }
@@ -723,7 +727,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         }
         if layout.consume_fuel && bb.is_loop_header {
             let loop_cost = (bb.insts.len() as u32).clamp(1, i32::MAX as u32);
-            l.emit_fuel_check(loop_cost);
+            l.emit_fuel_check(bid, loop_cost);
         }
         let gc_alloc_batch = if let Some(batch) = batches.get_mut(bid as usize) {
             std::mem::take(batch)
@@ -1392,6 +1396,97 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             l.asm.bind(lbl_oom);
             l.asm.add_ri(true, Gp::Rsp, frame_shift);
             l.asm.jmp(trap_alloc);
+            check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
+        }
+    }
+
+    // ---- Cold out-of-line `HELPER_STORE_FUEL_YIELD` stubs ----
+    let fuel_stubs = std::mem::take(&mut l.fuel_yield_stubs);
+    if !fuel_stubs.is_empty() {
+        let ep_trap = l.epilogue_trap_lbl();
+        let pushed_callee_mask = l.pushed_callee_mask();
+        let caller_ret_off = l.frame_caller_ret_off();
+        for (si, stub) in fuel_stubs.into_iter().enumerate() {
+            if let Some(b) = budget
+                && (si & 63) == 0
+            {
+                b.check_deadline()?;
+            }
+            l.asm.bind(stub.slow_lbl);
+            if l.ir.uses_gc {
+                let plan = l
+                    .alloc
+                    .safepoint_for(stub.bb, crate::x64::regalloc::SAFEPOINT_BLOCK_ENTRY)
+                    .ok_or_else(|| {
+                        format!(
+                            "x64: missing SafepointPlan for cold fuel stub fn {} bb{}",
+                            l.ir.func_index, stub.bb
+                        )
+                    })?;
+                let key = store_gc_key(plan);
+                let n_regs = key.spill_gc_regs.len() + key.spill_ext_regs.len();
+                let pad = if n_regs > 0 {
+                    (((n_regs * 8) + 15) & !15) as i32
+                } else {
+                    0
+                };
+                let (stub_gc_slots, stub_ext_slots) = if pad > 0 {
+                    l.asm.sub_ri(true, Gp::Rsp, pad);
+                    let mut slot_i = 0i32;
+                    let mut gslots =
+                        Vec::with_capacity(key.spill_gc_regs.len() + key.gc_slots.len());
+                    let mut eslots =
+                        Vec::with_capacity(key.spill_ext_regs.len() + key.ext_slots.len());
+                    for &g in &key.spill_gc_regs {
+                        l.asm.mov_mr(true, Mem::base_disp(Gp::Rsp, slot_i), g);
+                        gslots.push(slot_i);
+                        slot_i += 8;
+                    }
+                    for &g in &key.spill_ext_regs {
+                        l.asm.mov_mr(true, Mem::base_disp(Gp::Rsp, slot_i), g);
+                        eslots.push(slot_i);
+                        slot_i += 8;
+                    }
+                    for &off in &key.gc_slots {
+                        gslots.push(off + pad);
+                    }
+                    for &off in &key.ext_slots {
+                        eslots.push(off + pad);
+                    }
+                    (gslots, eslots)
+                } else {
+                    (key.gc_slots, key.ext_slots)
+                };
+                l.asm.mov_ri32(SCRATCH_GP2, stub.cost);
+                l.asm
+                    .call_reloc(RelocTarget::Helper(crate::x64::HELPER_STORE_FUEL_YIELD));
+                l.asm.record_safepoint_with_callee_masks(
+                    caller_ret_off + (pad as u32),
+                    stub_gc_slots,
+                    stub_ext_slots,
+                    key.live_callee_mask,
+                    pushed_callee_mask,
+                );
+                if pad > 0 {
+                    let mut reload_i = 0i32;
+                    for &g in &key.spill_gc_regs {
+                        l.asm.mov_rm(true, g, Mem::base_disp(Gp::Rsp, reload_i));
+                        reload_i += 8;
+                    }
+                    for &g in &key.spill_ext_regs {
+                        l.asm.mov_rm(true, g, Mem::base_disp(Gp::Rsp, reload_i));
+                        reload_i += 8;
+                    }
+                    l.asm.add_ri(true, Gp::Rsp, pad);
+                }
+            } else {
+                l.asm.mov_ri32(SCRATCH_GP2, stub.cost);
+                l.asm
+                    .call_reloc(RelocTarget::Helper(crate::x64::HELPER_STORE_FUEL_YIELD));
+            }
+            l.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+            l.asm.jcc(Cond::Ne, ep_trap);
+            l.asm.jmp(stub.retry_lbl);
             check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
         }
     }

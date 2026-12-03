@@ -334,6 +334,8 @@ pub struct StoreInner {
     pub(crate) pending_exn_ptr: Option<u64>,
     pub(crate) pending_trap_backtrace: Option<WasmBacktrace>,
     pub(crate) fuel: Option<u64>,
+    pub(crate) fuel_active_loaded: Option<i64>,
+    pub(crate) fuel_async_yield_interval: Option<u64>,
     pub(crate) epoch_deadline: Option<u64>,
     pub(crate) active_entry_instance: Option<usize>,
     pub(crate) active_caller: ActiveCaller,
@@ -344,6 +346,13 @@ pub struct StoreInner {
     pub(crate) stamped_stack_hi: usize,
     pub(crate) stamped_entry_sp: usize,
     pub(crate) stamped_floor_is_os_bound: bool,
+    /// Bitmask of features that require per-entry work (`bit 0 = epoch_interruption`,
+    /// `bit 1 = consume_fuel`, `bit 2 = mpk`). When `0`, steady-state calls skip all feature hooks.
+    pub(crate) fast_entry_flags: u8,
+    /// Cached `current_thread_altstack_token()` for which stack floors, pinned code ranges,
+    /// and altstack installation are known-good for `fast_ready_instances_len`.
+    pub(crate) fast_ready_token: u64,
+    pub(crate) fast_ready_instances_len: usize,
     pub(crate) types_snapshot: Arc<[CanonTypeInfo]>,
     pub(crate) synced_types_version: u64,
     /// Sorted, deduplicated code ranges for all modules instantiated in this `Store`.
@@ -353,6 +362,9 @@ pub struct StoreInner {
     pub(crate) pinned_code_ranges_instances_len: usize,
     pub(crate) _pool_guard: Option<PoolStoreGuard>,
     pub(crate) _epoch_guard: Option<crate::config::EpochStoreGuard>,
+    /// Per-Store hardware protection key lease (declared AFTER `memories` so all private memory
+    /// mappings reset/unmap before the exclusive key slot returns to `EngineInner::mpk_pool`).
+    pub(crate) mpk_lease: Option<crate::mpk::MpkLease>,
 }
 
 // SAFETY: `StoreInner` is owned exclusively by `Store<T>` (moved across threads only when `T: Send`).
@@ -412,6 +424,7 @@ impl StoreInner {
             last_trap_code: 0,
             arg_spill_ptr: std::ptr::null(),
             tail_arg_buf: std::ptr::null_mut(),
+            fuel_yield_fn: None,
             _pad: 0,
         };
 
@@ -420,6 +433,10 @@ impl StoreInner {
             .epoch_interruption
             .then(|| engine.register_epoch_store(id, interrupt.clone()));
 
+        let mpk_lease = engine.inner.mpk_pool.as_ref().map(|pool| pool.lease());
+        let fast_entry_flags = u8::from(cfg.epoch_interruption)
+            | (u8::from(cfg.consume_fuel) << 1)
+            | (u8::from(mpk_lease.is_some()) << 2);
         Ok(Box::new(Self {
             state,
             tail_arg_buf: Vec::new(),
@@ -449,6 +466,8 @@ impl StoreInner {
             pending_exn_ptr: None,
             pending_trap_backtrace: None,
             fuel: if cfg.consume_fuel { Some(0) } else { None },
+            fuel_active_loaded: None,
+            fuel_async_yield_interval: None,
             epoch_deadline: None,
             active_entry_instance: None,
             active_caller: ActiveCaller::None,
@@ -459,13 +478,22 @@ impl StoreInner {
             stamped_stack_hi: 0,
             stamped_entry_sp: 0,
             stamped_floor_is_os_bound: false,
+            fast_entry_flags,
+            fast_ready_token: 0,
+            fast_ready_instances_len: usize::MAX,
             types_snapshot,
             synced_types_version,
             pinned_code_ranges: Box::new([]),
             pinned_code_ranges_instances_len: 0,
             _pool_guard: None,
             _epoch_guard: epoch_guard,
+            mpk_lease,
         }))
+    }
+
+    #[inline]
+    pub(crate) fn mpk_pkey(&self) -> Option<u8> {
+        self.mpk_lease.as_ref().map(crate::mpk::MpkLease::pkey)
     }
 
     pub(crate) fn check_entry_epoch(&self) -> Result<()> {
@@ -500,6 +528,100 @@ impl StoreInner {
         }
         *fuel -= 1;
         Ok(())
+    }
+
+    /// Loads this Store's remaining fuel budget (capped to `i64::MAX`, or to the active async
+    /// yield quantum when executing on a fiber with `fuel_async_yield_interval`) into every
+    /// instantiated module's `[CTX + OFF_STORE_FUEL]` slot.
+    pub(crate) fn sync_fuel_to_guest(&mut self) -> i64 {
+        let avail = self.fuel.unwrap_or(0);
+        let slice = if self.state.fuel_yield_fn.is_some()
+            && let Some(interval) = self.fuel_async_yield_interval
+        {
+            avail.min(interval)
+        } else {
+            avail
+        };
+        let budget = slice.min(i64::MAX as u64) as i64;
+        let off = wtime_aot::x64::OFF_STORE_FUEL;
+        for inst in &mut self.instances {
+            // SAFETY: `ctx_buf.len() >= CTX_HEADER_BYTES > OFF_STORE_FUEL + 8`.
+            unsafe {
+                *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = budget;
+            }
+        }
+        budget
+    }
+
+    /// Reconciles fuel consumed across all instances' `[CTX + OFF_STORE_FUEL]` slots back into
+    /// `self.fuel`.
+    pub(crate) fn sync_fuel_from_guest(&mut self, loaded_budget: i64) {
+        let off = wtime_aot::x64::OFF_STORE_FUEL;
+        let mut consumed: u64 = 0;
+        for inst in &self.instances {
+            // SAFETY: `ctx_buf.len() >= CTX_HEADER_BYTES > OFF_STORE_FUEL + 8`.
+            let rem = unsafe { *(inst.ctx_buf.as_ptr().add(off).cast::<i64>()) };
+            if rem < loaded_budget {
+                consumed = consumed.saturating_add(loaded_budget.saturating_sub(rem) as u64);
+            }
+        }
+        if let Some(ref mut total) = self.fuel {
+            *total = total.saturating_sub(consumed);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn prepare_guest_entry(&mut self, sp_approx: usize) -> Result<Option<i64>> {
+        let tok = crate::signal::current_thread_altstack_token();
+        let inst_len = self.instances.len();
+        if self.fast_entry_flags == 0
+            && self.fast_ready_token == tok
+            && self.fast_ready_instances_len == inst_len
+            && self.stamped_floor_is_os_bound
+            && sp_approx >= self.stamped_stack_lo
+            && sp_approx <= self.stamped_stack_hi
+            && self.engine.inner.types_version.load(Ordering::Acquire) == self.synced_types_version
+        {
+            return Ok(None);
+        }
+        self.prepare_guest_entry_slow(tok)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_guest_entry_slow(&mut self, tok: u64) -> Result<Option<i64>> {
+        self.check_entry_epoch()?;
+        self.sync_type_descs();
+        self.sync_pinned_code_ranges();
+        self.stamp_stack_floors();
+        crate::signal::ensure_thread_altstack();
+        if self.stamped_floor_is_os_bound {
+            self.fast_ready_token = tok;
+            self.fast_ready_instances_len = self.instances.len();
+        } else {
+            self.fast_ready_token = 0;
+            self.fast_ready_instances_len = usize::MAX;
+        }
+        Ok(self.enter_guest_fuel())
+    }
+
+    #[inline]
+    pub(crate) fn enter_guest_fuel(&mut self) -> Option<i64> {
+        if !self.engine.config().consume_fuel {
+            return None;
+        }
+        let prev = self.fuel_active_loaded;
+        let loaded = self.sync_fuel_to_guest();
+        self.fuel_active_loaded = Some(loaded);
+        prev
+    }
+
+    #[inline]
+    pub(crate) fn exit_guest_fuel(&mut self, prev: Option<i64>) {
+        if let Some(loaded) = self.fuel_active_loaded.take() {
+            self.sync_fuel_from_guest(loaded);
+        }
+        self.fuel_active_loaded = prev;
     }
 
     #[inline]
@@ -644,9 +766,38 @@ impl StoreInner {
         self.stamp_stack_floors_slow(sp_approx);
     }
 
+    /// Stamps explicit `(lo, hi, floor)` stack bounds (used by managed guest fibers) onto every
+    /// instantiated module `Ctx` and invalidates OS-stack fast-entry caching.
+    pub(crate) fn stamp_exact_stack_bounds(&mut self, lo: usize, hi: usize, floor: u64) {
+        for inst in &mut self.instances {
+            let ptr = unsafe {
+                inst.ctx_buf
+                    .as_mut_ptr()
+                    .offset(wtime_aot::x64::OFF_STACK_FLOOR as isize)
+                    .cast::<u64>()
+            };
+            unsafe { *ptr = floor };
+        }
+        self.stamped_stack_lo = lo;
+        self.stamped_stack_hi = hi;
+        self.stamped_stack_floor = floor;
+        self.stamped_entry_sp = hi;
+        self.stamped_floor_is_os_bound = false;
+        self.stamped_instances_len = self.instances.len();
+        self.fast_ready_token = 0;
+        self.fast_ready_instances_len = usize::MAX;
+    }
+
     #[cold]
     #[inline(never)]
     fn stamp_stack_floors_slow(&mut self, sp_approx: usize) {
+        if let Some((flo, fhi, ffloor)) = crate::fiber::current_fiber_bounds()
+            && sp_approx >= flo
+            && sp_approx <= fhi
+        {
+            self.stamp_exact_stack_bounds(flo, fhi, ffloor);
+            return;
+        }
         let (mut floor, os_bounds, is_os_bound) =
             current_thread_stack_floor_info(self.engine.config().max_wasm_stack, sp_approx);
         // Never weaken the active outer call's stack floor during nested reentrancy on the same stack.
@@ -1294,12 +1445,25 @@ extern "C" fn store_host_call_cb(
             .unwrap_or(NO_INSTANCE),
     };
 
+    let fuel_was_active = if let Some(loaded) = store.fuel_active_loaded.take() {
+        store.sync_fuel_from_guest(loaded);
+        true
+    } else {
+        false
+    };
+
+    let _mpk_escape = crate::mpk::PkeyHostEscapeGuard::enter(store.mpk_pkey());
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         (&*cb_ptr)(store as *mut StoreInner, user_data, args_ptr, rets_ptr)
     }));
+    drop(_mpk_escape);
 
     let store = unsafe { &mut *(store_ptr as *mut StoreInner) };
     store.active_caller = prev_caller;
+    if fuel_was_active {
+        let reloaded = store.sync_fuel_to_guest();
+        store.fuel_active_loaded = Some(reloaded);
+    }
 
     match res {
         Ok(Ok(())) => 0,
@@ -1428,6 +1592,32 @@ impl<T> Store<T> {
 
     pub fn gc_heap_capacity(&self) -> usize {
         self.inner.gc.heap_capacity()
+    }
+
+    /// Returns the exact number of live bytes currently held in Old Space.
+    pub fn gc_old_live_bytes(&self) -> usize {
+        self.inner.gc.old_live_bytes
+    }
+
+    /// Returns total bytes currently tracked in Old Space's coalesced free-list.
+    pub fn gc_old_free_bytes(&self) -> usize {
+        self.inner.gc.old_free_lists.total_free_bytes
+    }
+
+    /// Returns total committed virtual-memory bytes across both Old semi-spaces (`OLD_A + OLD_B`).
+    pub fn gc_old_committed_bytes(&self) -> usize {
+        self.inner.gc.old_a_commit + self.inner.gc.old_b_commit
+    }
+
+    /// Returns the current Young Nursery capacity in bytes.
+    pub fn gc_nursery_capacity(&self) -> usize {
+        self.inner.gc.nursery_cap
+    }
+
+    /// Returns the x86-64 Linux hardware Memory Protection Key (`1..=15`) assigned to this Store's
+    /// private linear memories, or `None` when MPK isolation is disabled/unavailable.
+    pub fn mpk_pkey(&self) -> Option<u8> {
+        self.inner.mpk_pkey()
     }
 
     /// Captures a shareable binary snapshot of this Store's compacted GC heap, globals,
@@ -1571,6 +1761,28 @@ impl<T> Store<T> {
             .ok_or_else(|| Error::msg("fuel consumption is not configured on this Store"))
     }
 
+    /// Configures the cooperative async yield interval (in native fuel units) for
+    /// [`crate::TypedFunc::call_async`].
+    ///
+    /// When `Some(interval)` is set (requiring `Config::consume_fuel(true)` and `interval > 0`),
+    /// long or infinite native Wasm loops cooperatively yield `Poll::Pending` back to the host
+    /// async executor every `interval` fuel units and resume transparently on the next poll
+    /// without losing register or WasmGC state. Pass `None` to disable periodic fuel yielding.
+    pub fn fuel_async_yield_interval(&mut self, interval: Option<u64>) -> Result<()> {
+        if !self.inner.engine.config().consume_fuel {
+            return Err(Error::msg(
+                "fuel consumption is not configured on this Store",
+            ));
+        }
+        if interval == Some(0) {
+            return Err(Error::msg(
+                "fuel_async_yield_interval must be greater than zero",
+            ));
+        }
+        self.inner.fuel_async_yield_interval = interval;
+        Ok(())
+    }
+
     /// Sets this Store's epoch deadline to `ticks_beyond_current` ticks past the Engine's
     /// current epoch. When `Config::epoch_interruption(true)` is enabled and
     /// `Engine::increment_epoch()` reaches or passes this deadline, active native loops trap
@@ -1605,6 +1817,43 @@ impl<'a, T> StoreContext<'a, T> {
     pub fn gc_heap_capacity(&self) -> usize {
         self.inner.gc.heap_capacity()
     }
+
+    /// Returns the exact number of live bytes currently held in Old Space.
+    pub fn gc_old_live_bytes(&self) -> usize {
+        self.inner.gc.old_live_bytes
+    }
+
+    /// Returns total bytes currently tracked in Old Space's coalesced free-list.
+    pub fn gc_old_free_bytes(&self) -> usize {
+        self.inner.gc.old_free_lists.total_free_bytes
+    }
+
+    /// Returns total committed virtual-memory bytes across both Old semi-spaces (`OLD_A + OLD_B`).
+    pub fn gc_old_committed_bytes(&self) -> usize {
+        self.inner.gc.old_a_commit + self.inner.gc.old_b_commit
+    }
+
+    /// Returns the current Young Nursery capacity in bytes.
+    pub fn gc_nursery_capacity(&self) -> usize {
+        self.inner.gc.nursery_cap
+    }
+
+    /// Returns the x86-64 Linux hardware Memory Protection Key (`1..=15`) assigned to this Store's
+    /// private linear memories, or `None` when MPK isolation is disabled/unavailable.
+    pub fn mpk_pkey(&self) -> Option<u8> {
+        self.inner.mpk_pkey()
+    }
+
+    pub fn get_fuel(&self) -> Result<u64> {
+        if !self.inner.engine.config().consume_fuel {
+            return Err(Error::msg(
+                "fuel consumption is not configured on this Store",
+            ));
+        }
+        self.inner
+            .fuel
+            .ok_or_else(|| Error::msg("fuel consumption is not configured on this Store"))
+    }
 }
 
 pub struct StoreContextMut<'a, T> {
@@ -1632,6 +1881,53 @@ impl<'a, T> StoreContextMut<'a, T> {
 
     pub fn gc_heap_capacity(&self) -> usize {
         self.inner.gc.heap_capacity()
+    }
+
+    /// Returns the exact number of live bytes currently held in Old Space.
+    pub fn gc_old_live_bytes(&self) -> usize {
+        self.inner.gc.old_live_bytes
+    }
+
+    /// Returns total bytes currently tracked in Old Space's coalesced free-list.
+    pub fn gc_old_free_bytes(&self) -> usize {
+        self.inner.gc.old_free_lists.total_free_bytes
+    }
+
+    /// Returns total committed virtual-memory bytes across both Old semi-spaces (`OLD_A + OLD_B`).
+    pub fn gc_old_committed_bytes(&self) -> usize {
+        self.inner.gc.old_a_commit + self.inner.gc.old_b_commit
+    }
+
+    /// Returns the current Young Nursery capacity in bytes.
+    pub fn gc_nursery_capacity(&self) -> usize {
+        self.inner.gc.nursery_cap
+    }
+
+    /// Returns the x86-64 Linux hardware Memory Protection Key (`1..=15`) assigned to this Store's
+    /// private linear memories, or `None` when MPK isolation is disabled/unavailable.
+    pub fn mpk_pkey(&self) -> Option<u8> {
+        self.inner.mpk_pkey()
+    }
+
+    pub fn set_fuel(&mut self, fuel: u64) -> Result<()> {
+        if !self.inner.engine.config().consume_fuel {
+            return Err(Error::msg(
+                "fuel consumption is not configured on this Store",
+            ));
+        }
+        self.inner.fuel = Some(fuel);
+        Ok(())
+    }
+
+    pub fn get_fuel(&self) -> Result<u64> {
+        if !self.inner.engine.config().consume_fuel {
+            return Err(Error::msg(
+                "fuel consumption is not configured on this Store",
+            ));
+        }
+        self.inner
+            .fuel
+            .ok_or_else(|| Error::msg("fuel consumption is not configured on this Store"))
     }
 
     pub fn throw<R>(&mut self, exn: Rooted<ExnRef>) -> Result<R> {

@@ -409,6 +409,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         } else {
             0
         },
+        consume_fuel: layout.consume_fuel,
     };
 
     type IncCtx = (

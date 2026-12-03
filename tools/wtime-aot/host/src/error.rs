@@ -85,6 +85,9 @@ impl Trap {
         if code == crate::abi::TRAP_INTERRUPT_CODE {
             return Trap::Interrupt;
         }
+        if code == TRAP_OUT_OF_FUEL {
+            return Trap::OutOfFuel;
+        }
         match code as u8 {
             TRAP_UNREACHABLE => Trap::UnreachableCodeReached,
             TRAP_OOB => Trap::MemoryOutOfBounds,

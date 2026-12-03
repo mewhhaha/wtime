@@ -627,6 +627,12 @@ pub fn emit_all_helpers(
         stub.ud2();
         helpers.push(stub);
     }
+    debug_assert_eq!(helpers.len(), super::HELPER_STORE_FUEL_YIELD as usize);
+    {
+        let mut stub = Asm::with_capacity(4);
+        stub.ud2();
+        helpers.push(stub);
+    }
     debug_assert_eq!(helpers.len(), super::NUM_HELPERS);
     Ok(helpers)
 }

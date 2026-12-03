@@ -402,6 +402,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         edge_tramps: Vec::new(),
         edge_tramp_cache: HashMap::new(),
         gc_alloc_stubs: Vec::new(),
+        fuel_yield_stubs: Vec::new(),
         bump_helpers: HashMap::new(),
         bump_helper_order: Vec::new(),
         card_mark_stubs: Vec::new(),
@@ -719,7 +720,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
     let prologue_end_off = l.asm.pos() as u32;
     if l.layout.consume_fuel && !ir.blocks[0].is_loop_header {
         let entry_cost = (ir.blocks[0].insts.len() as u32).clamp(1, i32::MAX as u32);
-        l.emit_fuel_check(entry_cost);
+        l.emit_fuel_check(0, entry_cost);
     }
 
     // Count value uses once so adjacent single-use `mul` + `add`/`sub` fuse into `madd`/`msub`!
@@ -795,7 +796,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         if l.layout.consume_fuel && l.ir.blocks[bid as usize].is_loop_header {
             let loop_cost =
                 (l.ir.blocks[bid as usize].insts.len() as u32).clamp(1, i32::MAX as u32);
-            l.emit_fuel_check(loop_cost);
+            l.emit_fuel_check(bid, loop_cost);
         }
         let gc_alloc_batch = if let Some(batch) = batches.get_mut(bid as usize) {
             std::mem::take(batch)

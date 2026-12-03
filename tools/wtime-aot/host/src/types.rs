@@ -1361,6 +1361,7 @@ pub struct MemoryType {
     max_pages: Option<u64>,
     is_64: bool,
     shared: bool,
+    page_size_log2: u8,
 }
 
 impl MemoryType {
@@ -1370,7 +1371,23 @@ impl MemoryType {
             max_pages: max.map(u64::from),
             is_64: false,
             shared: false,
+            page_size_log2: 16,
         }
+    }
+
+    pub fn new_with_page_size(min: u32, max: Option<u32>, page_size_log2: u8) -> Result<Self> {
+        if page_size_log2 != 0 && page_size_log2 != 16 {
+            return Err(Error::msg(format!(
+                "unsupported custom memory page_size_log2 {page_size_log2} (supported: 0 or 16)"
+            )));
+        }
+        Ok(Self {
+            min_pages: u64::from(min),
+            max_pages: max.map(u64::from),
+            is_64: false,
+            shared: false,
+            page_size_log2,
+        })
     }
 
     pub fn new64(min: u64, max: Option<u64>) -> Self {
@@ -1379,7 +1396,23 @@ impl MemoryType {
             max_pages: max,
             is_64: true,
             shared: false,
+            page_size_log2: 16,
         }
+    }
+
+    pub fn new64_with_page_size(min: u64, max: Option<u64>, page_size_log2: u8) -> Result<Self> {
+        if page_size_log2 != 0 && page_size_log2 != 16 {
+            return Err(Error::msg(format!(
+                "unsupported custom memory page_size_log2 {page_size_log2} (supported: 0 or 16)"
+            )));
+        }
+        Ok(Self {
+            min_pages: min,
+            max_pages: max,
+            is_64: true,
+            shared: false,
+            page_size_log2,
+        })
     }
 
     pub fn shared(min: u32, max: u32) -> Self {
@@ -1388,7 +1421,23 @@ impl MemoryType {
             max_pages: Some(u64::from(max)),
             is_64: false,
             shared: true,
+            page_size_log2: 16,
         }
+    }
+
+    pub fn shared_with_page_size(min: u32, max: u32, page_size_log2: u8) -> Result<Self> {
+        if page_size_log2 != 0 && page_size_log2 != 16 {
+            return Err(Error::msg(format!(
+                "unsupported custom memory page_size_log2 {page_size_log2} (supported: 0 or 16)"
+            )));
+        }
+        Ok(Self {
+            min_pages: u64::from(min),
+            max_pages: Some(u64::from(max)),
+            is_64: false,
+            shared: true,
+            page_size_log2,
+        })
     }
 
     pub(crate) fn from_raw(
@@ -1396,12 +1445,14 @@ impl MemoryType {
         max_pages: Option<u64>,
         is_64: bool,
         shared: bool,
+        page_size_log2: u8,
     ) -> Self {
         Self {
             min_pages,
             max_pages,
             is_64,
             shared,
+            page_size_log2,
         }
     }
 
@@ -1421,8 +1472,12 @@ impl MemoryType {
         self.shared
     }
 
+    pub fn page_size_log2(&self) -> u8 {
+        self.page_size_log2
+    }
+
     pub fn page_size(&self) -> u64 {
-        65_536
+        1u64 << self.page_size_log2
     }
 
     /// Wasm import-matching check (`self` = actual memory type, `expected` = import requirement).
@@ -1431,7 +1486,10 @@ impl MemoryType {
     }
 
     pub(crate) fn matches_with_size(&self, expected: &Self, pages: u64) -> bool {
-        if self.is_64 != expected.is_64 || self.shared != expected.shared {
+        if self.is_64 != expected.is_64
+            || self.shared != expected.shared
+            || self.page_size_log2 != expected.page_size_log2
+        {
             return false;
         }
         if pages < expected.min_pages {

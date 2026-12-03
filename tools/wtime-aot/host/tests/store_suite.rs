@@ -1318,17 +1318,29 @@ fn large_byte_array_2gib_plus_16_survives_gc() {
     assert_eq!(arr.get(&mut store, 1u32 << 30).unwrap().i32(), Some(0));
     assert_eq!(arr.get(&mut store, len - 2).unwrap().i32(), Some(0));
 
-    // Trigger copying GC across the 8 GiB Space A <-> Space B boundary.
+    // Also allocate a small nursery array alongside the 2 GiB+ direct-to-old array to verify
+    // 32-bit raw handles across both sides of the 8 GiB bit-31 boundary.
+    let small = ArrayRef::new(&mut store, &pre, &Val::I32(0x33), 64).expect("small nursery array");
+    let small_raw_before = small.to_anyref().to_raw(&mut store).unwrap();
+
+    // Trigger in-place Mark-Sweep Major GC: the 2 GiB+ direct-to-old array stays pinned in place
+    // without copying 2 GiB, while the nursery array promotes across the 8 GiB bit-31 boundary.
     store.gc(None).unwrap();
 
     let raw_after = arr.to_anyref().to_raw(&mut store).unwrap();
+    let small_raw_after = small.to_anyref().to_raw(&mut store).unwrap();
     assert_ne!(raw_after, 0);
     assert_eq!(raw_after & 1, 0);
-    assert_ne!(
-        raw_before & (1u32 << 31),
-        raw_after & (1u32 << 31),
-        "evacuation between Space A (< 8 GiB) and Space B (>= 8 GiB) must flip bit 31"
+    assert_eq!(
+        raw_after, raw_before,
+        "direct-to-old 2 GiB+ array must remain pinned in place across mark-sweep major GC"
     );
+    assert_ne!(
+        small_raw_before & (1u32 << 31),
+        small_raw_after & (1u32 << 31),
+        "nursery promotion across the 8 GiB boundary must flip bit 31"
+    );
+    assert_eq!(small.get(&mut store, 63).unwrap().i32(), Some(0x33));
 
     assert_eq!(arr.len(&store).unwrap(), len);
     assert_eq!(arr.get(&mut store, 16).unwrap().i32(), Some(0x5A));

@@ -105,13 +105,23 @@ fn pooling_keeps_independent_caps_and_fails_closed_on_mpk() {
     let mut pool = PoolingAllocationConfig::new();
     pool.max_memory_size(3 << 16).max_gc_heap_size(1 << 16);
     pool.memory_protection_keys(Enabled::Yes);
-    assert!(
-        pooling(pool.clone())
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("MPK")
-    );
+    if wtime_aot_host::mpk::is_supported() {
+        let mpk_engine = pooling(pool.clone()).unwrap();
+        assert!(mpk_engine.is_mpk_active());
+        let s1 = Store::new(&mpk_engine, ());
+        let s2 = Store::new(&mpk_engine, ());
+        let k1 = s1.mpk_pkey().expect("s1 hardware pkey");
+        let k2 = s2.mpk_pkey().expect("s2 hardware pkey");
+        assert_ne!(k1, k2, "distinct Stores must receive distinct MPK pkeys");
+    } else {
+        assert!(
+            pooling(pool.clone())
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("MPK")
+        );
+    }
     pool.memory_protection_keys(Enabled::No);
     let engine = pooling(pool).unwrap();
     assert_eq!(engine.get_gc_heap_initial_size(), 1 << 16);
@@ -298,12 +308,10 @@ fn pooled_module_limits_also_apply_on_deserialization() {
 
     let mut pool = PoolingAllocationConfig::new();
     pool.total_stacks(2);
-    assert!(
-        pooling(pool)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("total_stacks")
+    let stack_engine = pooling(pool).unwrap();
+    assert_eq!(
+        stack_engine.pooling_allocator_metrics().unwrap().stacks(),
+        0
     );
 }
 

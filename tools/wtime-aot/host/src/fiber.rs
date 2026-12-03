@@ -1,0 +1,951 @@
+//! Managed guest fibers (`total_stacks` / `async_stack_size`) and cooperative async execution.
+//!
+//! Each guest fiber owns an `mmap`-allocated stack guarded at the bottom by a `PROT_NONE`
+//! page. Context switches save/restore full SysV x86-64 or AAPCS64 callee-saved register state
+//! via `std::arch::global_asm!`, unlink/re-link `ActiveWasmFrame` across suspensions (supporting
+//! multi-threaded `Send` future migration and deterministic `SA_ONSTACK` stack-overflow recovery),
+//! and preserve live WasmGC roots across GC-during-suspend via `GcStackChainNode`.
+
+use std::any::Any;
+use std::cell::Cell;
+use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+use crate::abi::{GcStackChainNode, StoreFuncRef, StoreState, WtStoreExportTrampFn};
+use crate::config::EnginePool;
+use crate::error::{Error, Result};
+use crate::memory::{host_page_size, reset_private_pages};
+use crate::signal::{
+    ActiveWasmFrame, ensure_thread_altstack, resume_active_frame_chain, suspend_active_frame_to,
+};
+use crate::store::StoreInner;
+
+// =========================================================================
+// Architecture-Specific Fiber Context Switch (`global_asm!`)
+// =========================================================================
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl wtime_fiber_switch",
+    ".type wtime_fiber_switch, @function",
+    "wtime_fiber_switch:",
+    "    push rbp",
+    "    push rbx",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    sub rsp, 16",
+    "    stmxcsr [rsp]",
+    "    fnstcw [rsp + 4]",
+    "    mov [rdi], rsp",
+    "    mov rsp, rsi",
+    "    ldmxcsr [rsp]",
+    "    fldcw [rsp + 4]",
+    "    add rsp, 16",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbx",
+    "    pop rbp",
+    "    ret",
+    ".size wtime_fiber_switch, .-wtime_fiber_switch",
+    ".p2align 4",
+    ".globl wtime_fiber_trampoline",
+    ".type wtime_fiber_trampoline, @function",
+    "wtime_fiber_trampoline:",
+    "    mov rdi, r13",
+    "    call r12",
+    "    ud2",
+    ".size wtime_fiber_trampoline, .-wtime_fiber_trampoline",
+);
+
+#[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl _wtime_fiber_switch",
+    "_wtime_fiber_switch:",
+    "    push rbp",
+    "    push rbx",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    sub rsp, 16",
+    "    stmxcsr [rsp]",
+    "    fnstcw [rsp + 4]",
+    "    mov [rdi], rsp",
+    "    mov rsp, rsi",
+    "    ldmxcsr [rsp]",
+    "    fldcw [rsp + 4]",
+    "    add rsp, 16",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rbx",
+    "    pop rbp",
+    "    ret",
+    ".p2align 4",
+    ".globl _wtime_fiber_trampoline",
+    "_wtime_fiber_trampoline:",
+    "    mov rdi, r13",
+    "    call r12",
+    "    ud2",
+);
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl wtime_fiber_switch",
+    ".type wtime_fiber_switch, @function",
+    "wtime_fiber_switch:",
+    "    sub sp, sp, #160",
+    "    stp x19, x20, [sp, #0]",
+    "    stp x21, x22, [sp, #16]",
+    "    stp x23, x24, [sp, #32]",
+    "    stp x25, x26, [sp, #48]",
+    "    stp x27, x28, [sp, #64]",
+    "    stp x29, x30, [sp, #80]",
+    "    stp d8, d9, [sp, #96]",
+    "    stp d10, d11, [sp, #112]",
+    "    stp d12, d13, [sp, #128]",
+    "    stp d14, d15, [sp, #144]",
+    "    mov x9, sp",
+    "    str x9, [x0]",
+    "    mov sp, x1",
+    "    ldp x19, x20, [sp, #0]",
+    "    ldp x21, x22, [sp, #16]",
+    "    ldp x23, x24, [sp, #32]",
+    "    ldp x25, x26, [sp, #48]",
+    "    ldp x27, x28, [sp, #64]",
+    "    ldp x29, x30, [sp, #80]",
+    "    ldp d8, d9, [sp, #96]",
+    "    ldp d10, d11, [sp, #112]",
+    "    ldp d12, d13, [sp, #128]",
+    "    ldp d14, d15, [sp, #144]",
+    "    add sp, sp, #160",
+    "    ret",
+    ".size wtime_fiber_switch, .-wtime_fiber_switch",
+    ".p2align 4",
+    ".globl wtime_fiber_trampoline",
+    ".type wtime_fiber_trampoline, @function",
+    "wtime_fiber_trampoline:",
+    "    mov x0, x20",
+    "    blr x19",
+    "    brk #1",
+    ".size wtime_fiber_trampoline, .-wtime_fiber_trampoline",
+);
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl _wtime_fiber_switch",
+    "_wtime_fiber_switch:",
+    "    sub sp, sp, #160",
+    "    stp x19, x20, [sp, #0]",
+    "    stp x21, x22, [sp, #16]",
+    "    stp x23, x24, [sp, #32]",
+    "    stp x25, x26, [sp, #48]",
+    "    stp x27, x28, [sp, #64]",
+    "    stp x29, x30, [sp, #80]",
+    "    stp d8, d9, [sp, #96]",
+    "    stp d10, d11, [sp, #112]",
+    "    stp d12, d13, [sp, #128]",
+    "    stp d14, d15, [sp, #144]",
+    "    mov x9, sp",
+    "    str x9, [x0]",
+    "    mov sp, x1",
+    "    ldp x19, x20, [sp, #0]",
+    "    ldp x21, x22, [sp, #16]",
+    "    ldp x23, x24, [sp, #32]",
+    "    ldp x25, x26, [sp, #48]",
+    "    ldp x27, x28, [sp, #64]",
+    "    ldp x29, x30, [sp, #80]",
+    "    ldp d8, d9, [sp, #96]",
+    "    ldp d10, d11, [sp, #112]",
+    "    ldp d12, d13, [sp, #128]",
+    "    ldp d14, d15, [sp, #144]",
+    "    add sp, sp, #160",
+    "    ret",
+    ".p2align 4",
+    ".globl _wtime_fiber_trampoline",
+    "_wtime_fiber_trampoline:",
+    "    mov x0, x20",
+    "    blr x19",
+    "    brk #1",
+);
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+unsafe extern "C" {
+    fn wtime_fiber_switch(old_sp: *mut usize, new_sp: usize);
+    fn wtime_fiber_trampoline();
+}
+
+// =========================================================================
+// Guarded & Pooled `FiberStack`
+// =========================================================================
+
+/// Guarded anonymous `mmap` stack owned by a single guest fiber (or resting scrubbed in `EnginePool`).
+pub(crate) struct FiberStack {
+    base: *mut u8,
+    total_bytes: usize,
+    guard_bytes: usize,
+    pub(crate) usable_bytes: usize,
+}
+
+// SAFETY: Owns an exclusive anonymous mapping with no live aliases while idle or owned by one future.
+unsafe impl Send for FiberStack {}
+
+impl FiberStack {
+    pub(crate) fn allocate(requested_usable_bytes: usize) -> Result<Self> {
+        let page = host_page_size();
+        let guard_bytes = page;
+        let min_usable = (64 * 1024).max(page * 4);
+        let usable_bytes = requested_usable_bytes
+            .max(min_usable)
+            .checked_add(page - 1)
+            .ok_or_else(|| Error::msg("fiber stack size overflow"))?
+            & !(page - 1);
+        let total_bytes = guard_bytes
+            .checked_add(usable_bytes)
+            .ok_or_else(|| Error::msg("fiber stack total size overflow"))?;
+
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total_bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(Error::msg("failed to allocate guarded guest fiber stack"));
+        }
+        // Bottom page is strictly `PROT_NONE` so fiber stack overflow faults deterministically.
+        let rc = unsafe { libc::mprotect(ptr, guard_bytes, libc::PROT_NONE) };
+        if rc != 0 {
+            unsafe {
+                let _ = libc::munmap(ptr, total_bytes);
+            }
+            return Err(Error::msg("failed to install PROT_NONE fiber guard page"));
+        }
+        Ok(Self {
+            base: ptr.cast::<u8>(),
+            total_bytes,
+            guard_bytes,
+            usable_bytes,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn usable_lo(&self) -> usize {
+        (self.base as usize) + self.guard_bytes
+    }
+
+    #[inline]
+    pub(crate) fn usable_hi(&self) -> usize {
+        (self.base as usize) + self.total_bytes
+    }
+
+    /// Computes a safe `OFF_STACK_FLOOR` value for this fiber stack, matching OS stack policy:
+    /// large fibers keep 128 KiB headroom above the `PROT_NONE` guard page, while small fibers
+    /// (`<= 256 KiB`) allow `max_wasm_stack` to exercise the hardware `PROT_NONE` guard page.
+    pub(crate) fn compute_stack_floor(&self, max_wasm_stack: usize) -> u64 {
+        let lo = self.usable_lo();
+        let hi = self.usable_hi();
+        let max_span = max_wasm_stack.clamp(64 * 1024, 32 << 20);
+        let cfg_floor = hi.saturating_sub(max_span);
+        if self.usable_bytes > 256 * 1024 {
+            let min_floor = lo.saturating_add(128 * 1024);
+            min_floor.max(cfg_floor) as u64
+        } else {
+            cfg_floor as u64
+        }
+    }
+
+    /// Scrubs dirty usable stack pages before returning this stack to the warm pool.
+    pub(crate) fn scrub_for_reuse(&mut self, keep_resident: usize) {
+        let page = host_page_size();
+        let keep = (keep_resident.min(self.usable_bytes) + page - 1) & !(page - 1);
+        let discard = self.usable_bytes.saturating_sub(keep);
+        let lo = self.usable_lo();
+        if discard > 0 {
+            // Discard cold lower stack pages (`lo .. lo + discard`).
+            unsafe {
+                reset_private_pages(lo as *mut libc::c_void, discard);
+            }
+        }
+        if keep > 0 {
+            // Zero any hot resident top-of-stack pages retained for warm reuse.
+            unsafe {
+                std::ptr::write_bytes((lo + discard) as *mut u8, 0, keep);
+            }
+        }
+    }
+
+    /// Initializes the top of this fiber stack so the first `wtime_fiber_switch` enters
+    /// `entry(arg)` with strict ABI stack alignment (`rsp % 16 == 8` on x86-64, `sp % 16 == 0`
+    /// on AArch64) and default FP control state.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
+    pub(crate) unsafe fn init_context(
+        &mut self,
+        entry: extern "C" fn(*mut FiberRunState) -> !,
+        arg: *mut FiberRunState,
+    ) -> usize {
+        let hi = self.usable_hi();
+        debug_assert_eq!(hi & 15, 0);
+        let init_sp = hi - 72;
+        unsafe {
+            std::ptr::write_bytes(init_sp as *mut u8, 0, 72);
+            // `[hi - 8]`  = return address popped by `wtime_fiber_switch` (`wtime_fiber_trampoline`)
+            // `[hi - 32]` = r12 = entry
+            // `[hi - 40]` = r13 = arg
+            // `[hi - 72]` = mxcsr (0x1f80) | (x87 fcw 0x037f << 32)
+            *((hi - 8) as *mut usize) = wtime_fiber_trampoline as *const () as usize;
+            *((hi - 32) as *mut usize) = entry as usize;
+            *((hi - 40) as *mut usize) = arg as usize;
+            *((hi - 72) as *mut u32) = 0x1f80;
+            *((hi - 68) as *mut u16) = 0x037f;
+        }
+        init_sp
+    }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
+    pub(crate) unsafe fn init_context(
+        &mut self,
+        entry: extern "C" fn(*mut FiberRunState) -> !,
+        arg: *mut FiberRunState,
+    ) -> usize {
+        let hi = self.usable_hi();
+        debug_assert_eq!(hi & 15, 0);
+        let init_sp = hi - 160;
+        unsafe {
+            std::ptr::write_bytes(init_sp as *mut u8, 0, 160);
+            // `[init_sp + 0]`  = x19 = entry
+            // `[init_sp + 8]`  = x20 = arg
+            // `[init_sp + 88]` = x30 (LR) = wtime_fiber_trampoline
+            *(init_sp as *mut usize) = entry as usize;
+            *((init_sp + 8) as *mut usize) = arg as usize;
+            *((init_sp + 88) as *mut usize) = wtime_fiber_trampoline as *const () as usize;
+        }
+        init_sp
+    }
+}
+
+impl Drop for FiberStack {
+    fn drop(&mut self) {
+        if !self.base.is_null() && self.total_bytes > 0 {
+            unsafe {
+                let _ = libc::munmap(self.base.cast(), self.total_bytes);
+            }
+            self.base = std::ptr::null_mut();
+            self.total_bytes = 0;
+        }
+    }
+}
+
+/// RAII lease for a guarded `FiberStack`, returning it scrubbed to `EnginePool` on drop.
+pub(crate) struct PooledFiberStack {
+    stack: Option<FiberStack>,
+    pool: Option<Arc<EnginePool>>,
+}
+
+impl PooledFiberStack {
+    pub(crate) fn new(stack: FiberStack, pool: Option<Arc<EnginePool>>) -> Self {
+        Self {
+            stack: Some(stack),
+            pool,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn stack(&self) -> &FiberStack {
+        self.stack.as_ref().expect("fiber stack still leased")
+    }
+
+    #[inline]
+    pub(crate) fn stack_mut(&mut self) -> &mut FiberStack {
+        self.stack.as_mut().expect("fiber stack still leased")
+    }
+}
+
+impl Drop for PooledFiberStack {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            if let Some(mut stack) = self.stack.take() {
+                stack.scrub_for_reuse(pool.async_stack_keep_resident);
+                pool.push_warm_stack(stack);
+            }
+            pool.active_stacks.fetch_sub(1, Ordering::AcqRel);
+        }
+        // OnDemand: `self.stack` drops here and calls `munmap`.
+    }
+}
+
+// =========================================================================
+// Thread-Local Active Fiber State & Suspend/Resume Primitives
+// =========================================================================
+
+pub(crate) struct FiberControl {
+    pub(crate) host_sp: usize,
+    pub(crate) fiber_sp: usize,
+    pub(crate) poll_cx: *mut Context<'static>,
+    pub(crate) aborting: bool,
+    pub(crate) finished: bool,
+    pub(crate) stack_lo: usize,
+    pub(crate) stack_hi: usize,
+    pub(crate) stack_floor: u64,
+    pub(crate) root_frame: *mut ActiveWasmFrame,
+}
+
+// SAFETY: A `FiberControl` is owned exclusively by one `CallAsync` future (which borrows
+// `&mut Store<T>`), never shared across threads concurrently.
+unsafe impl Send for FiberControl {}
+
+thread_local! {
+    static ACTIVE_FIBER: Cell<*mut FiberControl> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+#[inline]
+pub(crate) fn current_fiber_control() -> Option<*mut FiberControl> {
+    let ptr = ACTIVE_FIBER.with(Cell::get);
+    if ptr.is_null() { None } else { Some(ptr) }
+}
+
+/// Returns `(stack_lo, stack_hi, stack_floor)` when executing on a managed guest fiber.
+#[inline]
+pub(crate) fn current_fiber_bounds() -> Option<(usize, usize, u64)> {
+    let ptr = current_fiber_control()?;
+    let ctrl = unsafe { &*ptr };
+    Some((ctrl.stack_lo, ctrl.stack_hi, ctrl.stack_floor))
+}
+
+#[inline]
+pub(crate) fn set_current_fiber_root_frame(frame: *mut ActiveWasmFrame) {
+    if let Some(ptr) = current_fiber_control() {
+        unsafe { (*ptr).root_frame = frame };
+    }
+}
+
+/// Suspends the currently running guest fiber back to its host `CallAsync::poll` caller.
+///
+/// Unlinks this fiber's `ActiveWasmFrame` chain from the OS thread before switching to the host
+/// stack, and re-links it (installing `sigaltstack` if migrated to a new OS thread) on resume.
+pub(crate) fn suspend_current_fiber() -> Result<()> {
+    let ctrl_ptr = current_fiber_control()
+        .ok_or_else(|| Error::msg("cannot suspend outside of a guest fiber"))?;
+    let ctrl = unsafe { &mut *ctrl_ptr };
+    if ctrl.aborting {
+        return Err(Error::msg("async Wasm call cancelled before completion"));
+    }
+    let root_frame = ctrl.root_frame;
+    let saved_chain_head = if !root_frame.is_null() {
+        unsafe { suspend_active_frame_to(root_frame) }
+    } else {
+        std::ptr::null_mut()
+    };
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    unsafe {
+        wtime_fiber_switch(&mut ctrl.fiber_sp, ctrl.host_sp);
+    }
+
+    ensure_thread_altstack();
+    if !root_frame.is_null() {
+        unsafe { resume_active_frame_chain(saved_chain_head, root_frame) };
+    }
+    let ctrl = unsafe { &mut *ctrl_ptr };
+    if ctrl.aborting {
+        return Err(Error::msg("async Wasm call cancelled before completion"));
+    }
+    Ok(())
+}
+
+/// Drives an inner Rust `Future` to completion from inside an async host callback running on a
+/// managed guest fiber, cooperatively yielding `Poll::Pending` back to the host executor.
+pub(crate) fn block_on_fiber<F: Future>(fut: F) -> Result<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        let ctrl_ptr = current_fiber_control().ok_or_else(|| {
+            Error::msg(
+                "async host import cannot be invoked synchronously; use TypedFunc::call_async",
+            )
+        })?;
+        let ctrl = unsafe { &mut *ctrl_ptr };
+        if ctrl.aborting {
+            return Err(Error::msg("async Wasm call cancelled before completion"));
+        }
+        let cx_ptr = ctrl.poll_cx;
+        if cx_ptr.is_null() {
+            return Err(Error::msg("missing async poll Context on guest fiber"));
+        }
+        let cx = unsafe { &mut *cx_ptr };
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(out) => return Ok(out),
+            Poll::Pending => {
+                suspend_current_fiber()?;
+            }
+        }
+    }
+}
+
+/// Native `StoreState::fuel_yield_fn` callback invoked by `HELPER_STORE_FUEL_YIELD` when
+/// `[CTX + OFF_STORE_FUEL]` drops below the required check cost while `fuel_async_yield_interval`
+/// is active on a guest fiber.
+///
+/// Reconciles consumed fuel back into `StoreInner::fuel`; if total fuel is genuinely `< cost`,
+/// immediately returns `TRAP_OUT_OF_FUEL`. Otherwise links a stack-pinned `GcStackChainNode`
+/// so GC-during-suspend relocates all live WasmGC roots on the suspended fiber stack, wakes the
+/// current task's `Waker`, suspends back to the host executor, and refills the next quantum on
+/// resume.
+pub(crate) extern "C" fn store_fuel_yield_cb(
+    store_ptr: *mut StoreState,
+    _ctx_ptr: *mut u8,
+    ret_rsp: u64,
+    cost: u64,
+) -> u32 {
+    let store = unsafe { &mut *(store_ptr as *mut StoreInner) };
+    if let Some(loaded) = store.fuel_active_loaded.take() {
+        store.sync_fuel_from_guest(loaded);
+    }
+    let avail = store.fuel.unwrap_or(0);
+    if avail < cost {
+        // Leave remaining fuel intact in `[CTX + OFF_STORE_FUEL]` and trap OutOfFuel.
+        let rem = avail.min(i64::MAX as u64) as i64;
+        let off = wtime_aot::x64::OFF_STORE_FUEL;
+        for inst in &mut store.instances {
+            unsafe {
+                *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = rem;
+            }
+        }
+        store.fuel_active_loaded = Some(rem);
+        return wtime_aot::x64::TRAP_OUT_OF_FUEL;
+    }
+
+    // Check if we are running on a managed guest fiber with a poll Context.
+    let Some(ctrl_ptr) = current_fiber_control() else {
+        // Fallback if invoked outside a fiber: refill remaining fuel without suspending.
+        let avail_rem = store.fuel.unwrap_or(0);
+        let interval = store.fuel_async_yield_interval.unwrap_or(u64::MAX);
+        let reloaded = avail_rem.min(interval.max(cost)).min(i64::MAX as u64) as i64;
+        let off = wtime_aot::x64::OFF_STORE_FUEL;
+        for inst in &mut store.instances {
+            unsafe {
+                *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = reloaded;
+            }
+        }
+        store.fuel_active_loaded = Some(reloaded);
+        return 0;
+    };
+
+    let ctrl = unsafe { &mut *ctrl_ptr };
+    if ctrl.aborting {
+        return crate::abi::TRAP_INTERRUPT_CODE;
+    }
+    if !ctrl.poll_cx.is_null() {
+        // Schedule immediate re-poll on the host async executor after yielding this fuel slice.
+        let cx = unsafe { &mut *ctrl.poll_cx };
+        cx.waker().wake_by_ref();
+    }
+
+    // Pin a `GcStackChainNode` on the fiber stack so GC triggered while suspended walks and
+    // relocates all live WasmGC registers & stack spill slots at `ret_rsp`.
+    let prev_chain = store.state.gc_stack_chain;
+    let prev_stop = store.state.gc_walk_stop_rsp;
+    let node = GcStackChainNode {
+        prev_chain,
+        outer_paused_ret_rsp: ret_rsp,
+        outer_stop_rsp: prev_stop,
+    };
+    store.state.gc_stack_chain = std::ptr::addr_of!(node) as u64;
+    store.state.gc_walk_stop_rsp = 0;
+
+    let _mpk_escape = crate::mpk::PkeyHostEscapeGuard::enter(store.mpk_pkey());
+    let suspend_res = suspend_current_fiber();
+    drop(_mpk_escape);
+
+    // Re-borrow `store` cleanly after resuming from suspension (GC may have mutated `store.gc`).
+    let store = unsafe { &mut *(store_ptr as *mut StoreInner) };
+    store.state.gc_stack_chain = prev_chain;
+    store.state.gc_walk_stop_rsp = prev_stop;
+
+    if suspend_res.is_err() {
+        return crate::abi::TRAP_INTERRUPT_CODE;
+    }
+
+    let avail_after = store.fuel.unwrap_or(0);
+    if avail_after < cost {
+        let rem = avail_after.min(i64::MAX as u64) as i64;
+        let off = wtime_aot::x64::OFF_STORE_FUEL;
+        for inst in &mut store.instances {
+            unsafe {
+                *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = rem;
+            }
+        }
+        store.fuel_active_loaded = Some(rem);
+        return wtime_aot::x64::TRAP_OUT_OF_FUEL;
+    }
+
+    let interval = store.fuel_async_yield_interval.unwrap_or(u64::MAX);
+    let next_slice = avail_after.min(interval.max(cost)).min(i64::MAX as u64) as i64;
+    let off = wtime_aot::x64::OFF_STORE_FUEL;
+    for inst in &mut store.instances {
+        unsafe {
+            *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = next_slice;
+        }
+    }
+    store.fuel_active_loaded = Some(next_slice);
+    0
+}
+
+// =========================================================================
+// `CallAsync<'a, Results>` Future
+// =========================================================================
+
+pub(crate) struct FiberRunState {
+    pub(crate) ctrl: FiberControl,
+    store_ptr: *mut StoreInner,
+    fr: StoreFuncRef,
+    cached_tramp: Option<WtStoreExportTrampFn>,
+    args: Vec<u64>,
+    rets: Vec<u64>,
+    outcome: Option<std::result::Result<Result<()>, Box<dyn Any + Send>>>,
+}
+
+// SAFETY: Owned exclusively by `CallAsync<'a, Results>`, which holds `&'a mut StoreInner`.
+unsafe impl Send for FiberRunState {}
+
+extern "C" fn fiber_call_entry(state_ptr: *mut FiberRunState) -> ! {
+    let state = unsafe { &mut *state_ptr };
+    let store_ptr = state.store_ptr;
+    let fr = state.fr;
+    let cached_tramp = state.cached_tramp;
+    let args_ptr = state.args.as_ptr();
+    let args_len = state.args.len();
+    let rets_ptr = state.rets.as_mut_ptr();
+    let rets_len = state.rets.len();
+    let stack_lo = state.ctrl.stack_lo;
+    let stack_hi = state.ctrl.stack_hi;
+    let stack_floor = state.ctrl.stack_floor;
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let inner = unsafe { &mut *store_ptr };
+        let args = if args_len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(args_ptr, args_len) }
+        };
+        let rets = if rets_len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(rets_ptr, rets_len) }
+        };
+
+        // Enable resumable native fuel-yield callback iff `fuel_async_yield_interval` is configured.
+        let prev_yield_fn = inner.state.fuel_yield_fn;
+        if inner.engine.config().consume_fuel && inner.fuel_async_yield_interval.is_some() {
+            inner.state.fuel_yield_fn = Some(store_fuel_yield_cb);
+        }
+
+        // Save previous OS stack floor metadata and install exact fiber stack bounds.
+        let prev_lo = inner.stamped_stack_lo;
+        let prev_hi = inner.stamped_stack_hi;
+        let prev_floor = inner.stamped_stack_floor;
+        let prev_entry_sp = inner.stamped_entry_sp;
+        let prev_is_os = inner.stamped_floor_is_os_bound;
+        let prev_stamped_len = inner.stamped_instances_len;
+        let prev_fast_tok = inner.fast_ready_token;
+        let prev_fast_len = inner.fast_ready_instances_len;
+
+        inner.stamp_exact_stack_bounds(stack_lo, stack_hi, stack_floor);
+
+        let call_res = crate::instance::invoke_store_func_on_fiber(
+            inner,
+            fr,
+            cached_tramp,
+            args,
+            rets,
+            stack_lo,
+            stack_hi,
+            stack_floor,
+        );
+
+        inner.state.fuel_yield_fn = prev_yield_fn;
+        inner.stamped_stack_lo = prev_lo;
+        inner.stamped_stack_hi = prev_hi;
+        inner.stamped_stack_floor = prev_floor;
+        inner.stamped_entry_sp = prev_entry_sp;
+        inner.stamped_floor_is_os_bound = prev_is_os;
+        inner.stamped_instances_len = 0; // force re-stamp on next OS-stack entry
+        let _ = prev_stamped_len;
+        inner.fast_ready_token = prev_fast_tok;
+        inner.fast_ready_instances_len = usize::MAX;
+        let _ = prev_fast_len;
+        call_res
+    }));
+
+    let state = unsafe { &mut *state_ptr };
+    state.outcome = Some(res);
+    state.ctrl.root_frame = std::ptr::null_mut();
+    state.ctrl.finished = true;
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    unsafe {
+        wtime_fiber_switch(&mut state.ctrl.fiber_sp, state.ctrl.host_sp);
+    }
+    unreachable!("resumed completed guest fiber");
+}
+
+fn noop_waker() -> Waker {
+    unsafe fn clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    unsafe fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+    // SAFETY: No-op vtable never dereferences the null data pointer.
+    unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+}
+
+/// Future returned by [`crate::TypedFunc::call_async`].
+///
+/// Runs the target Wasm function on a managed, guard-page-protected guest fiber (pooled when
+/// `PoolingAllocationConfig::total_stacks` is enabled), cooperatively yielding `Poll::Pending`
+/// whenever an async host callback (`Linker::func_wrap_async`) suspends or the Store's
+/// `fuel_async_yield_interval` quantum expires.
+pub struct CallAsync<'a, Results> {
+    store: &'a mut StoreInner,
+    init_err: Option<Error>,
+    stack: Option<PooledFiberStack>,
+    run_state: Option<Box<FiberRunState>>,
+    started: bool,
+    completed: bool,
+    _marker: PhantomData<Results>,
+}
+
+// SAFETY: `CallAsync` owns `&mut StoreInner`, `PooledFiberStack`, and `Box<FiberRunState>`,
+// all of which are `Send` (and `Unpin`). `TypedFunc::call_async` requires `Store<T>` with
+// `T: Send`, and `IntoAsyncFunc` requires inner futures to be `Send`.
+unsafe impl<Results: Send> Send for CallAsync<'_, Results> {}
+
+impl<Results> Unpin for CallAsync<'_, Results> {}
+
+impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
+    pub(crate) fn new(
+        store: &'a mut StoreInner,
+        fr: StoreFuncRef,
+        cached_tramp: Option<WtStoreExportTrampFn>,
+        args: Vec<u64>,
+        rets_words: usize,
+        pre_err: Option<Error>,
+    ) -> Self {
+        if let Some(err) = pre_err {
+            return Self {
+                store,
+                init_err: Some(err),
+                stack: None,
+                run_state: None,
+                started: false,
+                completed: false,
+                _marker: PhantomData,
+            };
+        }
+
+        let mut stack = match store.engine.acquire_fiber_stack() {
+            Ok(s) => s,
+            Err(err) => {
+                return Self {
+                    store,
+                    init_err: Some(err),
+                    stack: None,
+                    run_state: None,
+                    started: false,
+                    completed: false,
+                    _marker: PhantomData,
+                };
+            }
+        };
+
+        let stack_lo = stack.stack().usable_lo();
+        let stack_hi = stack.stack().usable_hi();
+        let stack_floor = stack
+            .stack()
+            .compute_stack_floor(store.engine.config().max_wasm_stack);
+        let store_ptr = store as *mut StoreInner;
+        let mut run_state = Box::new(FiberRunState {
+            ctrl: FiberControl {
+                host_sp: 0,
+                fiber_sp: 0,
+                poll_cx: std::ptr::null_mut(),
+                aborting: false,
+                finished: false,
+                stack_lo,
+                stack_hi,
+                stack_floor,
+                root_frame: std::ptr::null_mut(),
+            },
+            store_ptr,
+            fr,
+            cached_tramp,
+            args,
+            rets: vec![0u64; rets_words],
+            outcome: None,
+        });
+
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let state_ptr = run_state.as_mut() as *mut FiberRunState;
+            let init_sp = unsafe { stack.stack_mut().init_context(fiber_call_entry, state_ptr) };
+            run_state.ctrl.fiber_sp = init_sp;
+        }
+
+        Self {
+            store,
+            init_err: None,
+            stack: Some(stack),
+            run_state: Some(run_state),
+            started: false,
+            completed: false,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Triggers a full Store GC while this async call is suspended between polls (useful for
+    /// verifying or forcing GC reclamation of live WasmGC roots across fiber suspension points).
+    pub fn gc(&mut self) -> Result<()> {
+        unsafe { crate::gc::collect_store_gc(self.store, 0, 0, true).map_err(Error::from) }
+    }
+}
+
+impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
+    type Output = Result<Results>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        if this.completed {
+            return Poll::Ready(Err(Error::msg("CallAsync polled after completion")));
+        }
+        if let Some(err) = this.init_err.take() {
+            this.completed = true;
+            return Poll::Ready(Err(err));
+        }
+
+        #[cfg(not(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )))]
+        {
+            let _ = cx;
+            this.completed = true;
+            this.stack.take();
+            this.run_state.take();
+            return Poll::Ready(Err(Error::msg(
+                "guest fibers require Linux or macOS on x86-64 or AArch64",
+            )));
+        }
+
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        {
+            let Some(ref mut run_state) = this.run_state else {
+                this.completed = true;
+                return Poll::Ready(Err(Error::msg("CallAsync missing fiber state")));
+            };
+            this.started = true;
+            run_state.ctrl.poll_cx = (cx as *mut Context<'_>).cast::<Context<'static>>();
+            let ctrl_ptr = std::ptr::addr_of_mut!(run_state.ctrl);
+            let prev_fiber = ACTIVE_FIBER.with(|slot| slot.replace(ctrl_ptr));
+            unsafe {
+                wtime_fiber_switch(&mut run_state.ctrl.host_sp, run_state.ctrl.fiber_sp);
+            }
+            ACTIVE_FIBER.with(|slot| slot.set(prev_fiber));
+            run_state.ctrl.poll_cx = std::ptr::null_mut();
+
+            if !run_state.ctrl.finished {
+                return Poll::Pending;
+            }
+
+            this.completed = true;
+            // Release fiber stack back to the pool BEFORE reading results / resuming panics.
+            this.stack.take();
+            let mut finished_state = this.run_state.take().expect("run_state present");
+            match finished_state
+                .outcome
+                .take()
+                .expect("finished fiber stored outcome")
+            {
+                Ok(Ok(())) => {
+                    let mut rc = 0usize;
+                    Poll::Ready(Results::read_flat(
+                        this.store,
+                        &finished_state.rets,
+                        &mut rc,
+                    ))
+                }
+                Ok(Err(err)) => Poll::Ready(Err(err)),
+                Err(panic_payload) => std::panic::resume_unwind(panic_payload),
+            }
+        }
+    }
+}
+
+impl<Results> Drop for CallAsync<'_, Results> {
+    fn drop(&mut self) {
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if self.started
+            && !self.completed
+            && let Some(ref mut run_state) = self.run_state
+            && !run_state.ctrl.finished
+        {
+            // Cooperatively unwind the suspended guest fiber so all Rust `Drop`s,
+            // `CallbackRootScopeGuard`s, and `GcStackChainNode`s clean up before returning stack.
+            run_state.ctrl.aborting = true;
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let ctrl_ptr = std::ptr::addr_of_mut!(run_state.ctrl);
+            let prev_fiber = ACTIVE_FIBER.with(|slot| slot.replace(ctrl_ptr));
+            let mut spins = 0usize;
+            while !run_state.ctrl.finished && spins < 1024 {
+                run_state.ctrl.poll_cx = (&mut cx as *mut Context<'_>).cast::<Context<'static>>();
+                unsafe {
+                    wtime_fiber_switch(&mut run_state.ctrl.host_sp, run_state.ctrl.fiber_sp);
+                }
+                run_state.ctrl.poll_cx = std::ptr::null_mut();
+                spins += 1;
+            }
+            ACTIVE_FIBER.with(|slot| slot.set(prev_fiber));
+        }
+        // Dropping `self.stack` scrubs and returns the fiber stack to `EnginePool`.
+        self.stack.take();
+        self.run_state.take();
+    }
+}

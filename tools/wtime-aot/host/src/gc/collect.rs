@@ -2,8 +2,9 @@
 
 use super::safepoints::{SafepointPcCacheEntry, lookup_safepoint_cached};
 use super::{
-    CARD_BYTES, CARD_SHIFT, HostRootSlot, NURSERY_RESERVE_BYTES, SEMI_SPACE_RESERVE_BYTES,
-    SPACE_START_PAD, StoreExnBox, page_extent,
+    CARD_BYTES, CARD_SHIFT, GC_HDR_KIND_FREE, HostRootSlot, NURSERY_RESERVE_BYTES, OldFreeLists,
+    SEMI_SPACE_RESERVE_BYTES, SPACE_START_PAD, StoreExnBox, decode_free_block_size, page_extent,
+    record_card_first_obj_min,
 };
 
 use crate::abi::{GcStackChainNode, StoreState, decode_host_extern_slot};
@@ -20,220 +21,36 @@ use wtime_aot::x64::module::{
     GC_HDR_KIND_ARRAY, GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT, GcStorageKind,
 };
 
-struct Collector<'a> {
-    infos: &'a [CanonTypeInfo],
-    /// Minor GC: `[nursery_base .. nursery_end)` only (`from_old_base == from_old_end`).
-    /// Major GC: BOTH `[from_old_base .. from_old_end)` AND `[from_nursery_base .. from_nursery_end)`.
-    from_old_base: u64,
-    from_old_end: u64,
-    from_nursery_base: u64,
-    from_nursery_end: u64,
-    to_space_start: usize,
-    to_alloc: u64,
-    to_scan: u64,
-    to_limit: u64,
-    to_card_first_obj: &'a mut Vec<u16>,
-    /// `Some(...)` on Major GC (tracks live host `ExternRef` slots); `None` on Minor GC.
-    extern_live: Option<&'a mut [bool]>,
-    /// Unpromoted WeakMap table addresses in the collected `from` region(s).
-    from_weak_tables: &'a HashSet<u64>,
-    /// Optional secondary `from` WeakMap set (Major GC checks both Old and Young sets without merging).
-    from_weak_tables_extra: Option<&'a HashSet<u64>>,
-    /// Surviving WeakMap table addresses (in Minor GC, starts pre-populated with Old WeakMaps).
-    live_weak_tables: &'a mut Vec<u64>,
-    live_weak_table_set: &'a mut HashSet<u64>,
+/// Returns the 8-byte-aligned size in bytes of any live GC object or coalesced free block.
+#[inline]
+unsafe fn object_or_free_size(infos: &[CanonTypeInfo], ptr: u64, hdr: u64) -> u64 {
+    match (hdr as u32) & 6 {
+        GC_HDR_KIND_STRUCT => {
+            let cid = (hdr as u32) >> 3;
+            match &infos[cid as usize].composite {
+                CanonComposite::Struct { total_bytes, .. } => u64::from(*total_bytes),
+                _ => unreachable!("GC struct header has non-struct canon_id {cid}"),
+            }
+        }
+        GC_HDR_KIND_ARRAY => {
+            let cid = (hdr as u32) >> 3;
+            let len = unsafe { *((ptr + 4) as *const u32) } as u64;
+            let elem_sz = match &infos[cid as usize].composite {
+                CanonComposite::Array { elem, .. } => u64::from(elem.byte_size()),
+                _ => unreachable!("GC array header has non-array canon_id {cid}"),
+            };
+            ((8u64 + len * elem_sz) + 7) & !7
+        }
+        GC_HDR_KIND_INTERNAL_EXTERN => 16,
+        GC_HDR_KIND_FREE => decode_free_block_size(hdr),
+        other => unreachable!("corrupt GC object header kind {other} at {ptr:#x}"),
+    }
 }
 
-impl<'a> Collector<'a> {
-    #[inline]
-    fn in_from(&self, ptr: u64) -> bool {
-        (ptr & 7) == 0
-            && ((ptr >= self.from_nursery_base && ptr < self.from_nursery_end)
-                || (ptr >= self.from_old_base && ptr < self.from_old_end))
-    }
-
-    #[inline]
-    fn mark_extern_word(&mut self, word: u64) {
-        if let Some(extern_live) = self.extern_live.as_deref_mut()
-            && let Some(slot) = decode_host_extern_slot(word)
-            && let Some(flag) = extern_live.get_mut(slot as usize)
-        {
-            *flag = true;
-        }
-    }
-
-    #[inline]
-    unsafe fn forwarded_addr(&self, old_ptr: u64) -> Option<u64> {
-        if !self.in_from(old_ptr) {
-            return None;
-        }
-        let hdr = unsafe { *(old_ptr as *const u64) };
-        if (hdr & 1) != 0 { Some(hdr & !1) } else { None }
-    }
-
-    #[inline]
-    fn record_card_first_obj(&mut self, new_ptr: u64) {
-        let off = (new_ptr as usize) - self.to_space_start;
-        let card = off >> CARD_SHIFT;
-        if card >= self.to_card_first_obj.len() {
-            self.to_card_first_obj.resize(card + 1, u16::MAX);
-        }
-        if self.to_card_first_obj[card] == u16::MAX {
-            self.to_card_first_obj[card] = (off & (CARD_BYTES - 1)) as u16;
-        }
-    }
-
-    /// Evacuates a single `from` object into `to_old` (idempotent via forwarding bit 0).
-    unsafe fn evacuate(&mut self, old_ptr: u64) -> u64 {
-        if !self.in_from(old_ptr) {
-            self.mark_extern_word(old_ptr);
-            return old_ptr;
-        }
-        let hdr = unsafe { *(old_ptr as *const u64) };
-        if (hdr & 1) != 0 {
-            return hdr & !1;
-        }
-        let kind = (hdr as u32) & 6;
-        let obj_bytes: u64 = match kind {
-            GC_HDR_KIND_STRUCT => {
-                let cid = (hdr as u32) >> 3;
-                match &self.infos[cid as usize].composite {
-                    CanonComposite::Struct { total_bytes, .. } => u64::from(*total_bytes),
-                    _ => unreachable!("GC struct header has non-struct canon_id {cid}"),
-                }
-            }
-            GC_HDR_KIND_ARRAY => {
-                let cid = (hdr as u32) >> 3;
-                let len = unsafe { *((old_ptr + 4) as *const u32) } as u64;
-                let elem_sz = match &self.infos[cid as usize].composite {
-                    CanonComposite::Array { elem, .. } => u64::from(elem.byte_size()),
-                    _ => unreachable!("GC array header has non-array canon_id {cid}"),
-                };
-                ((8u64 + len * elem_sz) + 7) & !7
-            }
-            GC_HDR_KIND_INTERNAL_EXTERN => 16,
-            other => unreachable!("corrupt GC object header kind {other} at {old_ptr:#x}"),
-        };
-
-        assert!(
-            self.to_alloc + obj_bytes <= self.to_limit,
-            "GC evacuation exceeded its reserved source footprint"
-        );
-        let new_ptr = self.to_alloc;
-        self.to_alloc += obj_bytes;
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                old_ptr as *const u8,
-                new_ptr as *mut u8,
-                obj_bytes as usize,
-            );
-            // Install forwarding pointer in old header (`bit 0 = 1`).
-            *(old_ptr as *mut u64) = new_ptr | 1;
-        }
-        self.record_card_first_obj(new_ptr);
-        if kind == GC_HDR_KIND_ARRAY
-            && ((!self.from_weak_tables.is_empty() && self.from_weak_tables.contains(&old_ptr))
-                || self
-                    .from_weak_tables_extra
-                    .is_some_and(|extra| !extra.is_empty() && extra.contains(&old_ptr)))
-            && self.live_weak_table_set.insert(new_ptr)
-        {
-            self.live_weak_tables.push(new_ptr);
-        }
-        new_ptr
-    }
-
-    #[inline]
-    unsafe fn trace_slot(&mut self, slot: *mut u64) {
-        let v = unsafe { *slot };
-        if v == 0 || (v & 1) != 0 {
-            return;
-        }
-        if self.in_from(v) {
-            let nv = unsafe { self.evacuate(v) };
-            unsafe { *slot = nv };
-        } else {
-            self.mark_extern_word(v);
-        }
-    }
-
-    /// Traces all `GcRef`/`ExternRef` fields of one object at `obj` (skipping WeakMap tables)
-    /// and returns its 8-byte-aligned size in bytes.
-    unsafe fn scan_object_fields(&mut self, obj: u64) -> u64 {
-        let hdr = unsafe { *(obj as *const u64) };
-        let kind = (hdr as u32) & 6;
-        match kind {
-            GC_HDR_KIND_STRUCT => {
-                let cid = (hdr as u32) >> 3;
-                match &self.infos[cid as usize].composite {
-                    CanonComposite::Struct {
-                        total_bytes,
-                        gc_ref_mask,
-                        ext_ref_mask,
-                        refs_inline,
-                        gc_ref_offs,
-                        ext_ref_offs,
-                        ..
-                    } => {
-                        if *refs_inline {
-                            let mut mask = *gc_ref_mask | *ext_ref_mask;
-                            while mask != 0 {
-                                let slot = mask.trailing_zeros();
-                                mask &= mask - 1;
-                                unsafe {
-                                    self.trace_slot((obj + 8 + u64::from(slot) * 8) as *mut u64);
-                                }
-                            }
-                        } else {
-                            for &off in gc_ref_offs {
-                                unsafe { self.trace_slot((obj + u64::from(off)) as *mut u64) };
-                            }
-                            for &off in ext_ref_offs {
-                                unsafe { self.trace_slot((obj + u64::from(off)) as *mut u64) };
-                            }
-                        }
-                        u64::from(*total_bytes)
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            GC_HDR_KIND_ARRAY => {
-                let cid = (hdr as u32) >> 3;
-                let len = unsafe { *((obj + 4) as *const u32) } as u64;
-                let elem = match &self.infos[cid as usize].composite {
-                    CanonComposite::Array { elem, .. } => *elem,
-                    _ => unreachable!(),
-                };
-                let obj_bytes = ((8u64 + len * u64::from(elem.byte_size())) + 7) & !7;
-                // Registered WeakMap reference arrays are NOT strongly traced during BFS / card scan;
-                // their `(key, value)` pairs are resolved in the ephemeron fixed-point loop!
-                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
-                    && (self.live_weak_table_set.is_empty()
-                        || !self.live_weak_table_set.contains(&obj))
-                {
-                    for i in 0..len {
-                        unsafe { self.trace_slot((obj + 8 + i * 8) as *mut u64) };
-                    }
-                }
-                obj_bytes
-            }
-            GC_HDR_KIND_INTERNAL_EXTERN => {
-                let payload = unsafe { *((obj + 8) as *const u64) };
-                self.mark_extern_word(payload);
-                16
-            }
-            other => unreachable!("corrupt scanned GC object kind {other}"),
-        }
-    }
-
-    /// Drains the Cheney BFS scan queue `[to_scan .. to_alloc)` to quiescence.
-    unsafe fn scan_to_completion(&mut self) {
-        while self.to_scan < self.to_alloc {
-            let obj = self.to_scan;
-            let sz = unsafe { self.scan_object_fields(obj) };
-            self.to_scan += sz;
-        }
-    }
+trait GcTracer {
+    unsafe fn trace_slot(&mut self, slot: *mut u64);
+    fn nursery_range(&self) -> (u64, u64);
+    unsafe fn evacuate_nursery_word(&mut self, ptr: u64) -> u64;
 
     /// Walks one contiguous Wasm call-stack segment from `start_ret_rsp` up to `stop_rsp`.
     ///
@@ -284,6 +101,255 @@ impl<'a> Collector<'a> {
     }
 }
 
+struct Collector<'a> {
+    infos: &'a [CanonTypeInfo],
+    /// Minor GC: `[nursery_base .. nursery_end)` only (`from_old_base == from_old_end`).
+    /// Compacting copy: BOTH `[from_old_base .. from_old_end)` AND `[from_nursery_base .. from_nursery_end)`.
+    from_old_base: u64,
+    from_old_end: u64,
+    from_nursery_base: u64,
+    from_nursery_end: u64,
+    to_space_start: usize,
+    to_alloc: u64,
+    to_scan: u64,
+    to_limit: u64,
+    to_card_first_obj: &'a mut Vec<u16>,
+    /// Optional free-list used during Minor GC to reuse swept Old holes before bumping `to_alloc`.
+    to_free_lists: Option<&'a mut OldFreeLists>,
+    /// Optional scan worklist for objects promoted into free-list holes (below `to_scan`).
+    scan_worklist: Option<&'a mut Vec<u64>>,
+    /// Total live bytes evacuated into `to_old` during this collection.
+    promoted_bytes: usize,
+    /// `Some(...)` on Compacting Major GC (tracks live host `ExternRef` slots); `None` on Minor GC.
+    extern_live: Option<&'a mut [bool]>,
+    /// Unpromoted WeakMap table addresses in the collected `from` region(s).
+    from_weak_tables: &'a HashSet<u64>,
+    /// Optional secondary `from` WeakMap set (Major GC checks both Old and Young sets without merging).
+    from_weak_tables_extra: Option<&'a HashSet<u64>>,
+    /// Surviving WeakMap table addresses (in Minor GC, starts pre-populated with Old WeakMaps).
+    live_weak_tables: &'a mut Vec<u64>,
+    live_weak_table_set: &'a mut HashSet<u64>,
+}
+
+impl<'a> Collector<'a> {
+    #[inline]
+    fn in_from(&self, ptr: u64) -> bool {
+        (ptr & 7) == 0
+            && ((ptr >= self.from_nursery_base && ptr < self.from_nursery_end)
+                || (ptr >= self.from_old_base && ptr < self.from_old_end))
+    }
+
+    #[inline]
+    fn mark_extern_word(&mut self, word: u64) {
+        if let Some(extern_live) = self.extern_live.as_deref_mut()
+            && let Some(slot) = decode_host_extern_slot(word)
+            && let Some(flag) = extern_live.get_mut(slot as usize)
+        {
+            *flag = true;
+        }
+    }
+
+    #[inline]
+    unsafe fn forwarded_addr(&self, old_ptr: u64) -> Option<u64> {
+        if !self.in_from(old_ptr) {
+            return None;
+        }
+        let hdr = unsafe { *(old_ptr as *const u64) };
+        if (hdr & 1) != 0 { Some(hdr & !1) } else { None }
+    }
+
+    #[inline]
+    fn record_card_first_obj(&mut self, new_ptr: u64) {
+        record_card_first_obj_min(self.to_card_first_obj, self.to_space_start, new_ptr);
+    }
+
+    /// Evacuates a single `from` object into `to_old` (idempotent via forwarding bit 0).
+    unsafe fn evacuate(&mut self, old_ptr: u64) -> u64 {
+        if !self.in_from(old_ptr) {
+            self.mark_extern_word(old_ptr);
+            return old_ptr;
+        }
+        let hdr = unsafe { *(old_ptr as *const u64) };
+        if (hdr & 1) != 0 {
+            return hdr & !1;
+        }
+        let kind = (hdr as u32) & 6;
+        let obj_bytes = unsafe { object_or_free_size(self.infos, old_ptr, hdr) };
+
+        let from_free_list = if let Some(fl) = self.to_free_lists.as_deref_mut() {
+            fl.alloc(
+                obj_bytes as usize,
+                self.to_card_first_obj,
+                self.to_space_start,
+            )
+        } else {
+            None
+        };
+        let new_ptr = if let Some(p) = from_free_list {
+            if let Some(wl) = self.scan_worklist.as_deref_mut() {
+                wl.push(p);
+            }
+            p
+        } else {
+            assert!(
+                self.to_alloc + obj_bytes <= self.to_limit,
+                "GC evacuation exceeded its reserved source footprint"
+            );
+            let p = self.to_alloc;
+            self.to_alloc += obj_bytes;
+            p
+        };
+        self.promoted_bytes += obj_bytes as usize;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                old_ptr as *const u8,
+                new_ptr as *mut u8,
+                obj_bytes as usize,
+            );
+            // Install forwarding pointer in old header (`bit 0 = 1`).
+            *(old_ptr as *mut u64) = new_ptr | 1;
+        }
+        self.record_card_first_obj(new_ptr);
+        if kind == GC_HDR_KIND_ARRAY
+            && ((!self.from_weak_tables.is_empty() && self.from_weak_tables.contains(&old_ptr))
+                || self
+                    .from_weak_tables_extra
+                    .is_some_and(|extra| !extra.is_empty() && extra.contains(&old_ptr)))
+            && self.live_weak_table_set.insert(new_ptr)
+        {
+            self.live_weak_tables.push(new_ptr);
+        }
+        new_ptr
+    }
+
+    #[inline]
+    unsafe fn trace_slot_inner(&mut self, slot: *mut u64) {
+        let v = unsafe { *slot };
+        if v == 0 || (v & 1) != 0 {
+            return;
+        }
+        if self.in_from(v) {
+            let nv = unsafe { self.evacuate(v) };
+            unsafe { *slot = nv };
+        } else {
+            self.mark_extern_word(v);
+        }
+    }
+
+    /// Traces all `GcRef`/`ExternRef` fields of one object at `obj` (skipping WeakMap tables and
+    /// coalesced free blocks) and returns its 8-byte-aligned size in bytes.
+    unsafe fn scan_object_fields(&mut self, obj: u64) -> u64 {
+        let hdr = unsafe { *(obj as *const u64) };
+        let kind = (hdr as u32) & 6;
+        match kind {
+            GC_HDR_KIND_STRUCT => {
+                let cid = (hdr as u32) >> 3;
+                match &self.infos[cid as usize].composite {
+                    CanonComposite::Struct {
+                        total_bytes,
+                        gc_ref_mask,
+                        ext_ref_mask,
+                        refs_inline,
+                        gc_ref_offs,
+                        ext_ref_offs,
+                        ..
+                    } => {
+                        if *refs_inline {
+                            let mut mask = *gc_ref_mask | *ext_ref_mask;
+                            while mask != 0 {
+                                let slot = mask.trailing_zeros();
+                                mask &= mask - 1;
+                                unsafe {
+                                    self.trace_slot_inner(
+                                        (obj + 8 + u64::from(slot) * 8) as *mut u64,
+                                    );
+                                }
+                            }
+                        } else {
+                            for &off in gc_ref_offs {
+                                unsafe {
+                                    self.trace_slot_inner((obj + u64::from(off)) as *mut u64)
+                                };
+                            }
+                            for &off in ext_ref_offs {
+                                unsafe {
+                                    self.trace_slot_inner((obj + u64::from(off)) as *mut u64)
+                                };
+                            }
+                        }
+                        u64::from(*total_bytes)
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            GC_HDR_KIND_ARRAY => {
+                let cid = (hdr as u32) >> 3;
+                let len = unsafe { *((obj + 4) as *const u32) } as u64;
+                let elem = match &self.infos[cid as usize].composite {
+                    CanonComposite::Array { elem, .. } => *elem,
+                    _ => unreachable!(),
+                };
+                let obj_bytes = ((8u64 + len * u64::from(elem.byte_size())) + 7) & !7;
+                // Registered WeakMap reference arrays are NOT strongly traced during BFS / card scan;
+                // their `(key, value)` pairs are resolved in the ephemeron fixed-point loop!
+                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                    && (self.live_weak_table_set.is_empty()
+                        || !self.live_weak_table_set.contains(&obj))
+                {
+                    for i in 0..len {
+                        unsafe { self.trace_slot_inner((obj + 8 + i * 8) as *mut u64) };
+                    }
+                }
+                obj_bytes
+            }
+            GC_HDR_KIND_INTERNAL_EXTERN => {
+                let payload = unsafe { *((obj + 8) as *const u64) };
+                self.mark_extern_word(payload);
+                16
+            }
+            GC_HDR_KIND_FREE => decode_free_block_size(hdr),
+            other => unreachable!("corrupt scanned GC object kind {other}"),
+        }
+    }
+
+    /// Drains both the free-list promotion worklist and Cheney BFS `[to_scan .. to_alloc)` to quiescence.
+    unsafe fn scan_to_completion(&mut self) {
+        loop {
+            let mut did_work = false;
+            while let Some(obj) = self.scan_worklist.as_deref_mut().and_then(Vec::pop) {
+                did_work = true;
+                let _ = unsafe { self.scan_object_fields(obj) };
+            }
+            while self.to_scan < self.to_alloc {
+                did_work = true;
+                let obj = self.to_scan;
+                let sz = unsafe { self.scan_object_fields(obj) };
+                self.to_scan += sz;
+            }
+            if !did_work {
+                break;
+            }
+        }
+    }
+}
+
+impl GcTracer for Collector<'_> {
+    #[inline]
+    unsafe fn trace_slot(&mut self, slot: *mut u64) {
+        unsafe { self.trace_slot_inner(slot) }
+    }
+
+    #[inline]
+    fn nursery_range(&self) -> (u64, u64) {
+        (self.from_nursery_base, self.from_nursery_end)
+    }
+
+    #[inline]
+    unsafe fn evacuate_nursery_word(&mut self, ptr: u64) -> u64 {
+        unsafe { self.evacuate(ptr) }
+    }
+}
+
 #[inline]
 fn update_callee_saved(addrs: &mut [u64; 5], ret_slot: u64, first_save: u64, mut pushed: u8) {
     let mut slot = ret_slot.wrapping_sub(first_save);
@@ -323,8 +389,8 @@ fn callee_saved_locations_follow_sparse_frame_chains() {
 /// Traces all Store strong roots (Wasm stack frames, reentrant chain, init roots, globals,
 /// passive elem ranges, standalone globals, dynamic tables, host roots, exception objects).
 #[allow(clippy::too_many_arguments)]
-unsafe fn trace_all_strong_roots(
-    col: &mut Collector<'_>,
+unsafe fn trace_all_strong_roots<T: GcTracer>(
+    col: &mut T,
     state: &StoreState,
     instances: &[crate::store::InstanceData],
     standalone_globals: &mut [crate::store::StandaloneGlobalData],
@@ -429,12 +495,11 @@ unsafe fn trace_all_strong_roots(
             let slice =
                 unsafe { std::slice::from_raw_parts_mut(tbl.desc.ptr, tbl.desc.cur_len as usize) };
             if is_minor {
-                let nbase = col.from_nursery_base;
-                let nend = col.from_nursery_end;
+                let (nbase, nend) = col.nursery_range();
                 for slot in slice {
                     let v = *slot;
                     if v >= nbase && v < nend && (v & 7) == 0 {
-                        *slot = unsafe { col.evacuate(v) };
+                        *slot = unsafe { col.evacuate_nursery_word(v) };
                     }
                 }
             } else {
@@ -515,6 +580,9 @@ pub(super) unsafe fn collect_minor_gc(
     let mut live_weak_table_set = std::mem::take(&mut store.gc.old_weak_table_set);
 
     let mut card_first_obj = std::mem::take(&mut store.gc.old_card_first_obj);
+    let mut old_free_lists = std::mem::replace(&mut store.gc.old_free_lists, OldFreeLists::new());
+    let mut scan_worklist = std::mem::take(&mut store.gc.gc_scan_worklist);
+    scan_worklist.clear();
 
     let mut col = Collector {
         infos: &types_snap,
@@ -527,6 +595,9 @@ pub(super) unsafe fn collect_minor_gc(
         to_scan: old_alloc_before,
         to_limit: old_limit,
         to_card_first_obj: &mut card_first_obj,
+        to_free_lists: Some(&mut old_free_lists),
+        scan_worklist: Some(&mut scan_worklist),
+        promoted_bytes: 0,
         extern_live: None,
         from_weak_tables: &young_weak_tables,
         from_weak_tables_extra: None,
@@ -784,11 +855,21 @@ pub(super) unsafe fn collect_minor_gc(
     }
 
     let final_old_alloc = col.to_alloc;
+    let promoted_bytes = col.promoted_bytes;
     let _ = col;
     drop(types_snap);
 
     store.gc.old_card_first_obj = card_first_obj;
+    store.gc.old_free_lists = old_free_lists;
+    scan_worklist.clear();
+    store.gc.gc_scan_worklist = scan_worklist;
     store.gc.old_alloc_ptr = final_old_alloc;
+    store.gc.old_live_bytes += promoted_bytes;
+    let old_end_dirty = page_extent((final_old_alloc as usize) - old_space_start);
+    let dirty_slot = store.gc.old_dirty_mut(old_is_b);
+    if old_end_dirty > *dirty_slot {
+        *dirty_slot = old_end_dirty;
+    }
     store.gc.old_weak_tables = live_weak_tables;
     store.gc.old_weak_table_set = live_weak_table_set;
     for inst in &mut store.instances {
@@ -805,7 +886,6 @@ pub(super) unsafe fn collect_minor_gc(
     // 6. Reset Young Nursery bump pointer, update EMA survival ratio, adapt nursery cap for
     //    large low-survival heaps, and update dirty watermark (zero syscalls in steady state).
     let nursery_used = nursery_end.saturating_sub(nursery_base) as usize;
-    let promoted_bytes = final_old_alloc.saturating_sub(old_alloc_before) as usize;
     let old_used_after = final_old_alloc.saturating_sub(old_base) as usize;
     if old_used_after > store.gc.old_cap {
         let bumped = ((old_used_after + 4095) & !4095).min(store.gc.heap_cap);
@@ -866,14 +946,23 @@ pub(super) unsafe fn collect_minor_gc(
     store.gc.minor_gc_count = store.gc.minor_gc_count.wrapping_add(1);
 }
 
-/// Full stop-the-world Cheney Major GC: evacuates all live objects from BOTH active Old Space
-/// and the Young Nursery into the inactive Old semi-space, sweeps unreachable `ExternRef`
-/// host payloads, flips `OLD_A <-> OLD_B`, and resizes Old Space + Young Nursery.
-pub(super) unsafe fn collect_major_gc(
+/// Full stop-the-world compacting Cheney Major GC (used for `StoreSnapshot` capture to emit a
+/// 100% dense heap image, and as a rare defragmentation fallback if Old-gen fragmentation ever
+/// prevents fitting a budget-compliant request).
+pub(crate) unsafe fn compact_for_snapshot(
+    store: &mut StoreInner,
+) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
+    store.drain_dropped_owned_roots();
+    store.interrupt.restore_all_rw();
+    unsafe { collect_major_copying(store, 0, 0, true, false) }
+}
+
+unsafe fn collect_major_copying(
     store: &mut StoreInner,
     req_bytes: u64,
     gc_call_ret_rsp: u64,
     reclaim_old: bool,
+    alloc_in_old: bool,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
     let old_is_b = store.gc.old_active_is_b;
     let to_is_b = !old_is_b;
@@ -933,6 +1022,9 @@ pub(super) unsafe fn collect_major_gc(
         to_scan: to_base,
         to_limit: to_base + target_cap as u64,
         to_card_first_obj: &mut new_card_first_obj,
+        to_free_lists: None,
+        scan_worklist: None,
+        promoted_bytes: 0,
         extern_live: Some(&mut extern_live),
         from_weak_tables: &prev_old_weak_table_set,
         from_weak_tables_extra: (!prev_young_weak_tables.is_empty())
@@ -1143,6 +1235,13 @@ pub(super) unsafe fn collect_major_gc(
 
     store.gc.old_active_is_b = to_is_b;
     store.gc.old_alloc_ptr = final_alloc;
+    store.gc.old_live_bytes = (final_alloc - to_base) as usize;
+    store.gc.old_free_lists.clear();
+    let to_dirty = page_extent((final_alloc as usize) - to_space_start);
+    let to_dirty_slot = store.gc.old_dirty_mut(to_is_b);
+    if to_dirty > *to_dirty_slot {
+        *to_dirty_slot = to_dirty;
+    }
     store.gc.old_cap = target_cap;
 
     let nursery_used_pages =
@@ -1175,11 +1274,14 @@ pub(super) unsafe fn collect_major_gc(
 
     let live_usize = live_bytes as usize;
     let heap_cap_usize = heap_cap as usize;
+    let req_usize = usize::try_from(req_bytes).unwrap_or(usize::MAX);
     let nursery_init = store.gc.nursery_init_cap.min(heap_cap_usize);
     let cur_old_cap = store.gc.old_cap;
+    let req_old = if alloc_in_old { req_usize } else { 0 };
     let old_goal = live_usize
         .saturating_mul(2)
         .max(live_usize.saturating_add(nursery_init))
+        .max(live_usize.saturating_add(req_old))
         .max(store.gc.init_cap)
         .min(heap_cap_usize);
 
@@ -1207,12 +1309,733 @@ pub(super) unsafe fn collect_major_gc(
         }
     }
 
-    let req_usize = usize::try_from(req_bytes).unwrap_or(usize::MAX);
+    let nursery_req = if alloc_in_old { 0 } else { req_usize };
     let max_nursery = (NURSERY_RESERVE_BYTES - 4096).min(heap_cap_usize);
-    if req_usize > max_nursery {
+    if nursery_req > max_nursery {
         return Err(GcHeapOutOfMemory::new((), req_bytes));
     }
-    let desired_nursery = ((req_usize.max(nursery_init) + 4095) & !4095).min(max_nursery);
+    let desired_nursery = ((nursery_req.max(nursery_init) + 4095) & !4095).min(max_nursery);
+    if desired_nursery > store.gc.nursery_cap {
+        if !store.gc.ensure_nursery_committed(desired_nursery) {
+            return Err(GcHeapOutOfMemory::new((), req_bytes));
+        }
+        store.gc.nursery_cap = desired_nursery;
+    } else if desired_nursery < store.gc.nursery_cap {
+        store.gc.shrink_nursery(desired_nursery);
+        store.gc.nursery_cap = desired_nursery;
+    }
+    if reclaim_old && req_bytes == 0 && store.gc.nursery_dirty > 0 {
+        let len = store.gc.nursery_dirty.min(store.gc.nursery_commit);
+        unsafe {
+            crate::memory::reset_private_pages(store.gc.nursery_start() as *mut libc::c_void, len);
+        }
+        store.gc.nursery_dirty = 0;
+    }
+    store.state.gc_alloc_limit = store.gc.nursery_limit();
+
+    Ok(())
+}
+
+// =========================================================================
+// In-Place Mark-Sweep Old-Gen Major GC (Bit-per-8B Mark Bitmap + Free-List)
+// =========================================================================
+
+struct MarkSweepCollector<'a> {
+    infos: &'a [CanonTypeInfo],
+    old_space_start: usize,
+    old_base: u64,
+    old_alloc: u64,
+    old_limit: u64,
+    from_nursery_base: u64,
+    from_nursery_end: u64,
+    mark_bits: &'a mut [u64],
+    worklist: &'a mut Vec<u64>,
+    old_free_lists: &'a mut OldFreeLists,
+    scratch_card_first_obj: &'a mut Vec<u16>,
+    extern_live: &'a mut [bool],
+    prev_old_weak_tables: &'a HashSet<u64>,
+    prev_young_weak_tables: &'a HashSet<u64>,
+    live_weak_tables: &'a mut Vec<u64>,
+    live_weak_table_set: &'a mut HashSet<u64>,
+}
+
+impl<'a> MarkSweepCollector<'a> {
+    #[inline]
+    fn in_nursery(&self, ptr: u64) -> bool {
+        (ptr & 7) == 0 && ptr >= self.from_nursery_base && ptr < self.from_nursery_end
+    }
+
+    #[inline]
+    fn in_old(&self, ptr: u64) -> bool {
+        (ptr & 7) == 0 && ptr >= self.old_base && ptr < self.old_alloc
+    }
+
+    #[inline]
+    fn is_old_marked(&self, ptr: u64) -> bool {
+        let bit = ((ptr - self.old_base) >> 3) as usize;
+        (self.mark_bits[bit >> 6] & (1u64 << (bit & 63))) != 0
+    }
+
+    #[inline]
+    fn set_old_marked(&mut self, ptr: u64) -> bool {
+        let bit = ((ptr - self.old_base) >> 3) as usize;
+        let word = &mut self.mark_bits[bit >> 6];
+        let mask = 1u64 << (bit & 63);
+        let was = (*word & mask) != 0;
+        *word |= mask;
+        !was
+    }
+
+    #[inline]
+    fn mark_extern_word(&mut self, word: u64) {
+        if let Some(slot) = decode_host_extern_slot(word)
+            && let Some(flag) = self.extern_live.get_mut(slot as usize)
+        {
+            *flag = true;
+        }
+    }
+
+    #[inline]
+    unsafe fn is_alive(&self, ptr: u64) -> Option<u64> {
+        if self.in_nursery(ptr) {
+            let hdr = unsafe { *(ptr as *const u64) };
+            if (hdr & 1) != 0 { Some(hdr & !1) } else { None }
+        } else if self.in_old(ptr) {
+            if self.is_old_marked(ptr) {
+                Some(ptr)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Marks an Old object in place or evacuates a Young Nursery object into active Old Space.
+    unsafe fn mark_or_evacuate(&mut self, ptr: u64) -> u64 {
+        if self.in_nursery(ptr) {
+            let hdr = unsafe { *(ptr as *const u64) };
+            if (hdr & 1) != 0 {
+                return hdr & !1;
+            }
+            let kind = (hdr as u32) & 6;
+            let obj_bytes = unsafe { object_or_free_size(self.infos, ptr, hdr) };
+            let new_ptr = if let Some(p) = self.old_free_lists.alloc(
+                obj_bytes as usize,
+                self.scratch_card_first_obj,
+                self.old_space_start,
+            ) {
+                p
+            } else {
+                assert!(
+                    self.old_alloc + obj_bytes <= self.old_limit,
+                    "Mark-Sweep nursery evacuation exceeded reserved Old Space headroom"
+                );
+                let p = self.old_alloc;
+                self.old_alloc += obj_bytes;
+                p
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    ptr as *const u8,
+                    new_ptr as *mut u8,
+                    obj_bytes as usize,
+                );
+                *(ptr as *mut u64) = new_ptr | 1;
+            }
+            let newly = self.set_old_marked(new_ptr);
+            debug_assert!(newly, "evacuated nursery object landed on marked slot");
+            self.worklist.push(new_ptr);
+            if kind == GC_HDR_KIND_ARRAY
+                && !self.prev_young_weak_tables.is_empty()
+                && self.prev_young_weak_tables.contains(&ptr)
+                && self.live_weak_table_set.insert(new_ptr)
+            {
+                self.live_weak_tables.push(new_ptr);
+            }
+            return new_ptr;
+        }
+
+        if self.in_old(ptr) {
+            if self.set_old_marked(ptr) {
+                self.worklist.push(ptr);
+                if !self.prev_old_weak_tables.is_empty()
+                    && self.prev_old_weak_tables.contains(&ptr)
+                    && self.live_weak_table_set.insert(ptr)
+                {
+                    self.live_weak_tables.push(ptr);
+                }
+            }
+            return ptr;
+        }
+
+        self.mark_extern_word(ptr);
+        ptr
+    }
+
+    #[inline]
+    unsafe fn trace_slot_inner(&mut self, slot: *mut u64) {
+        let v = unsafe { *slot };
+        if v == 0 || (v & 1) != 0 {
+            return;
+        }
+        let nv = unsafe { self.mark_or_evacuate(v) };
+        if nv != v {
+            unsafe { *slot = nv };
+        }
+    }
+
+    unsafe fn scan_object_fields(&mut self, obj: u64) {
+        let hdr = unsafe { *(obj as *const u64) };
+        let kind = (hdr as u32) & 6;
+        match kind {
+            GC_HDR_KIND_STRUCT => {
+                let cid = (hdr as u32) >> 3;
+                match &self.infos[cid as usize].composite {
+                    CanonComposite::Struct {
+                        gc_ref_mask,
+                        ext_ref_mask,
+                        refs_inline,
+                        gc_ref_offs,
+                        ext_ref_offs,
+                        ..
+                    } => {
+                        if *refs_inline {
+                            let mut mask = *gc_ref_mask | *ext_ref_mask;
+                            while mask != 0 {
+                                let slot = mask.trailing_zeros();
+                                mask &= mask - 1;
+                                unsafe {
+                                    self.trace_slot_inner(
+                                        (obj + 8 + u64::from(slot) * 8) as *mut u64,
+                                    );
+                                }
+                            }
+                        } else {
+                            for &off in gc_ref_offs {
+                                unsafe {
+                                    self.trace_slot_inner((obj + u64::from(off)) as *mut u64)
+                                };
+                            }
+                            for &off in ext_ref_offs {
+                                unsafe {
+                                    self.trace_slot_inner((obj + u64::from(off)) as *mut u64)
+                                };
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            GC_HDR_KIND_ARRAY => {
+                let cid = (hdr as u32) >> 3;
+                let len = unsafe { *((obj + 4) as *const u32) } as u64;
+                let elem = match &self.infos[cid as usize].composite {
+                    CanonComposite::Array { elem, .. } => *elem,
+                    _ => unreachable!(),
+                };
+                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                    && (self.live_weak_table_set.is_empty()
+                        || !self.live_weak_table_set.contains(&obj))
+                {
+                    for i in 0..len {
+                        unsafe { self.trace_slot_inner((obj + 8 + i * 8) as *mut u64) };
+                    }
+                }
+            }
+            GC_HDR_KIND_INTERNAL_EXTERN => {
+                let payload = unsafe { *((obj + 8) as *const u64) };
+                self.mark_extern_word(payload);
+            }
+            other => unreachable!("corrupt marked GC object kind {other} at {obj:#x}"),
+        }
+    }
+
+    unsafe fn drain_worklist(&mut self) {
+        while let Some(obj) = self.worklist.pop() {
+            unsafe { self.scan_object_fields(obj) };
+        }
+    }
+}
+
+impl GcTracer for MarkSweepCollector<'_> {
+    #[inline]
+    unsafe fn trace_slot(&mut self, slot: *mut u64) {
+        unsafe { self.trace_slot_inner(slot) }
+    }
+
+    #[inline]
+    fn nursery_range(&self) -> (u64, u64) {
+        (self.from_nursery_base, self.from_nursery_end)
+    }
+
+    #[inline]
+    unsafe fn evacuate_nursery_word(&mut self, ptr: u64) -> u64 {
+        unsafe { self.mark_or_evacuate(ptr) }
+    }
+}
+
+/// Full stop-the-world In-Place Mark-Sweep Major GC over the active Old Space:
+/// - Evacuates live Young Nursery objects into active Old Space (reusing free-list blocks first),
+/// - Marks live Old Space objects in place using a compact bit-per-8B bitmap (zero Old-gen copying!),
+/// - Sweeps dead Old objects in place with adjacent-block coalescing into `OldFreeLists`,
+/// - Shrinks `old_alloc_ptr` and returns freed tail + large interior pages via `madvise(MADV_DONTNEED)`,
+/// - Rebuilds `old_card_first_obj` cleanly and keeps peak RSS near `~1x` live Old-gen!
+pub(super) unsafe fn collect_major_mark_sweep(
+    store: &mut StoreInner,
+    req_bytes: u64,
+    gc_call_ret_rsp: u64,
+    reclaim_old: bool,
+    alloc_in_old: bool,
+) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
+    let old_is_b = store.gc.old_active_is_b;
+    let old_space_start = store.gc.old_space_start(old_is_b);
+    let old_base = store.gc.old_base(old_is_b);
+    let old_alloc_before = store.gc.old_alloc_ptr;
+    let nursery_base = store.gc.nursery_base();
+    let from_nursery_end = store.state.gc_alloc_ptr;
+    let heap_cap = store.gc.heap_cap as u64;
+
+    let old_span_before = (old_alloc_before - old_base) as usize;
+    let nursery_used = (from_nursery_end - nursery_base) as usize;
+    let max_old_bytes = SEMI_SPACE_RESERVE_BYTES - SPACE_START_PAD;
+    let worst_old_span = old_span_before.saturating_add(nursery_used);
+    if worst_old_span > max_old_bytes {
+        return Err(GcHeapOutOfMemory::new((), req_bytes));
+    }
+
+    // Reserve worst-case Nursery evacuation headroom inside active Old Space BEFORE mutating
+    // any headers, so lowering `StoreLimits` mid-run never corrupts live objects on OOM.
+    let evac_reserve = store.gc.old_cap.max(worst_old_span);
+    if !store.gc.ensure_old_committed(old_is_b, evac_reserve) {
+        return Err(GcHeapOutOfMemory::new((), req_bytes));
+    }
+
+    store.sync_type_descs();
+    store.sync_pinned_code_ranges();
+    let types_snap = Arc::clone(&store.types_snapshot);
+
+    let max_granules = (evac_reserve + 7) >> 3;
+    let bitmap_words = (max_granules + 63) >> 6;
+    let mut mark_bits = std::mem::take(&mut store.gc.old_mark_bits);
+    if mark_bits.len() < bitmap_words {
+        mark_bits.resize(bitmap_words, 0);
+    }
+    mark_bits[..bitmap_words].fill(0);
+
+    let mut worklist = std::mem::take(&mut store.gc.gc_scan_worklist);
+    worklist.clear();
+    let mut old_free_lists = std::mem::replace(&mut store.gc.old_free_lists, OldFreeLists::new());
+    let mut scratch_card_first_obj = std::mem::take(&mut store.gc.old_card_first_obj);
+
+    let mut extern_live = vec![false; store.gc.extern_arena.len()];
+    store.gc.old_weak_tables.clear();
+    let prev_old_weak_tables = std::mem::take(&mut store.gc.old_weak_table_set);
+    let prev_young_weak_tables = std::mem::take(&mut store.gc.young_weak_tables);
+    let mut live_weak_tables: Vec<u64> = Vec::new();
+    let mut live_weak_table_set: HashSet<u64> = HashSet::new();
+
+    let mut col = MarkSweepCollector {
+        infos: &types_snap,
+        old_space_start,
+        old_base,
+        old_alloc: old_alloc_before,
+        old_limit: old_base + evac_reserve as u64,
+        from_nursery_base: nursery_base,
+        from_nursery_end,
+        mark_bits: &mut mark_bits[..bitmap_words],
+        worklist: &mut worklist,
+        old_free_lists: &mut old_free_lists,
+        scratch_card_first_obj: &mut scratch_card_first_obj,
+        extern_live: &mut extern_live,
+        prev_old_weak_tables: &prev_old_weak_tables,
+        prev_young_weak_tables: &prev_young_weak_tables,
+        live_weak_tables: &mut live_weak_tables,
+        live_weak_table_set: &mut live_weak_table_set,
+    };
+
+    // ---- 1. Trace ALL strong roots ----
+    unsafe {
+        trace_all_strong_roots(
+            &mut col,
+            &store.state,
+            &store.instances,
+            &mut store.standalone_globals,
+            &store.tables,
+            &mut store.gc.host_roots,
+            &store.gc.exn_objects,
+            &store.pinned_code_ranges,
+            gc_call_ret_rsp,
+            false,
+            true,
+            true,
+        );
+    }
+
+    // ---- 2. Drain strong mark worklist ----
+    unsafe { col.drain_worklist() };
+
+    // ---- 3. Ephemeron + WeakMap Table Fixed-Point Loop ----
+    for e in &mut store.gc.ephemerons {
+        e.activated = false;
+    }
+    let mut progress = true;
+    while progress {
+        progress = false;
+
+        // (a) Explicit `GcEphemeron` entries.
+        for e in &mut store.gc.ephemerons {
+            if !e.live || e.activated {
+                continue;
+            }
+            let owner_alive = unsafe { col.is_alive(e.owner).is_some() };
+            let key_alive = unsafe { col.is_alive(e.key).is_some() };
+            if owner_alive && key_alive {
+                e.activated = true;
+                if e.value != 0 && (e.value & 1) == 0 {
+                    let old_v = e.value;
+                    let was_alive = unsafe { col.is_alive(old_v).is_some() };
+                    let new_v = unsafe { col.mark_or_evacuate(old_v) };
+                    e.value = new_v;
+                    if !was_alive && (col.in_nursery(old_v) || col.in_old(old_v)) {
+                        progress = true;
+                        unsafe { col.drain_worklist() };
+                    }
+                }
+            }
+        }
+
+        // (b) Registered WeakMap reference arrays (`(key, value)` interleaved pairs).
+        let mut ti = 0usize;
+        while ti < col.live_weak_tables.len() {
+            let arr_ptr = col.live_weak_tables[ti];
+            ti += 1;
+            let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
+            let pairs = len / 2;
+            for p in 0..pairs {
+                let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
+                let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
+                let k = unsafe { *key_slot };
+                if k == 0 {
+                    continue;
+                }
+                let key_live = if (k & 1) != 0 {
+                    true
+                } else if let Some(k_new) = unsafe { col.is_alive(k) } {
+                    if k_new != k {
+                        unsafe { *key_slot = k_new };
+                    }
+                    true
+                } else {
+                    false
+                };
+                if key_live {
+                    let v = unsafe { *val_slot };
+                    if v != 0 && (v & 1) == 0 {
+                        if col.in_nursery(v) || col.in_old(v) {
+                            let was_alive = unsafe { col.is_alive(v).is_some() };
+                            let nv = unsafe { col.mark_or_evacuate(v) };
+                            if nv != v {
+                                unsafe { *val_slot = nv };
+                            }
+                            if !was_alive {
+                                progress = true;
+                                unsafe { col.drain_worklist() };
+                            }
+                        } else {
+                            col.mark_extern_word(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- 4. Finalize weak tables, ephemerons, and weak refs ----
+    for &arr_ptr in col.live_weak_tables.iter() {
+        let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
+        let pairs = len / 2;
+        for p in 0..pairs {
+            let key_slot = (arr_ptr + 8 + (p * 16) as u64) as *mut u64;
+            let val_slot = (arr_ptr + 8 + (p * 16 + 8) as u64) as *mut u64;
+            let k = unsafe { *key_slot };
+            if k != 0 && (k & 1) == 0 && unsafe { col.is_alive(k).is_none() } {
+                unsafe {
+                    *key_slot = 0;
+                    *val_slot = 0;
+                }
+            }
+        }
+    }
+
+    for (idx, e) in store.gc.ephemerons.iter_mut().enumerate() {
+        if !e.live {
+            continue;
+        }
+        if e.activated {
+            e.owner = unsafe { col.is_alive(e.owner).expect("activated owner") };
+            e.key = unsafe { col.is_alive(e.key).expect("activated key") };
+            e.activated = false;
+        } else {
+            e.live = false;
+            e.owner = 0;
+            e.key = 0;
+            e.value = 0;
+            store.gc.ephemerons_free.push(idx as u32);
+        }
+    }
+
+    let mut retired_any_weak = false;
+    for (idx, w) in store.gc.weak_refs.iter_mut().enumerate() {
+        if !w.live {
+            continue;
+        }
+        let o_new = unsafe { col.is_alive(w.owner) };
+        let t_new = unsafe { col.is_alive(w.target) };
+        if let (Some(o), Some(t)) = (o_new, t_new) {
+            w.owner = o;
+            w.target = t;
+        } else {
+            w.live = false;
+            w.owner = 0;
+            w.target = 0;
+            store.gc.weak_refs_free.push(idx as u32);
+            retired_any_weak = true;
+        }
+    }
+    if retired_any_weak {
+        store.gc.weak_retire_count = store.gc.weak_retire_count.wrapping_add(1);
+    }
+
+    let old_end_after_mark = col.old_alloc;
+    let _ = col;
+
+    // ---- 5. In-Place Sweep + Adjacent-Block Coalescing + Rebuild `old_card_first_obj` ----
+    old_free_lists.clear();
+    let mut new_card_first_obj = scratch_card_first_obj;
+    new_card_first_obj.clear();
+
+    let host_page = crate::memory::host_page_size();
+    let mut cur = old_base;
+    let mut live_bytes: usize = 0;
+    let mut last_live_end: u64 = old_base;
+    let mut free_run_start: u64 = 0;
+    let mut free_run_bytes: u64 = 0;
+
+    while cur < old_end_after_mark {
+        let hdr = unsafe { *(cur as *const u64) };
+        let obj_bytes = unsafe { object_or_free_size(&types_snap, cur, hdr) };
+        let bit = ((cur - old_base) >> 3) as usize;
+        let marked = ((hdr as u32) & 6) != GC_HDR_KIND_FREE
+            && (mark_bits[bit >> 6] & (1u64 << (bit & 63))) != 0;
+        if marked {
+            if free_run_bytes > 0 {
+                old_free_lists.push(free_run_start, free_run_bytes as usize);
+                record_card_first_obj_min(&mut new_card_first_obj, old_space_start, free_run_start);
+                // Reclaim interior OS pages of large dead holes (>= 64 KiB) without touching
+                // either the 8-byte free header or the adjacent live object.
+                if free_run_bytes >= 64 * 1024 {
+                    let p_start = page_extent((free_run_start + 8) as usize);
+                    let p_end = ((free_run_start + free_run_bytes) as usize) & !(host_page - 1);
+                    if p_end > p_start {
+                        unsafe {
+                            crate::memory::reset_private_pages(
+                                p_start as *mut libc::c_void,
+                                p_end - p_start,
+                            );
+                        }
+                    }
+                }
+                free_run_bytes = 0;
+            }
+            live_bytes += obj_bytes as usize;
+            record_card_first_obj_min(&mut new_card_first_obj, old_space_start, cur);
+            last_live_end = cur + obj_bytes;
+        } else {
+            if free_run_bytes == 0 {
+                free_run_start = cur;
+            }
+            free_run_bytes += obj_bytes;
+        }
+        cur += obj_bytes;
+    }
+
+    drop(types_snap);
+    worklist.clear();
+    store.gc.old_mark_bits = mark_bits;
+    store.gc.gc_scan_worklist = worklist;
+    store.gc.old_free_lists = old_free_lists;
+    store.gc.old_card_first_obj = new_card_first_obj;
+    store.gc.old_alloc_ptr = last_live_end;
+    store.gc.old_live_bytes = live_bytes;
+    store.gc.old_weak_tables = live_weak_tables;
+    store.gc.old_weak_table_set = live_weak_table_set;
+
+    // Clear dirty cards covering the active Old Space prefix (Nursery is now empty!).
+    let active_card_commit = *store.gc.old_card_commit_mut(old_is_b);
+    if active_card_commit > 0 {
+        let dirty_cards = ((((old_end_after_mark as usize) - old_space_start) + CARD_BYTES - 1)
+            >> CARD_SHIFT)
+            .min(active_card_commit);
+        if dirty_cards > 0 {
+            unsafe {
+                std::ptr::write_bytes(
+                    store.gc.card_table_start(old_is_b) as *mut u8,
+                    0,
+                    dirty_cards,
+                );
+            }
+        }
+    }
+
+    // Update dirty watermark and release freed tail physical pages via `madvise(MADV_DONTNEED)`.
+    let marked_dirty = page_extent((old_end_after_mark as usize) - old_space_start);
+    let dirty_slot = store.gc.old_dirty_mut(old_is_b);
+    if marked_dirty > *dirty_slot {
+        *dirty_slot = marked_dirty;
+    }
+    let active_commit = *store.gc.old_commit_mut(old_is_b);
+    let used_aligned = page_extent((last_live_end as usize) - old_space_start);
+    if active_commit > used_aligned && (reclaim_old || active_commit - used_aligned >= 64 * 1024) {
+        unsafe {
+            crate::memory::reset_private_pages(
+                (old_space_start + used_aligned) as *mut libc::c_void,
+                active_commit - used_aligned,
+            );
+        }
+        let dirty_slot = store.gc.old_dirty_mut(old_is_b);
+        *dirty_slot = (*dirty_slot).min(used_aligned);
+    }
+
+    // If the inactive semi-space still has any committed pages (e.g. from a prior snapshot), drop it.
+    if *store.gc.old_commit_mut(!old_is_b) > 0 {
+        store.gc.shrink_old_space(!old_is_b, 0);
+    }
+
+    for inst in &mut store.instances {
+        inst.const_roots_may_have_young = false;
+    }
+    for tbl in &mut store.tables {
+        tbl.may_have_young = false;
+    }
+    store.gc.minor_headroom_bumps = 0;
+    store.gc.host_roots_may_have_young = false;
+    store.gc.weak_refs_may_have_young = false;
+    store.gc.ephemerons_may_have_young = false;
+    store.gc.exn_objects_may_have_young = false;
+
+    // ---- 6. Sweep unreachable `ExternRef` host payloads (strictly AFTER ephemeron fixed-point!) ----
+    let mut dropped_payloads: Vec<Box<dyn Any + Send + Sync>> = Vec::new();
+    for (idx, (slot, &alive)) in store
+        .gc
+        .extern_arena
+        .iter_mut()
+        .zip(extern_live.iter())
+        .enumerate()
+    {
+        if !alive && let Some(payload) = slot.data.take() {
+            store.gc.extern_free.push(idx as u32);
+            dropped_payloads.push(payload);
+        }
+    }
+
+    let nursery_used_pages =
+        page_extent(from_nursery_end.saturating_sub(store.gc.nursery_start() as u64) as usize)
+            .min(store.gc.nursery_commit);
+    store.gc.nursery_dirty = store
+        .gc
+        .nursery_dirty
+        .max(nursery_used_pages)
+        .min(store.gc.nursery_commit);
+    store.state.gc_alloc_ptr = nursery_base;
+    store.state.gc_alloc_limit = store.gc.nursery_limit();
+    store.state.gc_count = store.state.gc_count.wrapping_add(1);
+    store.gc.major_gc_count = store.gc.major_gc_count.wrapping_add(1);
+
+    // Drop swept `ExternRef` payloads AFTER Store GC state is completely consistent!
+    drop(dropped_payloads);
+
+    // ---- 7. Enforce `heap_cap`, handle rare fragmentation fallback, & resize spaces ----
+    let needed_total = (live_bytes as u64).saturating_add(req_bytes);
+    if needed_total > heap_cap {
+        let reset_cap = store.gc.nursery_init_cap.min(store.gc.heap_cap);
+        store.gc.shrink_nursery(reset_cap);
+        store.gc.nursery_cap = reset_cap;
+        store.state.gc_alloc_limit = store.gc.nursery_limit();
+        return Err(GcHeapOutOfMemory::new((), req_bytes));
+    }
+
+    let heap_cap_usize = heap_cap as usize;
+    let req_usize = usize::try_from(req_bytes).unwrap_or(usize::MAX);
+    let old_span = (last_live_end - old_base) as usize;
+
+    // Rare defragmentation fallback: if `live_bytes + req_bytes <= heap_cap`, but free-list
+    // fragmentation prevents satisfying `req_usize` in Old Space (or `old_span` is severely
+    // inflated near `heap_cap`), run one compacting flip and immediately release the old space.
+    let need_compact = if alloc_in_old && req_usize > 0 {
+        !store.gc.old_free_lists.has_block_at_least(req_usize)
+            && old_span.saturating_add(req_usize) > heap_cap_usize
+    } else {
+        old_span > store.gc.init_cap
+            && old_span > live_bytes.saturating_mul(2).max(256 * 1024)
+            && old_span > (heap_cap_usize * 3) / 4
+    };
+    if need_compact {
+        return unsafe {
+            collect_major_copying(store, req_bytes, gc_call_ret_rsp, true, alloc_in_old)
+        };
+    }
+
+    let nursery_init = store.gc.nursery_init_cap.min(heap_cap_usize);
+    let cur_old_cap = store.gc.old_cap;
+    let req_old_bump = if alloc_in_old
+        && req_usize > 0
+        && !store.gc.old_free_lists.has_block_at_least(req_usize)
+    {
+        old_span.saturating_add(req_usize)
+    } else if alloc_in_old {
+        live_bytes.saturating_add(req_usize)
+    } else {
+        0
+    };
+    let old_goal = live_bytes
+        .saturating_mul(2)
+        .max(live_bytes.saturating_add(nursery_init))
+        .max(old_span)
+        .max(req_old_bump)
+        .max(store.gc.init_cap)
+        .min(heap_cap_usize);
+
+    if old_goal > cur_old_cap {
+        let mut grown_cap = cur_old_cap.max(64 * 1024);
+        while grown_cap < old_goal && grown_cap < heap_cap_usize {
+            grown_cap = grown_cap.saturating_mul(2).min(heap_cap_usize);
+        }
+        grown_cap = ((grown_cap + 4095) & !4095).min(heap_cap_usize);
+        if grown_cap > cur_old_cap {
+            if !store.gc.ensure_old_committed(old_is_b, grown_cap) {
+                return Err(GcHeapOutOfMemory::new((), req_bytes));
+            }
+            store.gc.old_cap = grown_cap;
+        }
+    } else if cur_old_cap > store.gc.init_cap
+        && live_bytes.saturating_mul(4) < cur_old_cap
+        && old_goal <= cur_old_cap / 2
+    {
+        let shrunk_cap = ((old_goal.max(old_span) + 4095) & !4095).min(cur_old_cap);
+        if shrunk_cap < cur_old_cap {
+            let shrunk_commit = page_extent(SPACE_START_PAD + shrunk_cap);
+            store.gc.shrink_old_space(old_is_b, shrunk_commit);
+            store.gc.old_cap = shrunk_cap;
+        }
+    }
+
+    let nursery_req = if alloc_in_old { 0 } else { req_usize };
+    let max_nursery = (NURSERY_RESERVE_BYTES - 4096).min(heap_cap_usize);
+    if nursery_req > max_nursery {
+        return Err(GcHeapOutOfMemory::new((), req_bytes));
+    }
+    let desired_nursery = ((nursery_req.max(nursery_init) + 4095) & !4095).min(max_nursery);
     if desired_nursery > store.gc.nursery_cap {
         if !store.gc.ensure_nursery_committed(desired_nursery) {
             return Err(GcHeapOutOfMemory::new((), req_bytes));

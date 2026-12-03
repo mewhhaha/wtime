@@ -3,9 +3,10 @@
 #[cfg(target_os = "linux")]
 use super::NURSERY_RESERVE_BYTES;
 use super::{
-    ARENA_TOTAL_BYTES, CARD_BYTES, CARD_SHIFT, CARD_TABLE_OFFSET, ExternArenaSlot,
-    GC_ADDR_RANGE_BYTES, GcHeap, HostRootSlot, NURSERY_OFFSET, OLD_A_OFFSET, OLD_B_OFFSET,
-    OLD_SPACE_CARDS_BYTES, SEMI_SPACE_RESERVE_BYTES, SPACE_START_PAD, StoreExnBox, page_extent,
+    ARENA_TOTAL_BYTES, CARD_BYTES, CARD_SHIFT, CARD_TABLE_OFFSET, ExternArenaSlot, FREE_LIST_BINS,
+    GC_ADDR_RANGE_BYTES, GC_HDR_KIND_FREE, GcHeap, HostRootSlot, NURSERY_OFFSET, OLD_A_OFFSET,
+    OLD_B_OFFSET, OLD_SPACE_CARDS_BYTES, OldFreeLists, SEMI_SPACE_RESERVE_BYTES, SPACE_START_PAD,
+    StoreExnBox, encode_free_block_hdr, page_extent, record_card_first_obj_min,
 };
 
 use crate::abi::{StoreState, decode_host_extern_slot, encode_host_extern_raw};
@@ -14,6 +15,123 @@ use crate::signal::InterruptHandle;
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
+
+impl OldFreeLists {
+    pub(crate) fn new() -> Self {
+        Self {
+            bins: std::array::from_fn(|_| Vec::new()),
+            non_empty_mask: 0,
+            total_free_bytes: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bin_for_size(size_bytes: usize) -> usize {
+        debug_assert!(size_bytes >= 8 && (size_bytes & 7) == 0);
+        if size_bytes <= 128 {
+            (size_bytes >> 3) - 1
+        } else {
+            let log2 = (usize::BITS - 1 - size_bytes.leading_zeros()) as usize;
+            (16 + log2.saturating_sub(7)).min(FREE_LIST_BINS - 1)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        let mut mask = self.non_empty_mask;
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.bins[b].clear();
+        }
+        self.non_empty_mask = 0;
+        self.total_free_bytes = 0;
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, ptr: u64, size_bytes: usize) {
+        debug_assert!(size_bytes >= 8 && (size_bytes & 7) == 0);
+        unsafe {
+            *(ptr as *mut u64) = encode_free_block_hdr(size_bytes as u64);
+        }
+        let b = Self::bin_for_size(size_bytes);
+        self.bins[b].push((ptr, size_bytes));
+        self.non_empty_mask |= 1u32 << b;
+        self.total_free_bytes += size_bytes;
+    }
+
+    /// Returns `true` if a single free-list block of at least `size_bytes` is available.
+    pub(crate) fn has_block_at_least(&self, size_bytes: usize) -> bool {
+        let start_bin = Self::bin_for_size(size_bytes);
+        let avail = self.non_empty_mask & (!0u32 << start_bin);
+        if avail == 0 {
+            return false;
+        }
+        // Any non-empty bin strictly above `start_bin` (except when `start_bin == last`) is
+        // guaranteed to hold blocks strictly larger than `size_bytes`.
+        if start_bin + 1 < FREE_LIST_BINS && (self.non_empty_mask & (!0u32 << (start_bin + 1))) != 0
+        {
+            return true;
+        }
+        self.bins[start_bin].iter().any(|&(_, sz)| sz >= size_bytes)
+    }
+
+    /// Pops a free block of at least `size_bytes`, splitting and re-inserting any `>= 8` B tail
+    /// (recording its start header in `card_first_obj` so dirty card walks remain exact).
+    #[inline]
+    pub(crate) fn alloc(
+        &mut self,
+        size_bytes: usize,
+        card_first_obj: &mut Vec<u16>,
+        old_space_start: usize,
+    ) -> Option<u64> {
+        let start_bin = Self::bin_for_size(size_bytes);
+        let mut mask = self.non_empty_mask & (!0u32 << start_bin);
+        if mask == 0 {
+            return None;
+        }
+
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let bin = &mut self.bins[b];
+            let chosen = if b > start_bin || size_bytes <= 128 {
+                // Exact small bin or strictly larger log2 bin: any block fits in O(1)!
+                bin.pop()
+            } else {
+                // Same log2 bin: scan from back (up to 32 entries, or all entries in the large bin).
+                let limit = if b == FREE_LIST_BINS - 1 {
+                    bin.len()
+                } else {
+                    bin.len().min(32)
+                };
+                let mut found_idx = None;
+                for i in (bin.len() - limit..bin.len()).rev() {
+                    if bin[i].1 >= size_bytes {
+                        found_idx = Some(i);
+                        break;
+                    }
+                }
+                found_idx.map(|i| bin.swap_remove(i))
+            };
+
+            if let Some((ptr, block_size)) = chosen {
+                if bin.is_empty() {
+                    self.non_empty_mask &= !(1u32 << b);
+                }
+                self.total_free_bytes -= block_size;
+                let rem = block_size - size_bytes;
+                if rem >= 8 {
+                    let rem_ptr = ptr + size_bytes as u64;
+                    self.push(rem_ptr, rem);
+                    record_card_first_obj_min(card_first_obj, old_space_start, rem_ptr);
+                }
+                return Some(ptr);
+            }
+        }
+        None
+    }
+}
 
 impl Drop for StoreExnBox {
     fn drop(&mut self) {
@@ -122,9 +240,15 @@ impl GcHeap {
             init_cap,
             old_cap: init_cap,
             old_alloc_ptr: (arena_base + OLD_A_OFFSET + SPACE_START_PAD) as u64,
+            old_live_bytes: 0,
             heap_cap,
             old_a_commit,
             old_b_commit: 0,
+            old_a_dirty: 0,
+            old_b_dirty: 0,
+            old_free_lists: OldFreeLists::new(),
+            old_mark_bits: Vec::new(),
+            gc_scan_worklist: Vec::new(),
             old_a_card_commit,
             old_b_card_commit: 0,
             old_card_first_obj: Vec::new(),
@@ -226,10 +350,9 @@ impl GcHeap {
     }
 
     pub(crate) fn nursery_limit_with_reserve(&self, reserve: usize) -> u64 {
-        let old_used = (self.old_alloc_ptr - self.active_old_base()) as usize;
         let remaining = self
             .heap_cap
-            .saturating_sub(old_used)
+            .saturating_sub(self.old_live_bytes)
             .saturating_sub(reserve);
         self.nursery_base() + self.nursery_cap.min(remaining) as u64
     }
@@ -250,6 +373,15 @@ impl GcHeap {
     #[inline]
     pub(crate) fn heap_capacity(&self) -> usize {
         self.old_cap.max(self.nursery_cap)
+    }
+
+    #[inline]
+    pub(crate) fn old_dirty_mut(&mut self, is_b: bool) -> &mut usize {
+        if is_b {
+            &mut self.old_b_dirty
+        } else {
+            &mut self.old_a_dirty
+        }
     }
 
     #[inline]
@@ -318,6 +450,8 @@ impl GcHeap {
                 let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
             }
             *self.old_commit_mut(is_b) = keep_commit;
+            let dirty = self.old_dirty_mut(is_b);
+            *dirty = (*dirty).min(keep_commit);
             if keep_commit > 0 {
                 self.interrupt.set_region(space_start, keep_commit);
             }
@@ -397,6 +531,8 @@ impl GcHeap {
                     active_commit - used_aligned,
                 );
             }
+            let dirty = self.old_dirty_mut(active_is_b);
+            *dirty = (*dirty).min(used_aligned);
         }
         if nursery_is_empty {
             self.shrink_nursery(self.nursery_init_cap);
@@ -472,8 +608,11 @@ impl GcHeap {
         }
         let old_base = self.active_old_base();
         let nursery_base = self.nursery_base();
-        (ptr >= old_base && ptr < self.old_alloc_ptr)
-            || (ptr >= nursery_base && ptr < state.gc_alloc_ptr)
+        if ptr >= old_base && ptr < self.old_alloc_ptr {
+            let hdr = unsafe { *(ptr as *const u64) };
+            return ((hdr as u32) & 6) != GC_HDR_KIND_FREE;
+        }
+        ptr >= nursery_base && ptr < state.gc_alloc_ptr
     }
 
     #[inline]

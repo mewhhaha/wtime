@@ -332,7 +332,7 @@ typedef struct {{
     const int32_t *defs, *host_tramps, *export_tramps;
 }} StoreDesc;
 typedef uint32_t (*store_invoke)(void *, const void *, const uint64_t *, uint64_t *);
-static _Alignas(16) uint8_t store_state[224];
+static _Alignas(16) uint8_t store_state[240];
 static void put_u64(void *p, size_t off, uint64_t v) {{ memcpy((uint8_t*)p + off, &v, 8); }}
 static int64_t get_i64(void *p, size_t off) {{ int64_t v; memcpy(&v, (uint8_t*)p + off, 8); return v; }}
 int main(int argc, char **argv) {{

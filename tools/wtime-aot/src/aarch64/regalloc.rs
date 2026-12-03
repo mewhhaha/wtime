@@ -267,6 +267,8 @@ pub struct A64AllocConfig {
     /// True when `allow_x26` is justified by `fixed_mem_bytes.is_some()` (non-store), making `X26`
     /// safe across calls too.
     pub x26_fixed_mem: bool,
+    /// True when native `StoreCdylib` fuel metering (`OFF_STORE_FUEL`) is enabled.
+    pub consume_fuel: bool,
 }
 
 pub struct A64AllocResult {
@@ -1056,6 +1058,13 @@ pub fn allocate_with_config_and_scratch(
             last_use[p.0 as usize] = last_use[p.0 as usize].max(pos + 1);
         }
         pos += 2;
+        if cfg.is_store && cfg.consume_fuel && (bid == 0 || bb.is_loop_header) {
+            has_calls = true;
+            if ir.uses_gc {
+                gc_safepoint_pos.push(pos);
+                gc_safepoint_blocks[oi] = true;
+            }
+        }
         for inst in &bb.insts {
             let is_gc_alloc = ir.uses_gc && inst.op.is_gc_alloc();
             inst.op.for_each_use(&ir.val_pool, |v| {
@@ -3082,6 +3091,18 @@ pub fn allocate_with_config_and_scratch(
                         &mut safepoints,
                     )?;
                 }
+            }
+            if cfg.is_store && cfg.consume_fuel && (bid == 0 || bb.is_loop_header) {
+                snapshot_plan(
+                    bid,
+                    crate::x64::regalloc::SAFEPOINT_BLOCK_ENTRY,
+                    true,
+                    live_vals,
+                    live_stamp,
+                    stamp,
+                    &locs,
+                    &mut safepoints,
+                )?;
             }
         }
         safepoints.sort_unstable_by_key(|sp| (sp.block_id, sp.inst_idx));

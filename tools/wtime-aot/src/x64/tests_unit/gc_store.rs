@@ -235,6 +235,7 @@ fn x64_store_callee_saved_gc_regs_avoid_spills_and_verify() {
         n_imports: 1,
         coalesce_joins: false,
         host_ro_mem_mask: 0,
+        consume_fuel: false,
     }
     .for_function(&ir);
     let alloc = allocate_with_config(&ir, cfg, None).unwrap();
@@ -707,6 +708,7 @@ fn x64_edge_opt_br_table_inline_array_sra_alloc_fold_and_stub_dedup() {
         n_imports: 0,
         coalesce_joins: false,
         host_ro_mem_mask: 0,
+        consume_fuel: false,
     };
     let cfg3 = base_cfg.for_function(&irs[3]);
     let alloc3 = allocate_with_config(&irs[3], cfg3, None).unwrap();
@@ -893,6 +895,7 @@ fn x64_store_memoryless_transitive_import_call_preserves_r13_r14() {
         n_imports: module.imports.len(),
         coalesce_joins: false,
         host_ro_mem_mask: 0,
+        consume_fuel: false,
     };
     let outer_cfg = base_cfg.for_function(outer_ir);
     assert!(
@@ -1181,6 +1184,7 @@ fn x64_store_callee_saved_loop_interrupt_hoisting_and_gc_safepoints() {
         is_store: true,
         n_imports: 0,
         host_ro_mem_mask: 0,
+        consume_fuel: false,
     };
 
     // f1: must hoist `[R15 + OFF_STORE_INTERRUPT_WORD]` into a free callee-saved GP (`Rbx`..`R14`)

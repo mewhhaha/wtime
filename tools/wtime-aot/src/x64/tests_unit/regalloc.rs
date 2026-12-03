@@ -687,6 +687,7 @@ fn regalloc_loop_depth_tier_and_isqrt_protects_loop_accumulators() {
         n_imports: 0,
         coalesce_joins: false,
         host_ro_mem_mask: 0,
+        consume_fuel: false,
     };
     let alloc = allocate_with_config(&ir, cfg, None).unwrap();
     let loop_bb = ir
@@ -791,6 +792,7 @@ fn regalloc_fp_linear_density_avoids_spilling_short_fp_chains() {
         n_imports: 0,
         coalesce_joins: false,
         host_ro_mem_mask: 0,
+        consume_fuel: false,
     };
     let alloc = allocate_with_config(&ir, cfg, None).unwrap();
     // Every short-lived F32 mul/add intermediate (defined inside the body, not a block param)

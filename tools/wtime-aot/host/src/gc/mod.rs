@@ -25,7 +25,8 @@ mod values;
 pub(crate) use values::{heap_family, host_type_to_wasm, ref_type_matches};
 mod weak;
 
-use collect::{collect_major_gc, collect_minor_gc};
+pub(crate) use collect::compact_for_snapshot;
+use collect::{collect_major_mark_sweep, collect_minor_gc};
 
 /// Generational GC arena layout (16 GiB object address space + 26 MiB card table):
 /// - `OLD_A`:      `[arena_base + 0 GiB + 64,    arena_base + 6.5 GiB)` (6.5 GiB Old semi-space A)
@@ -51,6 +52,48 @@ const OLD_SPACE_CARDS_BYTES: usize = SEMI_SPACE_RESERVE_BYTES >> CARD_SHIFT; // 
 pub(crate) const GC_ADDR_RANGE_BYTES: usize = CARD_TABLE_OFFSET; // 16 GiB (OLD_A + OLD_B + NURSERY)
 const ARENA_TOTAL_BYTES: usize = CARD_TABLE_OFFSET + OLD_SPACE_CARDS_BYTES * 2; // 16 GiB + 26 MiB
 pub(crate) const SPACE_START_PAD: usize = 64;
+/// Allocations at or above this threshold (32 KiB) bypass the Young Nursery and allocate
+/// directly into Old Space (reusing free-list blocks or bumping Old Space without inflating Nursery).
+pub(crate) const LARGE_OBJECT_THRESHOLD: usize = 32 * 1024;
+/// Unused GC object header kind bits (`2:1 == 11`) tagging coalesced free holes in Old Space.
+pub(crate) const GC_HDR_KIND_FREE: u32 = 6;
+pub(crate) const FREE_LIST_BINS: usize = 32;
+
+#[inline]
+pub(crate) fn encode_free_block_hdr(size_bytes: u64) -> u64 {
+    debug_assert!(size_bytes >= 8 && (size_bytes & 7) == 0);
+    size_bytes | u64::from(GC_HDR_KIND_FREE)
+}
+
+#[inline]
+pub(crate) fn decode_free_block_size(hdr: u64) -> u64 {
+    debug_assert_eq!((hdr as u32) & 7, GC_HDR_KIND_FREE);
+    hdr & !7
+}
+
+#[inline]
+pub(crate) fn record_card_first_obj_min(
+    card_first_obj: &mut Vec<u16>,
+    old_space_start: usize,
+    ptr: u64,
+) {
+    let off = (ptr as usize) - old_space_start;
+    let card = off >> CARD_SHIFT;
+    if card >= card_first_obj.len() {
+        card_first_obj.resize(card + 1, u16::MAX);
+    }
+    let rel = (off & (CARD_BYTES - 1)) as u16;
+    if rel < card_first_obj[card] {
+        card_first_obj[card] = rel;
+    }
+}
+
+/// Segregated size-class free-list over active Old Space (`8..=128` B exact 8B bins + log2 bins).
+pub(crate) struct OldFreeLists {
+    pub(crate) bins: [Vec<(u64, usize)>; FREE_LIST_BINS],
+    pub(crate) non_empty_mask: u32,
+    pub(crate) total_free_bytes: usize,
+}
 
 pub(crate) fn page_extent(bytes: usize) -> usize {
     bytes.next_multiple_of(crate::memory::host_page_size())
@@ -131,11 +174,23 @@ pub(crate) struct GcHeap {
     pub(crate) old_cap: usize,
     /// Active Old Space bump pointer (`[active_old_base() .. active_old_base() + old_cap]`).
     pub(crate) old_alloc_ptr: u64,
+    /// Exact live bytes inside active Old Space (`old_alloc_ptr - active_old_base() - free_bytes`).
+    pub(crate) old_live_bytes: usize,
     /// Hard cap for live heap + request bytes (bounded by `StoreLimits` & `SEMI_SPACE_RESERVE_BYTES - 4096`).
     pub(crate) heap_cap: usize,
     /// Currently committed RW prefix bytes (4 KiB-aligned) of `OLD_A` and `OLD_B`.
     pub(crate) old_a_commit: usize,
     pub(crate) old_b_commit: usize,
+    /// High-water 4 KiB-aligned dirty byte offset relative to `old_space_start(is_b)` that may
+    /// hold non-zero bytes from prior cycles; pages at/beyond this offset are OS-zeroed.
+    pub(crate) old_a_dirty: usize,
+    pub(crate) old_b_dirty: usize,
+    /// Segregated size-class free-list of swept holes inside active Old Space.
+    pub(crate) old_free_lists: OldFreeLists,
+    /// Reusable bit-per-8B mark bitmap for in-place Old Space Mark-Sweep Major GC.
+    pub(crate) old_mark_bits: Vec<u64>,
+    /// Reusable traversal worklist for Minor GC free-list promotion and Major GC marking.
+    pub(crate) gc_scan_worklist: Vec<u64>,
     /// Currently committed RW prefix bytes (4 KiB-aligned) of `OLD_A` and `OLD_B` card tables.
     pub(crate) old_a_card_commit: usize,
     pub(crate) old_b_card_commit: usize,
@@ -233,7 +288,7 @@ pub(crate) unsafe fn collect_store_gc(
     store.interrupt.restore_all_rw();
 
     let old_base = store.gc.active_old_base();
-    let old_used = (store.gc.old_alloc_ptr - old_base) as usize;
+    let old_span = (store.gc.old_alloc_ptr - old_base) as usize;
     let nursery_base = store.gc.nursery_base();
     let nursery_used = (store.state.gc_alloc_ptr - nursery_base) as usize;
     let req_usize = usize::try_from(req_bytes).unwrap_or(usize::MAX);
@@ -242,23 +297,26 @@ pub(crate) unsafe fn collect_store_gc(
     if !reclaim_old
         && nursery_used > 0
         && req_usize <= store.gc.nursery_cap
-        && old_used
+        && store
+            .gc
+            .old_live_bytes
             .saturating_add(nursery_used)
             .saturating_add(req_usize)
             <= store.gc.heap_cap
+        && old_span.saturating_add(nursery_used) <= store.gc.heap_cap
     {
-        let worst_case_old = old_used.saturating_add(nursery_used);
+        let worst_case_old = old_span.saturating_add(nursery_used);
         if worst_case_old <= store.gc.old_cap {
             minor_reserve_cap = Some(store.gc.old_cap);
         } else if store.gc.nursery_survival_ema <= 200 && store.gc.minor_headroom_bumps < 2 {
             // Low-survival workloads approaching `old_cap` can safely avoid a full Major GC
             // when expected survivors fit within `old_cap` AND we pre-commit the full worst-case
-            // evacuation footprint (`old_used + nursery_used <= heap_cap`) before copying.
+            // evacuation footprint (`old_span + nursery_used <= heap_cap`) before copying.
             let est_survivors =
                 ((nursery_used as u128 * u128::from(store.gc.nursery_survival_ema)) / 500) as usize;
             let est_survivors = est_survivors.max(16 * 1024);
             let reserve = ((worst_case_old + 4095) & !4095).min(store.gc.heap_cap);
-            if old_used.saturating_add(est_survivors) <= store.gc.old_cap
+            if old_span.saturating_add(est_survivors) <= store.gc.old_cap
                 && reserve >= worst_case_old
                 && reserve <= store.gc.heap_cap
                 && store
@@ -274,7 +332,7 @@ pub(crate) unsafe fn collect_store_gc(
         unsafe { collect_minor_gc(store, req_usize, gc_call_ret_rsp, to_cap) };
         Ok(())
     } else {
-        unsafe { collect_major_gc(store, req_bytes, gc_call_ret_rsp, reclaim_old) }
+        unsafe { collect_major_mark_sweep(store, req_bytes, gc_call_ret_rsp, reclaim_old, false) }
     };
     if res.is_ok() {
         assert!(
@@ -286,19 +344,118 @@ pub(crate) unsafe fn collect_store_gc(
     res
 }
 
-/// Allocates `size_bytes` (8-byte aligned) in the Store's active GC semi-space, triggering GC
-/// if necessary and returning `Err(GcHeapOutOfMemory)` on recoverable OOM.
-pub(crate) unsafe fn gc_bump_alloc(
+/// Allocates a large object (`>= LARGE_OBJECT_THRESHOLD`) directly in Old Space without inflating
+/// or copying through the Young Nursery, returning `(ptr, dirty_end_addr)`.
+unsafe fn gc_alloc_old_direct(
     store: &mut StoreInner,
     size_bytes: u64,
-) -> std::result::Result<u64, GcHeapOutOfMemory<()>> {
+) -> std::result::Result<(u64, u64), GcHeapOutOfMemory<()>> {
+    let max_obj = store
+        .gc
+        .heap_cap
+        .min(SEMI_SPACE_RESERVE_BYTES - SPACE_START_PAD) as u64;
+    if size_bytes > max_obj {
+        return Err(GcHeapOutOfMemory::new((), size_bytes));
+    }
+    let size_usize = size_bytes as usize;
+    store.interrupt.restore_all_rw();
+
+    for attempt in 0..2 {
+        let nursery_used = (store.state.gc_alloc_ptr - store.gc.nursery_base()) as usize;
+        let within_heap_cap = store
+            .gc
+            .old_live_bytes
+            .saturating_add(nursery_used)
+            .saturating_add(size_usize)
+            <= store.gc.heap_cap;
+        let old_is_b = store.gc.old_active_is_b;
+        let old_space_start = store.gc.old_space_start(old_is_b);
+        let old_base = store.gc.old_base(old_is_b);
+
+        if within_heap_cap {
+            // 1. Prefer reusing an existing coalesced free-list block inside `old_cap`.
+            if store.gc.old_live_bytes.saturating_add(size_usize) <= store.gc.old_cap
+                && let Some(ptr) = store.gc.old_free_lists.alloc(
+                    size_usize,
+                    &mut store.gc.old_card_first_obj,
+                    old_space_start,
+                )
+            {
+                store.gc.old_live_bytes += size_usize;
+                record_card_first_obj_min(&mut store.gc.old_card_first_obj, old_space_start, ptr);
+                let end_dirty = page_extent((ptr + size_bytes) as usize - old_space_start);
+                let dirty_slot = store.gc.old_dirty_mut(old_is_b);
+                if end_dirty > *dirty_slot {
+                    *dirty_slot = end_dirty;
+                }
+                store.state.gc_alloc_limit = store.gc.nursery_limit();
+                // Reused free-list blocks may contain stale bytes, so require zeroing if zero-init.
+                return Ok((ptr, ptr + size_bytes));
+            }
+
+            // 2. Otherwise bump-allocate inside committed active Old Space (`old_cap`).
+            let old_alloc = store.gc.old_alloc_ptr;
+            let new_end = old_alloc + size_bytes;
+            let new_span = (new_end - old_base) as usize;
+            if new_span <= store.gc.old_cap {
+                let prev_dirty = *store.gc.old_dirty_mut(old_is_b);
+                let dirty_end_addr = (old_space_start + prev_dirty) as u64;
+                let end_dirty = page_extent(new_end as usize - old_space_start);
+                let dirty_slot = store.gc.old_dirty_mut(old_is_b);
+                if end_dirty > *dirty_slot {
+                    *dirty_slot = end_dirty;
+                }
+                store.gc.old_alloc_ptr = new_end;
+                store.gc.old_live_bytes += size_usize;
+                record_card_first_obj_min(
+                    &mut store.gc.old_card_first_obj,
+                    old_space_start,
+                    old_alloc,
+                );
+                store.state.gc_alloc_limit = store.gc.nursery_limit();
+                return Ok((old_alloc, dirty_end_addr));
+            }
+        }
+
+        if attempt == 1 {
+            return Err(GcHeapOutOfMemory::new((), size_bytes));
+        }
+
+        // Sweep dead Old objects in place (and grow `old_cap` within `heap_cap` if needed)
+        // without inflating the Young Nursery.
+        store.drain_dropped_owned_roots();
+        unsafe { collect_major_mark_sweep(store, size_bytes, 0, false, true)? };
+    }
+    Err(GcHeapOutOfMemory::new((), size_bytes))
+}
+
+/// Allocates `size_bytes` (8-byte aligned), routing large objects (`>= LARGE_OBJECT_THRESHOLD`)
+/// directly to Old Space and small objects to the Young Nursery. Returns `(ptr, dirty_end_addr)`
+/// where pages strictly at/above `dirty_end_addr` are guaranteed OS-zeroed.
+pub(crate) unsafe fn gc_alloc_object(
+    store: &mut StoreInner,
+    size_bytes: u64,
+) -> std::result::Result<(u64, u64), GcHeapOutOfMemory<()>> {
     debug_assert!((size_bytes & 7) == 0 && size_bytes >= 8);
+    if size_bytes >= LARGE_OBJECT_THRESHOLD as u64 {
+        return unsafe { gc_alloc_old_direct(store, size_bytes) };
+    }
     if store.state.gc_alloc_ptr.saturating_add(size_bytes) > store.state.gc_alloc_limit {
         unsafe { collect_store_gc(store, size_bytes, 0, false)? };
     }
     let ptr = store.state.gc_alloc_ptr;
     store.state.gc_alloc_ptr = ptr + size_bytes;
-    Ok(ptr)
+    let dirty_end_addr = (store.gc.nursery_start() + store.gc.nursery_dirty) as u64;
+    Ok((ptr, dirty_end_addr))
+}
+
+/// Allocates `size_bytes` (8-byte aligned) in the Store's GC heap, triggering GC
+/// if necessary and returning `Err(GcHeapOutOfMemory)` on recoverable OOM.
+pub(crate) unsafe fn gc_bump_alloc(
+    store: &mut StoreInner,
+    size_bytes: u64,
+) -> std::result::Result<u64, GcHeapOutOfMemory<()>> {
+    unsafe { gc_alloc_object(store, size_bytes).map(|(ptr, _)| ptr) }
 }
 
 // =========================================================================

@@ -6,12 +6,14 @@
 pub mod abi;
 pub mod config;
 pub mod error;
+pub mod fiber;
 pub mod gc;
 pub mod instance;
 #[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 mod jit_arena;
 pub mod memory;
 pub mod module;
+pub mod mpk;
 pub mod signal;
 pub mod snapshot;
 pub mod store;
@@ -25,6 +27,7 @@ pub use config::{
 pub use error::{
     Error, FrameInfo, GcHeapOutOfMemory, PoolConcurrencyLimitError, Result, Trap, WasmBacktrace,
 };
+pub use fiber::CallAsync;
 pub use gc::{
     AnyRef, ArrayRef, ArrayRefPre, EqRef, ExnRef, ExnRefPre, ExternRef, GcEphemeron,
     GcEphemeronUpdate, GcRefType, I31, OwnedRooted, RawGcEphemerons, RootScope, Rooted, RootedRef,

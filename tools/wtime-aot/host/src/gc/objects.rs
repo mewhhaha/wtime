@@ -3,7 +3,7 @@
 use super::values::{read_gc_storage, write_gc_storage};
 use super::{
     AnyRef, ArrayRef, ArrayRefPre, EqRef, ExnRef, ExnRefPre, Rooted, StoreExnBox, StructRef,
-    StructRefPre, Val, gc_bump_alloc, page_extent,
+    StructRefPre, Val, gc_alloc_object, gc_bump_alloc, page_extent,
 };
 
 use crate::error::{Error, GcHeapOutOfMemory, Result, Trap};
@@ -438,7 +438,8 @@ impl ArrayRef {
             .ok_or_else(|| Error::from(GcHeapOutOfMemory::new((), u64::MAX)))?;
 
         let encoded = init.encode(inner, ty)?;
-        let ptr = unsafe { gc_bump_alloc(inner, total_bytes) }.map_err(Error::from)?;
+        let (ptr, dirty_end_addr) =
+            unsafe { gc_alloc_object(inner, total_bytes) }.map_err(Error::from)?;
         let hdr_u32 = (cid << 3) | GC_HDR_KIND_ARRAY;
         unsafe {
             *(ptr as *mut u32) = hdr_u32;
@@ -448,14 +449,14 @@ impl ArrayRef {
             // Fast path for zero-filled byte/scalar arrays.
             if encoded == [0, 0] {
                 let data_start = ptr + 8;
-                // Zero any bytes overlapping the current partial page OR this semi-space's
-                // warm-reuse dirty watermark; pages strictly beyond both are freshly committed /
-                // discarded anonymous memory guaranteed OS-zeroed (avoiding faulting
-                // multi-GiB zero arrays while remaining sound across warm semi-space reuse).
-                let active_dirty_addr = (inner.gc.nursery_start() + inner.gc.nursery_dirty) as u64;
+                // Zero any bytes overlapping the current partial page OR this space's
+                // warm-reuse dirty watermark (or full reused free-list block); pages strictly
+                // beyond both are freshly committed / discarded anonymous memory guaranteed
+                // OS-zeroed (avoiding faulting multi-GiB zero arrays while remaining sound
+                // across warm reuse and free-list reuse).
                 let first_page_end = page_extent(data_start as usize) as u64;
                 let must_zero_end = first_page_end
-                    .max(active_dirty_addr)
+                    .max(dirty_end_addr)
                     .min(data_start + data_bytes);
                 let zero_len = must_zero_end.saturating_sub(data_start);
                 if zero_len > 0 {

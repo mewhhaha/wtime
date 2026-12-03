@@ -161,9 +161,9 @@ pub(crate) struct PrivateMemoryData {
     pub(crate) ty: MemoryType,
     /// Stable heap-boxed `StoreMemDesc` referenced directly by `Ctx + OFF_MEM_RESERVE_BYTES` and `OFF_STORE_MEM_DESCS`.
     pub(crate) desc: Box<StoreMemDesc>,
-    /// Total `mmap`ped virtual bytes (`>= max_pages * 65536`).
+    /// Total `mmap`ped virtual bytes (`>= max_pages * page_size`).
     pub(crate) reserve_bytes: usize,
-    /// Currently committed RW bytes (`== desc.len_bytes`).
+    /// Currently committed RW OS-page-aligned bytes (`>= desc.len_bytes`).
     pub(crate) committed_bytes: usize,
     /// Interrupt handle for unregistering on drop and updating committed range on grow.
     pub(crate) interrupt: InterruptHandle,
@@ -172,6 +172,7 @@ pub(crate) struct PrivateMemoryData {
     account: MemoryAccount,
     view_generation: Option<Arc<AtomicBool>>,
     pool_permit: Option<PoolMemoryPermit>,
+    mpk_pkey: Option<u8>,
 }
 
 impl PrivateMemoryData {
@@ -182,34 +183,51 @@ impl PrivateMemoryData {
         aliasable: bool,
         budget: Option<&LinearMemoryBudget>,
         pool_permit: Option<PoolMemoryPermit>,
+        mpk_pkey: Option<u8>,
     ) -> Result<Self> {
         if ty.is_shared() {
             return Err(Error::msg(
                 "PrivateMemoryData cannot hold a shared memory; use SharedMemory",
             ));
         }
+        let page_bytes = ty.page_size();
         let init_bytes = ty
             .minimum()
-            .checked_mul(WASM_PAGE_BYTES)
+            .checked_mul(page_bytes)
             .ok_or_else(|| Error::msg("memory initial byte size overflow"))?;
         if init_bytes as usize > max_bytes_limit {
             return Err(Error::msg(format!(
                 "memory initial size ({init_bytes} B) exceeds Store limit ({max_bytes_limit} B)"
             )));
         }
+        let os_page = host_page_size();
+        let init_bytes_usize = usize::try_from(init_bytes)
+            .map_err(|_| Error::msg("memory size exceeds host address space"))?;
+        let init_commit = if init_bytes_usize == 0 {
+            0
+        } else {
+            init_bytes_usize
+                .checked_add(os_page - 1)
+                .ok_or_else(|| Error::msg("memory commit size overflow"))?
+                & !(os_page - 1)
+        };
         let account = MemoryAccount::new(budget);
-        let charge = account.reserve(
-            usize::try_from(init_bytes)
-                .map_err(|_| Error::msg("memory size exceeds host address space"))?,
-        )?;
+        let charge = account.reserve(init_commit)?;
         let max_cap_pages = if ty.is_64() {
-            (max_bytes_limit as u64 / WASM_PAGE_BYTES).max(MAX_MEM32_PAGES)
+            let min_default = if page_bytes == 1 {
+                u32::MAX as u64
+            } else {
+                MAX_MEM32_PAGES
+            };
+            (max_bytes_limit as u64 / page_bytes).max(min_default)
+        } else if page_bytes == 1 {
+            u32::MAX as u64
         } else {
             MAX_MEM32_PAGES
         };
         let eff_max_pages = ty.maximum().unwrap_or(max_cap_pages).min(max_cap_pages);
         let needed_reserve = (eff_max_pages as usize)
-            .saturating_mul(WASM_PAGE_BYTES as usize)
+            .saturating_mul(page_bytes as usize)
             .saturating_add(32 << 20);
         let reserve_bytes = needed_reserve.max(PRIVATE_RESERVE_BYTES);
 
@@ -259,13 +277,19 @@ impl PrivateMemoryData {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = reused_from_pool;
-        if init_bytes > 0 {
+        if init_commit > 0 {
+            crate::mpk::ensure_host_access(mpk_pkey);
             let rc = unsafe {
-                libc::mprotect(
-                    base,
-                    init_bytes as usize,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
+                if let Some(pkey) = mpk_pkey {
+                    crate::mpk::pkey_mprotect(
+                        base,
+                        init_commit,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        pkey,
+                    )
+                } else {
+                    libc::mprotect(base, init_commit, libc::PROT_READ | libc::PROT_WRITE)
+                }
             };
             if rc != 0 {
                 unsafe {
@@ -273,7 +297,7 @@ impl PrivateMemoryData {
                 }
                 return Err(Error::msg("failed to commit initial linear memory pages"));
             }
-            interrupt.set_region(base as usize, init_bytes as usize);
+            interrupt.set_region(base as usize, init_commit);
         }
         let flags = if ty.is_64() { 2 } else { 0 };
         let desc = Box::new(StoreMemDesc {
@@ -288,45 +312,80 @@ impl PrivateMemoryData {
             desc,
             account,
             reserve_bytes,
-            committed_bytes: init_bytes as usize,
+            committed_bytes: init_commit,
             interrupt,
             #[cfg(target_os = "linux")]
             aliasable,
             view_generation: None,
             pool_permit,
+            mpk_pkey,
         })
     }
 
     pub(crate) fn grow(&mut self, delta_pages: u64, max_bytes_limit: usize) -> Option<u64> {
+        let page_bytes = self.ty.page_size();
         let cur_bytes = self.desc.len_bytes.load(Ordering::Acquire);
-        let cur_pages = cur_bytes / WASM_PAGE_BYTES;
+        let cur_pages = cur_bytes / page_bytes;
 
         let new_pages = cur_pages.checked_add(delta_pages)?;
         if new_pages > self.desc.max_pages {
             return None;
         }
-        let new_bytes = new_pages.checked_mul(WASM_PAGE_BYTES)?;
-        if new_bytes as usize > max_bytes_limit || (new_bytes as usize) > self.reserve_bytes {
+        let new_bytes = new_pages.checked_mul(page_bytes)?;
+        let new_bytes_usize = usize::try_from(new_bytes).ok()?;
+        if new_bytes_usize > max_bytes_limit || new_bytes_usize > self.reserve_bytes {
             return None;
         }
-        let added = (new_bytes as usize) - self.committed_bytes;
-        if added > 0 {
+        let os_page = host_page_size();
+        let target_commit = if new_bytes_usize == 0 {
+            0
+        } else {
+            new_bytes_usize.checked_add(os_page - 1)? & !(os_page - 1)
+        };
+        if target_commit > self.reserve_bytes {
+            return None;
+        }
+        let prev_committed = self.committed_bytes;
+        if target_commit > prev_committed {
+            let added = target_commit - prev_committed;
             let charge = self.account.reserve(added).ok()?;
+            crate::mpk::ensure_host_access(self.mpk_pkey);
             // SAFETY: Within the reserved `mmap` range `[base, base + reserve_bytes)`.
             let rc = unsafe {
-                libc::mprotect(
-                    self.desc.base.add(self.committed_bytes).cast(),
-                    added,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
+                if let Some(pkey) = self.mpk_pkey {
+                    crate::mpk::pkey_mprotect(
+                        self.desc.base.add(prev_committed).cast(),
+                        added,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        pkey,
+                    )
+                } else {
+                    libc::mprotect(
+                        self.desc.base.add(prev_committed).cast(),
+                        added,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                    )
+                }
             };
             if rc != 0 {
                 return None;
             }
             charge.commit();
-            self.committed_bytes = new_bytes as usize;
+            self.committed_bytes = target_commit;
             self.interrupt
                 .set_region(self.desc.base as usize, self.committed_bytes);
+        }
+        // Defensively zero any newly exposed bytes inside a previously committed OS page
+        // (possible when `page_size_log2 == 0` grows across sub-page boundaries).
+        let zero_end = new_bytes_usize.min(prev_committed);
+        if zero_end > cur_bytes as usize {
+            unsafe {
+                std::ptr::write_bytes(
+                    self.desc.base.add(cur_bytes as usize),
+                    0,
+                    zero_end - cur_bytes as usize,
+                );
+            }
         }
         self.desc.len_bytes.store(new_bytes, Ordering::Release);
         if let Some(generation) = self.view_generation.take() {
@@ -377,6 +436,7 @@ impl PrivateMemoryData {
         if self.committed_bytes == 0 {
             return;
         }
+        crate::mpk::ensure_host_access(self.mpk_pkey);
         // DONTNEED drops private pages, but shared anonymous mappings retain
         // their backing contents. REMOVE punches holes in that Linux backing.
         #[cfg(target_os = "linux")]
@@ -402,6 +462,7 @@ impl PrivateMemoryData {
         if len == 0 {
             &[]
         } else {
+            crate::mpk::ensure_host_access(self.mpk_pkey);
             // SAFETY: `[base, base + len)` is committed RW memory owned by this Store.
             unsafe { std::slice::from_raw_parts(self.desc.base, len) }
         }
@@ -413,6 +474,7 @@ impl PrivateMemoryData {
         if len == 0 {
             &mut []
         } else {
+            crate::mpk::ensure_host_access(self.mpk_pkey);
             // SAFETY: Exclusive `&mut self` guarantees no concurrent Wasm execution.
             unsafe { std::slice::from_raw_parts_mut(self.desc.base, len) }
         }
@@ -447,9 +509,19 @@ impl Drop for PrivateMemoryData {
                         )
                     } == 0;
                     if rw_ok {
+                        crate::mpk::ensure_host_access(self.mpk_pkey);
                         unsafe { reset_private_pages(base.cast(), self.committed_bytes) };
                         clean_ok = unsafe {
-                            libc::mprotect(base.cast(), self.committed_bytes, libc::PROT_NONE)
+                            if self.mpk_pkey.is_some() {
+                                crate::mpk::pkey_mprotect(
+                                    base.cast(),
+                                    self.committed_bytes,
+                                    libc::PROT_NONE,
+                                    0,
+                                )
+                            } else {
+                                libc::mprotect(base.cast(), self.committed_bytes, libc::PROT_NONE)
+                            }
                         } == 0;
                     } else {
                         clean_ok = false;
@@ -518,6 +590,7 @@ pub(crate) struct SharedMemoryInner {
     /// Stable `StoreMemDesc` shared by all threads/instances pointing to this shared memory.
     pub(crate) desc: Box<StoreMemDesc>,
     reserve_bytes: usize,
+    committed_bytes: AtomicUsize,
     grow_mu: Mutex<()>,
     generation: AtomicU64,
     wait_queues: Mutex<HashMap<usize, VecDeque<QueuedWaiter>>>,
@@ -554,17 +627,26 @@ impl SharedMemoryInner {
         if ty.minimum() > max_pages {
             return Err(Error::msg("shared memory minimum exceeds maximum"));
         }
+        let page_bytes = ty.page_size();
         let init_bytes = ty
             .minimum()
-            .checked_mul(WASM_PAGE_BYTES)
+            .checked_mul(page_bytes)
             .ok_or_else(|| Error::msg("shared memory initial byte size overflow"))?;
+        let os_page = host_page_size();
+        let init_bytes_usize = usize::try_from(init_bytes)
+            .map_err(|_| Error::msg("shared memory exceeds host address space"))?;
+        let init_commit = if init_bytes_usize == 0 {
+            0
+        } else {
+            init_bytes_usize
+                .checked_add(os_page - 1)
+                .ok_or_else(|| Error::msg("shared memory commit size overflow"))?
+                & !(os_page - 1)
+        };
         let account = MemoryAccount::new(budget);
-        let charge = account.reserve(
-            usize::try_from(init_bytes)
-                .map_err(|_| Error::msg("shared memory exceeds host address space"))?,
-        )?;
+        let charge = account.reserve(init_commit)?;
         let max_bytes = max_pages
-            .checked_mul(WASM_PAGE_BYTES)
+            .checked_mul(page_bytes)
             .ok_or_else(|| Error::msg("shared memory max byte size overflow"))?;
         let reserve_bytes = (max_bytes as usize)
             .saturating_add(32 << 20)
@@ -592,14 +674,9 @@ impl SharedMemoryInner {
                 let _ = libc::madvise(base, nohp_len, libc::MADV_NOHUGEPAGE);
             }
         }
-        if init_bytes > 0 {
-            let rc = unsafe {
-                libc::mprotect(
-                    base,
-                    init_bytes as usize,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                )
-            };
+        if init_commit > 0 {
+            let rc =
+                unsafe { libc::mprotect(base, init_commit, libc::PROT_READ | libc::PROT_WRITE) };
             if rc != 0 {
                 unsafe {
                     let _ = libc::munmap(base, reserve_bytes);
@@ -620,6 +697,7 @@ impl SharedMemoryInner {
             ty,
             desc,
             reserve_bytes,
+            committed_bytes: AtomicUsize::new(init_commit),
             grow_mu: Mutex::new(()),
             generation: AtomicU64::new(0),
             wait_queues: Mutex::new(HashMap::new()),
@@ -628,7 +706,7 @@ impl SharedMemoryInner {
     }
 
     pub(crate) fn size_pages(&self) -> u64 {
-        self.desc.len_bytes.load(Ordering::Acquire) / WASM_PAGE_BYTES
+        self.desc.len_bytes.load(Ordering::Acquire) / self.ty.page_size()
     }
 
     pub(crate) fn data_size(&self) -> usize {
@@ -641,8 +719,9 @@ impl SharedMemoryInner {
 
     pub(crate) fn grow_with_limit(&self, delta_pages: u64, limit_bytes: usize) -> Result<u64> {
         let _guard = self.grow_mu.lock().unwrap_or_else(|e| e.into_inner());
+        let page_bytes = self.ty.page_size();
         let cur_bytes = self.desc.len_bytes.load(Ordering::Acquire);
-        let cur_pages = cur_bytes / WASM_PAGE_BYTES;
+        let cur_pages = cur_bytes / page_bytes;
         if delta_pages == 0 {
             self.generation.fetch_add(1, Ordering::Release);
             return Ok(cur_pages);
@@ -654,17 +733,29 @@ impl SharedMemoryInner {
             return Err(Error::msg("shared memory grow exceeds maximum"));
         }
         let new_bytes = new_pages
-            .checked_mul(WASM_PAGE_BYTES)
+            .checked_mul(page_bytes)
             .ok_or_else(|| Error::msg("shared memory grow byte overflow"))?;
         if new_bytes > limit_bytes as u64 {
             return Err(Error::msg("shared memory growth exceeds Store limit"));
         }
-        let added = (new_bytes - cur_bytes) as usize;
-        if added > 0 {
+        let new_bytes_usize = usize::try_from(new_bytes)
+            .map_err(|_| Error::msg("shared memory grow exceeds host address space"))?;
+        let os_page = host_page_size();
+        let target_commit = if new_bytes_usize == 0 {
+            0
+        } else {
+            new_bytes_usize
+                .checked_add(os_page - 1)
+                .ok_or_else(|| Error::msg("shared memory commit overflow"))?
+                & !(os_page - 1)
+        };
+        let prev_committed = self.committed_bytes.load(Ordering::Acquire);
+        if target_commit > prev_committed {
+            let added = target_commit - prev_committed;
             let charge = self.account.reserve(added)?;
             let rc = unsafe {
                 libc::mprotect(
-                    self.desc.base.add(cur_bytes as usize).cast(),
+                    self.desc.base.add(prev_committed).cast(),
                     added,
                     libc::PROT_READ | libc::PROT_WRITE,
                 )
@@ -673,6 +764,17 @@ impl SharedMemoryInner {
                 return Err(Error::msg("shared memory mprotect commit failed"));
             }
             charge.commit();
+            self.committed_bytes.store(target_commit, Ordering::Release);
+        }
+        let zero_end = new_bytes_usize.min(prev_committed);
+        if zero_end > cur_bytes as usize {
+            unsafe {
+                std::ptr::write_bytes(
+                    self.desc.base.add(cur_bytes as usize),
+                    0,
+                    zero_end - cur_bytes as usize,
+                );
+            }
         }
         self.desc.len_bytes.store(new_bytes, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
@@ -1047,7 +1149,7 @@ impl SharedMemory {
             ));
         }
         if let crate::InstanceAllocationStrategy::Pooling(pool) = &config.allocation_strategy {
-            pool.check_memory_max(ty.maximum())?;
+            pool.check_memory_max(ty.maximum(), ty.page_size())?;
         }
         let pool_permit = engine.acquire_memory_slot()?;
         Ok(Self {

@@ -22,19 +22,19 @@ use super::{
     HELPER_EXTRA_MEM_FILL, HELPER_EXTRA_MEM_GROW, HELPER_GC_ARRAY_COPY, HELPER_GC_ARRAY_FILL,
     HELPER_GC_ARRAY_FILL_RAW, HELPER_GC_ARRAY_INIT_DATA, HELPER_GC_ARRAY_INIT_ELEM,
     HELPER_GC_COLLECT, HELPER_INITIALIZE, HELPER_MEM_COPY, HELPER_MEM_FILL, HELPER_MEM_GROW,
-    HELPER_MEM_INIT, HELPER_STORE_EXN_ALLOC, HELPER_TABLE_COPY, HELPER_TABLE_FILL,
-    HELPER_TABLE_GROW, HELPER_TABLE_INIT, HELPER_TRUNC_BASE, NUM_HELPERS, OFF_MEM_BASE,
-    OFF_MEM_RESERVE_BYTES, OFF_STORE_ELEM_BUF_PTR, OFF_STORE_FUNC_REFS, OFF_STORE_MEM_DESCS,
-    OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, RodataConsts, STORE_OFF_ATOMIC_NOTIFY_FN,
-    STORE_OFF_ATOMIC_WAIT_FN, STORE_OFF_EXN_ALLOC_FN, STORE_OFF_GC_COLLECT_FN,
-    STORE_OFF_HOST_CALL_FN, STORE_OFF_MEM_GROW_FN, STORE_OFF_RET_SPILL_PTR,
-    STORE_OFF_TABLE_GROW_FN, TRAP_ALLOC_FAILED, TRAP_OOB, TRAP_TABLE_OOB,
+    HELPER_MEM_INIT, HELPER_STORE_EXN_ALLOC, HELPER_STORE_FUEL_YIELD, HELPER_TABLE_COPY,
+    HELPER_TABLE_FILL, HELPER_TABLE_GROW, HELPER_TABLE_INIT, HELPER_TRUNC_BASE, NUM_HELPERS,
+    OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, OFF_STORE_ELEM_BUF_PTR, OFF_STORE_FUNC_REFS,
+    OFF_STORE_MEM_DESCS, OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, RodataConsts,
+    STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN, STORE_OFF_EXN_ALLOC_FN,
+    STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, STORE_OFF_MEM_GROW_FN,
+    STORE_OFF_RET_SPILL_PTR, STORE_OFF_TABLE_GROW_FN, TRAP_ALLOC_FAILED, TRAP_OOB, TRAP_TABLE_OOB,
 };
 
 /// Current `StoreCdylib` binary ABI version verified by `wtime-aot-host`.
 pub const STORE_ABI_VERSION: u32 = 3;
 
-pub use super::{OFF_STORE_FUEL, TRAP_OUT_OF_FUEL};
+pub use super::{OFF_STORE_FUEL, STORE_OFF_FUEL_YIELD_FN, TRAP_OUT_OF_FUEL};
 
 /// Descriptor flag for modules whose initializer honors the skip-start header field.
 pub const STORE_FLAG_SKIP_START: u32 = 1 << 3;
@@ -157,6 +157,9 @@ pub struct StoreModuleMeta {
     pub export_tramp_sigs: Vec<(Vec<u8>, Vec<u8>)>,
     /// Export ordinals sorted by external name, in the same five-kind order as reflection.
     pub exports_by_name: Vec<u32>,
+    /// Per-memory `page_size_log2` (`0` or `16`) in Wasm memory index order (`imported_mems`
+    /// followed by `defined_mems`). Omitted entries default to `16` (64 KiB).
+    pub mem_page_size_log2: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -194,6 +197,12 @@ impl StoreModuleMeta {
         self.exported_tags
             .get(ordinal)
             .map(|e| (StoreExportKind::Tag, ordinal, e.0.as_str()))
+    }
+
+    /// Returns `page_size_log2` (`0` or `16`) for linear memory `mem_idx`.
+    #[inline]
+    pub fn mem_page_size_log2(&self, mem_idx: usize) -> u8 {
+        self.mem_page_size_log2.get(mem_idx).copied().unwrap_or(16)
     }
 
     fn index_exports(&self) -> Vec<u32> {
@@ -709,6 +718,14 @@ pub fn encode_store_metadata(m: &StoreModuleMeta) -> Vec<u8> {
     for &ordinal in &m.exports_by_name {
         e.u32(ordinal);
     }
+    // Optional trailing custom page-size directory (`PS01`), emitted only when any memory uses
+    // a non-default page size (`page_size_log2 != 16`) so standard 64 KiB modules keep byte-exact
+    // legacy metadata layout.
+    if m.mem_page_size_log2.iter().any(|&ps| ps != 16) {
+        e.buf.extend_from_slice(b"PS01");
+        e.u32(m.mem_page_size_log2.len() as u32);
+        e.buf.extend_from_slice(&m.mem_page_size_log2);
+    }
     e.buf
 }
 
@@ -914,16 +931,16 @@ pub fn decode_store_metadata(bytes: &[u8]) -> Result<StoreModuleMeta, String> {
         host_tramp_sigs,
         export_tramp_sigs,
         exports_by_name: Vec::new(),
+        mem_page_size_log2: vec![16u8; n_im + n_dm],
     };
     if d.pos == bytes.len() {
         meta.exports_by_name = meta.index_exports();
     } else {
         let count = meta.export_count();
-        if bytes.len() - d.pos
-            != count
-                .checked_mul(4)
-                .ok_or("store_meta: export index overflow")?
-        {
+        let export_dir_bytes = count
+            .checked_mul(4)
+            .ok_or("store_meta: export index overflow")?;
+        if bytes.len() - d.pos < export_dir_bytes {
             return Err("store_meta: invalid export directory length".into());
         }
         // A strictly sorted list of count valid names is a complete permutation.
@@ -941,6 +958,24 @@ pub fn decode_store_metadata(bytes: &[u8]) -> Result<StoreModuleMeta, String> {
             ordinals.push(ordinal);
         }
         meta.exports_by_name = ordinals;
+        if d.pos < bytes.len() {
+            let tag = d.take(4)?;
+            if tag != b"PS01" {
+                return Err("store_meta: invalid trailing metadata section".into());
+            }
+            let n_ps = d.u32()? as usize;
+            if n_ps != n_im + n_dm {
+                return Err("store_meta: page_size_log2 count mismatch".into());
+            }
+            let ps_slice = d.take(n_ps)?;
+            if ps_slice.iter().any(|&ps| ps != 0 && ps != 16) {
+                return Err("store_meta: unsupported memory page_size_log2".into());
+            }
+            meta.mem_page_size_log2 = ps_slice.to_vec();
+            if d.pos != bytes.len() {
+                return Err("store_meta: unexpected trailing bytes".into());
+            }
+        }
     }
     Ok(meta)
 }
@@ -1183,6 +1218,9 @@ pub fn build_store_rodata(
         host_tramp_sigs: host_tramp_codes,
         export_tramp_sigs: export_tramp_codes,
         exports_by_name: Vec::new(),
+        mem_page_size_log2: (0..total_mems)
+            .map(|mi| module.mem_page_size_log2(mi as u32))
+            .collect(),
     };
     meta.exports_by_name = meta.index_exports();
     let meta_bytes = encode_store_metadata(&meta);
@@ -1508,6 +1546,14 @@ pub fn emit_store_helpers(
         helpers.push(emit_ud2_stub());
     }
 
+    // 43: HELPER_STORE_FUEL_YIELD
+    debug_assert_eq!(helpers.len(), HELPER_STORE_FUEL_YIELD as usize);
+    if layout.consume_fuel {
+        helpers.push(emit_store_fuel_yield_stub(has_avx512)?);
+    } else {
+        helpers.push(emit_ud2_stub());
+    }
+
     debug_assert_eq!(helpers.len(), NUM_HELPERS);
     Ok(helpers)
 }
@@ -1597,6 +1643,81 @@ fn emit_store_gc_collect_stub(has_avx512: bool) -> Result<Asm, String> {
     for &g in saved_gps.iter().rev() {
         a.pop(g);
     }
+    a.ret();
+    a.finish_labels()?;
+    Ok(a)
+}
+
+/// Preserve-all wrapper for `HELPER_STORE_FUEL_YIELD`:
+/// Entry: `R10 = cost`, `R15 = Ctx*`, `[rsp]` = caller Wasm return address.
+/// If `ctx->store_ptr == NULL` or `store->fuel_yield_fn == NULL`, immediately returns
+/// `R11d = TRAP_OUT_OF_FUEL`. Otherwise preserves ALL GP regs (with canonical `[Rbx..R14]`
+/// slots matching `HELPER_GC_COLLECT` for GC-during-suspend stack walking) and all XMM/ZMM regs,
+/// calls `store->fuel_yield_fn(store_ptr, ctx_ptr, ret_rsp, cost) -> u32`, and returns the trap
+/// status (`0` = resumed with refilled fuel, nonzero = trap) in `R11d`.
+fn emit_store_fuel_yield_stub(has_avx512: bool) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(if has_avx512 { 512 } else { 320 });
+    let xmm_bytes = if has_avx512 { 512 } else { 256 };
+    let lbl_trap_oof = a.new_label();
+
+    a.mov_rm(true, Gp::R11, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+    a.test_rr(true, Gp::R11, Gp::R11);
+    a.jcc(Cond::E, lbl_trap_oof);
+    a.mov_rm(
+        true,
+        Gp::R11,
+        Mem::base_disp(Gp::R11, STORE_OFF_FUEL_YIELD_FN),
+    );
+    a.test_rr(true, Gp::R11, Gp::R11);
+    a.jcc(Cond::E, lbl_trap_oof);
+
+    // Entry `rsp % 16 == 8`. Push the 5 canonical callee-saved GPs FIRST so `walk_stack_segment`
+    // can trace and relocate live GC/extern refs while a guest fiber is suspended. Total 13 pushes
+    // (104B) => `rsp % 16 == 0`; `ret_rsp = rsp + 104`.
+    let saved_gps = [
+        Gp::Rbx,
+        Gp::Rbp,
+        Gp::R12,
+        Gp::R13,
+        Gp::R14,
+        Gp::Rax,
+        Gp::Rcx,
+        Gp::Rdx,
+        Gp::Rsi,
+        Gp::Rdi,
+        Gp::R8,
+        Gp::R9,
+        Gp::R10,
+    ];
+    for &g in &saved_gps {
+        a.push(g);
+    }
+    a.lea(
+        true,
+        Gp::Rdx,
+        Mem::base_disp(Gp::Rsp, (saved_gps.len() as i32) * 8),
+    );
+    a.mov_rr(true, Gp::Rcx, Gp::R10);
+    a.mov_rr(true, Gp::Rsi, Gp::R15);
+    a.mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+    a.sub_ri(true, Gp::Rsp, xmm_bytes);
+    emit_save_xmm_all(&mut a, 0, has_avx512);
+    a.mov_rm(
+        true,
+        Gp::Rax,
+        Mem::base_disp(Gp::Rdi, STORE_OFF_FUEL_YIELD_FN),
+    );
+    a.call_reg(Gp::Rax);
+    a.mov_rr(false, Gp::R11, Gp::Rax);
+    emit_restore_xmm_all(&mut a, 0, has_avx512);
+    a.add_ri(true, Gp::Rsp, xmm_bytes);
+    for &g in saved_gps.iter().rev() {
+        a.pop(g);
+    }
+    a.ret();
+
+    a.bind(lbl_trap_oof);
+    a.mov_ri32(Gp::R11, TRAP_OUT_OF_FUEL);
     a.ret();
     a.finish_labels()?;
     Ok(a)

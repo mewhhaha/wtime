@@ -950,6 +950,7 @@ fn try_compile_a64_incremental(
             allow_x26: x26_fixed_mem || module.memory.is_none(),
             allow_x27: module.memory.is_none(),
             x26_fixed_mem,
+            consume_fuel: layout.consume_fuel,
         };
         let workers = n_workers.min(dirty_list.len());
         if workers <= 1 {
@@ -2217,6 +2218,7 @@ fn compile_wasm_to_aarch64_detailed(
             allow_x26: x26_fixed_mem || module.memory.is_none(),
             allow_x27: module.memory.is_none(),
             x26_fixed_mem,
+            consume_fuel: layout.consume_fuel,
         };
         let lower_function = |ir: &IrFunc, alloc: &A64AllocResult| {
             let di = ir.func_index - n_imports;

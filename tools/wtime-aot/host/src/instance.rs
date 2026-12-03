@@ -26,7 +26,7 @@ use crate::gc::{
     AnyRef, ArrayRef, EqRef, ExnRef, ExternRef, Rooted, StructRef, Val, ValRaw, host_type_to_wasm,
     ref_type_matches,
 };
-use crate::memory::{PrivateMemoryData, SharedMemory, WASM_PAGE_BYTES};
+use crate::memory::{PrivateMemoryData, SharedMemory};
 use crate::module::Module;
 use crate::signal::{
     ActiveWasmFrame, ensure_thread_altstack, pop_active_frame, push_active_frame, sigsetjmp,
@@ -57,7 +57,7 @@ impl Memory {
         if let crate::InstanceAllocationStrategy::Pooling(pool) =
             &inner.engine.config().allocation_strategy
         {
-            pool.check_memory_max(ty.maximum())?;
+            pool.check_memory_max(ty.maximum(), ty.page_size())?;
         }
         if inner.memories.len() + inner.shared_memories.len() >= inner.memory_count_limit {
             return Err(Error::msg("Store memory count limit exceeded"));
@@ -70,6 +70,7 @@ impl Memory {
             inner.engine.config().wasm_memory_views,
             inner.linear_memory_budget.as_ref(),
             pool_permit,
+            inner.mpk_pkey(),
         )?;
         let index = inner.memories.len();
         inner.memories.push(data);
@@ -88,11 +89,8 @@ impl Memory {
     pub fn size(&self, store: impl AsContext) -> u64 {
         let inner = store.as_store_inner();
         assert_eq!(inner.id, self.store_id, "Memory belongs to another Store");
-        inner.memories[self.index]
-            .desc
-            .len_bytes
-            .load(Ordering::Acquire)
-            / WASM_PAGE_BYTES
+        let mem = &inner.memories[self.index];
+        mem.desc.len_bytes.load(Ordering::Acquire) / mem.ty.page_size()
     }
 
     pub fn data_size(&self, store: impl AsContext) -> usize {
@@ -598,33 +596,48 @@ impl<Params: WasmParams, Results: WasmResults> TypedFunc<Params, Results> {
         &self.func
     }
 
+    #[inline]
     pub fn call(&self, mut store: impl AsContextMut, params: Params) -> Result<Results> {
         let inner = store.as_store_inner_mut();
         if inner.id != self.func.store_id {
             return Err(Error::msg("TypedFunc::call called on wrong Store"));
         }
         let fr = unsafe { *self.func.func_ref_ptr };
-        let mut args_small;
+        let mut args1;
+        let mut args2;
+        let mut args4;
         let mut args_large;
         let mut argc = 0usize;
         let args_slice: &[u64] = if Params::MAX_WORDS == 0 {
             &[]
+        } else if Params::MAX_WORDS == 1 {
+            args1 = [0u64; 1];
+            params.write_flat(inner, &mut args1, &mut argc)?;
+            &args1[..argc]
+        } else if Params::MAX_WORDS == 2 {
+            args2 = [0u64; 2];
+            params.write_flat(inner, &mut args2, &mut argc)?;
+            &args2[..argc]
         } else if Params::MAX_WORDS <= 4 {
-            args_small = [0u64; 4];
-            params.write_flat(inner, &mut args_small, &mut argc)?;
-            &args_small[..argc]
+            args4 = [0u64; 4];
+            params.write_flat(inner, &mut args4, &mut argc)?;
+            &args4[..argc]
         } else {
             args_large = [0u64; 24];
             params.write_flat(inner, &mut args_large, &mut argc)?;
             &args_large[..argc]
         };
-        let mut rets_small;
+        let mut rets1;
+        let mut rets2;
         let mut rets_large;
         let rets_slice: &mut [u64] = if Results::MAX_WORDS == 0 {
             &mut []
-        } else if Results::MAX_WORDS <= 2 {
-            rets_small = [0u64; 2];
-            &mut rets_small
+        } else if Results::MAX_WORDS == 1 {
+            rets1 = [0u64; 1];
+            &mut rets1
+        } else if Results::MAX_WORDS == 2 {
+            rets2 = [0u64; 2];
+            &mut rets2
         } else {
             rets_large = [0u64; 24];
             &mut rets_large
@@ -633,6 +646,166 @@ impl<Params: WasmParams, Results: WasmResults> TypedFunc<Params, Results> {
         let mut rc = 0usize;
         Results::read_flat(inner, rets_slice, &mut rc)
     }
+
+    /// Invokes this typed Wasm function asynchronously on a managed, guard-page-protected guest
+    /// fiber (`PoolingAllocationConfig::total_stacks` / `Config::async_stack_size`).
+    ///
+    /// Cooperatively yields `Poll::Pending` when calling async host imports registered via
+    /// [`Linker::func_wrap_async`] or when [`crate::Store::fuel_async_yield_interval`] expires
+    /// inside native Wasm loops.
+    pub fn call_async<'a, T: Send + 'static>(
+        &self,
+        store: &'a mut crate::store::Store<T>,
+        params: Params,
+    ) -> crate::fiber::CallAsync<'a, Results> {
+        let inner = store.as_store_inner_mut();
+        if inner.id != self.func.store_id {
+            return crate::fiber::CallAsync::new(
+                inner,
+                StoreFuncRef {
+                    code_ptr: std::ptr::null(),
+                    ctx_ptr: std::ptr::null_mut(),
+                    canon_type_id: 0,
+                    host_func_id: u32::MAX,
+                },
+                None,
+                Vec::new(),
+                0,
+                Some(Error::msg("TypedFunc::call_async called on wrong Store")),
+            );
+        }
+        let fr = unsafe { *self.func.func_ref_ptr };
+        let mut args = vec![0u64; Params::MAX_WORDS];
+        let mut argc = 0usize;
+        let pre_err = if Params::MAX_WORDS == 0 {
+            None
+        } else {
+            match params.write_flat(inner, &mut args, &mut argc) {
+                Ok(()) => {
+                    args.truncate(argc);
+                    None
+                }
+                Err(err) => Some(err),
+            }
+        };
+        crate::fiber::CallAsync::new(inner, fr, self.tramp, args, Results::MAX_WORDS, pre_err)
+    }
+}
+
+/// Executes a Wasm function inside a managed guest fiber with explicit fiber stack bounds
+/// stamped onto `ActiveWasmFrame` for deterministic `SA_ONSTACK` stack-overflow recovery.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn invoke_store_func_on_fiber(
+    inner: &mut StoreInner,
+    fr: StoreFuncRef,
+    cached_tramp: Option<WtStoreExportTrampFn>,
+    args_buf: &[u64],
+    rets_buf: &mut [u64],
+    fiber_stack_lo: usize,
+    fiber_stack_hi: usize,
+    fiber_stack_floor: u64,
+) -> Result<()> {
+    if fr.host_func_id != u32::MAX {
+        return invoke_store_func_raw(inner, fr, cached_tramp, args_buf, rets_buf);
+    }
+
+    inner.check_entry_epoch()?;
+    let tramp: WtStoreExportTrampFn = match cached_tramp {
+        Some(t) => t,
+        None => {
+            let ft = FuncType::from_canon(Arc::clone(&inner.engine.inner), fr.canon_type_id);
+            inner
+                .find_export_tramp_for_func_type(&ft)
+                .ok_or_else(|| Error::msg("no export-entry trampoline for function signature"))?
+        }
+    };
+
+    inner.sync_type_descs();
+    inner.sync_pinned_code_ranges();
+    inner.stamp_exact_stack_bounds(fiber_stack_lo, fiber_stack_hi, fiber_stack_floor);
+    ensure_thread_altstack();
+    inner.state.last_trap_code = 0;
+    if inner.pending_trap_backtrace.is_some() {
+        inner.pending_trap_backtrace = None;
+    }
+    let prev_fuel = inner.enter_guest_fuel();
+
+    let entry_inst_id = unsafe {
+        *(fr.ctx_ptr
+            .offset(OFF_STORE_INSTANCE_ID as isize)
+            .cast::<u64>())
+    } as usize;
+    let prev_entry = inner.active_entry_instance;
+    inner.active_entry_instance = Some(entry_inst_id);
+
+    let saved_stop = inner.state.gc_walk_stop_rsp;
+    let saved_chain = inner.state.gc_stack_chain;
+    let saved_init_ptr = inner.state.gc_init_roots_ptr;
+    let saved_init_len = inner.state.gc_init_roots_len;
+    let (code_ranges_ptr, code_ranges_len) = inner.pinned_code_ranges_raw();
+    let store_state_ptr = std::ptr::addr_of_mut!(inner.state);
+
+    let mut frame = ActiveWasmFrame {
+        prev: std::ptr::null_mut(),
+        jmp_buf: MaybeUninit::uninit(),
+        store_ptr: store_state_ptr,
+        trap_code: 0,
+        stack_lo: fiber_stack_lo,
+        stack_hi: fiber_stack_hi,
+        stack_floor: fiber_stack_floor as usize,
+        code_ranges_ptr: AtomicUsize::new(code_ranges_ptr as usize),
+        code_ranges_len: AtomicUsize::new(code_ranges_len),
+        backtrace_len: 0,
+        backtrace_pcs: MaybeUninit::uninit(),
+    };
+
+    let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
+    let status: u32 = unsafe {
+        push_active_frame(&mut frame);
+        crate::fiber::set_current_fiber_root_frame(&mut frame);
+        let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
+            tramp(
+                fr.ctx_ptr,
+                fr.code_ptr,
+                args_buf.as_ptr(),
+                rets_buf.as_mut_ptr(),
+            )
+        } else {
+            mpk_guard.restore_now();
+            inner.state.gc_walk_stop_rsp = saved_stop;
+            inner.state.gc_stack_chain = saved_chain;
+            inner.state.gc_init_roots_ptr = saved_init_ptr;
+            inner.state.gc_init_roots_len = saved_init_len;
+            inner.interrupt.restore_all_rw();
+            frame.trap_code
+        };
+        crate::fiber::set_current_fiber_root_frame(std::ptr::null_mut());
+        pop_active_frame(&mut frame);
+        rc
+    };
+    drop(mpk_guard);
+    if inner.fast_entry_flags != 0 {
+        inner.exit_guest_fuel(prev_fuel);
+    }
+    inner.active_entry_instance = prev_entry;
+
+    if status == 0 {
+        return Ok(());
+    }
+
+    let signal_bt = if frame.backtrace_len > 0 {
+        let pcs = unsafe {
+            std::slice::from_raw_parts(
+                frame.backtrace_pcs.as_ptr().cast::<usize>(),
+                frame.backtrace_len,
+            )
+        };
+        Some(inner.resolve_backtrace_pcs(pcs))
+    } else {
+        None
+    };
+
+    interpret_wasm_status(inner, status, signal_bt, Some(fr.code_ptr as usize))
 }
 
 /// Core low-level Wasm/Host invocation helper with `ActiveWasmFrame` signal guard & reentrancy restoration.
@@ -667,9 +840,6 @@ fn invoke_store_func_raw(
         return res;
     }
 
-    inner.check_entry_epoch()?;
-    inner.consume_entry_fuel()?;
-
     let tramp: WtStoreExportTrampFn = match cached_tramp {
         Some(t) => t,
         None => {
@@ -680,12 +850,12 @@ fn invoke_store_func_raw(
         }
     };
 
-    inner.sync_type_descs();
-    inner.sync_pinned_code_ranges();
-    inner.stamp_stack_floors();
-    ensure_thread_altstack();
+    let sp_approx = std::ptr::addr_of!(fr) as usize;
+    let prev_fuel = inner.prepare_guest_entry(sp_approx)?;
     inner.state.last_trap_code = 0;
-    inner.pending_trap_backtrace = None;
+    if inner.pending_trap_backtrace.is_some() {
+        inner.pending_trap_backtrace = None;
+    }
 
     let entry_inst_id = unsafe {
         *(fr.ctx_ptr
@@ -716,6 +886,7 @@ fn invoke_store_func_raw(
         backtrace_pcs: MaybeUninit::uninit(),
     };
 
+    let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
     let status: u32 = unsafe {
         push_active_frame(&mut frame);
         let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
@@ -726,7 +897,8 @@ fn invoke_store_func_raw(
                 rets_buf.as_mut_ptr(),
             )
         } else {
-            // Unwound from signal handler (Interrupt / Guard-page / SIGFPE / SIGILL).
+            // Unwound from signal handler (Interrupt / Guard-page / PKU / SIGFPE / SIGILL).
+            mpk_guard.restore_now();
             inner.state.gc_walk_stop_rsp = saved_stop;
             inner.state.gc_stack_chain = saved_chain;
             inner.state.gc_init_roots_ptr = saved_init_ptr;
@@ -737,9 +909,17 @@ fn invoke_store_func_raw(
         pop_active_frame(&mut frame);
         rc
     };
+    drop(mpk_guard);
+    if inner.fast_entry_flags != 0 {
+        inner.exit_guest_fuel(prev_fuel);
+    }
     inner.active_entry_instance = prev_entry;
 
-    let signal_bt = if status != 0 && frame.backtrace_len > 0 {
+    if status == 0 {
+        return Ok(());
+    }
+
+    let signal_bt = if frame.backtrace_len > 0 {
         let pcs = unsafe {
             std::slice::from_raw_parts(
                 frame.backtrace_pcs.as_ptr().cast::<usize>(),
@@ -916,6 +1096,27 @@ impl<T> Caller<'_, T> {
 
     pub fn gc_weak_retire_count(&self) -> u64 {
         self.inner.gc.weak_retire_count
+    }
+
+    pub fn set_fuel(&mut self, fuel: u64) -> Result<()> {
+        if !self.inner.engine.config().consume_fuel {
+            return Err(Error::msg(
+                "fuel consumption is not configured on this Store",
+            ));
+        }
+        self.inner.fuel = Some(fuel);
+        Ok(())
+    }
+
+    pub fn get_fuel(&self) -> Result<u64> {
+        if !self.inner.engine.config().consume_fuel {
+            return Err(Error::msg(
+                "fuel consumption is not configured on this Store",
+            ));
+        }
+        self.inner
+            .fuel
+            .ok_or_else(|| Error::msg("fuel consumption is not configured on this Store"))
     }
 
     pub fn throw<R>(&mut self, exn: Rooted<ExnRef>) -> Result<R> {
@@ -1153,12 +1354,11 @@ impl Instance {
                         return Err(Error::msg("imported Memory belongs to another Store"));
                     }
                     let (_, _, min_p, _, dmax, is64, shared) = &meta.imported_mems[idx];
-                    let expected = MemoryType::from_raw(*min_p, *dmax, *is64, *shared);
+                    let ps_log2 = meta.mem_page_size_log2(idx);
+                    let expected = MemoryType::from_raw(*min_p, *dmax, *is64, *shared, ps_log2);
                     let actual = &inner.memories[m.index];
-                    if !actual
-                        .ty
-                        .matches_with_size(&expected, actual.data().len() as u64 / WASM_PAGE_BYTES)
-                    {
+                    let actual_pages = actual.data().len() as u64 / actual.ty.page_size();
+                    if !actual.ty.matches_with_size(&expected, actual_pages) {
                         return Err(Error::msg(format!(
                             "incompatible memory import `{}`::`{}`",
                             meta.imported_mems[idx].0, meta.imported_mems[idx].1
@@ -1168,7 +1368,8 @@ impl Instance {
                 }
                 (2, Extern::SharedMemory(sm)) => {
                     let (_, _, min_p, _, dmax, is64, shared) = &meta.imported_mems[idx];
-                    let expected = MemoryType::from_raw(*min_p, *dmax, *is64, *shared);
+                    let ps_log2 = meta.mem_page_size_log2(idx);
+                    let expected = MemoryType::from_raw(*min_p, *dmax, *is64, *shared, ps_log2);
                     if sm.data_size() > inner.memory_limit_bytes {
                         return Err(Error::msg(
                             "imported shared memory exceeds Store memory limit",
@@ -1241,10 +1442,13 @@ impl Instance {
             mem_handles.push(mr);
             mem_desc_ptrs.push(desc_ptr);
         }
-        for &(_mi, min_p, _eff_max, dmax, is64, shared) in &meta.defined_mems {
-            let ty = MemoryType::from_raw(min_p, dmax, is64, shared);
+        for (di, &(_mi, min_p, _eff_max, dmax, is64, shared)) in
+            meta.defined_mems.iter().enumerate()
+        {
+            let ps_log2 = meta.mem_page_size_log2(meta.imported_mems.len() + di);
+            let ty = MemoryType::from_raw(min_p, dmax, is64, shared, ps_log2);
             if shared {
-                if min_p > (inner.memory_limit_bytes as u64) / WASM_PAGE_BYTES {
+                if min_p.saturating_mul(ty.page_size()) > inner.memory_limit_bytes as u64 {
                     return Err(Error::msg(
                         "initial shared memory exceeds Store memory limit",
                     ));
@@ -1270,6 +1474,7 @@ impl Instance {
                     inner.engine.config().wasm_memory_views,
                     inner.linear_memory_budget.as_ref(),
                     pool_permit,
+                    inner.mpk_pkey(),
                 )?;
                 let idx = inner.memories.len();
                 inner.memories.push(data);
@@ -1496,7 +1701,14 @@ impl Instance {
 
         // 10. Sync type descriptors & stack floors, then run `init_instance_fn(ctx_ptr)` inside `ActiveWasmFrame`!
         inner.check_entry_epoch()?;
-        inner.consume_entry_fuel()?;
+        let will_run_start = init == InstanceInitialization::Run && meta.start_func.is_some();
+        if will_run_start {
+            if inner.engine.config().consume_fuel && inner.fuel.unwrap_or(0) == 0 {
+                return Err(crate::error::Trap::OutOfFuel.into());
+            }
+        } else {
+            inner.consume_entry_fuel()?;
+        }
         inner.sync_type_descs();
         inner.stamp_stack_floors();
         ensure_thread_altstack();
@@ -1511,6 +1723,11 @@ impl Instance {
             // The private snapshot constructor owns the Store until relocation finishes.
             return Ok(instance);
         }
+        let prev_fuel = if will_run_start {
+            inner.enter_guest_fuel()
+        } else {
+            None
+        };
         let init_fn = module.init_instance_fn();
         let prev_entry = inner.active_entry_instance;
         inner.active_entry_instance = Some(inst_id);
@@ -1532,11 +1749,13 @@ impl Instance {
             backtrace_len: 0,
             backtrace_pcs: MaybeUninit::uninit(),
         };
+        let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
         let status: u32 = unsafe {
             push_active_frame(&mut frame);
             let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
                 init_fn(ctx_ptr)
             } else {
+                mpk_guard.restore_now();
                 inner.state.gc_walk_stop_rsp = saved_stop;
                 inner.state.gc_stack_chain = saved_chain;
                 inner.state.gc_init_roots_ptr = saved_init_ptr;
@@ -1547,6 +1766,10 @@ impl Instance {
             pop_active_frame(&mut frame);
             rc
         };
+        drop(mpk_guard);
+        if will_run_start {
+            inner.exit_guest_fuel(prev_fuel);
+        }
         inner.active_entry_instance = prev_entry;
         let signal_bt = if status != 0 && frame.backtrace_len > 0 {
             let pcs = unsafe {
@@ -1836,6 +2059,62 @@ impl<T: 'static> Linker<T> {
     ) -> Result<&mut Self> {
         let (ty, cb) = func.into_erased(&self.engine);
         self.insert_def(module, name, LinkerDef::HostFunc { ty, cb })
+    }
+
+    /// Defines an asynchronous host import that yields cooperatively when invoked via
+    /// [`TypedFunc::call_async`].
+    ///
+    /// The closure receives `(Caller<'_, T>, Params)` (where `Params` is `()`, a single `WasmTy`,
+    /// or a tuple of `WasmTy`s) and returns `Box<dyn Future<Output = Results> + Send + '_>`.
+    pub fn func_wrap_async<Params, Results>(
+        &mut self,
+        module: &str,
+        name: &str,
+        func: impl for<'a> Fn(
+            Caller<'a, T>,
+            Params,
+        ) -> Box<dyn std::future::Future<Output = Results> + Send + 'a>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Result<&mut Self>
+    where
+        Params: WasmParams,
+        Results: WasmRet,
+    {
+        let ft = FuncType::new(
+            &self.engine,
+            Params::val_types(),
+            Results::Results::val_types(),
+        );
+        let n_param_words = Params::MAX_WORDS;
+        let n_result_words = Results::Results::MAX_WORDS;
+        let cb: ErasedHostCallback = Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
+            // Unconditionally open a callback root scope across fiber suspension points
+            // because `Caller<'_, T>` can allocate or inspect WasmGC roots across `.await`.
+            let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
+            let inner = unsafe { &mut *store_ptr };
+            let data = unsafe { &mut *(user_data as *mut T) };
+            let args_slice = if n_param_words == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(args_ptr, n_param_words) }
+            };
+            let mut ac = 0usize;
+            let params = Params::read_flat(inner, args_slice, &mut ac)?;
+            let caller = Caller { inner, data };
+            let fut = Box::into_pin(func(caller, params));
+            let ret_val = crate::fiber::block_on_fiber(fut)?.into_results()?;
+            let inner = unsafe { &mut *store_ptr };
+            let rets_slice = if n_result_words == 0 {
+                &mut []
+            } else {
+                unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_result_words) }
+            };
+            let mut rc = 0usize;
+            ret_val.write_flat(inner, rets_slice, &mut rc)
+        });
+        self.insert_def(module, name, LinkerDef::HostFunc { ty: ft, cb })
     }
 
     pub fn func_new(
@@ -2427,11 +2706,13 @@ impl WasmTy for i32 {
             Err(Error::msg("type mismatch: expected i32"))
         }
     }
+    #[inline(always)]
     fn write_word(self, _inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()> {
         dst[*cursor] = u64::from(self as u32);
         *cursor += 1;
         Ok(())
     }
+    #[inline(always)]
     fn read_word(_inner: &mut StoreInner, src: &[u64], cursor: &mut usize) -> Result<Self> {
         let v = src[*cursor] as i32;
         *cursor += 1;
@@ -2446,11 +2727,13 @@ impl WasmTy for u32 {
     fn check_wasm_type(vt: wtime_types::ValType) -> Result<()> {
         i32::check_wasm_type(vt)
     }
+    #[inline(always)]
     fn write_word(self, _inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()> {
         dst[*cursor] = u64::from(self);
         *cursor += 1;
         Ok(())
     }
+    #[inline(always)]
     fn read_word(_inner: &mut StoreInner, src: &[u64], cursor: &mut usize) -> Result<Self> {
         let v = src[*cursor] as u32;
         *cursor += 1;
@@ -2469,11 +2752,13 @@ impl WasmTy for i64 {
             Err(Error::msg("type mismatch: expected i64"))
         }
     }
+    #[inline(always)]
     fn write_word(self, _inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()> {
         dst[*cursor] = self as u64;
         *cursor += 1;
         Ok(())
     }
+    #[inline(always)]
     fn read_word(_inner: &mut StoreInner, src: &[u64], cursor: &mut usize) -> Result<Self> {
         let v = src[*cursor] as i64;
         *cursor += 1;
@@ -2488,11 +2773,13 @@ impl WasmTy for u64 {
     fn check_wasm_type(vt: wtime_types::ValType) -> Result<()> {
         i64::check_wasm_type(vt)
     }
+    #[inline(always)]
     fn write_word(self, _inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()> {
         dst[*cursor] = self;
         *cursor += 1;
         Ok(())
     }
+    #[inline(always)]
     fn read_word(_inner: &mut StoreInner, src: &[u64], cursor: &mut usize) -> Result<Self> {
         let v = src[*cursor];
         *cursor += 1;
@@ -2792,9 +3079,11 @@ impl<T: WasmTy> WasmParams for T {
         }
         T::check_wasm_type(tys[0])
     }
+    #[inline(always)]
     fn write_flat(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()> {
         self.write_word(inner, dst, cursor)
     }
+    #[inline(always)]
     fn read_flat(inner: &mut StoreInner, src: &[u64], cursor: &mut usize) -> Result<Self> {
         T::read_word(inner, src, cursor)
     }
@@ -2812,9 +3101,11 @@ impl<T: WasmTy> WasmResults for T {
         }
         T::check_wasm_type(tys[0])
     }
+    #[inline(always)]
     fn write_flat(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()> {
         self.write_word(inner, dst, cursor)
     }
+    #[inline(always)]
     fn read_flat(inner: &mut StoreInner, src: &[u64], cursor: &mut usize) -> Result<Self> {
         T::read_word(inner, src, cursor)
     }
@@ -2835,10 +3126,12 @@ macro_rules! impl_wasm_tuples {
                 $($t::check_wasm_type(tys[$idx])?;)+
                 Ok(())
             }
+            #[inline(always)]
             fn write_flat(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()> {
                 $(self.$idx.write_word(inner, dst, cursor)?;)+
                 Ok(())
             }
+            #[inline(always)]
             fn read_flat(inner: &mut StoreInner, src: &[u64], cursor: &mut usize) -> Result<Self> {
                 Ok(($($t::read_word(inner, src, cursor)?,)+))
             }
@@ -2858,10 +3151,12 @@ macro_rules! impl_wasm_tuples {
                 $($t::check_wasm_type(tys[$idx])?;)+
                 Ok(())
             }
+            #[inline(always)]
             fn write_flat(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()> {
                 $(self.$idx.write_word(inner, dst, cursor)?;)+
                 Ok(())
             }
+            #[inline(always)]
             fn read_flat(inner: &mut StoreInner, src: &[u64], cursor: &mut usize) -> Result<Self> {
                 Ok(($($t::read_word(inner, src, cursor)?,)+))
             }

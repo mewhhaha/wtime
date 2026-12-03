@@ -1134,7 +1134,8 @@ impl<'a> Lower<'a> {
                         Mem::base_disp(Gp::R15, OFF_MEM_RESERVE_BYTES),
                     );
                     self.asm.mov_rm(true, Gp::R13, Mem::base_disp(Gp::R13, 8));
-                    self.asm.mov_rr(true, d, Gp::R13);
+                    self.asm
+                        .mov_rr(self.layout.memory64 || ps_log2 != 0, d, Gp::R13);
                     if ps_log2 != 0 {
                         self.asm.shr_imm(true, d, ps_log2);
                     }

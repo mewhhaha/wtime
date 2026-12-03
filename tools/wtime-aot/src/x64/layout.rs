@@ -120,7 +120,11 @@ pub const STORE_OFF_LAST_TRAP_CODE: i32 = 200;
 pub const STORE_OFF_ARG_SPILL_PTR: i32 = 208;
 /// Store-owned, 16-byte-aligned transfer buffer shared by tail calls, consumed on callee entry.
 pub const STORE_OFF_TAIL_ARG_BUF: i32 = 216;
-pub const STORE_STATE_BYTES: usize = 224;
+/// Optional resumable fuel-yield callback invoked when `[CTX + OFF_STORE_FUEL]` drops below the
+/// required check cost (`Option<extern "C" fn(*mut StoreState, *mut u8, u64, u64) -> u32>`).
+/// When NULL, native fuel exhaustion immediately traps with `TRAP_OUT_OF_FUEL`.
+pub const STORE_OFF_FUEL_YIELD_FN: i32 = 224;
+pub const STORE_STATE_BYTES: usize = 232;
 
 // ---- Canonical trap codes `1..=22` ----
 pub const TRAP_UNREACHABLE: u8 = 1;
@@ -182,7 +186,8 @@ pub const HELPER_GC_ARRAY_INIT_ELEM: u32 = 39;
 pub const HELPER_ATOMIC_WAIT: u32 = 40;
 pub const HELPER_ATOMIC_NOTIFY: u32 = 41;
 pub const HELPER_STORE_EXN_ALLOC: u32 = 42;
-pub(crate) const NUM_HELPERS: usize = 43;
+pub const HELPER_STORE_FUEL_YIELD: u32 = 43;
+pub(crate) const NUM_HELPERS: usize = 44;
 pub(super) const HELPER_STORE_GC_TRY_BUMP: u32 = NUM_HELPERS as u32;
 
 /// Per-signature `call_indirect` (or typed `call_ref`) dispatch table metadata in `.rodata` (or dynamic `Ctx` table).

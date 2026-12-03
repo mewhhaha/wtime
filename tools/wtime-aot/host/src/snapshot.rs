@@ -35,9 +35,8 @@ use crate::abi::{StoreFuncRef, decode_host_extern_slot, encode_host_extern_raw};
 use crate::error::{Error, GcHeapOutOfMemory, Result};
 use crate::gc::{
     EphemeronEntry, EqRef, ExternArenaSlot, GcEphemeron, I31, OwnedRooted, RootedRef, WeakAnyRef,
-    WeakRefEntry, collect_store_gc, heap_family, ref_type_matches,
+    WeakRefEntry, heap_family, ref_type_matches,
 };
-use crate::memory::WASM_PAGE_BYTES;
 use crate::store::{MemRef, StoreInner};
 use crate::types::{CanonComposite, CanonTypeInfo, ValType};
 
@@ -703,12 +702,15 @@ impl StoreSnapshot {
             )?;
         }
         for mem in &self.memories {
-            if !mem.len_bytes.is_multiple_of(WASM_PAGE_BYTES) {
-                return Err(invalid());
-            }
             check_offsets(
                 &mem.nonzero_pages,
-                |(off, _)| off.is_multiple_of(4096) && (*off as u64) < mem.len_bytes,
+                |(off, page)| {
+                    if !off.is_multiple_of(4096) || (*off as u64) >= mem.len_bytes {
+                        return false;
+                    }
+                    let valid = (mem.len_bytes - (*off as u64)).min(4096) as usize;
+                    page[valid..].iter().all(|&b| b == 0)
+                },
                 |(off, _)| *off,
             )?;
         }
@@ -1262,9 +1264,10 @@ where
 {
     check_no_shared_memory(store)?;
 
-    // 1. Run a full Major GC so ALL live GC objects are compacted into contiguous active Old Space,
-    //    Nursery is empty, and all unreachable ExternRefs / WeakRefs / Ephemerons are swept.
-    unsafe { collect_store_gc(store, 0, 0, true).map_err(Error::from)? };
+    // 1. Run a compacting Major GC so ALL live GC objects are packed densely into contiguous
+    //    active Old Space (no free-list holes), Nursery is empty, and all unreachable
+    //    ExternRefs / WeakRefs / Ephemerons are swept.
+    unsafe { crate::gc::compact_for_snapshot(store).map_err(Error::from)? };
 
     if store.state.exn_active_ptr != 0 {
         return Err(Error::msg(
@@ -2318,9 +2321,15 @@ where
         table.reserve_slots(saved.cur_len as usize)?;
     }
     for (mem, saved) in store.memories.iter_mut().zip(&snap.memories) {
+        let page_size = mem.ty.page_size();
+        if !saved.len_bytes.is_multiple_of(page_size) {
+            return Err(Error::msg(
+                "StoreSnapshot linear memory size is not aligned to destination page size",
+            ));
+        }
         let cur_len = mem.desc.len_bytes.load(Ordering::Acquire);
         if cur_len < saved.len_bytes {
-            let delta_pages = (saved.len_bytes - cur_len) / WASM_PAGE_BYTES;
+            let delta_pages = (saved.len_bytes - cur_len) / page_size;
             mem.grow(delta_pages, store.memory_limit_bytes)
                 .ok_or_else(|| {
                     Error::msg("StoreSnapshot linear memory size exceeds destination StoreLimits")
@@ -2391,6 +2400,10 @@ where
     }
     store.gc.old_active_is_b = false;
     store.gc.old_alloc_ptr = new_old_base + live_bytes as u64;
+    store.gc.old_live_bytes = live_bytes;
+    store.gc.old_free_lists.clear();
+    store.gc.old_a_dirty = crate::gc::page_extent(crate::gc::SPACE_START_PAD + live_bytes);
+    store.gc.old_b_dirty = 0;
     store.gc.old_cap = target_old_cap;
     store
         .gc
@@ -2489,7 +2502,8 @@ where
         }
         let dst = mem.data_mut();
         for (off, page) in &smem.nonzero_pages {
-            dst[*off..*off + page.len()].copy_from_slice(page.as_ref());
+            let copy_len = (dst.len() - *off).min(page.len());
+            dst[*off..*off + copy_len].copy_from_slice(&page[..copy_len]);
         }
     }
 
