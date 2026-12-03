@@ -88,7 +88,7 @@ pub struct AllocConfig {
     pub coalesce_joins: bool,
     /// Host-bound read-only memories eligible for per-function descriptor caching.
     pub host_ro_mem_mask: u64,
-    /// True when native `StoreCdylib` fuel metering (`OFF_STORE_FUEL`) is enabled.
+    /// True when native `StoreCdylib` fuel metering (`STORE_OFF_FUEL`) is enabled.
     pub consume_fuel: bool,
 }
 

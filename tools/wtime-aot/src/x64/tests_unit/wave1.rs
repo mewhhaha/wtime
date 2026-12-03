@@ -13,7 +13,7 @@ use crate::x64::compile::WtimeAotSession;
 use crate::x64::ir::{LoadKind, StoreKind};
 use crate::x64::module::X64Target;
 use crate::x64::opt;
-use crate::x64::store_rt::{OFF_STORE_FUEL, TRAP_OUT_OF_FUEL};
+use crate::x64::store_rt::{STORE_OFF_FUEL, TRAP_OUT_OF_FUEL};
 
 fn has_elf_section(elf: &[u8], target_name: &[u8]) -> Option<(u32, u64, u64, u64)> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" {
@@ -351,39 +351,39 @@ int main(int argc, char **argv) {{
     store_invoke invoke = (store_invoke)((const uint8_t*)desc.export_tramps + desc.export_tramps[0]);
 
     // Case 1: sum_loop(100) with ample fuel 10000 -> ok, res=5050, fuel decremented
-    put_u64(ctx, {OFF_STORE_FUEL}, (uint64_t)10000);
+    put_u64(store_state, {STORE_OFF_FUEL}, (uint64_t)10000);
     uint64_t arg = 100, res = 0;
     uint32_t t1 = invoke(ctx, (const uint8_t*)desc.defs + desc.defs[0], &arg, &res);
-    int64_t f1 = get_i64(ctx, {OFF_STORE_FUEL});
+    int64_t f1 = get_i64(store_state, {STORE_OFF_FUEL});
     printf("C1 %u %llu %lld\n", t1, (unsigned long long)res, (long long)f1);
 
     // Case 2: sum_loop(100) with small fuel 25 -> TRAP_OUT_OF_FUEL, fuel intact >= 0
-    put_u64(ctx, {OFF_STORE_FUEL}, (uint64_t)25);
+    put_u64(store_state, {STORE_OFF_FUEL}, (uint64_t)25);
     arg = 100; res = 999;
     uint32_t t2 = invoke(ctx, (const uint8_t*)desc.defs + desc.defs[0], &arg, &res);
-    int64_t f2 = get_i64(ctx, {OFF_STORE_FUEL});
+    int64_t f2 = get_i64(store_state, {STORE_OFF_FUEL});
     printf("C2 %u %lld\n", t2, (long long)f2);
 
     // Case 3: spin(0) with fuel 50 -> TRAP_OUT_OF_FUEL, fuel == 0
-    put_u64(ctx, {OFF_STORE_FUEL}, (uint64_t)50);
+    put_u64(store_state, {STORE_OFF_FUEL}, (uint64_t)50);
     arg = 0; res = 999;
     uint32_t t3 = invoke(ctx, (const uint8_t*)desc.defs + desc.defs[2], &arg, &res);
-    int64_t f3 = get_i64(ctx, {OFF_STORE_FUEL});
+    int64_t f3 = get_i64(store_state, {STORE_OFF_FUEL});
     printf("C3 %u %lld\n", t3, (long long)f3);
 
     // Case 4: nested call_sum(100) with fuel 25 -> TRAP_OUT_OF_FUEL propagated
-    put_u64(ctx, {OFF_STORE_FUEL}, (uint64_t)25);
+    put_u64(store_state, {STORE_OFF_FUEL}, (uint64_t)25);
     arg = 100; res = 999;
     uint32_t t4 = invoke(ctx, (const uint8_t*)desc.defs + desc.defs[1], &arg, &res);
-    int64_t f4 = get_i64(ctx, {OFF_STORE_FUEL});
+    int64_t f4 = get_i64(store_state, {STORE_OFF_FUEL});
     printf("C4 %u %lld\n", t4, (long long)f4);
 
     // Case 5: negative initial fuel (i64::MIN) -> immediate TRAP_OUT_OF_FUEL, i64::MIN intact
     int64_t neg_min = INT64_MIN;
-    memcpy((uint8_t*)ctx + {OFF_STORE_FUEL}, &neg_min, 8);
+    memcpy((uint8_t*)store_state + {STORE_OFF_FUEL}, &neg_min, 8);
     arg = 1; res = 999;
     uint32_t t5 = invoke(ctx, (const uint8_t*)desc.defs + desc.defs[0], &arg, &res);
-    int64_t f5 = get_i64(ctx, {OFF_STORE_FUEL});
+    int64_t f5 = get_i64(store_state, {STORE_OFF_FUEL});
     printf("C5 %u %d\n", t5, f5 == INT64_MIN ? 1 : 0);
 
     free(ctx);

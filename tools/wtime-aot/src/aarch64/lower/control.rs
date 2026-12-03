@@ -39,17 +39,19 @@ impl<'a> LowerA64<'a> {
             .get_or_insert_with(|| self.asm.label_in(Fragment::Cold))
     }
 
-    /// Decrements `[CTX_REG + OFF_STORE_FUEL]` (`i64`) by `cost` (`1..=i32::MAX`), branching to
-    /// a cold `HELPER_STORE_FUEL_YIELD` stub when remaining fuel is `< cost` while leaving the
-    /// stored fuel counter intact on trap (or retrying transparently if `fuel_yield_fn` refills
-    /// fuel and returns `0`). Clobbers `SGP1` (and `SGP2` if `cost > 4095`) and NZCV only.
+    /// Decrements shared Store-wide `[[CTX_REG + OFF_STORE_PTR] + STORE_OFF_FUEL]` (`i64`) by
+    /// `cost` (`1..=i32::MAX`), branching to a cold `HELPER_STORE_FUEL_YIELD` stub when remaining
+    /// fuel is `< cost` while leaving the stored fuel counter intact on trap (or retrying
+    /// transparently if `fuel_yield_fn` refills fuel and returns `0`). Clobbers `SGP1`, `SGP3`
+    /// (and `SGP2` if `cost > 4095`), and NZCV only.
     pub(super) fn emit_fuel_check(&mut self, bb: u32, cost: u32) {
         let cost = cost.clamp(1, i32::MAX as u32);
         let retry_lbl = self.asm.new_label();
         let slow_lbl = self.asm.new_label();
         self.asm.bind(retry_lbl);
+        self.asm.ldr_uimm(true, SGP3, CTX_REG, OFF_STORE_PTR as u32);
         self.asm
-            .ldr_uimm(true, SGP1, CTX_REG, crate::x64::OFF_STORE_FUEL as u32);
+            .ldr_uimm(true, SGP1, SGP3, crate::x64::STORE_OFF_FUEL as u32);
         if cost <= 4095 {
             self.asm.cmp_imm(true, SGP1, cost as u16);
             self.asm.b_cond(Cond::Lt, slow_lbl);
@@ -61,7 +63,7 @@ impl<'a> LowerA64<'a> {
             self.asm.sub_r(true, SGP1, SGP1, SGP2);
         }
         self.asm
-            .str_uimm(true, SGP1, CTX_REG, crate::x64::OFF_STORE_FUEL as u32);
+            .str_uimm(true, SGP1, SGP3, crate::x64::STORE_OFF_FUEL as u32);
         self.fuel_yield_stubs.push(super::ColdFuelStub {
             slow_lbl,
             retry_lbl,

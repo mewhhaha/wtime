@@ -96,13 +96,12 @@ pub const OFF_STORE_INSTANCE_ID: i32 = 208;
 pub const OFF_STORE_INTERRUPT_WORD: i32 = 216;
 /// When set during snapshot topology reconstruction, skip the module's start function.
 pub const OFF_STORE_SKIP_START: i32 = 224;
-/// Remaining native fuel budget (`i64`) decremented at function entry and loop backedges
-/// when `consume_fuel` is enabled on `StoreCdylib`.
-pub const OFF_STORE_FUEL: usize = 232;
+/// Reserved 8-byte header slot at offset `232` (native fuel moved to `StoreState + STORE_OFF_FUEL`
+/// so all instances in a `Store` share one single fuel counter).
 /// 16-byte aligned header size (`240 + 8` padded to `256` so subsequent `v128` globals stay aligned).
 pub const CTX_HEADER_BYTES: usize = 256;
 
-// ---- Shared `StoreState` (`#[repr(C)]`, 208 bytes) byte offsets ----
+// ---- Shared `StoreState` (`#[repr(C)]`, 240 bytes) byte offsets ----
 // `+0..+112` is identical to `gc_rt::GC_OFF_*` (`GcState`).
 pub const STORE_OFF_TYPE_DESCS_PTR: i32 = 112;
 pub const STORE_OFF_TYPE_DESCS_LEN: i32 = 120;
@@ -120,11 +119,14 @@ pub const STORE_OFF_LAST_TRAP_CODE: i32 = 200;
 pub const STORE_OFF_ARG_SPILL_PTR: i32 = 208;
 /// Store-owned, 16-byte-aligned transfer buffer shared by tail calls, consumed on callee entry.
 pub const STORE_OFF_TAIL_ARG_BUF: i32 = 216;
-/// Optional resumable fuel-yield callback invoked when `[CTX + OFF_STORE_FUEL]` drops below the
-/// required check cost (`Option<extern "C" fn(*mut StoreState, *mut u8, u64, u64) -> u32>`).
+/// Optional resumable fuel-yield callback invoked when `[store_ptr + STORE_OFF_FUEL]` drops below
+/// the required check cost (`Option<extern "C" fn(*mut StoreState, *mut u8, u64, u64) -> u32>`).
 /// When NULL, native fuel exhaustion immediately traps with `TRAP_OUT_OF_FUEL`.
 pub const STORE_OFF_FUEL_YIELD_FN: i32 = 224;
-pub const STORE_STATE_BYTES: usize = 232;
+/// Shared Store-wide remaining native fuel budget (`i64`) decremented at function entry and loop
+/// backedges when `consume_fuel` is enabled on `StoreCdylib`.
+pub const STORE_OFF_FUEL: i32 = 232;
+pub const STORE_STATE_BYTES: usize = 240;
 
 // ---- Canonical trap codes `1..=22` ----
 pub const TRAP_UNREACHABLE: u8 = 1;
@@ -148,7 +150,7 @@ pub const TRAP_EXIT: u8 = 20;
 pub const TRAP_STOP_ITER: u8 = 21;
 pub const TRAP_UNSUPPORTED_ISA: u8 = 22;
 /// Store-level trap code returned in `R11d` / `W16` when native fuel metering exhausts
-/// `[CTX + OFF_STORE_FUEL]` (leaving remaining fuel intact).
+/// `[store_ptr + STORE_OFF_FUEL]` (leaving remaining fuel intact).
 pub const TRAP_OUT_OF_FUEL: u32 = 0x7fff_0004;
 /// Internal guest-only trap register sentinel (`R11d` / `W16`) signalling an in-flight Wasm
 /// exception. Caught exclusively by `try_table` handlers; mapped to `TRAP_UNREACHABLE` at wtime-aot cdylib ABI 8
@@ -258,7 +260,7 @@ pub struct CtxLayout {
     pub spectre_mitigations: bool,
     /// Capture DWARF `.eh_frame` unwind metadata and `.debug_line` prologue-end offsets.
     pub debug_info: bool,
-    /// Emit native backedge fuel metering checks against `[CTX + OFF_STORE_FUEL]` (`StoreCdylib`).
+    /// Emit native backedge fuel metering checks against `[store_ptr + STORE_OFF_FUEL]` (`StoreCdylib`).
     pub consume_fuel: bool,
     pub global_offs: Vec<i32>,
     pub table_lens: Vec<u32>,

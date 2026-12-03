@@ -671,6 +671,7 @@ impl<Params: WasmParams, Results: WasmResults> TypedFunc<Params, Results> {
                 None,
                 Vec::new(),
                 0,
+                false,
                 Some(Error::msg("TypedFunc::call_async called on wrong Store")),
             );
         }
@@ -688,7 +689,15 @@ impl<Params: WasmParams, Results: WasmResults> TypedFunc<Params, Results> {
                 Err(err) => Some(err),
             }
         };
-        crate::fiber::CallAsync::new(inner, fr, self.tramp, args, Results::MAX_WORDS, pre_err)
+        crate::fiber::CallAsync::new(
+            inner,
+            fr,
+            self.tramp,
+            args,
+            Results::MAX_WORDS,
+            Params::NEEDS_ROOT_SCOPE,
+            pre_err,
+        )
     }
 }
 
@@ -762,7 +771,6 @@ pub(crate) fn invoke_store_func_on_fiber(
     let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
     let status: u32 = unsafe {
         push_active_frame(&mut frame);
-        crate::fiber::set_current_fiber_root_frame(&mut frame);
         let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
             tramp(
                 fr.ctx_ptr,
@@ -779,7 +787,6 @@ pub(crate) fn invoke_store_func_on_fiber(
             inner.interrupt.restore_all_rw();
             frame.trap_code
         };
-        crate::fiber::set_current_fiber_root_frame(std::ptr::null_mut());
         pop_active_frame(&mut frame);
         rc
     };
@@ -1726,7 +1733,7 @@ impl Instance {
         let prev_fuel = if will_run_start {
             inner.enter_guest_fuel()
         } else {
-            None
+            false
         };
         let init_fn = module.init_instance_fn();
         let prev_entry = inner.active_entry_instance;
@@ -2103,7 +2110,10 @@ impl<T: 'static> Linker<T> {
             let mut ac = 0usize;
             let params = Params::read_flat(inner, args_slice, &mut ac)?;
             let caller = Caller { inner, data };
-            let fut = Box::into_pin(func(caller, params));
+            let fut = {
+                let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
+                Box::into_pin(func(caller, params))
+            };
             let ret_val = crate::fiber::block_on_fiber(fut)?.into_results()?;
             let inner = unsafe { &mut *store_ptr };
             let rets_slice = if n_result_words == 0 {
@@ -2416,6 +2426,7 @@ fn make_dynamic_host_callback<T: 'static>(
 ) -> ErasedHostCallback {
     let (wparams, wresults) = ty.wasm_params_results();
     Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
+        let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
         // Dynamic callbacks always receive `Caller<'_, T>` and can allocate temporary GC/extern
         // roots regardless of whether their Wasm signature contains reference types.
         let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
@@ -2476,6 +2487,7 @@ fn make_unchecked_host_callback<T: 'static>(
     let n_slots = wparams.len().max(wresults.len());
     Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
         const STACK_SLOTS: usize = 16;
+        let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
         // Unchecked callbacks also receive `Caller<'_, T>` and may allocate temporary roots.
         let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
         let inner = unsafe { &mut *store_ptr };
@@ -3013,6 +3025,7 @@ impl WasmTy for Option<Func> {
 
 pub trait WasmParams: Sized {
     const MAX_WORDS: usize;
+    const NEEDS_ROOT_SCOPE: bool = false;
     fn val_types() -> Vec<ValType>;
     fn check_types(tys: &[wtime_types::ValType]) -> Result<()>;
     fn write_flat(self, inner: &StoreInner, dst: &mut [u64], cursor: &mut usize) -> Result<()>;
@@ -3070,6 +3083,7 @@ impl WasmResults for () {
 
 impl<T: WasmTy> WasmParams for T {
     const MAX_WORDS: usize = T::MAX_WORDS;
+    const NEEDS_ROOT_SCOPE: bool = T::NEEDS_ROOT_SCOPE;
     fn val_types() -> Vec<ValType> {
         vec![T::val_type()]
     }
@@ -3115,6 +3129,7 @@ macro_rules! impl_wasm_tuples {
     ($($t:ident : $idx:tt),+) => {
         impl<$($t: WasmTy),+> WasmParams for ($($t,)+) {
             const MAX_WORDS: usize = 0 $(+ $t::MAX_WORDS)+;
+            const NEEDS_ROOT_SCOPE: bool = false $(|| $t::NEEDS_ROOT_SCOPE)+;
             fn val_types() -> Vec<ValType> {
                 vec![$($t::val_type()),+]
             }
@@ -3220,6 +3235,7 @@ macro_rules! impl_into_func {
                 let n_params = ft.params().len();
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, _user_data, args_ptr, rets_ptr| {
+                    let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
                     // Pure non-`Caller` callbacks cannot access `Store` or allocate roots inside
                     // `self`, so root-scope management is only needed when params/results carry refs.
                     let need_scope: bool = false $(|| $p::NEEDS_ROOT_SCOPE)* || R::Results::NEEDS_ROOT_SCOPE;
@@ -3265,6 +3281,7 @@ macro_rules! impl_into_func {
                 let n_params = ft.params().len();
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
+                    let _sync_guard = crate::fiber::SyncHostCallbackGuard::enter();
                     // Callbacks receiving `Caller<'_, T>` can allocate temporary roots via `Store`
                     // even when their Wasm signature is numeric-only.
                     let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };

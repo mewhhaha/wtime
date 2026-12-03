@@ -188,6 +188,13 @@ pub(crate) fn ensure_thread_altstack() {
     }
 }
 
+/// Returns `true` if the current OS thread currently has a live `ActiveWasmFrame` in TLS.
+#[doc(hidden)]
+#[inline]
+pub fn has_active_wasm_frame() -> bool {
+    !ACTIVE_FRAME.with(Cell::get).is_null()
+}
+
 /// Pushes an `ActiveWasmFrame` on the current thread before calling into Wasm machine code.
 #[inline]
 pub(crate) unsafe fn push_active_frame(frame: *mut ActiveWasmFrame) {
@@ -197,11 +204,13 @@ pub(crate) unsafe fn push_active_frame(frame: *mut ActiveWasmFrame) {
         unsafe { (*frame).prev = prev };
         slot.set(frame);
     });
+    crate::fiber::on_push_active_frame(frame);
 }
 
 /// Pops the current `ActiveWasmFrame` on normal return OR after `siglongjmp` trap recovery.
 #[inline]
 pub(crate) unsafe fn pop_active_frame(frame: *mut ActiveWasmFrame) {
+    crate::fiber::on_pop_active_frame(frame);
     ACTIVE_FRAME.with(|slot| {
         // SAFETY: `frame` was pushed by `push_active_frame`.
         let prev = unsafe { (*frame).prev };

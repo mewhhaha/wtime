@@ -425,6 +425,7 @@ impl StoreInner {
             arg_spill_ptr: std::ptr::null(),
             tail_arg_buf: std::ptr::null_mut(),
             fuel_yield_fn: None,
+            fuel: 0,
             _pad: 0,
         };
 
@@ -433,7 +434,10 @@ impl StoreInner {
             .epoch_interruption
             .then(|| engine.register_epoch_store(id, interrupt.clone()));
 
-        let mpk_lease = engine.inner.mpk_pool.as_ref().map(|pool| pool.lease());
+        let mpk_lease = match engine.inner.mpk_pool.as_ref() {
+            Some(pool) => pool.try_lease()?,
+            None => None,
+        };
         let fast_entry_flags = u8::from(cfg.epoch_interruption)
             | (u8::from(cfg.consume_fuel) << 1)
             | (u8::from(mpk_lease.is_some()) << 2);
@@ -531,8 +535,8 @@ impl StoreInner {
     }
 
     /// Loads this Store's remaining fuel budget (capped to `i64::MAX`, or to the active async
-    /// yield quantum when executing on a fiber with `fuel_async_yield_interval`) into every
-    /// instantiated module's `[CTX + OFF_STORE_FUEL]` slot.
+    /// yield quantum when executing on a fiber with `fuel_async_yield_interval`) into the single
+    /// shared Store-wide `StoreState::fuel` (`[store_ptr + STORE_OFF_FUEL]`) slot.
     pub(crate) fn sync_fuel_to_guest(&mut self) -> i64 {
         let avail = self.fuel.unwrap_or(0);
         let slice = if self.state.fuel_yield_fn.is_some()
@@ -543,35 +547,24 @@ impl StoreInner {
             avail
         };
         let budget = slice.min(i64::MAX as u64) as i64;
-        let off = wtime_aot::x64::OFF_STORE_FUEL;
-        for inst in &mut self.instances {
-            // SAFETY: `ctx_buf.len() >= CTX_HEADER_BYTES > OFF_STORE_FUEL + 8`.
-            unsafe {
-                *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = budget;
-            }
-        }
+        self.state.fuel = budget;
         budget
     }
 
-    /// Reconciles fuel consumed across all instances' `[CTX + OFF_STORE_FUEL]` slots back into
+    /// Reconciles fuel consumed from the shared Store-wide `StoreState::fuel` slot back into
     /// `self.fuel`.
     pub(crate) fn sync_fuel_from_guest(&mut self, loaded_budget: i64) {
-        let off = wtime_aot::x64::OFF_STORE_FUEL;
-        let mut consumed: u64 = 0;
-        for inst in &self.instances {
-            // SAFETY: `ctx_buf.len() >= CTX_HEADER_BYTES > OFF_STORE_FUEL + 8`.
-            let rem = unsafe { *(inst.ctx_buf.as_ptr().add(off).cast::<i64>()) };
-            if rem < loaded_budget {
-                consumed = consumed.saturating_add(loaded_budget.saturating_sub(rem) as u64);
+        let rem = self.state.fuel;
+        if rem < loaded_budget {
+            let consumed = loaded_budget.saturating_sub(rem) as u64;
+            if let Some(ref mut total) = self.fuel {
+                *total = total.saturating_sub(consumed);
             }
-        }
-        if let Some(ref mut total) = self.fuel {
-            *total = total.saturating_sub(consumed);
         }
     }
 
     #[inline(always)]
-    pub(crate) fn prepare_guest_entry(&mut self, sp_approx: usize) -> Result<Option<i64>> {
+    pub(crate) fn prepare_guest_entry(&mut self, sp_approx: usize) -> Result<bool> {
         let tok = crate::signal::current_thread_altstack_token();
         let inst_len = self.instances.len();
         if self.fast_entry_flags == 0
@@ -582,14 +575,14 @@ impl StoreInner {
             && sp_approx <= self.stamped_stack_hi
             && self.engine.inner.types_version.load(Ordering::Acquire) == self.synced_types_version
         {
-            return Ok(None);
+            return Ok(false);
         }
         self.prepare_guest_entry_slow(tok)
     }
 
     #[cold]
     #[inline(never)]
-    fn prepare_guest_entry_slow(&mut self, tok: u64) -> Result<Option<i64>> {
+    fn prepare_guest_entry_slow(&mut self, tok: u64) -> Result<bool> {
         self.check_entry_epoch()?;
         self.sync_type_descs();
         self.sync_pinned_code_ranges();
@@ -606,22 +599,30 @@ impl StoreInner {
     }
 
     #[inline]
-    pub(crate) fn enter_guest_fuel(&mut self) -> Option<i64> {
+    pub(crate) fn enter_guest_fuel(&mut self) -> bool {
         if !self.engine.config().consume_fuel {
-            return None;
+            return false;
         }
-        let prev = self.fuel_active_loaded;
+        let had_outer = if let Some(outer_loaded) = self.fuel_active_loaded.take() {
+            self.sync_fuel_from_guest(outer_loaded);
+            true
+        } else {
+            false
+        };
         let loaded = self.sync_fuel_to_guest();
         self.fuel_active_loaded = Some(loaded);
-        prev
+        had_outer
     }
 
     #[inline]
-    pub(crate) fn exit_guest_fuel(&mut self, prev: Option<i64>) {
+    pub(crate) fn exit_guest_fuel(&mut self, had_outer: bool) {
         if let Some(loaded) = self.fuel_active_loaded.take() {
             self.sync_fuel_from_guest(loaded);
         }
-        self.fuel_active_loaded = prev;
+        if had_outer {
+            let reloaded = self.sync_fuel_to_guest();
+            self.fuel_active_loaded = Some(reloaded);
+        }
     }
 
     #[inline]

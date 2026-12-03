@@ -839,7 +839,7 @@ impl Config {
         self
     }
 
-    /// Enables native backedge and entry fuel metering (`[CTX + OFF_STORE_FUEL]`) on compiled
+    /// Enables native backedge and entry fuel metering (`[store_ptr + STORE_OFF_FUEL]`) on compiled
     /// `StoreCdylib` modules. Exhausting fuel traps with [`crate::Trap::OutOfFuel`] while leaving
     /// remaining fuel intact; combine with [`crate::Store::fuel_async_yield_interval`] for
     /// cooperative async slicing on guest fibers.
@@ -1090,8 +1090,8 @@ impl Engine {
         };
         let mpk_pool = match mpk_mode {
             Enabled::No => None,
-            Enabled::Yes => Some(crate::mpk::MpkPool::new(max_mpk_keys)?),
-            Enabled::Auto => crate::mpk::MpkPool::new(max_mpk_keys).ok(),
+            Enabled::Yes => Some(crate::mpk::MpkPool::new(max_mpk_keys, true)?),
+            Enabled::Auto => crate::mpk::MpkPool::new(max_mpk_keys, false).ok(),
         };
         let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_arch = "x86_64")]
@@ -1381,6 +1381,9 @@ impl Engine {
             b"validated-feature-policy-v1".hash(&mut h);
         }
         c.consume_fuel.hash(&mut h);
+        if c.consume_fuel {
+            b"store-fuel-v2".hash(&mut h);
+        }
         if c.debug_info {
             b"debug-info-v1".hash(&mut h);
         }

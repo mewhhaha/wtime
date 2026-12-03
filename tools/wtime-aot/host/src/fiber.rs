@@ -3,8 +3,10 @@
 //! Each guest fiber owns an `mmap`-allocated stack guarded at the bottom by a `PROT_NONE`
 //! page. Context switches save/restore full SysV x86-64 or AAPCS64 callee-saved register state
 //! via `std::arch::global_asm!`, unlink/re-link `ActiveWasmFrame` across suspensions (supporting
-//! multi-threaded `Send` future migration and deterministic `SA_ONSTACK` stack-overflow recovery),
-//! and preserve live WasmGC roots across GC-during-suspend via `GcStackChainNode`.
+//! nested host/Wasm reentrancy and deterministic `SA_ONSTACK` stack-overflow recovery), preserve
+//! host `PKRU` around every poll/drop switch, and preserve live WasmGC roots across GC-during-suspend
+//! via `GcStackChainNode` and pre-poll argument rooting. `CallAsync` is thread-bound (`!Send`)
+//! and synchronous host callbacks also forbid fiber suspension while active.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -263,20 +265,20 @@ impl FiberStack {
         (self.base as usize) + self.total_bytes
     }
 
-    /// Computes a safe `OFF_STACK_FLOOR` value for this fiber stack, matching OS stack policy:
-    /// large fibers keep 128 KiB headroom above the `PROT_NONE` guard page, while small fibers
-    /// (`<= 256 KiB`) allow `max_wasm_stack` to exercise the hardware `PROT_NONE` guard page.
+    /// Computes a safe `OFF_STACK_FLOOR` value for this fiber stack, clamping strictly above
+    /// `usable_lo + headroom` for every fiber size so no Wasm prologue frame allocation or
+    /// host/runtime helper call can jump past the bottom `PROT_NONE` guard page.
     pub(crate) fn compute_stack_floor(&self, max_wasm_stack: usize) -> u64 {
         let lo = self.usable_lo();
         let hi = self.usable_hi();
         let max_span = max_wasm_stack.clamp(64 * 1024, 32 << 20);
         let cfg_floor = hi.saturating_sub(max_span);
-        if self.usable_bytes > 256 * 1024 {
-            let min_floor = lo.saturating_add(128 * 1024);
-            min_floor.max(cfg_floor) as u64
-        } else {
-            cfg_floor as u64
-        }
+        // Retain helper/host-call headroom above the single bottom `PROT_NONE` guard page on
+        // EVERY fiber size (128 KiB on large fibers, scaling cleanly to `usable_bytes / 2` >= 32 KiB
+        // on small fibers) so `stack_floor` is always strictly in `(lo, hi]`.
+        let headroom = (128 * 1024).min(self.usable_bytes / 2);
+        let min_floor = lo.saturating_add(headroom).min(hi);
+        min_floor.max(cfg_floor).min(hi) as u64
     }
 
     /// Scrubs dirty usable stack pages before returning this stack to the warm pool.
@@ -412,11 +414,11 @@ pub(crate) struct FiberControl {
     pub(crate) stack_hi: usize,
     pub(crate) stack_floor: u64,
     pub(crate) root_frame: *mut ActiveWasmFrame,
+    /// Nesting depth of active synchronous host callbacks on this fiber (`> 0` forbids suspension).
+    pub(crate) sync_host_callback_depth: usize,
+    /// Host thread's `PKRU` captured at the start of the current `CallAsync::poll` or `Drop`.
+    pub(crate) host_pkru: u32,
 }
-
-// SAFETY: A `FiberControl` is owned exclusively by one `CallAsync` future (which borrows
-// `&mut Store<T>`), never shared across threads concurrently.
-unsafe impl Send for FiberControl {}
 
 thread_local! {
     static ACTIVE_FIBER: Cell<*mut FiberControl> = const { Cell::new(std::ptr::null_mut()) };
@@ -436,21 +438,74 @@ pub(crate) fn current_fiber_bounds() -> Option<(usize, usize, u64)> {
     Some((ctrl.stack_lo, ctrl.stack_hi, ctrl.stack_floor))
 }
 
+/// Records the first `ActiveWasmFrame` pushed while executing on an active guest fiber so
+/// `suspend_current_fiber` detaches the entire fiber frame chain (including when `call_async`
+/// entered a host function that subsequently re-entered native Wasm).
 #[inline]
-pub(crate) fn set_current_fiber_root_frame(frame: *mut ActiveWasmFrame) {
+pub(crate) fn on_push_active_frame(frame: *mut ActiveWasmFrame) {
     if let Some(ptr) = current_fiber_control() {
-        unsafe { (*ptr).root_frame = frame };
+        let ctrl = unsafe { &mut *ptr };
+        if ctrl.root_frame.is_null() {
+            ctrl.root_frame = frame;
+        }
+    }
+}
+
+/// Clears `FiberControl::root_frame` when the outermost `ActiveWasmFrame` established on the
+/// current guest fiber pops (leaving nested inner frame pops undisturbed).
+#[inline]
+pub(crate) fn on_pop_active_frame(frame: *mut ActiveWasmFrame) {
+    if let Some(ptr) = current_fiber_control() {
+        let ctrl = unsafe { &mut *ptr };
+        if ctrl.root_frame == frame {
+            ctrl.root_frame = std::ptr::null_mut();
+        }
+    }
+}
+
+/// RAII guard tracking execution inside a synchronous Rust host callback on the active fiber.
+/// While `sync_host_callback_depth > 0`, fiber suspension is strictly forbidden so synchronous
+/// host stack frames (which may hold `!Send` guards or assume non-suspending Rust semantics)
+/// can never be suspended or unwound mid-call.
+pub(crate) struct SyncHostCallbackGuard(Option<*mut FiberControl>);
+
+impl SyncHostCallbackGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        let ctrl = current_fiber_control();
+        if let Some(ptr) = ctrl {
+            unsafe {
+                (*ptr).sync_host_callback_depth = (*ptr).sync_host_callback_depth.saturating_add(1);
+            }
+        }
+        Self(ctrl)
+    }
+}
+
+impl Drop for SyncHostCallbackGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(ptr) = self.0 {
+            unsafe {
+                (*ptr).sync_host_callback_depth = (*ptr).sync_host_callback_depth.saturating_sub(1);
+            }
+        }
     }
 }
 
 /// Suspends the currently running guest fiber back to its host `CallAsync::poll` caller.
 ///
 /// Unlinks this fiber's `ActiveWasmFrame` chain from the OS thread before switching to the host
-/// stack, and re-links it (installing `sigaltstack` if migrated to a new OS thread) on resume.
+/// stack, and re-links it (installing `sigaltstack` if needed) on resume.
 pub(crate) fn suspend_current_fiber() -> Result<()> {
     let ctrl_ptr = current_fiber_control()
         .ok_or_else(|| Error::msg("cannot suspend outside of a guest fiber"))?;
     let ctrl = unsafe { &mut *ctrl_ptr };
+    if ctrl.sync_host_callback_depth > 0 {
+        return Err(Error::msg(
+            "cannot suspend guest fiber while inside a synchronous host callback",
+        ));
+    }
     if ctrl.aborting {
         return Err(Error::msg("async Wasm call cancelled before completion"));
     }
@@ -491,6 +546,11 @@ pub(crate) fn block_on_fiber<F: Future>(fut: F) -> Result<F::Output> {
             )
         })?;
         let ctrl = unsafe { &mut *ctrl_ptr };
+        if ctrl.sync_host_callback_depth > 0 {
+            return Err(Error::msg(
+                "async host import cannot be invoked beneath a synchronous host callback",
+            ));
+        }
         if ctrl.aborting {
             return Err(Error::msg("async Wasm call cancelled before completion"));
         }
@@ -509,14 +569,14 @@ pub(crate) fn block_on_fiber<F: Future>(fut: F) -> Result<F::Output> {
 }
 
 /// Native `StoreState::fuel_yield_fn` callback invoked by `HELPER_STORE_FUEL_YIELD` when
-/// `[CTX + OFF_STORE_FUEL]` drops below the required check cost while `fuel_async_yield_interval`
-/// is active on a guest fiber.
+/// `[store_ptr + STORE_OFF_FUEL]` drops below the required check cost while
+/// `fuel_async_yield_interval` is active on a guest fiber.
 ///
 /// Reconciles consumed fuel back into `StoreInner::fuel`; if total fuel is genuinely `< cost`,
 /// immediately returns `TRAP_OUT_OF_FUEL`. Otherwise links a stack-pinned `GcStackChainNode`
 /// so GC-during-suspend relocates all live WasmGC roots on the suspended fiber stack, wakes the
 /// current task's `Waker`, suspends back to the host executor, and refills the next quantum on
-/// resume.
+/// resume. Never suspends while inside a synchronous host callback (`sync_host_callback_depth > 0`).
 pub(crate) extern "C" fn store_fuel_yield_cb(
     store_ptr: *mut StoreState,
     _ctx_ptr: *mut u8,
@@ -529,42 +589,29 @@ pub(crate) extern "C" fn store_fuel_yield_cb(
     }
     let avail = store.fuel.unwrap_or(0);
     if avail < cost {
-        // Leave remaining fuel intact in `[CTX + OFF_STORE_FUEL]` and trap OutOfFuel.
+        // Leave remaining fuel intact in `StoreState::fuel` and trap OutOfFuel.
         let rem = avail.min(i64::MAX as u64) as i64;
-        let off = wtime_aot::x64::OFF_STORE_FUEL;
-        for inst in &mut store.instances {
-            unsafe {
-                *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = rem;
-            }
-        }
+        store.state.fuel = rem;
         store.fuel_active_loaded = Some(rem);
         return wtime_aot::x64::TRAP_OUT_OF_FUEL;
     }
 
-    // Check if we are running on a managed guest fiber with a poll Context.
-    let Some(ctrl_ptr) = current_fiber_control() else {
-        // Fallback if invoked outside a fiber: refill remaining fuel without suspending.
-        let avail_rem = store.fuel.unwrap_or(0);
-        let interval = store.fuel_async_yield_interval.unwrap_or(u64::MAX);
-        let reloaded = avail_rem.min(interval.max(cost)).min(i64::MAX as u64) as i64;
-        let off = wtime_aot::x64::OFF_STORE_FUEL;
-        for inst in &mut store.instances {
-            unsafe {
-                *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = reloaded;
-            }
+    // Check if we are running on a managed guest fiber outside synchronous host callbacks.
+    let ctrl_ptr = match current_fiber_control() {
+        Some(ptr) if unsafe { (*ptr).sync_host_callback_depth == 0 } => ptr,
+        _ => {
+            // Outside a fiber OR inside a synchronous host callback: never suspend; refill
+            // remaining Store fuel directly so execution completes or hits genuine `OutOfFuel`.
+            let reloaded = avail.min(i64::MAX as u64) as i64;
+            store.state.fuel = reloaded;
+            store.fuel_active_loaded = Some(reloaded);
+            return 0;
         }
-        store.fuel_active_loaded = Some(reloaded);
-        return 0;
     };
 
     let ctrl = unsafe { &mut *ctrl_ptr };
     if ctrl.aborting {
         return crate::abi::TRAP_INTERRUPT_CODE;
-    }
-    if !ctrl.poll_cx.is_null() {
-        // Schedule immediate re-poll on the host async executor after yielding this fuel slice.
-        let cx = unsafe { &mut *ctrl.poll_cx };
-        cx.waker().wake_by_ref();
     }
 
     // Pin a `GcStackChainNode` on the fiber stack so GC triggered while suspended walks and
@@ -579,7 +626,13 @@ pub(crate) extern "C" fn store_fuel_yield_cb(
     store.state.gc_stack_chain = std::ptr::addr_of!(node) as u64;
     store.state.gc_walk_stop_rsp = 0;
 
+    // Restore host PKRU before invoking arbitrary `Waker` code or suspending back to the host.
     let _mpk_escape = crate::mpk::PkeyHostEscapeGuard::enter(store.mpk_pkey());
+    if !ctrl.poll_cx.is_null() {
+        // Schedule immediate re-poll on the host async executor after yielding this fuel slice.
+        let cx = unsafe { &mut *ctrl.poll_cx };
+        cx.waker().wake_by_ref();
+    }
     let suspend_res = suspend_current_fiber();
     drop(_mpk_escape);
 
@@ -595,24 +648,14 @@ pub(crate) extern "C" fn store_fuel_yield_cb(
     let avail_after = store.fuel.unwrap_or(0);
     if avail_after < cost {
         let rem = avail_after.min(i64::MAX as u64) as i64;
-        let off = wtime_aot::x64::OFF_STORE_FUEL;
-        for inst in &mut store.instances {
-            unsafe {
-                *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = rem;
-            }
-        }
+        store.state.fuel = rem;
         store.fuel_active_loaded = Some(rem);
         return wtime_aot::x64::TRAP_OUT_OF_FUEL;
     }
 
     let interval = store.fuel_async_yield_interval.unwrap_or(u64::MAX);
     let next_slice = avail_after.min(interval.max(cost)).min(i64::MAX as u64) as i64;
-    let off = wtime_aot::x64::OFF_STORE_FUEL;
-    for inst in &mut store.instances {
-        unsafe {
-            *(inst.ctx_buf.as_mut_ptr().add(off).cast::<i64>()) = next_slice;
-        }
-    }
+    store.state.fuel = next_slice;
     store.fuel_active_loaded = Some(next_slice);
     0
 }
@@ -630,9 +673,6 @@ pub(crate) struct FiberRunState {
     rets: Vec<u64>,
     outcome: Option<std::result::Result<Result<()>, Box<dyn Any + Send>>>,
 }
-
-// SAFETY: Owned exclusively by `CallAsync<'a, Results>`, which holds `&'a mut StoreInner`.
-unsafe impl Send for FiberRunState {}
 
 extern "C" fn fiber_call_entry(state_ptr: *mut FiberRunState) -> ! {
     let state = unsafe { &mut *state_ptr };
@@ -734,22 +774,80 @@ fn noop_waker() -> Waker {
 /// `PoolingAllocationConfig::total_stacks` is enabled), cooperatively yielding `Poll::Pending`
 /// whenever an async host callback (`Linker::func_wrap_async`) suspends or the Store's
 /// `fuel_async_yield_interval` quantum expires.
+///
+/// Intentionally `!Send` (thread-bound to the polling OS thread) so host stack frames inside a
+/// suspended fiber can never migrate non-`Send` locals across OS threads; synchronous host
+/// callbacks also forbid suspension while active.
 pub struct CallAsync<'a, Results> {
     store: &'a mut StoreInner,
     init_err: Option<Error>,
     stack: Option<PooledFiberStack>,
     run_state: Option<Box<FiberRunState>>,
+    /// Traced reference arguments `(arg_word_idx, host_root_slot, generation)` kept rooted in
+    /// `StoreInner::gc.host_roots` until the first poll consumes `run_state.args`, so calling
+    /// `CallAsync::gc()` before the first poll relocates young references safely.
+    rooted_args: Vec<(usize, u32, u32)>,
     started: bool,
     completed: bool,
     _marker: PhantomData<Results>,
+    _not_send: PhantomData<*const ()>,
 }
 
-// SAFETY: `CallAsync` owns `&mut StoreInner`, `PooledFiberStack`, and `Box<FiberRunState>`,
-// all of which are `Send` (and `Unpin`). `TypedFunc::call_async` requires `Store<T>` with
-// `T: Send`, and `IntoAsyncFunc` requires inner futures to be `Send`.
-unsafe impl<Results: Send> Send for CallAsync<'_, Results> {}
-
 impl<Results> Unpin for CallAsync<'_, Results> {}
+
+fn root_traced_call_args(
+    store: &mut StoreInner,
+    canon_type_id: u32,
+    args: &[u64],
+) -> Vec<(usize, u32, u32)> {
+    let ft = crate::types::FuncType::from_canon(Arc::clone(&store.engine.inner), canon_type_id);
+    let (wparams, _) = ft.wasm_params_results();
+    let mut rooted = Vec::new();
+    let mut wi = 0usize;
+    for &vt in &wparams {
+        match vt {
+            wtime_types::ValType::V128 => {
+                wi += 2;
+            }
+            wtime_types::ValType::Ref(rt) => {
+                let (is_traced, is_extern) = match rt.heap {
+                    wtime_types::HeapType::Extern | wtime_types::HeapType::NoExtern => (true, true),
+                    wtime_types::HeapType::Func
+                    | wtime_types::HeapType::NoFunc
+                    | wtime_types::HeapType::Exn
+                    | wtime_types::HeapType::NoExn => (false, false),
+                    wtime_types::HeapType::Defined(idx)
+                    | wtime_types::HeapType::ExactDefined(idx) => {
+                        let reg = store
+                            .engine
+                            .inner
+                            .types
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let is_func = matches!(
+                            reg.infos[idx.0 as usize].composite,
+                            crate::types::CanonComposite::Func { .. }
+                        );
+                        (!is_func, false)
+                    }
+                    _ => (true, false),
+                };
+                if is_traced
+                    && let Some(&word) = args.get(wi)
+                    && word != 0
+                {
+                    let (slot, gen_id) = store.gc.alloc_host_root(word, is_extern, false, true);
+                    rooted.push((wi, slot, gen_id));
+                }
+                wi += 1;
+            }
+            _ => {
+                wi += 1;
+            }
+        }
+    }
+    rooted
+}
 
 impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
     pub(crate) fn new(
@@ -758,6 +856,7 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
         cached_tramp: Option<WtStoreExportTrampFn>,
         args: Vec<u64>,
         rets_words: usize,
+        params_need_rooting: bool,
         pre_err: Option<Error>,
     ) -> Self {
         if let Some(err) = pre_err {
@@ -766,9 +865,11 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                 init_err: Some(err),
                 stack: None,
                 run_state: None,
+                rooted_args: Vec::new(),
                 started: false,
                 completed: false,
                 _marker: PhantomData,
+                _not_send: PhantomData,
             };
         }
 
@@ -780,11 +881,19 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                     init_err: Some(err),
                     stack: None,
                     run_state: None,
+                    rooted_args: Vec::new(),
                     started: false,
                     completed: false,
                     _marker: PhantomData,
+                    _not_send: PhantomData,
                 };
             }
+        };
+
+        let rooted_args = if params_need_rooting && !args.is_empty() {
+            root_traced_call_args(store, fr.canon_type_id, &args)
+        } else {
+            Vec::new()
         };
 
         let stack_lo = stack.stack().usable_lo();
@@ -804,6 +913,8 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                 stack_hi,
                 stack_floor,
                 root_frame: std::ptr::null_mut(),
+                sync_host_callback_depth: 0,
+                host_pkru: 0,
             },
             store_ptr,
             fr,
@@ -828,16 +939,26 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
             init_err: None,
             stack: Some(stack),
             run_state: Some(run_state),
+            rooted_args,
             started: false,
             completed: false,
             _marker: PhantomData,
+            _not_send: PhantomData,
         }
     }
 
-    /// Triggers a full Store GC while this async call is suspended between polls (useful for
-    /// verifying or forcing GC reclamation of live WasmGC roots across fiber suspension points).
+    /// Triggers a full Store GC while this async call is pending or suspended between polls
+    /// (relocating both pre-poll reference arguments and live WasmGC roots on the suspended fiber).
     pub fn gc(&mut self) -> Result<()> {
         unsafe { crate::gc::collect_store_gc(self.store, 0, 0, true).map_err(Error::from) }
+    }
+}
+
+impl<Results> CallAsync<'_, Results> {
+    fn release_rooted_args(&mut self) {
+        for (_, slot, gen_id) in self.rooted_args.drain(..) {
+            self.store.gc.free_host_root(slot, gen_id);
+        }
     }
 }
 
@@ -851,6 +972,7 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
         }
         if let Some(err) = this.init_err.take() {
             this.completed = true;
+            this.release_rooted_args();
             return Poll::Ready(Err(err));
         }
 
@@ -861,6 +983,7 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
         {
             let _ = cx;
             this.completed = true;
+            this.release_rooted_args();
             this.stack.take();
             this.run_state.take();
             return Poll::Ready(Err(Error::msg(
@@ -873,21 +996,60 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
             any(target_arch = "x86_64", target_arch = "aarch64")
         ))]
         {
+            if !this.started && !this.rooted_args.is_empty() {
+                let mut refreshed = Vec::with_capacity(this.rooted_args.len());
+                for &(wi, slot, gen_id) in &this.rooted_args {
+                    match this.store.gc.read_host_root(slot, gen_id) {
+                        Ok(word) => refreshed.push((wi, word)),
+                        Err(err) => {
+                            this.completed = true;
+                            this.release_rooted_args();
+                            this.stack.take();
+                            this.run_state.take();
+                            return Poll::Ready(Err(err));
+                        }
+                    }
+                }
+                if let Some(ref mut run_state) = this.run_state {
+                    for (wi, word) in refreshed {
+                        run_state.args[wi] = word;
+                    }
+                }
+            }
+
             let Some(ref mut run_state) = this.run_state else {
                 this.completed = true;
+                this.release_rooted_args();
                 return Poll::Ready(Err(Error::msg("CallAsync missing fiber state")));
             };
             this.started = true;
             run_state.ctrl.poll_cx = (cx as *mut Context<'_>).cast::<Context<'static>>();
             let ctrl_ptr = std::ptr::addr_of_mut!(run_state.ctrl);
             let prev_fiber = ACTIVE_FIBER.with(|slot| slot.replace(ctrl_ptr));
+            let saved_host_pkru = if crate::mpk::any_pool_created() {
+                let cur = unsafe { crate::mpk::read_pkru() };
+                run_state.ctrl.host_pkru = cur;
+                Some(cur)
+            } else {
+                None
+            };
             unsafe {
                 wtime_fiber_switch(&mut run_state.ctrl.host_sp, run_state.ctrl.fiber_sp);
+            }
+            if let Some(host_pkru) = saved_host_pkru {
+                unsafe { crate::mpk::write_pkru(host_pkru) };
             }
             ACTIVE_FIBER.with(|slot| slot.set(prev_fiber));
             run_state.ctrl.poll_cx = std::ptr::null_mut();
 
-            if !run_state.ctrl.finished {
+            let is_finished = run_state.ctrl.finished;
+            // Arguments are consumed synchronously on entry into the fiber before any suspension
+            // point, so pre-poll argument roots can be released immediately after the first switch.
+            if !this.rooted_args.is_empty() {
+                this.release_rooted_args();
+            }
+
+            if !is_finished {
                 return Poll::Pending;
             }
 
@@ -933,6 +1095,13 @@ impl<Results> Drop for CallAsync<'_, Results> {
             let mut cx = Context::from_waker(&waker);
             let ctrl_ptr = std::ptr::addr_of_mut!(run_state.ctrl);
             let prev_fiber = ACTIVE_FIBER.with(|slot| slot.replace(ctrl_ptr));
+            let saved_host_pkru = if crate::mpk::any_pool_created() {
+                let cur = unsafe { crate::mpk::read_pkru() };
+                run_state.ctrl.host_pkru = cur;
+                Some(cur)
+            } else {
+                None
+            };
             let mut spins = 0usize;
             while !run_state.ctrl.finished && spins < 1024 {
                 run_state.ctrl.poll_cx = (&mut cx as *mut Context<'_>).cast::<Context<'static>>();
@@ -942,10 +1111,46 @@ impl<Results> Drop for CallAsync<'_, Results> {
                 run_state.ctrl.poll_cx = std::ptr::null_mut();
                 spins += 1;
             }
+            if let Some(host_pkru) = saved_host_pkru {
+                unsafe { crate::mpk::write_pkru(host_pkru) };
+            }
             ACTIVE_FIBER.with(|slot| slot.set(prev_fiber));
         }
+        self.release_rooted_args();
         // Dropping `self.stack` scrubs and returns the fiber stack to `EnginePool`.
         self.stack.take();
         self.run_state.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_stack_floor_always_retains_guard_headroom_for_small_and_large_fibers() {
+        for &(req_stack, max_wasm) in &[
+            (64 * 1024, 256 * 1024),
+            (128 * 1024, 256 * 1024),
+            (128 * 1024, 32 << 20),
+            (256 * 1024, 512 * 1024),
+            (512 * 1024, 32 << 20),
+            (1024 * 1024, 256 * 1024),
+        ] {
+            let stack = FiberStack::allocate(req_stack).expect("allocate fiber stack");
+            let lo = stack.usable_lo();
+            let hi = stack.usable_hi();
+            let expected_headroom = (128 * 1024).min(stack.usable_bytes / 2);
+            let floor = stack.compute_stack_floor(max_wasm) as usize;
+            assert!(
+                floor >= lo + expected_headroom,
+                "floor {floor:#x} must stay >= lo+headroom ({:#x}) for req={req_stack} max={max_wasm}",
+                lo + expected_headroom
+            );
+            assert!(
+                floor <= hi,
+                "floor {floor:#x} must stay <= hi ({hi:#x}) for req={req_stack} max={max_wasm}"
+            );
+        }
     }
 }

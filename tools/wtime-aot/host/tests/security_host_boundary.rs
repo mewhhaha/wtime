@@ -104,15 +104,23 @@ fn pooling(pool: PoolingAllocationConfig) -> wtime_aot_host::Result<Engine> {
 fn pooling_keeps_independent_caps_and_fails_closed_on_mpk() {
     let mut pool = PoolingAllocationConfig::new();
     pool.max_memory_size(3 << 16).max_gc_heap_size(1 << 16);
-    pool.memory_protection_keys(Enabled::Yes);
+    pool.memory_protection_keys(Enabled::Yes)
+        .max_memory_protection_keys(2);
     if wtime_aot_host::mpk::is_supported() {
         let mpk_engine = pooling(pool.clone()).unwrap();
         assert!(mpk_engine.is_mpk_active());
-        let s1 = Store::new(&mpk_engine, ());
-        let s2 = Store::new(&mpk_engine, ());
+        let s1 = Store::try_new(&mpk_engine, ()).unwrap();
+        let s2 = Store::try_new(&mpk_engine, ()).unwrap();
         let k1 = s1.mpk_pkey().expect("s1 hardware pkey");
         let k2 = s2.mpk_pkey().expect("s2 hardware pkey");
         assert_ne!(k1, k2, "distinct Stores must receive distinct MPK pkeys");
+        assert!(
+            Store::try_new(&mpk_engine, ()).is_err(),
+            "exhausting max_memory_protection_keys under Enabled::Yes must fail closed"
+        );
+        drop(s1);
+        let s3 = Store::try_new(&mpk_engine, ()).unwrap();
+        assert_eq!(s3.mpk_pkey(), Some(k1));
     } else {
         assert!(
             pooling(pool.clone())

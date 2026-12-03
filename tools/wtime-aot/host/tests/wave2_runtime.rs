@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use wtime_aot_host::{
-    ArrayRef, ArrayRefPre, ArrayType, Caller, Collector, Config, Enabled, Engine, EqRef, FieldType,
-    Instance, InstanceAllocationStrategy, Linker, Module, Mutability, PoolConcurrencyLimitError,
-    PoolingAllocationConfig, RootScope, Rooted, StorageType, Store, StoreLimitsBuilder,
-    StoreSnapshot, StructRef, StructRefPre, StructType, Trap, Val, ValType,
+    ArrayRef, ArrayRefPre, ArrayType, CallAsync, Caller, Collector, Config, Enabled, Engine, EqRef,
+    ExternRef, FieldType, Func, FuncType, Instance, InstanceAllocationStrategy, Linker, Module,
+    Mutability, PoolConcurrencyLimitError, PoolingAllocationConfig, RootScope, Rooted, StorageType,
+    Store, StoreLimitsBuilder, StoreSnapshot, StructRef, StructRefPre, StructType, Trap, Val,
+    ValType,
 };
 
 fn wasm(wat_src: &str) -> Vec<u8> {
@@ -1100,4 +1101,863 @@ fn mpk_hardware_isolation_and_auto_fallback() {
         assert_eq!(m.data_ptr(&s) as usize, ptr_a, "expected warm slot reuse");
         assert_eq!(&m.data(&s)[..16], &[0u8; 16], "warm slot must be zeroed");
     }
+}
+
+// =========================================================================
+// 9. Security Audit Remediation Regression Tests (Findings #1-#8)
+// =========================================================================
+
+#[test]
+fn small_fiber_clamps_stack_floor_for_large_wasm_frames_without_skipping_guard_page() {
+    let mut cfg = Config::new();
+    // Small 128 KiB fiber with larger `max_wasm_stack`: prologue stack floor MUST stay clamped
+    // strictly above `usable_lo + headroom` so large frames trap before touching RSP.
+    cfg.async_stack_size(128 * 1024).max_wasm_stack(256 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+
+    // Build a module with:
+    // - `big_rec`: 2,500 i64 locals (~20 KiB frame > 4 KiB guard page) live across recursion
+    // - `huge_once`: 10,000 i64 locals (~80 KiB frame > usable space above headroom) live across call
+    let build_big_fn = |name: &str, n_locals: usize, recursive: bool| -> String {
+        let mut s = format!("(func ${name} (export \"{name}\") (param $n i32) (result i32)\n");
+        for i in 0..n_locals {
+            s.push_str(&format!("  (local $v{i} i64)\n"));
+        }
+        s.push_str(
+            "  (if (i32.le_s (local.get $n) (i32.const 0)) (then (return (i32.const 0))))\n",
+        );
+        for i in 0..n_locals {
+            s.push_str(&format!(
+                "  (local.set $v{i} (i64.add (i64.extend_i32_s (local.get $n)) (i64.const {i})))\n"
+            ));
+        }
+        if recursive {
+            s.push_str(&format!(
+                "  (local.set $n (call ${name} (i32.sub (local.get $n) (i32.const 1))))\n"
+            ));
+        } else {
+            s.push_str("  (local.set $n (call $ping (local.get $n)))\n");
+        }
+        s.push_str("  (local.get $n)\n");
+        for i in 0..n_locals {
+            s.push_str(&format!(
+                "  (i32.wrap_i64 (local.get $v{i}))\n  (i32.xor)\n"
+            ));
+        }
+        s.push_str(")\n");
+        s
+    };
+
+    let wat_src = format!(
+        "(module\n\
+         (import \"env\" \"ping\" (func $ping (param i32) (result i32)))\n\
+         {}\n\
+         {}\n\
+         (func (export \"ok\") (param i32) (result i32) (i32.add (local.get 0) (i32.const 1)))\n\
+         )",
+        build_big_fn("big_rec", 2_500, true),
+        build_big_fn("huge_once", 10_000, false),
+    );
+    let module = Module::new(&engine, wasm(&wat_src)).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap("env", "ping", |v: i32| -> i32 { v + 1 })
+        .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let big_rec = inst
+        .get_typed_func::<i32, i32>(&mut store, "big_rec")
+        .unwrap();
+    let huge_once = inst
+        .get_typed_func::<i32, i32>(&mut store, "huge_once")
+        .unwrap();
+    let ok = inst.get_typed_func::<i32, i32>(&mut store, "ok").unwrap();
+
+    // Recursive ~20 KiB frames on 128 KiB fiber must trap cleanly as `Trap::StackOverflow`.
+    let (res_rec, _) = block_on_manual(big_rec.call_async(&mut store, 50));
+    assert_eq!(
+        res_rec.unwrap_err().downcast_ref::<Trap>(),
+        Some(&Trap::StackOverflow)
+    );
+
+    // Single ~80 KiB frame on 128 KiB fiber must trap in prologue BEFORE subtracting RSP.
+    let (res_huge, _) = block_on_manual(huge_once.call_async(&mut store, 1));
+    assert_eq!(
+        res_huge.unwrap_err().downcast_ref::<Trap>(),
+        Some(&Trap::StackOverflow)
+    );
+
+    // Store & fiber pool remain completely healthy after large-frame overflow traps.
+    let (res_ok, _) = block_on_manual(ok.call_async(&mut store, 41));
+    assert_eq!(res_ok.unwrap(), 42);
+}
+
+#[test]
+fn call_async_is_not_send_and_forbids_suspension_inside_sync_host_callbacks() {
+    // Compile-time check: `CallAsync` must NOT implement `Send`.
+    trait NotSendFallback {
+        const IS_SEND: bool = false;
+    }
+    impl<T: ?Sized> NotSendFallback for T {}
+    struct SendCheck<T: ?Sized>(std::marker::PhantomData<T>);
+    #[allow(dead_code)]
+    impl<T: Send + ?Sized> SendCheck<T> {
+        const IS_SEND: bool = true;
+    }
+    const {
+        assert!(
+            !SendCheck::<CallAsync<'static, i32>>::IS_SEND,
+            "CallAsync must be !Send"
+        );
+    }
+
+    let mut cfg = Config::new();
+    cfg.consume_fuel(true);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (import "env" "async_yield" (func $async_yield (result i32)))
+                (import "env" "sync_wrap_reenter" (func $sync_wrap_reenter (param i32) (result i32)))
+                (import "env" "sync_dyn_reenter" (func $sync_dyn_reenter (param i32) (result i32)))
+                (import "env" "sync_unchecked_reenter" (func $sync_unchecked_reenter (param i32) (result i32)))
+                (func (export "call_async_import") (result i32)
+                    (call $async_yield))
+                (func (export "spin") (param $n i32) (result i32)
+                    (local $i i32)
+                    (loop $lp
+                        (if (i32.lt_s (local.get $i) (local.get $n))
+                            (then
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $lp))))
+                    (local.get $i))
+                (func (export "via_sync_wrap") (param $mode i32) (result i32)
+                    (call $sync_wrap_reenter (local.get $mode)))
+                (func (export "via_sync_dyn") (param $mode i32) (result i32)
+                    (call $sync_dyn_reenter (local.get $mode)))
+                (func (export "via_sync_unchecked") (param $mode i32) (result i32)
+                    (call $sync_unchecked_reenter (local.get $mode)))
+            )"#,
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct State {
+        call_async_fn: Option<Func>,
+        spin_fn: Option<Func>,
+        guard_drops: usize,
+    }
+
+    // `!Send` guard verifying that synchronous host callback frames drop on the originating thread
+    // without ever suspending across the fiber boundary.
+    struct NotSendGuard {
+        _rc: std::rc::Rc<()>,
+        origin_tid: std::thread::ThreadId,
+        dropped: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+    impl Drop for NotSendGuard {
+        fn drop(&mut self) {
+            assert_eq!(std::thread::current().id(), self.origin_tid);
+            self.dropped.set(true);
+        }
+    }
+
+    let mut linker = Linker::<State>::new(&engine);
+    linker
+        .func_wrap_async("env", "async_yield", |_caller: Caller<'_, State>, ()| {
+            Box::new(YieldN {
+                remaining: 2,
+                value: Some(77),
+            })
+        })
+        .unwrap();
+    linker
+        .func_wrap(
+            "env",
+            "sync_wrap_reenter",
+            |mut caller: Caller<'_, State>, mode: i32| -> wtime_aot_host::Result<i32> {
+                let dropped = std::rc::Rc::new(std::cell::Cell::new(false));
+                let out = {
+                    let _guard = NotSendGuard {
+                        _rc: std::rc::Rc::new(()),
+                        origin_tid: std::thread::current().id(),
+                        dropped: std::rc::Rc::clone(&dropped),
+                    };
+                    if mode == 0 {
+                        let f = caller
+                            .data()
+                            .call_async_fn
+                            .unwrap()
+                            .typed::<(), i32>(&caller)?;
+                        f.call(&mut caller, ())
+                    } else {
+                        let f = caller.data().spin_fn.unwrap().typed::<i32, i32>(&caller)?;
+                        f.call(&mut caller, mode)
+                    }
+                };
+                assert!(dropped.get());
+                caller.data_mut().guard_drops += 1;
+                out
+            },
+        )
+        .unwrap();
+    let dyn_ty = FuncType::new(&engine, [ValType::I32], [ValType::I32]);
+    let unchecked_ty = dyn_ty.clone();
+    linker
+        .func_new(
+            "env",
+            "sync_dyn_reenter",
+            dyn_ty,
+            |mut caller: Caller<'_, State>, params: &[Val], results: &mut [Val]| {
+                let _rc = std::rc::Rc::new(123u32);
+                let mode = params[0].i32().unwrap();
+                let f = caller
+                    .data()
+                    .call_async_fn
+                    .unwrap()
+                    .typed::<(), i32>(&caller)?;
+                let v = f.call(&mut caller, ())?;
+                results[0] = Val::I32(v + mode);
+                Ok(())
+            },
+        )
+        .unwrap();
+    unsafe {
+        linker
+            .func_new_unchecked(
+                "env",
+                "sync_unchecked_reenter",
+                unchecked_ty,
+                |mut caller: Caller<'_, State>,
+                 slots: &mut [std::mem::MaybeUninit<wtime_aot_host::ValRaw>]| {
+                    let _rc = std::rc::Rc::new(456u32);
+                    let f = caller
+                        .data()
+                        .call_async_fn
+                        .unwrap()
+                        .typed::<(), i32>(&caller)?;
+                    let v = f.call(&mut caller, ())?;
+                    slots[0].write(wtime_aot_host::ValRaw::i32(v));
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    let mut store = Store::new(&engine, State::default());
+    store.set_fuel(1_000_000).unwrap();
+    store.fuel_async_yield_interval(Some(50)).unwrap();
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let call_async_fn = inst.get_func(&mut store, "call_async_import").unwrap();
+    let spin_fn = inst.get_func(&mut store, "spin").unwrap();
+    store.data_mut().call_async_fn = Some(call_async_fn);
+    store.data_mut().spin_fn = Some(spin_fn);
+
+    let via_sync_wrap = inst
+        .get_typed_func::<i32, i32>(&mut store, "via_sync_wrap")
+        .unwrap();
+    let via_sync_dyn = inst
+        .get_typed_func::<i32, i32>(&mut store, "via_sync_dyn")
+        .unwrap();
+    let via_sync_unchecked = inst
+        .get_typed_func::<i32, i32>(&mut store, "via_sync_unchecked")
+        .unwrap();
+
+    // 1. Invoking an async host import beneath a sync `func_wrap` callback MUST fail cleanly
+    //    without suspending (`yields == 0`).
+    let (res, yields) = block_on_manual(via_sync_wrap.call_async(&mut store, 0));
+    assert_eq!(yields, 0);
+    let err = res.unwrap_err();
+    assert!(
+        err.to_string().contains("synchronous host callback"),
+        "expected sync-callback rejection error, got: {err}"
+    );
+    assert_eq!(store.data().guard_drops, 1);
+
+    // 2. Same check for dynamic `func_new` and `func_new_unchecked` callbacks.
+    let (res_dyn, yields_dyn) = block_on_manual(via_sync_dyn.call_async(&mut store, 0));
+    assert_eq!(yields_dyn, 0);
+    assert!(
+        res_dyn
+            .unwrap_err()
+            .to_string()
+            .contains("synchronous host callback")
+    );
+    let (res_unchk, yields_unchk) = block_on_manual(via_sync_unchecked.call_async(&mut store, 0));
+    assert_eq!(yields_unchk, 0);
+    assert!(
+        res_unchk
+            .unwrap_err()
+            .to_string()
+            .contains("synchronous host callback")
+    );
+
+    // 3. Re-entering a fuel-metered Wasm loop beneath a sync host callback MUST NOT suspend
+    //    even though `fuel_async_yield_interval` is 50 — it runs to completion with 0 yields!
+    let (res_spin, yields_spin) = block_on_manual(via_sync_wrap.call_async(&mut store, 500));
+    assert_eq!(yields_spin, 0);
+    assert_eq!(res_spin.unwrap(), 500);
+    assert_eq!(store.data().guard_drops, 2);
+
+    // 4. Genuine fuel exhaustion inside that sync callback still traps `Trap::OutOfFuel` cleanly.
+    store.set_fuel(100).unwrap();
+    let (res_oof, yields_oof) = block_on_manual(via_sync_wrap.call_async(&mut store, 5_000));
+    assert_eq!(yields_oof, 0);
+    assert_eq!(
+        res_oof.unwrap_err().downcast_ref::<Trap>(),
+        Some(&Trap::OutOfFuel)
+    );
+
+    // 5. Once outside the sync callback, normal async fuel yielding works as expected.
+    store.set_fuel(1_000_000).unwrap();
+    let spin_typed = spin_fn.typed::<i32, i32>(&store).unwrap();
+    let (res_outer, yields_outer) = block_on_manual(spin_typed.call_async(&mut store, 500));
+    assert_eq!(res_outer.unwrap(), 500);
+    assert!(yields_outer >= 5);
+}
+
+#[test]
+fn host_func_call_async_reentering_wasm_detaches_and_restores_tls_active_frame() {
+    let mut cfg = Config::new();
+    cfg.consume_fuel(true);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (import "env" "pause" (func $pause (param i32) (result i32)))
+                (memory 1 1)
+                (func (export "spin_then_pause") (param $n i32) (result i32)
+                    (local $i i32)
+                    (loop $lp
+                        (if (i32.lt_s (local.get $i) (local.get $n))
+                            (then
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $lp))))
+                    (call $pause (local.get $i)))
+                (func (export "pause_then_oob") (result i32)
+                    (drop (call $pause (i32.const 1)))
+                    (i32.load (i32.const 1000000)))
+            )"#,
+        ),
+    )
+    .unwrap();
+
+    #[derive(Default)]
+    struct State {
+        spin_then_pause: Option<Func>,
+        pause_then_oob: Option<Func>,
+    }
+
+    let mut linker = Linker::<State>::new(&engine);
+    linker
+        .func_wrap_async("env", "pause", |_caller: Caller<'_, State>, v: i32| {
+            Box::new(YieldN {
+                remaining: 2,
+                value: Some(v + 5),
+            })
+        })
+        .unwrap();
+    linker
+        .func_wrap_async(
+            "env",
+            "host_entry",
+            |mut caller: Caller<'_, State>, n: i32| {
+                Box::new(async move {
+                    let f = caller
+                        .data()
+                        .spin_then_pause
+                        .unwrap()
+                        .typed::<i32, i32>(&caller)
+                        .unwrap();
+                    f.call(&mut caller, n)
+                })
+            },
+        )
+        .unwrap();
+    linker
+        .func_wrap_async(
+            "env",
+            "host_entry_oob",
+            |mut caller: Caller<'_, State>, ()| {
+                Box::new(async move {
+                    let f = caller
+                        .data()
+                        .pause_then_oob
+                        .unwrap()
+                        .typed::<(), i32>(&caller)
+                        .unwrap();
+                    f.call(&mut caller, ())
+                })
+            },
+        )
+        .unwrap();
+
+    let mut store = Store::new(&engine, State::default());
+    store.set_fuel(1_000_000).unwrap();
+    store.fuel_async_yield_interval(Some(200)).unwrap();
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let spin_then_pause = inst.get_func(&mut store, "spin_then_pause").unwrap();
+    let pause_then_oob = inst.get_func(&mut store, "pause_then_oob").unwrap();
+    store.data_mut().spin_then_pause = Some(spin_then_pause);
+    store.data_mut().pause_then_oob = Some(pause_then_oob);
+
+    let host_entry = linker
+        .get(&mut store, "env", "host_entry")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<i32, i32>(&store)
+        .unwrap();
+    let host_entry_oob = linker
+        .get(&mut store, "env", "host_entry_oob")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(), i32>(&store)
+        .unwrap();
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let waker = counting_waker(wakes);
+    let mut cx = Context::from_waker(&waker);
+
+    // 1. Poll `host_entry.call_async`: re-enters native Wasm, triggers BOTH fuel yields AND async
+    //    import yields; TLS `ACTIVE_FRAME` MUST be detached on EVERY `Poll::Pending`!
+    assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+    let mut yields = 0usize;
+    let out = {
+        let mut fut = host_entry.call_async(&mut store, 1_000);
+        loop {
+            match Pin::new(&mut fut).poll(&mut cx) {
+                Poll::Ready(res) => break res.unwrap(),
+                Poll::Pending => {
+                    yields += 1;
+                    assert!(
+                        !wtime_aot_host::signal::has_active_wasm_frame(),
+                        "TLS ACTIVE_FRAME must be detached while host-entry fiber is suspended (yield #{yields})"
+                    );
+                }
+            }
+        }
+    };
+    assert_eq!(out, 1_005);
+    assert!(yields >= 4, "expected fuel + async yields, got {yields}");
+    assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+
+    // 2. After suspending and resuming via host-entry, a hardware SIGSEGV OOB trap inside the
+    //    re-entered native Wasm MUST recover cleanly (proving TLS `ACTIVE_FRAME` was restored!).
+    let mut oob_yields = 0usize;
+    let oob_err = {
+        let mut fut = host_entry_oob.call_async(&mut store, ());
+        loop {
+            match Pin::new(&mut fut).poll(&mut cx) {
+                Poll::Ready(res) => break res.unwrap_err(),
+                Poll::Pending => {
+                    oob_yields += 1;
+                    assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+                }
+            }
+        }
+    };
+    assert_eq!(oob_yields, 2);
+    assert_eq!(
+        oob_err.downcast_ref::<Trap>(),
+        Some(&Trap::MemoryOutOfBounds)
+    );
+    assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+
+    // 3. Dropping a suspended host-entry `CallAsync` mid-flight leaves TLS `ACTIVE_FRAME` clean.
+    {
+        let mut fut = host_entry.call_async(&mut store, 1_000);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+        drop(fut);
+    }
+    assert!(!wtime_aot_host::signal::has_active_wasm_frame());
+}
+
+#[test]
+fn call_async_gc_before_first_poll_relocates_young_reference_arguments() {
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .gc_heap_initial_size(256 * 1024);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (type $pair (struct (field i32) (field i32)))
+                (type $arr (array (mut i32)))
+                (func (export "read_args")
+                    (param $s anyref) (param $a anyref) (param $ext externref) (result i32)
+                    (local $i i32)
+                    (local $p (ref $pair))
+                    (local $ar (ref $arr))
+                    ;; Allocate fresh young objects to overwrite the evacuated nursery before reading args!
+                    (loop $churn
+                        (if (i32.lt_s (local.get $i) (i32.const 64))
+                            (then
+                                (drop (struct.new $pair (i32.const -1) (i32.const -2)))
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $churn))))
+                    (local.set $p (ref.cast (ref $pair) (local.get $s)))
+                    (local.set $ar (ref.cast (ref $arr) (local.get $a)))
+                    (if (ref.is_null (local.get $ext))
+                        (then (unreachable)))
+                    (i32.add
+                        (i32.add (struct.get $pair 0 (local.get $p)) (struct.get $pair 1 (local.get $p)))
+                        (i32.add (array.get $arr (local.get $ar) (i32.const 0))
+                                 (array.get $arr (local.get $ar) (i32.const 1)))))
+            )"#,
+        ),
+    )
+    .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).unwrap();
+    let read_args = inst
+        .get_typed_func::<(
+            Rooted<wtime_aot_host::AnyRef>,
+            Rooted<wtime_aot_host::AnyRef>,
+            Rooted<ExternRef>,
+        ), i32>(&mut store, "read_args")
+        .unwrap();
+
+    let pair_ty = StructType::new(
+        &engine,
+        [
+            FieldType::new(Mutability::Const, StorageType::ValType(ValType::I32)),
+            FieldType::new(Mutability::Const, StorageType::ValType(ValType::I32)),
+        ],
+    )
+    .unwrap();
+    let pair_pre = StructRefPre::new(&store, pair_ty);
+    let arr_ty = ArrayType::new(
+        &engine,
+        FieldType::new(Mutability::Var, StorageType::ValType(ValType::I32)),
+    );
+    let arr_pre = ArrayRefPre::new(&store, arr_ty);
+
+    // Allocate fresh young nursery struct, array, and host ExternRef.
+    let s = StructRef::new(&mut store, &pair_pre, &[Val::I32(111), Val::I32(222)]).unwrap();
+    let a = ArrayRef::new(&mut store, &arr_pre, &Val::I32(333), 2).unwrap();
+    a.set(&mut store, 1, Val::I32(444)).unwrap();
+    let ext = ExternRef::new(&mut store, 9876u32).unwrap();
+
+    let mut fut = read_args.call_async(&mut store, (s.to_anyref(), a.to_anyref(), ext));
+    // Trigger full GC BEFORE first poll — evacuates the Young Nursery into Old Space!
+    fut.gc().unwrap();
+    fut.gc().unwrap();
+    let (res, _) = block_on_manual(fut);
+    assert_eq!(res.unwrap(), 111 + 222 + 333 + 444);
+
+    // Dropping an unpolled `CallAsync` with rooted reference args also cleans up cleanly.
+    let s2 = StructRef::new(&mut store, &pair_pre, &[Val::I32(5), Val::I32(6)]).unwrap();
+    let a2 = ArrayRef::new(&mut store, &arr_pre, &Val::I32(7), 2).unwrap();
+    let ext2 = ExternRef::new(&mut store, 42u32).unwrap();
+    let mut unpolled = read_args.call_async(&mut store, (s2.to_anyref(), a2.to_anyref(), ext2));
+    unpolled.gc().unwrap();
+    drop(unpolled);
+    store.gc(None).unwrap();
+}
+
+#[test]
+fn mpk_preserves_host_pkru_across_async_poll_pending_resume_and_drop() {
+    if !wtime_aot_host::mpk::is_supported() {
+        return;
+    }
+
+    struct PkruRestore(u32);
+    impl Drop for PkruRestore {
+        fn drop(&mut self) {
+            unsafe { wtime_aot_host::mpk::debug_write_pkru(self.0) };
+        }
+    }
+
+    let mut cfg = Config::new();
+    cfg.memory_protection_keys(Enabled::Yes).consume_fuel(true);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (import "env" "pause" (func $pause (param i32) (result i32)))
+                (memory (export "mem") 1 2)
+                (func (export "work") (param $n i32) (result i32)
+                    (local $i i32)
+                    (i32.store (i32.const 0) (local.get $n))
+                    (loop $lp
+                        (if (i32.lt_s (local.get $i) (local.get $n))
+                            (then
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $lp))))
+                    (i32.add (i32.load (i32.const 0)) (call $pause (local.get $i))))
+            )"#,
+        ),
+    )
+    .unwrap();
+
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap_async("env", "pause", |_caller: Caller<'_, ()>, v: i32| {
+            Box::new(YieldN {
+                remaining: 1,
+                value: Some(v + 10),
+            })
+        })
+        .unwrap();
+
+    let mut s1 = Store::try_new(&engine, ()).unwrap();
+    let s2 = Store::try_new(&engine, ()).unwrap();
+    let s3 = Store::try_new(&engine, ()).unwrap();
+    let k1 = s1.mpk_pkey().unwrap();
+    let k2 = s2.mpk_pkey().unwrap();
+    let k3 = s3.mpk_pkey().unwrap();
+    assert_ne!(k1, k2);
+    assert_ne!(k1, k3);
+    assert_ne!(k2, k3);
+
+    s1.set_fuel(1_000_000).unwrap();
+    s1.fuel_async_yield_interval(Some(200)).unwrap();
+    let i1 = linker.instantiate(&mut s1, &module).unwrap();
+    let work = i1.get_typed_func::<i32, i32>(&mut s1, "work").unwrap();
+
+    let orig_pkru = unsafe { wtime_aot_host::mpk::debug_read_pkru() };
+    let _restore = PkruRestore(orig_pkru);
+
+    // Build two distinct non-zero host PKRU masks (disabling k2 vs disabling k3) while keeping k1 RW.
+    let mask_k1 = 0b11u32 << (u32::from(k1) * 2);
+    let mask_k2 = 0b11u32 << (u32::from(k2) * 2);
+    let mask_k3 = 0b11u32 << (u32::from(k3) * 2);
+    let h1 = (orig_pkru & !(mask_k1 | mask_k3)) | mask_k2;
+    let h2 = (orig_pkru & !(mask_k1 | mask_k2)) | mask_k3;
+    assert_ne!(h1, 0);
+    assert_ne!(h2, 0);
+    assert_ne!(h1, h2);
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let waker = counting_waker(wakes);
+    let mut cx = Context::from_waker(&waker);
+
+    // 1. Poll #1 under `h1` -> Pending must preserve `h1`, then switch host PKRU to `h2` for
+    //    subsequent polls -> every Pending and final Ready must preserve `h2`!
+    {
+        unsafe { wtime_aot_host::mpk::debug_write_pkru(h1) };
+        let mut fut = work.call_async(&mut s1, 400);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(
+            unsafe { wtime_aot_host::mpk::debug_read_pkru() },
+            h1,
+            "host PKRU must be preserved verbatim across Poll::Pending"
+        );
+
+        unsafe { wtime_aot_host::mpk::debug_write_pkru(h2) };
+        let res = loop {
+            match Pin::new(&mut fut).poll(&mut cx) {
+                Poll::Pending => {
+                    assert_eq!(
+                        unsafe { wtime_aot_host::mpk::debug_read_pkru() },
+                        h2,
+                        "resumed poll Pending must preserve current host PKRU h2"
+                    );
+                }
+                Poll::Ready(r) => {
+                    assert_eq!(
+                        unsafe { wtime_aot_host::mpk::debug_read_pkru() },
+                        h2,
+                        "completed poll Ready must preserve current host PKRU h2 (not stale h1)"
+                    );
+                    break r.unwrap();
+                }
+            }
+        };
+        assert_eq!(res, 810);
+    }
+
+    // 2. Dropping a suspended `CallAsync` under a different host PKRU `h2` must preserve `h2`.
+    {
+        unsafe { wtime_aot_host::mpk::debug_write_pkru(h1) };
+        let mut fut = work.call_async(&mut s1, 400);
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(unsafe { wtime_aot_host::mpk::debug_read_pkru() }, h1);
+        unsafe { wtime_aot_host::mpk::debug_write_pkru(h2) };
+        drop(fut);
+        assert_eq!(
+            unsafe { wtime_aot_host::mpk::debug_read_pkru() },
+            h2,
+            "CallAsync::drop must preserve current host PKRU h2"
+        );
+    }
+}
+
+#[test]
+fn mpk_key_exhaustion_fails_closed_under_yes_and_falls_back_without_aliasing_under_auto() {
+    if !wtime_aot_host::mpk::is_supported() {
+        return;
+    }
+
+    // Enabled::Yes with cap = 2: 3rd live Store MUST fail closed; dropping one allows reuse.
+    let mut req_pool = PoolingAllocationConfig::new();
+    req_pool
+        .max_memory_protection_keys(2)
+        .memory_protection_keys(Enabled::Yes);
+    let mut req_cfg = Config::new();
+    req_cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(req_pool));
+    let req_engine = Engine::new(&req_cfg).unwrap();
+
+    let s1 = Store::try_new(&req_engine, ()).unwrap();
+    let s2 = Store::try_new(&req_engine, ()).unwrap();
+    let k1 = s1.mpk_pkey().expect("s1 exclusive pkey");
+    let k2 = s2.mpk_pkey().expect("s2 exclusive pkey");
+    assert_ne!(k1, k2);
+
+    let err = Store::try_new(&req_engine, ())
+        .err()
+        .expect("3rd Store must fail closed when max_memory_protection_keys(2) is exhausted");
+    assert!(
+        err.to_string().contains("MPK") && err.to_string().contains("exhausted"),
+        "unexpected exhaustion error: {err}"
+    );
+
+    drop(s1);
+    let s3 = Store::try_new(&req_engine, ()).unwrap();
+    assert_eq!(s3.mpk_pkey(), Some(k1));
+    drop(s2);
+    drop(s3);
+    drop(req_engine);
+
+    // Enabled::Auto with cap = 2: 3rd live Store falls back cleanly to pkey 0 (None) with zero
+    // aliasing of s1/s2's private keys!
+    let mut auto_pool = PoolingAllocationConfig::new();
+    auto_pool
+        .max_memory_protection_keys(2)
+        .memory_protection_keys(Enabled::Auto);
+    let mut auto_cfg = Config::new();
+    auto_cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(auto_pool));
+    let auto_engine = Engine::new(&auto_cfg).unwrap();
+
+    let a1 = Store::try_new(&auto_engine, ()).unwrap();
+    let a2 = Store::try_new(&auto_engine, ()).unwrap();
+    let ak1 = a1.mpk_pkey().expect("a1 exclusive pkey");
+    let ak2 = a2.mpk_pkey().expect("a2 exclusive pkey");
+    assert_ne!(ak1, ak2);
+
+    let a3 = Store::try_new(&auto_engine, ()).unwrap();
+    assert_eq!(
+        a3.mpk_pkey(),
+        None,
+        "Enabled::Auto must fall back to pkey 0 rather than aliasing another Store's key"
+    );
+
+    drop(a1);
+    let a4 = Store::try_new(&auto_engine, ()).unwrap();
+    assert_eq!(a4.mpk_pkey(), Some(ak1));
+}
+
+#[test]
+fn native_fuel_budget_and_async_yield_slice_are_shared_store_wide_across_instances() {
+    let mut cfg = Config::new();
+    cfg.consume_fuel(true);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let mod_b = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (func (export "step") (param $x i32) (result i32)
+                    (local $i i32)
+                    (loop $lp
+                        (if (i32.lt_s (local.get $i) (i32.const 10))
+                            (then
+                                (local.set $x (i32.add (local.get $x) (i32.const 1)))
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $lp))))
+                    (local.get $x))
+            )"#,
+        ),
+    )
+    .unwrap();
+    let mod_a = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (import "b" "step" (func $step (param i32) (result i32)))
+                (func (export "drive") (param $n i32) (result i32)
+                    (local $i i32)
+                    (local $acc i32)
+                    (loop $lp
+                        (if (i32.lt_s (local.get $i) (local.get $n))
+                            (then
+                                (local.set $acc (call $step (local.get $acc)))
+                                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                                (br $lp))))
+                    (local.get $acc))
+            )"#,
+        ),
+    )
+    .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    store.set_fuel(1_000_000).unwrap();
+    let inst_b = Instance::new(&mut store, &mod_b, &[]).unwrap();
+    let mut linker = Linker::new(&engine);
+    linker.instance(&mut store, "b", inst_b).unwrap();
+    let inst_a = linker.instantiate(&mut store, &mod_a).unwrap();
+    let drive = inst_a
+        .get_typed_func::<i32, i32>(&mut store, "drive")
+        .unwrap();
+
+    // 1. Measure exact total Store fuel consumed by `drive(100)` across Instance A + Instance B.
+    store.set_fuel(1_000_000).unwrap();
+    assert_eq!(drive.call(&mut store, 100).unwrap(), 1_000);
+    let exact_cost = 1_000_000 - store.get_fuel().unwrap();
+    assert!(
+        exact_cost > 1_000,
+        "expected cross-instance loop cost > 1000, got {exact_cost}"
+    );
+
+    // 2. Providing `exact_cost - 1` MUST trap with `Trap::OutOfFuel` (with per-instance fuel
+    //    duplication, both instances would have received `exact_cost - 1` and succeeded!).
+    store.set_fuel(exact_cost - 1).unwrap();
+    assert_eq!(
+        drive
+            .call(&mut store, 100)
+            .unwrap_err()
+            .downcast_ref::<Trap>(),
+        Some(&Trap::OutOfFuel)
+    );
+
+    // 3. Providing exact `exact_cost` succeeds with 0 remaining fuel!
+    store.set_fuel(exact_cost).unwrap();
+    assert_eq!(drive.call(&mut store, 100).unwrap(), 1_000);
+    assert_eq!(store.get_fuel().unwrap(), 0);
+
+    // 4. `fuel_async_yield_interval` quantum is ALSO shared 1:1 across Instance A + Instance B!
+    let slice = (exact_cost / 5).max(1);
+    store.set_fuel(exact_cost).unwrap();
+    store.fuel_async_yield_interval(Some(slice)).unwrap();
+    let (async_res, yields) = block_on_manual(drive.call_async(&mut store, 100));
+    assert_eq!(async_res.unwrap(), 1_000);
+    assert_eq!(store.get_fuel().unwrap(), 0);
+    assert!(
+        yields >= 4,
+        "expected >= 4 shared cross-instance fuel yields for exact_cost={exact_cost} slice={slice}, got {yields}"
+    );
+
+    // 5. Async cross-instance call with `exact_cost - 1` traps cleanly with `Trap::OutOfFuel`!
+    store.set_fuel(exact_cost - 1).unwrap();
+    let (async_oof, oof_yields) = block_on_manual(drive.call_async(&mut store, 100));
+    assert!(oof_yields >= 4);
+    assert_eq!(
+        async_oof.unwrap_err().downcast_ref::<Trap>(),
+        Some(&Trap::OutOfFuel)
+    );
 }

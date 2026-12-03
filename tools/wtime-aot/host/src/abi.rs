@@ -14,7 +14,7 @@ use wtime_aot::x64::gc_rt::{
 use wtime_aot::x64::module::GC_DISPLAY_LEN;
 use wtime_aot::x64::{
     STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN, STORE_OFF_EXN_ACTIVE,
-    STORE_OFF_EXN_ALLOC_FN, STORE_OFF_FUEL_YIELD_FN, STORE_OFF_GC_COLLECT_FN,
+    STORE_OFF_EXN_ALLOC_FN, STORE_OFF_FUEL, STORE_OFF_FUEL_YIELD_FN, STORE_OFF_GC_COLLECT_FN,
     STORE_OFF_HOST_CALL_FN, STORE_OFF_LAST_TRAP_CODE, STORE_OFF_MEM_GROW_FN,
     STORE_OFF_RET_SPILL_PTR, STORE_OFF_TABLE_GROW_FN, STORE_OFF_TYPE_DESCS_LEN,
     STORE_OFF_TYPE_DESCS_PTR, STORE_STATE_BYTES,
@@ -64,7 +64,7 @@ pub struct StoreModuleDesc {
 
 const _: () = assert!(std::mem::size_of::<StoreModuleDesc>() == 96);
 
-/// Shared `StoreState` (`208` bytes), pointed to by `Ctx + OFF_STORE_PTR (144)`.
+/// Shared `StoreState` (`240` bytes), pointed to by `Ctx + OFF_STORE_PTR (144)`.
 /// `+0..+112` matches `gc_rt::GcState` byte-for-byte.
 #[repr(C)]
 pub struct StoreState {
@@ -98,6 +98,7 @@ pub struct StoreState {
     pub arg_spill_ptr: *const u8,
     pub tail_arg_buf: *mut u8,
     pub fuel_yield_fn: Option<extern "C" fn(*mut StoreState, *mut u8, u64, u64) -> u32>,
+    pub fuel: i64,
 }
 
 const _: () = {
@@ -109,6 +110,7 @@ const _: () = {
         offset_of!(StoreState, tail_arg_buf) == wtime_aot::x64::STORE_OFF_TAIL_ARG_BUF as usize
     );
     assert!(offset_of!(StoreState, fuel_yield_fn) == STORE_OFF_FUEL_YIELD_FN as usize);
+    assert!(offset_of!(StoreState, fuel) == STORE_OFF_FUEL as usize);
     assert!(offset_of!(StoreState, gc_alloc_ptr) == GC_OFF_ALLOC_PTR as usize);
     assert!(offset_of!(StoreState, gc_alloc_limit) == GC_OFF_ALLOC_LIMIT as usize);
     assert!(offset_of!(StoreState, gc_from_base) == GC_OFF_FROM_BASE as usize);

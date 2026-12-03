@@ -267,7 +267,7 @@ pub struct A64AllocConfig {
     /// True when `allow_x26` is justified by `fixed_mem_bytes.is_some()` (non-store), making `X26`
     /// safe across calls too.
     pub x26_fixed_mem: bool,
-    /// True when native `StoreCdylib` fuel metering (`OFF_STORE_FUEL`) is enabled.
+    /// True when native `StoreCdylib` fuel metering (`STORE_OFF_FUEL`) is enabled.
     pub consume_fuel: bool,
 }
 

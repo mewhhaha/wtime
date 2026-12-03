@@ -12,7 +12,7 @@ use super::helpers::{
     assert_aarch64_image_matches_oracle, assert_aarch64_oracle, verify_disasm_aarch64,
     verify_store_elf_and_desc,
 };
-use crate::aarch64::store_rt::{OFF_STORE_FUEL, TRAP_OUT_OF_FUEL};
+use crate::aarch64::store_rt::{STORE_OFF_FUEL, TRAP_OUT_OF_FUEL};
 use crate::aarch64::{
     A64CompileOptions, compile_wasm_to_aarch64_for_test, compile_wasm_to_aarch64_so,
 };
@@ -379,8 +379,14 @@ fn aarch64_store_consume_fuel_emulated_traps_and_zero_overhead() {
         })
         .collect();
     let ctx = vm.alloc_seg(4096);
+    let store_state = vm.alloc_seg(crate::x64::STORE_STATE_BYTES);
     let int_word = vm.alloc_seg(16);
     vm.write_bytes(int_word, &0u32.to_le_bytes()).unwrap();
+    vm.write_bytes(
+        ctx + crate::x64::OFF_STORE_PTR as u64,
+        &store_state.to_le_bytes(),
+    )
+    .unwrap();
     vm.write_bytes(
         ctx + crate::x64::OFF_STORE_INTERRUPT_WORD as u64,
         &int_word.to_le_bytes(),
@@ -388,8 +394,11 @@ fn aarch64_store_consume_fuel_emulated_traps_and_zero_overhead() {
     .unwrap();
 
     // Case 1: sum_loop(100) with ample fuel 10000 -> ok, 5050, fuel decremented
-    vm.write_bytes(ctx + OFF_STORE_FUEL as u64, &10_000i64.to_le_bytes())
-        .unwrap();
+    vm.write_bytes(
+        store_state + STORE_OFF_FUEL as u64,
+        &10_000i64.to_le_bytes(),
+    )
+    .unwrap();
     vm.x[28] = ctx;
     vm.x[0] = 100;
     vm.run_until_ret(def_vas[0], 200_000).unwrap();
@@ -399,7 +408,7 @@ fn aarch64_store_consume_fuel_emulated_traps_and_zero_overhead() {
     );
     assert_eq!(vm.x[0] as i32, 5050);
     let rem1 = i64::from_le_bytes(
-        vm.read_bytes(ctx + OFF_STORE_FUEL as u64, 8)
+        vm.read_bytes(store_state + STORE_OFF_FUEL as u64, 8)
             .unwrap()
             .try_into()
             .unwrap(),
@@ -410,14 +419,14 @@ fn aarch64_store_consume_fuel_emulated_traps_and_zero_overhead() {
     );
 
     // Case 2: sum_loop(100) with fuel 25 -> TRAP_OUT_OF_FUEL, remaining fuel intact >= 0
-    vm.write_bytes(ctx + OFF_STORE_FUEL as u64, &25i64.to_le_bytes())
+    vm.write_bytes(store_state + STORE_OFF_FUEL as u64, &25i64.to_le_bytes())
         .unwrap();
     vm.x[28] = ctx;
     vm.x[0] = 100;
     vm.run_until_ret(def_vas[0], 200_000).unwrap();
     assert_eq!(vm.x[16] as u32, TRAP_OUT_OF_FUEL);
     let rem2 = i64::from_le_bytes(
-        vm.read_bytes(ctx + OFF_STORE_FUEL as u64, 8)
+        vm.read_bytes(store_state + STORE_OFF_FUEL as u64, 8)
             .unwrap()
             .try_into()
             .unwrap(),
@@ -428,14 +437,14 @@ fn aarch64_store_consume_fuel_emulated_traps_and_zero_overhead() {
     );
 
     // Case 3: spin(0) with fuel 50 -> TRAP_OUT_OF_FUEL, remaining fuel == 0
-    vm.write_bytes(ctx + OFF_STORE_FUEL as u64, &50i64.to_le_bytes())
+    vm.write_bytes(store_state + STORE_OFF_FUEL as u64, &50i64.to_le_bytes())
         .unwrap();
     vm.x[28] = ctx;
     vm.x[0] = 0;
     vm.run_until_ret(def_vas[2], 200_000).unwrap();
     assert_eq!(vm.x[16] as u32, TRAP_OUT_OF_FUEL);
     let rem3 = i64::from_le_bytes(
-        vm.read_bytes(ctx + OFF_STORE_FUEL as u64, 8)
+        vm.read_bytes(store_state + STORE_OFF_FUEL as u64, 8)
             .unwrap()
             .try_into()
             .unwrap(),
@@ -443,14 +452,14 @@ fn aarch64_store_consume_fuel_emulated_traps_and_zero_overhead() {
     assert_eq!(rem3, 0);
 
     // Case 4: nested call_sum(100) with fuel 25 -> TRAP_OUT_OF_FUEL propagated cleanly
-    vm.write_bytes(ctx + OFF_STORE_FUEL as u64, &25i64.to_le_bytes())
+    vm.write_bytes(store_state + STORE_OFF_FUEL as u64, &25i64.to_le_bytes())
         .unwrap();
     vm.x[28] = ctx;
     vm.x[0] = 100;
     vm.run_until_ret(def_vas[1], 200_000).unwrap();
     assert_eq!(vm.x[16] as u32, TRAP_OUT_OF_FUEL);
     let rem4 = i64::from_le_bytes(
-        vm.read_bytes(ctx + OFF_STORE_FUEL as u64, 8)
+        vm.read_bytes(store_state + STORE_OFF_FUEL as u64, 8)
             .unwrap()
             .try_into()
             .unwrap(),
@@ -458,14 +467,14 @@ fn aarch64_store_consume_fuel_emulated_traps_and_zero_overhead() {
     assert!((0..=25).contains(&rem4));
 
     // Case 5: i64::MIN initial fuel -> immediate TRAP_OUT_OF_FUEL, i64::MIN intact
-    vm.write_bytes(ctx + OFF_STORE_FUEL as u64, &i64::MIN.to_le_bytes())
+    vm.write_bytes(store_state + STORE_OFF_FUEL as u64, &i64::MIN.to_le_bytes())
         .unwrap();
     vm.x[28] = ctx;
     vm.x[0] = 1;
     vm.run_until_ret(def_vas[0], 200_000).unwrap();
     assert_eq!(vm.x[16] as u32, TRAP_OUT_OF_FUEL);
     let rem5 = i64::from_le_bytes(
-        vm.read_bytes(ctx + OFF_STORE_FUEL as u64, 8)
+        vm.read_bytes(store_state + STORE_OFF_FUEL as u64, 8)
             .unwrap()
             .try_into()
             .unwrap(),
