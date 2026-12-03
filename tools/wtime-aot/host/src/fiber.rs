@@ -188,9 +188,84 @@ std::arch::global_asm!(
     "    brk #1",
 );
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(all(target_arch = "x86_64", target_os = "windows"))]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl wtime_fiber_switch",
+    "wtime_fiber_switch:",
+    "    push rbp",
+    "    push rbx",
+    "    push rdi",
+    "    push rsi",
+    "    push r12",
+    "    push r13",
+    "    push r14",
+    "    push r15",
+    "    sub rsp, 0xc8",
+    "    stmxcsr [rsp + 0x00]",
+    "    fnstcw [rsp + 0x04]",
+    "    mov rax, qword ptr gs:[0x08]",
+    "    mov [rsp + 0x08], rax",
+    "    mov rax, qword ptr gs:[0x10]",
+    "    mov [rsp + 0x10], rax",
+    "    mov rax, qword ptr gs:[0x1478]",
+    "    mov [rsp + 0x18], rax",
+    "    movups [rsp + 0x20], xmm6",
+    "    movups [rsp + 0x30], xmm7",
+    "    movups [rsp + 0x40], xmm8",
+    "    movups [rsp + 0x50], xmm9",
+    "    movups [rsp + 0x60], xmm10",
+    "    movups [rsp + 0x70], xmm11",
+    "    movups [rsp + 0x80], xmm12",
+    "    movups [rsp + 0x90], xmm13",
+    "    movups [rsp + 0xa0], xmm14",
+    "    movups [rsp + 0xb0], xmm15",
+    "    mov [rcx], rsp",
+    "    mov rsp, rdx",
+    "    movups xmm6, [rsp + 0x20]",
+    "    movups xmm7, [rsp + 0x30]",
+    "    movups xmm8, [rsp + 0x40]",
+    "    movups xmm9, [rsp + 0x50]",
+    "    movups xmm10, [rsp + 0x60]",
+    "    movups xmm11, [rsp + 0x70]",
+    "    movups xmm12, [rsp + 0x80]",
+    "    movups xmm13, [rsp + 0x90]",
+    "    movups xmm14, [rsp + 0xa0]",
+    "    movups xmm15, [rsp + 0xb0]",
+    "    mov rax, [rsp + 0x08]",
+    "    mov qword ptr gs:[0x08], rax",
+    "    mov rax, [rsp + 0x10]",
+    "    mov qword ptr gs:[0x10], rax",
+    "    mov rax, [rsp + 0x18]",
+    "    mov qword ptr gs:[0x1478], rax",
+    "    ldmxcsr [rsp + 0x00]",
+    "    fldcw [rsp + 0x04]",
+    "    add rsp, 0xc8",
+    "    pop r15",
+    "    pop r14",
+    "    pop r13",
+    "    pop r12",
+    "    pop rsi",
+    "    pop rdi",
+    "    pop rbx",
+    "    pop rbp",
+    "    ret",
+    ".p2align 4",
+    ".globl wtime_fiber_trampoline",
+    "wtime_fiber_trampoline:",
+    "    sub rsp, 32",
+    "    mov rcx, r13",
+    "    call r12",
+    "    ud2",
+);
+
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
 ))]
 unsafe extern "C" {
     fn wtime_fiber_switch(old_sp: *mut usize, new_sp: usize);
@@ -226,29 +301,51 @@ impl FiberStack {
             .checked_add(usable_bytes)
             .ok_or_else(|| Error::msg("fiber stack total size overflow"))?;
 
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                total_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(Error::msg("failed to allocate guarded guest fiber stack"));
-        }
-        // Bottom page is strictly `PROT_NONE` so fiber stack overflow faults deterministically.
-        let rc = unsafe { libc::mprotect(ptr, guard_bytes, libc::PROT_NONE) };
-        if rc != 0 {
-            unsafe {
-                let _ = libc::munmap(ptr, total_bytes);
+        #[cfg(unix)]
+        let base = {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    total_bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr == libc::MAP_FAILED {
+                return Err(Error::msg("failed to allocate guarded guest fiber stack"));
             }
-            return Err(Error::msg("failed to install PROT_NONE fiber guard page"));
-        }
+            // Bottom page is strictly `PROT_NONE` so fiber stack overflow faults deterministically.
+            let rc = unsafe { libc::mprotect(ptr, guard_bytes, libc::PROT_NONE) };
+            if rc != 0 {
+                unsafe {
+                    let _ = libc::munmap(ptr, total_bytes);
+                }
+                return Err(Error::msg("failed to install PROT_NONE fiber guard page"));
+            }
+            ptr.cast::<u8>()
+        };
+        #[cfg(windows)]
+        let base = {
+            // Reserve `total_bytes` (`PAGE_NOACCESS`), then commit only the usable stack above
+            // the bottom guard page so the guard page stays uncommitted `PAGE_NOACCESS`.
+            let ptr = unsafe { crate::os_windows::reserve_region(total_bytes) };
+            if ptr.is_null() {
+                return Err(Error::msg("failed to reserve guarded guest fiber stack"));
+            }
+            let usable_ptr =
+                unsafe { ptr.cast::<u8>().add(guard_bytes).cast::<std::ffi::c_void>() };
+            if !unsafe { crate::os_windows::commit_rw_pages(usable_ptr, usable_bytes) } {
+                unsafe {
+                    let _ = crate::os_windows::release_region(ptr);
+                }
+                return Err(Error::msg("failed to commit guarded guest fiber stack"));
+            }
+            ptr.cast::<u8>()
+        };
         Ok(Self {
-            base: ptr.cast::<u8>(),
+            base,
             total_bytes,
             guard_bytes,
             usable_bytes,
@@ -290,7 +387,7 @@ impl FiberStack {
         if discard > 0 {
             // Discard cold lower stack pages (`lo .. lo + discard`).
             unsafe {
-                reset_private_pages(lo as *mut libc::c_void, discard);
+                reset_private_pages(lo as *mut std::ffi::c_void, discard);
             }
         }
         if keep > 0 {
@@ -328,6 +425,39 @@ impl FiberStack {
         init_sp
     }
 
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(crate) unsafe fn init_context(
+        &mut self,
+        entry: extern "C" fn(*mut FiberRunState) -> !,
+        arg: *mut FiberRunState,
+    ) -> usize {
+        let hi = self.usable_hi();
+        let lo = self.usable_lo();
+        let dealloc = self.base as usize;
+        debug_assert_eq!(hi & 15, 0);
+        let init_sp = hi - 0x110;
+        unsafe {
+            std::ptr::write_bytes(init_sp as *mut u8, 0, 0x110);
+            // `[init_sp + 0x00]` = mxcsr (`0x1f80`), `[init_sp + 0x04]` = x87 fcw (`0x037f`)
+            // `[init_sp + 0x08]` = TEB StackBase (`hi`)
+            // `[init_sp + 0x10]` = TEB StackLimit (`lo`)
+            // `[init_sp + 0x18]` = TEB DeallocationStack (`self.base`)
+            // `[init_sp + 0x20..0xc0]` = xmm6..xmm15 (zeroed)
+            // `[init_sp + 0xd8]` = r13 = arg
+            // `[init_sp + 0xe0]` = r12 = entry
+            // `[init_sp + 0x108]` = return address (`wtime_fiber_trampoline`)
+            *(init_sp as *mut u32) = 0x1f80;
+            *((init_sp + 0x04) as *mut u16) = 0x037f;
+            *((init_sp + 0x08) as *mut usize) = hi;
+            *((init_sp + 0x10) as *mut usize) = lo;
+            *((init_sp + 0x18) as *mut usize) = dealloc;
+            *((init_sp + 0xd8) as *mut usize) = arg as usize;
+            *((init_sp + 0xe0) as *mut usize) = entry as usize;
+            *((init_sp + 0x108) as *mut usize) = wtime_fiber_trampoline as *const () as usize;
+        }
+        init_sp
+    }
+
     #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
     pub(crate) unsafe fn init_context(
         &mut self,
@@ -353,8 +483,13 @@ impl FiberStack {
 impl Drop for FiberStack {
     fn drop(&mut self) {
         if !self.base.is_null() && self.total_bytes > 0 {
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(self.base.cast(), self.total_bytes);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(self.base.cast());
             }
             self.base = std::ptr::null_mut();
             self.total_bytes = 0;
@@ -516,9 +651,12 @@ pub(crate) fn suspend_current_fiber() -> Result<()> {
         std::ptr::null_mut()
     };
 
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "windows", target_arch = "x86_64")
     ))]
     unsafe {
         wtime_fiber_switch(&mut ctrl.fiber_sp, ctrl.host_sp);
@@ -577,7 +715,28 @@ pub(crate) fn block_on_fiber<F: Future>(fut: F) -> Result<F::Output> {
 /// so GC-during-suspend relocates all live WasmGC roots on the suspended fiber stack, wakes the
 /// current task's `Waker`, suspends back to the host executor, and refills the next quantum on
 /// resume. Never suspends while inside a synchronous host callback (`sync_host_callback_depth > 0`).
+#[cfg(target_arch = "x86_64")]
+pub(crate) extern "sysv64" fn store_fuel_yield_cb(
+    store_ptr: *mut StoreState,
+    ctx_ptr: *mut u8,
+    ret_rsp: u64,
+    cost: u64,
+) -> u32 {
+    store_fuel_yield_impl(store_ptr, ctx_ptr, ret_rsp, cost)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 pub(crate) extern "C" fn store_fuel_yield_cb(
+    store_ptr: *mut StoreState,
+    ctx_ptr: *mut u8,
+    ret_rsp: u64,
+    cost: u64,
+) -> u32 {
+    store_fuel_yield_impl(store_ptr, ctx_ptr, ret_rsp, cost)
+}
+
+#[inline(always)]
+fn store_fuel_yield_impl(
     store_ptr: *mut StoreState,
     _ctx_ptr: *mut u8,
     ret_rsp: u64,
@@ -748,9 +907,12 @@ extern "C" fn fiber_call_entry(state_ptr: *mut FiberRunState) -> ! {
     state.ctrl.root_frame = std::ptr::null_mut();
     state.ctrl.finished = true;
 
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "windows", target_arch = "x86_64")
     ))]
     unsafe {
         wtime_fiber_switch(&mut state.ctrl.fiber_sp, state.ctrl.host_sp);
@@ -924,9 +1086,12 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
             outcome: None,
         });
 
-        #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(any(
+            all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "windows", target_arch = "x86_64")
         ))]
         {
             let state_ptr = run_state.as_mut() as *mut FiberRunState;
@@ -976,9 +1141,12 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
             return Poll::Ready(Err(err));
         }
 
-        #[cfg(not(all(
-            any(target_os = "linux", target_os = "macos"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(not(any(
+            all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "windows", target_arch = "x86_64")
         )))]
         {
             let _ = cx;
@@ -987,13 +1155,16 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
             this.stack.take();
             this.run_state.take();
             return Poll::Ready(Err(Error::msg(
-                "guest fibers require Linux or macOS on x86-64 or AArch64",
+                "guest fibers require Linux/macOS (x86-64/AArch64) or Windows (x86-64)",
             )));
         }
 
-        #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(any(
+            all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "windows", target_arch = "x86_64")
         ))]
         {
             if !this.started && !this.rooted_args.is_empty() {
@@ -1079,9 +1250,12 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
 
 impl<Results> Drop for CallAsync<'_, Results> {
     fn drop(&mut self) {
-        #[cfg(all(
-            any(target_os = "linux", target_os = "macos"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(any(
+            all(
+                any(target_os = "linux", target_os = "macos"),
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(target_os = "windows", target_arch = "x86_64")
         ))]
         if self.started
             && !self.completed

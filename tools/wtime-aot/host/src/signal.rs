@@ -34,10 +34,134 @@ impl Default for SigJmpBuf {
     }
 }
 
+#[cfg(unix)]
 unsafe extern "C" {
     #[cfg_attr(target_os = "linux", link_name = "__sigsetjmp")]
     pub(crate) fn sigsetjmp(env: *mut SigJmpBuf, savemask: libc::c_int) -> libc::c_int;
     pub(crate) fn siglongjmp(env: *mut SigJmpBuf, val: libc::c_int) -> !;
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+std::arch::global_asm!(
+    ".text",
+    ".p2align 4",
+    ".globl wtime_win_try_call",
+    ".seh_proc wtime_win_try_call",
+    "wtime_win_try_call:",
+    "    sub rsp, 40",
+    "    .seh_stackalloc 40",
+    "    .seh_endprologue",
+    "    mov [rcx + 0x00], rbx",
+    "    mov [rcx + 0x08], rbp",
+    "    mov [rcx + 0x10], rdi",
+    "    mov [rcx + 0x18], rsi",
+    "    mov [rcx + 0x20], r12",
+    "    mov [rcx + 0x28], r13",
+    "    mov [rcx + 0x30], r14",
+    "    mov [rcx + 0x38], r15",
+    "    lea rax, [rsp + 48]",
+    "    mov [rcx + 0x40], rax",
+    "    mov rax, [rsp + 40]",
+    "    mov [rcx + 0x48], rax",
+    "    stmxcsr [rcx + 0x50]",
+    "    fnstcw [rcx + 0x54]",
+    "    movups [rcx + 0x60], xmm6",
+    "    movups [rcx + 0x70], xmm7",
+    "    movups [rcx + 0x80], xmm8",
+    "    movups [rcx + 0x90], xmm9",
+    "    movups [rcx + 0xa0], xmm10",
+    "    movups [rcx + 0xb0], xmm11",
+    "    movups [rcx + 0xc0], xmm12",
+    "    movups [rcx + 0xd0], xmm13",
+    "    movups [rcx + 0xe0], xmm14",
+    "    movups [rcx + 0xf0], xmm15",
+    "    mov rcx, r8",
+    "    call rdx",
+    "    xor eax, eax",
+    "    add rsp, 40",
+    "    ret",
+    ".seh_endproc",
+    ".p2align 4",
+    ".globl wtime_win_longjmp",
+    "wtime_win_longjmp:",
+    "    cld",
+    "    mov eax, edx",
+    "    test eax, eax",
+    "    jnz 2f",
+    "    mov eax, 1",
+    "2:",
+    "    mov rbx, [rcx + 0x00]",
+    "    mov rbp, [rcx + 0x08]",
+    "    mov rdi, [rcx + 0x10]",
+    "    mov rsi, [rcx + 0x18]",
+    "    mov r12, [rcx + 0x20]",
+    "    mov r13, [rcx + 0x28]",
+    "    mov r14, [rcx + 0x30]",
+    "    mov r15, [rcx + 0x38]",
+    "    ldmxcsr [rcx + 0x50]",
+    "    fnclex",
+    "    fldcw [rcx + 0x54]",
+    "    movups xmm6, [rcx + 0x60]",
+    "    movups xmm7, [rcx + 0x70]",
+    "    movups xmm8, [rcx + 0x80]",
+    "    movups xmm9, [rcx + 0x90]",
+    "    movups xmm10, [rcx + 0xa0]",
+    "    movups xmm11, [rcx + 0xb0]",
+    "    movups xmm12, [rcx + 0xc0]",
+    "    movups xmm13, [rcx + 0xd0]",
+    "    movups xmm14, [rcx + 0xe0]",
+    "    movups xmm15, [rcx + 0xf0]",
+    "    mov r8, [rcx + 0x48]",
+    "    mov rsp, [rcx + 0x40]",
+    "    jmp r8",
+);
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "C" {
+    fn wtime_win_try_call(
+        env: *mut SigJmpBuf,
+        body: unsafe extern "C" fn(*mut std::ffi::c_void),
+        arg: *mut std::ffi::c_void,
+    ) -> i32;
+    fn wtime_win_longjmp(env: *mut SigJmpBuf, val: i32) -> !;
+}
+
+/// Runs a non-dropping guest entry closure inside a Win64 `wtime_win_try_call` boundary.
+///
+/// Returns `Some(status)` on normal return, or `None` if `wtime_veh_handler` unwound via
+/// `wtime_win_longjmp`. Using an opaque `extern "C"` call trampoline avoids any LLVM
+/// `returns_twice` optimization hazard on Windows.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline(always)]
+pub(crate) unsafe fn win_try_call<F: FnOnce() -> u32>(
+    jmp_buf: *mut SigJmpBuf,
+    f: F,
+) -> Option<u32> {
+    struct Payload<F> {
+        f: std::mem::MaybeUninit<F>,
+        out: u32,
+    }
+    unsafe extern "C" fn thunk<F: FnOnce() -> u32>(arg: *mut std::ffi::c_void) {
+        let p = unsafe { &mut *arg.cast::<Payload<F>>() };
+        let f = unsafe { p.f.assume_init_read() };
+        p.out = f();
+    }
+    let mut payload = Payload {
+        f: std::mem::MaybeUninit::new(f),
+        out: 0,
+    };
+    let trapped = unsafe {
+        wtime_win_try_call(
+            jmp_buf,
+            thunk::<F>,
+            std::ptr::addr_of_mut!(payload).cast::<std::ffi::c_void>(),
+        )
+    };
+    if trapped == 0 {
+        Some(payload.out)
+    } else {
+        None
+    }
 }
 
 /// Maximum number of raw return/fault PCs recorded in-place during a signal trap.
@@ -50,6 +174,10 @@ pub(crate) struct ActiveWasmFrame {
     pub(crate) jmp_buf: std::mem::MaybeUninit<SigJmpBuf>,
     pub(crate) store_ptr: *mut StoreState,
     pub(crate) trap_code: u32,
+    /// Set by `wtime_veh_handler` on `EXCEPTION_STACK_OVERFLOW` so the unwound caller restores
+    /// the OS thread's `PAGE_GUARD` via `_resetstkoflw()` once back on safe stack space.
+    #[cfg(windows)]
+    pub(crate) os_stack_overflow: bool,
     /// Lower bound of the current OS thread stack (0 if unknown / custom fiber) for stack-guard classification.
     pub(crate) stack_lo: usize,
     /// Upper bound of the current OS thread stack (0 if unknown / custom fiber) for stack-scan validation.
@@ -160,6 +288,8 @@ thread_local! {
     static ALTSTACK_READY: Cell<bool> = const { Cell::new(false) };
     #[cfg(unix)]
     static THREAD_ALTSTACK: ThreadAltStack = ThreadAltStack::install_if_needed();
+    #[cfg(windows)]
+    static WIN_STACK_GUARANTEE_READY: Cell<bool> = const { Cell::new(false) };
     static THREAD_ALTSTACK_TOKEN: u64 = {
         ensure_thread_altstack();
         NEXT_THREAD_ALTSTACK_TOKEN.fetch_add(1, Ordering::Relaxed)
@@ -174,7 +304,8 @@ pub(crate) fn current_thread_altstack_token() -> u64 {
     THREAD_ALTSTACK_TOKEN.with(|&tok| tok)
 }
 
-/// Ensures the current OS thread has an alternate signal stack installed before entering guest code.
+/// Ensures the current OS thread has an alternate signal stack (or Windows stack guarantee)
+/// installed before entering guest code.
 #[inline]
 pub(crate) fn ensure_thread_altstack() {
     #[cfg(unix)]
@@ -182,6 +313,15 @@ pub(crate) fn ensure_thread_altstack() {
         ALTSTACK_READY.with(|ready| {
             if !ready.get() {
                 THREAD_ALTSTACK.with(|_| {});
+                ready.set(true);
+            }
+        });
+    }
+    #[cfg(windows)]
+    {
+        WIN_STACK_GUARANTEE_READY.with(|ready| {
+            if !ready.get() {
+                crate::os_windows::ensure_thread_stack_guarantee(64 * 1024);
                 ready.set(true);
             }
         });
@@ -285,7 +425,8 @@ pub(crate) unsafe fn update_active_frames_code_ranges(
     all(
         any(target_os = "linux", target_os = "macos"),
         any(target_arch = "x86_64", target_arch = "aarch64")
-    )
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
 ))]
 #[inline]
 unsafe fn lookup_pinned_code_range(
@@ -556,8 +697,14 @@ impl InterruptHandle {
             slot.len.store(r.rw_len, Ordering::Relaxed);
             slot.armed.store(true, Ordering::Release);
             // SAFETY: `[r.base, r.base + r.rw_len)` is a live committed RW region owned by the Store.
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::mprotect(r.base as *mut libc::c_void, r.rw_len, libc::PROT_NONE);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ =
+                    crate::os_windows::protect_noaccess(r.base as *mut std::ffi::c_void, r.rw_len);
             }
         }
     }
@@ -585,12 +732,17 @@ impl InterruptHandle {
                 .armed
                 .store(false, Ordering::Release);
             // SAFETY: Restores RW permissions on the Store's own committed mapping.
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::mprotect(
                     r.base as *mut libc::c_void,
                     r.rw_len,
                     libc::PROT_READ | libc::PROT_WRITE,
                 );
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::protect_rw(r.base as *mut std::ffi::c_void, r.rw_len);
             }
         }
         self.state.any_protected.store(false, Ordering::Release);
@@ -634,12 +786,17 @@ impl InterruptHandle {
             INTERRUPT_SLOTS[r.slot_idx]
                 .armed
                 .store(false, Ordering::Release);
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::mprotect(
                     r.base as *mut libc::c_void,
                     r.rw_len,
                     libc::PROT_READ | libc::PROT_WRITE,
                 );
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::protect_rw(r.base as *mut std::ffi::c_void, r.rw_len);
             }
         }
         self.state.any_protected.store(false, Ordering::Release);
@@ -651,16 +808,21 @@ impl InterruptHandle {
     }
 }
 
-// ---- Process-wide signal installation ----
+// ---- Process-wide signal / VEH installation ----
 
 static INSTALL_ONCE: Once = Once::new();
+#[cfg(unix)]
 static mut PREV_SIGSEGV: libc::sigaction = unsafe { std::mem::zeroed() };
+#[cfg(unix)]
 static mut PREV_SIGBUS: libc::sigaction = unsafe { std::mem::zeroed() };
+#[cfg(unix)]
 static mut PREV_SIGFPE: libc::sigaction = unsafe { std::mem::zeroed() };
+#[cfg(unix)]
 static mut PREV_SIGILL: libc::sigaction = unsafe { std::mem::zeroed() };
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(unix, target_arch = "aarch64"))]
 static mut PREV_SIGTRAP: libc::sigaction = unsafe { std::mem::zeroed() };
 
+#[cfg(unix)]
 pub(crate) fn ensure_signal_handlers_installed() {
     INSTALL_ONCE.call_once(|| unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -675,6 +837,20 @@ pub(crate) fn ensure_signal_handlers_installed() {
         libc::sigaction(libc::SIGTRAP, &sa, std::ptr::addr_of_mut!(PREV_SIGTRAP));
     });
 }
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(crate) fn ensure_signal_handlers_installed() {
+    INSTALL_ONCE.call_once(|| unsafe {
+        let handle = crate::os_windows::AddVectoredExceptionHandler(1, wtime_veh_handler);
+        assert!(
+            !handle.is_null(),
+            "wtime-aot-host: AddVectoredExceptionHandler failed"
+        );
+    });
+}
+
+#[cfg(not(any(unix, all(target_os = "windows", target_arch = "x86_64"))))]
+pub(crate) fn ensure_signal_handlers_installed() {}
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[inline]
@@ -716,9 +892,12 @@ unsafe fn ucontext_pc_sp_lr(ucontext: *const libc::c_void) -> (usize, usize, usi
     }
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
 ))]
 #[inline]
 unsafe fn push_bt_pc(frame: *mut ActiveWasmFrame, len: &mut usize, pc: usize) {
@@ -771,9 +950,12 @@ pub(crate) unsafe fn is_call_return_pc(code_start: usize, code_end: usize, ret_p
     }
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
 ))]
 #[inline]
 fn stack_word_in_bounds(addr: usize, stack_low: usize, limit: usize, stack_hi: usize) -> bool {
@@ -784,9 +966,12 @@ fn stack_word_in_bounds(addr: usize, stack_low: usize, limit: usize, stack_hi: u
         && (stack_hi == 0 || limit <= stack_hi)
 }
 
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
 ))]
 unsafe fn walk_safepoint_pcs_signal_safe(
     frame: *mut ActiveWasmFrame,
@@ -860,9 +1045,12 @@ unsafe fn walk_safepoint_pcs_signal_safe(
 
 /// Captures only the single faulting PC without dereferencing any stack memory (used for
 /// `Trap::StackOverflow` / stack-guard faults where `sp` may lie in an unmapped guard page).
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
 ))]
 #[inline]
 unsafe fn capture_fault_pc_only_backtrace(frame: *mut ActiveWasmFrame, pc: usize) {
@@ -874,9 +1062,12 @@ unsafe fn capture_fault_pc_only_backtrace(frame: *mut ActiveWasmFrame, pc: usize
 }
 
 /// Async-signal-safe Wasm backtrace capture using `ActiveWasmFrame::backtrace_pcs` + `SafepointsV3`.
-#[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
-    any(target_arch = "x86_64", target_arch = "aarch64")
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
 ))]
 unsafe fn capture_signal_backtrace(frame: *mut ActiveWasmFrame, pc: usize, sp: usize, lr: usize) {
     let mut len = 0usize;
@@ -1111,6 +1302,147 @@ unsafe extern "C" fn trap_signal_handler(
     }
 }
 
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+unsafe fn redirect_context_to_longjmp(
+    ctx: *mut crate::os_windows::Context,
+    jmp_buf: *mut SigJmpBuf,
+) {
+    unsafe {
+        (*ctx).rip = wtime_win_longjmp as *const () as usize as u64;
+        (*ctx).rcx = jmp_buf as usize as u64;
+        (*ctx).rdx = 1;
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+unsafe extern "system" fn wtime_veh_handler(
+    info: *mut crate::os_windows::ExceptionPointers,
+) -> i32 {
+    use crate::os_windows::*;
+
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let record = unsafe { (*info).exception_record };
+    let ctx = unsafe { (*info).context_record };
+    if record.is_null() || ctx.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    let code = unsafe { (*record).exception_code };
+    if !matches!(
+        code,
+        EXCEPTION_ACCESS_VIOLATION
+            | EXCEPTION_ILLEGAL_INSTRUCTION
+            | EXCEPTION_INT_DIVIDE_BY_ZERO
+            | EXCEPTION_INT_OVERFLOW
+            | EXCEPTION_STACK_OVERFLOW
+    ) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    let pc = unsafe { (*ctx).rip as usize };
+    let sp = unsafe { (*ctx).rsp as usize };
+    let fault_addr =
+        if code == EXCEPTION_ACCESS_VIOLATION && unsafe { (*record).number_parameters } >= 2 {
+            unsafe { (*record).exception_information[1] }
+        } else {
+            0
+        };
+
+    let frame = ACTIVE_FRAME.with(Cell::get);
+    let in_wasm = if !frame.is_null() {
+        (unsafe { lookup_pinned_code_range(frame, pc).is_some() }) || is_in_wasm_code(pc)
+    } else {
+        false
+    };
+
+    // 1. Check if this access violation hit an `InterruptHandle`-protected region.
+    if code == EXCEPTION_ACCESS_VIOLATION && fault_addr != 0 {
+        for slot in &INTERRUPT_SLOTS {
+            if !slot.armed.load(Ordering::Acquire) {
+                continue;
+            }
+            let s = slot.start.load(Ordering::Acquire);
+            let len = slot.len.load(Ordering::Acquire);
+            if s != 0 && len != 0 && fault_addr >= s && fault_addr < s.saturating_add(len) {
+                slot.armed.store(false, Ordering::Release);
+                unsafe {
+                    let _ = protect_rw(s as *mut std::ffi::c_void, len);
+                }
+                if !in_wasm {
+                    // Host Rust code touched the protected page first: retry cleanly.
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+                if !frame.is_null() {
+                    unsafe {
+                        capture_signal_backtrace(frame, pc, sp, 0);
+                        (*frame).trap_code = TRAP_INTERRUPT_CODE;
+                        redirect_context_to_longjmp(ctx, (*frame).jmp_buf.as_mut_ptr());
+                    }
+                    return EXCEPTION_CONTINUE_EXECUTION;
+                }
+            }
+        }
+    }
+
+    // 2. Intercept Wasm faults (and OS stack overflow while `ACTIVE_FRAME` is active) cleanly
+    //    by redirecting `ContextRecord` to `wtime_win_longjmp` and exiting the VEH dispatcher.
+    if (in_wasm || code == EXCEPTION_STACK_OVERFLOW) && !frame.is_null() {
+        let stack_lo = unsafe { (*frame).stack_lo };
+        let is_stack_guard_fault = code == EXCEPTION_ACCESS_VIOLATION
+            && fault_addr >= 4096
+            && ((stack_lo != 0
+                && fault_addr < stack_lo
+                && stack_lo.saturating_sub(fault_addr) <= 256 * 1024)
+                || (sp != 0 && sp.abs_diff(fault_addr) <= 4096));
+        let trap_code: u32 = match code {
+            EXCEPTION_STACK_OVERFLOW => {
+                unsafe { (*frame).os_stack_overflow = true };
+                wtime_aot::x64::TRAP_CALL_STACK as u32
+            }
+            EXCEPTION_ACCESS_VIOLATION => {
+                if is_stack_guard_fault {
+                    wtime_aot::x64::TRAP_CALL_STACK as u32
+                } else if fault_addr < 4096 {
+                    wtime_aot::x64::TRAP_UNREACHABLE as u32
+                } else {
+                    wtime_aot::x64::TRAP_OOB as u32
+                }
+            }
+            EXCEPTION_INT_DIVIDE_BY_ZERO => wtime_aot::x64::TRAP_DIV_ZERO as u32,
+            EXCEPTION_INT_OVERFLOW => wtime_aot::x64::TRAP_INT_OVERFLOW as u32,
+            EXCEPTION_ILLEGAL_INSTRUCTION => {
+                let store_ptr = unsafe { (*frame).store_ptr };
+                let stored = if !store_ptr.is_null() {
+                    unsafe { (*store_ptr).last_trap_code }
+                } else {
+                    0
+                };
+                if stored != 0 {
+                    stored
+                } else {
+                    wtime_aot::x64::TRAP_UNREACHABLE as u32
+                }
+            }
+            _ => return EXCEPTION_CONTINUE_SEARCH,
+        };
+        unsafe {
+            if trap_code == wtime_aot::x64::TRAP_CALL_STACK as u32 {
+                capture_fault_pc_only_backtrace(frame, pc);
+            } else {
+                capture_signal_backtrace(frame, pc, sp, 0);
+            }
+            (*frame).trap_code = trap_code;
+            redirect_context_to_longjmp(ctx, (*frame).jmp_buf.as_mut_ptr());
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    EXCEPTION_CONTINUE_SEARCH
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1161,43 +1493,56 @@ mod tests {
         handle.cancel();
     }
 
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos"),
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "macos"),
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "windows", target_arch = "x86_64")
     ))]
     #[test]
     fn signal_backtrace_uses_only_pinned_ranges_and_validated_stack_bounds() {
         let page = crate::memory::host_page_size();
-        // Map a 2-page region: [guard_page (PROT_NONE) | stack_page (PROT_READ|PROT_WRITE)].
-        let two_pages = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                page * 2,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        // Map a 2-page region: [guard_page (NOACCESS) | stack_page (RW)].
+        #[cfg(unix)]
+        let (two_pages, unpinned_page) = {
+            let two = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    page * 2,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(two, libc::MAP_FAILED);
+            assert_eq!(unsafe { libc::mprotect(two, page, libc::PROT_NONE) }, 0);
+            let unpinned = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    page,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(unpinned, libc::MAP_FAILED);
+            (two, unpinned)
         };
-        assert_ne!(two_pages, libc::MAP_FAILED);
-        assert_eq!(
-            unsafe { libc::mprotect(two_pages, page, libc::PROT_NONE) },
-            0
-        );
+        #[cfg(windows)]
+        let (two_pages, unpinned_page) = {
+            let two = unsafe { crate::os_windows::reserve_region(page * 2) };
+            assert!(!two.is_null());
+            assert!(unsafe {
+                crate::os_windows::commit_rw_pages((two as usize + page) as *mut _, page)
+            });
+            let unpinned = unsafe { crate::os_windows::reserve_region(page) };
+            assert!(!unpinned.is_null());
+            (two, unpinned)
+        };
 
-        // Also map an unrelated PROT_NONE range and register it ONLY in global CODE_TABLE
-        // (never in the active frame's pinned code ranges).
-        let unpinned_page = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                page,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(unpinned_page, libc::MAP_FAILED);
         let unpinned_start = unpinned_page as usize;
         let unpinned_end = unpinned_start + page;
         let global_slot = register_global_code_range(unpinned_start, unpinned_end).unwrap();
@@ -1230,7 +1575,7 @@ mod tests {
         let stack_hi = stack_page + page;
         let stop_rsp = stack_page + 128;
         let sp = stack_page + 32;
-        // Write a bogus unpinned PC (pointing into PROT_NONE!) before the real pinned return PC.
+        // Write a bogus unpinned PC (pointing into NOACCESS!) before the real pinned return PC.
         let bogus_unpinned_pc = unpinned_start + 16;
         unsafe {
             *(sp as *mut usize) = bogus_unpinned_pc;
@@ -1250,6 +1595,8 @@ mod tests {
             jmp_buf: std::mem::MaybeUninit::uninit(),
             store_ptr: store_state_ptr,
             trap_code: 0,
+            #[cfg(windows)]
+            os_stack_overflow: false,
             stack_lo: stack_page,
             stack_hi,
             stack_floor: stack_page,
@@ -1260,7 +1607,7 @@ mod tests {
         };
 
         // 1. Valid `sp` inside readable stack: ignores `bogus_unpinned_pc` without dereferencing
-        //    its PROT_NONE mapping, and still captures `pinned_ret_pc`.
+        //    its NOACCESS mapping, and still captures `pinned_ret_pc`.
         unsafe { capture_signal_backtrace(&mut frame, fault_pc, sp, 0) };
         let pcs = unsafe {
             std::slice::from_raw_parts(
@@ -1270,7 +1617,7 @@ mod tests {
         };
         assert_eq!(pcs, &[fault_pc, pinned_ret_pc]);
 
-        // 2. Out-of-bounds `sp` inside the PROT_NONE guard page (below `stack_lo` while still
+        // 2. Out-of-bounds `sp` inside the NOACCESS guard page (below `stack_lo` while still
         //    within 16 MiB of `stop_rsp`): must NOT dereference guard memory and must record only
         //    the single faulting PC.
         frame.backtrace_len = 0;
@@ -1296,9 +1643,15 @@ mod tests {
         assert_eq!(pcs, &[fault_pc]);
 
         unregister_global_code_range(global_slot);
+        #[cfg(unix)]
         unsafe {
             let _ = libc::munmap(unpinned_page, page);
             let _ = libc::munmap(two_pages, page * 2);
+        }
+        #[cfg(windows)]
+        unsafe {
+            let _ = crate::os_windows::release_region(unpinned_page);
+            let _ = crate::os_windows::release_region(two_pages);
         }
     }
 }

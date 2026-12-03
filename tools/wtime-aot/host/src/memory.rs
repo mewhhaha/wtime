@@ -14,15 +14,25 @@ use crate::types::MemoryType;
 pub(crate) fn host_page_size() -> usize {
     static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PAGE_SIZE.get_or_init(|| {
-        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        assert!(size > 0);
-        size as usize
+        #[cfg(unix)]
+        {
+            let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            assert!(size > 0);
+            size as usize
+        }
+        #[cfg(windows)]
+        {
+            crate::os_windows::page_size()
+        }
     })
 }
 
 /// Discard exclusive, page-aligned anonymous RW pages. A subsequent read must
 /// return zero even when the OS cannot satisfy a discard request.
-pub(crate) unsafe fn reset_private_pages(ptr: *mut libc::c_void, len: usize) {
+pub(crate) unsafe fn reset_private_pages(ptr: *mut std::ffi::c_void, len: usize) {
+    if len == 0 {
+        return;
+    }
     #[cfg(target_os = "linux")]
     if unsafe { libc::madvise(ptr, len, libc::MADV_DONTNEED) } == 0 {
         return;
@@ -41,6 +51,13 @@ pub(crate) unsafe fn reset_private_pages(ptr: *mut libc::c_void, len: usize) {
     {
         return;
     }
+    #[cfg(windows)]
+    if unsafe { crate::os_windows::decommit_pages(ptr, len) } {
+        if !unsafe { crate::os_windows::commit_rw_pages(ptr, len) } {
+            std::process::abort();
+        }
+        return;
+    }
     unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, len) };
 }
 
@@ -53,7 +70,7 @@ const MAX_MEM32_PAGES: u64 = 65_536;
 // Linux supports zero-copy page aliases of shareable anonymous mappings.
 #[cfg(target_os = "linux")]
 const ALIAS_MAPPING_FLAGS: libc::c_int = libc::MAP_SHARED | libc::MAP_NORESERVE;
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 const ALIAS_MAPPING_FLAGS: libc::c_int = libc::MAP_PRIVATE;
 
 /// An optional aggregate cap on committed linear memory bytes. Clones share the same
@@ -233,37 +250,51 @@ impl PrivateMemoryData {
 
         // Reuse a scrubbed `PROT_NONE` warm reservation from the Engine pool when eligible
         // (never recycle `MAP_SHARED` aliasable mappings, which may have external view aliases).
-        let (base, reused_from_pool): (*mut libc::c_void, bool) = if !aliasable
+        let (base, reused_from_pool): (*mut std::ffi::c_void, bool) = if !aliasable
             && reserve_bytes == PRIVATE_RESERVE_BYTES
             && let Some(ref permit) = pool_permit
             && let Some(mut slot) = permit.pop_warm(reserve_bytes)
         {
-            let ptr = slot.base.cast::<libc::c_void>();
+            let ptr = slot.base.cast::<std::ffi::c_void>();
             slot.base = std::ptr::null_mut();
             slot.reserve_bytes = 0;
             (ptr, true)
         } else {
-            // SAFETY: Reserve `PROT_NONE` anonymous private address space (zero physical RAM committed).
-            let ptr = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    reserve_bytes,
-                    libc::PROT_NONE,
-                    libc::MAP_ANONYMOUS
-                        | if aliasable {
-                            ALIAS_MAPPING_FLAGS
-                        } else {
-                            libc::MAP_PRIVATE
-                        },
-                    -1,
-                    0,
-                )
+            #[cfg(unix)]
+            let ptr = {
+                // SAFETY: Reserve `PROT_NONE` anonymous private address space (zero physical RAM committed).
+                let p = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        reserve_bytes,
+                        libc::PROT_NONE,
+                        libc::MAP_ANONYMOUS
+                            | if aliasable {
+                                ALIAS_MAPPING_FLAGS
+                            } else {
+                                libc::MAP_PRIVATE
+                            },
+                        -1,
+                        0,
+                    )
+                };
+                if p == libc::MAP_FAILED {
+                    return Err(Error::msg(
+                        "failed to reserve virtual address space for linear memory",
+                    ));
+                }
+                p
             };
-            if ptr == libc::MAP_FAILED {
-                return Err(Error::msg(
-                    "failed to reserve virtual address space for linear memory",
-                ));
-            }
+            #[cfg(windows)]
+            let ptr = {
+                let p = unsafe { crate::os_windows::reserve_region(reserve_bytes) };
+                if p.is_null() {
+                    return Err(Error::msg(
+                        "failed to reserve virtual address space for linear memory",
+                    ));
+                }
+                p
+            };
             (ptr, false)
         };
         #[cfg(target_os = "linux")]
@@ -279,7 +310,8 @@ impl PrivateMemoryData {
         let _ = reused_from_pool;
         if init_commit > 0 {
             crate::mpk::ensure_host_access(mpk_pkey);
-            let rc = unsafe {
+            #[cfg(unix)]
+            let commit_ok = unsafe {
                 if let Some(pkey) = mpk_pkey {
                     crate::mpk::pkey_mprotect(
                         base,
@@ -290,10 +322,17 @@ impl PrivateMemoryData {
                 } else {
                     libc::mprotect(base, init_commit, libc::PROT_READ | libc::PROT_WRITE)
                 }
-            };
-            if rc != 0 {
+            } == 0;
+            #[cfg(windows)]
+            let commit_ok = unsafe { crate::os_windows::commit_rw_pages(base, init_commit) };
+            if !commit_ok {
+                #[cfg(unix)]
                 unsafe {
                     let _ = libc::munmap(base, reserve_bytes);
+                }
+                #[cfg(windows)]
+                unsafe {
+                    let _ = crate::os_windows::release_region(base);
                 }
                 return Err(Error::msg("failed to commit initial linear memory pages"));
             }
@@ -350,8 +389,9 @@ impl PrivateMemoryData {
             let added = target_commit - prev_committed;
             let charge = self.account.reserve(added).ok()?;
             crate::mpk::ensure_host_access(self.mpk_pkey);
-            // SAFETY: Within the reserved `mmap` range `[base, base + reserve_bytes)`.
-            let rc = unsafe {
+            // SAFETY: Within the reserved virtual range `[base, base + reserve_bytes)`.
+            #[cfg(unix)]
+            let commit_ok = unsafe {
                 if let Some(pkey) = self.mpk_pkey {
                     crate::mpk::pkey_mprotect(
                         self.desc.base.add(prev_committed).cast(),
@@ -366,8 +406,12 @@ impl PrivateMemoryData {
                         libc::PROT_READ | libc::PROT_WRITE,
                     )
                 }
+            } == 0;
+            #[cfg(windows)]
+            let commit_ok = unsafe {
+                crate::os_windows::commit_rw_pages(self.desc.base.add(prev_committed).cast(), added)
             };
-            if rc != 0 {
+            if !commit_ok {
                 return None;
             }
             charge.commit();
@@ -497,8 +541,8 @@ impl Drop for PrivateMemoryData {
                 && self.reserve_bytes == PRIVATE_RESERVE_BYTES
                 && let Some(ref permit) = self.pool_permit
             {
-                let mut clean_ok = true;
-                if self.committed_bytes > 0 {
+                #[cfg(unix)]
+                let clean_ok = if self.committed_bytes > 0 {
                     // Ensure pages are RW in case an interrupt left them PROT_NONE, then
                     // zero/discard them and restore strict PROT_NONE guard semantics.
                     let rw_ok = unsafe {
@@ -511,7 +555,7 @@ impl Drop for PrivateMemoryData {
                     if rw_ok {
                         crate::mpk::ensure_host_access(self.mpk_pkey);
                         unsafe { reset_private_pages(base.cast(), self.committed_bytes) };
-                        clean_ok = unsafe {
+                        let rc = unsafe {
                             if self.mpk_pkey.is_some() {
                                 crate::mpk::pkey_mprotect(
                                     base.cast(),
@@ -522,11 +566,23 @@ impl Drop for PrivateMemoryData {
                             } else {
                                 libc::mprotect(base.cast(), self.committed_bytes, libc::PROT_NONE)
                             }
-                        } == 0;
+                        };
+                        rc == 0
                     } else {
-                        clean_ok = false;
+                        false
                     }
-                }
+                } else {
+                    true
+                };
+                #[cfg(windows)]
+                let clean_ok = if self.committed_bytes > 0 {
+                    // `MEM_DECOMMIT` works even on `PAGE_NOACCESS` pages, drops physical RAM +
+                    // commit charge, restores inaccessible guard semantics, and guarantees zero
+                    // pages on next `MEM_COMMIT`.
+                    unsafe { crate::os_windows::decommit_pages(base.cast(), self.committed_bytes) }
+                } else {
+                    true
+                };
                 if clean_ok {
                     permit.push_warm(PooledMemoryReservation {
                         base,
@@ -535,9 +591,14 @@ impl Drop for PrivateMemoryData {
                     return;
                 }
             }
-            // SAFETY: Matches `mmap` in `PrivateMemoryData::new`.
+            // SAFETY: Matches reservation in `PrivateMemoryData::new`.
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(base.cast(), self.reserve_bytes);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(base.cast());
             }
         }
     }
@@ -589,6 +650,7 @@ pub(crate) struct SharedMemoryInner {
     pub(crate) ty: MemoryType,
     /// Stable `StoreMemDesc` shared by all threads/instances pointing to this shared memory.
     pub(crate) desc: Box<StoreMemDesc>,
+    #[cfg(unix)]
     reserve_bytes: usize,
     committed_bytes: AtomicUsize,
     grow_mu: Mutex<()>,
@@ -605,8 +667,13 @@ unsafe impl Sync for SharedMemoryInner {}
 impl Drop for SharedMemoryInner {
     fn drop(&mut self) {
         if !self.desc.base.is_null() {
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(self.desc.base.cast(), self.reserve_bytes);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(self.desc.base.cast());
             }
         }
     }
@@ -652,21 +719,35 @@ impl SharedMemoryInner {
             .saturating_add(32 << 20)
             .max(PRIVATE_RESERVE_BYTES);
 
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                reserve_bytes,
-                libc::PROT_NONE,
-                ALIAS_MAPPING_FLAGS | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        #[cfg(unix)]
+        let base = {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    reserve_bytes,
+                    libc::PROT_NONE,
+                    ALIAS_MAPPING_FLAGS | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(Error::msg(
+                    "failed to reserve virtual address space for shared memory",
+                ));
+            }
+            p
         };
-        if base == libc::MAP_FAILED {
-            return Err(Error::msg(
-                "failed to reserve virtual address space for shared memory",
-            ));
-        }
+        #[cfg(windows)]
+        let base = {
+            let p = unsafe { crate::os_windows::reserve_region(reserve_bytes) };
+            if p.is_null() {
+                return Err(Error::msg(
+                    "failed to reserve virtual address space for shared memory",
+                ));
+            }
+            p
+        };
         #[cfg(target_os = "linux")]
         if init_bytes <= 1024 * 1024 {
             let nohp_len = (1024 * 1024).min(reserve_bytes);
@@ -675,11 +756,20 @@ impl SharedMemoryInner {
             }
         }
         if init_commit > 0 {
-            let rc =
-                unsafe { libc::mprotect(base, init_commit, libc::PROT_READ | libc::PROT_WRITE) };
-            if rc != 0 {
+            #[cfg(unix)]
+            let commit_ok =
+                unsafe { libc::mprotect(base, init_commit, libc::PROT_READ | libc::PROT_WRITE) }
+                    == 0;
+            #[cfg(windows)]
+            let commit_ok = unsafe { crate::os_windows::commit_rw_pages(base, init_commit) };
+            if !commit_ok {
+                #[cfg(unix)]
                 unsafe {
                     let _ = libc::munmap(base, reserve_bytes);
+                }
+                #[cfg(windows)]
+                unsafe {
+                    let _ = crate::os_windows::release_region(base);
                 }
                 return Err(Error::msg("failed to commit initial shared memory pages"));
             }
@@ -696,6 +786,7 @@ impl SharedMemoryInner {
             account,
             ty,
             desc,
+            #[cfg(unix)]
             reserve_bytes,
             committed_bytes: AtomicUsize::new(init_commit),
             grow_mu: Mutex::new(()),
@@ -753,15 +844,20 @@ impl SharedMemoryInner {
         if target_commit > prev_committed {
             let added = target_commit - prev_committed;
             let charge = self.account.reserve(added)?;
-            let rc = unsafe {
+            #[cfg(unix)]
+            let commit_ok = unsafe {
                 libc::mprotect(
                     self.desc.base.add(prev_committed).cast(),
                     added,
                     libc::PROT_READ | libc::PROT_WRITE,
                 )
+            } == 0;
+            #[cfg(windows)]
+            let commit_ok = unsafe {
+                crate::os_windows::commit_rw_pages(self.desc.base.add(prev_committed).cast(), added)
             };
-            if rc != 0 {
-                return Err(Error::msg("shared memory mprotect commit failed"));
+            if !commit_ok {
+                return Err(Error::msg("shared memory commit failed"));
             }
             charge.commit();
             self.committed_bytes.store(target_commit, Ordering::Release);
@@ -931,6 +1027,7 @@ struct PrivateViewMapping {
 
 impl Drop for PrivateViewMapping {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
         if self.len != 0 {
             unsafe {
                 libc::munmap(self.base as *mut libc::c_void, self.len);
@@ -991,7 +1088,9 @@ pub struct SharedMemoryView {
     destination: SharedMemory,
     #[cfg(target_os = "linux")]
     offset: usize,
+    #[cfg(target_os = "linux")]
     length: usize,
+    #[cfg(target_os = "linux")]
     backup: usize,
 }
 
@@ -1119,6 +1218,7 @@ impl Drop for SharedMemoryView {
     fn drop(&mut self) {
         // restore consumes this object. If it failed (or the caller retired the arena),
         // the kernel still owns the duplicate mapping at its destination; only release the backup.
+        #[cfg(target_os = "linux")]
         if self.length != 0 {
             unsafe {
                 libc::munmap(self.backup as *mut libc::c_void, self.length);

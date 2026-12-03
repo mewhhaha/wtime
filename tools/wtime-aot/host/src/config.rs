@@ -878,8 +878,13 @@ unsafe impl Send for PooledMemoryReservation {}
 impl Drop for PooledMemoryReservation {
     fn drop(&mut self) {
         if !self.base.is_null() && self.reserve_bytes > 0 {
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(self.base.cast(), self.reserve_bytes);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(self.base.cast());
             }
         }
     }

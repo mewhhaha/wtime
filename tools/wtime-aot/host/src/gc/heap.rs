@@ -149,8 +149,13 @@ impl Drop for GcHeap {
             self.interrupt.remove_region(self.old_space_start(false));
             self.interrupt.remove_region(self.old_space_start(true));
             self.interrupt.remove_region(self.nursery_start());
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(self.arena_base as *mut libc::c_void, ARENA_TOTAL_BYTES);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(self.arena_base as *mut std::ffi::c_void);
             }
         }
     }
@@ -169,19 +174,31 @@ impl GcHeap {
             (((init_cap / 2).clamp(32 * 1024, 1024 * 1024).min(heap_cap) + 4095) & !4095)
                 .max(32 * 1024);
 
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                ARENA_TOTAL_BYTES,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
+        #[cfg(unix)]
+        let base = {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    ARENA_TOTAL_BYTES,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
+            }
+            p
         };
-        if base == libc::MAP_FAILED {
-            return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
-        }
+        #[cfg(windows)]
+        let base = {
+            let p = unsafe { crate::os_windows::reserve_region(ARENA_TOTAL_BYTES) };
+            if p.is_null() {
+                return Err(Error::msg("failed to reserve 16 GiB GC virtual arena"));
+            }
+            p
+        };
         let arena_base = base as usize;
         #[cfg(target_os = "linux")]
         unsafe {
@@ -202,30 +219,45 @@ impl GcHeap {
         let nursery_start = arena_base + NURSERY_OFFSET;
         let card_a_start = arena_base + CARD_TABLE_OFFSET;
 
-        let rc1 = unsafe {
-            libc::mprotect(
+        #[cfg(unix)]
+        let commit_ok = unsafe {
+            let rc1 = libc::mprotect(
                 arena_base as *mut libc::c_void,
                 old_a_commit,
                 libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
-        let rc2 = unsafe {
-            libc::mprotect(
+            );
+            let rc2 = libc::mprotect(
                 card_a_start as *mut libc::c_void,
                 old_a_card_commit,
                 libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
-        let rc3 = unsafe {
-            libc::mprotect(
+            );
+            let rc3 = libc::mprotect(
                 nursery_start as *mut libc::c_void,
                 nursery_commit,
                 libc::PROT_READ | libc::PROT_WRITE,
-            )
+            );
+            rc1 == 0 && rc2 == 0 && rc3 == 0
         };
-        if rc1 != 0 || rc2 != 0 || rc3 != 0 {
+        #[cfg(windows)]
+        let commit_ok = unsafe {
+            crate::os_windows::commit_rw_pages(arena_base as *mut std::ffi::c_void, old_a_commit)
+                && crate::os_windows::commit_rw_pages(
+                    card_a_start as *mut std::ffi::c_void,
+                    old_a_card_commit,
+                )
+                && crate::os_windows::commit_rw_pages(
+                    nursery_start as *mut std::ffi::c_void,
+                    nursery_commit,
+                )
+        };
+        if !commit_ok {
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(base, ARENA_TOTAL_BYTES);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(base);
             }
             return Err(Error::msg(
                 "failed to commit initial generational GC spaces",
@@ -408,11 +440,15 @@ impl GcHeap {
         let commit_needed = page_extent(SPACE_START_PAD + cap);
         let prev_commit = *self.old_commit_mut(is_b);
         if commit_needed > prev_commit {
-            let delta_ptr = (space_start + prev_commit) as *mut libc::c_void;
+            let delta_ptr = (space_start + prev_commit) as *mut std::ffi::c_void;
             let delta_len = commit_needed - prev_commit;
-            let rc =
-                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) };
-            if rc != 0 {
+            #[cfg(unix)]
+            let ok =
+                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) }
+                    == 0;
+            #[cfg(windows)]
+            let ok = unsafe { crate::os_windows::commit_rw_pages(delta_ptr, delta_len) };
+            if !ok {
                 return false;
             }
             *self.old_commit_mut(is_b) = commit_needed;
@@ -422,11 +458,15 @@ impl GcHeap {
         let prev_card = *self.old_card_commit_mut(is_b);
         if card_needed > prev_card {
             let card_start = self.card_table_start(is_b);
-            let delta_ptr = (card_start + prev_card) as *mut libc::c_void;
+            let delta_ptr = (card_start + prev_card) as *mut std::ffi::c_void;
             let delta_len = card_needed - prev_card;
-            let rc =
-                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) };
-            if rc != 0 {
+            #[cfg(unix)]
+            let ok =
+                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) }
+                    == 0;
+            #[cfg(windows)]
+            let ok = unsafe { crate::os_windows::commit_rw_pages(delta_ptr, delta_len) };
+            if !ok {
                 return false;
             }
             *self.old_card_commit_mut(is_b) = card_needed;
@@ -435,26 +475,30 @@ impl GcHeap {
     }
 
     /// Reclaims pages above `keep_commit` (or all pages if `keep_commit == 0`) from Old Space `is_b`
-    /// and its card table by discarding and protecting their pages.
+    /// and its card table by discarding and protecting/decommitting their pages.
     pub(crate) fn shrink_old_space(&mut self, is_b: bool, keep_commit: usize) {
         let space_start = self.old_space_start(is_b);
         let cur_commit = *self.old_commit_mut(is_b);
         if cur_commit > keep_commit {
             if keep_commit == 0 {
                 self.interrupt.remove_region(space_start);
+            } else {
+                self.interrupt.set_region(space_start, keep_commit);
             }
-            let tail_ptr = (space_start + keep_commit) as *mut libc::c_void;
+            let tail_ptr = (space_start + keep_commit) as *mut std::ffi::c_void;
             let tail_len = cur_commit - keep_commit;
+            #[cfg(unix)]
             unsafe {
                 crate::memory::reset_private_pages(tail_ptr, tail_len);
                 let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
             }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::decommit_pages(tail_ptr, tail_len);
+            }
             *self.old_commit_mut(is_b) = keep_commit;
             let dirty = self.old_dirty_mut(is_b);
             *dirty = (*dirty).min(keep_commit);
-            if keep_commit > 0 {
-                self.interrupt.set_region(space_start, keep_commit);
-            }
         }
         let keep_card = if keep_commit == 0 {
             0
@@ -464,11 +508,16 @@ impl GcHeap {
         let cur_card = *self.old_card_commit_mut(is_b);
         let card_start = self.card_table_start(is_b);
         if cur_card > keep_card {
-            let tail_ptr = (card_start + keep_card) as *mut libc::c_void;
+            let tail_ptr = (card_start + keep_card) as *mut std::ffi::c_void;
             let tail_len = cur_card - keep_card;
+            #[cfg(unix)]
             unsafe {
                 crate::memory::reset_private_pages(tail_ptr, tail_len);
                 let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::decommit_pages(tail_ptr, tail_len);
             }
             *self.old_card_commit_mut(is_b) = keep_card;
         }
@@ -484,11 +533,15 @@ impl GcHeap {
         let start = self.nursery_start();
         let needed = page_extent(SPACE_START_PAD + cap);
         if needed > self.nursery_commit {
-            let delta_ptr = (start + self.nursery_commit) as *mut libc::c_void;
+            let delta_ptr = (start + self.nursery_commit) as *mut std::ffi::c_void;
             let delta_len = needed - self.nursery_commit;
-            let rc =
-                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) };
-            if rc != 0 {
+            #[cfg(unix)]
+            let ok =
+                unsafe { libc::mprotect(delta_ptr, delta_len, libc::PROT_READ | libc::PROT_WRITE) }
+                    == 0;
+            #[cfg(windows)]
+            let ok = unsafe { crate::os_windows::commit_rw_pages(delta_ptr, delta_len) };
+            if !ok {
                 return false;
             }
             self.nursery_commit = needed;
@@ -502,15 +555,20 @@ impl GcHeap {
         let start = self.nursery_start();
         let keep_commit = page_extent(SPACE_START_PAD + cap);
         if self.nursery_commit > keep_commit {
-            let tail_ptr = (start + keep_commit) as *mut libc::c_void;
+            self.interrupt.set_region(start, keep_commit);
+            let tail_ptr = (start + keep_commit) as *mut std::ffi::c_void;
             let tail_len = self.nursery_commit - keep_commit;
+            #[cfg(unix)]
             unsafe {
                 crate::memory::reset_private_pages(tail_ptr, tail_len);
                 let _ = libc::mprotect(tail_ptr, tail_len, libc::PROT_NONE);
             }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::decommit_pages(tail_ptr, tail_len);
+            }
             self.nursery_commit = keep_commit;
             self.nursery_dirty = self.nursery_dirty.min(keep_commit);
-            self.interrupt.set_region(start, keep_commit);
         }
     }
 
@@ -527,7 +585,7 @@ impl GcHeap {
         if active_commit > used_aligned {
             unsafe {
                 crate::memory::reset_private_pages(
-                    (active_start + used_aligned) as *mut libc::c_void,
+                    (active_start + used_aligned) as *mut std::ffi::c_void,
                     active_commit - used_aligned,
                 );
             }
@@ -541,7 +599,7 @@ impl GcHeap {
                 let len = self.nursery_dirty.min(self.nursery_commit);
                 unsafe {
                     crate::memory::reset_private_pages(
-                        self.nursery_start() as *mut libc::c_void,
+                        self.nursery_start() as *mut std::ffi::c_void,
                         len,
                     );
                 }

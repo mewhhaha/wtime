@@ -1,6 +1,9 @@
 //! Train on one path, then enter every jump-table target and collect live roots
 //! in both native fragments using the serialized Store image.
-#![cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 
 use wtime_aot_host::{
     Caller, Config, Engine, Linker, Module, NativeOutlinePlan, NativeStartupFunction,

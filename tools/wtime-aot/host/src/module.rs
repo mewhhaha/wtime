@@ -3,13 +3,11 @@
 //! canonical types.
 
 use std::collections::HashMap;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 use std::ffi::CString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
-#[cfg(unix)]
-use std::os::unix::fs::FileExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -64,7 +62,7 @@ pub(crate) enum SoMapping {
         /// so `Module::serialize()` works without retaining a duplicate heap `Vec<u8>`.
         backing: Option<(Arc<File>, u64, usize)>,
     },
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     Dlopen {
         dl_handle: *mut libc::c_void,
         /// Optional temp file path if `memfd_create` was unavailable.
@@ -84,7 +82,7 @@ impl LoadedSo {
     fn backing(&self) -> Option<&(Arc<File>, u64, usize)> {
         match &self.mapping {
             SoMapping::Mmap { backing, .. } => backing.as_ref(),
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
             SoMapping::Dlopen { backing, .. } => backing.as_ref(),
         }
     }
@@ -101,7 +99,7 @@ impl Drop for LoadedSo {
         match &mut self.mapping {
             // The region is released after the code range is unregistered.
             SoMapping::Mmap { .. } => {}
-            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
             SoMapping::Dlopen {
                 dl_handle,
                 temp_path,
@@ -344,7 +342,10 @@ impl Module {
             ));
         }
         Self::validate(engine, wasm)?;
-        #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "macos", target_os = "windows"),
+            target_arch = "x86_64"
+        ))]
         {
             let opts = x64_store_options(engine, policy);
             let (bytes, ranges) = wtime_aot::x64::compile_wasm_to_x64_so_with_startup_layout(
@@ -373,14 +374,17 @@ impl Module {
             // SAFETY: the trusted compiler just produced this image for this Engine.
             Ok((unsafe { Self::from_so_bytes(engine, bytes)? }, ranges))
         }
-        #[cfg(not(all(
-            any(target_os = "linux", target_os = "macos"),
-            any(target_arch = "x86_64", target_arch = "aarch64")
+        #[cfg(not(any(
+            all(
+                any(target_os = "linux", target_os = "macos", target_os = "windows"),
+                target_arch = "x86_64"
+            ),
+            all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64")
         )))]
         {
             let _ = (wasm, policy, defined_order, outline, startup);
             Err(Error::msg(
-                "native startup layout requires x86-64 or AArch64 on Linux or macOS",
+                "native startup layout requires x86-64 (Linux/macOS/Windows) or AArch64 (Linux/macOS)",
             ))
         }
     }
@@ -590,10 +594,9 @@ impl Module {
                 &bytes.bytes[bytes.range.clone()],
             ));
         }
-        #[cfg(unix)]
         if let Some((file, offset, len)) = self.inner.so.backing() {
             let mut buf = vec![0u8; *len];
-            file.read_exact_at(&mut buf, *offset)?;
+            file_read_exact_at(file, &mut buf, *offset)?;
             return Ok(serialize_so_bytes(&self.inner.engine, &buf));
         }
         Err(Error::msg(
@@ -661,7 +664,7 @@ impl Module {
     ///
     /// Same trust contract as `Module::deserialize`.
     pub unsafe fn deserialize_open_file(engine: &Engine, mut file: File) -> Result<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let file_len = file.metadata()?.len();
             if file_len == 0 {
@@ -724,7 +727,7 @@ impl Module {
         // Fallback (e.g. legacy `WTMS0001` whose payload starts after a variable-length header):
         // map via temporary buffer without retaining `so_bytes` because `file` backs `serialize()`.
         let mut buf = vec![0u8; so_len];
-        file.read_exact_at(&mut buf, so_file_offset)?;
+        file_read_exact_at(&file, &mut buf, so_file_offset)?;
         let so = load_so_from_slice(
             engine,
             &buf,
@@ -1252,7 +1255,7 @@ fn write_jitdump_entries(inner: &ModuleInner) {
 }
 
 /// Parses an ELF64 `PT_NOTE` payload for an `NT_GNU_BUILD_ID` (`type == 3`, `name == b"GNU\0"`).
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(test, all(unix, any(target_arch = "x86_64", target_arch = "aarch64"))))]
 fn find_gnu_build_id_in_note_segment(note_bytes: &[u8], note_align: usize) -> Option<Vec<u8>> {
     const NT_GNU_BUILD_ID: u32 = 3;
     let align = if note_align == 8 { 8 } else { 4 };
@@ -1279,6 +1282,34 @@ fn find_gnu_build_id_in_note_segment(note_bytes: &[u8], note_align: usize) -> Op
     None
 }
 
+#[cfg(unix)]
+fn file_read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn file_read_exact_at(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        match file.seek_read(buf, offset) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => {
+                buf = &mut buf[n..];
+                offset += n as u64;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Reads ELF64 `NT_GNU_BUILD_ID` directly from an executable's ELF header and `PT_NOTE`
 /// program headers (a few KiB total, avoiding reading/hashing a multi-MB executable).
 #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1288,7 +1319,7 @@ fn read_elf_gnu_build_id(file: &File) -> Option<Vec<u8>> {
     const MAX_NOTE_BYTES: usize = 64 * 1024;
 
     let mut ehdr = [0u8; 64];
-    file.read_exact_at(&mut ehdr, 0).ok()?;
+    file_read_exact_at(file, &mut ehdr, 0).ok()?;
     if &ehdr[0..4] != b"\x7fELF" || ehdr[4] != 2 || ehdr[5] != 1 {
         return None;
     }
@@ -1301,7 +1332,7 @@ fn read_elf_gnu_build_id(file: &File) -> Option<Vec<u8>> {
         return None;
     }
     let mut phdrs = vec![0u8; e_phnum * 56];
-    file.read_exact_at(&mut phdrs, e_phoff).ok()?;
+    file_read_exact_at(file, &mut phdrs, e_phoff).ok()?;
     for i in 0..e_phnum {
         let base = i * 56;
         if read_u32_le(&phdrs, base)? != PT_NOTE {
@@ -1314,7 +1345,7 @@ fn read_elf_gnu_build_id(file: &File) -> Option<Vec<u8>> {
             continue;
         }
         let mut note_buf = vec![0u8; p_filesz];
-        if file.read_exact_at(&mut note_buf, p_offset).is_err() {
+        if file_read_exact_at(file, &mut note_buf, p_offset).is_err() {
             continue;
         }
         if let Some(build_id) = find_gnu_build_id_in_note_segment(&note_buf, p_align) {
@@ -1322,6 +1353,29 @@ fn read_elf_gnu_build_id(file: &File) -> Option<Vec<u8>> {
         }
     }
     None
+}
+
+/// Reads a compact PE32+ executable identity (COFF timestamp/machine/size + optional-header
+/// checksum/image size + file length) from the current Windows executable.
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn read_pe_cache_identity(file: &File) -> Option<[u8; 32]> {
+    let file_len = file.metadata().ok()?.len();
+    let mut dos = [0u8; 64];
+    file_read_exact_at(file, &mut dos, 0).ok()?;
+    if &dos[0..2] != b"MZ" {
+        return None;
+    }
+    let pe_off = u64::from(read_u32_le(&dos, 60)?);
+    // Read PE signature (4) + COFF header (20) + first 96 bytes of Optional Header (120 bytes total).
+    let mut pe = [0u8; 120];
+    file_read_exact_at(file, &mut pe, pe_off).ok()?;
+    if &pe[0..4] != b"PE\0\0" {
+        return None;
+    }
+    let mut h = wtime_aot::sha256::Sha256::new();
+    h.update(&file_len.to_le_bytes());
+    h.update(&pe);
+    Some(h.finish())
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -1348,10 +1402,24 @@ fn host_cache_salt() -> [u8; 32] {
                 return h.finish();
             }
         }
+        #[cfg(windows)]
+        {
+            if let Ok(exe_path) = std::env::current_exe()
+                && let Ok(exe_file) = File::open(&exe_path)
+                && let Some(pe_id) = read_pe_cache_identity(&exe_file)
+            {
+                h.update(b"PE-HEADER-ID\0");
+                h.update(&pe_id);
+                return h.finish();
+            }
+        }
+        #[cfg(target_os = "linux")]
         if let Ok(exe_bytes) = std::fs::read("/proc/self/exe") {
             h.update(&(exe_bytes.len() as u64).to_le_bytes());
             h.update(&exe_bytes);
-        } else if let Ok(exe_path) = std::env::current_exe()
+            return h.finish();
+        }
+        if let Ok(exe_path) = std::env::current_exe()
             && let Ok(exe_bytes) = std::fs::read(&exe_path)
         {
             h.update(&(exe_bytes.len() as u64).to_le_bytes());
@@ -1454,13 +1522,23 @@ pub(crate) fn compile_wasm_so(
     outline: &crate::NativeOutlinePlan,
 ) -> Result<Vec<u8>> {
     Module::validate(engine, wasm_bytes)?;
-    if !cfg!(all(
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        any(target_os = "linux", target_os = "macos")
+    if !cfg!(any(
+        all(
+            target_arch = "x86_64",
+            any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            )
+        ),
+        all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "macos")
+        )
     )) && !outline.is_empty()
     {
         return Err(Error::msg(
-            "native outlining requires x86-64 or AArch64 on Linux or macOS",
+            "native outlining requires x86-64 (Linux/macOS/Windows) or AArch64 (Linux/macOS)",
         ));
     }
     #[cfg(target_arch = "x86_64")]
@@ -1563,7 +1641,6 @@ fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usi
     Err(Error::msg("invalid serialized wtime-aot-host module magic"))
 }
 
-#[cfg(unix)]
 fn parse_serialized_envelope_file(
     engine: &Engine,
     file: &File,
@@ -1576,7 +1653,7 @@ fn parse_serialized_envelope_file(
     }
     let expected_ver = engine_version_bytes(engine);
     let mut tail = [0u8; 20];
-    file.read_exact_at(&mut tail, offset + (len - 20) as u64)?;
+    file_read_exact_at(file, &mut tail, offset + (len - 20) as u64)?;
     if tail[12..20] == SERIALIZED_MAGIC_V2 {
         let ver_len = u32::from_le_bytes(tail[0..4].try_into().unwrap()) as usize;
         let so_len = u64::from_le_bytes(tail[4..12].try_into().unwrap()) as usize;
@@ -1591,14 +1668,14 @@ fn parse_serialized_envelope_file(
             return Err(Error::msg("serialized module payload length mismatch"));
         }
         let mut ver = vec![0u8; ver_len];
-        file.read_exact_at(&mut ver, offset + so_len as u64)?;
+        file_read_exact_at(file, &mut ver, offset + so_len as u64)?;
         if ver.as_slice() != expected_ver.as_slice() {
             return Err(Error::msg("serialized module version mismatch with Engine"));
         }
         return Ok((0, so_len));
     }
     let mut head = [0u8; 12];
-    file.read_exact_at(&mut head, offset)?;
+    file_read_exact_at(file, &mut head, offset)?;
     if head[..8] == SERIALIZED_MAGIC_V1 {
         let ver_len = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
         if ver_len > MAX_VER_LEN {
@@ -1612,7 +1689,7 @@ fn parse_serialized_envelope_file(
             return Err(Error::msg("truncated serialized module header"));
         }
         let mut ver_and_len = vec![0u8; ver_len + 8];
-        file.read_exact_at(&mut ver_and_len, offset + 12)?;
+        file_read_exact_at(file, &mut ver_and_len, offset + 12)?;
         if &ver_and_len[..ver_len] != expected_ver.as_slice() {
             return Err(Error::msg("serialized module version mismatch with Engine"));
         }
@@ -1716,9 +1793,8 @@ fn locate_in_proc_self_exe(bytes: &[u8]) -> Option<(Arc<File>, u64)> {
         // Confirm identity by comparing the boundary 64-byte header and trailer (zero bulk fault).
         let mut hdr = [0u8; 64];
         let mut trl = [0u8; 64];
-        file.read_exact_at(&mut hdr, file_off).ok()?;
-        file.read_exact_at(&mut trl, file_off + (len - 64) as u64)
-            .ok()?;
+        file_read_exact_at(&file, &mut hdr, file_off).ok()?;
+        file_read_exact_at(&file, &mut trl, file_off + (len - 64) as u64).ok()?;
         if hdr != bytes[..64] || trl != bytes[len - 64..] {
             return None;
         }
@@ -1891,16 +1967,21 @@ impl MmapRegion {
 impl Drop for MmapRegion {
     fn drop(&mut self) {
         if !self.base.is_null() && self.len > 0 {
-            // SAFETY: This region owns the full mmap reservation. Any instance
+            // SAFETY: This region owns the full virtual reservation. Any instance
             // that can access it keeps the loaded module alive.
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(self.base.cast(), self.len);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(self.base.cast());
             }
         }
     }
 }
 
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+#[cfg(all(unix, not(all(target_os = "macos", target_arch = "aarch64"))))]
 #[inline]
 fn elf_flags_to_prot(flags: u32) -> libc::c_int {
     let mut prot = 0;
@@ -1914,6 +1995,24 @@ fn elf_flags_to_prot(flags: u32) -> libc::c_int {
         prot |= libc::PROT_EXEC;
     }
     prot
+}
+
+#[cfg(windows)]
+#[inline]
+fn elf_flags_to_win_protect(flags: u32) -> u32 {
+    use crate::os_windows::*;
+    let r = (flags & 4) != 0;
+    let w = (flags & 2) != 0;
+    let x = (flags & 1) != 0;
+    match (r, w, x) {
+        // W^X is already enforced by `parse_store_elf_headers_for`; fail closed if ever violated.
+        (_, true, true) => PAGE_NOACCESS,
+        (true, false, true) => PAGE_EXECUTE_READ,
+        (false, false, true) => PAGE_EXECUTE,
+        (_, true, false) => PAGE_READWRITE,
+        (true, false, false) => PAGE_READONLY,
+        (false, false, false) => PAGE_NOACCESS,
+    }
 }
 
 /// Resolves `wt_store_get_desc` from an already-mapped zero-relocation `StoreCdylib` ELF64 image.
@@ -2061,7 +2160,7 @@ fn load_so_mmap_file(
 ) -> Result<LoadedSo> {
     let probe_len = so_len.min(64 + 16 * 56);
     let mut probe = vec![0u8; probe_len];
-    file.read_exact_at(&mut probe, so_file_offset)?;
+    file_read_exact_at(&file, &mut probe, so_file_offset)?;
     let parsed = parse_store_elf_headers(&probe, so_len)?;
 
     let raw_base = unsafe {
@@ -2198,36 +2297,76 @@ fn populate_segments(region: &MmapRegion, parsed: &ParsedElfSo, so_bytes: &[u8])
             .ok_or_else(|| Error::msg("StoreCdylib segment size overflow"))?;
         let page_dst = unsafe { region.base().add(vaddr_floor) };
         let copy_dst = unsafe { region.base().add(seg.vaddr) };
-        let rc = unsafe {
-            libc::mprotect(
-                page_dst.cast(),
-                seg_map_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-            )
-        };
-        if rc != 0 {
-            return Err(Error::msg("mprotect RW for StoreCdylib segment failed"));
+        #[cfg(unix)]
+        {
+            let rc = unsafe {
+                libc::mprotect(
+                    page_dst.cast(),
+                    seg_map_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                )
+            };
+            if rc != 0 {
+                return Err(Error::msg("mprotect RW for StoreCdylib segment failed"));
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    so_bytes.as_ptr().add(seg.offset),
+                    copy_dst,
+                    seg.filesz,
+                );
+            }
+            #[cfg(target_arch = "aarch64")]
+            if (seg.flags & 1) != 0 {
+                unsafe { flush_icache_range(copy_dst, seg.filesz) };
+            }
+            let rc = unsafe {
+                libc::mprotect(page_dst.cast(), seg_map_len, elf_flags_to_prot(seg.flags))
+            };
+            if rc != 0 {
+                return Err(Error::msg("mprotect final prot for StoreCdylib failed"));
+            }
         }
-        unsafe {
-            std::ptr::copy_nonoverlapping(so_bytes.as_ptr().add(seg.offset), copy_dst, seg.filesz);
-        }
-        #[cfg(target_arch = "aarch64")]
-        if (seg.flags & 1) != 0 {
-            unsafe { flush_icache_range(copy_dst, seg.filesz) };
-        }
-        let rc =
-            unsafe { libc::mprotect(page_dst.cast(), seg_map_len, elf_flags_to_prot(seg.flags)) };
-        if rc != 0 {
-            return Err(Error::msg("mprotect final prot for StoreCdylib failed"));
+        #[cfg(windows)]
+        {
+            if !unsafe { crate::os_windows::commit_rw_pages(page_dst.cast(), seg_map_len) } {
+                return Err(Error::msg(
+                    "VirtualAlloc MEM_COMMIT RW for StoreCdylib segment failed",
+                ));
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    so_bytes.as_ptr().add(seg.offset),
+                    copy_dst,
+                    seg.filesz,
+                );
+            }
+            if !unsafe {
+                crate::os_windows::protect_pages(
+                    page_dst.cast(),
+                    seg_map_len,
+                    elf_flags_to_win_protect(seg.flags),
+                )
+            } {
+                return Err(Error::msg(
+                    "VirtualProtect final prot for StoreCdylib failed",
+                ));
+            }
+            if (seg.flags & 1) != 0 {
+                unsafe {
+                    crate::os_windows::flush_instruction_cache(copy_dst.cast(), seg.filesz);
+                }
+            }
         }
     }
 
     Ok(())
 }
 
-/// Direct anonymous `mmap` loader for an in-memory `StoreCdylib` ELF64 `.so` slice (avoids
-/// `/dev/shm` tmpfs copies and glibc `dlopen` global lock contention).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Direct anonymous virtual-memory loader for an in-memory `StoreCdylib` ELF64 `.so` slice
+/// (avoids `/dev/shm` tmpfs copies and glibc `dlopen` global lock contention, and enables
+/// zero-relocation SysV ELF64 execution directly on Windows x86-64 without `LoadLibrary`).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn load_so_mmap_slice(
     engine: &Engine,
     so_bytes: &[u8],
@@ -2244,22 +2383,37 @@ fn load_so_mmap_slice(
     };
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let region = {
-        let raw_base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                parsed.map_len,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        #[cfg(unix)]
+        let raw_base = {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    parsed.map_len,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p == libc::MAP_FAILED {
+                return Err(Error::msg(format!(
+                    "mmap for StoreCdylib slice failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            p
         };
-        if raw_base == libc::MAP_FAILED {
-            return Err(Error::msg(format!(
-                "mmap for StoreCdylib slice failed: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
+        #[cfg(windows)]
+        let raw_base = {
+            let p = unsafe { crate::os_windows::reserve_region(parsed.map_len) };
+            if p.is_null() {
+                return Err(Error::msg(format!(
+                    "VirtualAlloc reserve for StoreCdylib slice failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            p
+        };
         let region = MmapRegion {
             base: raw_base.cast::<u8>(),
             len: parsed.map_len,
@@ -2304,11 +2458,11 @@ fn load_so_from_slice(
     backing: Option<(Arc<File>, u64, usize)>,
     reported_image_len: Option<usize>,
 ) -> Result<LoadedSo> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
         load_so_mmap_slice(engine, so_bytes, backing, reported_image_len)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
     {
         parse_store_elf_headers(so_bytes, so_bytes.len())?;
         load_so_dlopen(engine, so_bytes, backing)
@@ -2338,7 +2492,7 @@ fn engine_version_bytes(engine: &Engine) -> Vec<u8> {
 
 /// Fallback ELF64 `.so` loader using a globally unique tmpfs (`/dev/shm`, fallback `temp_dir`)
 /// path + `dlopen`, then immediately unlinking the path once mapped.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn load_so_dlopen(
     engine: &Engine,
     so_bytes: &[u8],

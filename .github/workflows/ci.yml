@@ -127,6 +127,23 @@ jobs:
           cargo clippy --locked --all-targets --manifest-path tools/wtime-wasi-host/Cargo.toml -- -D warnings
           cargo doc --locked --no-deps --manifest-path tools/wtime-wasi-host/Cargo.toml
           cargo test --locked --manifest-path tools/wtime-wasi-host/Cargo.toml
+  wtime-aot-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+          components: rustfmt, clippy
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-aot/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path tools/wtime-aot/Cargo.toml --lib
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-aot/host/Cargo.toml -- -D warnings
+      - name: Check wtime-aot-host rustdoc builds cleanly with -D warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --manifest-path tools/wtime-aot/host/Cargo.toml
+      - run: cargo test --locked --manifest-path tools/wtime-aot/host/Cargo.toml
+      - run: cargo test --locked --doc --manifest-path tools/wtime-aot/host/Cargo.toml
   core-windows:
     runs-on: windows-latest
     steps:

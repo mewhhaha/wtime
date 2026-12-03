@@ -3027,7 +3027,10 @@ fn callee_saved_gc_regs_relocate_across_calls_reentry_and_tail_calls() {
     );
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 #[test]
 fn compact_v3_large_frame_roots_survive_minor_and_major_gc() {
     use std::fmt::Write as _;
@@ -3126,7 +3129,10 @@ fn compact_v3_large_frame_roots_survive_minor_and_major_gc() {
     assert_eq!(store.gc_major_count(), major_before + 1);
 }
 
-#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 fn store_safepoint_table(module: &Module) -> &[u8] {
     use wtime_aot_host::abi::{StoreModuleDesc, WtStoreGetDescFn};
 

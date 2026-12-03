@@ -1327,7 +1327,10 @@ unsafe fn collect_major_copying(
     if reclaim_old && req_bytes == 0 && store.gc.nursery_dirty > 0 {
         let len = store.gc.nursery_dirty.min(store.gc.nursery_commit);
         unsafe {
-            crate::memory::reset_private_pages(store.gc.nursery_start() as *mut libc::c_void, len);
+            crate::memory::reset_private_pages(
+                store.gc.nursery_start() as *mut std::ffi::c_void,
+                len,
+            );
         }
         store.gc.nursery_dirty = 0;
     }
@@ -1840,7 +1843,7 @@ pub(super) unsafe fn collect_major_mark_sweep(
                     if p_end > p_start {
                         unsafe {
                             crate::memory::reset_private_pages(
-                                p_start as *mut libc::c_void,
+                                p_start as *mut std::ffi::c_void,
                                 p_end - p_start,
                             );
                         }
@@ -1899,7 +1902,7 @@ pub(super) unsafe fn collect_major_mark_sweep(
     if active_commit > used_aligned && (reclaim_old || active_commit - used_aligned >= 64 * 1024) {
         unsafe {
             crate::memory::reset_private_pages(
-                (old_space_start + used_aligned) as *mut libc::c_void,
+                (old_space_start + used_aligned) as *mut std::ffi::c_void,
                 active_commit - used_aligned,
             );
         }
@@ -2048,7 +2051,10 @@ pub(super) unsafe fn collect_major_mark_sweep(
     if reclaim_old && req_bytes == 0 && store.gc.nursery_dirty > 0 {
         let len = store.gc.nursery_dirty.min(store.gc.nursery_commit);
         unsafe {
-            crate::memory::reset_private_pages(store.gc.nursery_start() as *mut libc::c_void, len);
+            crate::memory::reset_private_pages(
+                store.gc.nursery_start() as *mut std::ffi::c_void,
+                len,
+            );
         }
         store.gc.nursery_dirty = 0;
     }

@@ -169,6 +169,7 @@ pub(crate) fn guest_pkru_for_pkey(allowed_pkey: u8) -> u32 {
 
 /// Applies `mprotect` + hardware protection key tagging (`SYS_pkey_mprotect` on Linux x86-64).
 /// Passing `pkey == 0` resets pages back to default protection key `0` when MPK is supported.
+#[cfg(unix)]
 #[inline]
 pub(crate) unsafe fn pkey_mprotect(
     addr: *mut libc::c_void,

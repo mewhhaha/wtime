@@ -285,8 +285,13 @@ pub(crate) struct InstanceData {
 impl Drop for InstanceData {
     fn drop(&mut self) {
         if !self.elem_buf.is_null() && self.elem_buf_bytes > 0 {
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(self.elem_buf.cast(), self.elem_buf_bytes);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(self.elem_buf.cast());
             }
         }
     }
@@ -1189,10 +1194,15 @@ impl StoreInner {
     }
 }
 
-/// Returns cached `(stack_lo, stack_hi)` for the current OS pthread, if queryable.
+/// Returns cached `(stack_lo, stack_hi)` for the current OS thread, if queryable.
 pub(crate) fn current_os_thread_stack_bounds() -> Option<(usize, usize)> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     {
+        #[cfg(target_os = "windows")]
+        if crate::fiber::current_fiber_control().is_some() {
+            // Do not cache swapped guest-fiber TEB stack limits into the OS-thread slot.
+            return None;
+        }
         thread_local! {
             static OS_STACK_BOUNDS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
         }
@@ -1225,11 +1235,13 @@ pub(crate) fn current_os_thread_stack_bounds() -> Option<(usize, usize)> {
                     None
                 }
             };
+            #[cfg(target_os = "windows")]
+            let queried = crate::os_windows::current_thread_stack_limits();
             cell.set(queried);
             queried
         })
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         None
     }
@@ -1270,11 +1282,26 @@ fn current_thread_stack_floor_info(
 // C-ABI Callbacks Invoked Directly by Compiled `StoreCdylib` Machine Code
 // =========================================================================
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn store_gc_collect_cb(
+    store_ptr: *mut StoreState,
+    req_bytes: u64,
+    gc_call_ret_rsp: u64,
+) -> u32 {
+    store_gc_collect_impl(store_ptr, req_bytes, gc_call_ret_rsp)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn store_gc_collect_cb(
     store_ptr: *mut StoreState,
     req_bytes: u64,
     gc_call_ret_rsp: u64,
 ) -> u32 {
+    store_gc_collect_impl(store_ptr, req_bytes, gc_call_ret_rsp)
+}
+
+#[inline(always)]
+fn store_gc_collect_impl(store_ptr: *mut StoreState, req_bytes: u64, gc_call_ret_rsp: u64) -> u32 {
     let store = unsafe { &mut *(store_ptr as *mut StoreInner) };
     // Keep room for one small object after a guest trap. A retry can use it
     // to replace roots that kept the previous execution's heap live.
@@ -1300,7 +1327,26 @@ extern "C" fn store_gc_collect_cb(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn store_mem_grow_cb(
+    store_ptr: *mut StoreState,
+    mem_desc: *mut StoreMemDesc,
+    delta_pages: u64,
+) -> u64 {
+    store_mem_grow_impl(store_ptr, mem_desc, delta_pages)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn store_mem_grow_cb(
+    store_ptr: *mut StoreState,
+    mem_desc: *mut StoreMemDesc,
+    delta_pages: u64,
+) -> u64 {
+    store_mem_grow_impl(store_ptr, mem_desc, delta_pages)
+}
+
+#[inline(always)]
+fn store_mem_grow_impl(
     store_ptr: *mut StoreState,
     mem_desc: *mut StoreMemDesc,
     delta_pages: u64,
@@ -1330,7 +1376,30 @@ extern "C" fn store_mem_grow_cb(
     u64::MAX
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn store_atomic_wait_cb(
+    store_ptr: *mut StoreState,
+    host_ptr: *const u8,
+    expected: u64,
+    timeout_ns: i64,
+    is_64: u32,
+) -> i32 {
+    store_atomic_wait_impl(store_ptr, host_ptr, expected, timeout_ns, is_64)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn store_atomic_wait_cb(
+    store_ptr: *mut StoreState,
+    host_ptr: *const u8,
+    expected: u64,
+    timeout_ns: i64,
+    is_64: u32,
+) -> i32 {
+    store_atomic_wait_impl(store_ptr, host_ptr, expected, timeout_ns, is_64)
+}
+
+#[inline(always)]
+fn store_atomic_wait_impl(
     store_ptr: *mut StoreState,
     host_ptr: *const u8,
     expected: u64,
@@ -1344,11 +1413,26 @@ extern "C" fn store_atomic_wait_cb(
     sm.atomic_wait(host_ptr, expected, timeout_ns, is_64 != 0)
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn store_atomic_notify_cb(
+    store_ptr: *mut StoreState,
+    host_ptr: *const u8,
+    count: u32,
+) -> u32 {
+    store_atomic_notify_impl(store_ptr, host_ptr, count)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn store_atomic_notify_cb(
     store_ptr: *mut StoreState,
     host_ptr: *const u8,
     count: u32,
 ) -> u32 {
+    store_atomic_notify_impl(store_ptr, host_ptr, count)
+}
+
+#[inline(always)]
+fn store_atomic_notify_impl(store_ptr: *mut StoreState, host_ptr: *const u8, count: u32) -> u32 {
     let store = unsafe { &mut *(store_ptr as *mut StoreInner) };
     let Some(sm) = store.find_shared_memory_by_host_ptr(host_ptr) else {
         return 0;
@@ -1356,7 +1440,26 @@ extern "C" fn store_atomic_notify_cb(
     sm.atomic_notify(host_ptr, count)
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn store_exn_alloc_cb(
+    store_ptr: *mut StoreState,
+    global_tag_id: u32,
+    size_bytes: u32,
+) -> *mut u8 {
+    store_exn_alloc_impl(store_ptr, global_tag_id, size_bytes)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn store_exn_alloc_cb(
+    store_ptr: *mut StoreState,
+    global_tag_id: u32,
+    size_bytes: u32,
+) -> *mut u8 {
+    store_exn_alloc_impl(store_ptr, global_tag_id, size_bytes)
+}
+
+#[inline(always)]
+fn store_exn_alloc_impl(
     store_ptr: *mut StoreState,
     global_tag_id: u32,
     size_bytes: u32,
@@ -1399,7 +1502,28 @@ extern "C" fn store_exn_alloc_cb(
     ptr
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn store_table_grow_cb(
+    store_ptr: *mut StoreState,
+    table_desc: *mut StoreTableDesc,
+    init_val: u64,
+    delta: u64,
+) -> u64 {
+    store_table_grow_impl(store_ptr, table_desc, init_val, delta)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn store_table_grow_cb(
+    store_ptr: *mut StoreState,
+    table_desc: *mut StoreTableDesc,
+    init_val: u64,
+    delta: u64,
+) -> u64 {
+    store_table_grow_impl(store_ptr, table_desc, init_val, delta)
+}
+
+#[inline(always)]
+fn store_table_grow_impl(
     store_ptr: *mut StoreState,
     table_desc: *mut StoreTableDesc,
     init_val: u64,
@@ -1416,7 +1540,28 @@ extern "C" fn store_table_grow_cb(
     u64::MAX
 }
 
+#[cfg(target_arch = "x86_64")]
+extern "sysv64" fn store_host_call_cb(
+    store_ptr: *mut StoreState,
+    host_func_id: u32,
+    args_ptr: *const u64,
+    rets_ptr: *mut u64,
+) -> u32 {
+    store_host_call_impl(store_ptr, host_func_id, args_ptr, rets_ptr)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
 extern "C" fn store_host_call_cb(
+    store_ptr: *mut StoreState,
+    host_func_id: u32,
+    args_ptr: *const u64,
+    rets_ptr: *mut u64,
+) -> u32 {
+    store_host_call_impl(store_ptr, host_func_id, args_ptr, rets_ptr)
+}
+
+#[inline(always)]
+fn store_host_call_impl(
     store_ptr: *mut StoreState,
     host_func_id: u32,
     args_ptr: *const u64,

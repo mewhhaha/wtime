@@ -77,6 +77,7 @@ pub struct CanonicalTypeRegistry {
     pub(crate) infos: Vec<CanonTypeInfo>,
     /// Fixed virtual address slab of `MAX_CANON_TYPES` `StoreTypeDesc` slots (`4 MiB`).
     slab_ptr: *mut StoreTypeDesc,
+    #[cfg(unix)]
     slab_bytes: usize,
 }
 
@@ -88,9 +89,14 @@ unsafe impl Sync for CanonicalTypeRegistry {}
 impl Drop for CanonicalTypeRegistry {
     fn drop(&mut self) {
         if !self.slab_ptr.is_null() {
-            // SAFETY: `slab_ptr` came from `libc::mmap` with length `slab_bytes`.
+            // SAFETY: `slab_ptr` came from the OS anonymous allocation of length `slab_bytes`.
+            #[cfg(unix)]
             unsafe {
                 let _ = libc::munmap(self.slab_ptr.cast(), self.slab_bytes);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::release_region(self.slab_ptr.cast());
             }
         }
     }
@@ -99,32 +105,46 @@ impl Drop for CanonicalTypeRegistry {
 impl CanonicalTypeRegistry {
     pub fn new() -> Self {
         let slab_bytes = MAX_CANON_TYPES * std::mem::size_of::<StoreTypeDesc>();
-        // SAFETY: Anonymous private RW mapping; Linux commits physical pages lazily on demand.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                slab_bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        #[cfg(unix)]
+        let ptr = {
+            // SAFETY: Anonymous private RW mapping; OS commits physical pages lazily on demand.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    slab_bytes,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert!(
+                p != libc::MAP_FAILED,
+                "wtime-aot-host: failed to mmap CanonicalTypeRegistry slab"
+            );
+            #[cfg(target_os = "linux")]
+            unsafe {
+                // Keep the 4 MiB type-descriptor slab on 4 KiB base pages so sparse engines
+                // do not fault a 2 MiB transparent hugepage for a few KiB of canonical types.
+                let _ = libc::madvise(p, slab_bytes, libc::MADV_NOHUGEPAGE);
+            }
+            p
         };
-        assert!(
-            ptr != libc::MAP_FAILED,
-            "wtime-aot-host: failed to mmap CanonicalTypeRegistry slab"
-        );
-        #[cfg(target_os = "linux")]
-        unsafe {
-            // Keep the 4 MiB type-descriptor slab on 4 KiB base pages so sparse engines
-            // do not fault a 2 MiB transparent hugepage for a few KiB of canonical types.
-            let _ = libc::madvise(ptr, slab_bytes, libc::MADV_NOHUGEPAGE);
-        }
+        #[cfg(windows)]
+        let ptr = {
+            let p = unsafe { crate::os_windows::alloc_rw_region(slab_bytes) };
+            assert!(
+                !p.is_null(),
+                "wtime-aot-host: failed to VirtualAlloc CanonicalTypeRegistry slab"
+            );
+            p
+        };
         Self {
             previous_module: Default::default(),
             group_to_canon: HashMap::new(),
             infos: Vec::new(),
             slab_ptr: ptr.cast::<StoreTypeDesc>(),
+            #[cfg(unix)]
             slab_bytes,
         }
     }

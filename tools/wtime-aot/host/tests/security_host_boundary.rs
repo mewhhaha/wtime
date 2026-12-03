@@ -1,4 +1,5 @@
 //! Admission, resource accounting and signal handling through the public host API.
+#[cfg(unix)]
 use std::process::Command;
 
 use wtime_aot_host::{
@@ -188,6 +189,7 @@ fn rejected_elf_permissions_are_hard_errors_for_bytes_and_files() {
 }
 
 // Each subprocess starts with empty process-wide registries and pristine signal dispositions.
+#[cfg(unix)]
 fn isolated(test: &str) -> bool {
     if std::env::var("WTIME_BOUNDARY_CHILD").as_deref() == Ok(test) {
         return true;
@@ -246,6 +248,7 @@ fn signal_lookup_during_concurrent_load_and_drop() {
     });
 }
 
+#[cfg(unix)]
 #[test]
 fn signal_chain_preserves_ignored_disposition_with_siginfo() {
     if !isolated("signal_chain_preserves_ignored_disposition_with_siginfo") {

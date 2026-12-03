@@ -28,9 +28,11 @@ use crate::gc::{
 };
 use crate::memory::{PrivateMemoryData, SharedMemory};
 use crate::module::Module;
-use crate::signal::{
-    ActiveWasmFrame, ensure_thread_altstack, pop_active_frame, push_active_frame, sigsetjmp,
-};
+#[cfg(unix)]
+use crate::signal::sigsetjmp;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use crate::signal::win_try_call;
+use crate::signal::{ActiveWasmFrame, ensure_thread_altstack, pop_active_frame, push_active_frame};
 use crate::store::{
     ActiveCaller, AsContext, AsContextMut, DynamicTableData, ErasedHostCallback, HostFuncEntry,
     InstanceData, MemRef, StandaloneGlobalData, StoreContext, StoreContextMut, StoreInner,
@@ -759,6 +761,8 @@ pub(crate) fn invoke_store_func_on_fiber(
         jmp_buf: MaybeUninit::uninit(),
         store_ptr: store_state_ptr,
         trap_code: 0,
+        #[cfg(windows)]
+        os_stack_overflow: false,
         stack_lo: fiber_stack_lo,
         stack_hi: fiber_stack_hi,
         stack_floor: fiber_stack_floor as usize,
@@ -771,6 +775,7 @@ pub(crate) fn invoke_store_func_on_fiber(
     let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
     let status: u32 = unsafe {
         push_active_frame(&mut frame);
+        #[cfg(unix)]
         let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
             tramp(
                 fr.ctx_ptr,
@@ -786,6 +791,29 @@ pub(crate) fn invoke_store_func_on_fiber(
             inner.state.gc_init_roots_len = saved_init_len;
             inner.interrupt.restore_all_rw();
             frame.trap_code
+        };
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let rc = match win_try_call(frame.jmp_buf.as_mut_ptr(), || {
+            tramp(
+                fr.ctx_ptr,
+                fr.code_ptr,
+                args_buf.as_ptr(),
+                rets_buf.as_mut_ptr(),
+            )
+        }) {
+            Some(v) => v,
+            None => {
+                if frame.os_stack_overflow {
+                    crate::os_windows::reset_stack_overflow_guard();
+                }
+                mpk_guard.restore_now();
+                inner.state.gc_walk_stop_rsp = saved_stop;
+                inner.state.gc_stack_chain = saved_chain;
+                inner.state.gc_init_roots_ptr = saved_init_ptr;
+                inner.state.gc_init_roots_len = saved_init_len;
+                inner.interrupt.restore_all_rw();
+                frame.trap_code
+            }
         };
         pop_active_frame(&mut frame);
         rc
@@ -884,6 +912,8 @@ fn invoke_store_func_raw(
         jmp_buf: MaybeUninit::uninit(),
         store_ptr: store_state_ptr,
         trap_code: 0,
+        #[cfg(windows)]
+        os_stack_overflow: false,
         stack_lo: inner.stamped_stack_lo,
         stack_hi: inner.stamped_stack_hi,
         stack_floor: inner.stamped_stack_floor as usize,
@@ -896,6 +926,7 @@ fn invoke_store_func_raw(
     let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
     let status: u32 = unsafe {
         push_active_frame(&mut frame);
+        #[cfg(unix)]
         let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
             tramp(
                 fr.ctx_ptr,
@@ -912,6 +943,30 @@ fn invoke_store_func_raw(
             inner.state.gc_init_roots_len = saved_init_len;
             inner.interrupt.restore_all_rw();
             frame.trap_code
+        };
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let rc = match win_try_call(frame.jmp_buf.as_mut_ptr(), || {
+            tramp(
+                fr.ctx_ptr,
+                fr.code_ptr,
+                args_buf.as_ptr(),
+                rets_buf.as_mut_ptr(),
+            )
+        }) {
+            Some(v) => v,
+            None => {
+                // Unwound from VEH handler (Interrupt / Guard-page / StackOverflow / DivZero / IllegalInsn).
+                if frame.os_stack_overflow {
+                    crate::os_windows::reset_stack_overflow_guard();
+                }
+                mpk_guard.restore_now();
+                inner.state.gc_walk_stop_rsp = saved_stop;
+                inner.state.gc_stack_chain = saved_chain;
+                inner.state.gc_init_roots_ptr = saved_init_ptr;
+                inner.state.gc_init_roots_len = saved_init_len;
+                inner.interrupt.restore_all_rw();
+                frame.trap_code
+            }
         };
         pop_active_frame(&mut frame);
         rc
@@ -1529,23 +1584,35 @@ impl Instance {
         // Allocate the passive GC element buffer after fallible memory/table allocation.
         let (elem_buf, elem_buf_bytes) = if meta.gc_elem_buf_bytes > 0 {
             let sz = meta.gc_elem_buf_bytes as usize;
-            let p = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    sz,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                    -1,
-                    0,
-                )
+            #[cfg(unix)]
+            let p = {
+                let ptr = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        sz,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    )
+                };
+                if ptr == libc::MAP_FAILED {
+                    return Err(Error::msg("failed to allocate passive GC elem buffer"));
+                }
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    let _ = libc::madvise(ptr, sz, libc::MADV_NOHUGEPAGE);
+                }
+                ptr
             };
-            if p == libc::MAP_FAILED {
-                return Err(Error::msg("failed to allocate passive GC elem buffer"));
-            }
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let _ = libc::madvise(p, sz, libc::MADV_NOHUGEPAGE);
-            }
+            #[cfg(windows)]
+            let p = {
+                let ptr = unsafe { crate::os_windows::alloc_rw_region(sz) };
+                if ptr.is_null() {
+                    return Err(Error::msg("failed to allocate passive GC elem buffer"));
+                }
+                ptr
+            };
             (p.cast::<u8>(), sz)
         } else {
             (std::ptr::null_mut(), 0usize)
@@ -1748,6 +1815,8 @@ impl Instance {
             jmp_buf: MaybeUninit::uninit(),
             store_ptr: store_state_ptr,
             trap_code: 0,
+            #[cfg(windows)]
+            os_stack_overflow: false,
             stack_lo: inner.stamped_stack_lo,
             stack_hi: inner.stamped_stack_hi,
             stack_floor: inner.stamped_stack_floor as usize,
@@ -1759,6 +1828,7 @@ impl Instance {
         let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
         let status: u32 = unsafe {
             push_active_frame(&mut frame);
+            #[cfg(unix)]
             let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
                 init_fn(ctx_ptr)
             } else {
@@ -1769,6 +1839,22 @@ impl Instance {
                 inner.state.gc_init_roots_len = saved_init_len;
                 inner.interrupt.restore_all_rw();
                 frame.trap_code
+            };
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            let rc = match win_try_call(frame.jmp_buf.as_mut_ptr(), || init_fn(ctx_ptr)) {
+                Some(v) => v,
+                None => {
+                    if frame.os_stack_overflow {
+                        crate::os_windows::reset_stack_overflow_guard();
+                    }
+                    mpk_guard.restore_now();
+                    inner.state.gc_walk_stop_rsp = saved_stop;
+                    inner.state.gc_stack_chain = saved_chain;
+                    inner.state.gc_init_roots_ptr = saved_init_ptr;
+                    inner.state.gc_init_roots_len = saved_init_len;
+                    inner.interrupt.restore_all_rw();
+                    frame.trap_code
+                }
             };
             pop_active_frame(&mut frame);
             rc

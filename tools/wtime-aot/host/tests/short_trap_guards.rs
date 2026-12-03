@@ -1,5 +1,8 @@
 //! Exercise every taken and untaken guard in an unrolled guest function.
-#![cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
+#![cfg(all(
+    any(target_os = "linux", target_os = "macos", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 
 use wtime_aot_host::{
     Caller, Config, Engine, Linker, Module, OptLevel, Store, StoreContextRestore, Trap,

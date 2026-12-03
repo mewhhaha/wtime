@@ -64,6 +64,63 @@ pub struct StoreModuleDesc {
 
 const _: () = assert!(std::mem::size_of::<StoreModuleDesc>() == 96);
 
+/// `StoreState::gc_collect_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreGcCollectFn = extern "sysv64" fn(*mut StoreState, u64, u64) -> u32;
+/// `StoreState::gc_collect_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreGcCollectFn = extern "C" fn(*mut StoreState, u64, u64) -> u32;
+
+/// `StoreState::mem_grow_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreMemGrowFn = extern "sysv64" fn(*mut StoreState, *mut StoreMemDesc, u64) -> u64;
+/// `StoreState::mem_grow_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreMemGrowFn = extern "C" fn(*mut StoreState, *mut StoreMemDesc, u64) -> u64;
+
+/// `StoreState::atomic_wait_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreAtomicWaitFn = extern "sysv64" fn(*mut StoreState, *const u8, u64, i64, u32) -> i32;
+/// `StoreState::atomic_wait_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreAtomicWaitFn = extern "C" fn(*mut StoreState, *const u8, u64, i64, u32) -> i32;
+
+/// `StoreState::atomic_notify_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreAtomicNotifyFn = extern "sysv64" fn(*mut StoreState, *const u8, u32) -> u32;
+/// `StoreState::atomic_notify_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreAtomicNotifyFn = extern "C" fn(*mut StoreState, *const u8, u32) -> u32;
+
+/// `StoreState::exn_alloc_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreExnAllocFn = extern "sysv64" fn(*mut StoreState, u32, u32) -> *mut u8;
+/// `StoreState::exn_alloc_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreExnAllocFn = extern "C" fn(*mut StoreState, u32, u32) -> *mut u8;
+
+/// `StoreState::table_grow_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreTableGrowFn =
+    extern "sysv64" fn(*mut StoreState, *mut StoreTableDesc, u64, u64) -> u64;
+/// `StoreState::table_grow_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreTableGrowFn = extern "C" fn(*mut StoreState, *mut StoreTableDesc, u64, u64) -> u64;
+
+/// `StoreState::host_call_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreHostCallFn = extern "sysv64" fn(*mut StoreState, u32, *const u64, *mut u64) -> u32;
+/// `StoreState::host_call_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreHostCallFn = extern "C" fn(*mut StoreState, u32, *const u64, *mut u64) -> u32;
+
+/// `StoreState::fuel_yield_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreFuelYieldFn = extern "sysv64" fn(*mut StoreState, *mut u8, u64, u64) -> u32;
+/// `StoreState::fuel_yield_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreFuelYieldFn = extern "C" fn(*mut StoreState, *mut u8, u64, u64) -> u32;
+
 /// Shared `StoreState` (`240` bytes), pointed to by `Ctx + OFF_STORE_PTR (144)`.
 /// `+0..+112` matches `gc_rt::GcState` byte-for-byte.
 #[repr(C)]
@@ -85,19 +142,19 @@ pub struct StoreState {
     pub type_descs_ptr: *const StoreTypeDesc,
     pub type_descs_len: u64,
     pub exn_active_ptr: u64,
-    pub gc_collect_fn: extern "C" fn(*mut StoreState, u64, u64) -> u32,
-    pub mem_grow_fn: extern "C" fn(*mut StoreState, *mut StoreMemDesc, u64) -> u64,
-    pub atomic_wait_fn: extern "C" fn(*mut StoreState, *const u8, u64, i64, u32) -> i32,
-    pub atomic_notify_fn: extern "C" fn(*mut StoreState, *const u8, u32) -> u32,
-    pub exn_alloc_fn: extern "C" fn(*mut StoreState, u32, u32) -> *mut u8,
-    pub table_grow_fn: extern "C" fn(*mut StoreState, *mut StoreTableDesc, u64, u64) -> u64,
-    pub host_call_fn: extern "C" fn(*mut StoreState, u32, *const u64, *mut u64) -> u32,
+    pub gc_collect_fn: StoreGcCollectFn,
+    pub mem_grow_fn: StoreMemGrowFn,
+    pub atomic_wait_fn: StoreAtomicWaitFn,
+    pub atomic_notify_fn: StoreAtomicNotifyFn,
+    pub exn_alloc_fn: StoreExnAllocFn,
+    pub table_grow_fn: StoreTableGrowFn,
+    pub host_call_fn: StoreHostCallFn,
     pub ret_spill_ptr: *mut u8,
     pub last_trap_code: u32,
     pub _pad: u32,
     pub arg_spill_ptr: *const u8,
     pub tail_arg_buf: *mut u8,
-    pub fuel_yield_fn: Option<extern "C" fn(*mut StoreState, *mut u8, u64, u64) -> u32>,
+    pub fuel_yield_fn: Option<StoreFuelYieldFn>,
     pub fuel: i64,
 }
 
@@ -273,13 +330,26 @@ pub(crate) struct CompactSafepointEntry {
     pub num_slots: u16,
 }
 
-/// Type of the `wt_store_get_desc` ELF symbol.
+/// Type of the `wt_store_get_desc` ELF symbol (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type WtStoreGetDescFn = unsafe extern "sysv64" fn(*mut StoreModuleDesc);
+/// Type of the `wt_store_get_desc` ELF symbol (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
 pub type WtStoreGetDescFn = unsafe extern "C" fn(*mut StoreModuleDesc);
 
-/// Type of the `HELPER_INITIALIZE` (`init_instance_fn`) entry point.
+/// Type of the `HELPER_INITIALIZE` (`init_instance_fn`) entry point (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type WtStoreInitInstanceFn = unsafe extern "sysv64" fn(*mut u8) -> u32;
+/// Type of the `HELPER_INITIALIZE` (`init_instance_fn`) entry point (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
 pub type WtStoreInitInstanceFn = unsafe extern "C" fn(*mut u8) -> u32;
 
-/// Type of every `export_tramp_table[idx]` trampoline.
+/// Type of every `export_tramp_table[idx]` trampoline (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type WtStoreExportTrampFn =
+    unsafe extern "sysv64" fn(*mut u8, *const u8, *const u64, *mut u64) -> u32;
+/// Type of every `export_tramp_table[idx]` trampoline (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
 pub type WtStoreExportTrampFn =
     unsafe extern "C" fn(*mut u8, *const u8, *const u64, *mut u64) -> u32;
 
