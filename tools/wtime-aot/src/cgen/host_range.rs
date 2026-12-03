@@ -254,7 +254,7 @@ struct Read {
 
 struct Plan {
     end: usize,
-    head: usize,
+    wrapped_head: Option<usize>,
     cursor: u32,
     cutoff: u32,
     headroom: u32,
@@ -281,6 +281,69 @@ fn guarded_access(fact: Fact) -> Option<(u32, u32, Sum)> {
     check(first.clone(), second.clone()).or_else(|| check(second, first))
 }
 
+struct LoopHead {
+    cursor: u32,
+    cutoff: u32,
+    headroom: u32,
+    body: usize,
+    wrapped: Option<usize>,
+    values: Values,
+}
+
+fn loop_head(code: &[Instruction], latch: usize) -> Option<LoopHead> {
+    // The byte-search vectorizer emits this when it precomputes the first
+    // disallowed start. The original comparison has no wrapping addition.
+    if let Some([cursor, cutoff, cmp, exit]) = code.get(1..5)
+        && cursor.opcode == 0x20
+        && cutoff.opcode == 0x20
+        && cmp.opcode == 0x4f
+        && exit.opcode == 0x0d
+        && index(exit)? > 0
+    {
+        return Some(LoopHead {
+            cursor: index(cursor)?,
+            cutoff: index(cutoff)?,
+            headroom: 1,
+            body: 5,
+            wrapped: None,
+            values: Values::default(),
+        });
+    }
+
+    let mut values = Values::default();
+    let mut pc = 1;
+    while pc < latch && code[pc].opcode != 0x04 {
+        values.process(&code[pc])?;
+        pc += 1;
+    }
+    let Fact::Less(Less {
+        left: Bound::Sum(limit),
+        right: Bound::Sum(start),
+    }) = values.stack.pop()?
+    else {
+        return None;
+    };
+    if !values.stack.is_empty()
+        || start.locals.len() != 1
+        || !(1..=0x7fff_ffff).contains(&start.bias)
+        || code[pc].immediate != Immediate::Block(-64)
+    {
+        return None;
+    }
+    let end = region_end(code, pc)?;
+    if !exits_loop(&code[pc + 1..end]) {
+        return None;
+    }
+    Some(LoopHead {
+        cursor: start.locals[0],
+        cutoff: limit.as_local()?,
+        headroom: start.bias,
+        body: end + 1,
+        wrapped: Some(pc),
+        values,
+    })
+}
+
 fn plan(module: &Module, code: &[Instruction], locals: &[ValType]) -> Option<Plan> {
     if code.first()?.opcode != 0x03 || code[0].immediate != Immediate::Block(-64) {
         return None;
@@ -294,7 +357,14 @@ fn plan(module: &Module, code: &[Instruction], locals: &[ValType]) -> Option<Pla
 
     let mut depth = 0;
     let mut writes = BTreeMap::new();
+    let mut exits = BTreeMap::new();
     for (pc, insn) in code[..end].iter().enumerate().skip(1) {
+        if depth == 0 && insn.opcode == 0x04 && insn.immediate == Immediate::Block(-64) {
+            let close = region_end(code, pc)?;
+            if exits_loop(&code[pc + 1..close]) {
+                exits.insert(pc, close);
+            }
+        }
         match insn.opcode {
             // The re-emitter preserves all validated internal and exit
             // branches. Only this latch may reenter the cloned loop.
@@ -313,44 +383,33 @@ fn plan(module: &Module, code: &[Instruction], locals: &[ValType]) -> Option<Pla
     }
     let invariant =
         |id| locals.get(id as usize) == Some(&ValType::I32) && !writes.contains_key(&id);
-    let mut values = Values::default();
-    let mut pc = 1;
-    while pc < latch && code[pc].opcode != 0x04 {
-        values.process(&code[pc])?;
-        pc += 1;
-    }
-    let head = pc;
-    let Fact::Less(Less {
-        left: Bound::Sum(limit),
-        right: Bound::Sum(start),
-    }) = values.stack.pop()?
-    else {
-        return None;
-    };
-    let cutoff = limit.as_local()?;
-    if !values.stack.is_empty()
-        || !invariant(cutoff)
-        || start.locals.len() != 1
-        || !(1..=0x7fff_ffff).contains(&start.bias)
-        || code[head].immediate != Immediate::Block(-64)
+    let LoopHead {
+        cursor,
+        cutoff,
+        headroom,
+        body,
+        wrapped,
+        mut values,
+    } = loop_head(code, latch)?;
+    if cursor == cutoff || locals.get(cursor as usize) != Some(&ValType::I32) || !invariant(cutoff)
     {
         return None;
     }
-    let cursor = start.locals[0];
-    let headroom = start.bias;
-    let cursor_writes = writes.get(&cursor)?;
-    if cursor_writes.len() != 1 || cursor == cutoff {
-        return None;
-    }
-    let cursor_write = cursor_writes[0];
-    let head_end = region_end(code, pc)?;
-    if !exits_loop(&code[pc + 1..head_end]) || cursor_write <= head_end {
+    // A successful search can update the cursor before exiting. Only
+    // writes on paths that reach the loop latch advance the scan.
+    let mut updates = writes
+        .get(&cursor)?
+        .iter()
+        .copied()
+        .filter(|pc| !exits.iter().any(|(start, end)| start < pc && pc < end));
+    let cursor_write = updates.next()?;
+    if cursor_write < body || updates.next().is_some() {
         return None;
     }
 
     let mut result = Plan {
         end,
-        head,
+        wrapped_head: wrapped,
         cursor,
         cutoff,
         headroom,
@@ -359,9 +418,8 @@ fn plan(module: &Module, code: &[Instruction], locals: &[ValType]) -> Option<Pla
         guards: BTreeMap::new(),
         view: BTreeMap::new(),
     };
-    // Only the false arm reaches the body, so writes in the head's then
-    // arm do not change the body state.
-    pc = head_end + 1;
+    // An exit arm does not contribute facts to the next iteration.
+    let mut pc = body;
     while pc < latch {
         let insn = &code[pc];
         match insn.opcode {
@@ -392,9 +450,11 @@ fn plan(module: &Module, code: &[Instruction], locals: &[ValType]) -> Option<Pla
                 values
                     .stack
                     .extend(std::iter::repeat_n(Fact::Unknown, results.len()));
-                for insn in &code[pc + 1..end] {
-                    if matches!(insn.opcode, 0x21 | 0x22) {
-                        values.locals.insert(index(insn)?, Fact::Unknown);
+                if !exits.contains_key(&pc) {
+                    for insn in &code[pc + 1..end] {
+                        if matches!(insn.opcode, 0x21 | 0x22) {
+                            values.locals.insert(index(insn)?, Fact::Unknown);
+                        }
                     }
                 }
                 pc = end;
@@ -497,7 +557,7 @@ pub(super) fn try_emit(
             continue;
         }
         let insn = &code[pc + offset];
-        if offset == plan.head {
+        if Some(offset) == plan.wrapped_head {
             emitter.pop()?;
             emitter.push(
                 ValType::I32,

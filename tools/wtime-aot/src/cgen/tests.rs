@@ -86,7 +86,7 @@ fn sample_c_backend_wasm() -> Vec<u8> {
     // f14: byte_pair_signs (t1: address -> consecutive i8x16.bitmask words)
     wasm.extend(section(
         3,
-        &[17, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 0, 1, 1, 1, 0],
+        &[18, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 0, 1, 1, 1, 0, 1],
     ));
     // Table 0: funcref min=8 max=8
     wasm.extend(section(4, &[1, 0x70, 0x01, 8, 8]));
@@ -111,6 +111,7 @@ fn sample_c_backend_wasm() -> Vec<u8> {
         ("byte_pair_signs", 14),
         ("global_before_view_load", 15),
         ("read_global", 16),
+        ("host_byte_cutoff", 17),
     ];
     let mut exp = vec![exports.len() as u8 + 1];
     for (name, idx) in exports {
@@ -278,6 +279,22 @@ fn sample_c_backend_wasm() -> Vec<u8> {
         0xfd, 0x64, 0x0b, // i8x16.bitmask, end
     ];
     let f16 = vec![0, 0x23, 0, 0x0b]; // Return global[0].
+    // Return the first signed byte in packed 32-byte groups, or the cursor
+    // at the cutoff. The success arm changes the cursor and exits the loop.
+    let f17 = vec![
+        1, 2, 0x7f, // locals: cursor, mask
+        0x02, 0x40, 0x03, 0x40, // block, loop
+        0x20, 1, 0x20, 0, 0x4f, 0x0d, 1, // br_if cursor >= cutoff
+        0x20, 1, 0x24, 0, // record cursor before possible trap
+        0x20, 1, 0xfd, 0, 0x40, 1, 0, 0xfd, 0x64, // mask [cursor, cursor + 16)
+        0x20, 1, 0xfd, 0, 0x40, 1, 16, 0xfd, 0x64, // mask [cursor + 16, cursor + 32)
+        0x41, 16, 0x74, 0x72, 0x22, 2, // combine and store mask
+        0x04, 0x40, // if mask is nonzero
+        0x20, 1, 0x20, 2, 0x68, 0x6a, 0x21, 1, // cursor += ctz(mask)
+        0x0c, 2, 0x0b, // exit and end if
+        0x20, 1, 0x41, 32, 0x6a, 0x21, 1, // advance cursor by 32
+        0x0c, 0, 0x0b, 0x0b, 0x20, 1, 0x0b,
+    ];
     let bodies = [
         f0,
         f1,
@@ -296,6 +313,7 @@ fn sample_c_backend_wasm() -> Vec<u8> {
         f14,
         f15,
         f16,
+        f17,
     ];
     let mut code = vec![bodies.len() as u8];
     for b in &bodies {
@@ -403,6 +421,15 @@ fn c_backend_compiles_and_executes_semantics_outlining_and_traps() {
                 .any(|(_, source, _, _)| { source.contains("WT_SPEC_CLAMP_MEM(wt_sa, 32u,") })
         );
     }
+
+    let generated = generate_c_sources(&wasm, COpt::Auto, false, false, None).unwrap();
+    assert!(
+        generated
+            .shards
+            .iter()
+            .any(|(_, source, _, _)| { source.contains("memcpy(&wt_span_v128, wt_ro_ptr_1 +") }),
+        "expected the exclusive cutoff host scan to version its affine loads"
+    );
 
     // Compile to shared library and execute via a tiny C test driver.
     build_c_cdylib(
@@ -616,6 +643,26 @@ int main(int argc, char **argv) {
         fprintf(stderr, "global before a view load trap was lost: res=%llu tr=%u\n",
                 (unsigned long long)res, tr);
         return 24;
+    }
+    int (*bind_ro)(void *, uint32_t, const void *, size_t) = dlsym(dl, "wtime_aot_bind_ro_memory");
+    int (*unbind_ro)(void *, uint32_t) = dlsym(dl, "wtime_aot_unbind_ro_memory");
+    uint8_t bytes[64] = {0};
+    bytes[47] = 128;
+    if (!bind_ro || !unbind_ro || bind_ro(h, 1, bytes, sizeof bytes) ||
+        call_i32(cdylib_call, h, "host_byte_cutoff", 33, &res, &tr) != 0 || res != 47 ||
+        call_i32(cdylib_call, h, "host_byte_cutoff", 32, &res, &tr) != 0 || res != 32 ||
+        unbind_ro(h, 1) || bind_ro(h, 1, bytes, 31) ||
+        call_i32(cdylib_call, h, "host_byte_cutoff", 1, &res, &tr) != 1 || tr != 2 ||
+        call_i32(cdylib_call, h, "read_global", 0, &res, &tr) != 0 || res != 0 ||
+        unbind_ro(h, 1) || bind_ro(h, 1, bytes, 63) ||
+        call_i32(cdylib_call, h, "host_byte_cutoff", 33, &res, &tr) != 1 || tr != 2 ||
+        call_i32(cdylib_call, h, "read_global", 0, &res, &tr) != 0 || res != 32 ||
+        unbind_ro(h, 1) || bind_ro(h, 1, bytes, sizeof bytes) ||
+        call_i32(cdylib_call, h, "host_byte_cutoff", 64, &res, &tr) != 0 || res != 47 ||
+        unbind_ro(h, 1)) {
+        fprintf(stderr, "host-byte cutoff loop failed: res=%llu tr=%u\n",
+                (unsigned long long)res, tr);
+        return 25;
     }
     cdylib_drop(h);
 #if defined(__linux__)
