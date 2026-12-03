@@ -13,6 +13,7 @@ use crate::x64::compile::WtimeAotSession;
 use crate::x64::ir::{LoadKind, StoreKind};
 use crate::x64::module::X64Target;
 use crate::x64::opt;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use crate::x64::store_rt::{STORE_OFF_FUEL, TRAP_OUT_OF_FUEL};
 
 fn has_elf_section(elf: &[u8], target_name: &[u8]) -> Option<(u32, u64, u64, u64)> {
