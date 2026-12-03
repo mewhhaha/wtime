@@ -550,15 +550,9 @@ mod tests {
         let mut cfg = Config::new();
         cfg.epoch_interruption(true);
         let engine = Engine::new(&cfg).unwrap();
-        let guard = EpochTimerGuard::start(engine.clone(), 40);
 
-        // Simulate multiple spurious wakeups before the deadline while `*done == false`.
-        for _ in 0..3 {
-            guard.state.1.notify_all();
-            thread::sleep(Duration::from_millis(5));
-        }
-
-        // Wait for deadline to expire and run an infinite-loop module that must trap on epoch.
+        // Prepare store, deadline, and compiled infinite-loop module BEFORE starting the timer
+        // so the timer cannot fire ahead of `set_epoch_deadline(1)` on slower CI runners.
         let mut store = Store::new(&engine, ());
         store.set_epoch_deadline(1);
         // Minimal core Wasm: (module (func (export "spin") (loop br 0)))
@@ -578,6 +572,15 @@ mod tests {
             .unwrap()
             .typed::<(), ()>(&store)
             .unwrap();
+
+        let guard = EpochTimerGuard::start(engine.clone(), 40);
+
+        // Simulate multiple spurious wakeups before the deadline while `*done == false`.
+        for _ in 0..3 {
+            guard.state.1.notify_all();
+            thread::sleep(Duration::from_millis(5));
+        }
+
         let err = spin.call(&mut store, ()).unwrap_err();
         assert_eq!(
             err.downcast_ref::<wtime_aot_host::Trap>(),

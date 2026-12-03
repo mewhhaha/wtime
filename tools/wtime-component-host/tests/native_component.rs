@@ -2672,7 +2672,7 @@ fn wtime_run_cli_executes_both_core_wasi_p1_and_component_wasi_p2() {
 
     let version = Command::new(bin).arg("--version").output().unwrap();
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).contains("0.2.0"));
+    assert!(String::from_utf8_lossy(&version.stdout).contains(env!("CARGO_PKG_VERSION")));
 
     let _ = fs::remove_dir_all(&work);
 }

@@ -319,7 +319,7 @@ fn x64_dynamic_bce_and_slp_wide_zmm_ymm_overlap_and_trap_parity() {
     a.pshufb_rip(Xmm::Xmm20, crate::x64::asm::RelocTarget::LocalRodata(0));
     a.finish_labels().unwrap();
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         let root = crate::build::create_fresh_test_root("wtime-aot-wide-zmm-disasm");
         let bin_path = root.0.join("wide.bin");

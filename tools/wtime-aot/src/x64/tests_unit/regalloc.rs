@@ -298,7 +298,7 @@ fn x64_xmm16_31_evex_zero_spill_disasm_and_native_parity() {
         a.xmm_rip_op(None, 0x54, Xmm::Xmm23, rip);
         a.xmm_rip_op(Some(0x66), 0x57, Xmm::Xmm24, rip);
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Ok(status) = std::process::Command::new("objdump")
             .arg("--version")
             .output()
