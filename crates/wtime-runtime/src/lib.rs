@@ -61,8 +61,10 @@ mod linear;
 mod numeric;
 mod shared_memory;
 mod simd;
+mod typed;
 mod wide;
 pub use exceptions::{ExceptionRef, Tag};
+pub use typed::{TypedCaller, TypedFunc, TypedStore, WasmParams, WasmResults, WasmTy};
 mod arena;
 mod backtrace;
 mod canonical;
@@ -126,6 +128,7 @@ impl Config {
     }
 }
 /// Explicit execution request. Unimplemented tiers fail during configuration.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExecutionPolicy {
     /// Default portable interpreter over decoded instructions with adaptive straight-line lowering.
@@ -958,6 +961,7 @@ pub struct Store {
     tabs: arena::Arena<Tab>,
     globals: arena::Arena<Glob>,
     instances: arena::Arena<Inst>,
+    host_data: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 impl Store {
     /// Working-vector capacity sampled at source and callback boundaries.
@@ -1155,6 +1159,7 @@ impl Store {
                 tabs: arena::Arena::new(),
                 globals: arena::Arena::new(),
                 instances: arena::Arena::new(),
+                host_data: None,
             }
         }
     }

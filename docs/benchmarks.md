@@ -106,6 +106,62 @@ Measured `2026-12-02` on the same host (`AMD Ryzen 7 7800X3D`, Linux `7.3.5`, `r
 
 ---
 
+## 3c. `v0.1.22` Size, Incremental Cache, AArch64 Compact ELF, & Host/Runtime Gains
+
+Measured `2026-12-03` on the same host (`AMD Ryzen 7 7800X3D`, 8 cores / 16 threads, Linux `7.3.5-2-cachyos x86_64`, `rustc 1.99.0`, `clang 23.1.5`). Single-thread latency benchmarks pinned to CPU 0 (`taskset -c 0`); all functional checksums and incremental ELF builds verified byte-for-byte.
+
+### Release Binary Footprint (stripped `x86_64-unknown-linux-gnu`)
+
+| Binary | `v0.1.21` stripped | `v0.1.22` stripped | Unstripped (`v0.1.22`) | Primary drivers |
+| --- | ---: | ---: | ---: | --- |
+| `wtime-cli` | 2,409,536 B | **1,300,824 B** *(−46.0%)*† | 1,546,608 B | Removed 1 MiB `lowered::SLOW` `.rodata` table + workspace `lto = "thin"`, `codegen-units = 1` |
+| `wtime-aot` | 7,504,168 B | **6,966,008 B** *(−7.2%)* | 7,585,848 B | `lto = "fat"` + `panic = "abort"` + monomorphic POD sorting (`x64/sort.rs`), absorbing full AArch64 parity & mid-end passes |
+
+*† `1,300,824 B` recorded in [`docs/verification/build-final.json`](verification/build-final.json) on tagged `v0.1.22` (`035e0a3`); freshly rebuilt with the `TypedStore<T>` host-state slot in `wtime-runtime` measures `1,301,240 B` stripped.*
+
+### 256-Function Counted-Loop Module: Compact AArch64 ELF, `--opt-size`, & 1-Function `.delta` Rebuilds
+
+256-function counted-loop module (`12,828 B` base / `12,829 B` 1-function `nop` edit, median of 7 rounds, `--jobs 0`, **100% byte-for-byte ELF parity** verified between incremental `.delta` rebuild and fresh cold build):
+
+| Backend / Mode | `.text` size | ELF size | Direct compile | `build --cache` cold | 1-fn `.delta` rebuild | Warm cache hit | Base `.bin` / `.delta` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `x64` Speed | 20,957 B | 29,336 B | 3.23 ms | 3.77 ms | **1.83 ms** | **0.96 ms** | 57,365 B / **369 B** *(155× smaller)* |
+| `x64` `--opt-size` | **15,540 B** *(−25.8%)* | **21,144 B** *(−27.9%)* | **2.91 ms** | — | — | — | — |
+| `aarch64` Speed | 22,520 B | **29,336 B** *(−77.7% vs `131,736 B`)* | 2.56 ms | 3.48 ms | **2.27 ms** | **0.84 ms** | 48,441 B / **310 B** *(156× smaller)* |
+| `aarch64` `--opt-size` | **19,252 B** *(−14.5%)* | **25,240 B** *(−80.8% vs `131,736 B`)* | **2.61 ms** | — | — | — | — |
+
+Switching AArch64 `PT_LOAD` file offsets from 64 KiB padding to compact 4 KiB alignment (while keeping `p_vaddr` 64 KiB page-disjoint across 4 KiB, 16 KiB macOS, and 64 KiB Linux kernels) cuts the 256-function `--opt-size` AArch64 `.so` from `131,736 B` in Section 3b down to **`25,240 B`** (**−80.8%**), matching x64's file-packing density.
+
+### `wtime-aot-host` Warm In-Memory `StoreSnapshot` Capture & Restore
+
+1,000-node WasmGC struct linked list (`32,000 B` compacted GC heap) + `64 KiB` linear memory (`16 KiB` written) + globals + host import (`56,619 B` serialized wire snapshot), pinned to CPU 0 (`taskset -c 0`), verified checksum `512887` after every restore:
+
+| Operation | Iterations | Median | p95 | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `Store::capture_snapshot` | 50× | **62.26 µs** | 84.43 µs | Full Major GC compaction + pointer-rebase metadata capture |
+| Warm in-memory `Store::restore_snapshot` | 500× | **5.60 µs** | **6.66 µs** | Same-engine `!from_wire` fast path (**14.71×** faster than wire-validated restore) |
+| Wire-validated `Store::restore_snapshot` | 500× | 82.35 µs | 1,471.61 µs | `StoreSnapshot::from_bytes` + full `SnapshotValidator` walk |
+| In-memory `StoreSnapshot::instantiate_prepared` | 200× | **19.42 µs** | 27.75 µs | Fresh `Store` + pre-linked `InstancePre` without replaying `start` |
+
+### Core `wtime-runtime`: Lock-Free `SharedMemory` Atomics & `register-executor` Fast Tier
+
+- **Lock-free `SharedMemory` `i64.atomic.rmw.add`** (500,000 ops/thread, 5 rounds, `Decoded`, exact atomic sum verified; lock-free `OnceLock` page table of `AtomicU64` words with zero per-op `Arc` refcount bounce in `Store::atomic`):
+
+| Pattern | 1 Thread | 2 Threads | 4 Threads | 8 Threads |
+| --- | ---: | ---: | ---: | ---: |
+| Disjoint slots (`4 KiB` stride) | **24.40 M ops/s** *(20.49 ms)* | 24.30 M ops/s *(41.15 ms)* | **38.25 M ops/s** *(52.29 ms)* | **60.44 M ops/s** *(66.18 ms; 4.0M ops)* |
+| Contended single slot (offset `0`) | **24.83 M ops/s** *(20.13 ms)* | 35.50 M ops/s *(28.17 ms)* | **47.25 M ops/s** *(42.33 ms)* | **58.49 M ops/s** *(68.38 ms; 4.0M ops)* |
+
+- **`register-executor` fast tier host calls & dense `memory64`** (7 interleaved paired rounds, pinned to CPU 0 with `taskset -c 0`, exact output hash parity verified):
+
+| Workload | `Decoded` | `Register` | Speedup | Parity hash |
+| --- | ---: | ---: | ---: | --- |
+| Tight direct host-call loop (`200k × 1` calls) | 56.834 ms | **38.298 ms** | **1.48×** | `0xcf063980` |
+| Compute + direct host-call loop (`4k` calls × `64` inner steps) | 17.773 ms | **3.981 ms** | **4.46×** | `0xdbc8b876` |
+| Dense `memory64` kernel (`256 KiB` write + read/hash, `i64` addressing) | 10.781 ms | **4.423 ms** | **2.44×** | `0x14f55815a0cb0000` |
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).

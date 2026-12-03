@@ -2035,7 +2035,7 @@ impl Store {
             mem.bytes.clear();
             mem.shared = Some(backing);
         }
-        let m = mem.shared.clone().unwrap();
+        let m = mem.shared.as_ref().unwrap();
         if sub == 0 {
             let count = address(pop(s)?)? as u32;
             let a = address(pop(s)?)?

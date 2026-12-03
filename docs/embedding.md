@@ -31,6 +31,66 @@ Use `create_module_tag` for the corresponding concrete tag payload context.
 The runtime checks argument/result counts and types. A host error stays distinct
 from a guest trap. Never retain a `Caller` beyond its callback.
 
+## Typed functions and stateful `TypedStore<T>`
+
+For scalar and SIMD signatures (`i32`, `u32`, `i64`, `u64`, `f32`, `f64`, `V128`,
+unit `()`, and multi-value tuples up to 8 elements), `wtime-runtime` provides a
+zero-unsafe, zero-dependency statically typed layer on top of `Store`:
+
+- `Store::typed_func::<P, R>(func)` and `Store::exported_typed_func::<P, R>(instance, name)`
+  (or `instance.typed_func::<P, R>(&store, name)`) validate the exact WebAssembly
+  signature up front and return a copyable `TypedFunc<P, R>`.
+- `TypedFunc::call(&mut store, params)` encodes parameters on the stack without
+  intermediate argument allocations and returns `Result<R>`. Guest traps, fuel
+  exhaustion, and cancellation propagate directly; uncaught exceptions and
+  unhandled suspensions return an `ErrorKind::Host` error (use `Store::invoke`
+  with `TypedFunc::func()` to inspect `RunOutcome::Exception` or
+  `RunOutcome::Suspended`).
+- `Store::wrap_host_func`, `Store::register_typed_host_func`, and
+  `Linker::define_typed_func` (plus their `*_with_caller` variants) derive the
+  `FuncType` automatically from `P: WasmParams` and `R: WasmResults`.
+- `TypedStore<T>` pairs a `Store` with owned `T: Send + Sync + 'static` host
+  state while implementing `Deref<Target = Store>` and `DerefMut`. Use
+  `TypedStore::data` / `data_mut` for direct `&T` / `&mut T` access,
+  `TypedStore::into_inner` to recover `(Store, T)`, and
+  `TypedStore::define_host_func` / `define_host_func_with_caller` to register
+  typed host callbacks receiving `&mut T` or `&mut TypedCaller<'_, T>` without
+  locks or `unsafe` code, including across reentrant calls and `start`
+  functions:
+
+```rust,no_run
+use wtime_runtime::{Config, Engine, Linker, TypedStore};
+
+#[derive(Default)]
+struct Metrics {
+    calls: u32,
+}
+
+# fn demo(wasm: &[u8]) -> wtime_runtime::Result<()> {
+let engine = Engine::new(Config::default())?;
+let module = engine.compile(wasm)?;
+let mut store = TypedStore::new(&engine, Metrics::default());
+let mut linker = Linker::new(&engine);
+
+store.define_host_func(&mut linker, "env", "add", |m, (a, b): (i32, i32)| {
+    m.calls += 1;
+    Ok(a.wrapping_add(b))
+})?;
+
+let instance = linker.instantiate(&mut store, &module)?;
+let run = store.exported_typed_func::<(i32, i32), i32>(instance, "run")?;
+let sum = run.call(&mut store, (20, 22))?;
+assert_eq!(sum, 42);
+assert_eq!(store.data().calls, 1);
+let (_store, metrics) = store.into_inner();
+assert_eq!(metrics.calls, 1);
+# Ok(())
+# }
+```
+
+To allow adding future variants without breaking downstream crates, `TrapCode`,
+`ErrorContext`, and `ExecutionPolicy` are marked `#[non_exhaustive]`.
+
 ## Outcomes, limits and cancellation
 
 `Store::invoke` returns `Returned`, `Exception`, or `Suspended`. A suspension

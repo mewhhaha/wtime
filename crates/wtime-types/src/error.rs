@@ -20,6 +20,7 @@ pub enum ErrorKind {
 }
 
 /// Machine-readable guest trap reasons. Guest exception objects are a separate runtime outcome.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrapCode {
     /// Execution reached an `unreachable` instruction.
@@ -45,6 +46,7 @@ pub enum TrapCode {
 }
 
 /// Optional module-level entity associated with an [`Error`].
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ErrorContext {
     /// Function index in the module's function index space.
