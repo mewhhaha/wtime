@@ -63,6 +63,27 @@ validator and compiles it ahead of time through one of four backends:
 
 Nothing is JIT-compiled at run time.
 
+## Linking an x86-64 library into a host
+
+Use `--object-prefix` with the single-shot `--backend x64 --cdylib`
+command to get an ELF object. The object uses the same calling conventions
+as the shared library. Each exported symbol gets the supplied C identifier
+and an underscore, such as `game_wtime_aot_new`.
+
+```sh
+wtime-aot game.wasm --backend x64 --cdylib --object-prefix game -o game.o
+cc host.c game.o -o host
+```
+
+Include several objects in one program by choosing a distinct prefix for
+each. Code, constants, and optional guard state occupy separate sections.
+For `--guard-pages`, the installed signal handler must remain resident for
+the lifetime of the process. Link a guarded object into the main executable,
+or give its containing shared library the `NODELETE` linker flag. Use the
+default software bounds checks if the containing shared library can unload.
+Object output is available without `--debug-info`.
+[Library ABI](../../docs/wtime-aot/x64-abi.md)
+
 ## Backends and benchmarks
 
 Measured on AMD Ryzen 7 7800X3D (8C/16T), Linux 7.3.5, Clang 23.1.5, Rust 1.99.0,

@@ -9,6 +9,7 @@ use crate::x64::layout::{CtxLayout, align_up_checked};
 use crate::x64::module::{
     CompileBudget, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_RODATA_BYTES, X64Module, X64Target,
 };
+use crate::x64::object::{self, Relocation, Target};
 use crate::x64::runtime::EXPORT_NAMES;
 use crate::x64::{NativeOutlinePlan, NativeStartupFunctionRange, asm, gc_rt, inc_cache, store_rt};
 use std::sync::Mutex;
@@ -24,6 +25,7 @@ struct LinkContext<'a> {
     func_text_offs: &'a [u64],
     helper_text_offs: &'a [u64],
     store_metadata_vaddr: Option<u64>,
+    object_relocs: Option<&'a Mutex<Vec<Relocation>>>,
 }
 
 fn patch_relocs_in_slice(
@@ -41,6 +43,10 @@ fn patch_relocs_in_slice(
     let rel_base = item_text_off
         .checked_sub(slice_base_off)
         .ok_or("x64: item offset precedes slice base")? as usize;
+    let mut object_relocs = ctx
+        .object_relocs
+        .filter(|_| !relocs.is_empty())
+        .map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
     for r in relocs {
         let target_vaddr: u64 = match r.target {
             RelocTarget::Func(fi) => {
@@ -101,6 +107,33 @@ fn patch_relocs_in_slice(
                 slice.len()
             ));
         }
+        if let Some(relocs) = &mut object_relocs {
+            let target = match r.target {
+                RelocTarget::Rodata(_)
+                | RelocTarget::LocalRodata(_)
+                | RelocTarget::GcSafepointHeader
+                | RelocTarget::StoreMetadata => Some((Target::Rodata, ctx.ro_vaddr)),
+                RelocTarget::GuardState => {
+                    Some((Target::Guard, ctx.guard_state_vaddr.expect("guard state")))
+                }
+                RelocTarget::Func(_)
+                | RelocTarget::Helper(_)
+                | RelocTarget::GuestCodeStart
+                | RelocTarget::GuestCodeEnd => None,
+            };
+            if let Some((target, base)) = target {
+                // ELF adds S + A - P. The machine subtracts the next IP, which can
+                // extend past the displacement when an immediate follows it.
+                let offset = item_text_off + u64::from(r.patch_off);
+                let addend = (target_vaddr - base) as i64 + i64::from(r.patch_off)
+                    - i64::from(r.next_ip_off);
+                relocs.push(Relocation {
+                    offset,
+                    target,
+                    addend,
+                });
+            }
+        }
         slice[p..end].copy_from_slice(&rel32.to_le_bytes());
     }
     Ok(())
@@ -114,6 +147,36 @@ fn patch_relocs(
     ctx: &LinkContext<'_>,
 ) -> Result<(), String> {
     patch_relocs_in_slice(text, 0, item_text_off, relocs, local_rodata_off, ctx)
+}
+
+// Jump and dispatch tables interpret their entries relative to the table start.
+// Translate the already checked displacement to an ELF section-relative addend.
+struct ObjectRodataReferences {
+    relocations: Vec<Relocation>,
+    ro_vaddr: u64,
+    tx_vaddr: u64,
+}
+
+impl ObjectRodataReferences {
+    fn add(&mut self, entry: usize, table: u64, displacement: i32) {
+        let target = table as i64 + i64::from(displacement) - self.tx_vaddr as i64;
+        let entry_va = self.ro_vaddr as i64 + entry as i64;
+        self.relocations.push(Relocation {
+            offset: entry as u64,
+            target: Target::Text,
+            addend: target + entry_va - table as i64,
+        });
+    }
+
+    fn add_jump(&mut self, base: usize, local: &[u8], entry: u32, table: u32) {
+        let entry = entry as usize;
+        let displacement = i32::from_le_bytes(local[entry..entry + 4].try_into().unwrap());
+        self.add(
+            base + entry,
+            self.ro_vaddr + base as u64 + u64::from(table),
+            displacement,
+        );
+    }
 }
 
 impl ImageSections {
@@ -568,6 +631,12 @@ impl ImageSections {
             None
         };
         drop(debug_fn_inputs);
+        let mut object_ro_refs = opts.object_prefix.as_ref().map(|_| ObjectRodataReferences {
+            relocations: Vec::new(),
+            ro_vaddr,
+            tx_vaddr,
+        });
+        let object_text_refs = opts.object_prefix.as_ref().map(|_| Mutex::new(Vec::new()));
 
         // 6d. Append `local_rodata` for exports, imports, and defined functions (patching jump tables).
         rodata.reserve_exact(planned_rodata_len.saturating_sub(rodata.len()));
@@ -641,6 +710,11 @@ impl ImageSections {
                             lro_vaddr,
                         )
                         .map_err(X64CompileError::Failed)?;
+                        if let Some(refs) = &mut object_ro_refs {
+                            for &(entry, table, _) in jts {
+                                refs.add_jump(target_off, &rodata[target_off..], entry, table);
+                            }
+                        }
                     }
                 }
             }
@@ -671,6 +745,16 @@ impl ImageSections {
                     )
                     .map_err(X64CompileError::Failed)?;
                     let target_off = fn_local_rodata_offs[bi] as usize;
+                    if let Some(refs) = &mut object_ro_refs {
+                        for jump in &asm.jt_patches {
+                            refs.add_jump(
+                                target_off,
+                                &asm.local_rodata,
+                                jump.rodata_off,
+                                jump.table_rodata_off,
+                            );
+                        }
+                    }
                     debug_assert!(target_off >= rodata.len());
                     rodata.resize(target_off, 0);
                     rodata.extend_from_slice(&asm.local_rodata);
@@ -719,6 +803,9 @@ impl ImageSections {
                     "call_indirect target disp cannot collide with 0 sentinel"
                 );
                 rodata[entry_off..entry_off + 4].copy_from_slice(&disp.to_le_bytes());
+                if let Some(refs) = &mut object_ro_refs {
+                    refs.add(entry_off, table_base_vaddr, disp);
+                }
             }
         }
         // 6e2. Patch dynamic `call_indirect` / `call_ref` function address table (`target_vaddr - func_addr_base_vaddr`).
@@ -734,6 +821,9 @@ impl ImageSections {
                     .map_err(|_| X64CompileError::Failed("x64: func_addr rel32 overflow".into()))?;
                 let pos = (layout.func_addr_ro_off as usize) + fi * 4;
                 rodata[pos..pos + 4].copy_from_slice(&disp.to_le_bytes());
+                if let Some(refs) = &mut object_ro_refs {
+                    refs.add(pos, base_va, disp);
+                }
             }
         }
         // 6e3. Patch `StoreCdylib` defined-function, host-trampoline, and export-trampoline rel32 tables.
@@ -781,6 +871,9 @@ impl ImageSections {
                 .map_err(|_| X64CompileError::Failed("x64: export target rel32 overflow".into()))?;
             let off = p.entry_fn_rel_off as usize;
             rodata[off..off + 4].copy_from_slice(&disp.to_le_bytes());
+            if let Some(refs) = &mut object_ro_refs {
+                refs.add(off, table_base_vaddr, disp);
+            }
         }
 
         // 6g. Allocate the final ELF64 image up front (writing all headers, `.rodata`, and section
@@ -806,23 +899,27 @@ impl ImageSections {
             eh_frame: eh.as_slice(),
             debug_line: dl.as_slice(),
         });
-        let (mut img, text_off) = match planned_elf {
-            PlannedElf::So(lay) => lay.prepare_image_with_guard_pages_and_debug(
-                &rodata,
-                planned_text_len,
-                &export_defs,
-                layout.use_guard_pages,
-                debug_sections,
-            ),
-            PlannedElf::Exec(lay) => lay.prepare_image_with_debug(
-                &rodata,
-                planned_text_len,
-                export_text_offs[0],
-                debug_sections,
-            ),
-        }
-        .map_err(X64CompileError::Failed)?;
-        drop(rodata);
+        let (mut img, text_off) = if opts.object_prefix.is_some() {
+            (vec![0; text_len], 0)
+        } else {
+            match planned_elf {
+                PlannedElf::So(lay) => lay.prepare_image_with_guard_pages_and_debug(
+                    &rodata,
+                    planned_text_len,
+                    &export_defs,
+                    layout.use_guard_pages,
+                    debug_sections,
+                ),
+                PlannedElf::Exec(lay) => lay.prepare_image_with_debug(
+                    &rodata,
+                    planned_text_len,
+                    export_text_offs[0],
+                    debug_sections,
+                ),
+            }
+            .map_err(X64CompileError::Failed)?
+        };
+        let object_rodata = object_ro_refs.is_some().then_some(rodata);
         let text: &mut [u8] = &mut img[text_off..text_off + planned_text_len];
         let gc_safepoint_vaddr = gc_safepoint_ro_off
             .map(|off| {
@@ -841,6 +938,7 @@ impl ImageSections {
             func_text_offs: &func_text_offs,
             helper_text_offs: &helper_text_offs,
             store_metadata_vaddr: store_metadata_offset.map(|off| ro_vaddr + off),
+            object_relocs: object_text_refs.as_ref(),
         };
         let (prefix_slice, defs_slice) = text.split_at_mut(defs_start_off);
         {
@@ -1213,6 +1311,22 @@ impl ImageSections {
                     blocks,
                 });
             }
+        }
+        if let Some(prefix) = &opts.object_prefix {
+            let text_relocs = object_text_refs
+                .unwrap()
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner());
+            img = object::emit(
+                prefix,
+                text,
+                &object_rodata.unwrap(),
+                layout.use_guard_pages,
+                &export_defs,
+                text_relocs,
+                object_ro_refs.unwrap().relocations,
+            )
+            .map_err(X64CompileError::Failed)?;
         }
         Ok((img, text_len, text_len - defs_start_off, rodata_len))
     }

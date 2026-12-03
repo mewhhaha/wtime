@@ -64,6 +64,9 @@ impl CrossModuleInline {
 #[derive(Clone, Debug)]
 pub struct X64CompileOptions {
     pub target: X64Target,
+    /// A C identifier prepended to each exported ABI symbol in an ELF relocatable object.
+    /// Only available with Cdylib. The default emits the requested executable or library.
+    pub object_prefix: Option<String>,
     /// Selects x86-64 Store context restoration. Applies only to StoreCdylib.
     pub store_context_restore: StoreContextRestore,
     pub isa: TargetIsa,
@@ -108,6 +111,7 @@ impl Default for X64CompileOptions {
     fn default() -> Self {
         Self {
             target: X64Target::Cdylib,
+            object_prefix: None,
             store_context_restore: StoreContextRestore::Inline,
             isa: TargetIsa {
                 has_abm_bmi1: false,
@@ -507,6 +511,18 @@ fn compile_with_pending_layout(
     precomputed: Option<inc_cache::PrecomputedWasmScan>,
     session: Option<&WtimeAotSession>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
+    if let Some(prefix) = &opts.object_prefix {
+        if !crate::x64::object::valid_prefix(prefix) {
+            return Err(X64CompileError::Failed(
+                "x64: object prefix must be a C identifier of at most 64 bytes".into(),
+            ));
+        }
+        if opts.target != X64Target::Cdylib || opts.debug_info {
+            return Err(X64CompileError::Failed(
+                "x64: object output requires Cdylib without debug info".into(),
+            ));
+        }
+    }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         compile_wasm_to_x64_so_inner(
             wasm,

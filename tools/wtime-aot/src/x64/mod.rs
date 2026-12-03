@@ -9,6 +9,7 @@ pub mod inc_cache;
 pub mod ir;
 pub mod lower;
 pub mod module;
+mod object;
 mod outline;
 mod startup;
 pub use outline::{NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite};

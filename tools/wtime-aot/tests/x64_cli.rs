@@ -2193,3 +2193,138 @@ fn standalone_x64_goose_remove_rename_random_sleep_stdin_and_f64_digits() {
     assert!(!grant.join("empty_dir").exists());
     assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"safe");
 }
+
+#[test]
+fn x64_objects_link_two_namespaced_guarded_modules() {
+    let root = TempRoot::new("wtime-aot-x64-object");
+    let bin = env!("CARGO_BIN_EXE_wtime-aot");
+    for tool in ["wat2wasm", "cc"] {
+        if !Command::new(tool)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            assert_ne!(
+                std::env::var("WTIME_AOT_REQUIRE_NATIVE_TESTS").as_deref(),
+                Ok("1"),
+                "missing {tool}"
+            );
+            return;
+        }
+    }
+    let run = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{cmd:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    for (prefix, seed) in [("left", 7), ("right", 9)] {
+        let wat = format!(
+            r#"(module
+            (type $nullary (func (result i32)))
+            (memory 1 1)
+            (data (i32.const 0) "\{seed:02x}")
+            (table 2 funcref)
+            (elem (i32.const 0) $one $two)
+            (func $one (type $nullary) i32.const 17)
+            (func $two (type $nullary) i32.const 23)
+            (func (export "dispatch") (param i32) (result i32)
+                local.get 0
+                call_indirect (type $nullary))
+            (func (export "get") (param i32) (result i32)
+                local.get 0
+                i32.load8_u)
+            (func (export "switch") (param i32) (result i32)
+                block $end
+                  block $e
+                    block $d
+                      block $c
+                        block $b
+                          block $a
+                            local.get 0
+                            br_table $a $b $e $d $c $b $c $a $end
+                          end
+                          i32.const 11
+                          return
+                        end
+                        i32.const 42
+                        return
+                      end
+                      i32.const 17
+                      return
+                    end
+                    i32.const 5
+                    return
+                  end
+                  i32.const 18
+                  return
+                end
+                i32.const 61))"#
+        );
+        fs::write(root.path("module.wat"), wat).unwrap();
+        run(Command::new("wat2wasm").current_dir(&root.0).args([
+            "module.wat",
+            "-o",
+            "module.wasm",
+        ]));
+        run(Command::new(bin).current_dir(&root.0).args([
+            "module.wasm",
+            "--backend",
+            "x64",
+            "--cdylib",
+            "--guard-pages",
+            "--object-prefix",
+            prefix,
+            "-o",
+            &format!("{prefix}.o"),
+        ]));
+    }
+    fs::write(root.path("main.c"), r#"
+        #include <assert.h>
+        #include <stddef.h>
+        #include <stdint.h>
+        typedef int32_t (*host_fn)(void *, void *, uint32_t, uint64_t, uint64_t, uint64_t *);
+        typedef int32_t (*call_fn)(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *);
+        #define API(prefix) \
+          extern void *prefix##_wtime_aot_new(void *, host_fn, uint64_t, uint8_t *); \
+          extern int32_t prefix##_wtime_aot_call_export(void *, const uint8_t *, size_t, uint64_t, uint64_t *, uint8_t *); \
+          extern void prefix##_wtime_aot_drop(void *);
+        API(left)
+        API(right)
+        static void check(void *instance, call_fn call, const char *name, size_t size,
+                          uint64_t arg, uint64_t want) {
+            uint64_t got = 0;
+            uint8_t trap = 0;
+            assert(call(instance, (const uint8_t *) name, size, arg, &got, &trap) == 0);
+            assert(got == want && trap == 0);
+        }
+        static void run(void *instance, call_fn call, uint64_t seed) {
+            uint64_t got = 0;
+            uint8_t trap = 0;
+            uint64_t cases[] = {11, 42, 18, 5, 17, 42, 17, 11, 61};
+            assert(instance);
+            assert(call(instance, (const uint8_t *) "get", 3, 65536, &got, &trap) == 1);
+            assert(trap == 2);
+            check(instance, call, "get", 3, 0, seed);
+            check(instance, call, "dispatch", 8, 0, 17);
+            check(instance, call, "dispatch", 8, 1, 23);
+            for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++)
+                check(instance, call, "switch", 6, i, cases[i]);
+        }
+        int main(void) {
+            uint8_t trap = 0;
+            void *left = left_wtime_aot_new(NULL, NULL, 0, &trap);
+            void *right = right_wtime_aot_new(NULL, NULL, 0, &trap);
+            run(left, left_wtime_aot_call_export, 7);
+            run(right, right_wtime_aot_call_export, 9);
+            left_wtime_aot_drop(left);
+            right_wtime_aot_drop(right);
+        }
+    "#).unwrap();
+    run(Command::new("cc").current_dir(&root.0).args([
+        "-fPIE", "-pie", "-Wall", "-Wextra", "-Werror", "main.c", "left.o", "right.o", "-o", "host",
+    ]));
+    run(&mut Command::new(root.path("host")));
+}

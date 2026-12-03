@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 static NEXT_OUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
-const USAGE: &str = "usage: wtime-aot module.wasm -o out [--name NAME] [--rt PATH] [--module-path PATH] [--flat-memory64] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--opt-size] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
+const USAGE: &str = "usage: wtime-aot module.wasm -o out [--name NAME] [--rt PATH] [--module-path PATH] [--flat-memory64] [--cdylib] [--object-prefix PREFIX] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--opt-size] [--debug-info] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--target-cpu NAME] [--jobs N] [--time-limit SECONDS]\n       wtime-aot build module.wasm --cache DIR [--toolchain NAME] [--module-path NAME] [--rt PATH] [--jobs N] [--time-limit SECONDS] [--target-cpu NAME] [--cdylib] [--backend rust|c|x64|aarch64] [--guard-pages] [--spectre-mitigations] [--pgo-gen PATH | --pgo-use PATH] [--c-opt auto|O2|O1|O0] [--train PROGRAM-ARGUMENTS...]";
 
 pub fn main() {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -47,6 +47,7 @@ pub fn main() {
     let mut target = codegen::Target::GooseBin;
     let mut backend = build::Backend::Rust;
     let mut guard_pages = false;
+    let mut object_prefix = None;
     let mut spectre_mitigations = false;
     let mut optimize_for_size = false;
     let mut debug_info = false;
@@ -65,6 +66,13 @@ pub fn main() {
             "--module-path" => module_path = args.next(),
             "--flat-memory64" => flat64 = true,
             "--cdylib" => target = codegen::Target::Cdylib,
+            "--object-prefix" => match args.next() {
+                Some(prefix) => object_prefix = Some(prefix),
+                None => {
+                    eprintln!("{USAGE}\n--object-prefix needs a C identifier");
+                    exit(2);
+                }
+            },
             "--backend" => match args.next().as_deref() {
                 Some("rust") => backend = build::Backend::Rust,
                 Some("c") => backend = build::Backend::C,
@@ -153,6 +161,12 @@ pub fn main() {
                 exit(2)
             }
         }
+    }
+    if object_prefix.is_some()
+        && (backend != build::Backend::X64 || target != codegen::Target::Cdylib || debug_info)
+    {
+        eprintln!("wtime-aot: --object-prefix requires --backend x64 --cdylib and no --debug-info");
+        exit(2);
     }
     if spectre_mitigations && backend == build::Backend::Rust {
         eprintln!("wtime-aot: {}", build::SPECTRE_RUST_ERROR);
@@ -252,6 +266,7 @@ pub fn main() {
             optimize_for_size,
             debug_info,
             target: x64_target,
+            object_prefix,
             isa,
             verify: build::verify_enabled(),
             jobs: jobs.unwrap_or(0) as usize,
