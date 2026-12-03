@@ -216,7 +216,7 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
     let trap = e.trap_oob_goto();
     let is64 = memory == 0 && module.memory64;
     if !is64 && offset > u32::MAX as u64 {
-        e.line(trap);
+        e.line(&trap);
         e.set_unreachable();
         return Ok(());
     }
@@ -259,11 +259,11 @@ fn emit_memory(module: &Module, e: &mut CEmitter, ml: &str, insn: &Instruction) 
         } else {
             v
         };
-        e.line(&format!("{store_macro}({args}, {value});"));
+        e.line(&format!("{store_macro}({args}, {value}, {trap});"));
         return Ok(());
     }
     e.declare(raw, raw_ty);
-    e.line(&format!("{load_macro}({args}, {raw});"));
+    e.line(&format!("{load_macro}({args}, {raw}, {trap});"));
     let result = match op {
         0xfd01..=0xfd06 => {
             let extend = ["87", "89", "a7", "a9", "c7", "c9"][(op - 0xfd01) as usize];
