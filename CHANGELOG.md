@@ -2,6 +2,99 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.2.0] - 2026-12-03
+
+Milestone ecosystem, async-fiber, GC, compiler, and hardware-isolation release:
+native WASI Preview 1 host with OS handle-relative `openat2`/`RESOLVE_BENEATH`
+confinement (`tools/wtime-wasi-host` + `wtime-wasi-run` CLI), WebAssembly
+Component Model + WASI Preview 2 (`tools/wtime-component`, `#![forbid(unsafe_code)]`,
+zero external dependencies), managed guest fibers + cooperative `call_async` +
+Store-wide native backedge fuel metering, in-place Mark-Sweep Old-gen GC +
+direct-to-Old large objects, opt-in x86-64 Linux hardware MPK/PKU isolation,
+opt-in `.eh_frame`/DWARF + Linux `jitdump`, AOT `custom_page_sizes`,
+multi-block WasmGC PEA/sinking + general integer SLP + list scheduling,
+in-RAM `WtimeAotSession` incremental compilation (**6.06×** 1-fn rebuild),
+core `TypedFunc` / `TypedStore<T>` ergonomics, and Windows `wtime-cli` release
+packaging. Core crates (`wtime-types`, `wtime-decode`, `wtime-validate`,
+`wtime-runtime`) and `wtime-cli` remain `#![forbid(unsafe_code)]` with zero
+external production dependencies.
+
+### WebAssembly Component Model & WASI (`tools/wtime-component`, `tools/wtime-wasi-host`)
+- **Standalone Component Model & WASI Preview 2 (`tools/wtime-component`)**:
+  - `#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, zero external
+    production dependencies: full Component Model binary decoder & validator
+    (sections `0..=11`, anti-DoS `ComponentLimits`, `memory64` canonical memory
+    rejection), spec-accurate Canonical ABI lifting/lowering (primitives,
+    UTF-8/UTF-16/Latin-1 strings, lists, records, variants, results, flags,
+    `cabi_realloc` + `post-return`, checked non-wrapping pointer arithmetic),
+    `ResourceTable` (`own`/`borrow`, `num_lends`, lock-free deferred host/guest
+    destructors), zero-dep WIT parser, and all 13 core WASI `0.2.0`
+    interfaces (`wasi:io`, `wasi:clocks`, `wasi:random`, `wasi:cli`,
+    `wasi:filesystem`) with RAII fd guards and 4 KiB cookie-paginated directory
+    streaming.
+- **Native AOT WASI Preview 1 Host & OS Handle Sandbox (`tools/wtime-wasi-host`)**:
+  - Wired all 46 `wasi_snapshot_preview1` imports into `wtime-aot-host`'s
+    `Linker<T>` plus runnable `wtime-wasi-run` CLI (`--dir`, `--ro-dir`,
+    `--env`, `--spectre`, `--fuel`, `--epoch-ms`).
+  - OS handle-relative filesystem confinement using Linux `SYS_openat2`
+    (`RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS`, with `EAGAIN` retry) and
+    macOS/`ENOSYS` dirfd-relative `openat(..., O_NOFOLLOW)` traversal,
+    `utimensat(..., AT_SYMLINK_NOFOLLOW)`, real Unix `poll(2)`/`FIONREAD`, and
+    strict trailing-`/.` named-directory resolution.
+
+### Embedded native host (`tools/wtime-aot/host`)
+- **Managed guest fibers & cooperative async (`fiber.rs`)**:
+  - Pooled `PROT_NONE`-guarded `FiberStack` (`total_stacks`, `async_stack_size`,
+    `async_stack_keep_resident` scrubbing) with x86-64 SysV & AArch64 AAPCS64
+    `global_asm!` context switching, clamped small-fiber stack floors,
+    `TypedFunc::call_async` (`!Send`, sync-callback suspension guard,
+    pre-first-poll reference argument rooting, nesting-aware TLS
+    `ActiveWasmFrame` detach/restore), `Linker::func_wrap_async`, and
+    Store-wide cooperative `Store::fuel_async_yield_interval`.
+- **In-place Mark-Sweep Old-gen GC + Direct-to-Old Large Objects (`gc/`)**:
+  - Upgraded Major GC to bit-per-8B in-place Mark-Sweep with 32-bin segregated
+    free-lists, adjacent coalescing, tail shrinking + `MADV_DONTNEED`
+    reclamation on freed tail & `>= 64 KiB` interior holes, direct-to-Old
+    allocation for `>= 32 KiB` objects, and wire-compatible
+    `compact_for_snapshot`.
+- **Hardware MPK/PKU, Store-wide fuel, fast calls, & observability (audited with GPT-6 Daybreak `xhigh`)**:
+  - Added opt-in x86-64 Linux Intel/AMD MPK/PKU linear-memory isolation
+    (`mpk.rs`, strict exclusive per-Store leases failing closed on exhaustion
+    under `Enabled::Yes`, sound `wrpkru` memory/flags barriers, per-poll/drop
+    host PKRU preservation, pkey-0 reset on warm pool reuse).
+  - Wired Store-wide native backedge fuel (`StoreState::fuel`, shared 1:1
+    across cross-instance calls), end-to-end `Config::wasm_custom_page_sizes`,
+    `Config::debug_info` (`.eh_frame`/`.debug_line`), hardened Linux `jitdump`
+    (`Config::profiler_jitdump`), resident `WtimeAotSession` in `Engine`, and
+    fast steady-state `TypedFunc::call` (**26.0 ns/call**).
+
+### Ahead-of-time compiler (`tools/wtime-aot`)
+- **Observability, proposal parity, & native fuel (`x64` & `aarch64`)**:
+  - Added pure-Rust opt-in `.eh_frame` unwind tables + DWARF v4 `.debug_line`
+    (`x64/dwarf.rs`, `--debug-info`, `readelf`-verified, zero overhead when
+    off), full `custom_page_sizes` (`pagesize 1` & `65536`) across `Cdylib`,
+    `StoreCdylib`, and standalone targets, and opt-in Store-wide native
+    backedge fuel + resumable `HELPER_STORE_FUEL_YIELD` (`x64-inc` v46,
+    `a64-inc` v29).
+- **Mid-end optimization push & resident session**:
+  - Added multi-block WasmGC PEA/SRA + allocation sinking (`stage2.rs`),
+    general integer SLP (`i32x4`/`i64x2` in `slp.rs` with strict alias and
+    partial-write-before-trap preservation), latency-hiding single-block list
+    scheduling (`loop_scalar.rs`), and thread-safe in-RAM `WtimeAotSession`
+    (**`17.95 ms → 2.96 ms`**, `6.06×` 1-fn rebuild with 100% byte-identical
+    ELF parity).
+
+### Core runtime, docs, & release engineering (`crates/*`, `docs/`, `.github/`)
+- Added zero-unsafe `TypedFunc<P, R>`, `TypedStore<T>`, and `TypedCaller<'a, T>`
+  in `wtime-runtime` ([docs/embedding.md](docs/embedding.md)), marked
+  `TrapCode`, `ErrorContext`, and `ExecutionPolicy` `#[non_exhaustive]`,
+  removed an `Arc` clone per Wasm atomic in `Store::atomic` (**1.95×** 8-thread
+  atomic throughput to `60.44 M ops/s`), and added freshly executed `v0.1.22`
+  measurements to `docs/benchmarks.md` Section 3c.
+- Added `wtime-wasi-host` and `wtime-component` lanes to `.github/workflows/ci.yml`
+  and Windows `x86_64-pc-windows-msvc` `wtime-cli` zip archives to
+  `.github/workflows/release.yml`.
+
 ## [0.1.22] - 2026-12-03
 
 Major binary-size, compile-time, runtime-performance, WASI, and host-isolation
