@@ -41,6 +41,188 @@ fn unpack(v: Value, storage: StorageType, signed: bool) -> Value {
         _ => v,
     }
 }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gc_matches_raw(
+    module: Option<&Module>,
+    gc: &crate::gc::GcArena,
+    funcs: &crate::arena::Arena<crate::Function>,
+    exceptions: &crate::arena::Arena<crate::exceptions::Exception>,
+    canonical_lock: &std::sync::Mutex<crate::canonical::CanonicalTypes>,
+    max_type_work: usize,
+    store_id: u64,
+    v: Value,
+    t: RefType,
+) -> Result<bool> {
+    if let Value::Ref(RefValue::Null(source)) = v {
+        let family = |heap| -> Option<u8> {
+            Some(match heap {
+                HeapType::Any
+                | HeapType::Eq
+                | HeapType::I31
+                | HeapType::Struct
+                | HeapType::Array
+                | HeapType::None => 0,
+                HeapType::Func | HeapType::NoFunc => 1,
+                HeapType::Extern | HeapType::NoExtern => 2,
+                HeapType::Exn | HeapType::NoExn => 3,
+                HeapType::Cont | HeapType::NoCont => 4,
+                HeapType::Defined(i) | HeapType::ExactDefined(i) => {
+                    match &module?
+                        .data
+                        .inner
+                        .decoded()
+                        .type_groups
+                        .iter()
+                        .flat_map(|g| &g.types)
+                        .nth(i.as_usize())?
+                        .composite
+                    {
+                        CompositeType::Struct(_) | CompositeType::Array(_) => 0,
+                        CompositeType::Func(_) => 1,
+                        CompositeType::Cont(_) => 4,
+                    }
+                }
+            })
+        };
+        return Ok(t.nullable && family(source).is_some() && family(source) == family(t.heap));
+    }
+    Ok(match t.heap {
+        HeapType::None
+        | HeapType::NoFunc
+        | HeapType::NoExtern
+        | HeapType::NoExn
+        | HeapType::NoCont => false,
+        HeapType::Any => match v {
+            Value::Ref(RefValue::Gc(r)) => {
+                matches!(gc.get(r)?.kind, ObjectKind::Struct | ObjectKind::Array)
+            }
+            Value::Ref(RefValue::I31(_) | RefValue::InternalExtern(_)) => true,
+            _ => false,
+        },
+        HeapType::Eq => match v {
+            Value::Ref(RefValue::I31(_)) => true,
+            Value::Ref(RefValue::Gc(r)) => {
+                matches!(gc.get(r)?.kind, ObjectKind::Struct | ObjectKind::Array)
+            }
+            _ => false,
+        },
+        HeapType::I31 => matches!(v, Value::Ref(RefValue::I31(_))),
+        HeapType::Exn => {
+            if let Value::Ref(RefValue::Exn(ex)) = v {
+                if ex.0.store != store_id
+                    || exceptions.generation(ex.0.index) != Some(ex.0.generation)
+                {
+                    return Err(err(ErrorKind::Host, "foreign or stale handle"));
+                }
+                true
+            } else {
+                false
+            }
+        }
+        HeapType::Struct | HeapType::Array | HeapType::Cont => {
+            if let Value::Ref(RefValue::Gc(r)) = v {
+                matches!(
+                    (&t.heap, &gc.get(r)?.kind),
+                    (HeapType::Struct, ObjectKind::Struct)
+                        | (HeapType::Array, ObjectKind::Array)
+                        | (HeapType::Cont, ObjectKind::Continuation)
+                )
+            } else {
+                false
+            }
+        }
+        HeapType::Func => matches!(v, Value::Ref(RefValue::Func(_))),
+        HeapType::Extern => matches!(
+            v,
+            Value::Ref(RefValue::Extern(_) | RefValue::ExternI31(_) | RefValue::ExternGc(_))
+        ),
+        HeapType::Defined(n) | HeapType::ExactDefined(n) => {
+            let target = *module
+                .ok_or_else(|| {
+                    err(
+                        ErrorKind::Host,
+                        "defined reference requires module type context",
+                    )
+                })?
+                .data
+                .canonical
+                .get(n.as_usize())
+                .ok_or_else(|| trap("cast type index"))?;
+            let actual = match v {
+                Value::Ref(RefValue::Gc(r)) => Some(gc.get(r)?.ty),
+                Value::Ref(RefValue::Func(f)) => {
+                    if f.0.store != store_id || funcs.generation(f.0.index) != Some(f.0.generation)
+                    {
+                        return Err(err(ErrorKind::Host, "foreign or stale handle"));
+                    }
+                    Some(funcs[f.0.index].canonical)
+                }
+                _ => None,
+            };
+            if let Some(actual) = actual {
+                if actual == target {
+                    true
+                } else {
+                    canonical_lock
+                        .lock()
+                        .map_err(|_| err(ErrorKind::Host, "canonical registry poisoned"))?
+                        .is_subtype(
+                            actual,
+                            target,
+                            matches!(t.heap, HeapType::ExactDefined(_)),
+                            max_type_work,
+                        )?
+                }
+            } else {
+                false
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gc_descriptor_matches_raw(
+    module: Option<&Module>,
+    gc: &crate::gc::GcArena,
+    funcs: &crate::arena::Arena<crate::Function>,
+    exceptions: &crate::arena::Arena<crate::exceptions::Exception>,
+    canonical_lock: &std::sync::Mutex<crate::canonical::CanonicalTypes>,
+    max_type_work: usize,
+    store_id: u64,
+    value: Value,
+    descriptor: GcRef,
+    ty: RefType,
+) -> Result<bool> {
+    gc.get(descriptor)?;
+    if matches!(value, Value::Ref(RefValue::Null(_))) {
+        return gc_matches_raw(
+            module,
+            gc,
+            funcs,
+            exceptions,
+            canonical_lock,
+            max_type_work,
+            store_id,
+            value,
+            ty,
+        );
+    }
+    Ok(gc_matches_raw(
+        module,
+        gc,
+        funcs,
+        exceptions,
+        canonical_lock,
+        max_type_work,
+        store_id,
+        value,
+        ty,
+    )? && match value {
+        Value::Ref(RefValue::Gc(r)) => gc.get(r)?.descriptor == Some(descriptor),
+        _ => false,
+    })
+}
+
 impl Store {
     /// Tests a reflected abstract heap type without exposing guest heap handles.
     pub fn reference_matches(&self, value: Value, heap: HeapType) -> Result<bool> {
@@ -120,120 +302,17 @@ impl Store {
     fn gc_matches_in_context(&self, module: Option<&Module>, v: Value, t: RefType) -> Result<bool> {
         #[cfg(feature = "performance-counters")]
         self.perf.record(perf::Event::Subtype, 1);
-        if let Value::Ref(RefValue::Null(source)) = v {
-            let family = |heap| -> Option<u8> {
-                Some(match heap {
-                    HeapType::Any
-                    | HeapType::Eq
-                    | HeapType::I31
-                    | HeapType::Struct
-                    | HeapType::Array
-                    | HeapType::None => 0,
-                    HeapType::Func | HeapType::NoFunc => 1,
-                    HeapType::Extern | HeapType::NoExtern => 2,
-                    HeapType::Exn | HeapType::NoExn => 3,
-                    HeapType::Cont | HeapType::NoCont => 4,
-                    HeapType::Defined(i) | HeapType::ExactDefined(i) => {
-                        match &module?
-                            .data
-                            .inner
-                            .decoded()
-                            .type_groups
-                            .iter()
-                            .flat_map(|g| &g.types)
-                            .nth(i.as_usize())?
-                            .composite
-                        {
-                            CompositeType::Struct(_) | CompositeType::Array(_) => 0,
-                            CompositeType::Func(_) => 1,
-                            CompositeType::Cont(_) => 4,
-                        }
-                    }
-                })
-            };
-            return Ok(t.nullable && family(source).is_some() && family(source) == family(t.heap));
-        }
-        Ok(match t.heap {
-            HeapType::None
-            | HeapType::NoFunc
-            | HeapType::NoExtern
-            | HeapType::NoExn
-            | HeapType::NoCont => false,
-            HeapType::Any => match v {
-                Value::Ref(RefValue::Gc(r)) => {
-                    matches!(self.gc.get(r)?.kind, ObjectKind::Struct | ObjectKind::Array)
-                }
-                Value::Ref(RefValue::I31(_) | RefValue::InternalExtern(_)) => true,
-                _ => false,
-            },
-            HeapType::Eq => match v {
-                Value::Ref(RefValue::I31(_)) => true,
-                Value::Ref(RefValue::Gc(r)) => {
-                    matches!(self.gc.get(r)?.kind, ObjectKind::Struct | ObjectKind::Array)
-                }
-                _ => false,
-            },
-            HeapType::I31 => matches!(v, Value::Ref(RefValue::I31(_))),
-            HeapType::Exn => {
-                if let Value::Ref(RefValue::Exn(ex)) = v {
-                    self.exception_tag(ex)?;
-                    true
-                } else {
-                    false
-                }
-            }
-            HeapType::Struct | HeapType::Array | HeapType::Cont => {
-                if let Value::Ref(RefValue::Gc(r)) = v {
-                    matches!(
-                        (&t.heap, &self.gc.get(r)?.kind),
-                        (HeapType::Struct, ObjectKind::Struct)
-                            | (HeapType::Array, ObjectKind::Array)
-                            | (HeapType::Cont, ObjectKind::Continuation)
-                    )
-                } else {
-                    false
-                }
-            }
-            HeapType::Func => matches!(v, Value::Ref(RefValue::Func(_))),
-            HeapType::Extern => matches!(
-                v,
-                Value::Ref(RefValue::Extern(_) | RefValue::ExternI31(_) | RefValue::ExternGc(_))
-            ),
-            HeapType::Defined(n) | HeapType::ExactDefined(n) => {
-                let target = *module
-                    .ok_or_else(|| {
-                        err(
-                            ErrorKind::Host,
-                            "defined reference requires module type context",
-                        )
-                    })?
-                    .data
-                    .canonical
-                    .get(n.as_usize())
-                    .ok_or_else(|| trap("cast type index"))?;
-                let actual = match v {
-                    Value::Ref(RefValue::Gc(r)) => Some(self.gc.get(r)?.ty),
-                    Value::Ref(RefValue::Func(f)) => {
-                        Some(self.funcs[self.check(f.0, &self.funcs)?].canonical)
-                    }
-                    _ => None,
-                };
-                if let Some(actual) = actual {
-                    self.engine
-                        .canonical
-                        .lock()
-                        .map_err(|_| err(ErrorKind::Host, "canonical registry poisoned"))?
-                        .is_subtype(
-                            actual,
-                            target,
-                            matches!(t.heap, HeapType::ExactDefined(_)),
-                            self.engine.config.limits.max_type_work,
-                        )?
-                } else {
-                    false
-                }
-            }
-        })
+        gc_matches_raw(
+            module,
+            &self.gc,
+            &self.funcs,
+            &self.exceptions,
+            &self.engine.canonical,
+            self.engine.config.limits.max_type_work,
+            self.id,
+            v,
+            t,
+        )
     }
     pub(super) fn gc_descriptor_matches(
         &self,
@@ -242,15 +321,20 @@ impl Store {
         descriptor: GcRef,
         ty: RefType,
     ) -> Result<bool> {
-        self.gc.get(descriptor)?;
-        if matches!(value, Value::Ref(RefValue::Null(_))) {
-            return self.gc_matches(ii, value, ty);
-        }
-        Ok(self.gc_matches(ii, value, ty)?
-            && match value {
-                Value::Ref(RefValue::Gc(r)) => self.gc.get(r)?.descriptor == Some(descriptor),
-                _ => false,
-            })
+        #[cfg(feature = "performance-counters")]
+        self.perf.record(perf::Event::Subtype, 1);
+        gc_descriptor_matches_raw(
+            self.instances.get(ii).map(|instance| &instance.module),
+            &self.gc,
+            &self.funcs,
+            &self.exceptions,
+            &self.engine.canonical,
+            self.engine.config.limits.max_type_work,
+            self.id,
+            value,
+            descriptor,
+            ty,
+        )
     }
     pub(super) fn gc_exec(&mut self, ii: usize, i: &Instruction, s: &mut Vec<Value>) -> Result<()> {
         let op = i.opcode - 0xfb00;

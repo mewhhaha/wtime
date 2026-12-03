@@ -1129,6 +1129,13 @@ impl Store {
                                 }
                                 RunOutcome::Returned(out) => out,
                                 RunOutcome::Exception(ex) => {
+                                    if tail {
+                                        if let Some(popped) = frames.pop() {
+                                            self.release_local_slots(popped.locals.len());
+                                            self.release_labels(popped.labels.len());
+                                        }
+                                        stack.truncate(caller_base);
+                                    }
                                     if !self.unwind_exception(ex, &mut frames, &mut stack)? {
                                         self.published.push(Value::Ref(RefValue::Exn(ex)));
                                         return Ok(RunOutcome::Exception(ex));

@@ -1341,6 +1341,60 @@ pub(super) enum RegOp {
         idx: u16,
         val: u16,
     },
+    /// WasmGC allocations, bulk array operations, and `custom_descriptors` struct allocations
+    /// (`gc_alloc_args[arg_idx]`).
+    /// `kind`: `0=struct.new`, `1=struct.new_default`, `2=array.new`, `3=array.new_default`,
+    /// `4=array.new_fixed`, `5=array.new_data`, `6=array.new_elem`, `7=array.fill`,
+    /// `8=array.copy`, `9=array.init_data`, `10=array.init_elem`,
+    /// `11=struct.new_desc`, `12=struct.new_default_desc`.
+    GcAlloc {
+        kind: u8,
+        src_off: u8,
+        dst: u16,
+        arg_idx: u32,
+    },
+    /// `any.convert_extern` (`to_extern = false`) / `extern.convert_any` (`to_extern = true`).
+    ExternConvert {
+        to_extern: bool,
+        src_off: u8,
+        dst: u16,
+        src: u16,
+    },
+    /// `ref.get_desc`: extracts custom descriptor `GcRef` from `refs[src]` into `refs[dst]`.
+    RefGetDesc {
+        dst: u16,
+        src: u16,
+        src_off: u8,
+    },
+    /// GC type tests & casts (`ref.test`, `ref.cast`, `ref.cast_desc_eq`, and `br_on_cast*` test):
+    /// bit 0 = `nullable`; bits 1..3 = `0: ref.test`, `1: ref.cast`, `2: ref.cast_desc_eq`,
+    /// `3: ref.test_desc_eq` (traps `"null descriptor"` on null `desc`).
+    RefCastOp {
+        kind: u8,
+        src_off: u8,
+        dst: u16,
+        src: u16,
+        desc: u16,
+        heap_idx: u16,
+    },
+    /// `throw tag`: allocates exception from `throw_sites[site_idx]` and unwinds inline.
+    Throw {
+        site_idx: u32,
+        src_off: u8,
+    },
+    /// `throw_ref`: rethrows `refs[src]` (trapping on null) and unwinds inline.
+    ThrowRef {
+        src: u16,
+        src_off: u8,
+    },
+    /// Shared-memory / linear-memory atomic operation (`0xfe00..=0xfe03`, `0xfe10..=0xfe4e`):
+    /// `op = (opcode - 0xfe00) as u8`, payload in `atomic_args[arg_idx]` (unused for `op == 3` fence).
+    AtomicOp {
+        op: u8,
+        src_off: u8,
+        dst: u16,
+        arg_idx: u32,
+    },
     Return {
         base: u16,
         count: u16,

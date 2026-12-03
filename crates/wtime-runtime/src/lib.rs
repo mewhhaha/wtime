@@ -88,6 +88,8 @@ fn trap(s: impl Into<String>) -> Error {
         TrapCode::IndirectCallTypeMismatch
     } else if message.contains("null") {
         TrapCode::NullReference
+    } else if message.contains("unaligned") {
+        TrapCode::UnalignedAtomic
     } else if message.contains("table out of bounds") {
         TrapCode::TableOutOfBounds
     } else if message.contains("out of bounds") || message.contains("address overflow") {

@@ -1,8 +1,15 @@
-use super::frames::{resolve_indirect_callee, resolve_ref_callee, valtype_to_value, value_to_bits};
-use super::gc::{exec_array_get, exec_array_len, exec_array_set, exec_struct_get, exec_struct_set};
+use super::frames::{
+    FastUnwind, resolve_indirect_callee, resolve_ref_callee, slots_to_value, unwind_fast_exception,
+    valtype_to_value, value_to_bits,
+};
+use super::gc::{
+    exec_array_get, exec_array_len, exec_array_set, exec_extern_convert, exec_gc_alloc,
+    exec_ref_cast_op, exec_ref_get_desc, exec_struct_get, exec_struct_set, validate_ref_fast,
+};
 use super::memory::{
-    exec_cold_mem_bulk, fast_exec_mem_gen, fast_read_m32, fast_read_mem0, fast_read_u8_m32,
-    fast_read_u8_mem0, fast_write_m32, fast_write_mem0, fast_write_u8_m32, fast_write_u8_mem0,
+    exec_atomic_inline, exec_cold_mem_bulk, fast_exec_mem_gen, fast_read_m32, fast_read_mem0,
+    fast_read_u8_m32, fast_read_u8_mem0, fast_write_m32, fast_write_mem0, fast_write_u8_m32,
+    fast_write_u8_mem0,
 };
 use super::op::RegOp;
 use super::scalar::{
@@ -16,7 +23,8 @@ use super::simd::{
     swar_sub_u16x4, write_f32x4, write_u16x8, write_u32x4, write_v128, write_v128_words,
 };
 use super::{
-    ActiveFrame, ExecCursors, FastFunction, InnerExit, PAGE_BITS, SlowLoadKind, get_or_compile_ref,
+    ActiveFrame, ExecCursors, FastFunction, FastType, InnerExit, PAGE_BITS, SlowLoadKind,
+    get_or_compile_ref,
 };
 use crate::{ErrorKind, IndexType, RefValue, Result, Store, Value, err, trap};
 use std::sync::atomic::Ordering;
@@ -67,12 +75,26 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
     }
 
     let exit: Result<InnerExit> = (|| {
+        let static_object_count = store.funcs.live_len()
+            + store.mems.live_len()
+            + store.tabs.live_len()
+            + store.globals.live_len()
+            + store.instances.live_len()
+            + store.tags.live_len()
+            + store.externs.len();
+        let max_store_objects = store.engine.config.limits.max_store_objects;
+        let max_table_elements = store.engine.config.limits.max_table_elements as usize;
         let instances = &store.instances;
         let funcs = &store.funcs;
         let tabs = &mut store.tabs;
         let globals = &mut store.globals;
         let gc = &mut store.gc;
-        let cancel = &store.cancellation.0;
+        let tags = &store.tags;
+        let exceptions = &mut store.exceptions;
+        let extern_objects = &store.extern_objects;
+        let cancellation = &store.cancellation;
+        let cancel = &cancellation.0;
+        let dispatch_inst = cur_inst;
         let canonical_lock = &store.engine.canonical;
         let max_type_work = store.engine.config.limits.max_type_work;
         let (mems_before, mem0_opt, mems_after) = store.mems.split_index_mut(cur_mem0);
@@ -3063,6 +3085,342 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         }
                         refund_on_trap!(src_off);
                         return Err(e);
+                    }
+                }
+                RegOp::GcAlloc {
+                    kind,
+                    src_off,
+                    dst,
+                    arg_idx,
+                } => {
+                    let arg = cur_func.gc_alloc_args[arg_idx as usize];
+                    if let Err(e) = exec_gc_alloc(
+                        kind,
+                        dst,
+                        arg,
+                        cur_inst_ref,
+                        gc,
+                        funcs,
+                        exceptions,
+                        canonical_lock,
+                        max_type_work,
+                        store_id,
+                        static_object_count,
+                        max_store_objects,
+                        max_table_elements,
+                        regs,
+                        refs,
+                    ) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                RegOp::ExternConvert {
+                    to_extern,
+                    src_off,
+                    dst,
+                    src,
+                } => {
+                    if let Err(e) = exec_extern_convert(
+                        to_extern,
+                        dst,
+                        src,
+                        gc,
+                        funcs,
+                        exceptions,
+                        extern_objects,
+                        store_id,
+                        refs,
+                    ) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                RegOp::RefGetDesc { dst, src, src_off } => {
+                    if let Err(e) = exec_ref_get_desc(gc, refs, dst, src) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                RegOp::RefCastOp {
+                    kind,
+                    src_off,
+                    dst,
+                    src,
+                    desc,
+                    heap_idx,
+                } => {
+                    let heap = cur_func.ref_heaps[heap_idx as usize];
+                    if let Err(e) = exec_ref_cast_op(
+                        kind,
+                        dst,
+                        src,
+                        desc,
+                        heap,
+                        &cur_inst_ref.module,
+                        gc,
+                        funcs,
+                        exceptions,
+                        canonical_lock,
+                        max_type_work,
+                        store_id,
+                        regs,
+                        refs,
+                    ) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                RegOp::Throw { site_idx, src_off } => {
+                    let alloc_res: Result<crate::ExceptionRef> = (|| {
+                        let current_objs = static_object_count + exceptions.live_len() + gc.live();
+                        if current_objs
+                            .checked_add(1)
+                            .is_none_or(|n| n > max_store_objects)
+                        {
+                            return Err(err(ErrorKind::ResourceLimit, "Store object budget"));
+                        }
+                        let site = cur_func.throw_sites[site_idx as usize];
+                        let tag = cur_inst_ref.tags[site.tag_idx as usize];
+                        if tag.0.store != store_id
+                            || tags.generation(tag.0.index) != Some(tag.0.generation)
+                        {
+                            return Err(err(ErrorKind::Host, "foreign or stale handle"));
+                        }
+                        let ty = &tags[tag.0.index];
+                        if !ty.results.is_empty() {
+                            return Err(err(ErrorKind::Host, "exception tag must have no results"));
+                        }
+                        let mut payload = Vec::with_capacity(ty.params.len());
+                        let mut off = site.arg_base as usize;
+                        let mut roff = site.arg_ref_base as usize;
+                        for &pt in &ty.params {
+                            let fty = FastType::from_val(pt)
+                                .ok_or_else(|| trap("exception payload type"))?;
+                            let v = slots_to_value(fty, regs, off, refs, roff);
+                            if let Value::Ref(r) = v {
+                                validate_ref_fast(
+                                    r,
+                                    gc,
+                                    funcs,
+                                    exceptions,
+                                    extern_objects,
+                                    store_id,
+                                )?;
+                            }
+                            payload.push(v);
+                            off += fty.slots() as usize;
+                            roff += fty.ref_slots() as usize;
+                        }
+                        let (index, generation) =
+                            exceptions.insert(crate::exceptions::Exception { tag, payload });
+                        Ok(crate::ExceptionRef(crate::Handle {
+                            store: store_id,
+                            index,
+                            generation,
+                        }))
+                    })();
+                    let ex = match alloc_res {
+                        Ok(ex) => ex,
+                        Err(e) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            refund_on_trap!(src_off);
+                            return Err(e);
+                        }
+                    };
+                    match unwind_fast_exception(
+                        ex,
+                        instances,
+                        exceptions,
+                        store_id,
+                        dispatch_inst,
+                        &mut cur_inst,
+                        &mut cur_body,
+                        &mut cur_handle,
+                        &mut cur_reg_base,
+                        &mut cur_ref_base,
+                        &mut cur_logical_base,
+                        &mut cur_mem0,
+                        &mut ip,
+                        &mut active_local_slots,
+                        call_stack,
+                        reg_bank,
+                        ref_bank,
+                    ) {
+                        Ok(FastUnwind::Caught {
+                            switched_inst: false,
+                        }) => {
+                            cur_func = inst_fast[cur_body]
+                                .get()
+                                .and_then(|o| o.as_deref())
+                                .unwrap();
+                            ops = &cur_func.ops;
+                            consts = &cur_func.consts;
+                            regs = &mut reg_bank[cur_reg_base..];
+                            refs = &mut ref_bank[cur_ref_base..];
+                            continue;
+                        }
+                        Ok(FastUnwind::Caught {
+                            switched_inst: true,
+                        }) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            break InnerExit::SwitchInst;
+                        }
+                        Ok(FastUnwind::ReturnTop(values)) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            break InnerExit::ReturnExceptionValues(values);
+                        }
+                        Ok(FastUnwind::Uncaught) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            break InnerExit::UncaughtException(ex);
+                        }
+                        Err(e) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            refund_on_trap!(src_off);
+                            return Err(e);
+                        }
+                    }
+                }
+                RegOp::ThrowRef { src, src_off } => {
+                    let RefValue::Exn(ex) = refs[src as usize] else {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(trap("null exception reference"));
+                    };
+                    match unwind_fast_exception(
+                        ex,
+                        instances,
+                        exceptions,
+                        store_id,
+                        dispatch_inst,
+                        &mut cur_inst,
+                        &mut cur_body,
+                        &mut cur_handle,
+                        &mut cur_reg_base,
+                        &mut cur_ref_base,
+                        &mut cur_logical_base,
+                        &mut cur_mem0,
+                        &mut ip,
+                        &mut active_local_slots,
+                        call_stack,
+                        reg_bank,
+                        ref_bank,
+                    ) {
+                        Ok(FastUnwind::Caught {
+                            switched_inst: false,
+                        }) => {
+                            cur_func = inst_fast[cur_body]
+                                .get()
+                                .and_then(|o| o.as_deref())
+                                .unwrap();
+                            ops = &cur_func.ops;
+                            consts = &cur_func.consts;
+                            regs = &mut reg_bank[cur_reg_base..];
+                            refs = &mut ref_bank[cur_ref_base..];
+                            continue;
+                        }
+                        Ok(FastUnwind::Caught {
+                            switched_inst: true,
+                        }) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            break InnerExit::SwitchInst;
+                        }
+                        Ok(FastUnwind::ReturnTop(values)) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            break InnerExit::ReturnExceptionValues(values);
+                        }
+                        Ok(FastUnwind::Uncaught) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            break InnerExit::UncaughtException(ex);
+                        }
+                        Err(e) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            refund_on_trap!(src_off);
+                            return Err(e);
+                        }
+                    }
+                }
+                RegOp::AtomicOp {
+                    op: aop,
+                    src_off,
+                    dst,
+                    arg_idx,
+                } => {
+                    let arg = if aop == 3 {
+                        super::AtomicArg {
+                            memory: 0,
+                            offset: 0,
+                            addr: 0,
+                            arg1: 0,
+                            arg2: 0,
+                        }
+                    } else {
+                        cur_func.atomic_args[arg_idx as usize]
+                    };
+                    match exec_atomic_inline(
+                        aop,
+                        dst,
+                        arg,
+                        regs,
+                        cur_mem0,
+                        mem0_split_idx,
+                        mems_before,
+                        mems_after,
+                        inst_mems,
+                        store_id,
+                        cancellation,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            break InnerExit::AtomicSlow {
+                                op: aop,
+                                dst,
+                                arg_idx,
+                                src_off,
+                            };
+                        }
+                        Err(e) => {
+                            if FUEL {
+                                *fuel = Some(remaining_fuel);
+                            }
+                            refund_on_trap!(src_off);
+                            return Err(e);
+                        }
                     }
                 }
                 RegOp::Return {

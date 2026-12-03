@@ -36,6 +36,7 @@ const PAGE_BITS: u32 = 16;
 
 #[derive(Clone, Copy, Debug)]
 struct StaticLabel {
+    try_table_pc: u32,
     start: u32,
     end: u32,
     /// Operand stack height relative to `frame.base` before `params`.
@@ -65,6 +66,48 @@ struct MemGenArg {
 struct BulkMemArg {
     dst_mem: u32,
     src_mem: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GcAllocArg {
+    pub(super) type_idx: u32,
+    pub(super) extra: u32,
+    pub(super) a: u16,
+    pub(super) b: u16,
+    pub(super) c: u16,
+    pub(super) d: u16,
+    pub(super) e: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ThrowSite {
+    pub(super) tag_idx: u32,
+    pub(super) arg_base: u16,
+    pub(super) arg_ref_base: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct TryHandler {
+    pub(super) start_ip: u32,
+    pub(super) end_ip: u32,
+    /// `0=catch`, `1=catch_ref`, `2=catch_all`, `3=catch_all_ref`.
+    pub(super) kind: u8,
+    /// True when this catch targets the enclosing function's return label.
+    pub(super) is_return: bool,
+    pub(super) dst_reg_base: u16,
+    pub(super) dst_ref_base: u16,
+    /// Instance tag index, or `u32::MAX` for `catch_all` / `catch_all_ref`.
+    pub(super) tag_idx: u32,
+    pub(super) target_ip: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct AtomicArg {
+    pub(super) memory: u32,
+    pub(super) offset: u64,
+    pub(super) addr: u16,
+    pub(super) arg1: u16,
+    pub(super) arg2: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +208,10 @@ pub(crate) struct FastFunction {
     mem_args: Box<[MemGenArg]>,
     simd_mem_args: Box<[SimdMemArg]>,
     bulk_args: Box<[BulkMemArg]>,
+    gc_alloc_args: Box<[GcAllocArg]>,
+    throw_sites: Box<[ThrowSite]>,
+    try_handlers: Box<[TryHandler]>,
+    atomic_args: Box<[AtomicArg]>,
     call_sites: Box<[CallSite]>,
     call_indirect_sites: Box<[CallIndirectSite]>,
     call_ref_sites: Box<[CallRefSite]>,
@@ -299,6 +346,8 @@ enum InnerExit {
         ref_base: u16,
         ref_count: u16,
     },
+    ReturnExceptionValues(Vec<crate::Value>),
+    UncaughtException(crate::ExceptionRef),
     Bail {
         meta: u32,
     },
@@ -389,6 +438,12 @@ enum InnerExit {
     TableSize {
         dst: u16,
         table: u32,
+    },
+    AtomicSlow {
+        op: u8,
+        dst: u16,
+        arg_idx: u32,
+        src_off: u8,
     },
 }
 

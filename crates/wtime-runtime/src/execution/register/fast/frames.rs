@@ -1,7 +1,7 @@
 use super::dispatch::dispatch_inner;
 use super::memory::{
-    mem_copy_slow, mem_fill_slow, mem_grow_slow, mem_load_slow, mem_store_slow, resolve_mem0,
-    try_promote_inst_mem_dense, try_promote_inst_mems_dense_if_written,
+    exec_atomic_slow, mem_copy_slow, mem_fill_slow, mem_grow_slow, mem_load_slow, mem_store_slow,
+    resolve_mem0, try_promote_inst_mem_dense, try_promote_inst_mems_dense_if_written,
 };
 use super::op::RegOp;
 use super::scalar::{eval_f64_cmp, eval_i32_cmp, eval_i64_cmp, wasm_f64_max, wasm_f64_min};
@@ -30,7 +30,7 @@ pub(super) fn value_to_bits(v: Value) -> Option<u64> {
 }
 
 #[inline(always)]
-fn slots_to_value(
+pub(super) fn slots_to_value(
     ty: FastType,
     slots: &[u64],
     off: usize,
@@ -101,7 +101,7 @@ fn materialize_all(
             store.push_label(
                 target_labels,
                 Label {
-                    try_table_pc: None,
+                    try_table_pc: (sl.try_table_pc != u32::MAX).then_some(sl.try_table_pc as usize),
                     start: sl.start as usize,
                     end: sl.end as usize,
                     height: base + sl.height as usize,
@@ -960,7 +960,7 @@ fn count_fast_active_labels(
     total
 }
 
-fn write_values_to_slots(
+pub(super) fn write_values_to_slots(
     values: &[Value],
     reg_bank: &mut [u64],
     mut reg_off: usize,
@@ -994,6 +994,111 @@ fn write_values_to_slots(
                 ref_bank[ref_off] = r;
                 ref_off += 1;
             }
+        }
+    }
+}
+
+pub(super) enum FastUnwind {
+    Caught { switched_inst: bool },
+    ReturnTop(Vec<Value>),
+    Uncaught,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn unwind_fast_exception(
+    ex: crate::ExceptionRef,
+    instances: &crate::arena::Arena<crate::Inst>,
+    exceptions: &crate::arena::Arena<crate::exceptions::Exception>,
+    store_id: u64,
+    dispatch_inst: usize,
+    cur_inst: &mut usize,
+    cur_body: &mut usize,
+    cur_handle: &mut crate::Func,
+    cur_reg_base: &mut usize,
+    cur_ref_base: &mut usize,
+    cur_logical_base: &mut usize,
+    cur_mem0: &mut Option<usize>,
+    ip: &mut usize,
+    active_local_slots: &mut usize,
+    call_stack: &mut Vec<ActiveFrame>,
+    reg_bank: &mut [u64],
+    ref_bank: &mut [RefValue],
+) -> Result<FastUnwind> {
+    if ex.0.store != store_id || exceptions.generation(ex.0.index) != Some(ex.0.generation) {
+        return Err(err(ErrorKind::Host, "foreign or stale handle"));
+    }
+    let ex_tag = exceptions[ex.0.index].tag;
+    loop {
+        let func = instances[*cur_inst].module.data.register_fast[*cur_body]
+            .get()
+            .and_then(|o| o.as_deref())
+            .ok_or_else(|| trap("missing compiled register function"))?;
+        let exec_ip = ip.saturating_sub(1) as u32;
+        let inst_tags = &instances[*cur_inst].tags;
+        if let Some(handler) = func.try_handlers.iter().find(|h| {
+            exec_ip >= h.start_ip
+                && exec_ip < h.end_ip
+                && (h.tag_idx == u32::MAX || inst_tags[h.tag_idx as usize] == ex_tag)
+        }) {
+            let mut values = if handler.tag_idx != u32::MAX {
+                exceptions[ex.0.index].payload.clone()
+            } else {
+                Vec::new()
+            };
+            if handler.kind == 1 || handler.kind == 3 {
+                values.push(Value::Ref(RefValue::Exn(ex)));
+            }
+            if handler.is_return {
+                if let Some(caller) = call_stack.pop() {
+                    *active_local_slots =
+                        active_local_slots.saturating_sub(func.num_locals as usize);
+                    write_values_to_slots(
+                        &values,
+                        reg_bank,
+                        caller.reg_base + caller.ret_dst_base as usize,
+                        ref_bank,
+                        caller.ref_base + caller.ret_ref_dst_base as usize,
+                    );
+                    *cur_inst = caller.inst_id;
+                    *cur_body = caller.body;
+                    *cur_handle = caller.func_handle;
+                    *cur_reg_base = caller.reg_base;
+                    *cur_ref_base = caller.ref_base;
+                    *cur_logical_base = caller.logical_base;
+                    *cur_mem0 = caller.mem0;
+                    *ip = caller.ip;
+                    return Ok(FastUnwind::Caught {
+                        switched_inst: *cur_inst != dispatch_inst,
+                    });
+                } else {
+                    return Ok(FastUnwind::ReturnTop(values));
+                }
+            } else {
+                write_values_to_slots(
+                    &values,
+                    reg_bank,
+                    *cur_reg_base + handler.dst_reg_base as usize,
+                    ref_bank,
+                    *cur_ref_base + handler.dst_ref_base as usize,
+                );
+                *ip = handler.target_ip as usize;
+                return Ok(FastUnwind::Caught {
+                    switched_inst: *cur_inst != dispatch_inst,
+                });
+            }
+        }
+        if let Some(caller) = call_stack.pop() {
+            *active_local_slots = active_local_slots.saturating_sub(func.num_locals as usize);
+            *cur_inst = caller.inst_id;
+            *cur_body = caller.body;
+            *cur_handle = caller.func_handle;
+            *cur_reg_base = caller.reg_base;
+            *cur_ref_base = caller.ref_base;
+            *cur_logical_base = caller.logical_base;
+            *cur_mem0 = caller.mem0;
+            *ip = caller.ip;
+        } else {
+            return Ok(FastUnwind::Uncaught);
         }
     }
 }
@@ -1129,6 +1234,7 @@ fn run_loop<const FUEL: bool>(
 
             match exit {
                 InnerExit::SwitchInst => {
+                    cur_mem0 = resolve_mem0(store, cur_inst);
                     cache_p0_idx = 0;
                     cache_p1_idx = 1;
                     try_promote_inst_mems_dense_if_written(store, cur_inst);
@@ -1234,7 +1340,7 @@ fn run_loop<const FUEL: bool>(
                 InnerExit::MemSize { dst, mem } => {
                     let h = store.instances[cur_inst].mems[mem as usize];
                     let m = &store.mems[h.0.index];
-                    let pages = (m.bytes.len() >> m.ty.page_size_log2) as u64;
+                    let pages = (m.len()? as u64) >> m.ty.page_size_log2;
                     reg_bank[cur_reg_base + dst as usize] = if m.ty.index_type == IndexType::I64 {
                         pages
                     } else {
@@ -1383,6 +1489,32 @@ fn run_loop<const FUEL: bool>(
                     } else {
                         len as u32 as u64
                     };
+                }
+                InnerExit::AtomicSlow {
+                    op: aop,
+                    dst,
+                    arg_idx,
+                    src_off,
+                } => {
+                    let arg = store.instances[cur_inst].module.data.register_fast[cur_body]
+                        .get()
+                        .and_then(|o| o.as_deref())
+                        .unwrap()
+                        .atomic_args[arg_idx as usize];
+                    if let Err(e) = exec_atomic_slow(
+                        store,
+                        cur_inst,
+                        aop,
+                        dst,
+                        arg,
+                        &mut reg_bank[cur_reg_base..],
+                    ) {
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                    cur_mem0 = resolve_mem0(store, cur_inst);
+                    cache_p0_idx = 0;
+                    cache_p1_idx = 1;
                 }
                 InnerExit::Bail { meta } => {
                     do_bail!(meta);
@@ -1650,21 +1782,69 @@ fn run_loop<const FUEL: bool>(
                         }
                         RunOutcome::Returned(out) => out,
                         RunOutcome::Exception(ex) => {
-                            materialize_all(
-                                store,
-                                frames,
-                                stack,
-                                call_stack,
+                            let mut active_slots = store.active_local_slots;
+                            let unwind = unwind_fast_exception(
+                                ex,
+                                &store.instances,
+                                &store.exceptions,
+                                store_id,
                                 cur_inst,
-                                cur_body,
-                                cur_handle,
-                                cur_reg_base,
-                                cur_ref_base,
-                                meta_after_call,
+                                &mut cur_inst,
+                                &mut cur_body,
+                                &mut cur_handle,
+                                &mut cur_reg_base,
+                                &mut cur_ref_base,
+                                &mut cur_logical_base,
+                                &mut cur_mem0,
+                                &mut ip,
+                                &mut active_slots,
+                                call_stack,
                                 reg_bank,
                                 ref_bank,
                             )?;
-                            return Ok(FastOutcome::Exception(ex));
+                            store.active_local_slots = active_slots;
+                            match unwind {
+                                FastUnwind::Caught { .. } => {
+                                    cur_mem0 = resolve_mem0(store, cur_inst);
+                                    try_promote_inst_mems_dense_if_written(store, cur_inst);
+                                    cache_p0_idx = 0;
+                                    cache_p1_idx = 1;
+                                    continue;
+                                }
+                                FastUnwind::ReturnTop(values) => {
+                                    let entry_frame = frames.last().unwrap();
+                                    let entry_base = entry_frame.base;
+                                    let entry_locals = entry_frame.locals.len();
+                                    let cur_num_locals =
+                                        store.instances[cur_inst].module.data.register_fast
+                                            [cur_body]
+                                            .get()
+                                            .and_then(|o| o.as_deref())
+                                            .unwrap()
+                                            .num_locals
+                                            as usize;
+                                    stack.truncate(entry_base);
+                                    stack.extend(values);
+                                    store.release_local_slots(cur_num_locals);
+                                    store.acquire_local_slots(entry_locals);
+                                    return Ok(FastOutcome::Returned);
+                                }
+                                FastUnwind::Uncaught => {
+                                    let entry_frame = frames.last().unwrap();
+                                    let entry_locals = entry_frame.locals.len();
+                                    let cur_num_locals =
+                                        store.instances[cur_inst].module.data.register_fast
+                                            [cur_body]
+                                            .get()
+                                            .and_then(|o| o.as_deref())
+                                            .unwrap()
+                                            .num_locals
+                                            as usize;
+                                    store.release_local_slots(cur_num_locals);
+                                    store.acquire_local_slots(entry_locals);
+                                    return Ok(FastOutcome::Exception(ex));
+                                }
+                            }
                         }
                     };
                     for value in &out {
@@ -1753,21 +1933,93 @@ fn run_loop<const FUEL: bool>(
                         }
                         RunOutcome::Returned(out) => out,
                         RunOutcome::Exception(ex) => {
-                            materialize_all(
-                                store,
-                                frames,
-                                stack,
-                                call_stack,
-                                cur_inst,
-                                cur_body,
-                                cur_handle,
-                                cur_reg_base,
-                                cur_ref_base,
-                                meta_at_call,
-                                reg_bank,
-                                ref_bank,
-                            )?;
-                            return Ok(FastOutcome::Exception(ex));
+                            store.check(ex.0, &store.exceptions)?;
+                            let cur_num_locals =
+                                store.instances[cur_inst].module.data.register_fast[cur_body]
+                                    .get()
+                                    .and_then(|o| o.as_deref())
+                                    .unwrap()
+                                    .num_locals as usize;
+                            if let Some(caller) = call_stack.pop() {
+                                store.release_local_slots(cur_num_locals);
+                                cur_inst = caller.inst_id;
+                                cur_body = caller.body;
+                                cur_handle = caller.func_handle;
+                                cur_reg_base = caller.reg_base;
+                                cur_ref_base = caller.ref_base;
+                                cur_logical_base = caller.logical_base;
+                                cur_mem0 = caller.mem0;
+                                ip = caller.ip;
+                                let mut active_slots = store.active_local_slots;
+                                let unwind = unwind_fast_exception(
+                                    ex,
+                                    &store.instances,
+                                    &store.exceptions,
+                                    store_id,
+                                    cur_inst,
+                                    &mut cur_inst,
+                                    &mut cur_body,
+                                    &mut cur_handle,
+                                    &mut cur_reg_base,
+                                    &mut cur_ref_base,
+                                    &mut cur_logical_base,
+                                    &mut cur_mem0,
+                                    &mut ip,
+                                    &mut active_slots,
+                                    call_stack,
+                                    reg_bank,
+                                    ref_bank,
+                                )?;
+                                store.active_local_slots = active_slots;
+                                match unwind {
+                                    FastUnwind::Caught { .. } => {
+                                        cur_mem0 = resolve_mem0(store, cur_inst);
+                                        try_promote_inst_mems_dense_if_written(store, cur_inst);
+                                        cache_p0_idx = 0;
+                                        cache_p1_idx = 1;
+                                        continue;
+                                    }
+                                    FastUnwind::ReturnTop(values) => {
+                                        let entry_frame = frames.last().unwrap();
+                                        let entry_base = entry_frame.base;
+                                        let entry_locals = entry_frame.locals.len();
+                                        let cur_num_locals =
+                                            store.instances[cur_inst].module.data.register_fast
+                                                [cur_body]
+                                                .get()
+                                                .and_then(|o| o.as_deref())
+                                                .unwrap()
+                                                .num_locals
+                                                as usize;
+                                        stack.truncate(entry_base);
+                                        stack.extend(values);
+                                        store.release_local_slots(cur_num_locals);
+                                        store.acquire_local_slots(entry_locals);
+                                        return Ok(FastOutcome::Returned);
+                                    }
+                                    FastUnwind::Uncaught => {
+                                        let entry_frame = frames.last().unwrap();
+                                        let entry_locals = entry_frame.locals.len();
+                                        let cur_num_locals =
+                                            store.instances[cur_inst].module.data.register_fast
+                                                [cur_body]
+                                                .get()
+                                                .and_then(|o| o.as_deref())
+                                                .unwrap()
+                                                .num_locals
+                                                as usize;
+                                        store.release_local_slots(cur_num_locals);
+                                        store.acquire_local_slots(entry_locals);
+                                        return Ok(FastOutcome::Exception(ex));
+                                    }
+                                }
+                            } else {
+                                let entry_frame = frames.last().unwrap();
+                                let entry_locals = entry_frame.locals.len();
+                                store.release_local_slots(cur_num_locals);
+                                store.acquire_local_slots(entry_locals);
+                                return Ok(FastOutcome::Exception(ex));
+                            }
                         }
                     };
                     for value in &out {
@@ -1844,6 +2096,35 @@ fn run_loop<const FUEL: bool>(
                     store.release_local_slots(cur_num_locals);
                     store.acquire_local_slots(entry_locals);
                     return Ok(FastOutcome::Returned);
+                }
+                InnerExit::ReturnExceptionValues(values) => {
+                    let entry_frame = frames.last().unwrap();
+                    let entry_base = entry_frame.base;
+                    let entry_locals = entry_frame.locals.len();
+                    let cur_num_locals = store.instances[cur_inst].module.data.register_fast
+                        [cur_body]
+                        .get()
+                        .and_then(|o| o.as_deref())
+                        .unwrap()
+                        .num_locals as usize;
+                    stack.truncate(entry_base);
+                    stack.extend(values);
+                    store.release_local_slots(cur_num_locals);
+                    store.acquire_local_slots(entry_locals);
+                    return Ok(FastOutcome::Returned);
+                }
+                InnerExit::UncaughtException(ex) => {
+                    let entry_frame = frames.last().unwrap();
+                    let entry_locals = entry_frame.locals.len();
+                    let cur_num_locals = store.instances[cur_inst].module.data.register_fast
+                        [cur_body]
+                        .get()
+                        .and_then(|o| o.as_deref())
+                        .unwrap()
+                        .num_locals as usize;
+                    store.release_local_slots(cur_num_locals);
+                    store.acquire_local_slots(entry_locals);
+                    return Ok(FastOutcome::Exception(ex));
                 }
             }
         }

@@ -3974,3 +3974,1940 @@ fn fast_register_unboxed_simd_splat_extend_lane_mem_parity() {
         );
     }
 }
+
+#[test]
+fn fast_register_wasmgc_alloc_bulk_casts_and_custom_descriptors_full_parity() {
+    fn gc_op(code: &mut Vec<u8>, sub: u32) {
+        code.push(0xfb);
+        leb_u32(code, sub);
+    }
+
+    // Type section:
+    // Group 0 (rec 6 types):
+    //   0: sub (struct (field (mut i8)) (field (mut i64)) (field (mut anyref)))
+    //   1: sub 0 (struct (field (mut i8)) (field (mut i64)) (field (mut anyref)) (field (mut v128)))
+    //   2: array (mut i16)
+    //   3: array (mut anyref)
+    //   4: sub final (descriptor 5) (struct (field (mut i32)) (field (mut anyref)))
+    //   5: sub final (describes 4) (struct (field i32))
+    // Group 1..5 (func types):
+    //   6: () -> ()                  (import env.collect)
+    //   7: (externref) -> i64        (main_gc_suite)
+    //   8: (i32) -> i32              (cast_trap_inner / cast_trap_outer)
+    //   9: (i32) -> i32              (desc_trap_inner / desc_trap_outer)
+    //  10: (i32) -> i32              (alloc_many_arrays)
+    //  11: (i32) -> i32              (br_cast_ret_depth)
+    let mut type_sec = vec![7]; // 7 entries in type section (1 rec + 6 funcs)
+    // Rec group of 6 GC types (indices 0..=5):
+    type_sec.extend_from_slice(&[
+        0x4e, 6, // rec 6
+        // 0: sub (struct (mut i8) (mut i64) (mut anyref))
+        0x50, 0, 0x5f, 3, 0x78, 1, 0x7e, 1, 0x6e, 1,
+        // 1: sub 0 (struct (mut i8) (mut i64) (mut anyref) (mut v128))
+        0x50, 1, 0, 0x5f, 4, 0x78, 1, 0x7e, 1, 0x6e, 1, 0x7b, 1, // 2: array (mut i16)
+        0x5e, 0x77, 1, // 3: array (mut anyref)
+        0x5e, 0x6e, 1, // 4: descriptor 5 (struct (mut i32) (mut anyref))
+        0x4d, 5, 0x5f, 2, 0x7f, 1, 0x6e, 1, // 5: describes 4 (struct (imm i32))
+        0x4c, 4, 0x5f, 1, 0x7f, 0,
+    ]);
+    // 6..=11 func types:
+    type_sec.extend_from_slice(&[0x60, 0, 0]); // 6: () -> ()
+    type_sec.extend_from_slice(&[0x60, 1, 0x6f, 1, 0x7e]); // 7: (externref) -> i64
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 8: (i32) -> i32
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 9: (i32) -> i32
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 10: (i32) -> i32
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 11: (i32) -> i32
+
+    // Import func 0: env.collect (type 6)
+    let mut imp_sec = vec![1];
+    for s in ["env", "collect"] {
+        leb_u32(&mut imp_sec, s.len() as u32);
+        imp_sec.extend_from_slice(s.as_bytes());
+    }
+    imp_sec.extend_from_slice(&[0x00, 6]);
+
+    // 7 defined functions (indices 1..=7):
+    //   1: main_gc_suite (type 7)
+    //   2: cast_trap_inner (type 8)
+    //   3: cast_trap_outer (type 8)
+    //   4: desc_trap_inner (type 9)
+    //   5: desc_trap_outer (type 9)
+    //   6: alloc_many_arrays (type 10)
+    //   7: br_cast_ret_depth (type 11)
+    let func_sec = vec![7, 7, 8, 8, 9, 9, 10, 11];
+
+    let mut exp_sec = vec![5];
+    for (name, idx) in [
+        ("main_gc_suite", 1u32),
+        ("cast_trap_outer", 3),
+        ("desc_trap_outer", 5),
+        ("alloc_many_arrays", 6),
+        ("br_cast_ret_depth", 7),
+    ] {
+        leb_u32(&mut exp_sec, name.len() as u32);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(0x00);
+        leb_u32(&mut exp_sec, idx);
+    }
+
+    // Passive element segment 0: 3 anyref items (i31(11), i31(22), null any)
+    let mut elem_sec = vec![1];
+    elem_sec.push(0x05); // passive with reftype + exprs
+    elem_sec.push(0x6e); // anyref
+    elem_sec.push(3); // 3 exprs
+    // i31.new(11)
+    elem_sec.extend_from_slice(&[0x41, 11, 0xfb, 0x1c, 0x0b]);
+    // i31.new(22)
+    elem_sec.extend_from_slice(&[0x41, 22, 0xfb, 0x1c, 0x0b]);
+    // ref.null any
+    elem_sec.extend_from_slice(&[0xd0, 0x6e, 0x0b]);
+
+    // DataCount section (section 12) = 1 passive data segment (required for array.new_data/init_data!)
+    let datacount_sec = vec![1];
+    // Data section (section 11): 1 passive segment with 12 bytes (6 x i16 little-endian)
+    let mut data_sec = vec![1, 0x01, 12];
+    for v in [10i16, -20, 300, -400, 5000, -6000] {
+        data_sec.extend_from_slice(&v.to_le_bytes());
+    }
+
+    // Body 0 (func 1: main_gc_suite): (param 0: externref) -> i64
+    // Locals:
+    //   1: i64 acc
+    //   2: (ref null 0) s0
+    //   3: (ref null 1) s1
+    //   4: (ref null 2) a16
+    //   5: (ref null 3) aref
+    //   6: anyref any_tmp
+    //   7: (ref null 5) d1
+    //   8: (ref null 5) d2
+    //   9: (ref null 4) sd1
+    //  10: (ref null 4) sd2
+    let mut b0 = Vec::new();
+    let mix = |code: &mut Vec<u8>| {
+        // stack has i64; acc = acc * 131 + val
+        code.extend_from_slice(&[0x20, 1, 0x42, 0x83, 0x01, 0x7e, 0x7c, 0x21, 1]);
+    };
+    let mix_i32 = |code: &mut Vec<u8>| {
+        code.push(0xad); // i64.extend_i32_u
+        mix(code);
+    };
+
+    // (1) struct.new 0 + struct.new_default 0 + struct.new 1 (with v128!)
+    b0.extend_from_slice(&[0x41, 0x7f, 0x42, 42, 0x41, 7]);
+    gc_op(&mut b0, 0x1c); // ref.i31(7)
+    gc_op(&mut b0, 0x00); // struct.new 0
+    b0.push(0);
+    b0.extend_from_slice(&[0x21, 2]); // local.set 2 (s0)
+
+    gc_op(&mut b0, 0x01); // struct.new_default 0
+    b0.push(0);
+    gc_op(&mut b0, 0x02); // struct.get 0 1 (default i64 == 0)
+    b0.extend_from_slice(&[0, 1]);
+    mix(&mut b0);
+
+    b0.extend_from_slice(&[0x41, 0x05, 0x42, 99, 0x20, 2]);
+    simd_op(&mut b0, 0x0c); // v128.const
+    b0.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+    gc_op(&mut b0, 0x00); // struct.new 1
+    b0.push(1);
+    b0.extend_from_slice(&[0x21, 3]); // local.set 3 (s1)
+
+    // Trigger host GC collect while s0 & s1 are ONLY live in fast register slots!
+    b0.extend_from_slice(&[0x10, 0]);
+
+    // Verify s1 fields survived collection (including packed i8 sign-ext + v128 + nested s0!)
+    b0.extend_from_slice(&[0x20, 3]);
+    gc_op(&mut b0, 0x03); // struct.get_s 1 0
+    b0.extend_from_slice(&[1, 0]);
+    mix_i32(&mut b0);
+    b0.extend_from_slice(&[0x20, 3]);
+    gc_op(&mut b0, 0x02); // struct.get 1 3 (v128)
+    b0.extend_from_slice(&[1, 3]);
+    simd_op(&mut b0, 0x1d); // i64x2.extract_lane 1
+    b0.push(1);
+    mix(&mut b0);
+
+    // (2) array.new, array.new_default, array.new_fixed, array.new_data, array.fill, array.copy (overlap!), array.init_data
+    b0.extend_from_slice(&[0x41, 0x33, 0x41, 6]);
+    gc_op(&mut b0, 0x06); // array.new 2 (len 6, val 0x33)
+    b0.push(2);
+    b0.extend_from_slice(&[0x21, 4]); // a16
+
+    // array.new_default 2 (len 4) -> array.fill(1, -77, 2) -> read element 2
+    b0.extend_from_slice(&[0x41, 4]);
+    gc_op(&mut b0, 0x07); // array.new_default 2
+    b0.push(2);
+    b0.extend_from_slice(&[0x22, 4, 0x41, 1, 0x41]);
+    // -77 in signed LEB128 = 0x33 | 0x80? -77 + 128 = 51 -> 0xb3, 0x7f
+    b0.extend_from_slice(&[0xb3, 0x7f, 0x41, 2]);
+    gc_op(&mut b0, 0x10); // array.fill 2
+    b0.push(2);
+    b0.extend_from_slice(&[0x20, 4, 0x41, 2]);
+    gc_op(&mut b0, 0x0c); // array.get_s 2
+    b0.push(2);
+    mix_i32(&mut b0);
+
+    // array.new_fixed 2 len=4: [100, 200, 300, 400]
+    b0.extend_from_slice(&[0x41, 100 & 0x7f]);
+    b0.extend_from_slice(&[0x41, 0xc8, 0x01]);
+    b0.extend_from_slice(&[0x41, 0xac, 0x02]);
+    b0.extend_from_slice(&[0x41, 0x90, 0x03]);
+    gc_op(&mut b0, 0x08); // array.new_fixed 2 4
+    b0.extend_from_slice(&[2, 4]);
+    b0.extend_from_slice(&[0x21, 4]);
+    // Overlapping self-copy forward: a16[1..4] = a16[0..3] => [100, 100, 200, 300]
+    b0.extend_from_slice(&[0x20, 4, 0x41, 1, 0x20, 4, 0x41, 0, 0x41, 3]);
+    gc_op(&mut b0, 0x11); // array.copy 2 2
+    b0.extend_from_slice(&[2, 2]);
+    // Overlapping self-copy backward: a16[0..3] = a16[1..4] => [100, 200, 300, 300]
+    b0.extend_from_slice(&[0x20, 4, 0x41, 0, 0x20, 4, 0x41, 1, 0x41, 3]);
+    gc_op(&mut b0, 0x11); // array.copy 2 2
+    b0.extend_from_slice(&[2, 2]);
+    for i in 0u8..4 {
+        b0.extend_from_slice(&[0x20, 4, 0x41, i]);
+        gc_op(&mut b0, 0x0d); // array.get_u 2
+        b0.push(2);
+        mix_i32(&mut b0);
+    }
+
+    // array.new_data 2 seg=0 (from byte 2, len 4 -> [-20, 300, -400, 5000])
+    b0.extend_from_slice(&[0x41, 2, 0x41, 4]);
+    gc_op(&mut b0, 0x09); // array.new_data 2 0
+    b0.extend_from_slice(&[2, 0]);
+    b0.extend_from_slice(&[0x21, 4]);
+    // array.init_data 2 seg=0 (dst=a16, dst_off=1, src_byte_off=0, len=2 -> [-20, 10, -20, 5000])
+    b0.extend_from_slice(&[0x20, 4, 0x41, 1, 0x41, 0, 0x41, 2]);
+    gc_op(&mut b0, 0x12); // array.init_data 2 0
+    b0.extend_from_slice(&[2, 0]);
+    for i in 0u8..4 {
+        b0.extend_from_slice(&[0x20, 4, 0x41, i]);
+        gc_op(&mut b0, 0x0c); // array.get_s 2
+        b0.push(2);
+        mix_i32(&mut b0);
+    }
+
+    // (3) array.new_elem + array.init_elem on type 3 (array anyref)
+    b0.extend_from_slice(&[0x41, 0, 0x41, 3]);
+    gc_op(&mut b0, 0x0a); // array.new_elem 3 0
+    b0.extend_from_slice(&[3, 0]);
+    b0.extend_from_slice(&[0x21, 5]); // aref = [i31(11), i31(22), null]
+    // array.init_elem 3 0: aref[1..3] = elem[0..2] => [i31(11), i31(11), i31(22)]
+    b0.extend_from_slice(&[0x20, 5, 0x41, 1, 0x41, 0, 0x41, 2]);
+    gc_op(&mut b0, 0x13); // array.init_elem 3 0
+    b0.extend_from_slice(&[3, 0]);
+    for i in 0u8..3 {
+        b0.extend_from_slice(&[0x20, 5, 0x41, i]);
+        gc_op(&mut b0, 0x0b); // array.get 3
+        b0.push(3);
+        gc_op(&mut b0, 0x16); // ref.cast i31
+        b0.push(0x6c);
+        gc_op(&mut b0, 0x1d); // i31.get_s
+        mix_i32(&mut b0);
+    }
+
+    // (4) any.convert_extern / extern.convert_any roundtrip on host externref (param 0), s0, i31, null!
+    // param 0 (host externref) -> any.convert_extern -> ref.test any (1), ref.test eq (0), extern.convert_any -> ref.test extern (1)
+    b0.extend_from_slice(&[0x20, 0]);
+    gc_op(&mut b0, 0x1a); // any.convert_extern
+    b0.extend_from_slice(&[0x22, 6]); // local.tee 6
+    gc_op(&mut b0, 0x14); // ref.test any
+    b0.push(0x6e);
+    mix_i32(&mut b0);
+    b0.extend_from_slice(&[0x20, 6]);
+    gc_op(&mut b0, 0x14); // ref.test eq (must be 0 for internalized host extern!)
+    b0.push(0x6d);
+    mix_i32(&mut b0);
+    b0.extend_from_slice(&[0x20, 6]);
+    gc_op(&mut b0, 0x1b); // extern.convert_any
+    gc_op(&mut b0, 0x14); // ref.test extern
+    b0.push(0x6f);
+    mix_i32(&mut b0);
+    // GC struct -> extern.convert_any -> any.convert_extern -> ref.cast 0 -> read field 1 (42)!
+    b0.extend_from_slice(&[0x20, 2]);
+    gc_op(&mut b0, 0x1b); // extern.convert_any
+    gc_op(&mut b0, 0x1a); // any.convert_extern
+    gc_op(&mut b0, 0x16); // ref.cast 0
+    b0.push(0);
+    gc_op(&mut b0, 0x02); // struct.get 0 1
+    b0.extend_from_slice(&[0, 1]);
+    mix(&mut b0);
+    // null extern -> any.convert_extern -> ref.test null any (1), ref.test any (0)
+    b0.extend_from_slice(&[0xd0, 0x6f]);
+    gc_op(&mut b0, 0x1a);
+    b0.extend_from_slice(&[0x22, 6]);
+    gc_op(&mut b0, 0x15); // ref.test null any
+    b0.push(0x6e);
+    mix_i32(&mut b0);
+    b0.extend_from_slice(&[0x20, 6]);
+    gc_op(&mut b0, 0x14); // ref.test any (non-null -> 0)
+    b0.push(0x6e);
+    mix_i32(&mut b0);
+
+    // (5) ref.test / ref.test null / ref.cast / ref.cast null / exact heap types / br_on_cast / br_on_cast_fail
+    // s1 (type 1 <: type 0):
+    //   ref.test (ref 0) == 1
+    //   ref.test (ref (exact 0)) == 0  (exact excludes proper subtype!)
+    //   ref.test (ref (exact 1)) == 1
+    //   ref.test (ref null 1) on s0 == 0
+    //   ref.test (ref null 1) on (ref.null none) == 1
+    b0.extend_from_slice(&[0x20, 3]);
+    gc_op(&mut b0, 0x14);
+    b0.push(0);
+    mix_i32(&mut b0);
+
+    b0.extend_from_slice(&[0x20, 3]);
+    gc_op(&mut b0, 0x14);
+    b0.extend_from_slice(&[0x62, 0]); // exact 0
+    mix_i32(&mut b0);
+
+    b0.extend_from_slice(&[0x20, 3]);
+    gc_op(&mut b0, 0x14);
+    b0.extend_from_slice(&[0x62, 1]); // exact 1
+    mix_i32(&mut b0);
+
+    b0.extend_from_slice(&[0x20, 2]);
+    gc_op(&mut b0, 0x15);
+    b0.push(1);
+    mix_i32(&mut b0);
+
+    b0.extend_from_slice(&[0xd0, 0x71]); // ref.null none
+    gc_op(&mut b0, 0x17); // ref.cast null 1 (succeeds on null!)
+    b0.push(1);
+    b0.push(0xd1); // ref.is_null -> 1
+    mix_i32(&mut b0);
+
+    // br_on_cast (taken for s1 -> type 1; fallthrough for s0 -> type 1)
+    for local_idx in [3u8, 2u8] {
+        // (block $hit (result (ref 1))
+        //   (local.get local_idx)
+        //   (br_on_cast 0 (ref null any) (ref 1))
+        //   drop
+        //   (local.get 3) (ref.as_non_null)
+        // ) -> get field 1
+        b0.extend_from_slice(&[0x02, 0x64, 1]);
+        b0.extend_from_slice(&[0x20, local_idx]);
+        gc_op(&mut b0, 0x18); // br_on_cast flags=1 (from nullable, to non-null), depth=0, from=any, to=1
+        b0.extend_from_slice(&[1, 0, 0x6e, 1]);
+        b0.extend_from_slice(&[0x1a, 0x20, 2]); // fallthrough: drop, push s0? no, push s1 to satisfy result type (ref 1), mix flag!
+        b0.pop();
+        b0.pop();
+        b0.extend_from_slice(&[0x41, 77]);
+        mix_i32(&mut b0);
+        b0.extend_from_slice(&[0x20, 3, 0xd4, 0x0b]);
+        gc_op(&mut b0, 0x02); // struct.get 1 1
+        b0.extend_from_slice(&[1, 1]);
+        mix(&mut b0);
+    }
+
+    // br_on_cast_fail (taken for s0 -> type 1; fallthrough for s1 -> type 1)
+    for local_idx in [2u8, 3u8] {
+        // (block $miss (result anyref)
+        //   (local.get local_idx)
+        //   (br_on_cast_fail 0 (ref null any) (ref 1))
+        //   ;; fallthrough: matched (ref 1)! mix 555 and return it as anyref
+        //   ...
+        // )
+        b0.extend_from_slice(&[0x02, 0x6e]);
+        b0.extend_from_slice(&[0x20, local_idx]);
+        gc_op(&mut b0, 0x19); // br_on_cast_fail flags=1 (from nullable, to non-null), depth=0, from=any, to=1
+        b0.extend_from_slice(&[1, 0, 0x6e, 1]);
+        b0.extend_from_slice(&[0x21, 6, 0x41, 0xab, 0x04]); // fallthrough: save ref, mix 555
+        mix_i32(&mut b0);
+        b0.extend_from_slice(&[0x20, 6, 0x0b, 0x1a]); // end block, drop
+    }
+
+    // (6) custom_descriptors: struct.new_desc, struct.new_default_desc, ref.get_desc,
+    //     ref.cast_desc_eq, ref.cast_desc_eq null, br_on_cast_desc_eq, br_on_cast_desc_eq_fail!
+    // Create two distinct descriptors d1 (field=111) and d2 (field=222) of the SAME type 5!
+    b0.extend_from_slice(&[0x41, 0xef, 0x00]); // 111
+    gc_op(&mut b0, 0x00); // struct.new 5
+    b0.push(5);
+    b0.extend_from_slice(&[0x21, 7]); // d1
+
+    b0.extend_from_slice(&[0x41, 0xde, 0x01]); // 222
+    gc_op(&mut b0, 0x00); // struct.new 5
+    b0.push(5);
+    b0.extend_from_slice(&[0x21, 8]); // d2
+
+    // sd1 = struct.new_desc 4 (field0=1234, field1=s0, desc=d1)
+    b0.extend_from_slice(&[0x41, 0xd2, 0x09, 0x20, 2, 0x20, 7]);
+    gc_op(&mut b0, 0x20); // struct.new_desc 4
+    b0.push(4);
+    b0.extend_from_slice(&[0x21, 9]); // sd1
+
+    // sd2 = struct.new_default_desc 4 (desc=d2)
+    b0.extend_from_slice(&[0x20, 8]);
+    gc_op(&mut b0, 0x21); // struct.new_default_desc 4
+    b0.push(4);
+    b0.extend_from_slice(&[0x21, 10]); // sd2
+
+    // Trigger host GC collect again with described objects + descriptors live ONLY in fast registers!
+    b0.extend_from_slice(&[0x10, 0]);
+
+    // ref.get_desc 4 on sd1 -> read desc field 0 (111) and ref.eq with d1 (1) and d2 (0)
+    b0.extend_from_slice(&[0x20, 9]);
+    gc_op(&mut b0, 0x22); // ref.get_desc 4
+    b0.push(4);
+    b0.extend_from_slice(&[0x22, 11]); // local.tee 11 : (ref null (exact 5))
+    gc_op(&mut b0, 0x02); // struct.get 5 0
+    b0.extend_from_slice(&[5, 0]);
+    mix_i32(&mut b0);
+    b0.extend_from_slice(&[0x20, 11, 0x20, 7, 0xd3]); // ref.eq(get_desc(sd1), d1) == 1
+    mix_i32(&mut b0);
+    b0.extend_from_slice(&[0x20, 11, 0x20, 8, 0xd3]); // ref.eq(get_desc(sd1), d2) == 0
+    mix_i32(&mut b0);
+
+    // ref.cast_desc_eq 4 (sd1 with d1 succeeds -> read field 0 = 1234!)
+    b0.extend_from_slice(&[0x20, 9, 0x20, 7]);
+    gc_op(&mut b0, 0x23); // ref.cast_desc_eq 4
+    b0.push(4);
+    gc_op(&mut b0, 0x02); // struct.get 4 0
+    b0.extend_from_slice(&[4, 0]);
+    mix_i32(&mut b0);
+
+    // ref.cast_desc_eq null 4 on (ref.null any) with non-null d2 succeeds!
+    b0.extend_from_slice(&[0xd0, 0x6e, 0x20, 8]);
+    gc_op(&mut b0, 0x24); // ref.cast_desc_eq null 4
+    b0.push(4);
+    b0.push(0xd1); // ref.is_null == 1
+    mix_i32(&mut b0);
+
+    // br_on_cast_desc_eq:
+    //   sd1 with d1 -> BRANCHES (descriptor matches!)
+    //   sd1 with d2 -> FALLS THROUGH (distinct descriptor instance of same type!)
+    for desc_local in [7u8, 8u8] {
+        b0.extend_from_slice(&[0x02, 0x64, 4]);
+        b0.extend_from_slice(&[0x20, 9, 0x20, desc_local]);
+        gc_op(&mut b0, 0x25); // br_on_cast_desc_eq flags=1, depth=0, from=any, to=4
+        b0.extend_from_slice(&[1, 0, 0x6e, 4]);
+        // fallthrough
+        b0.extend_from_slice(&[0x1a, 0x41, 33]);
+        mix_i32(&mut b0);
+        b0.extend_from_slice(&[0x20, 10, 0xd4, 0x0b]);
+        gc_op(&mut b0, 0x02); // struct.get 4 0
+        b0.extend_from_slice(&[4, 0]);
+        mix_i32(&mut b0);
+    }
+
+    // br_on_cast_desc_eq_fail:
+    //   sd1 with d2 -> BRANCHES (mismatch!)
+    //   sd1 with d1 -> FALLS THROUGH (match!)
+    for desc_local in [8u8, 7u8] {
+        b0.extend_from_slice(&[0x02, 0x6e]);
+        b0.extend_from_slice(&[0x20, 9, 0x20, desc_local]);
+        gc_op(&mut b0, 0x26); // br_on_cast_desc_eq_fail flags=1, depth=0, from=any, to=4
+        b0.extend_from_slice(&[1, 0, 0x6e, 4]);
+        // fallthrough (matched!)
+        b0.extend_from_slice(&[0x1a, 0x41, 44]);
+        mix_i32(&mut b0);
+        b0.extend_from_slice(&[0xd0, 0x6e, 0x0b, 0x1a]);
+    }
+
+    b0.extend_from_slice(&[0x20, 1]); // return acc
+
+    // Body 1 (func 2: cast_trap_inner): (mode: i32) -> i32
+    //   mode 0 => ref.cast 1 on s0 (fails with "reference cast failed")
+    //   mode 1 => ref.cast_desc_eq 4 on sd1 with d2 (fails with "descriptor cast failed")
+    //   mode 2 => ref.cast_desc_eq null 4 on null with NULL descriptor (fails with "null reference")
+    //   mode 3 => br_on_cast_desc_eq on null with NULL descriptor (fails with "null descriptor")
+    //   mode 4 => struct.new_default_desc 4 with NULL descriptor (fails with "null reference")
+    let mut b1 = Vec::new();
+    // if mode == 0
+    b1.extend_from_slice(&[0x20, 0, 0x45, 0x04, 0x40]);
+    gc_op(&mut b1, 0x01); // struct.new_default 0
+    b1.push(0);
+    gc_op(&mut b1, 0x16); // ref.cast 1
+    b1.push(1);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // if mode == 1
+    b1.extend_from_slice(&[0x20, 0, 0x41, 1, 0x46, 0x04, 0x40]);
+    b1.extend_from_slice(&[0x41, 1]);
+    gc_op(&mut b1, 0x00); // d1
+    b1.push(5);
+    gc_op(&mut b1, 0x21); // sd1 = struct.new_default_desc 4 (d1)
+    b1.push(4);
+    b1.extend_from_slice(&[0x41, 2]);
+    gc_op(&mut b1, 0x00); // d2
+    b1.push(5);
+    gc_op(&mut b1, 0x23); // ref.cast_desc_eq 4 (sd1, d2) -> traps!
+    b1.push(4);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // if mode == 2
+    b1.extend_from_slice(&[0x20, 0, 0x41, 2, 0x46, 0x04, 0x40]);
+    b1.extend_from_slice(&[0xd0, 0x6e, 0xd0, 0x62, 5]); // (null any, null (exact 5))
+    gc_op(&mut b1, 0x24); // ref.cast_desc_eq null 4 -> traps "null reference"!
+    b1.push(4);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // if mode == 3
+    b1.extend_from_slice(&[0x20, 0, 0x41, 3, 0x46, 0x04, 0x40]);
+    b1.extend_from_slice(&[0x02, 0x6e, 0xd0, 0x6e, 0xd0, 0x62, 5]);
+    gc_op(&mut b1, 0x25); // br_on_cast_desc_eq flags=3, depth=0, from=any, to=4 -> traps "null descriptor"!
+    b1.extend_from_slice(&[3, 0, 0x6e, 4]);
+    b1.extend_from_slice(&[0x0b, 0x1a, 0x0b]);
+    // if mode == 4
+    b1.extend_from_slice(&[0x20, 0, 0x41, 4, 0x46, 0x04, 0x40]);
+    b1.extend_from_slice(&[0xd0, 0x62, 5]); // null (exact 5) desc
+    gc_op(&mut b1, 0x21); // struct.new_default_desc 4 -> traps "null reference" BEFORE object budget!
+    b1.push(4);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    b1.extend_from_slice(&[0x41, 0]);
+
+    // Body 2 (func 3: cast_trap_outer): calls cast_trap_inner(mode) + 1
+    let b2 = vec![0x20, 0, 0x10, 2, 0x41, 1, 0x6a];
+
+    // Body 3 (func 4: desc_trap_inner): ref.get_desc on null -> traps "null reference"
+    let mut b3 = vec![0xd0, 4];
+    gc_op(&mut b3, 0x22);
+    b3.push(4);
+    b3.extend_from_slice(&[0x1a, 0x41, 0]);
+
+    // Body 4 (func 5: desc_trap_outer): calls desc_trap_inner(mode) + 1
+    let b4 = vec![0x20, 0, 0x10, 4, 0x41, 1, 0x6a];
+
+    // Body 5 (func 6: alloc_many_arrays): (len: i32) -> i32 { array.len(array.new_default 2 len) }
+    let mut b5 = vec![0x20, 0];
+    gc_op(&mut b5, 0x07); // array.new_default 2
+    b5.push(2);
+    gc_op(&mut b5, 0x0f); // array.len
+
+    // Body 6 (func 7: br_cast_ret_depth): tests br_on_cast targeting function return depth!
+    // (x: i32) -> i32:
+    //   inner helper via block / function return? Wait: function returns i32,
+    //   so test br_on_cast with extra scalar result below the ref: push 99, push i31(x),
+    //   block (result i32 (ref i31)) ... br_on_cast depth=0!
+    //   AND test br_on_cast directly at depth=1 (function return) in a helper? Here we return i32,
+    //   so let's check both taken and fallthrough with multi-value prefix (i32, ref)!
+    let mut b6 = Vec::new();
+    b6.extend_from_slice(&[0x02, 0x7f]); // block (result i32)
+    b6.extend_from_slice(&[0x02, 0x64, 0x6c]); // block (result (ref i31))
+    b6.extend_from_slice(&[0x20, 0, 0x45, 0x04, 0x6e]); // if x == 0 -> null any else i31(x)
+    b6.extend_from_slice(&[0xd0, 0x6e, 0x05, 0x20, 0]);
+    gc_op(&mut b6, 0x1c); // ref.i31
+    b6.push(0x0b);
+    gc_op(&mut b6, 0x18); // br_on_cast flags=1, depth=0, from=any, to=i31
+    b6.extend_from_slice(&[1, 0, 0x6e, 0x6c]);
+    // fallthrough (was null): drop, push -1, br 1
+    b6.extend_from_slice(&[0x1a, 0x41, 0x7f, 0x0c, 1, 0x0b]);
+    gc_op(&mut b6, 0x1d); // i31.get_s
+    b6.push(0x0b);
+
+    let mut code_sec = vec![7];
+    // Locals for b0:
+    // 1: i64, 2: (ref null 0), 3: (ref null 1), 4: (ref null 2), 5: (ref null 3),
+    // 6: anyref, 7..8: 2x (ref null (exact 5)), 9..10: 2x (ref null 4), 11: (ref null (exact 5))
+    let mut b0_body = Vec::new();
+    leb_u32(&mut b0_body, 9);
+    b0_body.extend_from_slice(&[1, 0x7e]);
+    b0_body.extend_from_slice(&[1, 0x63, 0]);
+    b0_body.extend_from_slice(&[1, 0x63, 1]);
+    b0_body.extend_from_slice(&[1, 0x63, 2]);
+    b0_body.extend_from_slice(&[1, 0x63, 3]);
+    b0_body.extend_from_slice(&[1, 0x6e]);
+    b0_body.extend_from_slice(&[2, 0x63, 0x62, 5]);
+    b0_body.extend_from_slice(&[2, 0x63, 4]);
+    b0_body.extend_from_slice(&[1, 0x63, 5]);
+    b0_body.extend_from_slice(&b0);
+    b0_body.push(0x0b);
+    leb_u32(&mut code_sec, b0_body.len() as u32);
+    code_sec.extend_from_slice(&b0_body);
+    code_sec.extend_from_slice(&body(&[], &b1));
+    code_sec.extend_from_slice(&body(&[], &b2));
+    code_sec.extend_from_slice(&body(&[], &b3));
+    code_sec.extend_from_slice(&body(&[], &b4));
+    code_sec.extend_from_slice(&body(&[], &b5));
+    code_sec.extend_from_slice(&body(&[], &b6));
+
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(2, &imp_sec),
+        sec(3, &func_sec),
+        sec(7, &exp_sec),
+        sec(9, &elem_sec),
+        sec(12, &datacount_sec),
+        sec(10, &code_sec),
+        sec(11, &data_sec),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy,
+                    fuel: Option<u64>,
+                    max_table_elements: u64,
+                    max_store_objects: usize| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel;
+        cfg.limits.max_table_elements = max_table_elements;
+        cfg.limits.max_store_objects = max_store_objects;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..7 {
+                assert!(is_admitted(&m, b), "WasmGC body {b} must be admitted");
+                let ff = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "WasmGC body {b} must compile with zero RegOp::Bail"
+                );
+            }
+            let f0 = get_or_compile_ref(&m, 0).unwrap();
+            assert!(f0.ops.iter().any(|op| matches!(op, RegOp::GcAlloc { .. })));
+            assert!(
+                f0.ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::ExternConvert { .. }))
+            );
+            assert!(
+                f0.ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::RefGetDesc { .. }))
+            );
+            assert!(
+                f0.ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::RefCastOp { .. }))
+            );
+        }
+        let mut st = Store::new(&eng);
+        let host_collect = st
+            .create_host_func_with_caller(crate::FuncType::new(vec![], vec![]), |caller, _| {
+                let _ = caller.collect()?;
+                Ok(vec![])
+            })
+            .unwrap();
+        let mut linker = Linker::new(&eng);
+        linker
+            .define("env", "collect", External::Func(host_collect))
+            .unwrap();
+        let ins = linker.instantiate(&mut st, &m).unwrap();
+        let get_fn = |name: &str| match ins.export(&st, name).unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_main = get_fn("main_gc_suite");
+        let f_cast_trap = get_fn("cast_trap_outer");
+        let f_desc_trap = get_fn("desc_trap_outer");
+        let f_alloc = get_fn("alloc_many_arrays");
+        let f_br_ret = get_fn("br_cast_ret_depth");
+
+        let host_ext = st.create_extern_ref(77).unwrap();
+        let mut out = Vec::new();
+
+        st.current_fuel = fuel;
+        out.push((st.invoke(f_main, &[host_ext]), st.current_fuel));
+        assert_eq!(st.active_local_slots, 0);
+
+        for mode in 0..=4 {
+            st.current_fuel = fuel;
+            out.push((st.invoke(f_cast_trap, &[Value::I32(mode)]), st.current_fuel));
+            assert_eq!(st.active_local_slots, 0);
+        }
+
+        st.current_fuel = fuel;
+        out.push((st.invoke(f_desc_trap, &[Value::I32(0)]), st.current_fuel));
+        assert_eq!(st.active_local_slots, 0);
+
+        for len in [0i32, 8, 64] {
+            st.current_fuel = fuel;
+            out.push((st.invoke(f_alloc, &[Value::I32(len)]), st.current_fuel));
+            assert_eq!(st.active_local_slots, 0);
+        }
+
+        for x in [0i32, 42] {
+            st.current_fuel = fuel;
+            out.push((st.invoke(f_br_ret, &[Value::I32(x)]), st.current_fuel));
+            assert_eq!(st.active_local_slots, 0);
+        }
+        out
+    };
+
+    let dec = run_case(ExecutionPolicy::Decoded, None, 1024, 10_000);
+    let reg = run_case(ExecutionPolicy::Register, None, 1024, 10_000);
+    assert_eq!(dec, reg);
+
+    // Verify main suite succeeded with non-trivial hash, and traps carry exact messages + 2-frame backtraces!
+    assert!(matches!(reg[0].0, Ok(RunOutcome::Returned(ref v)) if v.len() == 1));
+    let expected_msgs = [
+        "reference cast failed",
+        "descriptor cast failed",
+        "null reference",
+        "null descriptor",
+        "null reference",
+    ];
+    for (i, msg) in expected_msgs.iter().enumerate() {
+        let err = reg[1 + i].0.as_ref().unwrap_err();
+        assert_eq!(err.message, *msg, "mode {i} trap message");
+        assert_eq!(err.backtrace().len(), 2, "mode {i} backtrace len");
+        assert_eq!(
+            err.backtrace()[1].func_name.as_deref(),
+            Some("cast_trap_outer")
+        );
+    }
+    let desc_err = reg[6].0.as_ref().unwrap_err();
+    assert_eq!(desc_err.message, "null reference");
+    assert_eq!(desc_err.backtrace().len(), 2);
+    assert_eq!(
+        desc_err.backtrace()[1].func_name.as_deref(),
+        Some("desc_trap_outer")
+    );
+
+    // Array length limit parity (len=64 exceeds max_table_elements=32):
+    assert_eq!(
+        run_case(ExecutionPolicy::Decoded, None, 32, 10_000),
+        run_case(ExecutionPolicy::Register, None, 32, 10_000),
+    );
+    // Tight store object budget parity (also checks null-descriptor trap BEFORE object budget!):
+    assert_eq!(
+        run_case(ExecutionPolicy::Decoded, None, 1024, 24),
+        run_case(ExecutionPolicy::Register, None, 1024, 24),
+    );
+
+    // Exact fuel sweep parity!
+    for fuel in [0u64, 1, 2, 3, 5, 10, 20, 40, 80, 150, 300] {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel), 1024, 10_000),
+            run_case(ExecutionPolicy::Register, Some(fuel), 1024, 10_000),
+            "WasmGC + descriptors fuel parity mismatch at fuel={fuel}"
+        );
+    }
+}
+
+#[test]
+fn fast_register_try_table_throw_throw_ref_full_parity() {
+    fn gc_op(code: &mut Vec<u8>, sub: u32) {
+        code.push(0xfb);
+        leb_u32(code, sub);
+    }
+
+    // Module A (main): defines tags, struct, host imports, try_table handlers, throw/throw_ref, tail calls.
+    // Types:
+    //   0: struct (field (mut i32))
+    //   1: () -> ()                                      (tag_empty / host_collect)
+    //   2: (i32, i64, f32, f64, v128, anyref) -> ()      (tag_rich)
+    //   3: (i32) -> ()                                   (tag_num, host_throw)
+    //   4: (i32) -> i64                                  (suite / helpers)
+    //   5: (i32) -> i32                                  (loop_catch / null_throw_ref / tail_caller)
+    //   6: (i32) -> anyref                               (catch_to_func_ret)
+    //   7: (i32) -> (i32, i64, f32, f64, v128, anyref)   (block type for rich catch)
+    //   8: () -> (i32, exnref)                           (block type for catch_ref tag_num)
+    let mut type_sec = vec![9];
+    type_sec.extend_from_slice(&[0x5f, 1, 0x7f, 1]); // 0: struct (mut i32)
+    type_sec.extend_from_slice(&[0x60, 0, 0]); // 1: () -> ()
+    type_sec.extend_from_slice(&[0x60, 6, 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x6e, 0]); // 2: rich tag
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 0]); // 3: (i32) -> ()
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7e]); // 4: (i32) -> i64
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 5: (i32) -> i32
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x6e]); // 6: (i32) -> anyref
+    type_sec.extend_from_slice(&[0x60, 0, 6, 0x7f, 0x7e, 0x7d, 0x7c, 0x7b, 0x6e]); // 7: () -> rich
+    type_sec.extend_from_slice(&[0x60, 0, 2, 0x7f, 0x69]); // 8: () -> (i32, exnref)
+
+    // Imports:
+    //   func 0: env.collect (type 1)
+    //   func 1: env.host_throw (type 3)
+    //   func 2: env.foreign_throw (type 3)  -- from module B, throws tag_num or foreign tag!
+    //   tag  0: env.tag_num (type 3)
+    let mut imp_sec = vec![4];
+    for (name, kind, idx) in [
+        ("collect", 0x00u8, 1u32),
+        ("host_throw", 0x00, 3),
+        ("foreign_throw", 0x00, 3),
+    ] {
+        leb_u32(&mut imp_sec, 3);
+        imp_sec.extend_from_slice(b"env");
+        leb_u32(&mut imp_sec, name.len() as u32);
+        imp_sec.extend_from_slice(name.as_bytes());
+        imp_sec.push(kind);
+        leb_u32(&mut imp_sec, idx);
+    }
+    leb_u32(&mut imp_sec, 3);
+    imp_sec.extend_from_slice(b"env");
+    leb_u32(&mut imp_sec, 7);
+    imp_sec.extend_from_slice(b"tag_num");
+    imp_sec.extend_from_slice(&[0x04, 0x00, 3]); // tag attr=0, type=3
+
+    // Defined tags:
+    //   tag 1: tag_rich (type 2)
+    //   tag 2: tag_empty (type 1)
+    //   tag 3: tag_num_local (type 3) -- same sig as tag 0, distinct identity!
+    let tag_sec = vec![3, 0x00, 2, 0x00, 1, 0x00, 3];
+
+    // Defined functions (indices 3..=13):
+    //   3: throw_rich_callee (type 3)
+    //   4: throw_num_callee (type 3)
+    //   5: main_eh_suite (type 4)
+    //   6: loop_catch_sum (type 5)
+    //   7: catch_to_func_ret (type 5)
+    //   8: tail_call_unwraps_try (type 3)
+    //   9: host_tail_call_unwraps_try (type 3)
+    //  10: null_throw_ref_inner (type 5)
+    //  11: null_throw_ref_outer (type 5)
+    //  12: uncaught_thrower (type 5)
+    //  13: infinite_throw_loop (type 5)
+    let func_sec = vec![11, 3, 3, 4, 5, 5, 3, 3, 5, 5, 5, 5];
+
+    // Table 0 (funcref, min 2) for call_indirect throw tests
+    let tab_sec = vec![1, 0x70, 0x00, 2];
+
+    let mut exp_sec = vec![9];
+    for (name, idx) in [
+        ("main_eh_suite", 5u32),
+        ("loop_catch_sum", 6),
+        ("catch_to_func_ret", 7),
+        ("tail_call_unwraps_try", 8),
+        ("host_tail_call_unwraps_try", 9),
+        ("null_throw_ref_outer", 11),
+        ("uncaught_thrower", 12),
+        ("infinite_throw_loop", 13),
+        ("throw_num_callee", 4),
+    ] {
+        leb_u32(&mut exp_sec, name.len() as u32);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(0x00);
+        leb_u32(&mut exp_sec, idx);
+    }
+
+    // Elem section: table 0[0] = func 3 (throw_rich_callee), table 0[1] = func 4 (throw_num_callee)
+    let elem_sec = vec![1, 0x00, 0x41, 0, 0x0b, 2, 3, 4];
+
+    // Body 0 (func 3: throw_rich_callee): (x: i32) -> ()
+    // Throws tag 1 with (x, x*1000, f32(x)+0.5, f64(x)-0.25, v128([x..]), struct(x+7))
+    let mut b_throw_rich = Vec::new();
+    b_throw_rich.extend_from_slice(&[0x20, 0]); // i32
+    b_throw_rich.extend_from_slice(&[0x20, 0, 0xac, 0x42, 0xe8, 0x07, 0x7e]); // i64(x)*1000
+    b_throw_rich.extend_from_slice(&[0x20, 0, 0xb2, 0x43]); // f32.convert_i32_s
+    b_throw_rich.extend_from_slice(&0.5f32.to_le_bytes());
+    b_throw_rich.push(0x92); // f32.add
+    b_throw_rich.extend_from_slice(&[0x20, 0, 0xb7, 0x44]); // f64.convert_i32_s
+    b_throw_rich.extend_from_slice(&0.25f64.to_le_bytes());
+    b_throw_rich.push(0xa1); // f64.sub
+    b_throw_rich.extend_from_slice(&[0x20, 0]);
+    simd_op(&mut b_throw_rich, 0x11); // i32x4.splat
+    b_throw_rich.extend_from_slice(&[0x20, 0, 0x41, 7, 0x6a]);
+    gc_op(&mut b_throw_rich, 0x00); // struct.new 0
+    b_throw_rich.push(0);
+    b_throw_rich.extend_from_slice(&[0x08, 1]); // throw tag 1
+
+    // Body 1 (func 4: throw_num_callee): (x: i32) -> () { throw tag 0 (x) }
+    let b_throw_num = vec![0x20, 0, 0x08, 0];
+
+    // Body 2 (func 5: main_eh_suite): (seed: i32) -> i64
+    // Locals: 1: i64 acc, 2: exnref saved_exn, 3: anyref tmp_ref, 4: v128 tmp_v
+    let mut b_main = Vec::new();
+    let mix = |code: &mut Vec<u8>| {
+        code.extend_from_slice(&[0x20, 1, 0x42, 0x83, 0x01, 0x7e, 0x7c, 0x21, 1]);
+    };
+
+    // (A) Catch rich payload (tag 1) thrown via call_indirect (table 0[0]) with a prefix value (999) on stack!
+    b_main.extend_from_slice(&[0x42, 0xe7, 0x07]); // prefix i64(999) below block!
+    b_main.extend_from_slice(&[0x02, 7]); // block (result i32 i64 f32 f64 v128 anyref)
+    b_main.extend_from_slice(&[0x1f, 0x40, 1, 0x00, 1, 0]); // try_table (catch tag=1 label=0)
+    b_main.extend_from_slice(&[0x20, 0, 0x41, 0, 0x11, 3, 0]); // call_indirect type 3 table 0 (idx 0 = throw_rich_callee)
+    b_main.push(0x0b); // end try_table
+    b_main.push(0x00); // unreachable if didn't throw
+    b_main.push(0x0b); // end block -> stack now has [999i64, i32, i64, f32, f64, v128, anyref]
+    b_main.extend_from_slice(&[0x21, 3, 0x21, 4]); // save anyref, v128
+    b_main.push(0xbd); // f64.reinterpret_i64
+    mix(&mut b_main);
+    b_main.extend_from_slice(&[0xbc, 0xad]); // f32.reinterpret_i32 -> i64
+    mix(&mut b_main);
+    mix(&mut b_main); // i64
+    b_main.push(0xad); // i32 -> i64
+    mix(&mut b_main);
+    mix(&mut b_main); // prefix 999i64 must still be intact!
+    // Check v128 + GC struct ref survived (after host collect)!
+    b_main.extend_from_slice(&[0x10, 0]); // host collect
+    b_main.extend_from_slice(&[0x20, 4]);
+    simd_op(&mut b_main, 0x1d); // i64x2.extract_lane 0
+    b_main.push(0);
+    mix(&mut b_main);
+    b_main.extend_from_slice(&[0x20, 3]);
+    gc_op(&mut b_main, 0x16); // ref.cast 0
+    b_main.push(0);
+    gc_op(&mut b_main, 0x02); // struct.get 0 0
+    b_main.extend_from_slice(&[0, 0]);
+    b_main.push(0xad);
+    mix(&mut b_main);
+
+    // (B) Nested try_table + catch_ref + throw_ref rethrow + distinct tag identity!
+    // Outer catches tag 0 (catch_ref -> (i32, exnref)); inner tries catching tag 3 (distinct local tag!)
+    // and throws tag 0 via call_ref -> inner skips tag 3, outer catches tag 0 with exnref,
+    // then rethrows via throw_ref into a catch_all_ref block, then rethrows into catch tag 0!
+    b_main.extend_from_slice(&[0x02, 0x7f]); // block $final (result i32)
+    b_main.extend_from_slice(&[0x1f, 0x40, 1, 0x00, 0, 0]); // try_table (catch tag=0 -> $final)
+    b_main.extend_from_slice(&[0x02, 0x69]); // block $allref (result exnref)
+    b_main.extend_from_slice(&[0x1f, 0x40, 1, 0x03, 0]); // try_table (catch_all_ref -> $allref)
+    b_main.extend_from_slice(&[0x02, 8]); // block $cref (result i32 exnref)
+    b_main.extend_from_slice(&[0x1f, 0x40, 1, 0x01, 0, 0]); // try_table (catch_ref tag=0 -> $cref)
+    b_main.extend_from_slice(&[0x02, 0x7f]); // block $wrongtag (result i32)
+    b_main.extend_from_slice(&[0x1f, 0x40, 1, 0x00, 3, 0]); // try_table (catch tag=3 -> $wrongtag)
+    // call_ref to func 4 (throw_num_callee) with (seed + 10)
+    b_main.extend_from_slice(&[0x20, 0, 0x41, 10, 0x6a, 0xd2, 4, 0x14, 3]);
+    b_main.extend_from_slice(&[0x0b, 0x00, 0x0b]); // end inner try, unreachable, end $wrongtag
+    b_main.extend_from_slice(&[0x1a, 0x0b, 0x00, 0x0b]); // drop, end $cref try, unreachable, end $cref -> (i32, exnref)
+    b_main.extend_from_slice(&[0x21, 2, 0xad]); // save exnref, mix caught i32
+    mix(&mut b_main);
+    b_main.extend_from_slice(&[0x20, 2, 0x0a]); // throw_ref saved_exn!
+    b_main.extend_from_slice(&[0x0b, 0x00, 0x0b]); // end $allref try, unreachable, end $allref -> (exnref)
+    b_main.push(0x0a); // throw_ref again!
+    b_main.extend_from_slice(&[0x0b, 0x00, 0x0b]); // end $final try, unreachable, end $final -> (i32)
+    b_main.push(0xad);
+    mix(&mut b_main);
+
+    // (C) Host callback throwing tag 0 caught inline + foreign instance throwing imported tag 0 caught inline
+    //     + foreign instance throwing its own private tag caught by catch_all!
+    // 1) host_throw(seed + 20) caught by tag 0:
+    b_main.extend_from_slice(&[0x02, 0x7f, 0x1f, 0x40, 1, 0x00, 0, 0]);
+    b_main.extend_from_slice(&[0x20, 0, 0x41, 20, 0x6a, 0x10, 1, 0x0b, 0x00, 0x0b]);
+    b_main.push(0xad);
+    mix(&mut b_main);
+    // 2) foreign_throw(0) throws imported tag 0 -> caught by tag 0!
+    b_main.extend_from_slice(&[0x02, 0x7f, 0x1f, 0x40, 1, 0x00, 0, 0]);
+    b_main.extend_from_slice(&[0x41, 0, 0x10, 2, 0x0b, 0x00, 0x0b]);
+    b_main.push(0xad);
+    mix(&mut b_main);
+    // 3) foreign_throw(1) throws module B's private tag -> NOT caught by tag 0, caught by catch_all!
+    b_main.extend_from_slice(&[0x02, 0x40]); // block $all
+    b_main.extend_from_slice(&[0x02, 0x7f]); // block $t0 (result i32)
+    b_main.extend_from_slice(&[0x1f, 0x40, 2, 0x00, 0, 0, 0x02, 1]); // catch tag0->$t0, catch_all->$all
+    b_main.extend_from_slice(&[0x41, 1, 0x10, 2, 0x0b, 0x00]); // call foreign_throw(1), end try, unreachable
+    b_main.extend_from_slice(&[0x0b, 0x1a, 0x41, 0x7f, 0xad]); // unreachable if catch_all worked
+    mix(&mut b_main);
+    b_main.extend_from_slice(&[0x0b, 0x42, 55]); // after $all: mix 55
+    mix(&mut b_main);
+
+    b_main.extend_from_slice(&[0x20, 1]); // return acc
+
+    // Body 3 (func 6: loop_catch_sum): (n: i32) -> i32
+    // Tests catching directly into a `loop` label (carrying updated loop parameter)!
+    // local 1: sum
+    // block $done (result i32)
+    //   local.get 0
+    //   loop $lp (param i32)  -- type 3 is (i32) -> ()!
+    //     local.tee 2 (cur)
+    //     i32.eqz -> if (local.get 1; br $done)
+    //     local.set 1 (sum + cur)
+    //     try_table (catch tag=0 -> $lp)   -- label 0 is $lp!
+    //       throw tag 0 (cur - 1)
+    //     end
+    //   end
+    //   unreachable
+    // end
+    let mut b_loop = Vec::new();
+    b_loop.extend_from_slice(&[0x02, 0x7f]); // block $done (result i32)
+    b_loop.extend_from_slice(&[0x20, 0, 0x03, 3]); // push n; loop $lp (type 3: (i32)->())
+    b_loop.extend_from_slice(&[0x22, 2, 0x45, 0x04, 0x40, 0x20, 1, 0x0c, 2, 0x0b]); // if cur==0 { br $done(sum) }
+    b_loop.extend_from_slice(&[0x20, 1, 0x20, 2, 0x6a, 0x21, 1]); // sum += cur
+    b_loop.extend_from_slice(&[0x1f, 0x40, 1, 0x00, 0, 0]); // try_table (catch tag=0 -> label 0 = $lp!)
+    b_loop.extend_from_slice(&[0x20, 2, 0x41, 1, 0x6b, 0x08, 0]); // throw tag 0 (cur - 1)
+    b_loop.extend_from_slice(&[0x0b, 0x0b, 0x00, 0x0b]); // end try, end loop, unreachable, end $done
+
+    // Body 4 (func 7: catch_to_func_ret): (x: i32) -> anyref
+    // Catch clause targets depth = labels.len() (direct function return!) carrying a newly allocated GC struct!
+    // Uses tag 4? We have tag 1 (rich) or we can catch tag 2 (empty)? Let's use a block? Wait:
+    // For catch directly targeting function return, function returns anyref, so catch_all_ref -> exnref?
+    // Or simpler: function returns exnref? Wait: `anyref` != `exnref`. Let's catch `tag_num` or `catch_all_ref`!
+    // Wait: if we want GC ref surviving catch to function return, have a helper returning `anyref`?
+    // Even better: in `catch_to_func_ret` (type 6: (i32) -> anyref), allocate struct(x) into local 1,
+    // call host collect inside try_table, throw tag 2 (empty), catch tag 2 -> block, return local 1;
+    // AND let's ALSO test catch targeting depth = labels.len() (function return) in `tail_call_unwraps_try`?
+    // Wait: `catch tag=0` has payload `(i32)`, which matches `(i32) -> i32` (type 5)!
+    // So in `catch_to_func_ret` let's test direct catch to function return using `try_table (catch tag=0 -> label 0)`
+    // in a type 5 function, OR keep type 6 with a block AND add direct-function-return catch in `loop_catch_sum`!
+    // Actually let's make `catch_to_func_ret` type 5 (`(i32) -> i32`) that tests direct catch -> function return (depth=0 from top-level try_table!),
+    // AND keep GC rooting test in `main_eh_suite` (which already calls `host collect` after catching GC struct in `tag_rich`!).
+    let mut b_catch_ret = Vec::new();
+    // top-level try_table: label 0 is the function itself!
+    b_catch_ret.extend_from_slice(&[0x1f, 0x7f, 1, 0x00, 0, 0]); // try_table (result i32) (catch tag=0 -> func return!)
+    b_catch_ret.extend_from_slice(&[0x20, 0, 0x41, 0xe4, 0x00, 0x6a, 0x10, 4, 0x41, 0, 0x0b]); // call throw_num_callee(x+100)
+
+    // Body 5 (func 8: tail_call_unwraps_try): (x: i32) -> ()
+    // return_call to throw_num_callee MUST pop this frame's try_table BEFORE calling, so the exception escapes!
+    let mut b_tail = Vec::new();
+    b_tail.extend_from_slice(&[0x02, 0x7f, 0x1f, 0x40, 1, 0x00, 0, 0]);
+    b_tail.extend_from_slice(&[0x20, 0, 0x12, 4]); // return_call func 4 (throw_num_callee) -> MUST NOT be caught!
+    b_tail.extend_from_slice(&[0x0b, 0x00, 0x0b, 0x1a]);
+
+    // Body 6 (func 9: host_tail_call_unwraps_try): (x: i32) -> ()
+    // return_call to host_throw MUST pop this frame's try_table BEFORE calling host!
+    let mut b_host_tail = Vec::new();
+    b_host_tail.extend_from_slice(&[0x02, 0x7f, 0x1f, 0x40, 1, 0x00, 0, 0]);
+    b_host_tail.extend_from_slice(&[0x20, 0, 0x12, 1]); // return_call func 1 (host_throw) -> MUST NOT be caught!
+    b_host_tail.extend_from_slice(&[0x0b, 0x00, 0x0b, 0x1a]); // drop i32 if somehow caught
+
+    // Body 7 (func 10: null_throw_ref_inner): (x: i32) -> i32
+    // Null throw_ref inside a catch_all MUST still trap NullReference (NOT be caught by catch_all)!
+    let mut b_null_tr = Vec::new();
+    b_null_tr.extend_from_slice(&[0x02, 0x40, 0x1f, 0x40, 1, 0x02, 0]);
+    b_null_tr.extend_from_slice(&[0xd0, 0x74, 0x0a, 0x0b, 0x0b, 0x41, 0]); // ref.null noexn; throw_ref
+
+    // Body 8 (func 11: null_throw_ref_outer): calls null_throw_ref_inner(x) + 1
+    let b_null_tr_outer = vec![0x20, 0, 0x10, 10, 0x41, 1, 0x6a];
+
+    // Body 9 (func 12: uncaught_thrower): (x: i32) -> i32 { call throw_num_callee(x); 0 }
+    let b_uncaught = vec![0x20, 0, 0x10, 4, 0x41, 0];
+
+    // Body 10 (func 13: infinite_throw_loop): (x: i32) -> i32
+    // Infinite throw/catch loop to test cancellation!
+    let mut b_inf = Vec::new();
+    b_inf.extend_from_slice(&[0x03, 0x40]); // loop
+    b_inf.extend_from_slice(&[0x02, 0x7f, 0x1f, 0x40, 1, 0x00, 0, 0]);
+    b_inf.extend_from_slice(&[0x20, 0, 0x08, 0, 0x0b, 0x00, 0x0b, 0x1a]);
+    b_inf.extend_from_slice(&[0x0c, 0, 0x0b, 0x41, 0]);
+
+    let mut code_sec = vec![11];
+    code_sec.extend_from_slice(&body(&[], &b_throw_rich));
+    code_sec.extend_from_slice(&body(&[], &b_throw_num));
+    code_sec.extend_from_slice(&body(
+        &[(1, 0x7e), (1, 0x69), (1, 0x6e), (1, 0x7b)],
+        &b_main,
+    ));
+    code_sec.extend_from_slice(&body(&[(2, 0x7f)], &b_loop));
+    code_sec.extend_from_slice(&body(&[], &b_catch_ret));
+    code_sec.extend_from_slice(&body(&[], &b_tail));
+    code_sec.extend_from_slice(&body(&[], &b_host_tail));
+    code_sec.extend_from_slice(&body(&[], &b_null_tr));
+    code_sec.extend_from_slice(&body(&[], &b_null_tr_outer));
+    code_sec.extend_from_slice(&body(&[], &b_uncaught));
+    code_sec.extend_from_slice(&body(&[], &b_inf));
+
+    let wasm_a = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(2, &imp_sec),
+        sec(3, &func_sec),
+        sec(4, &tab_sec),
+        sec(13, &tag_sec),
+        sec(7, &exp_sec),
+        sec(9, &elem_sec),
+        sec(10, &code_sec),
+    ]);
+
+    // Module B (cross-instance thrower): imports env.tag_num (tag 0), defines private tag 1 (same sig!),
+    // exports foreign_throw(mode: i32): mode==0 throws tag 0 (777), else throws tag 1 (888).
+    let b_types = vec![1, 0x60, 1, 0x7f, 0];
+    let mut b_imp = vec![1];
+    leb_u32(&mut b_imp, 3);
+    b_imp.extend_from_slice(b"env");
+    leb_u32(&mut b_imp, 7);
+    b_imp.extend_from_slice(b"tag_num");
+    b_imp.extend_from_slice(&[0x04, 0x00, 0]);
+    let b_funcs = vec![1, 0];
+    let b_tags = vec![1, 0x00, 0];
+    let mut b_exps = vec![1];
+    leb_u32(&mut b_exps, 13);
+    b_exps.extend_from_slice(b"foreign_throw");
+    b_exps.extend_from_slice(&[0x00, 0]);
+    let b_body = vec![
+        0x20, 0, 0x45, 0x04, 0x40, 0x41, 0x89, 0x06, 0x08, 0,
+        0x0b, // if mode==0: throw tag 0 (777)
+        0x41, 0xf8, 0x06, 0x08, 1, // else: throw tag 1 (888)
+    ];
+    let mut b_code = vec![1];
+    b_code.extend_from_slice(&body(&[], &b_body));
+    let wasm_b = wasm_mod(&[
+        sec(1, &b_types),
+        sec(2, &b_imp),
+        sec(3, &b_funcs),
+        sec(13, &b_tags),
+        sec(7, &b_exps),
+        sec(10, &b_code),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy, fuel: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let ma = eng.compile(&wasm_a).unwrap();
+        let mb = eng.compile(&wasm_b).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..11 {
+                assert!(is_admitted(&ma, b), "EH body {b} must be admitted");
+                let ff = get_or_compile_ref(&ma, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "EH body {b} must compile with zero RegOp::Bail"
+                );
+            }
+            assert!(is_admitted(&mb, 0));
+            let f_main = get_or_compile_ref(&ma, 2).unwrap();
+            assert!(!f_main.try_handlers.is_empty());
+            assert!(
+                f_main
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::ThrowRef { .. }))
+            );
+            let f_tr = get_or_compile_ref(&ma, 0).unwrap();
+            assert!(f_tr.ops.iter().any(|op| matches!(op, RegOp::Throw { .. })));
+        }
+        let mut st = Store::new(&eng);
+        let tag_num = st
+            .create_tag(crate::FuncType::new(vec![ValType::I32], vec![]))
+            .unwrap();
+        let host_collect = st
+            .create_host_func_with_caller(crate::FuncType::new(vec![], vec![]), |caller, _| {
+                let _ = caller.collect()?;
+                Ok(vec![])
+            })
+            .unwrap();
+        let host_throw = st
+            .create_host_func_with_outcome(
+                crate::FuncType::new(vec![ValType::I32], vec![]),
+                move |caller, args| {
+                    let ex = caller.store().create_exception(tag_num, args)?;
+                    Ok(RunOutcome::Exception(ex))
+                },
+            )
+            .unwrap();
+        let mut link_b = Linker::new(&eng);
+        link_b
+            .define("env", "tag_num", External::Tag(tag_num))
+            .unwrap();
+        let ins_b = link_b.instantiate(&mut st, &mb).unwrap();
+        let f_foreign = ins_b.export(&st, "foreign_throw").unwrap();
+
+        let mut link_a = Linker::new(&eng);
+        link_a
+            .define("env", "collect", External::Func(host_collect))
+            .unwrap();
+        link_a
+            .define("env", "host_throw", External::Func(host_throw))
+            .unwrap();
+        link_a.define("env", "foreign_throw", f_foreign).unwrap();
+        link_a
+            .define("env", "tag_num", External::Tag(tag_num))
+            .unwrap();
+        let ins_a = link_a.instantiate(&mut st, &ma).unwrap();
+        let get_fn = |st: &Store, name: &str| match ins_a.export(st, name).unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_main = get_fn(&st, "main_eh_suite");
+        let f_loop = get_fn(&st, "loop_catch_sum");
+        let f_ret = get_fn(&st, "catch_to_func_ret");
+        let f_tail = get_fn(&st, "tail_call_unwraps_try");
+        let f_htail = get_fn(&st, "host_tail_call_unwraps_try");
+        let f_null = get_fn(&st, "null_throw_ref_outer");
+        let f_unc = get_fn(&st, "uncaught_thrower");
+
+        // Normalize RunOutcome::Exception to its (tag == tag_num, payload) so handles across two stores compare bit-exact!
+        let invoke_norm = |st: &mut Store, f: crate::Func, args: &[Value]| {
+            st.current_fuel = fuel;
+            let res = st.invoke(f, args).map(|o| match o {
+                RunOutcome::Returned(v) => (0u8, v),
+                RunOutcome::Exception(ex) => {
+                    let payload = st.exception_payload(ex).unwrap().to_vec();
+                    let same_tag = st.exception_tag(ex).unwrap() == tag_num;
+                    (if same_tag { 1 } else { 2 }, payload)
+                }
+                RunOutcome::Suspended { .. } => (3, vec![]),
+            });
+            assert_eq!(st.active_local_slots, 0);
+            (res, st.current_fuel)
+        };
+
+        vec![
+            invoke_norm(&mut st, f_main, &[Value::I32(17)]),
+            invoke_norm(&mut st, f_loop, &[Value::I32(10)]),
+            invoke_norm(&mut st, f_ret, &[Value::I32(23)]),
+            invoke_norm(&mut st, f_tail, &[Value::I32(41)]),
+            invoke_norm(&mut st, f_htail, &[Value::I32(42)]),
+            invoke_norm(&mut st, f_null, &[Value::I32(0)]),
+            invoke_norm(&mut st, f_unc, &[Value::I32(99)]),
+        ]
+    };
+
+    let dec = run_case(ExecutionPolicy::Decoded, None);
+    let reg = run_case(ExecutionPolicy::Register, None);
+    assert_eq!(dec, reg);
+
+    // Check semantic expectations:
+    assert_eq!(reg[1].0, Ok((0, vec![Value::I32(55)]))); // sum(1..=10) == 55
+    assert_eq!(reg[2].0, Ok((0, vec![Value::I32(123)]))); // catch_to_func_ret(23) == 123
+    assert_eq!(reg[3].0, Ok((1, vec![Value::I32(41)]))); // tail_call popped try_table -> uncaught tag_num(41)!
+    assert_eq!(reg[4].0, Ok((1, vec![Value::I32(42)]))); // host tail_call popped try_table -> uncaught tag_num(42)!
+    let null_err = reg[5].0.as_ref().unwrap_err();
+    assert_eq!(null_err.trap_code, Some(crate::TrapCode::NullReference));
+    assert_eq!(null_err.backtrace().len(), 2);
+    assert_eq!(
+        null_err.backtrace()[1].func_name.as_deref(),
+        Some("null_throw_ref_outer")
+    );
+    assert_eq!(reg[6].0, Ok((1, vec![Value::I32(99)])));
+
+    // Cancellation inside infinite throw/catch loop:
+    for policy in [ExecutionPolicy::Decoded, ExecutionPolicy::Register] {
+        let eng = Engine::with_execution_policy(
+            Config {
+                features: FeatureSet::all_phase3_core(),
+                ..Default::default()
+            },
+            policy,
+        )
+        .unwrap();
+        let ma = eng.compile(&wasm_a).unwrap();
+        let mb = eng.compile(&wasm_b).unwrap();
+        let mut st = Store::new(&eng);
+        let tag_num = st
+            .create_tag(crate::FuncType::new(vec![ValType::I32], vec![]))
+            .unwrap();
+        let host_nop = st
+            .create_host_func_with_caller(crate::FuncType::new(vec![], vec![]), |_, _| Ok(vec![]))
+            .unwrap();
+        let host_nop1 = st
+            .create_host_func_with_caller(
+                crate::FuncType::new(vec![ValType::I32], vec![]),
+                |_, _| Ok(vec![]),
+            )
+            .unwrap();
+        let mut link_b = Linker::new(&eng);
+        link_b
+            .define("env", "tag_num", External::Tag(tag_num))
+            .unwrap();
+        let ins_b = link_b.instantiate(&mut st, &mb).unwrap();
+        let mut link_a = Linker::new(&eng);
+        link_a
+            .define("env", "collect", External::Func(host_nop))
+            .unwrap();
+        link_a
+            .define("env", "host_throw", External::Func(host_nop1))
+            .unwrap();
+        link_a
+            .define(
+                "env",
+                "foreign_throw",
+                ins_b.export(&st, "foreign_throw").unwrap(),
+            )
+            .unwrap();
+        link_a
+            .define("env", "tag_num", External::Tag(tag_num))
+            .unwrap();
+        let ins_a = link_a.instantiate(&mut st, &ma).unwrap();
+        let f_inf = match ins_a.export(&st, "infinite_throw_loop").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let tok = st.cancellation_token();
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            tok.cancel();
+        });
+        let err = st.invoke(f_inf, &[Value::I32(1)]).unwrap_err();
+        cancel_thread.join().unwrap();
+        assert_eq!(err.kind, ErrorKind::ResourceLimit);
+        assert_eq!(err.message, "execution cancelled");
+        assert_eq!(st.active_local_slots, 0);
+    }
+
+    // Exact fuel sweep parity!
+    for fuel in [0u64, 1, 2, 3, 5, 8, 12, 20, 35, 60, 120, 250] {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel)),
+            run_case(ExecutionPolicy::Register, Some(fuel)),
+            "EH try_table/throw/throw_ref fuel parity mismatch at fuel={fuel}"
+        );
+    }
+}
+
+#[test]
+fn fast_register_decoded_mixed_try_table_boundary_parity() {
+    // Tests BOTH mixed-tier exception boundaries:
+    // 1) Decoded caller (bailed via `table.fill` 0xfc11) catching exception thrown by pure fast Register callee!
+    // 2) Pure fast Register caller's `try_table` materialized across a callee that bails via `table.fill` and throws in Decoded!
+    let mut type_sec = vec![2];
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 0]); // 0: (i32) -> () (tag 0 & thrower)
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 1: (i32) -> i32
+
+    let func_sec = vec![4, 0, 0, 1, 1];
+    let tab_sec = vec![1, 0x70, 0x00, 4]; // funcref table min=4
+    let tag_sec = vec![1, 0x00, 0]; // tag 0: (i32) -> ()
+    let mut exp_sec = vec![2];
+    for (name, idx) in [
+        ("decoded_catches_register", 2u32),
+        ("register_catches_decoded", 3),
+    ] {
+        leb_u32(&mut exp_sec, name.len() as u32);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(0x00);
+        leb_u32(&mut exp_sec, idx);
+    }
+
+    // func 0: pure fast Register thrower: (x: i32) -> () { throw tag 0 (x + 11) }
+    let b0 = vec![0x20, 0, 0x41, 11, 0x6a, 0x08, 0];
+    // func 1: Decoded thrower (bails via table.fill 0 with len=0 before throwing tag 0 (x + 22))
+    let b1 = vec![
+        0x41, 0, 0xd0, 0x70, 0x41, 0, 0xfc, 0x11,
+        0, // table.fill 0 (0, null, 0) -> bails to Decoded!
+        0x20, 0, 0x41, 22, 0x6a, 0x08, 0, // throw tag 0 in Decoded!
+    ];
+    // func 2: decoded_catches_register(x): bails via table.fill, then enters try_table in Decoded and calls fast func 0!
+    let b2 = vec![
+        0x41, 0, 0xd0, 0x70, 0x41, 0, 0xfc, 0x11, 0, // force Decoded frame
+        0x02, 0x7f, 0x1f, 0x40, 1, 0x00, 0, 0, // block (i32) { try_table (catch tag 0 -> 0) {
+        0x20, 0, 0x10, 0, // call fast func 0 (x)
+        0x0b, 0x00, 0x0b, // } unreachable }
+    ];
+    // func 3: register_catches_decoded(x): pure fast Register try_table calling func 1 (which bails to Decoded and throws!)
+    let b3 = vec![
+        0x41,
+        5, // prefix i32(5) below block to also verify prefix preservation across materialization!
+        0x02, 0x7f, 0x1f, 0x40, 1, 0x00, 0, 0, // block (i32) { try_table (catch tag 0 -> 0) {
+        0x20, 0, 0x10, 1, // call func 1 (x)
+        0x0b, 0x00, 0x0b, // } unreachable }
+        0x6a, // prefix 5 + caught value!
+    ];
+
+    let mut code_sec = vec![4];
+    code_sec.extend_from_slice(&body(&[], &b0));
+    code_sec.extend_from_slice(&body(&[], &b1));
+    code_sec.extend_from_slice(&body(&[], &b2));
+    code_sec.extend_from_slice(&body(&[], &b3));
+
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(3, &func_sec),
+        sec(4, &tab_sec),
+        sec(13, &tag_sec),
+        sec(7, &exp_sec),
+        sec(10, &code_sec),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy, fuel: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            // func 0 and func 3 compile with zero Bail; func 1 and func 2 contain Bail at table.fill!
+            assert!(
+                !get_or_compile_ref(&m, 0)
+                    .unwrap()
+                    .ops
+                    .iter()
+                    .any(|o| matches!(o, RegOp::Bail { .. }))
+            );
+            assert!(
+                !get_or_compile_ref(&m, 3)
+                    .unwrap()
+                    .ops
+                    .iter()
+                    .any(|o| matches!(o, RegOp::Bail { .. }))
+            );
+            assert!(
+                get_or_compile_ref(&m, 1)
+                    .unwrap()
+                    .ops
+                    .iter()
+                    .any(|o| matches!(o, RegOp::Bail { .. }))
+            );
+            assert!(
+                get_or_compile_ref(&m, 2)
+                    .unwrap()
+                    .ops
+                    .iter()
+                    .any(|o| matches!(o, RegOp::Bail { .. }))
+            );
+        }
+        let mut st = Store::new(&eng);
+        let ins = Linker::new(&eng).instantiate(&mut st, &m).unwrap();
+        let f_dcr = match ins.export(&st, "decoded_catches_register").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_rcd = match ins.export(&st, "register_catches_decoded").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        st.current_fuel = fuel;
+        let r1 = st.invoke(f_dcr, &[Value::I32(100)]);
+        let f1 = st.current_fuel;
+        assert_eq!(st.active_local_slots, 0);
+        st.current_fuel = fuel;
+        let r2 = st.invoke(f_rcd, &[Value::I32(100)]);
+        let f2 = st.current_fuel;
+        assert_eq!(st.active_local_slots, 0);
+        ((r1, f1), (r2, f2))
+    };
+
+    let dec = run_case(ExecutionPolicy::Decoded, None);
+    let reg = run_case(ExecutionPolicy::Register, None);
+    assert_eq!(dec, reg);
+    assert_eq!(reg.0.0, Ok(RunOutcome::Returned(vec![Value::I32(111)])));
+    assert_eq!(reg.1.0, Ok(RunOutcome::Returned(vec![Value::I32(127)])));
+
+    for fuel in 0u64..=20 {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel)),
+            run_case(ExecutionPolicy::Register, Some(fuel)),
+            "mixed Decoded/Register EH fuel parity mismatch at fuel={fuel}"
+        );
+    }
+}
+
+#[test]
+fn fast_register_shared_and_memory64_atomics_full_parity() {
+    fn atomic_op(code: &mut Vec<u8>, sub: u32) {
+        code.push(0xfe);
+        leb_u32(code, sub);
+    }
+    fn memarg(code: &mut Vec<u8>, mem: u32, align: u8, offset: u64) {
+        if mem == 0 {
+            code.push(align);
+        } else {
+            code.push(align | 0x40);
+            leb_u32(code, mem);
+        }
+        let mut v = offset;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            code.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    // 4 Memories:
+    //   mem 0: shared memory32, min=1, max=4 (flags=0x03)
+    //   mem 1: unshared memory32, min=1, max=4 (flags=0x01) -> tests lazy promotion + post-promotion size/grow/load/store!
+    //   mem 2: shared memory64, min=1, max=4 (flags=0x07)
+    //   mem 3: unshared memory64, min=1, max=4 (flags=0x05) -> tests lazy promotion + memory64 >4GiB OOB!
+    let mem_sec = vec![
+        4, // 4 memories
+        0x03, 1, 4, // mem 0: shared m32
+        0x01, 1, 4, // mem 1: unshared m32
+        0x07, 1, 4, // mem 2: shared m64
+        0x05, 1, 4, // mem 3: unshared m64
+    ];
+
+    // Types:
+    //   0: () -> i64        (all_atomics_suite)
+    //   1: (i32) -> i32     (trap_inner / trap_outer)
+    //   2: (i32, i32, i64) -> i32  (wait32_mem0)
+    //   3: (i32, i32) -> i32       (notify_mem0)
+    let mut type_sec = vec![4];
+    type_sec.extend_from_slice(&[0x60, 0, 1, 0x7e]); // 0
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 1
+    type_sec.extend_from_slice(&[0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f]); // 2
+    type_sec.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 1, 0x7f]); // 3
+
+    let func_sec = vec![5, 0, 1, 1, 2, 3];
+    let mut exp_sec = vec![5];
+    for (name, kind, idx) in [
+        ("mem0", 2u8, 0u32),
+        ("all_atomics_suite", 0, 0),
+        ("trap_outer", 0, 2),
+        ("wait32_mem0", 0, 3),
+        ("notify_mem0", 0, 4),
+    ] {
+        leb_u32(&mut exp_sec, name.len() as u32);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(kind);
+        leb_u32(&mut exp_sec, idx);
+    }
+
+    // Body 0 (all_atomics_suite): () -> i64, local 0: i64 acc
+    let mut b0 = Vec::new();
+    let mix = |code: &mut Vec<u8>| {
+        code.extend_from_slice(&[0x20, 0, 0x42, 0x83, 0x01, 0x7e, 0x7c, 0x21, 0]);
+    };
+    fn leb_i64(out: &mut Vec<u8>, mut v: i64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+            if !done {
+                b |= 0x80;
+            }
+            out.push(b);
+            if done {
+                break;
+            }
+        }
+    }
+    let push_addr = |code: &mut Vec<u8>, is64: bool, addr: u32| {
+        if is64 {
+            code.push(0x42);
+        } else {
+            code.push(0x41);
+        }
+        leb_i64(code, i64::from(addr));
+    };
+
+    // Write initial non-atomic value to mem 1 BEFORE lazy promotion to confirm written_pages migration!
+    b0.extend_from_slice(&[0x41, 16, 0x41, 0xab, 0x01, 0x36]);
+    memarg(&mut b0, 1, 2, 0); // mem1[16] = 171
+    // Also write to mem 3 (unshared memory64) BEFORE lazy promotion!
+    b0.extend_from_slice(&[0x42, 16, 0x42, 0xcd, 0x02, 0x37]);
+    memarg(&mut b0, 3, 3, 0); // mem3[16] = 333
+
+    // atomic.fence
+    atomic_op(&mut b0, 0x03);
+    b0.push(0x00);
+
+    // Exercise ALL 7 lanes x 9 groups (63 opcodes: 0xfe10..=0xfe4e) across all 4 memories!
+    for (mem_idx, is64) in [(0u32, false), (1, false), (2, true), (3, true)] {
+        // First read back the pre-promotion value on mem 1 / mem 3 via atomic load!
+        push_addr(&mut b0, is64, 16);
+        atomic_op(&mut b0, if is64 { 0x11 } else { 0x10 });
+        memarg(&mut b0, mem_idx, if is64 { 3 } else { 2 }, 0);
+        if !is64 {
+            b0.push(0xad);
+        }
+        mix(&mut b0);
+
+        for lane in 0u32..7 {
+            let (align, wide) = match lane {
+                0 => (2u8, false), // i32 (4B)
+                1 => (3, true),    // i64 (8B)
+                2 => (0, false),   // i32 8u (1B)
+                3 => (1, false),   // i32 16u (2B)
+                4 => (0, true),    // i64 8u (1B)
+                5 => (1, true),    // i64 16u (2B)
+                _ => (2, true),    // i64 32u (4B)
+            };
+            let base = 64 + lane * 16;
+            let push_v = |code: &mut Vec<u8>, val: u32| {
+                if wide {
+                    code.push(0x42);
+                } else {
+                    code.push(0x41);
+                }
+                leb_i64(code, i64::from(val));
+            };
+            // group 1: store (0x17 + lane)
+            push_addr(&mut b0, is64, base);
+            push_v(&mut b0, 0x55 + lane * 3);
+            atomic_op(&mut b0, 0x17 + lane);
+            memarg(&mut b0, mem_idx, align, 0);
+            // group 0: load (0x10 + lane)
+            push_addr(&mut b0, is64, base);
+            atomic_op(&mut b0, 0x10 + lane);
+            memarg(&mut b0, mem_idx, align, 0);
+            if !wide {
+                b0.push(0xad);
+            }
+            mix(&mut b0);
+            // groups 2..=7: add, sub, and, or, xor, xchg
+            for (g, v) in [
+                (2u32, 0x13u32),
+                (3, 0x05),
+                (4, 0x7f),
+                (5, 0x24),
+                (6, 0x3a),
+                (7, 0x42),
+            ] {
+                push_addr(&mut b0, is64, base);
+                push_v(&mut b0, v);
+                atomic_op(&mut b0, 0x10 + g * 7 + lane);
+                memarg(&mut b0, mem_idx, align, 0);
+                if !wide {
+                    b0.push(0xad);
+                }
+                mix(&mut b0);
+            }
+            // group 8: cmpxchg success (expected 0x42 -> 0x67) then cmpxchg fail (expected 0x11 -> 0x22)
+            push_addr(&mut b0, is64, base);
+            push_v(&mut b0, 0x42);
+            push_v(&mut b0, 0x67);
+            atomic_op(&mut b0, 0x48 + lane);
+            memarg(&mut b0, mem_idx, align, 0);
+            if !wide {
+                b0.push(0xad);
+            }
+            mix(&mut b0);
+
+            push_addr(&mut b0, is64, base);
+            push_v(&mut b0, 0x11);
+            push_v(&mut b0, 0x22);
+            atomic_op(&mut b0, 0x48 + lane);
+            memarg(&mut b0, mem_idx, align, 0);
+            if !wide {
+                b0.push(0xad);
+            }
+            mix(&mut b0);
+
+            // final load after cmpxchg
+            push_addr(&mut b0, is64, base);
+            atomic_op(&mut b0, 0x10 + lane);
+            memarg(&mut b0, mem_idx, align, 0);
+            if !wide {
+                b0.push(0xad);
+            }
+            mix(&mut b0);
+        }
+
+        // memory.atomic.notify on BOTH shared (0, 2) and unshared (1, 3) memories -> returns 0!
+        push_addr(&mut b0, is64, 0);
+        b0.extend_from_slice(&[0x41, 1]);
+        atomic_op(&mut b0, 0x00);
+        memarg(&mut b0, mem_idx, 2, 0);
+        b0.push(0xad);
+        mix(&mut b0);
+
+        // memory.atomic.wait32 & wait64 on shared memories (0, 2): mismatch (-> 1) AND timeout=0 (-> 2)!
+        if mem_idx == 0 || mem_idx == 2 {
+            // mem[0] == 0: wait32(0, expected=99, timeout=-1) -> 1 (not equal)
+            push_addr(&mut b0, is64, 0);
+            b0.extend_from_slice(&[0x41, 0xe3, 0x00, 0x42, 0x7f]);
+            atomic_op(&mut b0, 0x01);
+            memarg(&mut b0, mem_idx, 2, 0);
+            b0.push(0xad);
+            mix(&mut b0);
+            // mem[0] == 0: wait32(0, expected=0, timeout=0) -> 2 (timed out)
+            push_addr(&mut b0, is64, 0);
+            b0.extend_from_slice(&[0x41, 0, 0x42, 0]);
+            atomic_op(&mut b0, 0x01);
+            memarg(&mut b0, mem_idx, 2, 0);
+            b0.push(0xad);
+            mix(&mut b0);
+            // wait64(0, expected=99, timeout=-1) -> 1
+            push_addr(&mut b0, is64, 0);
+            b0.extend_from_slice(&[0x42, 0xe3, 0x00, 0x42, 0x7f]);
+            atomic_op(&mut b0, 0x02);
+            memarg(&mut b0, mem_idx, 3, 0);
+            b0.push(0xad);
+            mix(&mut b0);
+            // wait64(0, expected=0, timeout=0) -> 2
+            push_addr(&mut b0, is64, 0);
+            b0.extend_from_slice(&[0x42, 0, 0x42, 0]);
+            atomic_op(&mut b0, 0x02);
+            memarg(&mut b0, mem_idx, 3, 0);
+            b0.push(0xad);
+            mix(&mut b0);
+        }
+
+        // Post-atomic non-atomic load, store, memory.size, memory.grow on every memory (shared & promoted)!
+        push_addr(&mut b0, is64, 24);
+        b0.extend_from_slice(&[0x41, 0x39, 0x36]);
+        memarg(&mut b0, mem_idx, 2, 0);
+        push_addr(&mut b0, is64, 24);
+        b0.push(0x28);
+        memarg(&mut b0, mem_idx, 2, 0);
+        b0.push(0xad);
+        mix(&mut b0);
+
+        b0.push(0x3f); // memory.size mem_idx
+        leb_u32(&mut b0, mem_idx);
+        if !is64 {
+            b0.push(0xad);
+        }
+        mix(&mut b0);
+
+        push_addr(&mut b0, is64, 1); // delta = 1 page
+        b0.push(0x40); // memory.grow mem_idx
+        leb_u32(&mut b0, mem_idx);
+        if !is64 {
+            b0.push(0xad);
+        }
+        mix(&mut b0);
+
+        b0.push(0x3f); // memory.size after grow == 2
+        leb_u32(&mut b0, mem_idx);
+        if !is64 {
+            b0.push(0xad);
+        }
+        mix(&mut b0);
+    }
+    b0.extend_from_slice(&[0x20, 0]);
+
+    // Body 1 (trap_inner): (mode: i32) -> i32
+    //   mode 0: unaligned i32.atomic.load on shared mem0 (addr=2) -> UnalignedAtomic
+    //   mode 1: unaligned AND OOB i64.atomic.load on shared mem0 (addr=65534) -> UnalignedAtomic (alignment BEFORE bounds!)
+    //   mode 2: aligned OOB i32.atomic.load on shared mem0 (addr=65536) -> MemoryOutOfBounds
+    //   mode 3: address overflow on shared mem2 (memory64: u64::MAX + offset 8) -> MemoryOutOfBounds
+    //   mode 4: wait32 on UNSHARED mem1 with unaligned+OOB addr -> "atomic wait needs shared memory" (checked BEFORE align/OOB!)
+    //   mode 5: notify on UNSHARED mem1 with unaligned addr=2 -> UnalignedAtomic
+    //   mode 6: notify on UNSHARED mem1 with aligned OOB addr=65536 -> MemoryOutOfBounds
+    //   mode 7: non-atomic OOB i32.load on shared mem0 -> "out of bounds memory access" (exact message parity!)
+    //   mode 8: aligned >4GiB OOB i64.atomic.rmw.add on unshared mem3 (memory64) -> MemoryOutOfBounds
+    let mut b1 = Vec::new();
+    // mode 0
+    b1.extend_from_slice(&[0x20, 0, 0x45, 0x04, 0x40, 0x41, 2]);
+    atomic_op(&mut b1, 0x10);
+    memarg(&mut b1, 0, 2, 0);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // mode 1
+    b1.extend_from_slice(&[0x20, 0, 0x41, 1, 0x46, 0x04, 0x40, 0x41, 0xfe, 0xff, 0x03]); // 65534
+    atomic_op(&mut b1, 0x11);
+    memarg(&mut b1, 0, 3, 0);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // mode 2
+    b1.extend_from_slice(&[0x20, 0, 0x41, 2, 0x46, 0x04, 0x40, 0x41, 0x80, 0x80, 0x04]); // 65536
+    atomic_op(&mut b1, 0x10);
+    memarg(&mut b1, 0, 2, 0);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // mode 3
+    b1.extend_from_slice(&[0x20, 0, 0x41, 3, 0x46, 0x04, 0x40, 0x42, 0x7f]); // -1i64 = u64::MAX
+    atomic_op(&mut b1, 0x11);
+    memarg(&mut b1, 2, 3, 8);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // mode 4
+    b1.extend_from_slice(&[
+        0x20, 0, 0x41, 4, 0x46, 0x04, 0x40, 0x41, 0xff, 0xff, 0x07, 0x41, 0, 0x42, 0,
+    ]);
+    atomic_op(&mut b1, 0x01); // wait32 on unshared mem1
+    memarg(&mut b1, 1, 2, 0);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // mode 5
+    b1.extend_from_slice(&[0x20, 0, 0x41, 5, 0x46, 0x04, 0x40, 0x41, 2, 0x41, 1]);
+    atomic_op(&mut b1, 0x00); // notify on unshared mem1 unaligned
+    memarg(&mut b1, 1, 2, 0);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // mode 6
+    b1.extend_from_slice(&[
+        0x20, 0, 0x41, 6, 0x46, 0x04, 0x40, 0x41, 0x80, 0x80, 0x04, 0x41, 1,
+    ]);
+    atomic_op(&mut b1, 0x00); // notify on unshared mem1 OOB
+    memarg(&mut b1, 1, 2, 0);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // mode 7
+    b1.extend_from_slice(&[
+        0x20, 0, 0x41, 7, 0x46, 0x04, 0x40, 0x41, 0x80, 0x80, 0x04, 0x28,
+    ]);
+    memarg(&mut b1, 0, 2, 0); // non-atomic i32.load OOB on shared mem0
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    // mode 8
+    b1.extend_from_slice(&[
+        0x20, 0, 0x41, 8, 0x46, 0x04, 0x40, 0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x42, 1,
+    ]); // 1 << 32
+    atomic_op(&mut b1, 0x1f); // i64.atomic.rmw.add on mem3
+    memarg(&mut b1, 3, 3, 0);
+    b1.extend_from_slice(&[0x1a, 0x0b]);
+    b1.extend_from_slice(&[0x41, 0]);
+
+    // Body 2 (trap_outer): calls trap_inner(mode) + 1
+    let b2 = vec![0x20, 0, 0x10, 1, 0x41, 1, 0x6a];
+
+    // Body 3 (wait32_mem0): (addr, expected, timeout) -> i32
+    let mut b3 = vec![0x20, 0, 0x20, 1, 0x20, 2];
+    atomic_op(&mut b3, 0x01);
+    memarg(&mut b3, 0, 2, 0);
+
+    // Body 4 (notify_mem0): (addr, count) -> i32
+    let mut b4 = vec![0x20, 0, 0x20, 1];
+    atomic_op(&mut b4, 0x00);
+    memarg(&mut b4, 0, 2, 0);
+
+    let mut code_sec = vec![5];
+    code_sec.extend_from_slice(&body(&[(1, 0x7e)], &b0));
+    code_sec.extend_from_slice(&body(&[], &b1));
+    code_sec.extend_from_slice(&body(&[], &b2));
+    code_sec.extend_from_slice(&body(&[], &b3));
+    code_sec.extend_from_slice(&body(&[], &b4));
+
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(3, &func_sec),
+        sec(5, &mem_sec),
+        sec(7, &exp_sec),
+        sec(10, &code_sec),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy, fuel: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..5 {
+                assert!(is_admitted(&m, b), "Atomic body {b} must be admitted");
+                let ff = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "Atomic body {b} must compile with zero RegOp::Bail"
+                );
+            }
+            let f0 = get_or_compile_ref(&m, 0).unwrap();
+            assert!(f0.ops.iter().any(|op| matches!(op, RegOp::AtomicOp { .. })));
+        }
+        let mut st = Store::new(&eng);
+        let ins = Linker::new(&eng).instantiate(&mut st, &m).unwrap();
+        let get_fn = |name: &str| match ins.export(&st, name).unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_suite = get_fn("all_atomics_suite");
+        let f_trap = get_fn("trap_outer");
+
+        let mut out = Vec::new();
+        // Run trap cases BEFORE suite grows the memories so page-boundary offsets (65534, 65536) hit exact 1-page limit!
+        for mode in 0..=8 {
+            st.current_fuel = fuel;
+            out.push((st.invoke(f_trap, &[Value::I32(mode)]), st.current_fuel));
+            assert_eq!(st.active_local_slots, 0);
+        }
+        st.current_fuel = fuel;
+        out.push((st.invoke(f_suite, &[]), st.current_fuel));
+        assert_eq!(st.active_local_slots, 0);
+        out
+    };
+
+    let dec = run_case(ExecutionPolicy::Decoded, None);
+    let reg = run_case(ExecutionPolicy::Register, None);
+    assert_eq!(dec, reg);
+
+    // Check trap codes + 2-frame backtraces on atomic traps!
+    assert_eq!(
+        reg[0].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::UnalignedAtomic)
+    );
+    assert_eq!(reg[0].0.as_ref().unwrap_err().backtrace().len(), 2);
+    assert_eq!(
+        reg[1].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::UnalignedAtomic)
+    );
+    assert_eq!(
+        reg[2].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+    assert_eq!(
+        reg[3].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+    assert_eq!(
+        reg[4].0.as_ref().unwrap_err().message,
+        "atomic wait needs shared memory"
+    );
+    assert_eq!(
+        reg[5].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::UnalignedAtomic)
+    );
+    assert_eq!(
+        reg[6].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+    assert_eq!(
+        reg[7].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+    assert_eq!(reg[7].0.as_ref().unwrap_err().message, "out of bounds");
+    assert_eq!(
+        reg[8].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+    assert!(matches!(reg[9].0, Ok(RunOutcome::Returned(ref v)) if v.len() == 1));
+
+    // Multi-threaded wait32 + notify wake + wait32 cancellation parity across Decoded and Register!
+    // Build a tiny importer module that shares mem0 across two Stores on two threads.
+    let mut imp_m = vec![1];
+    leb_u32(&mut imp_m, 3);
+    imp_m.extend_from_slice(b"env");
+    leb_u32(&mut imp_m, 4);
+    imp_m.extend_from_slice(b"mem0");
+    imp_m.extend_from_slice(&[0x02, 0x03, 1, 4]); // shared mem32 min=1 max=4
+    let mut w_types = vec![2];
+    w_types.extend_from_slice(&[0x60, 3, 0x7f, 0x7f, 0x7e, 1, 0x7f]); // wait32
+    w_types.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 1, 0x7f]); // notify
+    let w_funcs = vec![2, 0, 1];
+    let mut w_exps = vec![2];
+    for (name, idx) in [("wait32", 0u32), ("notify", 1)] {
+        leb_u32(&mut w_exps, name.len() as u32);
+        w_exps.extend_from_slice(name.as_bytes());
+        w_exps.push(0x00);
+        leb_u32(&mut w_exps, idx);
+    }
+    let mut w_code = vec![2];
+    w_code.extend_from_slice(&body(&[], &b3));
+    w_code.extend_from_slice(&body(&[], &b4));
+    let wasm_shared = wasm_mod(&[
+        sec(1, &w_types),
+        sec(2, &imp_m),
+        sec(3, &w_funcs),
+        sec(7, &w_exps),
+        sec(10, &w_code),
+    ]);
+
+    for policy in [ExecutionPolicy::Decoded, ExecutionPolicy::Register] {
+        let eng = Engine::with_execution_policy(
+            Config {
+                features: FeatureSet::all_phase3_core(),
+                ..Default::default()
+            },
+            policy,
+        )
+        .unwrap();
+        let m = eng.compile(&wasm_shared).unwrap();
+        let mut st1 = Store::new(&eng);
+        let mem1 = st1
+            .create_memory(crate::MemoryType {
+                limits: crate::Limits::new(1, Some(4)),
+                shared: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let shareable = st1.share_memory(mem1).unwrap();
+        let mut st2 = Store::new(&eng);
+        let shared2 = st2.import_shared_memory(&shareable).unwrap();
+
+        let mut l1 = Linker::new(&eng);
+        l1.define("env", "mem0", External::Memory(mem1)).unwrap();
+        let ins1 = l1.instantiate(&mut st1, &m).unwrap();
+        let f_wait = match ins1.export(&st1, "wait32").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+
+        let mut l2 = Linker::new(&eng);
+        l2.define("env", "mem0", External::Memory(shared2)).unwrap();
+        let ins2 = l2.instantiate(&mut st2, &m).unwrap();
+        let f_notify = match ins2.export(&st2, "notify").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+
+        let notifier = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let Ok(RunOutcome::Returned(v)) =
+                    st2.invoke(f_notify, &[Value::I32(0), Value::I32(1)])
+                else {
+                    panic!();
+                };
+                if v == vec![Value::I32(1)] {
+                    return 1i32;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            0
+        });
+        let woke = st1
+            .invoke(f_wait, &[Value::I32(0), Value::I32(0), Value::I64(-1)])
+            .unwrap();
+        assert_eq!(woke, RunOutcome::Returned(vec![Value::I32(0)]));
+        assert_eq!(notifier.join().unwrap(), 1);
+
+        // Cancellation waking blocked wait32!
+        let tok = st1.cancellation_token();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            tok.cancel();
+        });
+        let err = st1
+            .invoke(f_wait, &[Value::I32(0), Value::I32(0), Value::I64(-1)])
+            .unwrap_err();
+        canceller.join().unwrap();
+        assert_eq!(err.kind, ErrorKind::ResourceLimit);
+        assert_eq!(err.message, "execution cancelled during atomic wait");
+    }
+
+    // Exact fuel sweep parity!
+    for fuel in [0u64, 1, 2, 3, 5, 10, 25, 60, 150, 400] {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel)),
+            run_case(ExecutionPolicy::Register, Some(fuel)),
+            "Atomics fuel parity mismatch at fuel={fuel}"
+        );
+    }
+}

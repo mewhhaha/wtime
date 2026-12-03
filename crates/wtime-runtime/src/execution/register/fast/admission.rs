@@ -59,6 +59,21 @@ pub(super) fn declared_func_type(module: &Module, index: u32) -> Option<&crate::
     decoded.types.get(ti)
 }
 
+pub(super) fn declared_tag_type(module: &Module, index: u32) -> Option<&crate::FuncType> {
+    let decoded = module.data.inner.decoded();
+    let mut rem = index as usize;
+    for imp in &decoded.imports {
+        if let ImportKind::Tag(tt) = imp.kind {
+            if rem == 0 {
+                return decoded.types.get(tt.function.as_usize());
+            }
+            rem -= 1;
+        }
+    }
+    let tt = decoded.tags.get(rem)?;
+    decoded.types.get(tt.function.as_usize())
+}
+
 pub(super) fn declared_gc_type(module: &Module, index: u32) -> Option<&crate::SubType> {
     let mut rem = index as usize;
     for g in &module.data.inner.decoded().type_groups {
@@ -251,6 +266,7 @@ pub(super) fn simd_op_shape(op: u16) -> Option<SimdShape> {
 pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> bool {
     match insn.opcode {
         0x00..=0x05
+        | 0x0a
         | 0x0b..=0x0f
         | 0x1a
         | 0x1b
@@ -258,6 +274,29 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
         | 0x41..=0xc4
         | 0xfc00..=0xfc07
         | 0xfc13..=0xfc16 => true,
+        0x08 => {
+            let Immediate::Index(tag_idx) = insn.immediate else {
+                return false;
+            };
+            declared_tag_type(module, tag_idx).is_some_and(|ft| {
+                ft.results.is_empty() && ft.params.iter().all(|&t| FastType::from_val(t).is_some())
+            })
+        }
+        0x1f => {
+            let Immediate::TryTable(table) = &insn.immediate else {
+                return false;
+            };
+            block_sig(module, &table.block).is_some()
+                && table.catches.iter().all(|c| {
+                    c.kind <= 3
+                        && c.tag.is_none_or(|ti| {
+                            declared_tag_type(module, ti).is_some_and(|ft| {
+                                ft.results.is_empty()
+                                    && ft.params.iter().all(|&t| FastType::from_val(t).is_some())
+                            })
+                        })
+                })
+        }
         0x1c => {
             matches!(&insn.immediate, Immediate::Types(ts) if ts.len() == 1 && FastType::from_val(ts[0]).is_some())
         }
@@ -331,13 +370,13 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
             let Immediate::MemArg { memory, .. } = insn.immediate else {
                 return false;
             };
-            declared_memory(module, memory).is_some_and(|m| !m.shared)
+            declared_memory(module, memory).is_some()
         }
         0x3f | 0x40 => {
             let Immediate::Index(mem) = insn.immediate else {
                 return false;
             };
-            declared_memory(module, mem).is_some_and(|m| !m.shared)
+            declared_memory(module, mem).is_some()
         }
         0xfc08 => {
             let Immediate::Pair(seg, mem) = insn.immediate else {
@@ -389,6 +428,20 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
             };
             declared_table(module, tbl).is_some()
         }
+        0xfb00 | 0xfb01 => {
+            let Immediate::Index(ty_idx) = insn.immediate else {
+                return false;
+            };
+            let Some(sub) = declared_gc_type(module, ty_idx) else {
+                return false;
+            };
+            let crate::CompositeType::Struct(st) = &sub.composite else {
+                return false;
+            };
+            st.fields
+                .iter()
+                .all(|f| FastType::from_val(f.storage.unpacked()).is_some())
+        }
         0xfb02..=0xfb05 => {
             let Immediate::Pair(ty_idx, field_idx) = insn.immediate else {
                 return false;
@@ -397,14 +450,75 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
                 && declared_struct_field(module, ty_idx, field_idx)
                     .is_some_and(|st| FastType::from_val(st.unpacked()).is_some())
         }
-        0xfb0b..=0xfb0e => {
+        0xfb06 | 0xfb07 | 0xfb0b..=0xfb0e | 0xfb10 => {
             let Immediate::Index(ty_idx) = insn.immediate else {
                 return false;
             };
             declared_array_storage(module, ty_idx)
                 .is_some_and(|st| FastType::from_val(st.unpacked()).is_some())
         }
-        0xfb0f | 0xfb1c..=0xfb1e => true,
+        0xfb08 => {
+            let Immediate::Pair(ty_idx, _len) = insn.immediate else {
+                return false;
+            };
+            declared_array_storage(module, ty_idx)
+                .is_some_and(|st| FastType::from_val(st.unpacked()).is_some())
+        }
+        0xfb09 | 0xfb12 => {
+            let Immediate::Pair(ty_idx, seg) = insn.immediate else {
+                return false;
+            };
+            (seg as usize) < module.data.inner.decoded().data.len()
+                && declared_array_storage(module, ty_idx).is_some_and(|st| {
+                    matches!(
+                        st,
+                        crate::StorageType::I8
+                            | crate::StorageType::I16
+                            | crate::StorageType::Val(
+                                ValType::I32
+                                    | ValType::I64
+                                    | ValType::F32
+                                    | ValType::F64
+                                    | ValType::V128
+                            )
+                    )
+                })
+        }
+        0xfb0a | 0xfb13 => {
+            let Immediate::Pair(ty_idx, seg) = insn.immediate else {
+                return false;
+            };
+            (seg as usize) < module.data.inner.decoded().elements.len()
+                && declared_array_storage(module, ty_idx)
+                    .is_some_and(|st| matches!(st, crate::StorageType::Val(ValType::Ref(_))))
+        }
+        0xfb11 => {
+            let Immediate::Pair(dst_ty, src_ty) = insn.immediate else {
+                return false;
+            };
+            declared_array_storage(module, dst_ty).is_some()
+                && declared_array_storage(module, src_ty).is_some()
+        }
+        0xfb14..=0xfb17 | 0xfb23 | 0xfb24 => matches!(insn.immediate, Immediate::Heap(_)),
+        0xfb18 | 0xfb19 | 0xfb25 | 0xfb26 => matches!(insn.immediate, Immediate::Cast { .. }),
+        0xfb0f | 0xfb1a..=0xfb1e => true,
+        0xfb20 | 0xfb21 => {
+            let Immediate::Index(ty_idx) = insn.immediate else {
+                return false;
+            };
+            let Some(sub) = declared_gc_type(module, ty_idx) else {
+                return false;
+            };
+            let crate::CompositeType::Struct(st) = &sub.composite else {
+                return false;
+            };
+            sub.descriptor.is_some()
+                && st
+                    .fields
+                    .iter()
+                    .all(|f| FastType::from_val(f.storage.unpacked()).is_some())
+        }
+        0xfb22 => matches!(insn.immediate, Immediate::Index(_)),
         0xfd00..=0xfd0b | 0xfd54..=0xfd5d => match insn.immediate {
             Immediate::MemArg { memory, .. } | Immediate::MemLane { memory, .. } => {
                 declared_memory(module, memory).is_some()
@@ -412,6 +526,13 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
             _ => false,
         },
         0xfd0c..=0xfd53 | 0xfd5e..=0xfdff | 0xfa00..=0xfa13 => simd_op_shape(insn.opcode).is_some(),
+        0xfe03 => matches!(insn.immediate, Immediate::None),
+        0xfe00..=0xfe02 | 0xfe10..=0xfe4e => {
+            let Immediate::MemArg { memory, .. } = insn.immediate else {
+                return false;
+            };
+            declared_memory(module, memory).is_some()
+        }
         _ => false,
     }
 }

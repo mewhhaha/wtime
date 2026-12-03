@@ -1,16 +1,17 @@
 use super::super::ir;
 use super::admission::{
-    SimdShape, block_sig, declared_array_storage, declared_func_type, declared_global_type,
-    declared_memory, declared_struct_field, declared_table, fast_from_numeric, is_supported_op,
-    mem_sig, simd_op_shape,
+    SimdShape, block_sig, declared_array_storage, declared_func_type, declared_gc_type,
+    declared_global_type, declared_memory, declared_struct_field, declared_table,
+    declared_tag_type, fast_from_numeric, is_supported_op, mem_sig, simd_op_shape,
 };
 use super::gc::gc_field_kind;
 use super::op::RegOp;
 use super::simd::load_v128_kind_code;
 use super::{
-    BLOCK_META_NONE, BlockMeta, BulkMemArg, CallIndirectSite, CallRefSite, CallSite, FastFunction,
-    FastType, MAX_BLOCK_OPS, MAX_FAST_BLOCKS, MAX_FAST_PREFIX_COPIES, MAX_FAST_STACK_TYPES,
-    MAX_FAST_STATIC_LABELS, MAX_FN_INSNS, MAX_FN_SLOTS, MemGenArg, SimdMemArg, StaticLabel,
+    AtomicArg, BLOCK_META_NONE, BlockMeta, BulkMemArg, CallIndirectSite, CallRefSite, CallSite,
+    FastFunction, FastType, GcAllocArg, MAX_BLOCK_OPS, MAX_FAST_BLOCKS, MAX_FAST_PREFIX_COPIES,
+    MAX_FAST_STACK_TYPES, MAX_FAST_STATIC_LABELS, MAX_FN_INSNS, MAX_FN_SLOTS, MemGenArg,
+    SimdMemArg, StaticLabel, ThrowSite, TryHandler,
 };
 use crate::{Immediate, IndexType, Module, ValType};
 use std::ops::Range;
@@ -44,6 +45,9 @@ struct VSlot {
 }
 
 struct CompileLabel {
+    try_table_pc: Option<usize>,
+    try_start_ip: u32,
+    try_catches: Vec<(TryHandler, Option<usize>)>,
     start: usize,
     end: usize,
     other: Option<usize>,
@@ -240,10 +244,21 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 }
                 is_block_start[end + 1] = true;
             }
+            0x1f => {
+                let Immediate::TryTable(table) = &insn.immediate else {
+                    return None;
+                };
+                block_sig(module, &table.block)?;
+                let (end, _) = module.data.control_get(body, pc)?;
+                if end >= n {
+                    return None;
+                }
+                is_block_start[end + 1] = true;
+            }
             0x05 => {
                 is_block_start[pc + 1] = true;
             }
-            0x00 | 0x0c..=0x0f | 0xd5 | 0xd6 => {
+            0x00 | 0x08 | 0x0a | 0x0c..=0x0f | 0xd5 | 0xd6 | 0xfb18 | 0xfb19 | 0xfb25 | 0xfb26 => {
                 is_block_start[pc + 1] = true;
             }
             0x10..=0x15 => {
@@ -275,6 +290,11 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
     let mut mem_args: Vec<MemGenArg> = Vec::new();
     let mut simd_mem_args: Vec<SimdMemArg> = Vec::new();
     let mut bulk_args: Vec<BulkMemArg> = Vec::new();
+    let mut gc_alloc_args: Vec<GcAllocArg> = Vec::new();
+    let mut throw_sites: Vec<ThrowSite> = Vec::new();
+    let mut try_handlers: Vec<TryHandler> = Vec::new();
+    let mut try_handler_patches: Vec<(usize, usize)> = Vec::new();
+    let mut atomic_args: Vec<AtomicArg> = Vec::new();
     let mut call_sites: Vec<CallSite> = Vec::new();
     let mut call_indirect_sites: Vec<CallIndirectSite> = Vec::new();
     let mut call_ref_sites: Vec<CallRefSite> = Vec::new();
@@ -367,6 +387,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
         let labels_start = u32::try_from(static_labels.len()).ok()?;
         for l in labels {
             static_labels.push(StaticLabel {
+                try_table_pc: l.try_table_pc.map_or(u32::MAX, |p| p as u32),
                 start: l.start as u32,
                 end: l.end as u32,
                 height: l.base_height as u16,
@@ -578,8 +599,15 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
         // Handle dead (unreachable) regions up to matching `else` or `end`.
         if dead {
             match insn.opcode {
-                0x02..=0x04 => {
-                    let (params, results) = block_sig(module, &insn.immediate)?;
+                0x02..=0x04 | 0x1f => {
+                    let (params, results) = if insn.opcode == 0x1f {
+                        let Immediate::TryTable(table) = &insn.immediate else {
+                            return None;
+                        };
+                        block_sig(module, &table.block)?
+                    } else {
+                        block_sig(module, &insn.immediate)?
+                    };
                     let param_slots = params.iter().map(|t| t.slots()).sum();
                     let param_ref_slots = params.iter().map(|t| t.ref_slots()).sum();
                     let result_slots = results.iter().map(|t| t.slots()).sum();
@@ -587,6 +615,9 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     let (end, other) = module.data.control_get(body, pc)?;
                     labels.try_reserve(1).ok()?;
                     labels.push(CompileLabel {
+                        try_table_pc: (insn.opcode == 0x1f).then_some(pc),
+                        try_start_ip: 0,
+                        try_catches: Vec::new(),
                         start: pc + 1,
                         end,
                         other,
@@ -629,6 +660,18 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 0x0b => {
                     if let Some(label) = labels.pop() {
                         if !label.parent_dead {
+                            if !label.try_catches.is_empty() {
+                                let end_ip = ops.len() as u32;
+                                for (mut h, target_pc_opt) in label.try_catches {
+                                    h.start_ip = label.try_start_ip;
+                                    h.end_ip = end_ip;
+                                    let hi = try_handlers.len();
+                                    try_handlers.push(h);
+                                    if let Some(tpc) = target_pc_opt {
+                                        try_handler_patches.push((hi, tpc));
+                                    }
+                                }
+                            }
                             dead = false;
                             vstack.clear();
                             let mut off = local_reg_slots;
@@ -663,6 +706,9 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                                     blocks[meta as usize].labels_len =
                                         blocks[meta as usize].labels_len.checked_add(1)?;
                                     static_labels.push(StaticLabel {
+                                        try_table_pc: label
+                                            .try_table_pc
+                                            .map_or(u32::MAX, |p| p as u32),
                                         start: label.start as u32,
                                         end: label.end as u32,
                                         height: label.base_height as u16,
@@ -874,6 +920,9 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 let prefix = copy_prefix(&vstack, base_height, &mut prefix_copies)?;
                 labels.try_reserve(1).ok()?;
                 labels.push(CompileLabel {
+                    try_table_pc: None,
+                    try_start_ip: 0,
+                    try_catches: Vec::new(),
                     start: pc + 1,
                     end,
                     other,
@@ -924,6 +973,9 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 let prefix = copy_prefix(&vstack, base_height, &mut prefix_copies)?;
                 labels.try_reserve(1).ok()?;
                 labels.push(CompileLabel {
+                    try_table_pc: None,
+                    try_start_ip: 0,
+                    try_catches: Vec::new(),
                     start: pc + 1,
                     end,
                     other,
@@ -987,10 +1039,154 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                 max_slots = max_slots.max(off as usize);
                 max_ref_slots = max_ref_slots.max(roff as usize);
             }
+            0x08 => {
+                // throw tag_idx
+                let Immediate::Index(tag_idx) = insn.immediate else {
+                    return None;
+                };
+                let tag_ft = declared_tag_type(module, tag_idx)?;
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let arg_start = vstack.len().checked_sub(tag_ft.params.len())?;
+                let arg_base = slot_top(&vstack[..arg_start]);
+                let arg_ref_base = ref_top(&vstack[..arg_start]);
+                let site_idx = u32::try_from(throw_sites.len()).ok()?;
+                throw_sites.push(ThrowSite {
+                    tag_idx,
+                    arg_base,
+                    arg_ref_base,
+                });
+                ops.push(RegOp::Throw { site_idx, src_off });
+                close_block(
+                    &mut in_block,
+                    &mut cur_block_ip,
+                    &mut cur_block_meta,
+                    &mut cur_block_ops,
+                    &mut ops,
+                    &mut blocks,
+                );
+                dead = true;
+            }
+            0x0a => {
+                // throw_ref
+                let exn_v = vstack.pop()?;
+                let (VVal::Slot(src) | VVal::Local(src)) = exn_v.src else {
+                    return None;
+                };
+                ops.push(RegOp::ThrowRef { src, src_off });
+                close_block(
+                    &mut in_block,
+                    &mut cur_block_ip,
+                    &mut cur_block_meta,
+                    &mut cur_block_ops,
+                    &mut ops,
+                    &mut blocks,
+                );
+                dead = true;
+            }
+            0x1f => {
+                // try_table
+                let Immediate::TryTable(table) = &insn.immediate else {
+                    return None;
+                };
+                let (params, results) = block_sig(module, &table.block)?;
+                let param_slots = params.iter().map(|t| t.slots()).sum();
+                let param_ref_slots = params.iter().map(|t| t.ref_slots()).sum();
+                let result_slots = results.iter().map(|t| t.slots()).sum();
+                let result_ref_slots = results.iter().map(|t| t.ref_slots()).sum();
+                let (end, other) = module.data.control_get(body, pc)?;
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let base_height = vstack.len().checked_sub(params.len())?;
+                let base_slot = slot_top(&vstack[..base_height]);
+                let base_ref_slot = ref_top(&vstack[..base_height]);
+                let prefix = copy_prefix(&vstack, base_height, &mut prefix_copies)?;
+                let mut try_catches = Vec::with_capacity(table.catches.len());
+                for catch in &table.catches {
+                    let depth = catch.label as usize;
+                    let tag_idx = catch.tag.unwrap_or(u32::MAX);
+                    if depth == labels.len() {
+                        try_catches.push((
+                            TryHandler {
+                                start_ip: 0,
+                                end_ip: 0,
+                                kind: catch.kind,
+                                is_return: true,
+                                dst_reg_base: 0,
+                                dst_ref_base: 0,
+                                tag_idx,
+                                target_ip: 0,
+                            },
+                            None,
+                        ));
+                    } else {
+                        let target_idx = labels.len().checked_sub(depth + 1)?;
+                        let target_label = &labels[target_idx];
+                        let target_pc = if target_label.loop_ {
+                            target_label.start
+                        } else {
+                            target_label.end + 1
+                        };
+                        let (c_reg, c_ref) = if target_label.loop_ {
+                            (target_label.param_slots, target_label.param_ref_slots)
+                        } else {
+                            (target_label.result_slots, target_label.result_ref_slots)
+                        };
+                        max_slots = max_slots.max(target_label.base_slot as usize + c_reg as usize);
+                        max_ref_slots =
+                            max_ref_slots.max(target_label.base_ref_slot as usize + c_ref as usize);
+                        try_catches.push((
+                            TryHandler {
+                                start_ip: 0,
+                                end_ip: 0,
+                                kind: catch.kind,
+                                is_return: false,
+                                dst_reg_base: target_label.base_slot,
+                                dst_ref_base: target_label.base_ref_slot,
+                                tag_idx,
+                                target_ip: 0,
+                            },
+                            Some(target_pc),
+                        ));
+                    }
+                }
+                let try_start_ip = ops.len() as u32;
+                labels.try_reserve(1).ok()?;
+                labels.push(CompileLabel {
+                    try_table_pc: Some(pc),
+                    try_start_ip,
+                    try_catches,
+                    start: pc + 1,
+                    end,
+                    other,
+                    loop_: false,
+                    base_height,
+                    base_slot,
+                    base_ref_slot,
+                    prefix,
+                    params,
+                    results,
+                    param_slots,
+                    param_ref_slots,
+                    result_slots,
+                    result_ref_slots,
+                    parent_dead: false,
+                });
+            }
             0x0b => {
                 // end
-                if let Some(_label) = labels.pop() {
-                    // Block end: fallthrough.
+                if let Some(label) = labels.pop() {
+                    // Block end: finalize try_table handlers if present, then fallthrough.
+                    if !label.parent_dead && !label.try_catches.is_empty() {
+                        let end_ip = ops.len() as u32;
+                        for (mut h, target_pc_opt) in label.try_catches {
+                            h.start_ip = label.try_start_ip;
+                            h.end_ip = end_ip;
+                            let hi = try_handlers.len();
+                            try_handlers.push(h);
+                            if let Some(tpc) = target_pc_opt {
+                                try_handler_patches.push((hi, tpc));
+                            }
+                        }
+                    }
                 } else {
                     flush_all(&mut vstack, &mut ops, &mut consts);
                     let count = result_types.len();
@@ -3186,6 +3382,9 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                             let prefix = copy_prefix(&vstack, base_height, &mut prefix_copies)?;
                             labels.try_reserve(1).ok()?;
                             labels.push(CompileLabel {
+                                try_table_pc: None,
+                                try_start_ip: 0,
+                                try_catches: Vec::new(),
                                 start: pc + 2,
                                 end,
                                 other,
@@ -3499,6 +3698,9 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                             let prefix = copy_prefix(&vstack, base_height, &mut prefix_copies)?;
                             labels.try_reserve(1).ok()?;
                             labels.push(CompileLabel {
+                                try_table_pc: None,
+                                try_start_ip: 0,
+                                try_catches: Vec::new(),
                                 start: pc + 2,
                                 end,
                                 other,
@@ -4089,6 +4291,86 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     );
                 }
             }
+            0xfb00 => {
+                // struct.new type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let crate::CompositeType::Struct(st) =
+                    &declared_gc_type(module, type_idx)?.composite
+                else {
+                    return None;
+                };
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let arg_start = vstack.len().checked_sub(st.fields.len())?;
+                let arg_base = slot_top(&vstack[..arg_start]);
+                let arg_ref_base = ref_top(&vstack[..arg_start]);
+                vstack.truncate(arg_start);
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: 0,
+                    a: arg_base,
+                    b: arg_ref_base,
+                    c: 0,
+                    d: 0,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 0,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb01 => {
+                // struct.new_default type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: 0,
+                    a: 0,
+                    b: 0,
+                    c: 0,
+                    d: 0,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 1,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
             0xfb02..=0xfb04 => {
                 // struct.get / struct.get_s / struct.get_u
                 let Immediate::Pair(type_idx, field_idx) = insn.immediate else {
@@ -4157,6 +4439,190 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     val: r_val,
                     field,
                 });
+            }
+            0xfb06 => {
+                // array.new type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let storage = declared_array_storage(module, type_idx)?;
+                let fkind = gc_field_kind(storage, false);
+                let len_v = vstack.pop()?;
+                let val_v = vstack.pop()?;
+                let base_tmp = slot_top(&vstack);
+                let r_len = mat(len_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_val = if val_v.ty == FastType::Ref {
+                    let (VVal::Slot(s) | VVal::Local(s)) = val_v.src else {
+                        return None;
+                    };
+                    s
+                } else {
+                    mat(
+                        val_v.src,
+                        base_tmp + 1,
+                        &mut max_slots,
+                        &mut ops,
+                        &mut consts,
+                    )
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: u32::from(fkind),
+                    a: r_val,
+                    b: r_len,
+                    c: 0,
+                    d: 0,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 2,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb07 => {
+                // array.new_default type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let len_v = vstack.pop()?;
+                let r_len = mat(
+                    len_v.src,
+                    slot_top(&vstack),
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: 0,
+                    a: 0,
+                    b: r_len,
+                    c: 0,
+                    d: 0,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 3,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb08 => {
+                // array.new_fixed type_idx len
+                let Immediate::Pair(type_idx, len) = insn.immediate else {
+                    return None;
+                };
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let arg_start = vstack.len().checked_sub(len as usize)?;
+                let arg_base = slot_top(&vstack[..arg_start]);
+                let arg_ref_base = ref_top(&vstack[..arg_start]);
+                vstack.truncate(arg_start);
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: len,
+                    a: arg_base,
+                    b: arg_ref_base,
+                    c: 0,
+                    d: 0,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 4,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb09 | 0xfb0a => {
+                // array.new_data / array.new_elem
+                let Immediate::Pair(type_idx, seg) = insn.immediate else {
+                    return None;
+                };
+                let len_v = vstack.pop()?;
+                let from_v = vstack.pop()?;
+                let base_tmp = slot_top(&vstack);
+                let r_from = mat(from_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_len = mat(
+                    len_v.src,
+                    base_tmp + 1,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: seg,
+                    a: r_from,
+                    b: r_len,
+                    c: 0,
+                    d: 0,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: if insn.opcode == 0xfb09 { 5 } else { 6 },
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
             }
             0xfb0b..=0xfb0d => {
                 // array.get / array.get_s / array.get_u
@@ -4261,6 +4727,375 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     &mut pc,
                 );
             }
+            0xfb10 => {
+                // array.fill type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let storage = declared_array_storage(module, type_idx)?;
+                let fkind = gc_field_kind(storage, false);
+                let len_v = vstack.pop()?;
+                let val_v = vstack.pop()?;
+                let at_v = vstack.pop()?;
+                let obj_v = vstack.pop()?;
+                let (VVal::Slot(r_obj) | VVal::Local(r_obj)) = obj_v.src else {
+                    return None;
+                };
+                let base_tmp = slot_top(&vstack);
+                let r_at = mat(at_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_len = mat(
+                    len_v.src,
+                    base_tmp + 1,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let r_val = if val_v.ty == FastType::Ref {
+                    let (VVal::Slot(s) | VVal::Local(s)) = val_v.src else {
+                        return None;
+                    };
+                    s
+                } else {
+                    mat(
+                        val_v.src,
+                        base_tmp + 2,
+                        &mut max_slots,
+                        &mut ops,
+                        &mut consts,
+                    )
+                };
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: u32::from(fkind),
+                    a: r_obj,
+                    b: r_at,
+                    c: r_val,
+                    d: r_len,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 7,
+                    src_off,
+                    dst: 0,
+                    arg_idx,
+                });
+            }
+            0xfb11 => {
+                // array.copy dst_ty src_ty
+                let Immediate::Pair(dst_ty, _src_ty) = insn.immediate else {
+                    return None;
+                };
+                let len_v = vstack.pop()?;
+                let from_v = vstack.pop()?;
+                let src_v = vstack.pop()?;
+                let to_v = vstack.pop()?;
+                let dst_v = vstack.pop()?;
+                let (VVal::Slot(r_dst) | VVal::Local(r_dst)) = dst_v.src else {
+                    return None;
+                };
+                let (VVal::Slot(r_src) | VVal::Local(r_src)) = src_v.src else {
+                    return None;
+                };
+                let base_tmp = slot_top(&vstack);
+                let r_to = mat(to_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_from = mat(
+                    from_v.src,
+                    base_tmp + 1,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let r_len = mat(
+                    len_v.src,
+                    base_tmp + 2,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx: dst_ty,
+                    extra: 0,
+                    a: r_dst,
+                    b: r_to,
+                    c: r_src,
+                    d: r_from,
+                    e: r_len,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 8,
+                    src_off,
+                    dst: 0,
+                    arg_idx,
+                });
+            }
+            0xfb12 | 0xfb13 => {
+                // array.init_data / array.init_elem
+                let Immediate::Pair(type_idx, seg) = insn.immediate else {
+                    return None;
+                };
+                let len_v = vstack.pop()?;
+                let from_v = vstack.pop()?;
+                let at_v = vstack.pop()?;
+                let dst_v = vstack.pop()?;
+                let (VVal::Slot(r_dst) | VVal::Local(r_dst)) = dst_v.src else {
+                    return None;
+                };
+                let base_tmp = slot_top(&vstack);
+                let r_at = mat(at_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_from = mat(
+                    from_v.src,
+                    base_tmp + 1,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let r_len = mat(
+                    len_v.src,
+                    base_tmp + 2,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: seg,
+                    a: r_dst,
+                    b: r_at,
+                    c: r_from,
+                    d: r_len,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: if insn.opcode == 0xfb12 { 9 } else { 10 },
+                    src_off,
+                    dst: 0,
+                    arg_idx,
+                });
+            }
+            0xfb14..=0xfb17 => {
+                // ref.test / ref.test null / ref.cast / ref.cast null
+                let Immediate::Heap(heap) = insn.immediate else {
+                    return None;
+                };
+                let heap_idx = if let Some(pos) = ref_heaps.iter().position(|&h| h == heap) {
+                    u16::try_from(pos).ok()?
+                } else {
+                    let idx = u16::try_from(ref_heaps.len()).ok()?;
+                    ref_heaps.push(heap);
+                    idx
+                };
+                let val_v = vstack.pop()?;
+                let (VVal::Slot(r_src) | VVal::Local(r_src)) = val_v.src else {
+                    return None;
+                };
+                let is_cast = insn.opcode >= 0xfb16;
+                let nullable = (insn.opcode & 1) == 1;
+                let res_ty = if is_cast {
+                    FastType::Ref
+                } else {
+                    FastType::I32
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, res_ty);
+                let kind = (u8::from(is_cast) << 1) | u8::from(nullable);
+                ops.push(RegOp::RefCastOp {
+                    kind,
+                    src_off,
+                    dst,
+                    src: r_src,
+                    desc: 0,
+                    heap_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    res_ty,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb18 | 0xfb19 | 0xfb25 | 0xfb26 => {
+                // br_on_cast / br_on_cast_fail / br_on_cast_desc_eq / br_on_cast_desc_eq_fail
+                let Immediate::Cast {
+                    flags, label, to, ..
+                } = insn.immediate
+                else {
+                    return None;
+                };
+                let depth = label as usize;
+                let nullable = (flags & 2) != 0;
+                let heap_idx = if let Some(pos) = ref_heaps.iter().position(|&h| h == to) {
+                    u16::try_from(pos).ok()?
+                } else {
+                    let idx = u16::try_from(ref_heaps.len()).ok()?;
+                    ref_heaps.push(to);
+                    idx
+                };
+                let with_desc = insn.opcode >= 0xfb25;
+                let branch_on_match = insn.opcode == 0xfb18 || insn.opcode == 0xfb25;
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let r_desc = if with_desc {
+                    let ds = vstack.pop()?;
+                    if ds.ty != FastType::Ref {
+                        return None;
+                    }
+                    ds.slot_off
+                } else {
+                    0
+                };
+                let val_slot = *vstack.last()?;
+                if val_slot.ty != FastType::Ref {
+                    return None;
+                }
+                let r_val = val_slot.slot_off;
+                let cond_reg = slot_top(&vstack);
+                max_slots = max_slots.max(cond_reg as usize + 1);
+                let mode = if with_desc { 3u8 } else { 0u8 };
+                let kind = (mode << 1) | u8::from(nullable);
+                ops.push(RegOp::RefCastOp {
+                    kind,
+                    src_off,
+                    dst: cond_reg,
+                    src: r_val,
+                    desc: r_desc,
+                    heap_idx,
+                });
+                if depth == labels.len() {
+                    let count = result_types.len();
+                    let start = vstack.len().checked_sub(count)?;
+                    let base = slot_top(&vstack[..start]);
+                    let ref_base = ref_top(&vstack[..start]);
+                    let skip_ip = ops.len();
+                    ops.push(if branch_on_match {
+                        RegOp::BrIfZero {
+                            cond: cond_reg,
+                            target: (skip_ip + 2) as u32,
+                        }
+                    } else {
+                        RegOp::BrIf {
+                            cond: cond_reg,
+                            target: (skip_ip + 2) as u32,
+                        }
+                    });
+                    ops.push(RegOp::Return {
+                        base,
+                        count: result_reg_slots,
+                        ref_base,
+                        ref_count: result_ref_slots,
+                    });
+                } else {
+                    let idx = labels.len().checked_sub(depth + 1)?;
+                    let label = &labels[idx];
+                    let target_pc = if label.loop_ {
+                        label.start
+                    } else {
+                        label.end + 1
+                    };
+                    let (arity, arity_slots, arity_ref_slots) = if label.loop_ {
+                        (label.params.len(), label.param_slots, label.param_ref_slots)
+                    } else {
+                        (
+                            label.results.len(),
+                            label.result_slots,
+                            label.result_ref_slots,
+                        )
+                    };
+                    let src_start = vstack.len().checked_sub(arity)?;
+                    let src_base = slot_top(&vstack[..src_start]);
+                    let src_ref_base = ref_top(&vstack[..src_start]);
+                    let dst_base = label.base_slot;
+                    let dst_ref_base = label.base_ref_slot;
+                    let move_reg = arity_slots > 0 && src_base != dst_base;
+                    let move_ref = arity_ref_slots > 0 && src_ref_base != dst_ref_base;
+                    if move_reg || move_ref {
+                        let skip_ip = ops.len();
+                        let skip_count = 1 + usize::from(move_reg) + usize::from(move_ref) + 1;
+                        ops.push(if branch_on_match {
+                            RegOp::BrIfZero {
+                                cond: cond_reg,
+                                target: (skip_ip + skip_count) as u32,
+                            }
+                        } else {
+                            RegOp::BrIf {
+                                cond: cond_reg,
+                                target: (skip_ip + skip_count) as u32,
+                            }
+                        });
+                        if move_reg {
+                            ops.push(RegOp::MoveRange {
+                                dst_base,
+                                src_base,
+                                count: arity_slots,
+                            });
+                        }
+                        if move_ref {
+                            ops.push(RegOp::MoveRefRange {
+                                dst_base: dst_ref_base,
+                                src_base: src_ref_base,
+                                count: arity_ref_slots,
+                            });
+                        }
+                        let jmp_ip = ops.len();
+                        ops.push(RegOp::Jump { target: 0 });
+                        branch_patches.push((jmp_ip, target_pc));
+                    } else {
+                        let br_ip = ops.len();
+                        ops.push(if branch_on_match {
+                            RegOp::BrIf {
+                                cond: cond_reg,
+                                target: 0,
+                            }
+                        } else {
+                            RegOp::BrIfZero {
+                                cond: cond_reg,
+                                target: 0,
+                            }
+                        });
+                        branch_patches.push((br_ip, target_pc));
+                    }
+                }
+                close_block(
+                    &mut in_block,
+                    &mut cur_block_ip,
+                    &mut cur_block_meta,
+                    &mut cur_block_ops,
+                    &mut ops,
+                    &mut blocks,
+                );
+            }
+            0xfb1a | 0xfb1b => {
+                // any.convert_extern / extern.convert_any
+                let val_v = vstack.pop()?;
+                let (VVal::Slot(r_src) | VVal::Local(r_src)) = val_v.src else {
+                    return None;
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                ops.push(RegOp::ExternConvert {
+                    to_extern: insn.opcode == 0xfb1b,
+                    src_off,
+                    dst,
+                    src: r_src,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
             0xfb1c => {
                 // ref.i31
                 let val_v = vstack.pop()?;
@@ -4305,6 +5140,164 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     consumed,
                     is_tee,
                     FastType::I32,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb20 => {
+                // struct.new_desc type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let crate::CompositeType::Struct(st) =
+                    &declared_gc_type(module, type_idx)?.composite
+                else {
+                    return None;
+                };
+                flush_all(&mut vstack, &mut ops, &mut consts);
+                let desc_slot = vstack.pop()?;
+                if desc_slot.ty != FastType::Ref {
+                    return None;
+                }
+                let r_desc = desc_slot.slot_off;
+                let arg_start = vstack.len().checked_sub(st.fields.len())?;
+                let arg_base = slot_top(&vstack[..arg_start]);
+                let arg_ref_base = ref_top(&vstack[..arg_start]);
+                vstack.truncate(arg_start);
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: 0,
+                    a: arg_base,
+                    b: arg_ref_base,
+                    c: r_desc,
+                    d: 0,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 11,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb21 => {
+                // struct.new_default_desc type_idx
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let desc_v = vstack.pop()?;
+                let (VVal::Slot(r_desc) | VVal::Local(r_desc)) = desc_v.src else {
+                    return None;
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let arg_idx = u32::try_from(gc_alloc_args.len()).ok()?;
+                gc_alloc_args.push(GcAllocArg {
+                    type_idx,
+                    extra: 0,
+                    a: 0,
+                    b: 0,
+                    c: r_desc,
+                    d: 0,
+                    e: 0,
+                });
+                ops.push(RegOp::GcAlloc {
+                    kind: 12,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb22 => {
+                // ref.get_desc type_idx
+                let obj_v = vstack.pop()?;
+                let (VVal::Slot(r_src) | VVal::Local(r_src)) = obj_v.src else {
+                    return None;
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                ops.push(RegOp::RefGetDesc {
+                    dst,
+                    src: r_src,
+                    src_off,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb23 | 0xfb24 => {
+                // ref.cast_desc_eq / ref.cast_desc_eq null
+                let Immediate::Heap(heap) = insn.immediate else {
+                    return None;
+                };
+                let heap_idx = if let Some(pos) = ref_heaps.iter().position(|&h| h == heap) {
+                    u16::try_from(pos).ok()?
+                } else {
+                    let idx = u16::try_from(ref_heaps.len()).ok()?;
+                    ref_heaps.push(heap);
+                    idx
+                };
+                let desc_v = vstack.pop()?;
+                let val_v = vstack.pop()?;
+                let (VVal::Slot(r_desc) | VVal::Local(r_desc)) = desc_v.src else {
+                    return None;
+                };
+                let (VVal::Slot(r_src) | VVal::Local(r_src)) = val_v.src else {
+                    return None;
+                };
+                let nullable = insn.opcode == 0xfb24;
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                let kind = (2u8 << 1) | u8::from(nullable);
+                ops.push(RegOp::RefCastOp {
+                    kind,
+                    src_off,
+                    dst,
+                    src: r_src,
+                    desc: r_desc,
+                    heap_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
                     &mut vstack,
                     &mut max_slots,
                     &mut max_ref_slots,
@@ -4854,6 +5847,279 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     );
                 }
             },
+            0xfe03 => {
+                // atomic.fence
+                ops.push(RegOp::AtomicOp {
+                    op: 3,
+                    src_off,
+                    dst: 0,
+                    arg_idx: 0,
+                });
+            }
+            0xfe00 => {
+                // memory.atomic.notify
+                let Immediate::MemArg { memory, offset, .. } = insn.immediate else {
+                    return None;
+                };
+                let count_v = vstack.pop()?;
+                let addr_v = vstack.pop()?;
+                let base_tmp = slot_top(&vstack);
+                let r_addr = mat(addr_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_count = mat(
+                    count_v.src,
+                    base_tmp + 1,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::I32);
+                let arg_idx = u32::try_from(atomic_args.len()).ok()?;
+                atomic_args.push(AtomicArg {
+                    memory,
+                    offset,
+                    addr: r_addr,
+                    arg1: r_count,
+                    arg2: 0,
+                });
+                ops.push(RegOp::AtomicOp {
+                    op: 0,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::I32,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfe01 | 0xfe02 => {
+                // memory.atomic.wait32 / memory.atomic.wait64
+                let Immediate::MemArg { memory, offset, .. } = insn.immediate else {
+                    return None;
+                };
+                let timeout_v = vstack.pop()?;
+                let expected_v = vstack.pop()?;
+                let addr_v = vstack.pop()?;
+                let base_tmp = slot_top(&vstack);
+                let r_addr = mat(addr_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_expected = mat(
+                    expected_v.src,
+                    base_tmp + 1,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let r_timeout = mat(
+                    timeout_v.src,
+                    base_tmp + 2,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::I32);
+                let arg_idx = u32::try_from(atomic_args.len()).ok()?;
+                atomic_args.push(AtomicArg {
+                    memory,
+                    offset,
+                    addr: r_addr,
+                    arg1: r_expected,
+                    arg2: r_timeout,
+                });
+                ops.push(RegOp::AtomicOp {
+                    op: (insn.opcode & 0xff) as u8,
+                    src_off,
+                    dst,
+                    arg_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::I32,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfe10..=0xfe4e => {
+                // i32/i64 atomic load / store / rmw / cmpxchg
+                let Immediate::MemArg { memory, offset, .. } = insn.immediate else {
+                    return None;
+                };
+                let sub = (insn.opcode & 0xff) as u8;
+                let lane = (sub - 0x10) % 7;
+                let group = (sub - 0x10) / 7;
+                let out_ty = if matches!(lane, 1 | 4 | 5 | 6) {
+                    FastType::I64
+                } else {
+                    FastType::I32
+                };
+                match group {
+                    0 => {
+                        let addr_v = vstack.pop()?;
+                        let base_tmp = slot_top(&vstack);
+                        let r_addr =
+                            mat(addr_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                        let (dst, consumed, is_tee) =
+                            try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, out_ty);
+                        let arg_idx = u32::try_from(atomic_args.len()).ok()?;
+                        atomic_args.push(AtomicArg {
+                            memory,
+                            offset,
+                            addr: r_addr,
+                            arg1: 0,
+                            arg2: 0,
+                        });
+                        ops.push(RegOp::AtomicOp {
+                            op: sub,
+                            src_off,
+                            dst,
+                            arg_idx,
+                        });
+                        finish_dst(
+                            dst,
+                            consumed,
+                            is_tee,
+                            out_ty,
+                            &mut vstack,
+                            &mut max_slots,
+                            &mut max_ref_slots,
+                            &mut cur_block_ops,
+                            &mut pc,
+                        );
+                    }
+                    1 => {
+                        let val_v = vstack.pop()?;
+                        let addr_v = vstack.pop()?;
+                        let base_tmp = slot_top(&vstack);
+                        let r_addr =
+                            mat(addr_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                        let r_val = mat(
+                            val_v.src,
+                            base_tmp + 1,
+                            &mut max_slots,
+                            &mut ops,
+                            &mut consts,
+                        );
+                        let arg_idx = u32::try_from(atomic_args.len()).ok()?;
+                        atomic_args.push(AtomicArg {
+                            memory,
+                            offset,
+                            addr: r_addr,
+                            arg1: r_val,
+                            arg2: 0,
+                        });
+                        ops.push(RegOp::AtomicOp {
+                            op: sub,
+                            src_off,
+                            dst: 0,
+                            arg_idx,
+                        });
+                    }
+                    2..=7 => {
+                        let val_v = vstack.pop()?;
+                        let addr_v = vstack.pop()?;
+                        let base_tmp = slot_top(&vstack);
+                        let r_addr =
+                            mat(addr_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                        let r_val = mat(
+                            val_v.src,
+                            base_tmp + 1,
+                            &mut max_slots,
+                            &mut ops,
+                            &mut consts,
+                        );
+                        let (dst, consumed, is_tee) =
+                            try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, out_ty);
+                        let arg_idx = u32::try_from(atomic_args.len()).ok()?;
+                        atomic_args.push(AtomicArg {
+                            memory,
+                            offset,
+                            addr: r_addr,
+                            arg1: r_val,
+                            arg2: 0,
+                        });
+                        ops.push(RegOp::AtomicOp {
+                            op: sub,
+                            src_off,
+                            dst,
+                            arg_idx,
+                        });
+                        finish_dst(
+                            dst,
+                            consumed,
+                            is_tee,
+                            out_ty,
+                            &mut vstack,
+                            &mut max_slots,
+                            &mut max_ref_slots,
+                            &mut cur_block_ops,
+                            &mut pc,
+                        );
+                    }
+                    8 => {
+                        let repl_v = vstack.pop()?;
+                        let exp_v = vstack.pop()?;
+                        let addr_v = vstack.pop()?;
+                        let base_tmp = slot_top(&vstack);
+                        let r_addr =
+                            mat(addr_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                        let r_exp = mat(
+                            exp_v.src,
+                            base_tmp + 1,
+                            &mut max_slots,
+                            &mut ops,
+                            &mut consts,
+                        );
+                        let r_repl = mat(
+                            repl_v.src,
+                            base_tmp + 2,
+                            &mut max_slots,
+                            &mut ops,
+                            &mut consts,
+                        );
+                        let (dst, consumed, is_tee) =
+                            try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, out_ty);
+                        let arg_idx = u32::try_from(atomic_args.len()).ok()?;
+                        atomic_args.push(AtomicArg {
+                            memory,
+                            offset,
+                            addr: r_addr,
+                            arg1: r_exp,
+                            arg2: r_repl,
+                        });
+                        ops.push(RegOp::AtomicOp {
+                            op: sub,
+                            src_off,
+                            dst,
+                            arg_idx,
+                        });
+                        finish_dst(
+                            dst,
+                            consumed,
+                            is_tee,
+                            out_ty,
+                            &mut vstack,
+                            &mut max_slots,
+                            &mut max_ref_slots,
+                            &mut cur_block_ops,
+                            &mut pc,
+                        );
+                    }
+                    _ => return None,
+                }
+            }
             _ => return None,
         }
 
@@ -4869,7 +6135,12 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
         &mut blocks,
     );
 
-    if max_slots > MAX_FN_SLOTS || max_ref_slots > MAX_FN_SLOTS {
+    if max_slots > MAX_FN_SLOTS
+        || max_ref_slots > MAX_FN_SLOTS
+        || labels
+            .iter()
+            .any(|l| !l.parent_dead && l.try_table_pc.is_some())
+    {
         return None;
     }
 
@@ -4904,9 +6175,17 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
         }
         table_targets[ti] = target_ip;
     }
+    for (hi, target_pc) in try_handler_patches {
+        let target_ip = *pc_to_ip.get(target_pc)?;
+        if target_ip == u32::MAX {
+            return None;
+        }
+        try_handlers[hi].target_ip = target_ip;
+    }
 
     let pure_leaf = !fuel_blocks
         && !has_loops_or_calls
+        && try_handlers.is_empty()
         && max_slots <= 16
         && max_ref_slots == 0
         && !ops.is_empty()
@@ -4999,6 +6278,10 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
         mem_args: mem_args.into_boxed_slice(),
         simd_mem_args: simd_mem_args.into_boxed_slice(),
         bulk_args: bulk_args.into_boxed_slice(),
+        gc_alloc_args: gc_alloc_args.into_boxed_slice(),
+        throw_sites: throw_sites.into_boxed_slice(),
+        try_handlers: try_handlers.into_boxed_slice(),
+        atomic_args: atomic_args.into_boxed_slice(),
         call_sites: call_sites.into_boxed_slice(),
         call_indirect_sites: call_indirect_sites.into_boxed_slice(),
         call_ref_sites: call_ref_sites.into_boxed_slice(),

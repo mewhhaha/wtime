@@ -1,6 +1,6 @@
 use super::admission::mem_sig;
 use super::op::RegOp;
-use super::{FastFunction, InnerExit};
+use super::{AtomicArg, FastFunction, InnerExit};
 use crate::{ErrorKind, IndexType, Result, Store, allocation_failed, err, range, trap};
 
 #[inline(always)]
@@ -531,6 +531,7 @@ pub(super) fn mem_load_slow(
         .checked_add(offset)
         .ok_or_else(|| trap("address overflow"))?;
     let (_, width, _) = mem_sig(op).ok_or_else(|| trap("memory opcode"))?;
+    let _ = range(eff, width, mem.len()?)?;
     let mut buf = [0u8; 8];
     mem.read_into(eff, &mut buf[..width])?;
     let x = u64::from_le_bytes(buf);
@@ -922,4 +923,240 @@ pub(super) fn exec_cold_mem_bulk<const DENSE: bool>(
         RegOp::TableSize { dst, table } => Some(InnerExit::TableSize { dst, table }),
         _ => unreachable!(),
     }
+}
+
+#[inline(always)]
+fn exec_atomic_on_shared(
+    op: u8,
+    dst: u16,
+    arg: AtomicArg,
+    index_type: IndexType,
+    shared: &crate::shared_memory::SharedMemory,
+    cancellation: &crate::CancellationToken,
+    regs: &mut [u64],
+) -> Result<()> {
+    let raw_addr = regs[arg.addr as usize];
+    let base_addr = if index_type == IndexType::I64 {
+        raw_addr
+    } else {
+        raw_addr as u32 as u64
+    };
+    let eff = base_addr
+        .checked_add(arg.offset)
+        .ok_or_else(|| trap("address overflow"))?;
+    if op == 0 {
+        let count = regs[arg.arg1 as usize] as u32;
+        regs[dst as usize] = shared.notify(eff, count)? as u64;
+        return Ok(());
+    }
+    if op == 1 || op == 2 {
+        let expected = if op == 1 {
+            regs[arg.arg1 as usize] as u32 as u64
+        } else {
+            regs[arg.arg1 as usize]
+        };
+        let timeout = regs[arg.arg2 as usize] as i64;
+        regs[dst as usize] = shared.wait_with_cancel(
+            eff,
+            if op == 1 { 4 } else { 8 },
+            expected,
+            timeout,
+            Some(cancellation),
+        )? as u64;
+        return Ok(());
+    }
+    if op < 0x10 {
+        return Err(trap("unknown atomic instruction"));
+    }
+    let lane = (op - 0x10) % 7;
+    let (width, wide) = match lane {
+        0 => (4, false),
+        1 => (8, true),
+        2 => (1, false),
+        3 => (2, false),
+        4 => (1, true),
+        5 => (2, true),
+        _ => (4, true),
+    };
+    let group = (op - 0x10) / 7;
+    let v = match group {
+        0 => shared.load(eff, width)?,
+        1 => {
+            let val = if wide {
+                regs[arg.arg1 as usize]
+            } else {
+                regs[arg.arg1 as usize] as u32 as u64
+            };
+            shared.store(eff, width, val)?;
+            return Ok(());
+        }
+        2..=7 => {
+            let val = if wide {
+                regs[arg.arg1 as usize]
+            } else {
+                regs[arg.arg1 as usize] as u32 as u64
+            };
+            shared.rmw(
+                eff,
+                width,
+                val,
+                match group {
+                    2 => crate::shared_memory::Rmw::Add,
+                    3 => crate::shared_memory::Rmw::Sub,
+                    4 => crate::shared_memory::Rmw::And,
+                    5 => crate::shared_memory::Rmw::Or,
+                    6 => crate::shared_memory::Rmw::Xor,
+                    _ => crate::shared_memory::Rmw::Exchange,
+                },
+            )?
+        }
+        8 => {
+            let expected = if wide {
+                regs[arg.arg1 as usize]
+            } else {
+                regs[arg.arg1 as usize] as u32 as u64
+            };
+            let replacement = if wide {
+                regs[arg.arg2 as usize]
+            } else {
+                regs[arg.arg2 as usize] as u32 as u64
+            };
+            shared.compare_exchange(eff, width, expected, replacement)?
+        }
+        _ => return Err(trap("atomic opcode")),
+    };
+    regs[dst as usize] = if wide { v } else { v as u32 as u64 };
+    Ok(())
+}
+
+/// Inline fast path for `0xfe..` atomic ops inside `dispatch_inner`.
+/// Returns `Ok(true)` when executed inline, `Ok(false)` when an unshared memory needs
+/// slow-path handling or one-time lazy promotion in `exec_atomic_slow`, or `Err` on trap.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exec_atomic_inline(
+    op: u8,
+    dst: u16,
+    arg: AtomicArg,
+    regs: &mut [u64],
+    cur_mem0: Option<usize>,
+    mem0_split_idx: usize,
+    mems_before: &mut [crate::arena::Slot<crate::Mem>],
+    mems_after: &mut [crate::arena::Slot<crate::Mem>],
+    inst_mems: &[crate::Memory],
+    store_id: u64,
+    cancellation: &crate::CancellationToken,
+) -> Result<bool> {
+    if op == 3 {
+        crate::shared_memory::SharedMemory::fence()?;
+        return Ok(true);
+    }
+    let h = *inst_mems
+        .get(arg.memory as usize)
+        .ok_or_else(|| trap("memory index"))?;
+    if h.0.store != store_id {
+        return Ok(false);
+    }
+    let idx = h.0.index;
+    if cur_mem0 == Some(idx) {
+        return Ok(false);
+    }
+    let Some(m) = (if idx < mem0_split_idx {
+        mems_before
+            .get_mut(idx)
+            .and_then(|s| s.value_live_mut(h.0.generation))
+    } else {
+        mems_after
+            .get_mut(idx - mem0_split_idx - 1)
+            .and_then(|s| s.value_live_mut(h.0.generation))
+    }) else {
+        return Ok(false);
+    };
+    if (op == 1 || op == 2) && !m.ty.shared {
+        return Err(trap("atomic wait needs shared memory"));
+    }
+    if op == 0 && !m.ty.shared {
+        let raw_addr = regs[arg.addr as usize];
+        let base_addr = if m.ty.index_type == IndexType::I64 {
+            raw_addr
+        } else {
+            raw_addr as u32 as u64
+        };
+        let eff = base_addr
+            .checked_add(arg.offset)
+            .ok_or_else(|| trap("address overflow"))?;
+        if eff % 4 != 0 {
+            return Err(trap("unaligned atomic"));
+        }
+        range(eff, 4, m.len()?)?;
+        regs[dst as usize] = 0;
+        return Ok(true);
+    }
+    let Some(shared) = m.shared.as_ref() else {
+        return Ok(false);
+    };
+    exec_atomic_on_shared(op, dst, arg, m.ty.index_type, shared, cancellation, regs)?;
+    Ok(true)
+}
+
+#[inline(never)]
+pub(super) fn exec_atomic_slow(
+    store: &mut Store,
+    inst_id: usize,
+    op: u8,
+    dst: u16,
+    arg: AtomicArg,
+    regs: &mut [u64],
+) -> Result<()> {
+    if op == 3 {
+        return crate::shared_memory::SharedMemory::fence();
+    }
+    let h = *store.instances[inst_id]
+        .mems
+        .get(arg.memory as usize)
+        .ok_or_else(|| trap("memory index"))?;
+    let idx = store.check(h.0, &store.mems)?;
+    let max_memory_pages = store.engine.config.limits.max_memory_pages;
+    let max_memory_bytes = store.engine.config.limits.max_memory_bytes;
+    let mem = &mut store.mems[idx];
+    if (op == 1 || op == 2) && !mem.ty.shared {
+        return Err(trap("atomic wait needs shared memory"));
+    }
+    if op == 0 && !mem.ty.shared {
+        let raw_addr = regs[arg.addr as usize];
+        let base_addr = if mem.ty.index_type == IndexType::I64 {
+            raw_addr
+        } else {
+            raw_addr as u32 as u64
+        };
+        let eff = base_addr
+            .checked_add(arg.offset)
+            .ok_or_else(|| trap("address overflow"))?;
+        if eff % 4 != 0 {
+            return Err(trap("unaligned atomic"));
+        }
+        range(eff, 4, mem.len()?)?;
+        regs[dst as usize] = 0;
+        return Ok(());
+    }
+    if mem.shared.is_none() {
+        let max = mem
+            .ty
+            .limits
+            .max
+            .unwrap_or(max_memory_pages)
+            .checked_mul(1u64 << mem.ty.page_size_log2)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| err(ErrorKind::ResourceLimit, "memory maximum"))?;
+        let max = max.min(usize::try_from(max_memory_bytes).unwrap_or(usize::MAX));
+        let backing = crate::shared_memory::SharedMemory::new(mem.bytes.len(), max)?;
+        for (at, page) in mem.bytes.written_pages() {
+            backing.write(at as u64, page)?;
+        }
+        mem.bytes.clear();
+        mem.shared = Some(backing);
+    }
+    let index_type = mem.ty.index_type;
+    let shared = mem.shared.as_ref().unwrap();
+    exec_atomic_on_shared(op, dst, arg, index_type, shared, &store.cancellation, regs)
 }
