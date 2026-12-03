@@ -1,16 +1,16 @@
 {
   "passed": true,
   "source_stable": true,
-  "source_sha256": "e62ac009db721216a588239ad6e96861c124d6898d6dd3d1566767ad639bb82f",
+  "source_sha256": "0eb94d704186b730848baf36257074b29319d5a8631816901b7e8b0f97adf4b4",
   "architecture": "x86_64",
   "command": [
     "target/evidence/debug/wtime-allocation-check"
   ],
-  "worker_sha256": "af9858ad86bf1a13c97d5379ea196f1b599f10b2ff7ef1f4457bcf204d6ee849",
+  "worker_sha256": "612a973b2ec00f8bb1e56bb0d1be085f9a22275ca0cb8d55080871c353144d4b",
   "address_space_bytes": 134217728,
   "requested_allocation_bytes": 536870912,
   "executed": 1,
   "exit_code": 0,
-  "stdout": "{\"allocator_failed\":true,\"page_allocation_failed\":true,\"guest_table_allocation_failed\":true,\"element_allocation_failed\":true,\"frame_allocation_failed\":true,\"label_allocation_failed\":true,\"pages_written\":1928,\"recovery_passed\":true,\"executed\":1}\n",
+  "stdout": "{\"allocator_failed\":true,\"page_allocation_failed\":true,\"guest_table_allocation_failed\":true,\"element_allocation_failed\":true,\"frame_allocation_failed\":true,\"label_allocation_failed\":true,\"pages_written\":1943,\"recovery_passed\":true,\"executed\":1}\n",
   "stderr": ""
 }
