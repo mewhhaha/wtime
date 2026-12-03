@@ -4653,3 +4653,73 @@ fn serialized_module_compatibility_tracks_cross_module_inlines() {
     let run = inst.get_typed_func::<(), i32>(&mut store, "run").unwrap();
     assert_eq!(run.call(&mut store, ()).unwrap(), 1);
 }
+
+#[test]
+fn loop_list_scheduler_preserves_call_result_raw_dependencies() {
+    let wat = r#"
+        (module
+            (import "env" "base" (func $base (result i64)))
+            (import "env" "priv" (memory 1))
+            (import "env" "shared" (memory 1 16 shared))
+            (func (export "sum_shared") (param $off i64) (param $len i64) (result i32)
+                (local $i i64)
+                (local $acc i32)
+                (local $pos i64)
+                (block $done
+                    (loop $next
+                        (br_if $done (i64.ge_u (local.get $i) (local.get $len)))
+                        (local.set $pos (i64.add (local.get $off) (local.get $i)))
+                        (local.set $acc
+                            (i32.add
+                                (local.get $acc)
+                                (i32.load8_u 1
+                                    (i32.wrap_i64
+                                        (i64.add (call $base) (local.get $pos))))))
+                        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+                        (br $next)))
+                (local.get $acc)))
+    "#;
+    let wasm = wat::parse_str(wat).unwrap();
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let so = wtime_aot::x64::compile_wasm_to_x64_so(
+            &wasm,
+            &wtime_aot::x64::X64CompileOptions {
+                target: wtime_aot::x64::module::X64Target::StoreCdylib,
+                opt: true,
+                optimize_for_size: false,
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .expect("loop list scheduler must preserve Call rets RAW edges");
+        assert!(!so.is_empty());
+    }
+
+    let mut cfg = Config::new();
+    cfg.opt_level(wtime_aot_host::OptLevel::Speed)
+        .wasm_multi_memory(true)
+        .wasm_threads(true);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(&engine, &wasm).unwrap();
+    let mut store = Store::new(&engine, ());
+    let priv_mem = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    let shared_mem = SharedMemory::new(&engine, MemoryType::shared(1, 16)).unwrap();
+    for i in 0..8usize {
+        unsafe {
+            std::sync::atomic::AtomicU8::from_ptr(shared_mem.data_ptr().add(8 + i))
+                .store((i as u8) + 10, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let mut linker = Linker::new(&engine);
+    linker.func_wrap("env", "base", || 8i64).unwrap();
+    linker.define(&store, "env", "priv", priv_mem).unwrap();
+    linker.define(&store, "env", "shared", shared_mem).unwrap();
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let sum_shared = inst
+        .get_typed_func::<(i64, i64), i32>(&mut store, "sum_shared")
+        .unwrap();
+    // Bytes at [8+2 .. 8+8) are 12, 13, 14, 15, 16, 17 => sum = 87.
+    assert_eq!(sum_shared.call(&mut store, (2, 6)).unwrap(), 87);
+}

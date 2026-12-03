@@ -1912,7 +1912,8 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         let mut succs_mask = [0u128; 128];
         let mut raw_preds_mask = [0u128; 128];
         let mut in_deg = [0u8; 128];
-        let mut res_vals: [Option<Val>; 128] = [None; 128];
+        let mut def_in_block: HashMap<Val, usize> = fx_map_cap(n);
+        let mut has_def = [false; 128];
         let mut lat = [1u16; 128];
         let mut is_load = [false; 128];
 
@@ -1933,20 +1934,33 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         let mut pending_loads: Vec<usize> = Vec::with_capacity(n_loads);
 
         for (i, inst) in bb.insts.iter().enumerate() {
-            res_vals[i] = inst.res;
             lat[i] = op_latency(inst.op);
             let ld = is_sched_load(inst.op);
             is_load[i] = ld;
 
-            // 1. Exact RAW value dependencies.
+            // 1. Exact RAW value dependencies (including multi-result `Call`/`CallIndirect` `rets`).
             inst.op.for_each_use(pool, |u| {
-                for (j, rv) in res_vals.iter().enumerate().take(i) {
-                    if *rv == Some(u) {
-                        add_edge(j, i, true);
-                        break;
-                    }
+                if let Some(&j) = def_in_block.get(&u) {
+                    add_edge(j, i, true);
                 }
             });
+            if let Some(r) = inst.res {
+                def_in_block.insert(r, i);
+                has_def[i] = true;
+            }
+            match inst.op {
+                Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
+                    let s = rets.start as usize;
+                    let e = s + rets.len as usize;
+                    if s < e {
+                        has_def[i] = true;
+                        for &rv in &pool[s..e] {
+                            def_in_block.insert(rv, i);
+                        }
+                    }
+                }
+                _ => {}
+            }
 
             // 2. Memory, BoundsCheck, and Trap ordering edges (strictly zero trap reordering).
             if ld {
@@ -1996,11 +2010,8 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
         // intra-block peak live value pressure accurately).
         let mut term_uses_mask = 0u128;
         bb.term.for_each_use(pool, br_tables, |u| {
-            for (j, rv) in res_vals.iter().enumerate().take(n) {
-                if *rv == Some(u) {
-                    term_uses_mask |= 1u128 << j;
-                    break;
-                }
+            if let Some(&j) = def_in_block.get(&u) {
+                term_uses_mask |= 1u128 << j;
             }
         });
         let mut raw_use_count = [0u8; 128];
@@ -2044,7 +2055,7 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
                 finish_at[idx] = cur_cycle + u32::from(lat[idx]);
                 issued_in_cycle += 1;
 
-                if res_vals[idx].is_some() && rem_uses[idx] > 0 {
+                if has_def[idx] && rem_uses[idx] > 0 {
                     cur_live += 1;
                 }
                 peak_live = peak_live.max(cur_live);
@@ -2112,7 +2123,7 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
                             kills += 1;
                         }
                     }
-                    if res_vals[i].is_some() && rem_uses[i] > 0 {
+                    if has_def[i] && rem_uses[i] > 0 {
                         kills -= 1;
                     }
                 }
@@ -2140,7 +2151,7 @@ pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
             scheduled |= 1u128 << p;
             order.push(p);
 
-            if res_vals[p].is_some() && rem_uses[p] > 0 {
+            if has_def[p] && rem_uses[p] > 0 {
                 cur_live += 1;
             }
             let mut um = raw_preds_mask[p];
