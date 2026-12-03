@@ -338,11 +338,12 @@ impl Rooted<ArrayRef> {
 
 impl StructRefPre {
     pub fn new(_store: impl AsContext, ty: StructType) -> Self {
-        let (fields, total_bytes) = {
+        let (fields, total_bytes, descriptor_cid) = {
             let registry = ty.engine.types.read().unwrap_or_else(|e| e.into_inner());
             let CanonComposite::Struct {
                 fields,
                 total_bytes,
+                descriptor_cid,
                 ..
             } = &registry.infos[ty.canon_id as usize].composite
             else {
@@ -354,12 +355,14 @@ impl StructRefPre {
                     .map(|field| (field.offset, field.storage, field.wasm_storage))
                     .collect(),
                 *total_bytes,
+                *descriptor_cid,
             )
         };
         Self {
             ty,
             fields,
             total_bytes,
+            descriptor_cid,
         }
     }
 }
@@ -373,6 +376,11 @@ impl StructRef {
         let inner = store.as_store_inner_mut();
         if inner.engine.inner.id != pre.ty.engine.id {
             return Err(Error::msg("StructRefPre belongs to another Engine"));
+        }
+        if pre.descriptor_cid.is_some() {
+            return Err(Error::msg(
+                "StructRef::new cannot construct a described struct without a custom descriptor",
+            ));
         }
         if fields.len() != pre.fields.len() {
             return Err(Error::msg("StructRef::new field count mismatch"));

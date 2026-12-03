@@ -2504,7 +2504,7 @@ fn aarch64_store_cdylib_custom_descriptors_a64vm_oracle_and_inc_parity() {
         OFF_MEM_RESERVE_BYTES, OFF_STORE_CANON_MAP, OFF_STORE_INTERRUPT_WORD, OFF_STORE_PTR,
         STORE_OFF_TYPE_DESCS_PTR,
     };
-    use wtime_types::{CompositeType, HeapType, ValType};
+    use wtime_types::CompositeType;
 
     let wasm = crate::x64::tests_oracle::build_custom_descriptors_test_wasm();
     let val =
@@ -2536,23 +2536,25 @@ fn aarch64_store_cdylib_custom_descriptors_a64vm_oracle_and_inc_parity() {
         verify_store_elf_and_desc("a64_store_custom_descriptors", &cold_img);
     assert_ne!(flags & 1, 0, "uses_gc flag must be set");
     assert_ne!(sp_hdr, 0, "GC safepoint header must be emitted");
-    // Host-side StoreTypeDesc transformation: types 0 & 2 must have prepended traced descriptor
-    // field at index 0 and cleared `descriptor`/`describes` clauses so `wtime-aot-host` traces
-    // descriptors with zero host changes!
+    // First-class WTST0001 custom-descriptor metadata: `descriptor` / `describes` clauses are
+    // preserved intact alongside the true user fields so `wtime-aot-host` canonicalization never
+    // aliases described structs with plain structs and traces the implicit +8 descriptor slot.
     let rec0 = &meta.raw_type_groups[0].types;
     assert_eq!(rec0.len(), 4);
     for (ti, expected_user_fields, expected_desc_ty) in [(0usize, 1usize, 1u32), (2, 2, 3)] {
-        assert!(rec0[ti].descriptor.is_none());
+        assert_eq!(
+            rec0[ti].descriptor,
+            Some(wtime_types::TypeIdx(expected_desc_ty))
+        );
         assert!(rec0[ti].describes.is_none());
+        assert_eq!(
+            rec0[expected_desc_ty as usize].describes,
+            Some(wtime_types::TypeIdx(ti as u32))
+        );
         let CompositeType::Struct(st) = &rec0[ti].composite else {
             panic!("expected struct for type {ti}");
         };
-        assert_eq!(st.fields.len(), expected_user_fields + 1);
-        assert!(matches!(
-            st.fields[0].storage,
-            wtime_types::StorageType::Val(ValType::Ref(rt))
-                if !rt.nullable && rt.heap == HeapType::ExactDefined(wtime_types::TypeIdx(expected_desc_ty))
-        ));
+        assert_eq!(st.fields.len(), expected_user_fields);
     }
 
     // Build reference `wtime-runtime` oracle instance.

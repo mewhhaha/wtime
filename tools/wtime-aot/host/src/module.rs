@@ -1477,6 +1477,8 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
         cache_key_salt,
         gc_initial_heap_bytes: cfg.gc_heap_initial_size,
         gc_max_heap_bytes: max_gc_bytes,
+        pgo_profile: cfg.pgo_profile.clone(),
+        cross_module_inlines: cfg.cross_module_inlines.clone(),
         ..X64CompileOptions::default()
     }
 }
@@ -1510,6 +1512,7 @@ fn aarch64_store_options(engine: &Engine, policy: crate::StoreContextRestore) ->
         gen_fingerprint,
         gc_initial_heap_bytes: cfg.gc_heap_initial_size,
         gc_max_heap_bytes: max_gc_bytes,
+        pgo_profile: cfg.pgo_profile.clone(),
         ..A64CompileOptions::default()
     }
 }

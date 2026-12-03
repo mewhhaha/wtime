@@ -73,6 +73,14 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps --manifest-path tools/wtime-wasi-host/Cargo.toml
       - run: cargo test --locked --manifest-path tools/wtime-wasi-host/Cargo.toml
+      - run: cargo fmt --manifest-path tools/wtime-component-host/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-component-host/Cargo.toml -- -D warnings
+      - name: Check wtime-component-host rustdoc builds cleanly with -D warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --manifest-path tools/wtime-component-host/Cargo.toml
+      - run: cargo test --locked --manifest-path tools/wtime-component-host/Cargo.toml
+      - run: cargo test --locked --doc --manifest-path tools/wtime-component-host/Cargo.toml
   wtime-aot-host-macos:
     runs-on: macos-15
     steps:
@@ -127,6 +135,16 @@ jobs:
           cargo clippy --locked --all-targets --manifest-path tools/wtime-wasi-host/Cargo.toml -- -D warnings
           cargo doc --locked --no-deps --manifest-path tools/wtime-wasi-host/Cargo.toml
           cargo test --locked --manifest-path tools/wtime-wasi-host/Cargo.toml
+      - name: Check and test wtime-component-host on macOS ARM64
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path tools/wtime-component-host/Cargo.toml -- --check
+          cargo clippy --locked --all-targets --manifest-path tools/wtime-component-host/Cargo.toml -- -D warnings
+          cargo doc --locked --no-deps --manifest-path tools/wtime-component-host/Cargo.toml
+          cargo test --locked --manifest-path tools/wtime-component-host/Cargo.toml
+          cargo test --locked --doc --manifest-path tools/wtime-component-host/Cargo.toml
   wtime-aot-windows:
     runs-on: windows-latest
     steps:

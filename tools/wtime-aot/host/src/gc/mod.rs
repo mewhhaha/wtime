@@ -515,6 +515,7 @@ pub struct StructRefPre {
     pub(crate) ty: StructType,
     fields: Arc<[(u32, GcStorageKind, wtime_types::StorageType)]>,
     total_bytes: u32,
+    descriptor_cid: Option<u32>,
 }
 
 /// Pre-validated array allocator (`ArrayRefPre`).

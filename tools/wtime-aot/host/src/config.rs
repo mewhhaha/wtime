@@ -435,6 +435,7 @@ pub struct WasmFeatures {
     pub relaxed_simd: bool,
     pub memory64: bool,
     pub custom_page_sizes: bool,
+    pub custom_descriptors: bool,
 }
 
 impl WasmFeatures {
@@ -471,6 +472,9 @@ impl WasmFeatures {
     pub fn custom_page_sizes(&self) -> bool {
         self.custom_page_sizes
     }
+    pub fn custom_descriptors(&self) -> bool {
+        self.custom_descriptors
+    }
 }
 
 /// Configuration builder for `Engine`.
@@ -496,6 +500,9 @@ pub struct Config {
     pub(crate) wasm_relaxed_simd: bool,
     pub(crate) wasm_memory64: bool,
     pub(crate) wasm_custom_page_sizes: bool,
+    pub(crate) wasm_custom_descriptors: bool,
+    pub(crate) pgo_profile: Option<Arc<wtime_aot::pgo::PgoProfile>>,
+    pub(crate) cross_module_inlines: Vec<wtime_aot::x64::CrossModuleInline>,
     pub(crate) gc_heap_initial_size: u64,
     pub(crate) gc_heap_reservation: u64,
     pub(crate) gc_heap_guard_size: u64,
@@ -547,6 +554,9 @@ impl Config {
             wasm_relaxed_simd: true,
             wasm_memory64: true,
             wasm_custom_page_sizes: true,
+            wasm_custom_descriptors: true,
+            pgo_profile: None,
+            cross_module_inlines: Vec::new(),
             gc_heap_initial_size: 4 << 20,
             gc_heap_reservation: crate::gc::SEMI_SPACE_RESERVE_BYTES as u64,
             gc_heap_guard_size: 32 << 20,
@@ -703,6 +713,34 @@ impl Config {
     /// Enables or disables the WebAssembly `custom-page-sizes` proposal (`pagesize 1` / `65536`).
     pub fn wasm_custom_page_sizes(&mut self, enable: bool) -> &mut Self {
         self.wasm_custom_page_sizes = enable;
+        self
+    }
+
+    /// Enables or disables the WebAssembly `custom-descriptors` proposal (`struct.new_desc`,
+    /// `ref.get_desc`, `ref.cast_desc_eq`, `br_on_cast_desc_eq`, exact heap types).
+    pub fn wasm_custom_descriptors(&mut self, enable: bool) -> &mut Self {
+        self.wasm_custom_descriptors = enable;
+        self
+    }
+
+    /// Attaches an optional `WTPGO1`/`WTPGO2` profile (`PgoProfile`) used by x86-64 and AArch64
+    /// `StoreCdylib` compilation for polymorphic 2–3 target indirect-call inline caches, hot/cold
+    /// inlining budgets, cold-loop unroll suppression, and branch block ordering.
+    pub fn pgo_profile(&mut self, profile: Option<Arc<wtime_aot::pgo::PgoProfile>>) -> &mut Self {
+        self.pgo_profile = profile;
+        self
+    }
+
+    /// Configures opt-in cross-module pure leaf inlining specs for x86-64 `StoreCdylib` builds.
+    ///
+    /// Every callee is strictly validated against the imported function signature and a pure
+    /// scalar/SIMD/control IR allowlist (`<= 48` ops; no memory, table, global, GC, call, EH, or
+    /// atomic ops). Callers remain responsible for linking the matching module at instantiation.
+    pub fn cross_module_inlines(
+        &mut self,
+        inlines: Vec<wtime_aot::x64::CrossModuleInline>,
+    ) -> &mut Self {
+        self.cross_module_inlines = inlines;
         self
     }
 
@@ -1061,6 +1099,7 @@ impl Engine {
         let mut config = config.clone();
         config.wasm_function_references &= config.wasm_reference_types;
         config.wasm_gc &= config.gc_support && config.wasm_function_references;
+        config.wasm_custom_descriptors &= config.wasm_gc;
         config.wasm_relaxed_simd &= config.wasm_simd;
         config.shared_memory &= config.wasm_threads;
         let (pool, mpk_mode, max_mpk_keys) = match &config.allocation_strategy {
@@ -1311,6 +1350,7 @@ impl Engine {
             relaxed_simd: c.wasm_relaxed_simd,
             memory64: c.wasm_memory64,
             custom_page_sizes: c.wasm_custom_page_sizes,
+            custom_descriptors: c.wasm_custom_descriptors,
             ..wtime_aot::x64::module::x64_validate_features()
         }
     }
@@ -1332,6 +1372,7 @@ impl Engine {
             relaxed_simd: c.wasm_relaxed_simd,
             memory64: c.wasm_memory64,
             custom_page_sizes: c.wasm_custom_page_sizes,
+            custom_descriptors: c.wasm_custom_descriptors,
         }
     }
 
@@ -1394,6 +1435,9 @@ impl Engine {
         }
         if !c.wasm_custom_page_sizes {
             b"no-custom-page-sizes-v1".hash(&mut h);
+        }
+        if !c.wasm_custom_descriptors {
+            b"no-custom-descriptors-v1".hash(&mut h);
         }
         if c.spectre_mitigations {
             b"spectre-mitigations-v1".hash(&mut h);

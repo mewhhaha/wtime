@@ -321,7 +321,16 @@ impl Enc {
         self.bool(tg.explicit);
         self.u32(tg.types.len() as u32);
         for st in &tg.types {
-            self.bool(st.final_);
+            let flags = u8::from(st.final_)
+                | if st.descriptor.is_some() { 2 } else { 0 }
+                | if st.describes.is_some() { 4 } else { 0 };
+            self.u8(flags);
+            if let Some(d) = st.descriptor {
+                self.u32(d.0);
+            }
+            if let Some(d) = st.describes {
+                self.u32(d.0);
+            }
             match st.supertype {
                 Some(sup) => {
                     self.u8(1);
@@ -483,7 +492,21 @@ impl<'a> Dec<'a> {
         let n = self.u32()? as usize;
         let mut types = Vec::with_capacity(n);
         for _ in 0..n {
-            let final_ = self.bool()?;
+            let flags = self.u8()?;
+            if (flags & !7) != 0 {
+                return Err(format!("store_meta: unknown SubType flags {flags:#x}"));
+            }
+            let final_ = (flags & 1) != 0;
+            let descriptor = if (flags & 2) != 0 {
+                Some(TypeIdx(self.u32()?))
+            } else {
+                None
+            };
+            let describes = if (flags & 4) != 0 {
+                Some(TypeIdx(self.u32()?))
+            } else {
+                None
+            };
             let supertype = if self.bool()? {
                 Some(TypeIdx(self.u32()?))
             } else {
@@ -523,8 +546,8 @@ impl<'a> Dec<'a> {
                 final_,
                 supertype,
                 composite,
-                descriptor: None,
-                describes: None,
+                descriptor,
+                describes,
             });
         }
         Ok(TypeGroup { explicit, types })
@@ -1183,42 +1206,6 @@ pub fn build_store_rodata(
         0
     };
 
-    // Transform `raw_type_groups` for `wtime-aot-host`: materialize every Wasm `(descriptor $d)`
-    // clause as an implicit immutable non-null `(ref (exact $d))` field at index 0 (byte offset `+8`)
-    // so `wtime-aot-host`'s existing Mark-Sweep/Cheney GC, write barriers, `StoreTypeDesc`, and
-    // `StoreSnapshot` automatically trace and relocate descriptor objects with zero host edits.
-    let store_type_groups: Vec<TypeGroup> = module
-        .raw_type_groups
-        .iter()
-        .map(|tg| TypeGroup {
-            explicit: tg.explicit,
-            types: tg
-                .types
-                .iter()
-                .map(|st| {
-                    let mut st_out = st.clone();
-                    if let Some(desc_ti) = st_out.descriptor
-                        && let CompositeType::Struct(ref mut s) = st_out.composite
-                    {
-                        s.fields.insert(
-                            0,
-                            FieldType {
-                                storage: StorageType::Val(ValType::Ref(RefType::new(
-                                    false,
-                                    HeapType::ExactDefined(desc_ti),
-                                ))),
-                                mutable: false,
-                            },
-                        );
-                    }
-                    st_out.descriptor = None;
-                    st_out.describes = None;
-                    st_out
-                })
-                .collect(),
-        })
-        .collect();
-
     let mut meta = StoreModuleMeta {
         abi_version: STORE_ABI_VERSION,
         uses_gc: module.uses_gc,
@@ -1230,7 +1217,7 @@ pub fn build_store_rodata(
         n_defs: n_defs as u32,
         n_local_canon: module.gc_canon_types.len() as u32,
         start_func: module.start,
-        raw_type_groups: store_type_groups,
+        raw_type_groups: module.raw_type_groups.clone(),
         type_canon: module.type_canon.clone(),
         func_type_idx: module.func_type_idx.clone(),
         import_order: module.import_order.clone(),

@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use wtime_aot_host::{
-    AnyRef, ArrayRef, ArrayRefPre, ArrayType, Caller, Collector, Config, Engine, EqRef, ExnRef,
-    ExnRefPre, ExnType, Extern, ExternRef, FieldType, GcEphemeron, GcEphemeronUpdate,
-    GcHeapOutOfMemory, I31, Instance, Linker, Memory, MemoryType, Module, Mutability, RootScope,
-    Rooted, SharedMemory, StorageType, Store, StoreContextRestore, StoreLimits, StoreLimitsBuilder,
-    StructRef, StructRefPre, StructType, Tag, Trap, Val, ValType, WeakAnyRef,
+    AnyRef, ArrayRef, ArrayRefPre, ArrayType, Caller, CiSiteProfile, Collector, Config,
+    CrossModuleInline, Engine, EqRef, ExnRef, ExnRefPre, ExnType, Extern, ExternRef, FieldType,
+    GcEphemeron, GcEphemeronUpdate, GcHeapOutOfMemory, I31, Instance, Linker, Memory, MemoryType,
+    Module, Mutability, PgoProfile, RootScope, Rooted, SharedMemory, StorageType, Store,
+    StoreContextRestore, StoreLimits, StoreLimitsBuilder, StructRef, StructRefPre, StructType, Tag,
+    Trap, Val, ValType, WeakAnyRef, pgo_module_hash_lo,
 };
 #[cfg(target_arch = "x86_64")]
 use wtime_aot_host::{Cache, CacheConfig};
@@ -4062,4 +4063,287 @@ fn outlined_constant_arrays_collect_at_non_loop_sites() {
         Some(&Trap::AllocationTooLarge)
     );
     assert_eq!(fill.call(&mut store, 0x83).unwrap(), 262);
+}
+
+#[test]
+fn custom_descriptors_gc_relocation_snapshot_and_feature_gate() {
+    fn sec(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        let mut n = payload.len() as u32;
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // Rec group:
+    //   type 0 = (sub (descriptor 1) (struct (field (mut i32))))
+    //   type 1 = (sub (describes 0) (struct (field i64)))
+    // Standalone func types:
+    //   type 2 = (func (param i32 i64) (result i64))
+    //   type 3 = (func (param i64) (result i64))
+    //   type 4 = (func (result (ref null 0)))
+    let mut type_sec_body = vec![4];
+    type_sec_body.extend_from_slice(&[
+        0x4e, 2, // rec group of 2 types
+        0x50, 0, 0x4d, 1, 0x5f, 1, 0x7f, 1, // type 0: described struct (mut i32)
+        0x50, 0, 0x4c, 0, 0x5f, 1, 0x7e, 0, // type 1: descriptor struct (i64)
+        0x60, 2, 0x7f, 0x7e, 1, 0x7e, // type 2: (i32, i64) -> i64
+        0x60, 1, 0x7e, 1, 0x7e, // type 3: (i64) -> i64
+        0x60, 0, 1, 0x63, 0, // type 4: () -> (ref null 0)
+    ]);
+
+    let func_sec_body = vec![3, 2, 3, 4];
+
+    // Global 0: (mut (ref null 0)) = ref.null 0
+    // Global 1: (mut (ref null (exact 1))) = ref.null (exact 1)
+    let global_sec_body = vec![
+        2, // count
+        0x63, 0, 1, 0xd0, 0, 0x0b, // global 0: (mut (ref null 0))
+        0x63, 0x62, 1, 1, 0xd0, 0x62, 1, 0x0b, // global 1: (mut (ref null (exact 1)))
+    ];
+
+    let mut export_sec_body = vec![3];
+    for (name, idx) in [("make", 0u8), ("check_cast", 1), ("get_obj", 2)] {
+        export_sec_body.push(name.len() as u8);
+        export_sec_body.extend_from_slice(name.as_bytes());
+        export_sec_body.push(0x00);
+        export_sec_body.push(idx);
+    }
+
+    // func 0 ("make"): allocate descriptor + described struct, save both in globals, return f0 + desc.f0
+    let body0: Vec<u8> = vec![
+        0, // 0 local groups
+        // global.set 1 (struct.new 1 (local.get 1))
+        0x20, 1, 0xfb, 0x00, 1, 0x24, 1,
+        // global.set 0 (struct.new_desc 0 (local.get 0) (ref.as_non_null (global.get 1)))
+        0x20, 0, 0x23, 1, 0xd4, 0xfb, 0x20, 0, 0x24, 0,
+        // i64.add (i64.extend_i32_s (struct.get 0 0 (global.get 0)))
+        //         (struct.get 1 0 (ref.get_desc 0 (global.get 0)))
+        0x23, 0, 0xfb, 0x02, 0, 0, 0xac, 0x23, 0, 0xfb, 0x22, 0, 0xfb, 0x02, 1, 0, 0x7c, 0x0b,
+    ];
+    // func 1 ("check_cast"): if param == 0 cast global0 against global1 (succeeds), else against a
+    // fresh descriptor (must trap with CastFailure!).
+    let body1: Vec<u8> = vec![
+        0, // 0 local groups
+        0x20, 0, 0x50, // i64.eqz (param 0)
+        0x04, 0x7e, // if (result i64)
+        0x23, 0, 0x23, 1, 0xd4, 0xfb, 0x23, 0, // ref.cast_desc_eq 0
+        0xfb, 0x22, 0, // ref.get_desc 0
+        0xfb, 0x02, 1, 0,    // struct.get 1 0
+        0x05, // else
+        0x23, 0, 0x20, 0, 0xfb, 0x00, 1, 0xfb, 0x23, 0, // ref.cast_desc_eq against fresh desc
+        0xfb, 0x22, 0, 0xfb, 0x02, 1, 0, 0x0b, 0x0b,
+    ];
+    // func 2 ("get_obj"): return global.get 0
+    let body2: Vec<u8> = vec![0, 0x23, 0, 0x0b];
+
+    let mut code_sec_body = vec![3];
+    for b in [&body0, &body1, &body2] {
+        code_sec_body.push(b.len() as u8);
+        code_sec_body.extend_from_slice(b);
+    }
+
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    wasm.extend_from_slice(&sec(1, &type_sec_body));
+    wasm.extend_from_slice(&sec(3, &func_sec_body));
+    wasm.extend_from_slice(&sec(6, &global_sec_body));
+    wasm.extend_from_slice(&sec(7, &export_sec_body));
+    wasm.extend_from_slice(&sec(10, &code_sec_body));
+
+    // 1. Feature gate: `wasm_custom_descriptors(false)` must reject validation and change compat hash.
+    let mut cfg_off = Config::new();
+    cfg_off.wasm_custom_descriptors(false);
+    let engine_off = Engine::new(&cfg_off).unwrap();
+    assert!(!engine_off.get_wasm_features().custom_descriptors());
+    assert!(Module::validate(&engine_off, &wasm).is_err());
+
+    let mut cfg_on = Config::new();
+    cfg_on
+        .collector(Collector::Copying)
+        .wasm_gc(true)
+        .wasm_custom_descriptors(true)
+        .gc_heap_initial_size(64 * 1024);
+    let engine = Engine::new(&cfg_on).unwrap();
+    assert!(engine.get_wasm_features().custom_descriptors());
+    assert_ne!(
+        engine.precompile_compatibility_hash(),
+        engine_off.precompile_compatibility_hash()
+    );
+
+    // 2. Compile, instantiate, exercise GC relocation (minor + major), ref.get_desc, ref.cast_desc_eq.
+    let module = Module::new(&engine, &wasm).expect("compile custom_descriptors");
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).expect("instantiate");
+    let make = inst
+        .get_typed_func::<(i32, i64), i64>(&mut store, "make")
+        .unwrap();
+    let check_cast = inst
+        .get_typed_func::<i64, i64>(&mut store, "check_cast")
+        .unwrap();
+    let get_obj = inst.get_func(&mut store, "get_obj").unwrap();
+
+    assert_eq!(make.call(&mut store, (42, 1_000_000)).unwrap(), 1_000_042);
+
+    // Force multiple Major GCs so both the described struct and its descriptor relocate across spaces!
+    store.gc(None).unwrap();
+    store.gc(None).unwrap();
+    assert_eq!(check_cast.call(&mut store, 0).unwrap(), 1_000_000);
+    // Casting against a distinct descriptor instance traps (ABI 8 maps cast traps to TRAP_INDIRECT_CALL -> BadSignature).
+    let err = check_cast.call(&mut store, 999).unwrap_err();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::BadSignature));
+
+    // 3. Host StructRef inspection must expose true user field 0 (42), NOT the hidden +8 descriptor,
+    //    and StructRef::new must fail closed on a described struct type.
+    let mut results = [Val::I32(0)];
+    get_obj.call(&mut store, &[], &mut results).unwrap();
+    let Val::AnyRef(Some(any)) = results[0] else {
+        panic!("expected non-null AnyRef from get_obj");
+    };
+    let sref = any.as_struct(&store).unwrap().expect("StructRef");
+    assert_eq!(sref.field(&mut store, 0).unwrap().unwrap_i32(), 42);
+    assert!(sref.field(&mut store, 1).is_err());
+    let sty = sref.ty(&store).unwrap();
+    assert_eq!(sty.fields().len(), 1);
+    let pre = StructRefPre::new(&store, sty);
+    assert!(StructRef::new(&mut store, &pre, &[Val::I32(7)]).is_err());
+
+    // 4. StoreSnapshot capture + verification + warm restore must preserve + relocate the descriptor!
+    let snap = store
+        .capture_snapshot::<wtime_aot_host::OwnedRooted<EqRef>>(&[])
+        .expect("capture snapshot with described struct");
+    let mut dst = Store::new(&engine, ());
+    let dst_inst = Instance::new(&mut dst, &module, &[]).unwrap();
+    let dst_check = dst_inst
+        .get_typed_func::<i64, i64>(&mut dst, "check_cast")
+        .unwrap();
+    dst.restore_snapshot(&snap)
+        .expect("restore snapshot with described struct");
+    dst.gc(None).unwrap();
+    assert_eq!(dst_check.call(&mut dst, 0).unwrap(), 1_000_000);
+    assert_eq!(
+        dst_check
+            .call(&mut dst, 1234)
+            .unwrap_err()
+            .downcast_ref::<Trap>(),
+        Some(&Trap::BadSignature)
+    );
+
+    // 5. Cross-module type canonicalization: an undescribed struct whose explicit field 0 is
+    //    `(ref (exact $d2))` MUST NOT alias a described struct with `(descriptor $d)`!
+    let mut plain_type_sec = vec![2];
+    plain_type_sec.extend_from_slice(&[
+        0x4e, 2, // rec group of 2 types
+        0x50, 0, 0x5f, 2, 0x64, 0x62, 1, 0, 0x7f,
+        1, // type 0: plain struct ((ref (exact 1)), (mut i32))
+        0x50, 0, 0x5f, 1, 0x7e, 0, // type 1: plain struct (i64)
+        0x60, 0, 1, 0x63, 0, // type 2: () -> (ref null 0)
+    ]);
+    let plain_func_sec = vec![1, 2];
+    let mut plain_export_sec = vec![1];
+    plain_export_sec.push(5);
+    plain_export_sec.extend_from_slice(b"plain");
+    plain_export_sec.extend_from_slice(&[0x00, 0]);
+    let plain_body = vec![0, 0xd0, 0, 0x0b];
+    let mut plain_code_sec = vec![1, plain_body.len() as u8];
+    plain_code_sec.extend_from_slice(&plain_body);
+    let mut plain_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    plain_wasm.extend_from_slice(&sec(1, &plain_type_sec));
+    plain_wasm.extend_from_slice(&sec(3, &plain_func_sec));
+    plain_wasm.extend_from_slice(&sec(7, &plain_export_sec));
+    plain_wasm.extend_from_slice(&sec(10, &plain_code_sec));
+    let plain_mod = Module::new(&engine, &plain_wasm).expect("compile plain struct module");
+    let described_export_ty = module.get_export("get_obj").unwrap();
+    let plain_export_ty = plain_mod.get_export("plain").unwrap();
+    assert_ne!(
+        format!("{described_export_ty:?}"),
+        format!("{plain_export_ty:?}"),
+        "described struct must not canonically alias an undescribed struct with matching field 0"
+    );
+}
+
+#[test]
+fn config_pgo_profile_and_cross_module_inlines_native() {
+    use std::collections::BTreeMap;
+
+    // 1. WTPGO2 polymorphic 2-target IC + edge weights passed through `Config::pgo_profile`.
+    let pgo_wasm = parse_wat(
+        r#"(module
+            (type $bin (func (param i32) (result i32)))
+            (table 4 funcref)
+            (elem (i32.const 0) $add1 $mul3 $sub7 $xor5)
+            (func $add1 (type $bin) (i32.add (local.get 0) (i32.const 1)))
+            (func $mul3 (type $bin) (i32.mul (local.get 0) (i32.const 3)))
+            (func $sub7 (type $bin) (i32.sub (local.get 0) (i32.const 7)))
+            (func $xor5 (type $bin) (i32.xor (local.get 0) (i32.const 5)))
+            (func (export "dispatch") (param $idx i32) (param $x i32) (result i32)
+                (call_indirect (type $bin) (local.get 1) (local.get 0)))
+        )"#,
+    );
+    let ci_sites = vec![CiSiteProfile::polymorphic(1000, &[(0, 600), (1, 400)])];
+    let mut edges = BTreeMap::new();
+    edges.insert((4u32, 0u32, 1u32), 1000u64);
+    let profile = Arc::new(
+        PgoProfile::from_v2(
+            pgo_module_hash_lo(&pgo_wasm),
+            vec![600, 400, 1, 1, 1000],
+            ci_sites,
+            edges,
+        )
+        .expect("valid WTPGO2 profile"),
+    );
+    let mut pgo_cfg = Config::new();
+    pgo_cfg.pgo_profile(Some(profile));
+    let pgo_engine = Engine::new(&pgo_cfg).unwrap();
+    let pgo_mod = Module::new(&pgo_engine, &pgo_wasm).expect("compile with WTPGO2 profile");
+    let mut pgo_store = Store::new(&pgo_engine, ());
+    let pgo_inst = Instance::new(&mut pgo_store, &pgo_mod, &[]).unwrap();
+    let dispatch = pgo_inst
+        .get_typed_func::<(i32, i32), i32>(&mut pgo_store, "dispatch")
+        .unwrap();
+    assert_eq!(dispatch.call(&mut pgo_store, (0, 10)).unwrap(), 11);
+    assert_eq!(dispatch.call(&mut pgo_store, (1, 10)).unwrap(), 30);
+    assert_eq!(dispatch.call(&mut pgo_store, (2, 10)).unwrap(), 3);
+    assert_eq!(dispatch.call(&mut pgo_store, (3, 10)).unwrap(), 15);
+
+    // 2. Opt-in cross-module pure leaf inlining via `Config::cross_module_inlines`.
+    let callee_wasm = parse_wat(
+        r#"(module
+            (func (export "mix") (param i32 i32) (result i32)
+                (i32.xor (i32.mul (local.get 0) (i32.const 31)) (local.get 1)))
+        )"#,
+    );
+    let caller_wasm = parse_wat(
+        r#"(module
+            (import "math" "mix" (func $mix (param i32 i32) (result i32)))
+            (func (export "eval") (param i32 i32) (result i32)
+                (i32.add (call $mix (local.get 0) (local.get 1)) (i32.const 9)))
+        )"#,
+    );
+    let mut cm_cfg = Config::new();
+    cm_cfg.cross_module_inlines(vec![CrossModuleInline::new(0, callee_wasm, 0)]);
+    let cm_engine = Engine::new(&cm_cfg).unwrap();
+    let cm_mod = Module::new(&cm_engine, &caller_wasm).expect("compile with cross_module_inlines");
+    let mut cm_store = Store::new(&cm_engine, ());
+    let mut linker = Linker::new(&cm_engine);
+    linker
+        .func_wrap("math", "mix", |a: i32, b: i32| a.wrapping_mul(31) ^ b)
+        .unwrap();
+    let cm_inst = linker.instantiate(&mut cm_store, &cm_mod).unwrap();
+    let eval = cm_inst
+        .get_typed_func::<(i32, i32), i32>(&mut cm_store, "eval")
+        .unwrap();
+    assert_eq!(
+        eval.call(&mut cm_store, (7, 13)).unwrap(),
+        ((7 * 31) ^ 13) + 9
+    );
 }

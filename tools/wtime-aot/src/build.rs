@@ -37,7 +37,9 @@
 
 use std::fs;
 use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
+#[cfg(any(unix, test))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -544,6 +546,7 @@ pub(crate) fn read_bounded_wasm_for_x64(
 /// When an outer orchestrator (such as Pen) runs `wtime-aot build` inside a dedicated process
 /// group and sets `WTIME_AOT_INHERIT_PGID=1`, keep compiler/linker children in that same process
 /// group so a single outer process-group kill terminates the entire build tree atomically.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn inherit_pgid() -> bool {
     std::env::var_os("WTIME_AOT_INHERIT_PGID").is_some_and(|v| v == "1")
 }
@@ -2841,6 +2844,7 @@ pub(crate) fn create_fresh_test_root(prefix: &str) -> TestTempRoot {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         let candidate = base.join(format!("{prefix}-{}-{seq}-{nanos}", std::process::id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {

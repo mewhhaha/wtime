@@ -43,6 +43,9 @@ pub enum CanonComposite {
         /// True iff every `GcRef` and `ExternRef` field lies within the first 64 8-byte slots
         /// (so `gc_ref_mask | ext_ref_mask` is complete with zero heap slice indirection).
         refs_inline: bool,
+        /// Global canonical type ID of the custom descriptor stored in the implicit traced slot
+        /// at byte offset `+8` (`None` for ordinary structs without `(descriptor $d)`).
+        descriptor_cid: Option<u32>,
         gc_ref_offs: Vec<u32>,
         ext_ref_offs: Vec<u32>,
     },
@@ -267,8 +270,11 @@ impl CanonicalTypeRegistry {
                     WValType::Ref(rt) => WValType::Ref(WRefType {
                         nullable: rt.nullable,
                         heap: match rt.heap {
-                            WHeapType::Defined(idx) | WHeapType::ExactDefined(idx) => {
+                            WHeapType::Defined(idx) => {
                                 WHeapType::Defined(TypeIdx(resolve_norm(idx)))
+                            }
+                            WHeapType::ExactDefined(idx) => {
+                                WHeapType::ExactDefined(TypeIdx(resolve_norm(idx)))
                             }
                             other => other,
                         },
@@ -329,13 +335,18 @@ impl CanonicalTypeRegistry {
                         results: ft.results.iter().copied().map(resolve_vt).collect(),
                     },
                     CompositeType::Struct(s) => {
-                        let mut off: u32 = 8;
+                        let descriptor_cid = norm_st.descriptor.map(resolve_norm);
+                        let mut off: u32 = if descriptor_cid.is_some() { 16 } else { 8 };
                         let mut fields = Vec::with_capacity(s.fields.len());
                         let mut gc_ref_offs = Vec::new();
                         let mut ext_ref_offs = Vec::new();
                         let mut gc_ref_mask = 0u64;
                         let mut ext_ref_mask = 0u64;
                         let mut refs_inline = true;
+                        if descriptor_cid.is_some() {
+                            gc_ref_offs.push(8);
+                            gc_ref_mask |= 1u64 << 0;
+                        }
                         for f in &s.fields {
                             let wst = resolve_storage(f.storage);
                             let sk = storage_gc_kind(wst, &self.infos);
@@ -381,6 +392,7 @@ impl CanonicalTypeRegistry {
                             gc_ref_mask,
                             ext_ref_mask,
                             refs_inline,
+                            descriptor_cid,
                             gc_ref_offs,
                             ext_ref_offs,
                         }
@@ -599,6 +611,7 @@ impl CanonicalTypeRegistry {
                     gc_ref_mask,
                     ext_ref_mask,
                     refs_inline,
+                    descriptor_cid: None,
                     gc_ref_offs,
                     ext_ref_offs,
                 }
@@ -714,6 +727,12 @@ fn rewrite_storage_type(
 fn rewrite_subtype_indices(st: &mut SubType, base: usize, end: usize, canon: &[u32]) -> Result<()> {
     if let Some(sup) = &mut st.supertype {
         *sup = rewrite_type_idx(*sup, base, end, canon)?;
+    }
+    if let Some(desc) = &mut st.descriptor {
+        *desc = rewrite_type_idx(*desc, base, end, canon)?;
+    }
+    if let Some(describes) = &mut st.describes {
+        *describes = rewrite_type_idx(*describes, base, end, canon)?;
     }
     match &mut st.composite {
         CompositeType::Func(ft) => {

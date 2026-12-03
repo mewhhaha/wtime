@@ -54,7 +54,9 @@ pub use types::{
     ImportType, MemoryType, ModuleExport, Mutability, RefType, StorageType, StructType, TableType,
     TagType, ValType,
 };
+pub use wtime_aot::pgo::{CiSiteProfile, PgoProfile, module_hash_lo as pgo_module_hash_lo};
 pub use wtime_aot::x64::{
-    NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite, NativeStartupFunction,
-    NativeStartupFunctionRange, NativeStartupLayout, NativeStartupPlan, StoreContextRestore,
+    CrossModuleInline, NativeOutlineFunction, NativeOutlinePlan, NativeOutlineSite,
+    NativeStartupFunction, NativeStartupFunctionRange, NativeStartupLayout, NativeStartupPlan,
+    StoreContextRestore,
 };

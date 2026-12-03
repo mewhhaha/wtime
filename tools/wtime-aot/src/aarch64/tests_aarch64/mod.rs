@@ -12,11 +12,13 @@
 //!      plus an `f64x2` SLP + `psadbw` kernel)!
 
 // Keep the backend paths used inside the moved tests available through `super`.
+#[cfg(unix)]
+use super::inc_cache;
 use super::{
     FIRST_OUTLINE_HELPER, asm, compile_wasm_to_aarch64_detailed,
     compile_wasm_to_aarch64_so_with_layout, compile_wasm_to_aarch64_so_with_layout_and_outline,
     compile_wasm_to_aarch64_so_with_startup_layout,
-    compile_wasm_to_aarch64_so_with_startup_layout_and_outline, inc_cache, lower, outline,
+    compile_wasm_to_aarch64_so_with_startup_layout_and_outline, lower, outline,
     patch_fragment_branch, regalloc, runtime,
 };
 

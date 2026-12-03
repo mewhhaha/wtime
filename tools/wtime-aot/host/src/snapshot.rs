@@ -1323,11 +1323,22 @@ where
                 let CanonComposite::Struct {
                     fields,
                     total_bytes,
+                    descriptor_cid,
                     ..
                 } = &types_snap[cid as usize].composite
                 else {
                     return Err(Error::msg("corrupt GC struct header during snapshot"));
                 };
+                if descriptor_cid.is_some() {
+                    let slot_addr = cur + 8;
+                    let w = unsafe { *(slot_addr as *const u64) };
+                    if is_immediate_traced_word(w) || w < old_base || w >= old_end {
+                        return Err(Error::msg(format!(
+                            "StoreSnapshot saw invalid struct custom descriptor ref {w:#x}"
+                        )));
+                    }
+                    gc_ref_offsets.push((slot_addr - old_base) as u32);
+                }
                 for f in fields {
                     let slot_addr = cur + u64::from(f.offset);
                     match f.storage {
@@ -1882,7 +1893,20 @@ impl<'a> SnapshotValidator<'a> {
                 continue;
             };
             match &self.types[cid as usize].composite {
-                CanonComposite::Struct { fields, .. } => {
+                CanonComposite::Struct {
+                    fields,
+                    descriptor_cid,
+                    ..
+                } => {
+                    if let Some(desc_cid) = *descriptor_cid {
+                        patches.check(
+                            self,
+                            bytes,
+                            0,
+                            offset + 8,
+                            WR::new(false, WH::ExactDefined(TypeIdx(desc_cid))),
+                        )?;
+                    }
                     for field in fields {
                         if let WV::Ref(ty) = field.wasm_storage.unpacked() {
                             patches.check(self, bytes, 0, offset + field.offset as usize, ty)?;
