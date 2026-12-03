@@ -2,7 +2,7 @@
 
 use super::moves::{MoveLoc, emit_fp_store, emit_parallel_moves};
 use super::{LiveFlags, Lower, SCRATCH_FP1, SCRATCH_FP2, SCRATCH_GP1, SCRATCH_GP2};
-use crate::x64::asm::{Cond, Gp, Label, Mem, RelocTarget};
+use crate::x64::asm::{Cond, Gp, Label, Mem, RelocTarget, Xmm};
 use crate::x64::ir::{CmpBranchKind, CmpOp, Op, Term, Ty, Val, ValRange};
 use crate::x64::module::{CompileBudget, GC_DISPLAY_LEN, MAX_FN_LOCAL_RODATA_BYTES};
 use crate::x64::regalloc::{AbiSlot, CALL_GP_ARGS, Loc, RematConst, layout_args, layout_rets};
@@ -1479,6 +1479,13 @@ impl<'a> Lower<'a> {
         budget: Option<&CompileBudget>,
         charged_rodata: &mut usize,
     ) -> Result<(), String> {
+        let mut wide_regs = self.seed_wide_regs;
+        while wide_regs != 0 {
+            let index = wide_regs.trailing_zeros() as u8;
+            wide_regs &= wide_regs - 1;
+            let reg = Xmm::from_id(index);
+            self.asm.vinserti128_yyx(reg, reg, reg, 1);
+        }
         let prev_flags = self.live_flags.take();
         // ref.as_non_null is represented as a comparison and a trap edge.
         let term = match term {

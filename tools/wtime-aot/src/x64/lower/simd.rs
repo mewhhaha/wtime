@@ -1718,14 +1718,24 @@ impl<'a> Lower<'a> {
                     let mem_op_a =
                         emit_stream_mem(self, mem_a, addr_a, u64::from(off_a), 32, checked_a);
                     let va = self.fp_read_low16(vec_a, SCRATCH_FP1);
-                    self.asm.vinserti128_yyx(SCRATCH_FP1, va, va, 1);
-                    self.asm.vpcmpeqb_yym(SCRATCH_FP1, SCRATCH_FP1, mem_op_a);
+                    let y = if self.use_wide_mask_regs {
+                        va
+                    } else {
+                        self.asm.vinserti128_yyx(SCRATCH_FP1, va, va, 1);
+                        SCRATCH_FP1
+                    };
+                    self.asm.vpcmpeqb_yym(SCRATCH_FP1, y, mem_op_a);
                     if combine != ByteMaskCombine::None {
                         let mem_op_b =
                             emit_stream_mem(self, mem_b, addr_b, u64::from(off_b), 32, checked_b);
                         let vb = self.fp_read_low16(vec_b, SCRATCH_FP2);
-                        self.asm.vinserti128_yyx(SCRATCH_FP2, vb, vb, 1);
-                        self.asm.vpcmpeqb_yym(SCRATCH_FP2, SCRATCH_FP2, mem_op_b);
+                        let y = if self.use_wide_mask_regs {
+                            vb
+                        } else {
+                            self.asm.vinserti128_yyx(SCRATCH_FP2, vb, vb, 1);
+                            SCRATCH_FP2
+                        };
+                        self.asm.vpcmpeqb_yym(SCRATCH_FP2, y, mem_op_b);
                         match combine {
                             ByteMaskCombine::None => unreachable!(),
                             ByteMaskCombine::And => {

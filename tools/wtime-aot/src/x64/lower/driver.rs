@@ -8,6 +8,7 @@ use super::gc::{
 use super::mem::bounds_check_covered_by_subsequent_mem_op;
 use super::moves::{MoveLoc, emit_fp_load, emit_parallel_moves};
 use super::simd::paired_root_inputs;
+use super::wide_mask::{WideMaskPlan, bottom_guard_order, reuse_wide_mask_registers};
 use super::{Lower, SCRATCH_FP1, SCRATCH_FP2, SCRATCH_GP1, SCRATCH_GP2, SpillRegCache};
 use crate::x64::asm::{Asm, Cond, Gp, Label, Mem, RelocTarget};
 use crate::x64::dwarf::{FnDebugInfo, UnwindAction, x64_gp_dwarf_reg};
@@ -225,6 +226,8 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         epilogue_ok: None,
         epilogue_trap: None,
         cur_bb: 0,
+        use_wide_mask_regs: false,
+        seed_wide_regs: 0,
         cur_inst: 0,
         edge_tramps: Vec::new(),
         edge_tramp_cache: HashMap::new(),
@@ -609,6 +612,17 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         }
         l.asm.begin_outlining(plan);
     }
+    let wide_masks = if isa.has_avx2
+        && !layout.is_store
+        && !layout.consume_fuel
+        && !layout.spectre_mitigations
+        && !optimize_for_size
+        && !ir.uses_gc
+    {
+        reuse_wide_mask_registers(ir, alloc, budget)?
+    } else {
+        WideMaskPlan::default()
+    };
     let prologue_end_off = l.asm.pos();
     // ---- Basic Blocks ----
     let packed_blocks = placement.map(|f| f.order(&alloc.block_order)).transpose()?;
@@ -616,9 +630,16 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     let split = packed_blocks
         .as_ref()
         .and_then(|(order, hot)| (*hot < order.len()).then_some(*hot));
+    let bottom_guards = if placement.is_none() {
+        bottom_guard_order(ir, &alloc.block_order, &wide_masks.ready)
+    } else {
+        None
+    };
     let emission_order = packed_blocks
         .as_ref()
-        .map_or(alloc.block_order.as_slice(), |(order, _)| order.as_slice());
+        .map(|(order, _)| order.as_slice())
+        .or_else(|| bottom_guards.as_ref().map(|(order, _)| order.as_slice()))
+        .unwrap_or(&alloc.block_order);
     let hot_helpers = split.is_some();
     // A terminal block has no live-out values. Pure computations and edge
     // copies into its params can disappear along with the block. Loop headers
@@ -707,7 +728,15 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             continue;
         }
         let bb = &ir.blocks[bid as usize];
-        if bb.is_loop_header && oi > 0 {
+        let moved_guard = bottom_guards
+            .as_ref()
+            .and_then(|(_, guards)| guards.get(&bid));
+        let is_entry = bottom_guards.as_ref().is_some_and(|(_, guards)| {
+            guards
+                .values()
+                .any(|term| matches!(term, Term::CmpBranch { then_bb, .. } if then_bb.0 == bid))
+        });
+        if oi > 0 && ((bb.is_loop_header && moved_guard.is_none()) || is_entry) {
             l.asm.mark_align16(l.bb_labels[bid as usize]);
         }
         l.asm.bind(l.bb_labels[bid as usize]);
@@ -740,6 +769,8 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         l.outline_store_alloc =
             optimize_for_size && (cold || size_outline_blocks.get(bid as usize) == Some(&true));
         l.cur_bb = bid;
+        l.use_wide_mask_regs = wide_masks.ready.get(bid as usize).copied().unwrap_or(false);
+        l.seed_wide_regs = wide_masks.seed.get(bid as usize).copied().unwrap_or(0);
         l.live_flags = None;
         l.spill_cache.clear();
         l.sgp2_val = None;
@@ -858,7 +889,9 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
                     }
                 } else {
                     l.spill_cache.populate_scratch = [false, false];
-                    if l.try_fuse_load_into_term(lv, lty, mem, bb.term, next_bb) {
+                    if l.seed_wide_regs == 0
+                        && l.try_fuse_load_into_term(lv, lty, mem, bb.term, next_bb)
+                    {
                         term_fused = true;
                         break;
                     }
@@ -931,13 +964,12 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             if outline.is_some() {
                 l.asm.outline_frame_boundary();
             }
-            l.emit_term(
-                bb.term,
-                next_bb,
-                epilogue_follows,
-                budget,
-                &mut charged_rodata,
-            )?;
+            let term = bottom_guards
+                .as_ref()
+                .and_then(|(_, guards)| guards.get(&bid))
+                .copied()
+                .unwrap_or(bb.term);
+            l.emit_term(term, next_bb, epilogue_follows, budget, &mut charged_rodata)?;
         }
         if capture_blocks {
             l.asm

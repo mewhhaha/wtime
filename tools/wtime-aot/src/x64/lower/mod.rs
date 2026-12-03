@@ -27,6 +27,7 @@ mod gc;
 mod mem;
 mod moves;
 mod simd;
+mod wide_mask;
 
 pub(super) use arith::magic_s;
 pub(crate) use arith::magic_u;
@@ -95,6 +96,8 @@ struct Lower<'a> {
     epilogue_trap: Option<Label>,
     /// Current basic block ID and instruction index (`u32::MAX` for terminator) for GC safepoint lookup.
     cur_bb: u32,
+    use_wide_mask_regs: bool,
+    seed_wide_regs: u16,
     cur_inst: u32,
     /// Deferred cold edge-copy trampolines `(trampoline_label, target_bb, args)` emitted after blocks.
     edge_tramps: Vec<(Label, u32, ValRange)>,
