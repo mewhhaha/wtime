@@ -6,6 +6,7 @@
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Arc, Condvar, Mutex};
@@ -14,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use wtime_aot_host::{Config, Engine, Linker as CoreLinker, Module, Store};
 use wtime_component_host::{
-    BinaryKind, DirPerms, FilePerms, NativeComponent, NativeComponentLinker, WasiHostCtx,
-    WasiHostCtxBuilder, add_wasi_p2_to_linker, detect_binary_kind, run_wasi_p2_command,
+    BinaryKind, DirPerms, FilePerms, HttpServerConfig, NativeComponent, NativeComponentLinker,
+    WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy, WasiP2Config,
+    add_wasi_p2_with_config_to_linker, detect_binary_kind, run_wasi_p2_command, serve_wasi_http,
 };
 use wtime_wasi_host::{add_to_linker as add_wasi_p1_to_linker, run_wasi_start};
 
@@ -33,18 +35,32 @@ struct CliOptions {
     spectre: bool,
     fuel: Option<u64>,
     epoch_ms: Option<u64>,
+    net_policy: WasiNetPolicy,
     module: PathBuf,
     guest_args: Vec<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ServeOptions {
+    addr: String,
+    mounts: Vec<DirMount>,
+    envs: Vec<(String, String)>,
+    spectre: bool,
+    net_policy: WasiNetPolicy,
+    component: PathBuf,
+}
+
 enum ParseAction {
     Run(CliOptions),
+    Serve(ServeOptions),
     Help,
     Version,
 }
 
 const USAGE: &str = "\
-Usage: wtime-run [OPTIONS] <module.wasm> [-- args...]
+Usage:
+  wtime-run [OPTIONS] <module.wasm> [-- args...]
+  wtime-run serve [SERVE OPTIONS] <component.wasm>
 
 Run a WebAssembly binary natively via wtime-aot-host with an OS handle-relative
 confined filesystem sandbox (openat2/RESOLVE_BENEATH on Linux, dirfd-stack on macOS).
@@ -60,8 +76,15 @@ Options:
   --spectre               Enable Spectre v1 bounds-clamping and speculation barriers
   --fuel N                Enable Store fuel and supply N fuel units
   --epoch-ms N            Interrupt guest execution after N milliseconds via epoch deadline
+  --allow-net             Allow outbound WASI Preview 2 sockets and HTTP to all hosts
+  --allow-loopback        Allow WASI Preview 2 sockets and HTTP strictly to loopback
   -h, --help              Print this help message
   -V, --version           Print version information
+
+Serve Options (`wtime-run serve`):
+  --addr HOST:PORT        Bind HTTP/1.1 listener address (default: 127.0.0.1:8080)
+  --allow-net             Allow outbound sockets/HTTP from the HTTP handler component
+  --allow-loopback        Allow loopback-only outbound sockets/HTTP from the handler
 ";
 
 fn os_to_utf8(context: &str, raw: OsString) -> Result<String, String> {
@@ -180,17 +203,125 @@ fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid integer `{raw}` for {flag}"))
 }
 
+fn parse_serve_args<I>(mut iter: I) -> Result<ParseAction, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let mut addr = "127.0.0.1:8080".to_owned();
+    let mut mounts = Vec::new();
+    let mut envs = Vec::new();
+    let mut spectre = false;
+    let mut net_policy = WasiNetPolicy::DenyAll;
+    let mut component: Option<PathBuf> = None;
+
+    while let Some(arg) = iter.next() {
+        if arg == OsStr::new("-h") || arg == OsStr::new("--help") {
+            return Ok(ParseAction::Help);
+        }
+        if arg == OsStr::new("-V") || arg == OsStr::new("--version") {
+            return Ok(ParseAction::Version);
+        }
+        if arg == OsStr::new("--addr") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --addr".to_owned())?;
+            addr = os_to_utf8("--addr", val)?;
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--addr=") {
+            addr = os_to_utf8("--addr", val.to_os_string())?;
+            continue;
+        }
+        if arg == OsStr::new("--allow-net") {
+            net_policy = WasiNetPolicy::AllowAllHosts;
+            continue;
+        }
+        if arg == OsStr::new("--allow-loopback") {
+            net_policy = WasiNetPolicy::AllowLoopbackOnly;
+            continue;
+        }
+        if arg == OsStr::new("--spectre") {
+            spectre = true;
+            continue;
+        }
+        if arg == OsStr::new("--dir") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --dir".to_owned())?;
+            mounts.push(parse_mount_os(&val, false)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--dir=") {
+            mounts.push(parse_mount_os(val, false)?);
+            continue;
+        }
+        if arg == OsStr::new("--ro-dir") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --ro-dir".to_owned())?;
+            mounts.push(parse_mount_os(&val, true)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--ro-dir=") {
+            mounts.push(parse_mount_os(val, true)?);
+            continue;
+        }
+        if arg == OsStr::new("--env") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --env".to_owned())?;
+            let val_str = os_to_utf8("--env", val)?;
+            envs.push(parse_env(&val_str)?);
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--env=") {
+            let val_str = os_to_utf8("--env", val.to_os_string())?;
+            envs.push(parse_env(&val_str)?);
+            continue;
+        }
+        if is_option_arg(&arg) {
+            return Err(format!("unknown serve option `{}`", arg.to_string_lossy()));
+        }
+        if component.is_some() {
+            return Err(format!(
+                "unexpected extra argument `{}` for serve",
+                arg.to_string_lossy()
+            ));
+        }
+        component = Some(PathBuf::from(arg));
+    }
+
+    let Some(component) = component else {
+        return Err("missing <component.wasm> argument for serve".to_owned());
+    };
+
+    Ok(ParseAction::Serve(ServeOptions {
+        addr,
+        mounts,
+        envs,
+        spectre,
+        net_policy,
+        component,
+    }))
+}
+
 fn parse_args<I, S>(args: I) -> Result<ParseAction, String>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
 {
-    let mut iter = args.into_iter().map(Into::into);
+    let mut iter = args.into_iter().map(Into::into).peekable();
+    if iter.peek().is_some_and(|a| a == OsStr::new("serve")) {
+        let _ = iter.next();
+        return parse_serve_args(iter);
+    }
+
     let mut mounts = Vec::new();
     let mut envs = Vec::new();
     let mut spectre = false;
     let mut fuel = None;
     let mut epoch_ms = None;
+    let mut net_policy = WasiNetPolicy::DenyAll;
     let mut module: Option<PathBuf> = None;
     let mut guest_args = Vec::new();
 
@@ -224,6 +355,14 @@ where
         }
         if arg == OsStr::new("--spectre") {
             spectre = true;
+            continue;
+        }
+        if arg == OsStr::new("--allow-net") {
+            net_policy = WasiNetPolicy::AllowAllHosts;
+            continue;
+        }
+        if arg == OsStr::new("--allow-loopback") {
+            net_policy = WasiNetPolicy::AllowLoopbackOnly;
             continue;
         }
         if arg == OsStr::new("--dir") {
@@ -303,6 +442,7 @@ where
         spectre,
         fuel,
         epoch_ms,
+        net_policy,
         module,
         guest_args,
     }))
@@ -443,7 +583,10 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
             let component = NativeComponent::from_binary(&engine, &wasm_bytes)
                 .map_err(|e| format!("failed to compile `{}`: {e}", opts.module.display()))?;
             let mut linker = NativeComponentLinker::new(&engine);
-            add_wasi_p2_to_linker(&mut linker, |ctx: &mut WasiHostCtx| ctx)
+            let wasi_cfg = WasiP2Config::new()
+                .with_net_policy(opts.net_policy)
+                .with_host_terminal_detection(true);
+            add_wasi_p2_with_config_to_linker(&mut linker, wasi_cfg, |ctx: &mut WasiHostCtx| ctx)
                 .map_err(|e| format!("failed to register WASI Preview 2 imports: {e}"))?;
             let instance = linker
                 .instantiate(&mut store, &component)
@@ -452,6 +595,54 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
                 .map_err(|e| format!("WASI Preview 2 execution failed: {e:?}"))
         }
     }
+}
+
+fn serve_cli(opts: ServeOptions) -> Result<(), String> {
+    let wasm_bytes = fs::read(&opts.component)
+        .map_err(|e| format!("failed to read `{}`: {e}", opts.component.display()))?;
+    if detect_binary_kind(&wasm_bytes) != Some(BinaryKind::Component) {
+        return Err(format!(
+            "`{}` is not a WebAssembly Component Model binary",
+            opts.component.display()
+        ));
+    }
+    let mut config = Config::new();
+    if opts.spectre {
+        config.spectre_mitigations(true);
+    }
+    let engine = Engine::new(&config).map_err(|e| format!("failed to create Engine: {e}"))?;
+    let component = NativeComponent::from_binary(&engine, &wasm_bytes)
+        .map_err(|e| format!("failed to compile `{}`: {e}", opts.component.display()))?;
+    let listener = TcpListener::bind(&opts.addr)
+        .map_err(|e| format!("failed to bind `{}`: {e}", opts.addr))?;
+    if let Ok(local) = listener.local_addr() {
+        eprintln!(
+            "wtime-run: serving `{}` on http://{local}",
+            opts.component.display()
+        );
+    }
+    let mounts = opts.mounts;
+    let envs = opts.envs;
+    let server_cfg = HttpServerConfig {
+        wasi_config: WasiP2Config::new().with_net_policy(opts.net_policy),
+        ..HttpServerConfig::default()
+    };
+    serve_wasi_http(&engine, &component, listener, server_cfg, move || {
+        let mut builder = WasiHostCtxBuilder::new();
+        for (k, v) in &envs {
+            builder.env(k, v);
+        }
+        for m in &mounts {
+            let (dp, fp) = if m.read_only {
+                (DirPerms::READ, FilePerms::READ)
+            } else {
+                (DirPerms::all(), FilePerms::all())
+            };
+            let _ = builder.preopened_dir(&m.host, &m.guest, dp, fp);
+        }
+        builder.build()
+    })
+    .map_err(|e| format!("HTTP server failed: {e}"))
 }
 
 fn main() -> ExitCode {
@@ -466,6 +657,13 @@ fn main() -> ExitCode {
         }
         Ok(ParseAction::Run(opts)) => match run_cli(opts) {
             Ok(code) => ExitCode::from((code & 0xff) as u8),
+            Err(msg) => {
+                eprintln!("wtime-run: {msg}");
+                ExitCode::from(1)
+            }
+        },
+        Ok(ParseAction::Serve(opts)) => match serve_cli(opts) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("wtime-run: {msg}");
                 ExitCode::from(1)
@@ -543,6 +741,37 @@ mod tests {
         assert!(parse_args(s(&["--fuel", "notanumber", "app.wasm"])).is_err());
         assert!(parse_args(s(&["--unknown", "app.wasm"])).is_err());
         assert!(parse_args(s(&[])).is_err());
+        assert!(parse_args(s(&["serve"])).is_err());
+        assert!(parse_args(s(&["serve", "--unknown", "handler.wasm"])).is_err());
+    }
+
+    #[test]
+    fn parses_serve_subcommand_flags() {
+        let action = parse_args(s(&[
+            "serve",
+            "--addr",
+            "127.0.0.1:9090",
+            "--allow-net",
+            "--env",
+            "MODE=prod",
+            "handler.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Serve(opts) = action else {
+            panic!("expected Serve");
+        };
+        assert_eq!(opts.addr, "127.0.0.1:9090");
+        assert_eq!(opts.net_policy, WasiNetPolicy::AllowAllHosts);
+        assert_eq!(opts.envs, vec![("MODE".to_owned(), "prod".to_owned())]);
+        assert_eq!(opts.component, PathBuf::from("handler.wasm"));
+
+        // Default policy for serve is DenyAll.
+        let action2 = parse_args(s(&["serve", "--addr=0.0.0.0:8081", "h.wasm"])).unwrap();
+        let ParseAction::Serve(opts2) = action2 else {
+            panic!("expected Serve");
+        };
+        assert_eq!(opts2.addr, "0.0.0.0:8081");
+        assert_eq!(opts2.net_policy, WasiNetPolicy::DenyAll);
     }
 
     #[test]

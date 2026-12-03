@@ -22,11 +22,16 @@
 //! [`wtime_aot_host::Store`].
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::future::Future;
+use std::io::IsTerminal;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use wtime_aot_host::{
-    AsContextMut, Error, Extern, Func, Linker as CoreLinker, Memory, MemoryType, Result,
+    AsContextMut, Error, Extern, Func, Linker as CoreLinker, Memory, MemoryType, Result, Store,
     StoreContextMut, Val,
 };
 use wtime_component::{
@@ -39,9 +44,15 @@ use wtime_wasi_host::{
     poll, rights,
 };
 
+use crate::async_rt::{ComponentCallAsync, NativeAsyncHostCallContext, schedule_poll_deadline};
 use crate::instance::NativeComponentInstance;
 use crate::linker::{NativeComponentLinker, NativeHostCallContext};
 use crate::resource::{NativeResourceDestructor, component_err};
+use crate::wasi_http::{HttpFutureState, register_wasi_http};
+use crate::wasi_net::{
+    ResolveStreamState, SharedTcpStream, TcpSocketState, UdpSocketState, WasiP2Config,
+    register_wasi_sockets,
+};
 
 /// Interface name for `wasi:io/error@0.2.0`.
 pub const WASI_IO_ERROR: &str = "wasi:io/error@0.2.0";
@@ -55,6 +66,10 @@ pub const WASI_CLOCKS_WALL: &str = "wasi:clocks/wall-clock@0.2.0";
 pub const WASI_CLOCKS_MONOTONIC: &str = "wasi:clocks/monotonic-clock@0.2.0";
 /// Interface name for `wasi:random/random@0.2.0`.
 pub const WASI_RANDOM: &str = "wasi:random/random@0.2.0";
+/// Interface name for `wasi:random/insecure@0.2.0`.
+pub const WASI_RANDOM_INSECURE: &str = "wasi:random/insecure@0.2.0";
+/// Interface name for `wasi:random/insecure-seed@0.2.0`.
+pub const WASI_RANDOM_INSECURE_SEED: &str = "wasi:random/insecure-seed@0.2.0";
 /// Interface name for `wasi:cli/environment@0.2.0`.
 pub const WASI_CLI_ENVIRONMENT: &str = "wasi:cli/environment@0.2.0";
 /// Interface name for `wasi:cli/exit@0.2.0`.
@@ -65,6 +80,16 @@ pub const WASI_CLI_STDIN: &str = "wasi:cli/stdin@0.2.0";
 pub const WASI_CLI_STDOUT: &str = "wasi:cli/stdout@0.2.0";
 /// Interface name for `wasi:cli/stderr@0.2.0`.
 pub const WASI_CLI_STDERR: &str = "wasi:cli/stderr@0.2.0";
+/// Interface name for `wasi:cli/terminal-input@0.2.0`.
+pub const WASI_CLI_TERMINAL_INPUT: &str = "wasi:cli/terminal-input@0.2.0";
+/// Interface name for `wasi:cli/terminal-output@0.2.0`.
+pub const WASI_CLI_TERMINAL_OUTPUT: &str = "wasi:cli/terminal-output@0.2.0";
+/// Interface name for `wasi:cli/terminal-stdin@0.2.0`.
+pub const WASI_CLI_TERMINAL_STDIN: &str = "wasi:cli/terminal-stdin@0.2.0";
+/// Interface name for `wasi:cli/terminal-stdout@0.2.0`.
+pub const WASI_CLI_TERMINAL_STDOUT: &str = "wasi:cli/terminal-stdout@0.2.0";
+/// Interface name for `wasi:cli/terminal-stderr@0.2.0`.
+pub const WASI_CLI_TERMINAL_STDERR: &str = "wasi:cli/terminal-stderr@0.2.0";
 /// Interface name for `wasi:cli/run@0.2.0`.
 pub const WASI_CLI_RUN: &str = "wasi:cli/run@0.2.0";
 /// Interface name for `wasi:filesystem/types@0.2.0`.
@@ -93,7 +118,7 @@ type GetWasiCtx<T> = Arc<dyn Fn(&mut T) -> &mut WasiHostCtx + Send + Sync>;
 ///
 /// The underlying P1 `fd_close` executes **only** when the final live WASI Preview 2 resource
 /// referencing a non-preopen descriptor drops.
-struct SharedFd {
+pub(crate) struct SharedFd {
     fd: u32,
     is_preopen: bool,
     fd_close_fn: Func,
@@ -133,8 +158,44 @@ struct WasiErrorResource {
     errno: Option<Errno>,
 }
 
+/// Bounded in-memory buffer backing HTTP `incoming-body` streams.
+pub(crate) struct MemoryInputStreamBuffer {
+    pub data: Vec<u8>,
+    pub cursor: usize,
+    pub closed: bool,
+}
+
+impl MemoryInputStreamBuffer {
+    pub(crate) fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            cursor: 0,
+            closed: false,
+        }
+    }
+}
+
+/// Bounded in-memory buffer backing HTTP `outgoing-body` streams.
+pub(crate) struct MemoryOutputStreamBuffer {
+    pub data: Vec<u8>,
+    pub max_bytes: usize,
+    pub closed: bool,
+    pub finished: bool,
+}
+
+impl MemoryOutputStreamBuffer {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            max_bytes,
+            closed: false,
+            finished: false,
+        }
+    }
+}
+
 #[derive(Clone)]
-enum WasiPollable {
+pub(crate) enum WasiPollable {
     Immediate,
     MonotonicDeadline {
         when_ns: u64,
@@ -147,9 +208,15 @@ enum WasiPollable {
         fd: u32,
         shared: Option<Arc<SharedFd>>,
     },
+    TcpSocket(Arc<Mutex<TcpSocketState>>),
+    TcpRead(Arc<SharedTcpStream>),
+    TcpWrite(Arc<SharedTcpStream>),
+    UdpIncoming(Arc<Mutex<UdpSocketState>>),
+    ResolveStream(Arc<ResolveStreamState>),
+    HttpFuture(Arc<HttpFutureState>),
 }
 
-enum WasiInputStream {
+pub(crate) enum WasiInputStream {
     Stdin {
         fd: u32,
         closed: bool,
@@ -159,9 +226,11 @@ enum WasiInputStream {
         offset: u64,
         closed: bool,
     },
+    Memory(Arc<Mutex<MemoryInputStreamBuffer>>),
+    Tcp(Arc<SharedTcpStream>),
 }
 
-enum WasiOutputStream {
+pub(crate) enum WasiOutputStream {
     Stdio {
         fd: u32,
         closed: bool,
@@ -178,13 +247,24 @@ enum WasiOutputStream {
         closed: bool,
         write_permit: u64,
     },
+    Memory {
+        buf: Arc<Mutex<MemoryOutputStreamBuffer>>,
+        write_permit: u64,
+    },
+    Tcp {
+        stream: Arc<SharedTcpStream>,
+        write_permit: u64,
+    },
 }
 
 impl WasiOutputStream {
-    fn fd(&self) -> u32 {
+    fn fd(&self) -> Option<u32> {
         match self {
-            Self::Stdio { fd, .. } => *fd,
-            Self::FilePositional { shared, .. } | Self::FileAppend { shared, .. } => shared.fd,
+            Self::Stdio { fd, .. } => Some(*fd),
+            Self::FilePositional { shared, .. } | Self::FileAppend { shared, .. } => {
+                Some(shared.fd)
+            }
+            Self::Memory { .. } | Self::Tcp { .. } => None,
         }
     }
 
@@ -193,6 +273,8 @@ impl WasiOutputStream {
             Self::Stdio { closed, .. }
             | Self::FilePositional { closed, .. }
             | Self::FileAppend { closed, .. } => *closed,
+            Self::Memory { buf, .. } => buf.lock().map(|g| g.closed).unwrap_or(true),
+            Self::Tcp { stream, .. } => stream.is_write_closed(),
         }
     }
 
@@ -216,6 +298,15 @@ impl WasiOutputStream {
                 *closed = true;
                 *write_permit = 0;
             }
+            Self::Memory { buf, write_permit } => {
+                if let Ok(mut g) = buf.lock() {
+                    g.closed = true;
+                }
+                *write_permit = 0;
+            }
+            Self::Tcp { write_permit, .. } => {
+                *write_permit = 0;
+            }
         }
     }
 
@@ -223,7 +314,9 @@ impl WasiOutputStream {
         match self {
             Self::Stdio { write_permit, .. }
             | Self::FilePositional { write_permit, .. }
-            | Self::FileAppend { write_permit, .. } => *write_permit,
+            | Self::FileAppend { write_permit, .. }
+            | Self::Memory { write_permit, .. }
+            | Self::Tcp { write_permit, .. } => *write_permit,
         }
     }
 
@@ -231,7 +324,9 @@ impl WasiOutputStream {
         match self {
             Self::Stdio { write_permit, .. }
             | Self::FilePositional { write_permit, .. }
-            | Self::FileAppend { write_permit, .. } => *write_permit = permit,
+            | Self::FileAppend { write_permit, .. }
+            | Self::Memory { write_permit, .. }
+            | Self::Tcp { write_permit, .. } => *write_permit = permit,
         }
     }
 }
@@ -1427,6 +1522,34 @@ impl BridgeHandles {
         )
     }
 
+    fn pollable_is_ready<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &GetWasiCtx<T>,
+        spec: &WasiPollable,
+    ) -> Result<bool> {
+        match spec {
+            WasiPollable::Immediate => Ok(true),
+            WasiPollable::MonotonicDeadline { when_ns } => {
+                let now = self.clock_time(store, get_ctx, ClockId::Monotonic)?;
+                Ok(now >= *when_ns)
+            }
+            WasiPollable::FdRead { fd, .. } => Ok(self.poll_fd_ready(store, get_ctx, *fd, false)),
+            WasiPollable::FdWrite { fd, .. } => Ok(self.poll_fd_ready(store, get_ctx, *fd, true)),
+            WasiPollable::TcpSocket(arc) => {
+                Ok(arc.lock().unwrap_or_else(|e| e.into_inner()).is_ready())
+            }
+            WasiPollable::TcpRead(stream) => Ok(stream.is_read_ready()),
+            WasiPollable::TcpWrite(stream) => Ok(stream.is_write_ready()),
+            WasiPollable::UdpIncoming(arc) => Ok(arc
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_incoming_ready()),
+            WasiPollable::ResolveStream(state) => Ok(state.is_ready()),
+            WasiPollable::HttpFuture(state) => Ok(state.is_ready()),
+        }
+    }
+
     fn poll_block_single<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
@@ -1434,7 +1557,7 @@ impl BridgeHandles {
         pollable: &WasiPollable,
     ) -> std::result::Result<(), Errno> {
         let mut sub = [0u8; 48];
-        match *pollable {
+        match pollable {
             WasiPollable::Immediate => return Ok(()),
             WasiPollable::MonotonicDeadline { when_ns } => {
                 sub[8] = poll::EVENTTYPE_CLOCK;
@@ -1450,6 +1573,50 @@ impl BridgeHandles {
                 sub[8] = poll::EVENTTYPE_FD_WRITE;
                 sub[16..20].copy_from_slice(&fd.to_le_bytes());
             }
+            WasiPollable::HttpFuture(state) => {
+                state.wait_blocking();
+                return Ok(());
+            }
+            WasiPollable::ResolveStream(state) => {
+                state.wait_blocking();
+                return Ok(());
+            }
+            WasiPollable::TcpSocket(arc) => {
+                let pending = arc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .pending_connect();
+                if let Some(p) = pending {
+                    p.wait_blocking();
+                    return Ok(());
+                }
+                while !arc.lock().unwrap_or_else(|e| e.into_inner()).is_ready() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Ok(());
+            }
+            WasiPollable::TcpRead(stream) => {
+                while !stream.is_read_ready() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Ok(());
+            }
+            WasiPollable::TcpWrite(stream) => {
+                while !stream.is_write_ready() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Ok(());
+            }
+            WasiPollable::UdpIncoming(arc) => {
+                while !arc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_incoming_ready()
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return Ok(());
+            }
         }
         self.write_bytes(store, 0, &sub)?;
         self.call_errno(
@@ -1460,8 +1627,8 @@ impl BridgeHandles {
         )
     }
 
-    /// Multiplexes arbitrary combinations of immediate pollables, monotonic deadlines, and OS file
-    /// descriptors in a single `wtime-wasi-host` `poll_oneoff` call.
+    /// Multiplexes arbitrary combinations of immediate pollables, monotonic deadlines, OS file
+    /// descriptors, nonblocking sockets, and outbound HTTP futures.
     fn poll_many<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
@@ -1474,6 +1641,35 @@ impl BridgeHandles {
                 specs.len()
             ))));
         }
+
+        let all_p1 = specs.iter().all(|s| {
+            matches!(
+                s,
+                WasiPollable::Immediate
+                    | WasiPollable::MonotonicDeadline { .. }
+                    | WasiPollable::FdRead { .. }
+                    | WasiPollable::FdWrite { .. }
+            )
+        });
+        if !all_p1 {
+            loop {
+                let mut ready = Vec::new();
+                for (idx, spec) in specs.iter().enumerate() {
+                    if self.pollable_is_ready(store, get_ctx, spec)? {
+                        ready.push(idx as u32);
+                    }
+                }
+                if !ready.is_empty() {
+                    return Ok(ready);
+                }
+                if specs.len() == 1 {
+                    let _ = self.poll_block_single(store, get_ctx, &specs[0]);
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         let n = specs.len();
         let in_bytes = n * 48;
         let out_off = ((in_bytes + 15) & !15) as u32;
@@ -1509,6 +1705,7 @@ impl BridgeHandles {
                     s[8] = poll::EVENTTYPE_FD_WRITE;
                     s[16..20].copy_from_slice(&fd.to_le_bytes());
                 }
+                _ => unreachable!(),
             }
         }
         self.write_bytes(store, 0, &subs_buf)
@@ -1722,14 +1919,117 @@ fn new_timestamp_type() -> ValType {
 // Registration & Command Execution Entry Points
 // -----------------------------------------------------------------------------
 
-/// Registers all 13 core WASI Preview 2 (`0.2.0`) interfaces on `linker` backed by the
-/// [`WasiHostCtx`] stored in the [`wtime_aot_host::Store`] user data `T`.
+/// Registers all WASI Preview 2 (`0.2.0`) interfaces on `linker` backed by the
+/// [`WasiHostCtx`] stored in the [`wtime_aot_host::Store`] user data `T`, with networking and
+/// outbound HTTP disabled by default ([`crate::WasiNetPolicy::DenyAll`]).
 ///
 /// Returns the [`WasiP2Types`] nominal resource type IDs shared across the registered interfaces.
 pub fn add_wasi_p2_to_linker<T: 'static>(
     linker: &mut NativeComponentLinker<T>,
     get_ctx: impl Fn(&mut T) -> &mut WasiHostCtx + Send + Sync + 'static,
 ) -> Result<WasiP2Types> {
+    add_wasi_p2_with_config_to_linker(linker, WasiP2Config::default(), get_ctx)
+}
+
+/// Registers all WASI Preview 2 (`0.2.0`) interfaces on `linker` (core I/O, clocks, random +
+/// insecure random, CLI + terminals, confined filesystem, capability-gated `wasi:sockets@0.2.0`,
+/// and `wasi:http@0.2.0`) using an explicit [`WasiP2Config`].
+pub fn add_wasi_p2_with_config_to_linker<T: 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    config: WasiP2Config,
+    get_ctx: impl Fn(&mut T) -> &mut WasiHostCtx + Send + Sync + 'static,
+) -> Result<WasiP2Types> {
+    let (factory, types, dtors) = init_wasi_p2_common(linker, get_ctx)?;
+    register_io_error(linker, types)?;
+    register_io_poll(linker, &factory, types, &dtors)?;
+    register_io_streams(linker, &factory, types, &dtors, config.io_timeout)?;
+    register_clocks(linker, &factory, types, &dtors)?;
+    register_random(linker, &factory)?;
+    register_random_insecure(linker, &factory)?;
+    register_cli(linker, &factory, types, &dtors)?;
+    register_cli_terminals(linker, &config)?;
+    register_filesystem(linker, &factory, types, &dtors)?;
+    let _ = register_wasi_sockets(
+        linker,
+        types,
+        &dtors.poll,
+        &dtors.input_stream,
+        &dtors.output_stream,
+        &config,
+    )?;
+    let _ = register_wasi_http(
+        linker,
+        types,
+        &dtors.poll,
+        &dtors.input_stream,
+        &dtors.output_stream,
+        &config,
+    )?;
+
+    Ok(types)
+}
+
+/// Registers all WASI Preview 2 (`0.2.0`) interfaces on `linker` with cooperative async fiber
+/// support enabled for `wasi:io/poll@0.2.0` (`poll`, `pollable.block`) and blocking TCP stream
+/// reads, using default [`WasiP2Config`] (networking disabled by default).
+pub fn add_wasi_p2_async_to_linker<T: Send + 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    get_ctx: impl Fn(&mut T) -> &mut WasiHostCtx + Send + Sync + 'static,
+) -> Result<WasiP2Types> {
+    add_wasi_p2_with_config_async_to_linker(
+        linker,
+        WasiP2Config::default().with_async_io(true),
+        get_ctx,
+    )
+}
+
+/// Registers all WASI Preview 2 (`0.2.0`) interfaces on `linker` with cooperative async fiber
+/// support enabled for `wasi:io/poll@0.2.0` (`poll`, `pollable.block`) and blocking stream reads
+/// using an explicit [`WasiP2Config`].
+///
+/// Components instantiated against this linker should be invoked via `call_async` /
+/// [`run_wasi_p2_command_async`] / [`crate::run_wasi_http_incoming_handler_async`] driven by
+/// [`crate::AsyncComponentRuntime`] so waiting on timers, sockets, or outbound HTTP suspends the
+/// guest fiber (`Poll::Pending`) without blocking the OS thread.
+pub fn add_wasi_p2_with_config_async_to_linker<T: Send + 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    config: WasiP2Config,
+    get_ctx: impl Fn(&mut T) -> &mut WasiHostCtx + Send + Sync + 'static,
+) -> Result<WasiP2Types> {
+    let (factory, types, dtors) = init_wasi_p2_common(linker, get_ctx)?;
+    register_io_error(linker, types)?;
+    register_io_poll_async(linker, &factory, types, &dtors)?;
+    register_io_streams_async(linker, &factory, types, &dtors, config.io_timeout)?;
+    register_clocks(linker, &factory, types, &dtors)?;
+    register_random(linker, &factory)?;
+    register_random_insecure(linker, &factory)?;
+    register_cli(linker, &factory, types, &dtors)?;
+    register_cli_terminals(linker, &config)?;
+    register_filesystem(linker, &factory, types, &dtors)?;
+    let _ = register_wasi_sockets(
+        linker,
+        types,
+        &dtors.poll,
+        &dtors.input_stream,
+        &dtors.output_stream,
+        &config,
+    )?;
+    let _ = register_wasi_http(
+        linker,
+        types,
+        &dtors.poll,
+        &dtors.input_stream,
+        &dtors.output_stream,
+        &config,
+    )?;
+
+    Ok(types)
+}
+
+fn init_wasi_p2_common<T: 'static>(
+    linker: &NativeComponentLinker<T>,
+    get_ctx: impl Fn(&mut T) -> &mut WasiHostCtx + Send + Sync + 'static,
+) -> Result<(Arc<BridgeFactory<T>>, WasiP2Types, WasiP2Dtors<T>)> {
     let get_ctx: GetWasiCtx<T> = Arc::new(get_ctx);
     let mut p1_linker: CoreLinker<T> = CoreLinker::new(linker.engine());
     let get_ctx_p1 = Arc::clone(&get_ctx);
@@ -1746,16 +2046,7 @@ pub fn add_wasi_p2_to_linker<T: 'static>(
     };
 
     let dtors = make_wasi_p2_dtors(&factory.get_ctx);
-
-    register_io_error(linker, types)?;
-    register_io_poll(linker, &factory, types, &dtors)?;
-    register_io_streams(linker, &factory, types, &dtors)?;
-    register_clocks(linker, &factory, types, &dtors)?;
-    register_random(linker, &factory)?;
-    register_cli(linker, &factory, types, &dtors)?;
-    register_filesystem(linker, &factory, types, &dtors)?;
-
-    Ok(types)
+    Ok((factory, types, dtors))
 }
 
 fn make_wasi_p2_dtors<T: 'static>(get_ctx: &GetWasiCtx<T>) -> WasiP2Dtors<T> {
@@ -1807,7 +2098,9 @@ fn make_wasi_p2_dtors<T: 'static>(get_ctx: &GetWasiCtx<T>) -> WasiP2Dtors<T> {
                     | WasiOutputStream::FileAppend { shared, .. } => {
                         shared.release(store, &get_ctx);
                     }
-                    WasiOutputStream::Stdio { .. } => {}
+                    WasiOutputStream::Stdio { .. }
+                    | WasiOutputStream::Memory { .. }
+                    | WasiOutputStream::Tcp { .. } => {}
                 }
             }
             Ok(())
@@ -1883,6 +2176,43 @@ pub fn run_wasi_p2_command<T>(
     }
 }
 
+/// Asynchronous version of [`run_wasi_p2_command`] executing `wasi:cli/run@0.2.0::run` on a
+/// managed guest fiber so concurrent WASI Preview 2 components can interleave cooperatively on a
+/// single OS thread via [`crate::AsyncComponentRuntime`].
+pub fn run_wasi_p2_command_async<'a, T: Send + 'static>(
+    store: &'a mut Store<T>,
+    instance: &'a NativeComponentInstance<T>,
+    get_ctx: impl Fn(&mut T) -> &mut WasiHostCtx + 'a,
+) -> ComponentCallAsync<'a, i32> {
+    ComponentCallAsync::new(async move {
+        get_ctx(store.as_context_mut().data_mut()).clear_exit_code();
+        match instance
+            .call_interface_async(store, WASI_CLI_RUN, "run", &[])
+            .await
+        {
+            Ok(Some(ComponentVal::Result(Ok(_))) | None) => {
+                Ok(get_ctx(store.as_context_mut().data_mut())
+                    .exit_code()
+                    .unwrap_or(0))
+            }
+            Ok(Some(ComponentVal::Result(Err(_)))) => {
+                Ok(get_ctx(store.as_context_mut().data_mut())
+                    .exit_code()
+                    .unwrap_or(1))
+            }
+            Ok(other) => Err(component_err(ComponentError::canon(format!(
+                "unexpected return value from {WASI_CLI_RUN}::run: {other:?}"
+            )))),
+            Err(err) => {
+                if let Some(exit) = WasiExit::from_error(&err) {
+                    return Ok(exit.code);
+                }
+                Err(err)
+            }
+        }
+    })
+}
+
 fn register_io_error<T: 'static>(
     linker: &mut NativeComponentLinker<T>,
     types: WasiP2Types,
@@ -1934,20 +2264,7 @@ fn register_io_poll<T: 'static>(
                 })?;
                 let (mut store, resources) = ctx.split();
                 let handles = fac.handles_for(&mut store, resources)?;
-                let ready = match spec {
-                    WasiPollable::Immediate => true,
-                    WasiPollable::MonotonicDeadline { when_ns } => {
-                        let now =
-                            handles.clock_time(&mut store, &fac.get_ctx, ClockId::Monotonic)?;
-                        now >= when_ns
-                    }
-                    WasiPollable::FdRead { fd, .. } => {
-                        handles.poll_fd_ready(&mut store, &fac.get_ctx, fd, false)
-                    }
-                    WasiPollable::FdWrite { fd, .. } => {
-                        handles.poll_fd_ready(&mut store, &fac.get_ctx, fd, true)
-                    }
-                };
+                let ready = handles.pollable_is_ready(&mut store, &fac.get_ctx, &spec)?;
                 Ok(Some(ComponentVal::Bool(ready)))
             },
         )?;
@@ -2013,12 +2330,237 @@ fn register_io_poll<T: 'static>(
     Ok(())
 }
 
-fn register_io_streams<T: 'static>(
+struct AsyncPollWaitFuture<'a, T: Send + 'static> {
+    ctx: Option<NativeAsyncHostCallContext<'a, T>>,
+    fac: Arc<BridgeFactory<T>>,
+    specs: Vec<WasiPollable>,
+}
+
+impl<T: Send + 'static> Unpin for AsyncPollWaitFuture<'_, T> {}
+
+impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
+    type Output = Result<(NativeAsyncHostCallContext<'a, T>, Vec<u32>)>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let Some(mut ctx) = self.ctx.take() else {
+            return Poll::Ready(Err(component_err(ComponentError::canon(
+                "async WASI poll future polled after completion",
+            ))));
+        };
+        let handles = {
+            let (mut store, resources) = ctx.split();
+            match self.fac.handles_for(&mut store, resources) {
+                Ok(h) => h,
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        };
+
+        let mut ready = Vec::new();
+        {
+            let (mut store, _) = ctx.split();
+            for (idx, spec) in self.specs.iter().enumerate() {
+                match handles.pollable_is_ready(&mut store, &self.fac.get_ctx, spec) {
+                    Ok(true) => ready.push(idx as u32),
+                    Ok(false) => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
+        }
+        if !ready.is_empty() {
+            return Poll::Ready(Ok((ctx, ready)));
+        }
+
+        let now_ns = {
+            let (mut store, _) = ctx.split();
+            handles
+                .clock_time(&mut store, &self.fac.get_ctx, ClockId::Monotonic)
+                .unwrap_or(0)
+        };
+        let now_inst = Instant::now();
+        for spec in &self.specs {
+            match spec {
+                WasiPollable::Immediate => cx.waker().wake_by_ref(),
+                WasiPollable::MonotonicDeadline { when_ns } => {
+                    let rem_ns = when_ns.saturating_sub(now_ns);
+                    schedule_poll_deadline(cx, now_inst + Duration::from_nanos(rem_ns));
+                }
+                WasiPollable::HttpFuture(state) => state.register_waker(cx.waker()),
+                WasiPollable::ResolveStream(state) => state.register_waker(cx.waker()),
+                WasiPollable::TcpSocket(arc) => {
+                    let pending = arc
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pending_connect();
+                    if let Some(p) = pending {
+                        p.register_waker(cx.waker());
+                    } else {
+                        schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                    }
+                }
+                WasiPollable::FdRead { .. }
+                | WasiPollable::FdWrite { .. }
+                | WasiPollable::TcpRead(_)
+                | WasiPollable::TcpWrite(_)
+                | WasiPollable::UdpIncoming(_) => {
+                    schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                }
+            }
+        }
+
+        self.ctx = Some(ctx);
+        Poll::Pending
+    }
+}
+
+fn register_io_poll_async<T: Send + 'static>(
     linker: &mut NativeComponentLinker<T>,
     factory: &Arc<BridgeFactory<T>>,
     types: WasiP2Types,
     dtors: &WasiP2Dtors<T>,
 ) -> Result<()> {
+    let inst = linker.instance(WASI_IO_POLL);
+    inst.resource("pollable", types.pollable, dtors.poll.clone())?;
+    let poll_ty = types.pollable;
+
+    // ready() never blocks so stays a fast sync check.
+    {
+        let fac = Arc::clone(factory);
+        inst.func(
+            "[method]pollable.ready",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(poll_ty))],
+                Some(ValType::Bool),
+            ),
+            move |ctx, args| {
+                let h = expect_handle(args.first())?;
+                let spec = ctx.with_resources(|res| {
+                    let p = res.get_payload::<WasiPollable>(poll_ty, h.table_id)?;
+                    Ok(p.clone())
+                })?;
+                let (mut store, resources) = ctx.split();
+                let handles = fac.handles_for(&mut store, resources)?;
+                let ready = handles.pollable_is_ready(&mut store, &fac.get_ctx, &spec)?;
+                Ok(Some(ComponentVal::Bool(ready)))
+            },
+        )?;
+    }
+
+    // block() suspends the guest fiber cooperatively when not ready.
+    {
+        let fac = Arc::clone(factory);
+        inst.func_async(
+            "[method]pollable.block",
+            ComponentFuncType::new(vec![("self".into(), ValType::Borrow(poll_ty))], None),
+            move |ctx, args| {
+                let fac = Arc::clone(&fac);
+                Box::pin(async move {
+                    let h = expect_handle(args.first())?;
+                    let spec = ctx.with_resources(|res| {
+                        let p = res.get_payload::<WasiPollable>(poll_ty, h.table_id)?;
+                        Ok(p.clone())
+                    })?;
+                    let (ctx, _) = AsyncPollWaitFuture {
+                        ctx: Some(ctx),
+                        fac,
+                        specs: vec![spec],
+                    }
+                    .await?;
+                    Ok((ctx, None))
+                })
+            },
+        )?;
+    }
+
+    // poll(in) suspends the guest fiber cooperatively until >= 1 pollable becomes ready.
+    {
+        let fac = Arc::clone(factory);
+        inst.func_async(
+            "poll",
+            ComponentFuncType::new(
+                vec![("in".into(), ValType::list(ValType::Borrow(poll_ty)))],
+                Some(ValType::list(ValType::U32)),
+            ),
+            move |ctx, args| {
+                let fac = Arc::clone(&fac);
+                Box::pin(async move {
+                    let Some(ComponentVal::List(items)) = args.first() else {
+                        return Err(component_err(ComponentError::canon(
+                            "poll expected list<borrow<pollable>>",
+                        )));
+                    };
+                    if items.is_empty() {
+                        return Err(component_err(ComponentError::canon(
+                            "poll list must not be empty",
+                        )));
+                    }
+                    if items.len() > MAX_POLL_SUBSCRIPTIONS {
+                        return Err(component_err(ComponentError::limit(format!(
+                            "poll list length {} exceeds limit {MAX_POLL_SUBSCRIPTIONS}",
+                            items.len()
+                        ))));
+                    }
+                    let mut specs = Vec::with_capacity(items.len());
+                    for item in items {
+                        let h = expect_handle(Some(item))?;
+                        let spec = ctx.with_resources(|res| {
+                            let p = res.get_payload::<WasiPollable>(poll_ty, h.table_id)?;
+                            Ok(p.clone())
+                        })?;
+                        specs.push(spec);
+                    }
+                    let (ctx, ready) = AsyncPollWaitFuture {
+                        ctx: Some(ctx),
+                        fac,
+                        specs,
+                    }
+                    .await?;
+                    Ok((
+                        ctx,
+                        Some(ComponentVal::List(
+                            ready.into_iter().map(ComponentVal::U32).collect(),
+                        )),
+                    ))
+                })
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+fn register_io_streams_async<T: Send + 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    factory: &Arc<BridgeFactory<T>>,
+    types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
+    io_timeout: Duration,
+) -> Result<()> {
+    // Register all non-blocking stream methods + resources via shared helper, then register
+    // cooperative async `blocking-read` on TCP streams.
+    register_io_streams_inner(linker, factory, types, dtors, io_timeout, true)
+}
+
+fn register_io_streams<T: 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    factory: &Arc<BridgeFactory<T>>,
+    types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
+    io_timeout: Duration,
+) -> Result<()> {
+    register_io_streams_sync_inner(linker, factory, types, dtors, io_timeout)
+}
+
+fn register_io_streams_inner<T: Send + 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    factory: &Arc<BridgeFactory<T>>,
+    types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
+    io_timeout: Duration,
+    async_blocking_read: bool,
+) -> Result<()> {
+    if !async_blocking_read {
+        return register_io_streams_sync_inner(linker, factory, types, dtors, io_timeout);
+    }
     let inst = linker.instance(WASI_IO_STREAMS);
     inst.resource("error", types.error, NativeResourceDestructor::None)?;
     inst.resource("pollable", types.pollable, dtors.poll.clone())?;
@@ -2038,6 +2580,105 @@ fn register_io_streams<T: 'static>(
     );
 
     let err_ty = types.error;
+    let in_ty = types.input_stream;
+    let s_err = stream_error_type(err_ty);
+
+    // Cooperative async `blocking-read`: suspends fiber while waiting for TCP readability.
+    {
+        let fac = Arc::clone(factory);
+        inst.func_async(
+            "[method]input-stream.blocking-read",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(in_ty)),
+                    ("len".into(), ValType::U64),
+                ],
+                Some(ValType::result(
+                    Some(ValType::list(ValType::U8)),
+                    Some(s_err),
+                )),
+            ),
+            move |ctx, args| {
+                let fac = Arc::clone(&fac);
+                Box::pin(async move {
+                    let h = expect_handle(args.first())?;
+                    let len = expect_u64(args.get(1))?;
+                    let tcp_opt = ctx.with_resources(|res| {
+                        let s = res.get_payload::<WasiInputStream>(in_ty, h.table_id)?;
+                        Ok(match s {
+                            WasiInputStream::Tcp(stream) => Some(Arc::clone(stream)),
+                            _ => None,
+                        })
+                    })?;
+                    let mut ctx = ctx;
+                    if let Some(stream) = tcp_opt {
+                        let (next_ctx, _) = AsyncPollWaitFuture {
+                            ctx: Some(ctx),
+                            fac: Arc::clone(&fac),
+                            specs: vec![WasiPollable::TcpRead(stream)],
+                        }
+                        .await?;
+                        ctx = next_ctx;
+                    }
+                    let val = {
+                        let (store, resources) = ctx.split();
+                        let mut sync_ctx = NativeHostCallContext::new(store, resources);
+                        input_stream_read(
+                            &mut sync_ctx,
+                            &fac,
+                            in_ty,
+                            err_ty,
+                            h,
+                            len,
+                            true,
+                            io_timeout,
+                        )?
+                    };
+                    Ok((ctx, Some(val)))
+                })
+            },
+        )?;
+    }
+
+    register_io_streams_remaining(linker, factory, types, io_timeout, false)
+}
+
+fn register_io_streams_sync_inner<T: 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    factory: &Arc<BridgeFactory<T>>,
+    types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
+    io_timeout: Duration,
+) -> Result<()> {
+    let inst = linker.instance(WASI_IO_STREAMS);
+    inst.resource("error", types.error, NativeResourceDestructor::None)?;
+    inst.resource("pollable", types.pollable, dtors.poll.clone())?;
+    inst.resource(
+        "input-stream",
+        types.input_stream,
+        dtors.input_stream.clone(),
+    )?;
+    inst.resource(
+        "output-stream",
+        types.output_stream,
+        dtors.output_stream.clone(),
+    )?;
+    inst.ty(
+        "stream-error",
+        ComponentType::Val(stream_error_type(types.error)),
+    );
+    register_io_streams_remaining(linker, factory, types, io_timeout, true)
+}
+
+fn register_io_streams_remaining<T: 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    factory: &Arc<BridgeFactory<T>>,
+    types: WasiP2Types,
+    io_timeout: Duration,
+    include_blocking_read: bool,
+) -> Result<()> {
+    let inst = linker.instance(WASI_IO_STREAMS);
+    let err_ty = types.error;
     let poll_ty = types.pollable;
     let in_ty = types.input_stream;
     let out_ty = types.output_stream;
@@ -2047,6 +2688,9 @@ fn register_io_streams<T: 'static>(
         ("[method]input-stream.read", false),
         ("[method]input-stream.blocking-read", true),
     ] {
+        if blocking && !include_blocking_read {
+            continue;
+        }
         let fac = Arc::clone(factory);
         inst.func(
             method,
@@ -2063,7 +2707,8 @@ fn register_io_streams<T: 'static>(
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
                 let len = expect_u64(args.get(1))?;
-                let val = input_stream_read(ctx, &fac, in_ty, err_ty, h, len, blocking)?;
+                let val =
+                    input_stream_read(ctx, &fac, in_ty, err_ty, h, len, blocking, io_timeout)?;
                 Ok(Some(val))
             },
         )?;
@@ -2086,8 +2731,9 @@ fn register_io_streams<T: 'static>(
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
                 let len = expect_u64(args.get(1))?;
-                let val = match input_stream_read_bytes(ctx, &fac, in_ty, err_ty, h, len, blocking)?
-                {
+                let val = match input_stream_read_bytes(
+                    ctx, &fac, in_ty, err_ty, h, len, blocking, io_timeout,
+                )? {
                     Ok(bytes) => ComponentVal::ok(Some(ComponentVal::U64(bytes.len() as u64))),
                     Err(se) => ComponentVal::err(Some(se)),
                 };
@@ -2105,23 +2751,31 @@ fn register_io_streams<T: 'static>(
         move |ctx, args| {
             let h = expect_handle(args.first())?;
             let pollable = ctx.with_resources(|res| {
-                let (fd, shared) = {
+                let (poll_kind, shared_retain) = {
                     let stream = res.get_payload::<WasiInputStream>(in_ty, h.table_id)?;
                     match stream {
-                        WasiInputStream::Stdin { fd, .. } => (*fd, None),
-                        WasiInputStream::File { shared, .. } => {
-                            (shared.fd, Some(Arc::clone(shared)))
+                        WasiInputStream::Stdin { fd, .. } => (
+                            WasiPollable::FdRead {
+                                fd: *fd,
+                                shared: None,
+                            },
+                            None,
+                        ),
+                        WasiInputStream::File { shared, .. } => (
+                            WasiPollable::FdRead {
+                                fd: shared.fd,
+                                shared: Some(Arc::clone(shared)),
+                            },
+                            Some(Arc::clone(shared)),
+                        ),
+                        WasiInputStream::Memory(_) => (WasiPollable::Immediate, None),
+                        WasiInputStream::Tcp(stream) => {
+                            (WasiPollable::TcpRead(Arc::clone(stream)), None)
                         }
                     }
                 };
-                let handle = res.new_host_own(
-                    poll_ty,
-                    WasiPollable::FdRead {
-                        fd,
-                        shared: shared.clone(),
-                    },
-                )?;
-                if let Some(s) = shared {
+                let handle = res.new_host_own(poll_ty, poll_kind)?;
+                if let Some(s) = shared_retain {
                     s.retain();
                 }
                 Ok(handle)
@@ -2140,13 +2794,31 @@ fn register_io_streams<T: 'static>(
             ),
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
-                let (fd, closed) = ctx.with_resources(|res| {
+                let (fd_opt, closed, mem_avail) = ctx.with_resources(|res| {
                     let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
-                    Ok((s.fd(), s.closed()))
+                    let mem_avail = match s {
+                        WasiOutputStream::Memory { buf, .. } => {
+                            let g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                            Some(g.max_bytes.saturating_sub(g.data.len()) as u64)
+                        }
+                        WasiOutputStream::Tcp { .. } => Some(IO_CHUNK_BYTES as u64),
+                        _ => None,
+                    };
+                    Ok((s.fd(), s.closed(), mem_avail))
                 })?;
                 if closed {
                     return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
                 }
+                if let Some(avail) = mem_avail {
+                    let permit = avail.min(IO_CHUNK_BYTES as u64);
+                    ctx.with_resources(|res| {
+                        let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
+                        s.set_write_permit(permit);
+                        Ok(())
+                    })?;
+                    return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(permit)))));
+                }
+                let fd = fd_opt.expect("stdio/file output stream must have fd");
                 let info = {
                     let (mut store, resources) = ctx.split();
                     let handles = fac.handles_for(&mut store, resources)?;
@@ -2222,7 +2894,9 @@ fn register_io_streams<T: 'static>(
                     })?
                     .as_bytes()
                     .map_err(component_err)?;
-                let res = output_stream_write(ctx, &fac, out_ty, err_ty, h, &bytes, blocking)?;
+                let res = output_stream_write(
+                    ctx, &fac, out_ty, err_ty, h, &bytes, blocking, io_timeout,
+                )?;
                 Ok(Some(res))
             },
         )?;
@@ -2273,7 +2947,9 @@ fn register_io_streams<T: 'static>(
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
                 let len = expect_u64(args.get(1))?;
-                let res = output_stream_write_zeroes(ctx, &fac, out_ty, err_ty, h, len, blocking)?;
+                let res = output_stream_write_zeroes(
+                    ctx, &fac, out_ty, err_ty, h, len, blocking, io_timeout,
+                )?;
                 Ok(Some(res))
             },
         )?;
@@ -2299,7 +2975,7 @@ fn register_io_streams<T: 'static>(
                 let src_h = expect_handle(args.get(1))?;
                 let len = expect_u64(args.get(2))?;
 
-                let (dst_fd, dst_closed) = ctx.with_resources(|res| {
+                let (dst_fd_opt, dst_closed) = ctx.with_resources(|res| {
                     let s = res.get_payload::<WasiOutputStream>(out_ty, dst_h.table_id)?;
                     Ok((s.fd(), s.closed()))
                 })?;
@@ -2308,7 +2984,10 @@ fn register_io_streams<T: 'static>(
                 }
 
                 let mut splice_len = len;
-                if !blocking && splice_len > 0 {
+                if !blocking
+                    && splice_len > 0
+                    && let Some(dst_fd) = dst_fd_opt
+                {
                     let dst_poll = {
                         let (mut store, resources) = ctx.split();
                         let handles = fac.handles_for(&mut store, resources)?;
@@ -2348,14 +3027,16 @@ fn register_io_streams<T: 'static>(
                 }
 
                 match input_stream_read_bytes(
-                    ctx, &fac, in_ty, err_ty, src_h, splice_len, blocking,
+                    ctx, &fac, in_ty, err_ty, src_h, splice_len, blocking, io_timeout,
                 )? {
                     Ok(bytes) => {
                         let count = bytes.len() as u64;
                         if count == 0 {
                             return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0)))));
                         }
-                        match output_stream_write_raw(ctx, &fac, out_ty, err_ty, dst_h, &bytes)? {
+                        match output_stream_write_raw(
+                            ctx, &fac, out_ty, err_ty, dst_h, &bytes, blocking, io_timeout,
+                        )? {
                             Ok(()) => Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(count))))),
                             Err(se) => Ok(Some(ComponentVal::err(Some(se)))),
                         }
@@ -2375,24 +3056,32 @@ fn register_io_streams<T: 'static>(
         move |ctx, args| {
             let h = expect_handle(args.first())?;
             let pollable = ctx.with_resources(|res| {
-                let (fd, shared) = {
+                let (poll_kind, shared_retain) = {
                     let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
                     match s {
-                        WasiOutputStream::Stdio { fd, .. } => (*fd, None),
+                        WasiOutputStream::Stdio { fd, .. } => (
+                            WasiPollable::FdWrite {
+                                fd: *fd,
+                                shared: None,
+                            },
+                            None,
+                        ),
                         WasiOutputStream::FilePositional { shared, .. }
-                        | WasiOutputStream::FileAppend { shared, .. } => {
-                            (shared.fd, Some(Arc::clone(shared)))
+                        | WasiOutputStream::FileAppend { shared, .. } => (
+                            WasiPollable::FdWrite {
+                                fd: shared.fd,
+                                shared: Some(Arc::clone(shared)),
+                            },
+                            Some(Arc::clone(shared)),
+                        ),
+                        WasiOutputStream::Memory { .. } => (WasiPollable::Immediate, None),
+                        WasiOutputStream::Tcp { stream, .. } => {
+                            (WasiPollable::TcpWrite(Arc::clone(stream)), None)
                         }
                     }
                 };
-                let handle = res.new_host_own(
-                    poll_ty,
-                    WasiPollable::FdWrite {
-                        fd,
-                        shared: shared.clone(),
-                    },
-                )?;
-                if let Some(s) = shared {
+                let handle = res.new_host_own(poll_ty, poll_kind)?;
+                if let Some(s) = shared_retain {
                     s.retain();
                 }
                 Ok(handle)
@@ -2404,6 +3093,7 @@ fn register_io_streams<T: 'static>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn input_stream_read<T: 'static>(
     ctx: &mut NativeHostCallContext<'_, T>,
     factory: &BridgeFactory<T>,
@@ -2412,13 +3102,28 @@ fn input_stream_read<T: 'static>(
     handle: ResourceHandle,
     len: u64,
     blocking: bool,
+    io_timeout: Duration,
 ) -> Result<ComponentVal> {
-    match input_stream_read_bytes(ctx, factory, in_ty, err_ty, handle, len, blocking)? {
+    match input_stream_read_bytes(
+        ctx, factory, in_ty, err_ty, handle, len, blocking, io_timeout,
+    )? {
         Ok(bytes) => Ok(ComponentVal::ok(Some(ComponentVal::bytes(&bytes)))),
         Err(se) => Ok(ComponentVal::err(Some(se))),
     }
 }
 
+enum InputStreamSource {
+    Fd {
+        is_file: bool,
+        fd: u32,
+        offset: u64,
+        closed: bool,
+    },
+    Memory(Arc<Mutex<MemoryInputStreamBuffer>>),
+    Tcp(Arc<SharedTcpStream>),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn input_stream_read_bytes<T: 'static>(
     ctx: &mut NativeHostCallContext<'_, T>,
     factory: &BridgeFactory<T>,
@@ -2427,101 +3132,170 @@ fn input_stream_read_bytes<T: 'static>(
     handle: ResourceHandle,
     len: u64,
     blocking: bool,
+    io_timeout: Duration,
 ) -> Result<std::result::Result<Vec<u8>, ComponentVal>> {
-    let info = ctx.with_resources(|res| {
+    let source = ctx.with_resources(|res| {
         let stream = res.get_payload::<WasiInputStream>(in_ty, handle.table_id)?;
         Ok(match stream {
-            WasiInputStream::Stdin { fd, closed } => (false, *fd, 0u64, *closed),
+            WasiInputStream::Stdin { fd, closed } => InputStreamSource::Fd {
+                is_file: false,
+                fd: *fd,
+                offset: 0,
+                closed: *closed,
+            },
             WasiInputStream::File {
                 shared,
                 offset,
                 closed,
-            } => (true, shared.fd, *offset, *closed),
+            } => InputStreamSource::Fd {
+                is_file: true,
+                fd: shared.fd,
+                offset: *offset,
+                closed: *closed,
+            },
+            WasiInputStream::Memory(buf) => InputStreamSource::Memory(Arc::clone(buf)),
+            WasiInputStream::Tcp(stream) => InputStreamSource::Tcp(Arc::clone(stream)),
         })
     })?;
-    if info.3 {
-        return Ok(Err(stream_closed_val()));
-    }
-    let mut want = len.min(IO_CHUNK_BYTES as u64) as usize;
-    if want == 0 {
-        return Ok(Ok(Vec::new()));
-    }
 
-    if !info.0 && !blocking {
-        let poll_info = {
-            let (mut store, resources) = ctx.split();
-            let handles = factory.handles_for(&mut store, resources)?;
-            handles.poll_fd_info(&mut store, &factory.get_ctx, info.1, false)
-        };
-        match poll_info {
-            FdPollInfo::NotReady => {
+    let mut want = len.min(IO_CHUNK_BYTES as u64) as usize;
+
+    match source {
+        InputStreamSource::Memory(buf) => {
+            let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Ok(Err(stream_closed_val()));
+            }
+            if want == 0 {
                 return Ok(Ok(Vec::new()));
             }
-            FdPollInfo::Ready {
-                nbytes: 0,
-                hangup: true,
-                error: Errno::Success,
-            } => {
-                let _ = ctx.with_resources(|res| {
-                    let s = res.get_payload_mut::<WasiInputStream>(in_ty, handle.table_id)?;
-                    match s {
-                        WasiInputStream::Stdin { closed, .. }
-                        | WasiInputStream::File { closed, .. } => *closed = true,
-                    }
-                    Ok(())
-                });
+            let avail = g.data.len().saturating_sub(g.cursor);
+            if avail == 0 {
+                g.closed = true;
                 return Ok(Err(stream_closed_val()));
             }
-            FdPollInfo::Ready { error, .. } if error != Errno::Success => {
-                return Ok(Err(make_stream_failed(ctx, err_ty, error)?));
-            }
-            FdPollInfo::Ready { nbytes, .. } if nbytes > 0 => {
-                want = want.min(nbytes.min(IO_CHUNK_BYTES as u64) as usize);
-            }
-            FdPollInfo::Ready { .. } => {}
+            let take = avail.min(want);
+            let start = g.cursor;
+            let out = g.data[start..start + take].to_vec();
+            g.cursor += take;
+            Ok(Ok(out))
         }
-    }
+        InputStreamSource::Tcp(stream) => {
+            if want == 0 {
+                return Ok(Ok(Vec::new()));
+            }
+            let start = Instant::now();
+            loop {
+                match stream.read_nonblocking(want) {
+                    Ok(None) => return Ok(Err(stream_closed_val())),
+                    Ok(Some(bytes)) => {
+                        if !bytes.is_empty() || !blocking {
+                            return Ok(Ok(bytes));
+                        }
+                        if start.elapsed() >= io_timeout {
+                            return Ok(Err(make_stream_failed(ctx, err_ty, Errno::TimedOut)?));
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => return Ok(Err(make_stream_failed(ctx, err_ty, Errno::Io)?)),
+                }
+            }
+        }
+        InputStreamSource::Fd {
+            is_file,
+            fd,
+            offset,
+            closed,
+        } => {
+            if closed {
+                return Ok(Err(stream_closed_val()));
+            }
+            if want == 0 {
+                return Ok(Ok(Vec::new()));
+            }
 
-    let read_result = {
-        let (mut store, resources) = ctx.split();
-        let handles = factory.handles_for(&mut store, resources)?;
-        if info.0 {
-            handles.fd_pread(&mut store, &factory.get_ctx, info.1, want, info.2)
-        } else {
-            handles.fd_read(&mut store, &factory.get_ctx, info.1, want)
-        }
-    };
-    match read_result {
-        Ok(bytes) => {
-            if bytes.is_empty() && want > 0 {
-                let _ = ctx.with_resources(|res| {
-                    let s = res.get_payload_mut::<WasiInputStream>(in_ty, handle.table_id)?;
-                    match s {
-                        WasiInputStream::Stdin { closed, .. }
-                        | WasiInputStream::File { closed, .. } => *closed = true,
+            if !is_file && !blocking {
+                let poll_info = {
+                    let (mut store, resources) = ctx.split();
+                    let handles = factory.handles_for(&mut store, resources)?;
+                    handles.poll_fd_info(&mut store, &factory.get_ctx, fd, false)
+                };
+                match poll_info {
+                    FdPollInfo::NotReady => {
+                        return Ok(Ok(Vec::new()));
                     }
-                    Ok(())
-                });
-                return Ok(Err(stream_closed_val()));
-            }
-            if info.0 {
-                let n = bytes.len() as u64;
-                let _ = ctx.with_resources(|res| {
-                    if let Ok(WasiInputStream::File { offset, .. }) =
-                        res.get_payload_mut::<WasiInputStream>(in_ty, handle.table_id)
-                    {
-                        *offset = offset.saturating_add(n);
+                    FdPollInfo::Ready {
+                        nbytes: 0,
+                        hangup: true,
+                        error: Errno::Success,
+                    } => {
+                        let _ = ctx.with_resources(|res| {
+                            let s =
+                                res.get_payload_mut::<WasiInputStream>(in_ty, handle.table_id)?;
+                            match s {
+                                WasiInputStream::Stdin { closed, .. }
+                                | WasiInputStream::File { closed, .. } => *closed = true,
+                                _ => {}
+                            }
+                            Ok(())
+                        });
+                        return Ok(Err(stream_closed_val()));
                     }
-                    Ok(())
-                });
+                    FdPollInfo::Ready { error, .. } if error != Errno::Success => {
+                        return Ok(Err(make_stream_failed(ctx, err_ty, error)?));
+                    }
+                    FdPollInfo::Ready { nbytes, .. } if nbytes > 0 => {
+                        want = want.min(nbytes.min(IO_CHUNK_BYTES as u64) as usize);
+                    }
+                    FdPollInfo::Ready { .. } => {}
+                }
             }
-            Ok(Ok(bytes))
+
+            let read_result = {
+                let (mut store, resources) = ctx.split();
+                let handles = factory.handles_for(&mut store, resources)?;
+                if is_file {
+                    handles.fd_pread(&mut store, &factory.get_ctx, fd, want, offset)
+                } else {
+                    handles.fd_read(&mut store, &factory.get_ctx, fd, want)
+                }
+            };
+            match read_result {
+                Ok(bytes) => {
+                    if bytes.is_empty() && want > 0 {
+                        let _ = ctx.with_resources(|res| {
+                            let s =
+                                res.get_payload_mut::<WasiInputStream>(in_ty, handle.table_id)?;
+                            match s {
+                                WasiInputStream::Stdin { closed, .. }
+                                | WasiInputStream::File { closed, .. } => *closed = true,
+                                _ => {}
+                            }
+                            Ok(())
+                        });
+                        return Ok(Err(stream_closed_val()));
+                    }
+                    if is_file {
+                        let n = bytes.len() as u64;
+                        let _ = ctx.with_resources(|res| {
+                            if let Ok(WasiInputStream::File { offset, .. }) =
+                                res.get_payload_mut::<WasiInputStream>(in_ty, handle.table_id)
+                            {
+                                *offset = offset.saturating_add(n);
+                            }
+                            Ok(())
+                        });
+                    }
+                    Ok(Ok(bytes))
+                }
+                Err(Errno::Again) if !blocking => Ok(Ok(Vec::new())),
+                Err(errno) => Ok(Err(make_stream_failed(ctx, err_ty, errno)?)),
+            }
         }
-        Err(Errno::Again) if !blocking => Ok(Ok(Vec::new())),
-        Err(errno) => Ok(Err(make_stream_failed(ctx, err_ty, errno)?)),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn output_stream_write<T: 'static>(
     ctx: &mut NativeHostCallContext<'_, T>,
     factory: &BridgeFactory<T>,
@@ -2530,6 +3304,7 @@ fn output_stream_write<T: 'static>(
     handle: ResourceHandle,
     bytes: &[u8],
     blocking: bool,
+    io_timeout: Duration,
 ) -> Result<ComponentVal> {
     let req_len = bytes.len() as u64;
     if !blocking {
@@ -2551,12 +3326,15 @@ fn output_stream_write<T: 'static>(
             Ok(())
         });
     }
-    match output_stream_write_raw(ctx, factory, out_ty, err_ty, handle, bytes)? {
+    match output_stream_write_raw(
+        ctx, factory, out_ty, err_ty, handle, bytes, blocking, io_timeout,
+    )? {
         Ok(()) => Ok(ComponentVal::ok(None)),
         Err(se) => Ok(ComponentVal::err(Some(se))),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn output_stream_write_zeroes<T: 'static>(
     ctx: &mut NativeHostCallContext<'_, T>,
     factory: &BridgeFactory<T>,
@@ -2565,6 +3343,7 @@ fn output_stream_write_zeroes<T: 'static>(
     handle: ResourceHandle,
     len: u64,
     blocking: bool,
+    io_timeout: Duration,
 ) -> Result<ComponentVal> {
     if !blocking {
         ctx.with_resources(|res| {
@@ -2592,7 +3371,16 @@ fn output_stream_write_zeroes<T: 'static>(
     }
 
     if len == 0 {
-        return match output_stream_write_raw(ctx, factory, out_ty, err_ty, handle, &[])? {
+        return match output_stream_write_raw(
+            ctx,
+            factory,
+            out_ty,
+            err_ty,
+            handle,
+            &[],
+            blocking,
+            io_timeout,
+        )? {
             Ok(()) => Ok(ComponentVal::ok(None)),
             Err(se) => Ok(ComponentVal::err(Some(se))),
         };
@@ -2603,7 +3391,16 @@ fn output_stream_write_zeroes<T: 'static>(
     let mut rem = len;
     while rem > 0 {
         let step = rem.min(chunk_size as u64) as usize;
-        match output_stream_write_raw(ctx, factory, out_ty, err_ty, handle, &zero_buf[..step])? {
+        match output_stream_write_raw(
+            ctx,
+            factory,
+            out_ty,
+            err_ty,
+            handle,
+            &zero_buf[..step],
+            blocking,
+            io_timeout,
+        )? {
             Ok(()) => rem -= step as u64,
             Err(se) => return Ok(ComponentVal::err(Some(se))),
         }
@@ -2611,6 +3408,18 @@ fn output_stream_write_zeroes<T: 'static>(
     Ok(ComponentVal::ok(None))
 }
 
+enum OutputStreamTarget {
+    Fd {
+        kind: u8,
+        fd: u32,
+        offset: u64,
+        closed: bool,
+    },
+    Memory(Arc<Mutex<MemoryOutputStreamBuffer>>),
+    Tcp(Arc<SharedTcpStream>),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn output_stream_write_raw<T: 'static>(
     ctx: &mut NativeHostCallContext<'_, T>,
     factory: &BridgeFactory<T>,
@@ -2618,64 +3427,133 @@ fn output_stream_write_raw<T: 'static>(
     err_ty: ResourceTypeId,
     handle: ResourceHandle,
     bytes: &[u8],
+    blocking: bool,
+    io_timeout: Duration,
 ) -> Result<std::result::Result<(), ComponentVal>> {
-    let info = ctx.with_resources(|res| {
+    let target = ctx.with_resources(|res| {
         let s = res.get_payload::<WasiOutputStream>(out_ty, handle.table_id)?;
         Ok(match s {
-            WasiOutputStream::Stdio { fd, closed, .. } => (0u8, *fd, 0u64, *closed),
+            WasiOutputStream::Stdio { fd, closed, .. } => OutputStreamTarget::Fd {
+                kind: 0,
+                fd: *fd,
+                offset: 0,
+                closed: *closed,
+            },
             WasiOutputStream::FilePositional {
                 shared,
                 offset,
                 closed,
                 ..
-            } => (1, shared.fd, *offset, *closed),
-            WasiOutputStream::FileAppend { shared, closed, .. } => (2, shared.fd, 0, *closed),
+            } => OutputStreamTarget::Fd {
+                kind: 1,
+                fd: shared.fd,
+                offset: *offset,
+                closed: *closed,
+            },
+            WasiOutputStream::FileAppend { shared, closed, .. } => OutputStreamTarget::Fd {
+                kind: 2,
+                fd: shared.fd,
+                offset: 0,
+                closed: *closed,
+            },
+            WasiOutputStream::Memory { buf, .. } => OutputStreamTarget::Memory(Arc::clone(buf)),
+            WasiOutputStream::Tcp { stream, .. } => OutputStreamTarget::Tcp(Arc::clone(stream)),
         })
     })?;
-    if info.3 {
-        return Ok(Err(stream_closed_val()));
-    }
-    if bytes.is_empty() {
-        return Ok(Ok(()));
-    }
-    let write_res = {
-        let (mut store, resources) = ctx.split();
-        let handles = factory.handles_for(&mut store, resources)?;
-        match info.0 {
-            1 => handles.fd_pwrite_all(&mut store, &factory.get_ctx, info.1, bytes, info.2),
-            2 => handles.fd_append_all(&mut store, &factory.get_ctx, info.1, bytes),
-            _ => handles.fd_write_all(&mut store, &factory.get_ctx, info.1, bytes),
-        }
-    };
-    match write_res {
-        Ok(written) => {
-            if info.0 == 1 {
-                let _ = ctx.with_resources(|res| {
-                    if let Ok(WasiOutputStream::FilePositional { offset, .. }) =
-                        res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)
-                    {
-                        *offset = offset.saturating_add(written as u64);
-                    }
-                    Ok(())
-                });
+
+    match target {
+        OutputStreamTarget::Memory(buf) => {
+            let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed {
+                return Ok(Err(stream_closed_val()));
             }
+            if g.data.len().saturating_add(bytes.len()) > g.max_bytes {
+                drop(g);
+                return Ok(Err(make_stream_failed(ctx, err_ty, Errno::NoSpc)?));
+            }
+            g.data.extend_from_slice(bytes);
             Ok(Ok(()))
         }
-        Err(Errno::Pipe) => {
-            let _ = ctx.with_resources(|res| {
-                let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
-                s.set_closed();
-                Ok(())
-            });
-            Ok(Err(stream_closed_val()))
+        OutputStreamTarget::Tcp(stream) => {
+            if stream.is_write_closed() {
+                return Ok(Err(stream_closed_val()));
+            }
+            if bytes.is_empty() {
+                return Ok(Ok(()));
+            }
+            let res = if blocking {
+                stream.write_all_blocking(bytes, io_timeout)
+            } else {
+                stream.write_nonblocking(bytes).map(|_| ())
+            };
+            match res {
+                Ok(()) => Ok(Ok(())),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    Ok(Err(stream_closed_val()))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    Ok(Err(make_stream_failed(ctx, err_ty, Errno::TimedOut)?))
+                }
+                Err(_) => Ok(Err(make_stream_failed(ctx, err_ty, Errno::Io)?)),
+            }
         }
-        Err(errno) => {
-            let _ = ctx.with_resources(|res| {
-                let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
-                s.set_write_permit(0);
-                Ok(())
-            });
-            Ok(Err(make_stream_failed(ctx, err_ty, errno)?))
+        OutputStreamTarget::Fd {
+            kind,
+            fd,
+            offset,
+            closed,
+        } => {
+            if closed {
+                return Ok(Err(stream_closed_val()));
+            }
+            if bytes.is_empty() {
+                return Ok(Ok(()));
+            }
+            let write_res = {
+                let (mut store, resources) = ctx.split();
+                let handles = factory.handles_for(&mut store, resources)?;
+                match kind {
+                    1 => handles.fd_pwrite_all(&mut store, &factory.get_ctx, fd, bytes, offset),
+                    2 => handles.fd_append_all(&mut store, &factory.get_ctx, fd, bytes),
+                    _ => handles.fd_write_all(&mut store, &factory.get_ctx, fd, bytes),
+                }
+            };
+            match write_res {
+                Ok(written) => {
+                    if kind == 1 {
+                        let _ = ctx.with_resources(|res| {
+                            if let Ok(WasiOutputStream::FilePositional { offset, .. }) =
+                                res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)
+                            {
+                                *offset = offset.saturating_add(written as u64);
+                            }
+                            Ok(())
+                        });
+                    }
+                    Ok(Ok(()))
+                }
+                Err(Errno::Pipe) => {
+                    let _ = ctx.with_resources(|res| {
+                        let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                        s.set_closed();
+                        Ok(())
+                    });
+                    Ok(Err(stream_closed_val()))
+                }
+                Err(errno) => {
+                    let _ = ctx.with_resources(|res| {
+                        let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                        s.set_write_permit(0);
+                        Ok(())
+                    });
+                    Ok(Err(make_stream_failed(ctx, err_ty, errno)?))
+                }
+            }
         }
     }
 }
@@ -2862,6 +3740,216 @@ fn register_random<T: 'static>(
             },
         )?;
     }
+    Ok(())
+}
+
+fn splitmix64_next(state: &AtomicU64) -> u64 {
+    let mut z = state.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn register_random_insecure<T: 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    factory: &Arc<BridgeFactory<T>>,
+) -> Result<()> {
+    // Seed state lazily from WasiHostCtx random_get so deterministic RNG tests stay reproducible.
+    let prng_state = Arc::new(AtomicU64::new(0));
+    let seeded = Arc::new(Mutex::new(None::<(u64, u64)>));
+
+    // wasi:random/insecure@0.2.0
+    {
+        let inst = linker.instance(WASI_RANDOM_INSECURE);
+        {
+            let fac = Arc::clone(factory);
+            let st = Arc::clone(&prng_state);
+            inst.func(
+                "get-insecure-random-bytes",
+                ComponentFuncType::new(
+                    vec![("len".into(), ValType::U64)],
+                    Some(ValType::list(ValType::U8)),
+                ),
+                move |ctx, args| {
+                    let len = usize::try_from(expect_u64(args.first())?).map_err(|_| {
+                        component_err(ComponentError::limit("random byte length overflow"))
+                    })?;
+                    if len > MAX_RANDOM_BYTES {
+                        return Err(component_err(ComponentError::limit(format!(
+                            "random byte length {len} exceeds cap {MAX_RANDOM_BYTES}"
+                        ))));
+                    }
+                    if st.load(Ordering::Relaxed) == 0 {
+                        let (mut store, resources) = ctx.split();
+                        let handles = fac.handles_for(&mut store, resources)?;
+                        let seed_bytes = handles.random_bytes(&mut store, &fac.get_ctx, 8)?;
+                        let seed = u64::from_le_bytes(seed_bytes.try_into().unwrap()) | 1;
+                        let _ = st.compare_exchange(0, seed, Ordering::AcqRel, Ordering::Acquire);
+                    }
+                    let mut out = Vec::with_capacity(len);
+                    while out.len() < len {
+                        let word = splitmix64_next(&st).to_le_bytes();
+                        let take = (len - out.len()).min(8);
+                        out.extend_from_slice(&word[..take]);
+                    }
+                    Ok(Some(ComponentVal::bytes(&out)))
+                },
+            )?;
+        }
+        {
+            let fac = Arc::clone(factory);
+            let st = Arc::clone(&prng_state);
+            inst.func(
+                "get-insecure-random-u64",
+                ComponentFuncType::new(vec![], Some(ValType::U64)),
+                move |ctx, _args| {
+                    if st.load(Ordering::Relaxed) == 0 {
+                        let (mut store, resources) = ctx.split();
+                        let handles = fac.handles_for(&mut store, resources)?;
+                        let seed_bytes = handles.random_bytes(&mut store, &fac.get_ctx, 8)?;
+                        let seed = u64::from_le_bytes(seed_bytes.try_into().unwrap()) | 1;
+                        let _ = st.compare_exchange(0, seed, Ordering::AcqRel, Ordering::Acquire);
+                    }
+                    Ok(Some(ComponentVal::U64(splitmix64_next(&st))))
+                },
+            )?;
+        }
+    }
+
+    // wasi:random/insecure-seed@0.2.0
+    {
+        let inst = linker.instance(WASI_RANDOM_INSECURE_SEED);
+        let fac = Arc::clone(factory);
+        inst.func(
+            "insecure-seed",
+            ComponentFuncType::new(
+                vec![],
+                Some(ValType::Tuple(vec![ValType::U64, ValType::U64])),
+            ),
+            move |ctx, _args| {
+                let mut guard = seeded.lock().unwrap_or_else(|e| e.into_inner());
+                let (a, b) = if let Some(pair) = *guard {
+                    pair
+                } else {
+                    let (mut store, resources) = ctx.split();
+                    let handles = fac.handles_for(&mut store, resources)?;
+                    let bytes = handles.random_bytes(&mut store, &fac.get_ctx, 16)?;
+                    let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                    *guard = Some((lo, hi));
+                    (lo, hi)
+                };
+                Ok(Some(ComponentVal::Tuple(vec![
+                    ComponentVal::U64(a),
+                    ComponentVal::U64(b),
+                ])))
+            },
+        )?;
+    }
+
+    Ok(())
+}
+
+struct TerminalResource;
+
+fn register_cli_terminals<T: 'static>(
+    linker: &mut NativeComponentLinker<T>,
+    config: &WasiP2Config,
+) -> Result<()> {
+    let term_in_ty = fresh_resource_type_id();
+    let term_out_ty = fresh_resource_type_id();
+
+    // wasi:cli/terminal-input@0.2.0
+    {
+        let inst = linker.instance(WASI_CLI_TERMINAL_INPUT);
+        inst.resource("terminal-input", term_in_ty, NativeResourceDestructor::None)?;
+    }
+    // wasi:cli/terminal-output@0.2.0
+    {
+        let inst = linker.instance(WASI_CLI_TERMINAL_OUTPUT);
+        inst.resource(
+            "terminal-output",
+            term_out_ty,
+            NativeResourceDestructor::None,
+        )?;
+    }
+
+    let detect = config.detect_host_terminals;
+    let stdin_override = config.terminal_stdin;
+    let stdout_override = config.terminal_stdout;
+    let stderr_override = config.terminal_stderr;
+
+    // wasi:cli/terminal-stdin@0.2.0
+    {
+        let inst = linker.instance(WASI_CLI_TERMINAL_STDIN);
+        inst.resource("terminal-input", term_in_ty, NativeResourceDestructor::None)?;
+        inst.func(
+            "get-terminal-stdin",
+            ComponentFuncType::new(vec![], Some(ValType::option(ValType::Own(term_in_ty)))),
+            move |ctx, _args| {
+                let is_tty =
+                    stdin_override.unwrap_or_else(|| detect && std::io::stdin().is_terminal());
+                if is_tty {
+                    let h =
+                        ctx.with_resources(|res| res.new_host_own(term_in_ty, TerminalResource))?;
+                    Ok(Some(ComponentVal::some(ComponentVal::Own(h))))
+                } else {
+                    Ok(Some(ComponentVal::none()))
+                }
+            },
+        )?;
+    }
+
+    // wasi:cli/terminal-stdout@0.2.0
+    {
+        let inst = linker.instance(WASI_CLI_TERMINAL_STDOUT);
+        inst.resource(
+            "terminal-output",
+            term_out_ty,
+            NativeResourceDestructor::None,
+        )?;
+        inst.func(
+            "get-terminal-stdout",
+            ComponentFuncType::new(vec![], Some(ValType::option(ValType::Own(term_out_ty)))),
+            move |ctx, _args| {
+                let is_tty =
+                    stdout_override.unwrap_or_else(|| detect && std::io::stdout().is_terminal());
+                if is_tty {
+                    let h =
+                        ctx.with_resources(|res| res.new_host_own(term_out_ty, TerminalResource))?;
+                    Ok(Some(ComponentVal::some(ComponentVal::Own(h))))
+                } else {
+                    Ok(Some(ComponentVal::none()))
+                }
+            },
+        )?;
+    }
+
+    // wasi:cli/terminal-stderr@0.2.0
+    {
+        let inst = linker.instance(WASI_CLI_TERMINAL_STDERR);
+        inst.resource(
+            "terminal-output",
+            term_out_ty,
+            NativeResourceDestructor::None,
+        )?;
+        inst.func(
+            "get-terminal-stderr",
+            ComponentFuncType::new(vec![], Some(ValType::option(ValType::Own(term_out_ty)))),
+            move |ctx, _args| {
+                let is_tty =
+                    stderr_override.unwrap_or_else(|| detect && std::io::stderr().is_terminal());
+                if is_tty {
+                    let h =
+                        ctx.with_resources(|res| res.new_host_own(term_out_ty, TerminalResource))?;
+                    Ok(Some(ComponentVal::some(ComponentVal::Own(h))))
+                } else {
+                    Ok(Some(ComponentVal::none()))
+                }
+            },
+        )?;
+    }
+
     Ok(())
 }
 

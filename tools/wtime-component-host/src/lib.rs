@@ -51,10 +51,14 @@
 //! # Ok::<(), wtime_component_host::ComponentError>(())
 //! ```
 
+pub mod async_rt;
 pub mod canon;
 pub mod instance;
 pub mod linker;
 pub mod resource;
+pub mod typed;
+pub mod wasi_http;
+pub mod wasi_net;
 pub mod wasi_p2;
 
 /// Standard 8-byte Core WebAssembly module binary header (`\0asm`, version `1`).
@@ -87,6 +91,10 @@ pub fn detect_binary_kind(bytes: &[u8]) -> Option<BinaryKind> {
     }
 }
 
+pub use async_rt::{
+    AsyncComponentRuntime, ComponentCallAsync, NativeAsyncHostCallContext, NativeAsyncHostCallback,
+    block_on, run_concurrent,
+};
 pub use canon::{
     MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, NativeCanonOptions, alignment, byte_size,
     core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
@@ -104,11 +112,26 @@ pub use resource::{
     NativePendingDtor, NativeResourceDestructor, NativeResources, StoreHostDestructor,
     component_err, component_error_kind,
 };
+pub use typed::{ComponentLift, ComponentLower, FlatTypeBuf, FlatValBuf, TypedComponentFunc};
+pub use wasi_http::{
+    HttpRequest, HttpResponse, HttpServerConfig, WASI_HTTP_INCOMING_HANDLER,
+    WASI_HTTP_OUTGOING_HANDLER, WASI_HTTP_TYPES, encode_http_chunked, is_valid_http_header_name,
+    is_valid_http_header_value, run_wasi_http_incoming_handler,
+    run_wasi_http_incoming_handler_async, serve_wasi_http,
+};
+pub use wasi_net::{
+    WASI_SOCKETS_INSTANCE_NETWORK, WASI_SOCKETS_IP_NAME_LOOKUP, WASI_SOCKETS_NETWORK,
+    WASI_SOCKETS_TCP, WASI_SOCKETS_TCP_CREATE_SOCKET, WASI_SOCKETS_UDP,
+    WASI_SOCKETS_UDP_CREATE_SOCKET, WasiNetPolicy, WasiP2Config,
+};
 pub use wasi_p2::{
     WASI_CLI_ENVIRONMENT, WASI_CLI_EXIT, WASI_CLI_RUN, WASI_CLI_STDERR, WASI_CLI_STDIN,
-    WASI_CLI_STDOUT, WASI_CLOCKS_MONOTONIC, WASI_CLOCKS_WALL, WASI_FILESYSTEM_PREOPENS,
-    WASI_FILESYSTEM_TYPES, WASI_IO_ERROR, WASI_IO_POLL, WASI_IO_STREAMS, WASI_RANDOM,
-    add_wasi_p2_to_linker, run_wasi_p2_command,
+    WASI_CLI_STDOUT, WASI_CLI_TERMINAL_INPUT, WASI_CLI_TERMINAL_OUTPUT, WASI_CLI_TERMINAL_STDERR,
+    WASI_CLI_TERMINAL_STDIN, WASI_CLI_TERMINAL_STDOUT, WASI_CLOCKS_MONOTONIC, WASI_CLOCKS_WALL,
+    WASI_FILESYSTEM_PREOPENS, WASI_FILESYSTEM_TYPES, WASI_IO_ERROR, WASI_IO_POLL, WASI_IO_STREAMS,
+    WASI_RANDOM, WASI_RANDOM_INSECURE, WASI_RANDOM_INSECURE_SEED, add_wasi_p2_async_to_linker,
+    add_wasi_p2_to_linker, add_wasi_p2_with_config_async_to_linker,
+    add_wasi_p2_with_config_to_linker, run_wasi_p2_command, run_wasi_p2_command_async,
 };
 pub use wtime_component::{
     ActiveCallScope, COMPONENT_HEADER, CallBorrowScope, Component, ComponentError,

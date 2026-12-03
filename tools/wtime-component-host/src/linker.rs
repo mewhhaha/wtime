@@ -2,6 +2,8 @@
 //! [`NativeHostCallContext`]).
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use wtime_aot_host::{
@@ -12,6 +14,9 @@ use wtime_component::{
     ComponentVal, ResourceTable, ResourceTypeId, ValType, fresh_resource_type_id,
 };
 
+use crate::async_rt::{
+    AsyncCoreLowerer, NativeAsyncHostCallContext, NativeAsyncHostCallback, make_async_core_lowerer,
+};
 use crate::instance::{NativeComponent, NativeComponentInstance, instantiate_with_linker};
 use crate::resource::{NativeResourceDestructor, component_err};
 
@@ -84,6 +89,8 @@ pub struct NativeHostFunc<T> {
     pub ty: ComponentFuncType,
     /// Host callback invoked with lifted [`ComponentVal`] arguments.
     pub callback: NativeHostCallback<T>,
+    /// Optional async core lowerer used when this host function is registered via `func_async`.
+    pub(crate) async_lower: Option<AsyncCoreLowerer<T>>,
 }
 
 impl<T> Clone for NativeHostFunc<T> {
@@ -91,6 +98,7 @@ impl<T> Clone for NativeHostFunc<T> {
         Self {
             ty: self.ty.clone(),
             callback: Arc::clone(&self.callback),
+            async_lower: self.async_lower.as_ref().map(Arc::clone),
         }
     }
 }
@@ -107,6 +115,44 @@ impl<T> NativeHostFunc<T> {
         Self {
             ty,
             callback: Arc::new(callback),
+            async_lower: None,
+        }
+    }
+
+    /// Creates an asynchronous [`NativeHostFunc`] backed by [`wtime_aot_host::Linker::func_wrap_async`]
+    /// so calls from guest components running under `call_async` can cooperatively suspend their
+    /// guest fiber.
+    pub fn new_async<F>(ty: ComponentFuncType, callback: F) -> Self
+    where
+        T: Send + 'static,
+        F: for<'a> Fn(
+                NativeAsyncHostCallContext<'a, T>,
+                Vec<ComponentVal>,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<(
+                                NativeAsyncHostCallContext<'a, T>,
+                                Option<ComponentVal>,
+                            )>,
+                        > + Send
+                        + 'a,
+                >,
+            > + Send
+            + Sync
+            + 'static,
+    {
+        let async_cb: NativeAsyncHostCallback<T> = Arc::new(callback);
+        let async_lower = make_async_core_lowerer(async_cb);
+        let sync_stub: NativeHostCallback<T> = Arc::new(|_ctx, _args| {
+            Err(component_err(ComponentError::canon(
+                "async host component function cannot be invoked synchronously; use call_async",
+            )))
+        });
+        Self {
+            ty,
+            callback: sync_stub,
+            async_lower: Some(async_lower),
         }
     }
 }
@@ -187,6 +233,44 @@ impl<T> NativeHostInstance<T> {
             ))));
         }
         self.funcs.insert(name, NativeHostFunc::new(ty, callback));
+        Ok(self)
+    }
+
+    /// Registers an asynchronous host function export on this instance that yields cooperatively
+    /// when invoked on a managed guest fiber via `call_async`.
+    pub fn func_async<F>(
+        &mut self,
+        name: impl Into<String>,
+        ty: ComponentFuncType,
+        callback: F,
+    ) -> Result<&mut Self>
+    where
+        T: Send + 'static,
+        F: for<'a> Fn(
+                NativeAsyncHostCallContext<'a, T>,
+                Vec<ComponentVal>,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<(
+                                NativeAsyncHostCallContext<'a, T>,
+                                Option<ComponentVal>,
+                            )>,
+                        > + Send
+                        + 'a,
+                >,
+            > + Send
+            + Sync
+            + 'static,
+    {
+        let name = name.into();
+        if self.funcs.contains_key(&name) {
+            return Err(component_err(ComponentError::link(format!(
+                "duplicate host instance function '{name}'"
+            ))));
+        }
+        self.funcs
+            .insert(name, NativeHostFunc::new_async(ty, callback));
         Ok(self)
     }
 
@@ -317,6 +401,44 @@ impl<T: 'static> NativeComponentLinker<T> {
             ))));
         }
         self.funcs.insert(name, NativeHostFunc::new(ty, callback));
+        Ok(self)
+    }
+
+    /// Registers a top-level asynchronous host component function import that yields cooperatively
+    /// when invoked on a managed guest fiber via `call_async`.
+    pub fn func_async<F>(
+        &mut self,
+        name: impl Into<String>,
+        ty: ComponentFuncType,
+        callback: F,
+    ) -> Result<&mut Self>
+    where
+        T: Send + 'static,
+        F: for<'a> Fn(
+                NativeAsyncHostCallContext<'a, T>,
+                Vec<ComponentVal>,
+            ) -> Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<(
+                                NativeAsyncHostCallContext<'a, T>,
+                                Option<ComponentVal>,
+                            )>,
+                        > + Send
+                        + 'a,
+                >,
+            > + Send
+            + Sync
+            + 'static,
+    {
+        let name = name.into();
+        if self.funcs.contains_key(&name) {
+            return Err(component_err(ComponentError::link(format!(
+                "duplicate linker function '{name}'"
+            ))));
+        }
+        self.funcs
+            .insert(name, NativeHostFunc::new_async(ty, callback));
         Ok(self)
     }
 

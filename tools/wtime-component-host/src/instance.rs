@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use wtime_aot_host::{
     AsContext, AsContextMut, Engine, Error, Extern, Func, Global, Linker as CoreLinker, Memory,
-    Module, Result, StoreContext, StoreContextMut, Table, Val,
+    Module, Result, Store, StoreContext, StoreContextMut, Table, Val,
 };
 use wtime_component::{
     ActiveCallScope, Alias, CanonFunc, Component, ComponentError, ComponentFuncType,
@@ -22,9 +22,11 @@ use wtime_component::{
 };
 use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
+use crate::async_rt::{ComponentCallAsync, invoke_lifted_async};
 use crate::canon::{
-    NativeCanonOptions, core_func_type_for_lower, core_func_type_to_aot, ensure_memory32,
-    invoke_lifted_with_native_resources, lift_lowered_args_journaled,
+    MAX_FLAT_PARAMS, NativeCanonOptions, canonicalize_f32, canonicalize_f64,
+    core_func_type_for_lower, core_func_type_to_aot, ensure_memory32, expect_f32, expect_f64,
+    expect_i32, invoke_lifted_with_native_resources, lift_lowered_args_journaled,
     lower_lowered_result_with_native_resources, validate_lifted_core_func,
     validate_post_return_func, validate_realloc_func, validate_resource_dtor_func,
 };
@@ -33,6 +35,7 @@ use crate::linker::{
     func_types_compatible, val_types_compatible,
 };
 use crate::resource::{NativeResourceDestructor, NativeResources, component_err};
+use crate::typed::{ComponentLift, ComponentLower, TypedComponentFunc};
 
 static NEXT_COMPONENT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -195,6 +198,48 @@ impl<T> NativeComponentFunc<T> {
     ) -> Result<Option<ComponentVal>> {
         self.call_checked(store, resources, args)
             .map_err(|(err, _)| err)
+    }
+
+    /// Invokes this component function asynchronously on a managed, guard-page-protected guest
+    /// fiber (`wtime_aot_host::TypedFunc::call_async`).
+    ///
+    /// Returns a `!Send` [`ComponentCallAsync`] future that cooperatively yields `Poll::Pending`
+    /// whenever the guest suspends in an async host import (such as async `wasi:io/poll`,
+    /// `wasi:sockets`, or `wasi:http/outgoing-handler`) or reaches
+    /// `Store::fuel_async_yield_interval`.
+    pub fn call_async<'a>(
+        &self,
+        store: &'a mut Store<T>,
+        resources: &NativeResources<T>,
+        args: &[ComponentVal],
+    ) -> ComponentCallAsync<'a, Option<ComponentVal>>
+    where
+        T: Send + 'static,
+    {
+        match self {
+            Self::Host(h) => {
+                let h = h.clone();
+                let res = resources.clone();
+                let owned_args = args.to_vec();
+                ComponentCallAsync::new(async move {
+                    let mut ctx = NativeHostCallContext::new(store.as_context_mut(), res.table());
+                    (h.callback)(&mut ctx, &owned_args)
+                })
+            }
+            Self::Lifted {
+                core_func,
+                ty,
+                opts,
+                resources: res,
+            } => invoke_lifted_async(
+                store,
+                *core_func,
+                ty.clone(),
+                opts.clone(),
+                res.clone(),
+                args.to_vec(),
+            ),
+        }
     }
 
     pub(crate) fn call_checked(
@@ -385,6 +430,38 @@ impl<T> NativeComponentInstance<T> {
         })
     }
 
+    /// Validates and resolves a statically typed top-level exported component function handle
+    /// ([`TypedComponentFunc<P, R>`]).
+    ///
+    /// Component signature checking and underlying [`wtime_aot_host::TypedFunc`] resolution happen
+    /// once here; subsequent [`TypedComponentFunc::call`] invocations on flat scalar/unit
+    /// signatures perform zero heap allocations.
+    pub fn get_typed_func<P: ComponentLower, R: ComponentLift>(
+        &self,
+        store: impl AsContext,
+        name: &str,
+    ) -> Result<TypedComponentFunc<P, R>> {
+        let func = self.get_func(name)?;
+        TypedComponentFunc::from_component_func(store, func)
+    }
+
+    /// Validates and resolves a statically typed function handle exported inside a named interface
+    /// instance (e.g. `demo:math/ops@0.1.0`, `"add"`).
+    pub fn get_interface_typed_func<P: ComponentLower, R: ComponentLift>(
+        &self,
+        store: impl AsContext,
+        interface: &str,
+        func_name: &str,
+    ) -> Result<TypedComponentFunc<P, R>> {
+        let iface = self.get_instance(interface)?;
+        let func = iface.get_func(func_name).ok_or_else(|| {
+            component_err(ComponentError::link(format!(
+                "unknown function '{func_name}' on exported interface '{interface}'"
+            )))
+        })?;
+        TypedComponentFunc::from_component_func(store, func)
+    }
+
     /// Invokes a top-level exported component function by name.
     pub fn call(
         &self,
@@ -394,6 +471,22 @@ impl<T> NativeComponentInstance<T> {
     ) -> Result<Option<ComponentVal>> {
         let func = self.get_func(name)?.clone();
         func.call(store, &self.resources, args)
+    }
+
+    /// Invokes a top-level exported component function asynchronously on a managed guest fiber.
+    pub fn call_async<'a>(
+        &self,
+        store: &'a mut Store<T>,
+        name: &str,
+        args: &[ComponentVal],
+    ) -> ComponentCallAsync<'a, Option<ComponentVal>>
+    where
+        T: Send + 'static,
+    {
+        match self.get_func(name) {
+            Ok(func) => func.call_async(store, &self.resources, args),
+            Err(err) => ComponentCallAsync::new(async move { Err(err) }),
+        }
     }
 
     /// Invokes a function exported inside a named interface instance (e.g. `wasi:cli/run@0.2.0`,
@@ -415,6 +508,34 @@ impl<T> NativeComponentInstance<T> {
             })?
             .clone();
         func.call(store, &self.resources, args)
+    }
+
+    /// Invokes a function exported inside a named interface instance asynchronously on a managed
+    /// guest fiber.
+    pub fn call_interface_async<'a>(
+        &self,
+        store: &'a mut Store<T>,
+        interface: &str,
+        func_name: &str,
+        args: &[ComponentVal],
+    ) -> ComponentCallAsync<'a, Option<ComponentVal>>
+    where
+        T: Send + 'static,
+    {
+        let func = self.get_instance(interface).and_then(|iface| {
+            iface
+                .get_func(func_name)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "unknown function '{func_name}' on exported interface '{interface}'"
+                    )))
+                })
+                .cloned()
+        });
+        match func {
+            Ok(f) => f.call_async(store, &self.resources, args),
+            Err(err) => ComponentCallAsync::new(async move { Err(err) }),
+        }
     }
 
     /// Drops a resource handle owned by the host, invoking any guest or host destructor after
@@ -1738,6 +1859,70 @@ fn eval_canon<T: 'static>(
                 target_instance_id: Some(instance_id),
                 resource_owners: Some(Arc::clone(resources.defining_instances())),
             };
+
+            // Fast path 1: Async host function registered via `func_async` -> lower directly
+            // through `wtime_aot_host::Linker::func_wrap_async` so guest fibers can suspend.
+            if let NativeComponentFunc::Host(ref hf) = target
+                && let Some(ref async_lower) = hf.async_lower
+            {
+                let core_fn = async_lower(engine, store, func_ty, runtime_opts, resources.clone())?;
+                scope.core_funcs.push(core_fn);
+                return Ok(());
+            }
+
+            // Fast path 2: Direct core-to-core flat scalar adapter bypass for composed components
+            // where component A's `canon lower` calls component B's `canon lift` and all
+            // params/results are flat scalar primitives with no `post-return`.
+            if let NativeComponentFunc::Lifted {
+                core_func: callee_core,
+                opts: ref callee_opts,
+                ..
+            } = target
+                && callee_opts.post_return.is_none()
+            {
+                match classify_flat_scalar_bypass(&func_ty) {
+                    FlatScalarBypass::DirectIdentical => {
+                        // Bit-identical `s32`/`u32`/`s64`/`u64`/void composition: bind B's native
+                        // core `Func` directly with zero trampoline overhead.
+                        scope.core_funcs.push(callee_core);
+                        return Ok(());
+                    }
+                    FlatScalarBypass::UnboxedNormalized => {
+                        // Sub-word / `bool` / float primitives: lightweight stack-only unboxed
+                        // scalar trampoline (zero `Vec<ComponentVal>` allocation).
+                        let core_sig =
+                            core_func_type_to_aot(engine, &core_func_type_for_lower(&func_ty))?;
+                        let param_kinds: Vec<ScalarNormKind> = func_ty
+                            .params
+                            .iter()
+                            .map(|(_, vt)| scalar_norm_kind(vt))
+                            .collect();
+                        let result_kind = func_ty.result.as_ref().map(scalar_norm_kind);
+                        let core_fn = Func::try_new(
+                            &mut *store,
+                            core_sig,
+                            move |mut caller, core_args, core_results| {
+                                let n = param_kinds.len();
+                                let mut buf = [Val::I32(0); MAX_FLAT_PARAMS];
+                                for i in 0..n {
+                                    buf[i] = normalize_scalar_val(param_kinds[i], core_args[i])?;
+                                }
+                                callee_core.call(&mut caller, &buf[..n], core_results)?;
+                                if let Some(rk) = result_kind
+                                    && let Some(slot) = core_results.first_mut()
+                                {
+                                    *slot = normalize_scalar_val(rk, *slot)?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                        scope.core_funcs.push(core_fn);
+                        return Ok(());
+                    }
+                    FlatScalarBypass::None => {}
+                }
+            }
+
             let core_sig = core_func_type_to_aot(engine, &core_func_type_for_lower(&func_ty))?;
             let res_handle = resources.clone();
             let core_fn = Func::try_new(
@@ -1852,4 +2037,88 @@ fn eval_canon<T: 'static>(
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlatScalarBypass {
+    None,
+    DirectIdentical,
+    UnboxedNormalized,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarNormKind {
+    Identity,
+    Bool,
+    S8,
+    U8,
+    S16,
+    U16,
+    F32,
+    F64,
+}
+
+fn scalar_norm_kind(ty: &ValType) -> ScalarNormKind {
+    match ty {
+        ValType::Bool => ScalarNormKind::Bool,
+        ValType::S8 => ScalarNormKind::S8,
+        ValType::U8 => ScalarNormKind::U8,
+        ValType::S16 => ScalarNormKind::S16,
+        ValType::U16 => ScalarNormKind::U16,
+        ValType::F32 => ScalarNormKind::F32,
+        ValType::F64 => ScalarNormKind::F64,
+        _ => ScalarNormKind::Identity,
+    }
+}
+
+fn classify_flat_scalar_val(ty: &ValType) -> FlatScalarBypass {
+    match ty {
+        ValType::S32 | ValType::U32 | ValType::S64 | ValType::U64 => {
+            FlatScalarBypass::DirectIdentical
+        }
+        ValType::Bool
+        | ValType::S8
+        | ValType::U8
+        | ValType::S16
+        | ValType::U16
+        | ValType::F32
+        | ValType::F64 => FlatScalarBypass::UnboxedNormalized,
+        _ => FlatScalarBypass::None,
+    }
+}
+
+fn classify_flat_scalar_bypass(func_ty: &ComponentFuncType) -> FlatScalarBypass {
+    if func_ty.params.len() > MAX_FLAT_PARAMS {
+        return FlatScalarBypass::None;
+    }
+    let mut mode = FlatScalarBypass::DirectIdentical;
+    for (_, vt) in &func_ty.params {
+        match classify_flat_scalar_val(vt) {
+            FlatScalarBypass::None => return FlatScalarBypass::None,
+            FlatScalarBypass::UnboxedNormalized => mode = FlatScalarBypass::UnboxedNormalized,
+            FlatScalarBypass::DirectIdentical => {}
+        }
+    }
+    if let Some(ref res_ty) = func_ty.result {
+        match classify_flat_scalar_val(res_ty) {
+            FlatScalarBypass::None => return FlatScalarBypass::None,
+            FlatScalarBypass::UnboxedNormalized => mode = FlatScalarBypass::UnboxedNormalized,
+            FlatScalarBypass::DirectIdentical => {}
+        }
+    }
+    mode
+}
+
+#[inline]
+fn normalize_scalar_val(kind: ScalarNormKind, val: Val) -> Result<Val> {
+    match kind {
+        ScalarNormKind::Identity => Ok(val),
+        ScalarNormKind::Bool => Ok(Val::I32(i32::from(expect_i32(val)? != 0))),
+        ScalarNormKind::S8 => Ok(Val::I32(i32::from(expect_i32(val)? as i8))),
+        ScalarNormKind::U8 => Ok(Val::I32(i32::from(expect_i32(val)? as u8))),
+        ScalarNormKind::S16 => Ok(Val::I32(i32::from(expect_i32(val)? as i16))),
+        ScalarNormKind::U16 => Ok(Val::I32(i32::from(expect_i32(val)? as u16))),
+        ScalarNormKind::F32 => Ok(Val::F32(canonicalize_f32(expect_f32(val)?).to_bits())),
+        ScalarNormKind::F64 => Ok(Val::F64(canonicalize_f64(expect_f64(val)?).to_bits())),
+    }
 }

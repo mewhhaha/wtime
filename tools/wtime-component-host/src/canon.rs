@@ -486,6 +486,176 @@ fn invoke_lifted_core<T>(
     Ok(lifted)
 }
 
+/// Prepares flattened core WebAssembly arguments for an asynchronous `canon lift` call,
+/// returning `(core_args, borrow_guard)` and rolling back any partial `own<R>` transfers on error.
+pub(crate) fn prepare_lifted_args<T>(
+    ctx: &mut StoreContextMut<'_, T>,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    args: &[ComponentVal],
+) -> Result<(Vec<Val>, ActiveCallScope)> {
+    if args.len() != func_ty.params.len() {
+        return Err(component_err(ComponentError::canon(format!(
+            "argument count mismatch: expected {}, got {}",
+            func_ty.params.len(),
+            args.len()
+        ))));
+    }
+
+    let mut borrow_guard = ActiveCallScope::new(Arc::clone(resources));
+    let mut arg_transfers = OwnTransferJournal::default();
+
+    let flat_param_types: Vec<CoreValType> = func_ty
+        .params
+        .iter()
+        .flat_map(|(_, t)| flat_types(t))
+        .collect();
+
+    let core_args_res: Result<Vec<Val>> = if flat_param_types.len() > MAX_FLAT_PARAMS {
+        let param_tys: Vec<ValType> = func_ty.params.iter().map(|(_, t)| t.clone()).collect();
+        let tuple_ty = ValType::Tuple(param_tys);
+        let tuple_val = ComponentVal::Tuple(args.to_vec());
+        (|| -> Result<Vec<Val>> {
+            let size = byte_size(&tuple_ty).map_err(component_err)?;
+            let align = alignment(&tuple_ty);
+            let ptr = alloc_guest(&mut *ctx, opts, align, size)?;
+            store_to_memory_inner(
+                ctx,
+                opts,
+                resources,
+                borrow_guard.scope_mut(),
+                &mut arg_transfers,
+                ptr,
+                &tuple_ty,
+                &tuple_val,
+            )?;
+            Ok(vec![Val::I32(ptr as i32)])
+        })()
+    } else {
+        let mut out = Vec::with_capacity(flat_param_types.len());
+        let mut res = Ok(());
+        for ((_, ty), val) in func_ty.params.iter().zip(args.iter()) {
+            if let Err(err) = lower_flat_inner(
+                ctx,
+                opts,
+                resources,
+                borrow_guard.scope_mut(),
+                &mut arg_transfers,
+                ty,
+                val,
+                &mut out,
+            ) {
+                res = Err(err);
+                break;
+            }
+        }
+        res.map(|()| out)
+    };
+
+    match core_args_res {
+        Ok(core_args) => Ok((core_args, borrow_guard)),
+        Err(err) => {
+            borrow_guard.release();
+            arg_transfers.rollback(resources);
+            Err(err)
+        }
+    }
+}
+
+/// Finishes an asynchronous `canon lift` call by lifting `raw_results`, executing any
+/// `post-return` cleanup, and releasing call-scoped borrows.
+pub(crate) fn finish_lifted_results<T>(
+    ctx: &mut StoreContextMut<'_, T>,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &NativeResources<T>,
+    borrow_guard: ActiveCallScope,
+    raw_results: &[Val],
+) -> Result<Option<ComponentVal>> {
+    let table = resources.table();
+    let lifted = if let Some(res_ty) = &func_ty.result {
+        let flat_res_types = flat_types(res_ty);
+        let mut result_borrow_scope = CallBorrowScope::new();
+        let mut res_transfers = OwnTransferJournal::default();
+        let val_res = if flat_res_types.len() > MAX_FLAT_RESULTS {
+            if raw_results.len() != 1 {
+                Err(component_err(ComponentError::canon(format!(
+                    "expected 1 core return pointer, got {}",
+                    raw_results.len()
+                ))))
+            } else {
+                expect_i32(raw_results[0]).and_then(|raw| {
+                    load_from_memory_inner(
+                        ctx.as_context(),
+                        opts,
+                        table,
+                        &mut result_borrow_scope,
+                        &mut res_transfers,
+                        raw as u32,
+                        res_ty,
+                    )
+                })
+            }
+        } else {
+            let mut cursor = FlatCursor::new(raw_results);
+            lift_flat_inner(
+                ctx.as_context(),
+                opts,
+                table,
+                &mut result_borrow_scope,
+                &mut res_transfers,
+                res_ty,
+                &mut cursor,
+            )
+            .and_then(|v| {
+                cursor.ensure_empty()?;
+                Ok(v)
+            })
+        };
+        release_borrow_scope(table, &mut result_borrow_scope);
+        match val_res {
+            Ok(val) => Some(val),
+            Err(err) => {
+                res_transfers.rollback(table);
+                borrow_guard.release();
+                return Err(err);
+            }
+        }
+    } else {
+        if !raw_results.is_empty() {
+            borrow_guard.release();
+            return Err(component_err(ComponentError::canon(format!(
+                "expected 0 core return values for void component function, got {}",
+                raw_results.len()
+            ))));
+        }
+        None
+    };
+
+    if let Some(post_return) = opts.post_return {
+        let pr_res = call_core_func(&mut *ctx, post_return, raw_results).and_then(|pr_results| {
+            if !pr_results.is_empty() {
+                Err(component_err(ComponentError::canon(
+                    "post-return function must return 0 values",
+                )))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = pr_res {
+            if let Some(val) = lifted.as_ref() {
+                resources.drop_owned_handles_in_val(&mut *ctx, val);
+            }
+            borrow_guard.release();
+            return Err(err);
+        }
+    }
+
+    borrow_guard.release();
+    Ok(lifted)
+}
+
 /// Lifts core arguments for a `canon lower` call from a guest into a component or host function,
 /// returning `(lifted_args, optional_retptr)`.
 ///
@@ -1890,7 +2060,7 @@ fn store_to_memory_inner<T>(
 // String & List Memory Helpers
 // -----------------------------------------------------------------------------
 
-fn load_string(
+pub(crate) fn load_string(
     store: impl AsContext,
     opts: &NativeCanonOptions,
     ptr: u32,
@@ -1973,7 +2143,7 @@ fn load_utf16_string(
     })
 }
 
-fn store_string(
+pub(crate) fn store_string(
     mut store: impl AsContextMut,
     opts: &NativeCanonOptions,
     s: &str,
@@ -2175,7 +2345,7 @@ fn store_list<T>(
     Ok((ptr, len))
 }
 
-fn alloc_guest(
+pub(crate) fn alloc_guest(
     mut store: impl AsContextMut,
     opts: &NativeCanonOptions,
     align: u32,
@@ -2208,6 +2378,106 @@ fn alloc_guest(
     let ptr = expect_i32(vals[0])? as u32;
     check_aligned_range(&store, mem, ptr, align, size)?;
     Ok(ptr)
+}
+
+/// Allocates guest memory using a pre-resolved [`wtime_aot_host::TypedFunc`] for `cabi_realloc`,
+/// avoiding per-call dynamic argument/result `Vec` allocations.
+pub(crate) fn alloc_guest_typed(
+    mut store: impl AsContextMut,
+    opts: &NativeCanonOptions,
+    realloc: Option<wtime_aot_host::TypedFunc<(i32, i32, i32, i32), i32>>,
+    align: u32,
+    size: u32,
+) -> Result<u32> {
+    let mem = require_memory(&store, opts)?;
+    if size == 0 {
+        return Ok(0);
+    }
+    let realloc = realloc.ok_or_else(|| {
+        component_err(ComponentError::canon(
+            "canonical realloc function is required to allocate guest memory",
+        ))
+    })?;
+    let ptr = realloc.call(&mut store, (0, 0, align as i32, size as i32))? as u32;
+    check_aligned_range(&store, mem, ptr, align, size)?;
+    Ok(ptr)
+}
+
+/// Lowers `&str` directly into guest linear memory using a cached `cabi_realloc` [`TypedFunc`],
+/// avoiding any intermediate [`ComponentVal`].
+pub(crate) fn store_string_typed(
+    mut store: impl AsContextMut,
+    opts: &NativeCanonOptions,
+    realloc: Option<wtime_aot_host::TypedFunc<(i32, i32, i32, i32), i32>>,
+    s: &str,
+) -> Result<(u32, u32)> {
+    let mem = require_memory(&store, opts)?;
+    match opts.encoding {
+        StringEncoding::Utf8 => {
+            let bytes = s.as_bytes();
+            if bytes.len() > opts.limits.max_string_bytes {
+                return Err(component_err(ComponentError::limit(
+                    "string exceeds max_string_bytes",
+                )));
+            }
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| component_err(ComponentError::canon("string length exceeds u32")))?;
+            if len == 0 {
+                return Ok((0, 0));
+            }
+            let ptr = alloc_guest_typed(&mut store, opts, realloc, 1, len)?;
+            write_bytes(&mut store, mem, ptr, bytes)?;
+            Ok((ptr, len))
+        }
+        StringEncoding::Utf16 | StringEncoding::Latin1Utf16 => store_string(store, opts, s),
+    }
+}
+
+/// Lowers `&[u8]` directly into guest linear memory via `cabi_realloc` + `Memory::write`,
+/// avoiding any intermediate `Vec<ComponentVal>`.
+pub(crate) fn store_bytes_list_typed(
+    mut store: impl AsContextMut,
+    opts: &NativeCanonOptions,
+    realloc: Option<wtime_aot_host::TypedFunc<(i32, i32, i32, i32), i32>>,
+    bytes: &[u8],
+) -> Result<(u32, u32)> {
+    let mem = require_memory(&store, opts)?;
+    if bytes.len() > opts.limits.max_list_elements {
+        return Err(component_err(ComponentError::limit(format!(
+            "list length {} exceeds limit {}",
+            bytes.len(),
+            opts.limits.max_list_elements
+        ))));
+    }
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| component_err(ComponentError::canon("list length exceeds u32")))?;
+    if len == 0 {
+        return Ok((0, 0));
+    }
+    let ptr = alloc_guest_typed(&mut store, opts, realloc, 1, len)?;
+    write_bytes(&mut store, mem, ptr, bytes)?;
+    Ok((ptr, len))
+}
+
+/// Lifts `list<u8>` directly from guest linear memory into `Vec<u8>` via `Memory::read`,
+/// avoiding any intermediate `Vec<ComponentVal>`.
+pub(crate) fn load_bytes_list(
+    store: impl AsContext,
+    opts: &NativeCanonOptions,
+    ptr: u32,
+    len: u32,
+) -> Result<Vec<u8>> {
+    let ctx = store.as_context();
+    let mem = require_memory(ctx, opts)?;
+    let count = len as usize;
+    if count > opts.limits.max_list_elements {
+        return Err(component_err(ComponentError::limit(format!(
+            "list length {count} exceeds limit {}",
+            opts.limits.max_list_elements
+        ))));
+    }
+    check_aligned_range(ctx, mem, ptr, 1, len)?;
+    read_bytes(ctx, mem, ptr, count)
 }
 
 // -----------------------------------------------------------------------------
@@ -2270,7 +2540,7 @@ pub fn checked_range_end(ptr: u32, len: u64) -> Result<u64> {
     Ok(end)
 }
 
-fn require_memory(store: impl AsContext, opts: &NativeCanonOptions) -> Result<Memory> {
+pub(crate) fn require_memory(store: impl AsContext, opts: &NativeCanonOptions) -> Result<Memory> {
     let mem = opts.memory.ok_or_else(|| {
         component_err(ComponentError::canon(
             "canonical linear memory option is required for this operation",
@@ -2280,7 +2550,7 @@ fn require_memory(store: impl AsContext, opts: &NativeCanonOptions) -> Result<Me
     Ok(mem)
 }
 
-fn check_aligned_range(
+pub(crate) fn check_aligned_range(
     store: impl AsContext,
     mem: Memory,
     ptr: u32,
@@ -2305,7 +2575,12 @@ fn check_aligned_range(
     Ok(())
 }
 
-fn read_bytes(store: impl AsContext, mem: Memory, ptr: u32, len: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_bytes(
+    store: impl AsContext,
+    mem: Memory,
+    ptr: u32,
+    len: usize,
+) -> Result<Vec<u8>> {
     checked_range_end(ptr, len as u64)?;
     let start = usize::try_from(ptr)
         .map_err(|_| component_err(ComponentError::canon("memory pointer exceeds host usize")))?;
@@ -2315,29 +2590,42 @@ fn read_bytes(store: impl AsContext, mem: Memory, ptr: u32, len: usize) -> Resul
     Ok(buf)
 }
 
-fn read_u8(store: impl AsContext, mem: Memory, ptr: u32) -> Result<u8> {
-    let b = read_bytes(store, mem, ptr, 1)?;
-    Ok(b[0])
+pub(crate) fn read_exact_stack<const N: usize>(
+    store: impl AsContext,
+    mem: Memory,
+    ptr: u32,
+) -> Result<[u8; N]> {
+    checked_range_end(ptr, N as u64)?;
+    let start = usize::try_from(ptr)
+        .map_err(|_| component_err(ComponentError::canon("memory pointer exceeds host usize")))?;
+    let mut buf = [0u8; N];
+    mem.read(store, start, &mut buf)
+        .map_err(|e| component_err(ComponentError::canon(format!("memory read failed: {e}"))))?;
+    Ok(buf)
 }
 
-fn read_u16(store: impl AsContext, mem: Memory, ptr: u32) -> Result<u16> {
-    let b = read_bytes(store, mem, ptr, 2)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
+pub(crate) fn read_u8(store: impl AsContext, mem: Memory, ptr: u32) -> Result<u8> {
+    Ok(read_exact_stack::<1>(store, mem, ptr)?[0])
 }
 
-fn read_u32(store: impl AsContext, mem: Memory, ptr: u32) -> Result<u32> {
-    let b = read_bytes(store, mem, ptr, 4)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+pub(crate) fn read_u16(store: impl AsContext, mem: Memory, ptr: u32) -> Result<u16> {
+    Ok(u16::from_le_bytes(read_exact_stack::<2>(store, mem, ptr)?))
 }
 
-fn read_u64(store: impl AsContext, mem: Memory, ptr: u32) -> Result<u64> {
-    let b = read_bytes(store, mem, ptr, 8)?;
-    Ok(u64::from_le_bytes([
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
+pub(crate) fn read_u32(store: impl AsContext, mem: Memory, ptr: u32) -> Result<u32> {
+    Ok(u32::from_le_bytes(read_exact_stack::<4>(store, mem, ptr)?))
 }
 
-fn write_bytes(mut store: impl AsContextMut, mem: Memory, ptr: u32, data: &[u8]) -> Result<()> {
+pub(crate) fn read_u64(store: impl AsContext, mem: Memory, ptr: u32) -> Result<u64> {
+    Ok(u64::from_le_bytes(read_exact_stack::<8>(store, mem, ptr)?))
+}
+
+pub(crate) fn write_bytes(
+    mut store: impl AsContextMut,
+    mem: Memory,
+    ptr: u32,
+    data: &[u8],
+) -> Result<()> {
     checked_range_end(ptr, data.len() as u64)?;
     let start = usize::try_from(ptr)
         .map_err(|_| component_err(ComponentError::canon("memory pointer exceeds host usize")))?;
@@ -2345,7 +2633,7 @@ fn write_bytes(mut store: impl AsContextMut, mem: Memory, ptr: u32, data: &[u8])
         .map_err(|e| component_err(ComponentError::canon(format!("memory write failed: {e}"))))
 }
 
-fn load_discriminant(
+pub(crate) fn load_discriminant(
     store: impl AsContext,
     mem: Memory,
     ptr: u32,
@@ -2358,7 +2646,7 @@ fn load_discriminant(
     }
 }
 
-fn store_discriminant(
+pub(crate) fn store_discriminant(
     mut store: impl AsContextMut,
     mem: Memory,
     ptr: u32,
@@ -2461,7 +2749,7 @@ fn store_flags_mem(
     Ok(())
 }
 
-fn canonicalize_f32(bits: u32) -> f32 {
+pub(crate) fn canonicalize_f32(bits: u32) -> f32 {
     let f = f32::from_bits(bits);
     if f.is_nan() {
         f32::from_bits(CANON_F32_NAN)
@@ -2470,7 +2758,7 @@ fn canonicalize_f32(bits: u32) -> f32 {
     }
 }
 
-fn canonicalize_f64(bits: u64) -> f64 {
+pub(crate) fn canonicalize_f64(bits: u64) -> f64 {
     let f = f64::from_bits(bits);
     if f.is_nan() {
         f64::from_bits(CANON_F64_NAN)
@@ -2479,7 +2767,7 @@ fn canonicalize_f64(bits: u64) -> f64 {
     }
 }
 
-fn expect_i32(v: Val) -> Result<i32> {
+pub(crate) fn expect_i32(v: Val) -> Result<i32> {
     match v {
         Val::I32(n) => Ok(n),
         other => Err(component_err(ComponentError::canon(format!(
@@ -2488,7 +2776,7 @@ fn expect_i32(v: Val) -> Result<i32> {
     }
 }
 
-fn expect_i64(v: Val) -> Result<i64> {
+pub(crate) fn expect_i64(v: Val) -> Result<i64> {
     match v {
         Val::I64(n) => Ok(n),
         other => Err(component_err(ComponentError::canon(format!(
@@ -2497,7 +2785,7 @@ fn expect_i64(v: Val) -> Result<i64> {
     }
 }
 
-fn expect_f32(v: Val) -> Result<u32> {
+pub(crate) fn expect_f32(v: Val) -> Result<u32> {
     match v {
         Val::F32(bits) => Ok(bits),
         other => Err(component_err(ComponentError::canon(format!(
@@ -2506,7 +2794,7 @@ fn expect_f32(v: Val) -> Result<u32> {
     }
 }
 
-fn expect_f64(v: Val) -> Result<u64> {
+pub(crate) fn expect_f64(v: Val) -> Result<u64> {
     match v {
         Val::F64(bits) => Ok(bits),
         other => Err(component_err(ComponentError::canon(format!(
@@ -2515,7 +2803,7 @@ fn expect_f64(v: Val) -> Result<u64> {
     }
 }
 
-fn zero_core_value(ty: CoreValType) -> Val {
+pub(crate) fn zero_core_value(ty: CoreValType) -> Val {
     match ty {
         CoreValType::I32 => Val::I32(0),
         CoreValType::I64 => Val::I64(0),
@@ -2525,7 +2813,11 @@ fn zero_core_value(ty: CoreValType) -> Val {
     }
 }
 
-fn coerce_flat_from_joined(val: Val, src_ty: CoreValType, dst_ty: CoreValType) -> Result<Val> {
+pub(crate) fn coerce_flat_from_joined(
+    val: Val,
+    src_ty: CoreValType,
+    dst_ty: CoreValType,
+) -> Result<Val> {
     if src_ty == dst_ty {
         return Ok(val);
     }
@@ -2540,7 +2832,11 @@ fn coerce_flat_from_joined(val: Val, src_ty: CoreValType, dst_ty: CoreValType) -
     }
 }
 
-fn coerce_flat_to_joined(val: Val, src_ty: CoreValType, dst_ty: CoreValType) -> Result<Val> {
+pub(crate) fn coerce_flat_to_joined(
+    val: Val,
+    src_ty: CoreValType,
+    dst_ty: CoreValType,
+) -> Result<Val> {
     if src_ty == dst_ty {
         return Ok(val);
     }
