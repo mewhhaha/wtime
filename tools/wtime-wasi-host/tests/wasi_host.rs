@@ -1439,3 +1439,284 @@ fn fdstat_rights_truncate_allocate_link_renumber_and_readdir_pagination() {
     }
     assert_eq!(names, vec!["a.txt".to_owned(), "b.txt".to_owned()]);
 }
+
+/// Regression test for paths ending in `/.`: ensures `path_filestat_get`,
+/// `path_filestat_set_times`, `path_open`, `path_remove_directory`, `path_unlink_file`, and
+/// `path_rename` resolve the named preceding directory rather than silently operating on the
+/// capability root, and return `ENOENT`/`ENOTDIR`/POSIX rejection errors cleanly.
+#[cfg(unix)]
+#[test]
+fn trailing_dot_paths_target_named_directory_via_wasi_syscalls() {
+    let temp = TempDirGuard::new("trailing-dot-wasi");
+    let root = temp.path();
+    fs::create_dir_all(root.join("child")).unwrap();
+    fs::create_dir_all(root.join("a/b")).unwrap();
+    fs::write(root.join("file.txt"), b"payload").unwrap();
+
+    let wat_src = format!(
+        r#"
+(module
+  (import "wasi_snapshot_preview1" "path_filestat_get" (func $path_stat (param i32 i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_filestat_set_times" (func $path_set_times (param i32 i32 i32 i32 i64 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_open" (func $path_open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_filestat_get" (func $fd_stat (param i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_close" (func $fd_close (param i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_remove_directory" (func $path_rmdir (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_unlink_file" (func $path_unlink (param i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "path_rename" (func $path_rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+
+  (memory (export "memory") 1)
+
+  (func (export "try_stat") (param $follow i32) (param $ptr i32) (param $len i32) (param $out i32) (result i32)
+    (call $path_stat (i32.const 3) (local.get $follow) (local.get $ptr) (local.get $len) (local.get $out))
+  )
+
+  (func (export "try_set_times") (param $follow i32) (param $ptr i32) (param $len i32) (param $ts i64) (result i32)
+    (call $path_set_times
+      (i32.const 3)
+      (local.get $follow)
+      (local.get $ptr) (local.get $len)
+      (local.get $ts) (local.get $ts)
+      (i32.const {fst_both}))
+  )
+
+  (func (export "open_dir_and_stat") (param $ptr i32) (param $len i32) (param $out i32) (result i32)
+    (local $fd i32)
+    (local $err i32)
+    (local.set $err
+      (call $path_open
+        (i32.const 3)
+        (i32.const 0)
+        (local.get $ptr) (local.get $len)
+        (i32.const {oflags_dir})
+        (i64.const {dir_rights})
+        (i64.const {dir_rights})
+        (i32.const 0)
+        (i32.const 4096)))
+    (if (local.get $err) (then (return (local.get $err))))
+    (local.set $fd (i32.load (i32.const 4096)))
+    (local.set $err (call $fd_stat (local.get $fd) (local.get $out)))
+    (drop (call $fd_close (local.get $fd)))
+    (local.get $err)
+  )
+
+  (func (export "try_rmdir") (param $ptr i32) (param $len i32) (result i32)
+    (call $path_rmdir (i32.const 3) (local.get $ptr) (local.get $len))
+  )
+
+  (func (export "try_unlink") (param $ptr i32) (param $len i32) (result i32)
+    (call $path_unlink (i32.const 3) (local.get $ptr) (local.get $len))
+  )
+
+  (func (export "try_rename") (param $op i32) (param $ol i32) (param $np i32) (param $nl i32) (result i32)
+    (call $path_rename (i32.const 3) (local.get $op) (local.get $ol) (i32.const 3) (local.get $np) (local.get $nl))
+  )
+)
+"#,
+        fst_both = fstflags::ATIM | fstflags::MTIM,
+        oflags_dir = oflags::DIRECTORY,
+        dir_rights = rights::dir_base_rights(DirPerms::all()),
+    );
+
+    let (engine, module) = compile_wat(&wat_src);
+    let ctx = WasiHostCtxBuilder::new()
+        .preopened_dir(root, "/work", DirPerms::all(), FilePerms::all())
+        .unwrap()
+        .build();
+    let (mut store, instance) = instantiate_wasi(&engine, &module, ctx);
+    let mem = instance
+        .get_export(&mut store, "memory")
+        .unwrap()
+        .into_memory()
+        .unwrap();
+
+    let try_stat = instance
+        .get_export(&mut store, "try_stat")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i32, i32, i32), i32>(&store)
+        .unwrap();
+    let try_set_times = instance
+        .get_export(&mut store, "try_set_times")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i32, i32, i64), i32>(&store)
+        .unwrap();
+    let open_dir_and_stat = instance
+        .get_export(&mut store, "open_dir_and_stat")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i32, i32), i32>(&store)
+        .unwrap();
+    let try_rmdir = instance
+        .get_export(&mut store, "try_rmdir")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i32), i32>(&store)
+        .unwrap();
+    let try_unlink = instance
+        .get_export(&mut store, "try_unlink")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i32), i32>(&store)
+        .unwrap();
+    let try_rename = instance
+        .get_export(&mut store, "try_rename")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i32, i32, i32), i32>(&store)
+        .unwrap();
+
+    let write_path = |store: &mut Store<WasiHostCtx>, offset: usize, s: &str| {
+        mem.write(store, offset, s.as_bytes()).unwrap();
+        (offset as i32, s.len() as i32)
+    };
+    let read_ino_and_mtim = |store: &Store<WasiHostCtx>, base: usize| -> (u64, u64) {
+        let data = mem.data(store);
+        let ino = u64::from_le_bytes(data[base + 8..base + 16].try_into().unwrap());
+        let mtim = u64::from_le_bytes(data[base + 48..base + 56].try_into().unwrap());
+        (ino, mtim)
+    };
+
+    // Baseline timestamps for root, child, and a/b.
+    let root_ts = 1_700_000_111_000_000_000i64;
+    let child_ts = 1_700_000_222_000_000_000i64;
+    let ab_ts = 1_700_000_333_000_000_000i64;
+    let (p, l) = write_path(&mut store, 100, ".");
+    assert_eq!(
+        try_set_times.call(&mut store, (0, p, l, root_ts)).unwrap(),
+        0
+    );
+    let (p, l) = write_path(&mut store, 100, "child");
+    assert_eq!(
+        try_set_times.call(&mut store, (0, p, l, child_ts)).unwrap(),
+        0
+    );
+    let (p, l) = write_path(&mut store, 100, "a/b");
+    assert_eq!(try_set_times.call(&mut store, (0, p, l, ab_ts)).unwrap(), 0);
+
+    // Collect reference filestats for ".", "child", and "a/b".
+    let (p, l) = write_path(&mut store, 100, ".");
+    assert_eq!(try_stat.call(&mut store, (0, p, l, 1000)).unwrap(), 0);
+    let (root_ino, root_mtim) = read_ino_and_mtim(&store, 1000);
+    assert_eq!(root_mtim, root_ts as u64);
+
+    let (p, l) = write_path(&mut store, 100, "child");
+    assert_eq!(try_stat.call(&mut store, (0, p, l, 1100)).unwrap(), 0);
+    let (child_ino, child_mtim) = read_ino_and_mtim(&store, 1100);
+    assert_eq!(child_mtim, child_ts as u64);
+    assert_ne!(child_ino, root_ino);
+
+    let (p, l) = write_path(&mut store, 100, "a/b");
+    assert_eq!(try_stat.call(&mut store, (0, p, l, 1200)).unwrap(), 0);
+    let (ab_ino, ab_mtim) = read_ino_and_mtim(&store, 1200);
+    assert_eq!(ab_mtim, ab_ts as u64);
+    assert_ne!(ab_ino, root_ino);
+
+    // 1. `path_filestat_get("child/.", 0)` and `("a/b/.", 0)` return the child metadata, NOT root!
+    let (p, l) = write_path(&mut store, 100, "child/.");
+    assert_eq!(try_stat.call(&mut store, (0, p, l, 1300)).unwrap(), 0);
+    assert_eq!(
+        read_ino_and_mtim(&store, 1300),
+        (child_ino, child_ts as u64)
+    );
+
+    let (p, l) = write_path(&mut store, 100, "a/b/.");
+    assert_eq!(try_stat.call(&mut store, (0, p, l, 1400)).unwrap(), 0);
+    assert_eq!(read_ino_and_mtim(&store, 1400), (ab_ino, ab_ts as u64));
+
+    // "." and "./." still return root metadata cleanly.
+    for dot_path in [".", "./.", "child/.."] {
+        let (p, l) = write_path(&mut store, 100, dot_path);
+        assert_eq!(try_stat.call(&mut store, (0, p, l, 1500)).unwrap(), 0);
+        assert_eq!(read_ino_and_mtim(&store, 1500), (root_ino, root_ts as u64));
+    }
+
+    // 2. `path_filestat_set_times("child/.", 0, ...)` updates `child`, NOT root!
+    let updated_child_ts = 1_700_000_888_000_000_000i64;
+    let (p, l) = write_path(&mut store, 100, "child/.");
+    assert_eq!(
+        try_set_times
+            .call(&mut store, (0, p, l, updated_child_ts))
+            .unwrap(),
+        0
+    );
+    let (p, l) = write_path(&mut store, 100, "child");
+    assert_eq!(try_stat.call(&mut store, (0, p, l, 1600)).unwrap(), 0);
+    assert_eq!(
+        read_ino_and_mtim(&store, 1600),
+        (child_ino, updated_child_ts as u64)
+    );
+    let (p, l) = write_path(&mut store, 100, ".");
+    assert_eq!(try_stat.call(&mut store, (0, p, l, 1700)).unwrap(), 0);
+    assert_eq!(read_ino_and_mtim(&store, 1700), (root_ino, root_ts as u64));
+
+    // 3. `missing/.` -> ENOENT and `file.txt/.` -> ENOTDIR for stat & set_times.
+    let (mp, ml) = write_path(&mut store, 100, "missing/.");
+    assert_eq!(
+        try_stat.call(&mut store, (0, mp, ml, 1800)).unwrap(),
+        Errno::NoEnt.as_i32()
+    );
+    assert_eq!(
+        try_set_times
+            .call(&mut store, (0, mp, ml, updated_child_ts))
+            .unwrap(),
+        Errno::NoEnt.as_i32()
+    );
+
+    let (fp, fl) = write_path(&mut store, 100, "file.txt/.");
+    assert_eq!(
+        try_stat.call(&mut store, (0, fp, fl, 1800)).unwrap(),
+        Errno::NotDir.as_i32()
+    );
+    assert_eq!(
+        try_set_times
+            .call(&mut store, (0, fp, fl, updated_child_ts))
+            .unwrap(),
+        Errno::NotDir.as_i32()
+    );
+
+    // 4. `path_open("child/.", DIRECTORY)` opens `child`, NOT root.
+    let (cp, cl) = write_path(&mut store, 100, "child/.");
+    assert_eq!(
+        open_dir_and_stat.call(&mut store, (cp, cl, 1900)).unwrap(),
+        0
+    );
+    assert_eq!(read_ino_and_mtim(&store, 1900).0, child_ino);
+
+    // 5. `path_remove_directory`, `path_unlink_file`, `path_rename` reject trailing `/.` cleanly.
+    assert_eq!(
+        try_rmdir.call(&mut store, (cp, cl)).unwrap(),
+        Errno::Inval.as_i32()
+    );
+    assert_eq!(
+        try_unlink.call(&mut store, (cp, cl)).unwrap(),
+        Errno::IsDir.as_i32()
+    );
+    let (dp, dl) = write_path(&mut store, 200, "renamed_child");
+    assert_eq!(
+        try_rename.call(&mut store, (cp, cl, dp, dl)).unwrap(),
+        Errno::Busy.as_i32()
+    );
+    let (mp, ml) = write_path(&mut store, 100, "missing/.");
+    assert_eq!(
+        try_rmdir.call(&mut store, (mp, ml)).unwrap(),
+        Errno::NoEnt.as_i32()
+    );
+    let (fp, fl) = write_path(&mut store, 100, "file.txt/.");
+    assert_eq!(
+        try_unlink.call(&mut store, (fp, fl)).unwrap(),
+        Errno::NotDir.as_i32()
+    );
+
+    // Nothing was deleted or moved.
+    assert!(root.join("child").is_dir());
+    assert!(root.join("file.txt").is_file());
+    assert!(!root.join("renamed_child").exists());
+}

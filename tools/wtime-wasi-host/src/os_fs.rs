@@ -464,6 +464,7 @@ mod unix_impl {
             mode,
             resolve: RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
         };
+        let mut eagain_retries = 0u32;
         loop {
             // SAFETY: `dirfd` is open, `rel_path` is NUL-terminated, and `&how` has exact size
             // `size_of::<OpenHow>()` matching Linux `struct open_how`.
@@ -482,6 +483,12 @@ mod unix_impl {
             }
             let err = last_errno();
             if err == libc::EINTR {
+                continue;
+            }
+            // Per `openat2(2)`, `RESOLVE_BENEATH` may return `EAGAIN` if a concurrent rename
+            // elsewhere on the mount races with `..` validation; retry a bounded number of times.
+            if err == libc::EAGAIN && eagain_retries < 16 {
+                eagain_retries += 1;
                 continue;
             }
             return Err(err);
@@ -561,6 +568,7 @@ mod unix_impl {
     }
 
     enum Step {
+        CurrentDir,
         Parent,
         Normal(CString),
     }
@@ -577,16 +585,25 @@ mod unix_impl {
         }
         let trailing_slash = bytes.ends_with(b"/");
         let mut queue = VecDeque::new();
+        let mut last_was_dot = false;
         for seg in bytes.split(|&b| b == b'/') {
-            if seg.is_empty() || seg == b"." {
+            if seg.is_empty() {
                 continue;
             }
+            if seg == b"." {
+                last_was_dot = true;
+                continue;
+            }
+            last_was_dot = false;
             if seg == b".." {
                 queue.push_back(Step::Parent);
             } else {
                 let c = CString::new(seg).map_err(|_| Errno::Inval)?;
                 queue.push_back(Step::Normal(c));
             }
+        }
+        if last_was_dot {
+            queue.push_back(Step::CurrentDir);
         }
         Ok((queue, trailing_slash))
     }
@@ -598,17 +615,27 @@ mod unix_impl {
         if target.starts_with(b"/") {
             return Err(Errno::NotCapable);
         }
+        let target_trailing_slash = target.ends_with(b"/");
         let mut steps = Vec::new();
+        let mut last_was_dot = false;
         for seg in target.split(|&b| b == b'/') {
-            if seg.is_empty() || seg == b"." {
+            if seg.is_empty() {
                 continue;
             }
+            if seg == b"." {
+                last_was_dot = true;
+                continue;
+            }
+            last_was_dot = false;
             if seg == b".." {
                 steps.push(Step::Parent);
             } else {
                 let c = CString::new(seg).map_err(|_| Errno::Inval)?;
                 steps.push(Step::Normal(c));
             }
+        }
+        if (last_was_dot || target_trailing_slash) && queue.is_empty() {
+            steps.push(Step::CurrentDir);
         }
         for step in steps.into_iter().rev() {
             queue.push_front(step);
@@ -649,6 +676,7 @@ mod unix_impl {
         while let Some(step) = queue.pop_front() {
             let is_last = queue.is_empty();
             match step {
+                Step::CurrentDir => {}
                 Step::Parent => {
                     if dir_stack.pop().is_none() {
                         return Err(Errno::NotCapable);
@@ -737,11 +765,11 @@ mod unix_impl {
         let mut dir_stack: Vec<OwnedFd> = Vec::new();
         let mut symlink_hops = MAX_SYMLINK_HOPS;
         let (base_flags, mode) = build_open_flags(opts);
-        let want_dir_or_slash = opts.want_dir || trailing_slash;
 
         while let Some(step) = queue.pop_front() {
             let is_last = queue.is_empty();
             match step {
+                Step::CurrentDir => {}
                 Step::Parent => {
                     if dir_stack.pop().is_none() {
                         return Err(Errno::NotCapable);
@@ -809,19 +837,20 @@ mod unix_impl {
             }
         }
 
-        // Empty step queue (e.g., `"."` or `"sub/.."`): reopen current directory descriptor.
+        // Empty step queue (e.g., `"."`, `"child/."`, or `"sub/.."`): return or reopen
+        // the resolved directory descriptor.
         if opts.want_creat && opts.want_excl {
             return Err(Errno::Exist);
         }
-        if !opts.want_dir && (opts.want_trunc || opts.open_write) {
+        if !opts.want_dir && (opts.want_creat || opts.want_trunc || opts.open_write) {
             return Err(Errno::IsDir);
         }
-        let cur_fd = dir_stack.last().map(|d| d.as_fd()).unwrap_or(root_fd);
-        let dot = c".";
-        let _ = want_dir_or_slash;
+        if let Some(fd) = dir_stack.pop() {
+            return Ok(OpenedPath::Dir(OsDir { fd }));
+        }
         let reopen = openat_raw(
-            cur_fd,
-            dot,
+            root_fd,
+            c".",
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
             0,
         )
@@ -846,16 +875,25 @@ mod unix_impl {
         }
     }
 
+    /// Returns `true` if `path` contains only empty and `"."` segments (e.g., `""`, `"."`,
+    /// `"./"`, `"./."`). Callers must validate leading slashes first.
+    fn is_pure_self_dir(path: &str) -> bool {
+        path.split('/').all(|seg| seg.is_empty() || seg == ".")
+    }
+
     /// Opens a directory strictly beneath `root_fd` using Linux `openat2` (with `ENOSYS`
     /// fallback) or macOS component-by-component traversal.
     fn open_dir_beneath<'a>(
         root_fd: BorrowedFd<'a>,
         rel_dir: &str,
     ) -> Result<DirHandle<'a>, Errno> {
-        if rel_dir.is_empty() || rel_dir == "." {
+        if rel_dir.is_empty() {
             return Ok(DirHandle::Borrowed(root_fd));
         }
         validate_guest_path_basic(rel_dir)?;
+        if is_pure_self_dir(rel_dir) {
+            return Ok(DirHandle::Borrowed(root_fd));
+        }
         if starts_with_parent_escape(rel_dir) {
             return Err(Errno::NotCapable);
         }
@@ -875,15 +913,25 @@ mod unix_impl {
         }
     }
 
-    /// Splits a guest path into `(parent_dir_handle, leaf_name, trailing_slash)` without
-    /// following a symlink in the final leaf component.
+    /// Splits a guest path into either a resolved directory handle (when the path resolves
+    /// purely to the capability root or ends in `"."` / `".."`) or
+    /// `(parent_dir_handle, leaf_name, trailing_slash)` without following a symlink in the
+    /// final normal leaf component.
     ///
     /// On Linux, parent traversal uses `openat2(..., RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)`
     /// (falling back to component walk only on `ENOSYS`). On macOS, parent traversal uses
     /// component-by-component dirfd-stack `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
     enum SplitLeaf<'a> {
+        /// The entire normalized relative path resolves purely to the capability root itself
+        /// (e.g., `"."`, `"./"`, `"./."`).
         SelfDir,
-        ParentDotDot,
+        /// The path ends in `"."` or `".."` after one or more path components and resolves to
+        /// an existing directory strictly beneath `root_fd` (e.g., `"child/."`, `"a/b/."`,
+        /// `"a/.."`, `"a/b/.."`).
+        ResolvedDir {
+            dir: DirHandle<'a>,
+            ends_with_dot: bool,
+        },
         Child {
             parent: DirHandle<'a>,
             leaf: CString,
@@ -901,7 +949,7 @@ mod unix_impl {
         }
         let trailing_slash = guest_path.ends_with('/');
         let trimmed = guest_path.trim_end_matches('/');
-        if trimmed.is_empty() || trimmed == "." {
+        if trimmed.is_empty() || is_pure_self_dir(trimmed) {
             return Ok(SplitLeaf::SelfDir);
         }
         let (parent_str, leaf_str) = match trimmed.rfind('/') {
@@ -909,19 +957,21 @@ mod unix_impl {
             None => ("", trimmed),
         };
         if leaf_str == "." {
-            if path_lexically_escapes(guest_path) {
-                return Err(Errno::NotCapable);
-            }
-            return Ok(SplitLeaf::SelfDir);
+            let dir = open_dir_beneath(root_fd, parent_str)?;
+            return Ok(SplitLeaf::ResolvedDir {
+                dir,
+                ends_with_dot: true,
+            });
         }
         if leaf_str == ".." {
-            if path_lexically_escapes(guest_path) {
-                return Err(Errno::NotCapable);
-            }
-            return Ok(SplitLeaf::ParentDotDot);
+            let dir = open_dir_beneath(root_fd, trimmed)?;
+            return Ok(SplitLeaf::ResolvedDir {
+                dir,
+                ends_with_dot: false,
+            });
         }
         let leaf = CString::new(leaf_str).map_err(|_| Errno::Inval)?;
-        let parent = if parent_str.is_empty() {
+        let parent = if parent_str.is_empty() || is_pure_self_dir(parent_str) {
             DirHandle::Borrowed(root_fd)
         } else {
             open_dir_beneath(root_fd, parent_str)?
@@ -1166,9 +1216,8 @@ mod unix_impl {
             if !effective_follow {
                 return match resolve_parent_and_leaf(self.as_fd(), guest_path)? {
                     SplitLeaf::SelfDir => self.stat_self(),
-                    SplitLeaf::ParentDotDot => {
-                        let h = open_dir_beneath(self.as_fd(), guest_path)?;
-                        let st = fstat_fd(h.as_fd())?;
+                    SplitLeaf::ResolvedDir { dir, .. } => {
+                        let st = fstat_fd(dir.as_fd())?;
                         Ok(stat_to_filestat(&st))
                     }
                     SplitLeaf::Child { parent, leaf, .. } => {
@@ -1219,10 +1268,9 @@ mod unix_impl {
                         }
                         Ok(())
                     }
-                    SplitLeaf::ParentDotDot => {
-                        let h = open_dir_beneath(self.as_fd(), guest_path)?;
+                    SplitLeaf::ResolvedDir { dir, .. } => {
                         if let Some(ts) = times {
-                            futimens_fd(h.as_fd(), &ts)?;
+                            futimens_fd(dir.as_fd(), &ts)?;
                         }
                         Ok(())
                     }
@@ -1283,7 +1331,7 @@ mod unix_impl {
 
         pub(crate) fn create_dir(&self, guest_path: &str) -> Result<(), Errno> {
             match resolve_parent_and_leaf(self.as_fd(), guest_path)? {
-                SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => Err(Errno::Exist),
+                SplitLeaf::SelfDir | SplitLeaf::ResolvedDir { .. } => Err(Errno::Exist),
                 SplitLeaf::Child { parent, leaf, .. } => {
                     // SAFETY: `parent` is an open dir FD and `leaf` is a single NUL-terminated component.
                     let rc =
@@ -1298,7 +1346,15 @@ mod unix_impl {
 
         pub(crate) fn remove_dir(&self, guest_path: &str) -> Result<(), Errno> {
             match resolve_parent_and_leaf(self.as_fd(), guest_path)? {
-                SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => Err(Errno::Busy),
+                SplitLeaf::SelfDir
+                | SplitLeaf::ResolvedDir {
+                    ends_with_dot: true,
+                    ..
+                } => Err(Errno::Inval),
+                SplitLeaf::ResolvedDir {
+                    ends_with_dot: false,
+                    ..
+                } => Err(Errno::Busy),
                 SplitLeaf::Child { parent, leaf, .. } => {
                     // SAFETY: `parent` is an open dir FD and `leaf` is a single NUL-terminated component.
                     let rc = unsafe {
@@ -1318,7 +1374,7 @@ mod unix_impl {
 
         pub(crate) fn unlink_file(&self, guest_path: &str) -> Result<(), Errno> {
             match resolve_parent_and_leaf(self.as_fd(), guest_path)? {
-                SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => Err(Errno::IsDir),
+                SplitLeaf::SelfDir | SplitLeaf::ResolvedDir { .. } => Err(Errno::IsDir),
                 SplitLeaf::Child {
                     parent,
                     leaf,
@@ -1358,11 +1414,11 @@ mod unix_impl {
             new_path: &str,
         ) -> Result<(), Errno> {
             let (old_parent, old_leaf) = match resolve_parent_and_leaf(self.as_fd(), old_path)? {
-                SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => return Err(Errno::Busy),
+                SplitLeaf::SelfDir | SplitLeaf::ResolvedDir { .. } => return Err(Errno::Busy),
                 SplitLeaf::Child { parent, leaf, .. } => (parent, leaf),
             };
             let (new_parent, new_leaf) = match resolve_parent_and_leaf(new_dir.as_fd(), new_path)? {
-                SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => return Err(Errno::Busy),
+                SplitLeaf::SelfDir | SplitLeaf::ResolvedDir { .. } => return Err(Errno::Busy),
                 SplitLeaf::Child { parent, leaf, .. } => (parent, leaf),
             };
             // SAFETY: both parent FDs are open directories and both leaves are single NUL-terminated components.
@@ -1394,12 +1450,12 @@ mod unix_impl {
                 }
             } else {
                 match resolve_parent_and_leaf(self.as_fd(), old_path)? {
-                    SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => return Err(Errno::Perm),
+                    SplitLeaf::SelfDir | SplitLeaf::ResolvedDir { .. } => return Err(Errno::Perm),
                     SplitLeaf::Child { parent, leaf, .. } => (parent, leaf),
                 }
             };
             let (new_parent, new_leaf) = match resolve_parent_and_leaf(new_dir.as_fd(), new_path)? {
-                SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => return Err(Errno::Exist),
+                SplitLeaf::SelfDir | SplitLeaf::ResolvedDir { .. } => return Err(Errno::Exist),
                 SplitLeaf::Child { parent, leaf, .. } => (parent, leaf),
             };
             // SAFETY: both parent FDs are open directories and both leaves are single components.
@@ -1421,7 +1477,7 @@ mod unix_impl {
 
         pub(crate) fn readlink(&self, guest_path: &str) -> Result<Vec<u8>, Errno> {
             match resolve_parent_and_leaf(self.as_fd(), guest_path)? {
-                SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => Err(Errno::Inval),
+                SplitLeaf::SelfDir | SplitLeaf::ResolvedDir { .. } => Err(Errno::Inval),
                 SplitLeaf::Child {
                     parent,
                     leaf,
@@ -1449,7 +1505,7 @@ mod unix_impl {
             }
             let c_target = CString::new(link_target).map_err(|_| Errno::Inval)?;
             match resolve_parent_and_leaf(self.as_fd(), link_path)? {
-                SplitLeaf::SelfDir | SplitLeaf::ParentDotDot => Err(Errno::Exist),
+                SplitLeaf::SelfDir | SplitLeaf::ResolvedDir { .. } => Err(Errno::Exist),
                 SplitLeaf::Child { parent, leaf, .. } => {
                     // SAFETY: `parent` is an open dir FD and both strings are NUL-terminated.
                     let rc = unsafe {
@@ -1686,6 +1742,20 @@ mod unix_impl {
         opts: OpenPathOptions,
     ) -> Result<OpenedPath, Errno> {
         open_path_walk(dir.as_fd(), guest_path, opts)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_walk_stat_path(
+        dir: &OsDir,
+        guest_path: &str,
+        follow_symlinks: bool,
+    ) -> Result<FileStat, Errno> {
+        match walk_to_target(dir.as_fd(), guest_path, follow_symlinks, false)? {
+            WalkOutcome::Dir(h) => Ok(stat_to_filestat(&fstat_fd(h.as_fd())?)),
+            WalkOutcome::Leaf { parent, leaf } => {
+                Ok(stat_to_filestat(&fstatat_nofollow(parent.as_fd(), &leaf)?))
+            }
+        }
     }
 }
 
@@ -2111,6 +2181,368 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         swapper.join().unwrap();
         assert_eq!(fs::read(&outside_secret).unwrap(), b"OUTSIDE_SECRET");
+        let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn trailing_dot_paths_resolve_named_directory_not_root() {
+        let outer = temp_dir("trailing-dot");
+        let jail = outer.join("jail");
+        let outside_dir = outer.join("outside_dir");
+        fs::create_dir_all(jail.join("child")).unwrap();
+        fs::create_dir_all(jail.join("a/b")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(jail.join("file.txt"), b"hello").unwrap();
+
+        symlink("child", jail.join("sym_dir")).unwrap();
+        symlink("file.txt", jail.join("sym_file")).unwrap();
+        symlink(&outside_dir, jail.join("sym_escape")).unwrap();
+        symlink("file.txt/.", jail.join("sym_dot_file")).unwrap();
+        symlink("file.txt/", jail.join("sym_slash_file")).unwrap();
+
+        let dir = OsDir::open_preopen(&jail).unwrap();
+
+        // Assign distinct baseline timestamps to root, child, a, and a/b so timestamp
+        // comparisons are unambiguous on every filesystem.
+        let root_ts = 1_700_000_100_000_000_000u64;
+        let child_ts = 1_700_000_200_000_000_000u64;
+        let a_ts = 1_700_000_300_000_000_000u64;
+        let ab_ts = 1_700_000_400_000_000_000u64;
+        let both = fstflags::ATIM | fstflags::MTIM;
+
+        dir.set_times_self(root_ts, root_ts, both, None).unwrap();
+        dir.set_times_path("child", false, child_ts, child_ts, both, None)
+            .unwrap();
+        dir.set_times_path("a", false, a_ts, a_ts, both, None)
+            .unwrap();
+        dir.set_times_path("a/b", false, ab_ts, ab_ts, both, None)
+            .unwrap();
+
+        let root_st = dir.stat_self().unwrap();
+        let child_st = dir.stat_path("child", false).unwrap();
+        let a_st = dir.stat_path("a", false).unwrap();
+        let ab_st = dir.stat_path("a/b", false).unwrap();
+        assert_ne!(root_st.ino, child_st.ino);
+        assert_ne!(root_st.ino, a_st.ino);
+        assert_ne!(root_st.ino, ab_st.ino);
+        assert_ne!(a_st.ino, ab_st.ino);
+
+        // 1. Root-resolving paths return root metadata cleanly.
+        for root_path in [".", "./", "./.", "././.", "child/..", "child/../."] {
+            for follow in [false, true] {
+                let st = dir.stat_path(root_path, follow).unwrap();
+                assert_eq!(st.ino, root_st.ino, "stat_path({root_path:?}, {follow})");
+                assert_eq!(st.mtim, root_ts, "stat_path({root_path:?}, {follow})");
+                let walk_st = unix_impl::test_walk_stat_path(&dir, root_path, follow).unwrap();
+                assert_eq!(
+                    walk_st.ino, root_st.ino,
+                    "walk_stat({root_path:?}, {follow})"
+                );
+            }
+        }
+
+        // 2. Paths ending in `/.` resolve the named directory, NOT the capability root.
+        for child_path in ["child/.", "child/./", "child/./.", "./child/.", "sym_dir/."] {
+            for follow in [false, true] {
+                let st = dir.stat_path(child_path, follow).unwrap();
+                assert_eq!(st.ino, child_st.ino, "stat_path({child_path:?}, {follow})");
+                assert_eq!(st.mtim, child_ts, "stat_path({child_path:?}, {follow})");
+                assert_ne!(st.ino, root_st.ino);
+                let walk_st = unix_impl::test_walk_stat_path(&dir, child_path, follow).unwrap();
+                assert_eq!(
+                    walk_st.ino, child_st.ino,
+                    "walk_stat({child_path:?}, {follow})"
+                );
+            }
+        }
+
+        for follow in [false, true] {
+            let st_ab = dir.stat_path("a/b/.", follow).unwrap();
+            assert_eq!(st_ab.ino, ab_st.ino);
+            assert_eq!(st_ab.mtim, ab_ts);
+            assert_eq!(
+                unix_impl::test_walk_stat_path(&dir, "a/b/.", follow)
+                    .unwrap()
+                    .ino,
+                ab_st.ino
+            );
+
+            let st_a = dir.stat_path("a/b/..", follow).unwrap();
+            assert_eq!(st_a.ino, a_st.ino);
+            assert_eq!(st_a.mtim, a_ts);
+        }
+
+        // 3. Missing, non-directory, and escaping paths ending in `/.` or `/..` fail cleanly.
+        for follow in [false, true] {
+            assert_eq!(dir.stat_path("missing/.", follow).err(), Some(Errno::NoEnt));
+            assert_eq!(
+                dir.stat_path("missing/..", follow).err(),
+                Some(Errno::NoEnt)
+            );
+            assert_eq!(
+                unix_impl::test_walk_stat_path(&dir, "missing/.", follow).err(),
+                Some(Errno::NoEnt)
+            );
+
+            assert_eq!(
+                dir.stat_path("file.txt/.", follow).err(),
+                Some(Errno::NotDir)
+            );
+            assert_eq!(
+                dir.stat_path("file.txt/./", follow).err(),
+                Some(Errno::NotDir)
+            );
+            assert_eq!(
+                dir.stat_path("file.txt/..", follow).err(),
+                Some(Errno::NotDir)
+            );
+            assert_eq!(
+                dir.stat_path("sym_file/.", follow).err(),
+                Some(Errno::NotDir)
+            );
+            assert_eq!(
+                unix_impl::test_walk_stat_path(&dir, "file.txt/.", follow).err(),
+                Some(Errno::NotDir)
+            );
+            assert_eq!(
+                unix_impl::test_walk_stat_path(&dir, "sym_file/.", follow).err(),
+                Some(Errno::NotDir)
+            );
+
+            for escape in ["sym_escape/.", "../.", "child/../../.", "missing/../../."] {
+                assert_eq!(
+                    dir.stat_path(escape, follow).err(),
+                    Some(Errno::NotCapable),
+                    "stat_path({escape:?}, {follow}) must fail with ENOTCAPABLE"
+                );
+                assert_eq!(
+                    unix_impl::test_walk_stat_path(&dir, escape, follow).err(),
+                    Some(Errno::NotCapable),
+                    "walk_stat({escape:?}, {follow}) must fail with ENOTCAPABLE"
+                );
+            }
+        }
+        assert_eq!(
+            dir.stat_path("sym_dot_file", true).err(),
+            Some(Errno::NotDir)
+        );
+        assert_eq!(
+            dir.stat_path("sym_slash_file", true).err(),
+            Some(Errno::NotDir)
+        );
+        assert_eq!(
+            unix_impl::test_walk_stat_path(&dir, "sym_dot_file", true).err(),
+            Some(Errno::NotDir)
+        );
+        assert_eq!(
+            unix_impl::test_walk_stat_path(&dir, "sym_slash_file", true).err(),
+            Some(Errno::NotDir)
+        );
+
+        // 4. `set_times_path("child/.", false, ...)` updates `child`, NOT root.
+        let new_child_ts = 1_700_000_555_000_000_000u64;
+        dir.set_times_path("child/.", false, new_child_ts, new_child_ts, both, None)
+            .unwrap();
+        assert_eq!(dir.stat_path("child", false).unwrap().mtim, new_child_ts);
+        assert_eq!(dir.stat_self().unwrap().mtim, root_ts);
+
+        let new_ab_ts = 1_700_000_666_000_000_000u64;
+        dir.set_times_path("a/b/.", false, new_ab_ts, new_ab_ts, both, None)
+            .unwrap();
+        assert_eq!(dir.stat_path("a/b", false).unwrap().mtim, new_ab_ts);
+        assert_eq!(dir.stat_path("a", false).unwrap().mtim, a_ts);
+        assert_eq!(dir.stat_self().unwrap().mtim, root_ts);
+
+        for follow in [false, true] {
+            assert_eq!(
+                dir.set_times_path("missing/.", follow, new_child_ts, new_child_ts, both, None),
+                Err(Errno::NoEnt)
+            );
+            assert_eq!(
+                dir.set_times_path("file.txt/.", follow, new_child_ts, new_child_ts, both, None),
+                Err(Errno::NotDir)
+            );
+            assert_eq!(
+                dir.set_times_path(
+                    "sym_escape/.",
+                    follow,
+                    new_child_ts,
+                    new_child_ts,
+                    both,
+                    None
+                ),
+                Err(Errno::NotCapable)
+            );
+        }
+        // Even with flags=0 (no timestamp update requested), missing/file `/.` must fail.
+        assert_eq!(
+            dir.set_times_path("missing/.", false, 0, 0, 0, None),
+            Err(Errno::NoEnt)
+        );
+        assert_eq!(
+            dir.set_times_path("file.txt/.", false, 0, 0, 0, None),
+            Err(Errno::NotDir)
+        );
+
+        let new_root_ts = 1_700_000_777_000_000_000u64;
+        dir.set_times_path(".", false, new_root_ts, new_root_ts, both, None)
+            .unwrap();
+        assert_eq!(dir.stat_self().unwrap().mtim, new_root_ts);
+        assert_eq!(dir.stat_path("child", false).unwrap().mtim, new_child_ts);
+
+        // 5. `open_path` and `open_path_walk` agree on trailing `/.` paths.
+        let dir_opts = OpenPathOptions {
+            follow_symlinks: false,
+            want_dir: true,
+            open_read: true,
+            open_write: false,
+            want_creat: false,
+            want_excl: false,
+            want_trunc: false,
+            fdflags: 0,
+        };
+        let file_read_opts = OpenPathOptions {
+            want_dir: false,
+            ..dir_opts
+        };
+        let creat_opts = OpenPathOptions {
+            want_dir: false,
+            open_write: true,
+            want_creat: true,
+            ..dir_opts
+        };
+        let creat_excl_opts = OpenPathOptions {
+            want_excl: true,
+            ..creat_opts
+        };
+
+        for res in [
+            dir.open_path("child/.", dir_opts),
+            unix_impl::test_open_path_walk(&dir, "child/.", dir_opts),
+        ] {
+            let OpenedPath::Dir(d) = res.unwrap() else {
+                panic!("expected directory for child/.");
+            };
+            assert_eq!(d.stat_self().unwrap().ino, child_st.ino);
+        }
+        for res in [
+            dir.open_path(".", dir_opts),
+            unix_impl::test_open_path_walk(&dir, ".", dir_opts),
+        ] {
+            let OpenedPath::Dir(d) = res.unwrap() else {
+                panic!("expected directory for .");
+            };
+            assert_eq!(d.stat_self().unwrap().ino, root_st.ino);
+        }
+        assert_eq!(
+            dir.open_path("missing/.", creat_opts).err(),
+            Some(Errno::NoEnt)
+        );
+        assert_eq!(
+            unix_impl::test_open_path_walk(&dir, "missing/.", creat_opts).err(),
+            Some(Errno::NoEnt)
+        );
+        assert!(!jail.join("missing").exists());
+
+        assert_eq!(
+            dir.open_path("file.txt/.", file_read_opts).err(),
+            Some(Errno::NotDir)
+        );
+        assert_eq!(
+            unix_impl::test_open_path_walk(&dir, "file.txt/.", file_read_opts).err(),
+            Some(Errno::NotDir)
+        );
+        assert_eq!(
+            dir.open_path("child/.", creat_opts).err(),
+            Some(Errno::IsDir)
+        );
+        assert_eq!(
+            unix_impl::test_open_path_walk(&dir, "child/.", creat_opts).err(),
+            Some(Errno::IsDir)
+        );
+        assert_eq!(
+            dir.open_path("child/.", creat_excl_opts).err(),
+            Some(Errno::Exist)
+        );
+        assert_eq!(
+            unix_impl::test_open_path_walk(&dir, "child/.", creat_excl_opts).err(),
+            Some(Errno::Exist)
+        );
+
+        // 6. Mutating and leaf-only operations reject trailing `/.` with clean POSIX/WASI errnos
+        //    and validate preceding components (`ENOENT` / `ENOTDIR`) without touching targets.
+        assert_eq!(dir.remove_dir("."), Err(Errno::Inval));
+        assert_eq!(dir.remove_dir("./."), Err(Errno::Inval));
+        assert_eq!(dir.remove_dir("child/."), Err(Errno::Inval));
+        assert_eq!(dir.remove_dir("child/./"), Err(Errno::Inval));
+        assert_eq!(dir.remove_dir("child/.."), Err(Errno::Busy));
+        assert_eq!(dir.remove_dir("missing/."), Err(Errno::NoEnt));
+        assert_eq!(dir.remove_dir("file.txt/."), Err(Errno::NotDir));
+
+        assert_eq!(dir.unlink_file("."), Err(Errno::IsDir));
+        assert_eq!(dir.unlink_file("child/."), Err(Errno::IsDir));
+        assert_eq!(dir.unlink_file("missing/."), Err(Errno::NoEnt));
+        assert_eq!(dir.unlink_file("file.txt/."), Err(Errno::NotDir));
+
+        assert_eq!(dir.rename_to(".", &dir, "dest"), Err(Errno::Busy));
+        assert_eq!(dir.rename_to("child/.", &dir, "dest"), Err(Errno::Busy));
+        assert_eq!(dir.rename_to("file.txt", &dir, "child/."), Err(Errno::Busy));
+        assert_eq!(dir.rename_to("missing/.", &dir, "dest"), Err(Errno::NoEnt));
+        assert_eq!(
+            dir.rename_to("file.txt", &dir, "missing/."),
+            Err(Errno::NoEnt)
+        );
+        assert_eq!(
+            dir.rename_to("file.txt/.", &dir, "dest"),
+            Err(Errno::NotDir)
+        );
+        assert_eq!(
+            dir.rename_to("file.txt", &dir, "file.txt/."),
+            Err(Errno::NotDir)
+        );
+
+        assert_eq!(dir.create_dir("."), Err(Errno::Exist));
+        assert_eq!(dir.create_dir("child/."), Err(Errno::Exist));
+        assert_eq!(dir.create_dir("missing/."), Err(Errno::NoEnt));
+        assert_eq!(dir.create_dir("file.txt/."), Err(Errno::NotDir));
+
+        assert_eq!(dir.readlink("."), Err(Errno::Inval));
+        assert_eq!(dir.readlink("child/."), Err(Errno::Inval));
+        assert_eq!(dir.readlink("sym_dir/."), Err(Errno::Inval));
+        assert_eq!(dir.readlink("missing/."), Err(Errno::NoEnt));
+        assert_eq!(dir.readlink("file.txt/."), Err(Errno::NotDir));
+
+        assert_eq!(dir.symlink("file.txt", "."), Err(Errno::Exist));
+        assert_eq!(dir.symlink("file.txt", "child/."), Err(Errno::Exist));
+        assert_eq!(dir.symlink("file.txt", "missing/."), Err(Errno::NoEnt));
+        assert_eq!(dir.symlink("file.txt", "file.txt/."), Err(Errno::NotDir));
+
+        for follow in [false, true] {
+            assert_eq!(dir.link_to("child/.", follow, &dir, "hl"), Err(Errno::Perm));
+            assert_eq!(
+                dir.link_to("missing/.", follow, &dir, "hl"),
+                Err(Errno::NoEnt)
+            );
+            assert_eq!(
+                dir.link_to("file.txt/.", follow, &dir, "hl"),
+                Err(Errno::NotDir)
+            );
+        }
+        assert_eq!(
+            dir.link_to("file.txt", false, &dir, "child/."),
+            Err(Errno::Exist)
+        );
+        assert_eq!(
+            dir.link_to("file.txt", false, &dir, "missing/."),
+            Err(Errno::NoEnt)
+        );
+        assert_eq!(
+            dir.link_to("file.txt", false, &dir, "file.txt/."),
+            Err(Errno::NotDir)
+        );
+
+        assert!(jail.join("child").is_dir());
+        assert!(jail.join("file.txt").is_file());
         let _ = fs::remove_dir_all(&outer);
     }
 }
