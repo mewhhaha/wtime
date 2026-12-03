@@ -1,12 +1,12 @@
 {
   "passed": true,
   "source_stable": true,
-  "source_sha256": "0eb94d704186b730848baf36257074b29319d5a8631816901b7e8b0f97adf4b4",
+  "source_sha256": "5cadfcfbbdbd76d53f8f1197142a5b3bcae7ac24870ada8b08723802a86aed82",
   "architecture": "x86_64",
   "command": [
     "target/evidence/debug/wtime-allocation-check"
   ],
-  "worker_sha256": "612a973b2ec00f8bb1e56bb0d1be085f9a22275ca0cb8d55080871c353144d4b",
+  "worker_sha256": "f48b891e64a0d564defc76ec3c97fdde0c23828cde0c7eed7a9ed577cb836b10",
   "address_space_bytes": 134217728,
   "requested_allocation_bytes": 536870912,
   "executed": 1,
