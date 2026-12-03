@@ -1,6 +1,6 @@
 use super::admission::mem_sig;
 use super::op::RegOp;
-use super::{FastFunction, InnerExit, SlowLoadKind};
+use super::{FastFunction, InnerExit};
 use crate::{ErrorKind, IndexType, Result, Store, allocation_failed, err, range, trap};
 
 #[inline(always)]
@@ -12,19 +12,179 @@ pub(super) fn resolve_mem0(store: &Store, inst_id: usize) -> Option<usize> {
 }
 
 #[inline(always)]
-pub(super) fn try_promote_mem0_dense(store: &mut Store, mem0: Option<usize>) {
-    if let Some(i) = mem0 {
-        store.mems[i].bytes.try_promote_dense();
+pub(super) fn try_promote_inst_mem_dense(store: &mut Store, inst_id: usize, mem: u32) {
+    if let Some(&h) = store.instances[inst_id].mems.get(mem as usize) {
+        let m = &mut store.mems[h.0.index];
+        if m.shared.is_none() {
+            m.bytes.try_promote_dense();
+        }
     }
 }
 
 #[inline(always)]
-pub(super) fn try_promote_mem0_dense_if_written(store: &mut Store, mem0: Option<usize>) {
-    if let Some(i) = mem0
-        && store.mems[i].bytes.has_written_storage()
-    {
-        store.mems[i].bytes.try_promote_dense();
+pub(super) fn try_promote_inst_mems_dense_if_written(store: &mut Store, inst_id: usize) {
+    let mem_count = store.instances[inst_id].mems.len();
+    for mi in 0..mem_count {
+        let idx = store.instances[inst_id].mems[mi].0.index;
+        let m = &mut store.mems[idx];
+        if m.shared.is_none() && m.bytes.has_written_storage() {
+            m.bytes.try_promote_dense();
+        }
     }
+}
+
+/// Resolves an in-bounds mutable byte slice of length `width` inside any unshared
+/// linear memory (`mem >= 0`), promoting active non-shared `mem >= 1` memories up to
+/// `DENSE_MAX_BYTES` cleanly on first in-bounds access. Returns `None` on OOB,
+/// address overflow, shared memory, sparse memory above `DENSE_MAX_BYTES`, or
+/// `!DENSE` memory-0 alias so the caller can fall back to the slow path.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_dense_mem_access<'a, const DENSE: bool>(
+    mem: u32,
+    offset: u64,
+    raw: u64,
+    width: usize,
+    mem0_64: bool,
+    cur_mem0: Option<usize>,
+    mem0_split_idx: usize,
+    p0_slice: &'a mut [u8],
+    mems_before: &'a mut [crate::arena::Slot<crate::Mem>],
+    mems_after: &'a mut [crate::arena::Slot<crate::Mem>],
+    inst_mems: &[crate::Memory],
+    store_id: u64,
+) -> Option<&'a mut [u8]> {
+    let h = *inst_mems.get(mem as usize)?;
+    if h.0.store != store_id {
+        return None;
+    }
+    let idx = h.0.index;
+    if cur_mem0 == Some(idx) {
+        if !DENSE {
+            return None;
+        }
+        let addr = if mem0_64 { raw } else { raw as u32 as u64 };
+        let eff = addr.checked_add(offset)?;
+        let at = usize::try_from(eff).ok()?;
+        let end = at.checked_add(width)?;
+        return p0_slice.get_mut(at..end);
+    }
+    let m = if idx < mem0_split_idx {
+        mems_before.get_mut(idx)?.value_live_mut(h.0.generation)?
+    } else {
+        mems_after
+            .get_mut(idx - mem0_split_idx - 1)?
+            .value_live_mut(h.0.generation)?
+    };
+    if m.shared.is_some() {
+        return None;
+    }
+    let addr = if m.ty.index_type == IndexType::I64 {
+        raw
+    } else {
+        raw as u32 as u64
+    };
+    let eff = addr.checked_add(offset)?;
+    let at = usize::try_from(eff).ok()?;
+    let end = at.checked_add(width)?;
+    if end > m.bytes.len() {
+        return None;
+    }
+    if !m.bytes.is_dense() && !m.bytes.try_promote_dense() {
+        return None;
+    }
+    m.bytes.dense_slice_mut()?.get_mut(at..end)
+}
+
+/// Fast path for `RegOp::MemGen` (`0x28..=0x3e`) across any memory (`mem >= 0`) directly
+/// on contiguous dense slices without exiting `dispatch_inner`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fast_exec_mem_gen<const DENSE: bool>(
+    op: u16,
+    mem: u32,
+    offset: u64,
+    raw: u64,
+    val_reg: u16,
+    regs: &mut [u64],
+    mem0_64: bool,
+    cur_mem0: Option<usize>,
+    mem0_split_idx: usize,
+    p0_slice: &mut [u8],
+    mems_before: &mut [crate::arena::Slot<crate::Mem>],
+    mems_after: &mut [crate::arena::Slot<crate::Mem>],
+    inst_mems: &[crate::Memory],
+    store_id: u64,
+) -> bool {
+    let width = match op {
+        0x28 | 0x2a | 0x34..=0x36 | 0x38 | 0x3e => 4,
+        0x29 | 0x2b | 0x37 | 0x39 => 8,
+        0x2c | 0x2d | 0x30 | 0x31 | 0x3a | 0x3c => 1,
+        0x2e | 0x2f | 0x32 | 0x33 | 0x3b | 0x3d => 2,
+        _ => return false,
+    };
+    let Some(bytes) = resolve_dense_mem_access::<DENSE>(
+        mem,
+        offset,
+        raw,
+        width,
+        mem0_64,
+        cur_mem0,
+        mem0_split_idx,
+        p0_slice,
+        mems_before,
+        mems_after,
+        inst_mems,
+        store_id,
+    ) else {
+        return false;
+    };
+    match op {
+        0x28 | 0x2a | 0x35 => {
+            regs[val_reg as usize] = u32::from_le_bytes(bytes.try_into().unwrap()) as u64;
+        }
+        0x29 | 0x2b => {
+            regs[val_reg as usize] = u64::from_le_bytes(bytes.try_into().unwrap());
+        }
+        0x2c => {
+            regs[val_reg as usize] = bytes[0] as i8 as i32 as u32 as u64;
+        }
+        0x2d | 0x31 => {
+            regs[val_reg as usize] = u64::from(bytes[0]);
+        }
+        0x2e => {
+            regs[val_reg as usize] =
+                u16::from_le_bytes(bytes.try_into().unwrap()) as i16 as i32 as u32 as u64;
+        }
+        0x2f | 0x33 => {
+            regs[val_reg as usize] = u64::from(u16::from_le_bytes(bytes.try_into().unwrap()));
+        }
+        0x30 => {
+            regs[val_reg as usize] = bytes[0] as i8 as i64 as u64;
+        }
+        0x32 => {
+            regs[val_reg as usize] =
+                u16::from_le_bytes(bytes.try_into().unwrap()) as i16 as i64 as u64;
+        }
+        0x34 => {
+            regs[val_reg as usize] =
+                u32::from_le_bytes(bytes.try_into().unwrap()) as i32 as i64 as u64;
+        }
+        0x36 | 0x38 | 0x3e => {
+            bytes.copy_from_slice(&(regs[val_reg as usize] as u32).to_le_bytes());
+        }
+        0x37 | 0x39 => {
+            bytes.copy_from_slice(&regs[val_reg as usize].to_le_bytes());
+        }
+        0x3a | 0x3c => {
+            bytes[0] = regs[val_reg as usize] as u8;
+        }
+        0x3b | 0x3d => {
+            bytes.copy_from_slice(&(regs[val_reg as usize] as u16).to_le_bytes());
+        }
+        _ => return false,
+    }
+    true
 }
 
 #[inline(always)]
@@ -574,36 +734,6 @@ pub(super) fn exec_cold_mem_bulk<const DENSE: bool>(
     #[cfg(test)] has_bulk_cancel_hook: bool,
 ) -> Option<InnerExit> {
     match op {
-        RegOp::MemGen {
-            op: mop,
-            addr,
-            val,
-            arg_idx,
-            src_off,
-        } => {
-            let arg = cur_func.mem_args[arg_idx as usize];
-            let raw = regs[addr as usize];
-            if mop >= 0x36 {
-                Some(InnerExit::SlowStore {
-                    op: mop,
-                    mem: arg.memory,
-                    offset: arg.offset,
-                    raw,
-                    val: regs[val as usize],
-                    src_off,
-                })
-            } else {
-                Some(InnerExit::SlowLoad {
-                    op: mop,
-                    mem: arg.memory,
-                    offset: arg.offset,
-                    raw,
-                    dst: val,
-                    kind: SlowLoadKind::Assign,
-                    src_off,
-                })
-            }
-        }
         RegOp::MemSize { dst, mem } => Some(InnerExit::MemSize { dst, mem }),
         RegOp::MemGrow {
             dst,

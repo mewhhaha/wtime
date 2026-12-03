@@ -2681,3 +2681,1296 @@ fn fast_register_br_on_null_br_on_non_null_call_ref_and_backtraces_parity() {
         );
     }
 }
+
+#[test]
+fn fast_register_multi_memory_dense_promotion_aliasing_memory64_and_traps_parity() {
+    fn memarg(out: &mut Vec<u8>, mem: u32, offset: u64) {
+        if mem == 0 {
+            out.push(0x00);
+        } else {
+            out.push(0x40);
+            leb_u32(out, mem);
+        }
+        // LEB u64 offset
+        let mut v = offset;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    // Imported memories:
+    //   mem 0 ("env", "m0"): 32-bit, min=1, max=2
+    //   mem 3 ("env", "m0_alias"): 32-bit, min=1, max=2 (aliased to same Memory handle as mem 0!)
+    // Defined memories:
+    //   mem 1: 32-bit, min=2, max=DENSE_MAX_BYTES/65536 + 16
+    //   mem 2: 64-bit, min=2, max=DENSE_MAX_BYTES/65536 + 16
+    // Wait: imports come before defined memories in Wasm index space!
+    // So:
+    //   mem 0 = import "env"."m0" (32-bit, 1 page)
+    //   mem 1 = import "env"."m0_alias" (32-bit, 1 page — same Store handle as mem 0!)
+    //   mem 2 = defined 32-bit (2 pages, max > DENSE_MAX_BYTES)
+    //   mem 3 = defined 64-bit (2 pages, max > DENSE_MAX_BYTES)
+    let max_pages = (crate::linear::DENSE_MAX_BYTES / 65536 + 16) as u32;
+    let mut type_sec = vec![5];
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7e]); // 0: (i32) -> i64 ("copy_and_hash")
+    type_sec.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7f]); // 1: (i64) -> i32 ("mem3_rw_i64")
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 2: (i32) -> i32 ("alias_rw" / "trap_wrap" / "grow_m2")
+    type_sec.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7e]); // 3: (i64) -> i64 ("mem3_trap_ovf")
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 4: (i32) -> i32 ("cancel_loop")
+
+    let mut imp_sec = vec![2];
+    for name in ["m0", "m0_alias"] {
+        imp_sec.extend_from_slice(&[3, b'e', b'n', b'v', name.len() as u8]);
+        imp_sec.extend_from_slice(name.as_bytes());
+        imp_sec.extend_from_slice(&[0x02, 0x01, 1, 2]); // memory32 min=1 max=2
+    }
+
+    let func_sec = vec![8, 0, 1, 2, 2, 2, 3, 4, 2];
+
+    let mut mem_sec = vec![2];
+    mem_sec.push(0x01); // mem 2: memory32 with max
+    leb_u32(&mut mem_sec, 2);
+    leb_u32(&mut mem_sec, max_pages);
+    mem_sec.push(0x05); // mem 3: memory64 with max
+    leb_u32(&mut mem_sec, 2);
+    leb_u32(&mut mem_sec, max_pages);
+
+    let mut exp_sec = vec![10];
+    for (name, kind, idx) in [
+        ("mem2", 2u8, 2u32),
+        ("mem3", 2, 3),
+        ("copy_and_hash", 0, 0),
+        ("mem3_rw_i64", 0, 1),
+        ("alias_rw", 0, 2),
+        ("trap_inner", 0, 3),
+        ("trap_outer", 0, 4),
+        ("mem3_trap_ovf", 0, 5),
+        ("cancel_loop", 0, 6),
+        ("grow_m2", 0, 7),
+    ] {
+        leb_u32(&mut exp_sec, name.len() as u32);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(kind);
+        leb_u32(&mut exp_sec, idx);
+    }
+
+    // Body 0 ("copy_and_hash"): (n: i32) -> i64
+    // Writes i32/i64/f32/f64/i8/i16/v128 into mem2 (32-bit) and mem3 (64-bit) in a loop,
+    // reads them back (signed & unsigned, splat & lane), mixes into i64 accumulator!
+    // Locals: 1:i32 (i), 2:i64 (acc), 3:v128 (vec)
+    let mut b0 = Vec::new();
+    b0.extend_from_slice(&[0x03, 0x40]); // loop
+    // mem2[i*16] = i * 0x01020304 + 0x80 (i32.store mem2)
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74]); // off = i << 4
+    b0.extend_from_slice(&[
+        0x20, 1, 0x41, 0x84, 0x86, 0x88, 0x08, 0x6c, 0x41, 0x80, 0x01, 0x6a,
+    ]);
+    b0.push(0x36);
+    memarg(&mut b0, 2, 0);
+    // mem2[i*16 + 4] = f32.convert_i32_s(i) (f32.store mem2)
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74, 0x20, 1, 0xb2, 0x38]);
+    memarg(&mut b0, 2, 4);
+    // mem2[i*16 + 8] = f64.convert_i32_s(i - 5) (f64.store mem2)
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74, 0x20, 1, 0x41, 5, 0x6b, 0xb7, 0x39]);
+    memarg(&mut b0, 2, 8);
+    // v128.load mem2[i*16] -> store into mem3[i*16] (i64 addr!)
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74, 0xad]); // i64.extend_i32_u(off)
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74]);
+    simd_op(&mut b0, 0x00); // v128.load mem2
+    memarg(&mut b0, 2, 0);
+    simd_op(&mut b0, 0x0b); // v128.store mem3
+    memarg(&mut b0, 3, 0);
+    // Read back signed/unsigned narrow loads from mem2 & mem3 + v128.load32_splat + v128.load16_lane
+    // acc += i64.load32_s mem3[off] + i64.extend_i32_s(i32.load8_s mem2[off]) + i64.extend_i32_s(i32.load16_s mem2[off+2])
+    b0.extend_from_slice(&[0x20, 2]);
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74, 0xad, 0x34]); // i64.load32_s mem3
+    memarg(&mut b0, 3, 0);
+    b0.push(0x7c);
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74, 0x2c]); // i32.load8_s mem2
+    memarg(&mut b0, 2, 0);
+    b0.extend_from_slice(&[0xac, 0x7c]);
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74, 0x2e]); // i32.load16_s mem2
+    memarg(&mut b0, 2, 2);
+    b0.extend_from_slice(&[0xac, 0x7c]);
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74, 0xad, 0x29]); // i64.load mem3[off+8]
+    memarg(&mut b0, 3, 8);
+    b0.push(0x85); // xor
+    // v128.load32_splat mem3[off] -> v128.load16_lane lane=5 mem2[off+4] -> i64x2.extract_lane 1
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74]);
+    b0.extend_from_slice(&[0x20, 1, 0x41, 4, 0x74, 0xad]);
+    simd_op(&mut b0, 0x09); // v128.load32_splat mem3
+    memarg(&mut b0, 3, 0);
+    simd_op(&mut b0, 0x55); // v128.load16_lane mem2 lane 5
+    memarg(&mut b0, 2, 4);
+    b0.push(5);
+    simd_op(&mut b0, 0x1d); // i64x2.extract_lane 1
+    b0.push(1);
+    b0.extend_from_slice(&[0x7c, 0x21, 2]); // acc += ...
+    // i += 1; br_if (i < n)
+    b0.extend_from_slice(&[
+        0x20, 1, 0x41, 1, 0x6a, 0x22, 1, 0x20, 0, 0x49, 0x0d, 0, 0x0b,
+    ]);
+    b0.extend_from_slice(&[0x20, 2]);
+
+    // Body 1 ("mem3_rw_i64"): (addr: i64) -> i32
+    // Stores 0x55aa1234 at mem3[addr] and loads it back (tests 4GiB OOB on memory64 mem >= 1!)
+    let mut b1 = Vec::new();
+    b1.extend_from_slice(&[0x20, 0, 0x41, 0xb4, 0xa4, 0xa8, 0xad, 0x05, 0x36]);
+    memarg(&mut b1, 3, 0);
+    b1.extend_from_slice(&[0x20, 0, 0x28]);
+    memarg(&mut b1, 3, 0);
+
+    // Body 2 ("alias_rw"): (val: i32) -> i32
+    // Writes val to mem0[16], reads from mem1 (alias of mem0)[16], writes val^0xff to mem1[20], reads mem0[20]
+    let mut b2 = Vec::new();
+    b2.extend_from_slice(&[0x41, 16, 0x20, 0, 0x36, 0, 0]); // mem0[16] = val
+    b2.extend_from_slice(&[0x41, 20, 0x20, 0, 0x41, 0xff, 0x01, 0x73, 0x36]); // mem1[20] = val ^ 0xff
+    memarg(&mut b2, 1, 0);
+    b2.extend_from_slice(&[0x41, 16, 0x28]); // mem1[16]
+    memarg(&mut b2, 1, 0);
+    b2.extend_from_slice(&[0x41, 20, 0x28, 0, 0, 0x6a]); // + mem0[20]
+
+    // Body 3 ("trap_inner"): (addr: i32) -> i32 -> i32.load mem2[addr]
+    let mut b3 = Vec::new();
+    b3.extend_from_slice(&[0x20, 0, 0x28]);
+    memarg(&mut b3, 2, 0);
+
+    // Body 4 ("trap_outer"): (addr: i32) -> i32 -> calls trap_inner(addr) + 1
+    let b4 = vec![0x20, 0, 0x10, 3, 0x41, 1, 0x6a];
+
+    // Body 5 ("mem3_trap_ovf"): (addr: i64) -> i64 -> i64.load mem3[addr + 8]
+    let mut b5 = Vec::new();
+    b5.extend_from_slice(&[0x20, 0, 0x29]);
+    memarg(&mut b5, 3, 8);
+
+    // Body 6 ("cancel_loop"): (iters: i32) -> i32 (touches mem2 in a loop for cancellation parity)
+    let mut b6 = Vec::new();
+    b6.extend_from_slice(&[0x03, 0x40]);
+    b6.extend_from_slice(&[0x41, 0, 0x41, 0, 0x28]);
+    memarg(&mut b6, 2, 0);
+    b6.extend_from_slice(&[0x41, 1, 0x6a, 0x36]);
+    memarg(&mut b6, 2, 0);
+    b6.extend_from_slice(&[0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0, 0x0b]);
+    b6.extend_from_slice(&[0x41, 0, 0x28]);
+    memarg(&mut b6, 2, 0);
+
+    // Body 7 ("grow_m2"): (pages: i32) -> i32 { memory.grow 2 }
+    let b7 = vec![0x20, 0, 0x40, 2];
+
+    let mut code_sec = vec![8];
+    code_sec.extend_from_slice(&body(&[(1, 0x7f), (1, 0x7e), (1, 0x7b)], &b0));
+    code_sec.extend_from_slice(&body(&[], &b1));
+    code_sec.extend_from_slice(&body(&[], &b2));
+    code_sec.extend_from_slice(&body(&[], &b3));
+    code_sec.extend_from_slice(&body(&[], &b4));
+    code_sec.extend_from_slice(&body(&[], &b5));
+    code_sec.extend_from_slice(&body(&[], &b6));
+    code_sec.extend_from_slice(&body(&[], &b7));
+
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(2, &imp_sec),
+        sec(3, &func_sec),
+        sec(5, &mem_sec),
+        sec(7, &exp_sec),
+        sec(10, &code_sec),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy, fuel: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.max_memory_bytes = (crate::linear::DENSE_MAX_BYTES + (4 << 20)) as u64;
+        cfg.limits.max_store_memory_bytes = (crate::linear::DENSE_MAX_BYTES + (8 << 20)) as u64;
+        cfg.limits.fuel = fuel;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..8 {
+                assert!(is_admitted(&m, b), "multi-mem body {b} must be admitted");
+                let ff = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "multi-mem body {b} must compile with zero RegOp::Bail"
+                );
+            }
+        }
+        let mut st = Store::new(&eng);
+        let shared_m0 = st
+            .create_memory(crate::MemoryType {
+                limits: crate::Limits {
+                    min: 1,
+                    max: Some(2),
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let mut lnk = Linker::new(&eng);
+        lnk.define("env", "m0", External::Memory(shared_m0))
+            .unwrap();
+        lnk.define("env", "m0_alias", External::Memory(shared_m0))
+            .unwrap();
+        let ins = lnk.instantiate(&mut st, &m).unwrap();
+        let External::Memory(m2) = ins.export(&st, "mem2").unwrap() else {
+            panic!();
+        };
+        let External::Memory(m3) = ins.export(&st, "mem3").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_hash) = ins.export(&st, "copy_and_hash").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_m3) = ins.export(&st, "mem3_rw_i64").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_alias) = ins.export(&st, "alias_rw").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_trap) = ins.export(&st, "trap_outer").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_ovf) = ins.export(&st, "mem3_trap_ovf").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_grow_m2) = ins.export(&st, "grow_m2").unwrap() else {
+            panic!();
+        };
+
+        // OOB trap on fresh sparse mem2 MUST NOT promote mem2 to dense!
+        let r_oob_fresh = st.invoke(f_trap, &[Value::I32(131_072)]);
+        let f_oob_fresh = st.current_fuel;
+        if policy == ExecutionPolicy::Register {
+            assert!(
+                !st.mems[m2.0.index].bytes.is_dense(),
+                "OOB trap on sparse mem2 must not promote it"
+            );
+        }
+
+        // First in-bounds multi-memory loop promotes mem2 & mem3 to dense cleanly!
+        let r_hash = st.invoke(f_hash, &[Value::I32(64)]);
+        let f_hash_rem = st.current_fuel;
+        if policy == ExecutionPolicy::Register && fuel.is_none() {
+            assert!(
+                st.mems[m2.0.index].bytes.is_dense(),
+                "mem2 <= DENSE_MAX_BYTES must promote to dense"
+            );
+            assert!(
+                st.mems[m3.0.index].bytes.is_dense(),
+                "mem3 (memory64) <= DENSE_MAX_BYTES must promote to dense"
+            );
+        }
+
+        // Aliased mem0/mem1 fast-path parity!
+        let r_alias = st.invoke(f_alias, &[Value::I32(0x1234_5678)]);
+        let f_alias_rem = st.current_fuel;
+
+        // memory64 mem3: in-bounds edge + 4 GiB OOB + u64 overflow!
+        let r_m3_ok = st.invoke(f_m3, &[Value::I64(131_068)]);
+        let r_m3_4gib = st.invoke(f_m3, &[Value::I64(1i64 << 32)]);
+        let r_m3_ovf = st.invoke(f_ovf, &[Value::I64((u64::MAX - 4) as i64)]);
+
+        // Grow mem2 past DENSE_MAX_BYTES -> demotes cleanly to sparse and still matches Decoded!
+        let r_after_demote = if fuel.is_none() {
+            let grow_pages = (crate::linear::DENSE_MAX_BYTES / 65536) as i32;
+            st.invoke(f_grow_m2, &[Value::I32(grow_pages)]).unwrap();
+            if policy == ExecutionPolicy::Register {
+                assert!(
+                    !st.mems[m2.0.index].bytes.is_dense(),
+                    "mem2 grown past DENSE_MAX_BYTES must demote cleanly to sparse"
+                );
+            }
+            let high_addr = (crate::linear::DENSE_MAX_BYTES + 4096) as i32;
+            st.invoke(f_trap, &[Value::I32(high_addr)])
+        } else {
+            Ok(RunOutcome::Returned(vec![]))
+        };
+
+        vec![
+            (r_oob_fresh, f_oob_fresh),
+            (r_hash, f_hash_rem),
+            (r_alias, f_alias_rem),
+            (r_m3_ok, None),
+            (r_m3_4gib, None),
+            (r_m3_ovf, None),
+            (r_after_demote, None),
+        ]
+    };
+
+    let dec = run_case(ExecutionPolicy::Decoded, None);
+    let reg = run_case(ExecutionPolicy::Register, None);
+    assert_eq!(dec, reg);
+
+    // Check exact 2-frame trap backtrace on mem2 OOB trap!
+    let oob_err = reg[0].0.as_ref().unwrap_err();
+    assert_eq!(oob_err.trap_code, Some(crate::TrapCode::MemoryOutOfBounds));
+    assert_eq!(oob_err.backtrace().len(), 2);
+    assert_eq!(
+        oob_err.backtrace()[0].func_name.as_deref(),
+        Some("trap_inner")
+    );
+    assert_eq!(
+        oob_err.backtrace()[1].func_name.as_deref(),
+        Some("trap_outer")
+    );
+    assert_eq!(
+        reg[4].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+    assert_eq!(
+        reg[5].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+
+    // Step-by-step fuel parity across multi-memory execution and traps!
+    for fuel in [0u64, 1, 2, 3, 4, 5, 10, 25, 50, 120, 500] {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel)),
+            run_case(ExecutionPolicy::Register, Some(fuel)),
+            "multi-memory fuel parity mismatch at fuel={fuel}"
+        );
+    }
+
+    // Cancellation parity in multi-memory loop!
+    for policy in [ExecutionPolicy::Decoded, ExecutionPolicy::Register] {
+        let cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        let mut st = Store::new(&eng);
+        let shared_m0 = st
+            .create_memory(crate::MemoryType {
+                limits: crate::Limits {
+                    min: 1,
+                    max: Some(2),
+                },
+                ..Default::default()
+            })
+            .unwrap();
+        let mut lnk = Linker::new(&eng);
+        lnk.define("env", "m0", External::Memory(shared_m0))
+            .unwrap();
+        lnk.define("env", "m0_alias", External::Memory(shared_m0))
+            .unwrap();
+        let ins = lnk.instantiate(&mut st, &m).unwrap();
+        let External::Func(f_cancel) = ins.export(&st, "cancel_loop").unwrap() else {
+            panic!();
+        };
+        st.cancellation.cancel();
+        let err = st.invoke(f_cancel, &[Value::I32(1000)]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ResourceLimit);
+    }
+}
+
+#[test]
+fn fast_register_wasmgc_i31_struct_array_roots_fuel_and_backtraces_parity() {
+    // Type section:
+    //   Rec group (type 0..=7):
+    //     0: struct $node (
+    //          0: (mut i32), 1: (mut i64), 2: (mut f32), 3: (mut f64),
+    //          4: (mut v128), 5: (mut i8), 6: (mut i16),
+    //          7: (mut (ref null 0)), 8: (mut (ref null i31))
+    //        )
+    //     1: array $arr_i8  (mut i8)
+    //     2: array $arr_i16 (mut i16)
+    //     3: array $arr_i32 (mut i32)
+    //     4: array $arr_v128 (mut v128)
+    //     5: array $arr_ref (mut (ref null 0))
+    //   Functions (types 6..=15):
+    //     6: () -> ()                             (host_gc)
+    //     7: (i32) -> (ref 0)                     (make_list)
+    //     8: (i32) -> (ref 1)                     (make_arr_i8)
+    //     9: (i32) -> (ref 2)                     (make_arr_i16)
+    //    10: (i32) -> (ref 3)                     (make_arr_i32)
+    //    11: (i32) -> (ref 4)                     (make_arr_v128)
+    //    12: (i32, (ref null 0)) -> (ref 5)       (make_arr_ref)
+    //    13: (i32) -> i32                         (i31_edge_ops / trap_null_i31 / trap_null_struct)
+    //    14: ((ref null 0)) -> i64                (walk_and_mutate_list)
+    //    15: ((ref 1), (ref 2), (ref 3), (ref 4), (ref 5)) -> i64 (array_all_ops)
+    //    16: ((ref null 3), i32) -> i32           (array_oob_inner / array_oob_outer)
+    //    17: ((ref null 0)) -> i32                (struct_null_inner / struct_null_outer)
+    let mut type_sec = Vec::new();
+    leb_u32(&mut type_sec, 13); // 1 rec group (6 types) + 12 func types = 13 entries
+    // Rec group of 6 GC types (indices 0..=5):
+    type_sec.extend_from_slice(&[0x4e, 6]);
+    // 0: struct $node (9 mutable fields)
+    type_sec.extend_from_slice(&[
+        0x5f, 9, // struct with 9 fields
+        0x7f, 0x01, // 0: mut i32
+        0x7e, 0x01, // 1: mut i64
+        0x7d, 0x01, // 2: mut f32
+        0x7c, 0x01, // 3: mut f64
+        0x7b, 0x01, // 4: mut v128
+        0x78, 0x01, // 5: mut i8
+        0x77, 0x01, // 6: mut i16
+        0x63, 0x00, 0x01, // 7: mut (ref null 0)
+        0x63, 0x6c, 0x01, // 8: mut (ref null i31)
+    ]);
+    // 1: array (mut i8)
+    type_sec.extend_from_slice(&[0x5e, 0x78, 0x01]);
+    // 2: array (mut i16)
+    type_sec.extend_from_slice(&[0x5e, 0x77, 0x01]);
+    // 3: array (mut i32)
+    type_sec.extend_from_slice(&[0x5e, 0x7f, 0x01]);
+    // 4: array (mut v128)
+    type_sec.extend_from_slice(&[0x5e, 0x7b, 0x01]);
+    // 5: array (mut (ref null 0))
+    type_sec.extend_from_slice(&[0x5e, 0x63, 0x00, 0x01]);
+    // 6: () -> ()
+    type_sec.extend_from_slice(&[0x60, 0, 0]);
+    // 7: (i32) -> (ref 0)
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x64, 0]);
+    // 8: (i32) -> (ref 1)
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x64, 1]);
+    // 9: (i32) -> (ref 2)
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x64, 2]);
+    // 10: (i32) -> (ref 3)
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x64, 3]);
+    // 11: (i32) -> (ref 4)
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x64, 4]);
+    // 12: (i32, (ref null 0)) -> (ref 5)
+    type_sec.extend_from_slice(&[0x60, 2, 0x7f, 0x63, 0, 1, 0x64, 5]);
+    // 13: (i32) -> i32
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
+    // 14: ((ref null 0)) -> i64
+    type_sec.extend_from_slice(&[0x60, 1, 0x63, 0, 1, 0x7e]);
+    // 15: ((ref 1), (ref 2), (ref 3), (ref 4), (ref 5)) -> i64
+    type_sec.extend_from_slice(&[
+        0x60, 5, 0x64, 1, 0x64, 2, 0x64, 3, 0x64, 4, 0x64, 5, 1, 0x7e,
+    ]);
+    // 16: ((ref null 3), i32) -> i32
+    type_sec.extend_from_slice(&[0x60, 2, 0x63, 3, 0x7f, 1, 0x7f]);
+    // 17: ((ref null 0)) -> i32
+    type_sec.extend_from_slice(&[0x60, 1, 0x63, 0, 1, 0x7f]);
+
+    // Import 0: env.host_gc : () -> () (type 6)
+    let mut imp_sec = vec![1, 3, b'e', b'n', b'v', 7];
+    imp_sec.extend_from_slice(b"host_gc");
+    imp_sec.extend_from_slice(&[0x00, 6]);
+
+    // Defined functions (indices 1..=14, bodies 0..=13):
+    //   1 (b0, ty 7):  make_list(n) -> (ref 0)            [allocating -> Decoded]
+    //   2 (b1, ty 8):  make_arr_i8(n) -> (ref 1)          [allocating -> Decoded]
+    //   3 (b2, ty 9):  make_arr_i16(n) -> (ref 2)         [allocating -> Decoded]
+    //   4 (b3, ty 10): make_arr_i32(n) -> (ref 3)         [allocating -> Decoded]
+    //   5 (b4, ty 11): make_arr_v128(n) -> (ref 4)        [allocating -> Decoded]
+    //   6 (b5, ty 12): make_arr_ref(n, node) -> (ref 5)   [allocating -> Decoded]
+    //   7 (b6, ty 13): i31_edge_ops(x) -> i32             [FAST, zero bail]
+    //   8 (b7, ty 13): trap_null_i31(signed) -> i32       [FAST, zero bail]
+    //   9 (b8, ty 14): walk_and_mutate_list(head) -> i64  [FAST, zero bail]
+    //  10 (b9, ty 15): array_all_ops(...) -> i64          [FAST, zero bail]
+    //  11 (b10, ty 16): array_oob_inner(arr, idx) -> i32  [FAST, zero bail]
+    //  12 (b11, ty 16): array_oob_outer(arr, idx) -> i32  [FAST, zero bail]
+    //  13 (b12, ty 17): struct_null_inner(node) -> i32    [FAST, zero bail]
+    //  14 (b13, ty 17): struct_null_outer(node) -> i32    [FAST, zero bail]
+    let func_sec = vec![14, 7, 8, 9, 10, 11, 12, 13, 13, 14, 15, 16, 16, 17, 17];
+
+    let mut exp_sec = vec![14];
+    for (name, idx) in [
+        ("make_list", 1u32),
+        ("make_arr_i8", 2),
+        ("make_arr_i16", 3),
+        ("make_arr_i32", 4),
+        ("make_arr_v128", 5),
+        ("make_arr_ref", 6),
+        ("i31_edge_ops", 7),
+        ("trap_null_i31", 8),
+        ("walk_and_mutate_list", 9),
+        ("array_all_ops", 10),
+        ("array_oob_inner", 11),
+        ("array_oob_outer", 12),
+        ("struct_null_inner", 13),
+        ("struct_null_outer", 14),
+    ] {
+        leb_u32(&mut exp_sec, name.len() as u32);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(0x00);
+        leb_u32(&mut exp_sec, idx);
+    }
+
+    // b0: make_list(n): builds linked list of n+1 nodes (tail -> ... -> head)
+    // locals: 1: (ref null 0) head, 2: i32 i
+    let b0 = {
+        let mut p = Vec::new();
+        p.push(2); // 2 local decls
+        p.extend_from_slice(&[1, 0x63, 0]); // local 1: (ref null 0)
+        p.extend_from_slice(&[1, 0x7f]); // local 2: i32
+        p.extend_from_slice(&[0x03, 0x40]); // loop
+        // push 9 fields for struct.new 0:
+        p.extend_from_slice(&[0x20, 2]); // 0: i32 = i
+        p.extend_from_slice(&[0x20, 2, 0xac, 0x42, 10, 0x7e]); // 1: i64 = i * 10
+        p.extend_from_slice(&[0x20, 2, 0xb2]); // 2: f32 = f32(i)
+        p.extend_from_slice(&[0x20, 2, 0xb7]); // 3: f64 = f64(i)
+        p.extend_from_slice(&[0x20, 2]);
+        simd_op(&mut p, 0x11); // 4: v128 = i32x4.splat(i)
+        p.extend_from_slice(&[0x20, 2, 0x41, 0xfb, 0x00, 0x6a]); // 5: i8 = i + 123 (crosses 0x80!)
+        p.extend_from_slice(&[0x20, 2, 0x41, 0xfe, 0xff, 0x01, 0x6a]); // 6: i16 = i + 32766 (crosses 0x8000!)
+        p.extend_from_slice(&[0x20, 1]); // 7: next = head
+        p.extend_from_slice(&[0x20, 2, 0x41, 0x7f, 0x6b, 0xfb, 0x1c]); // 8: i31 = ref.i31(i - 1)
+        p.extend_from_slice(&[0xfb, 0x00, 0, 0x21, 1]); // head = struct.new 0
+        p.extend_from_slice(&[
+            0x20, 2, 0x41, 1, 0x6a, 0x22, 2, 0x20, 0, 0x49, 0x0d, 0, 0x0b,
+        ]);
+        p.extend_from_slice(&[0x20, 1, 0xd4, 0x0b]); // ref.as_non_null head; end
+        let mut out = Vec::new();
+        leb_u32(&mut out, p.len() as u32);
+        out.extend_from_slice(&p);
+        out
+    };
+    let b1 = body(&[], &[0x20, 0, 0xfb, 0x07, 1]); // array.new_default 1
+    let b2 = body(&[], &[0x20, 0, 0xfb, 0x07, 2]); // array.new_default 2
+    let b3 = body(&[], &[0x20, 0, 0xfb, 0x07, 3]); // array.new_default 3
+    let b4 = body(&[], &[0x20, 0, 0xfb, 0x07, 4]); // array.new_default 4
+    let b5 = body(&[], &[0x20, 1, 0x20, 0, 0xfb, 0x06, 5]); // array.new 5
+
+    // b6 ("i31_edge_ops"): (x: i32) -> i32
+    // local 1: (ref null i31)
+    // r = ref.i31(x); return (i31.get_s(r) ^ (i31.get_u(r) << 1)) + ref.eq(r, ref.i31(x ^ 0x80000000))
+    let b6 = {
+        let mut p = Vec::new();
+        p.extend_from_slice(&[1, 1, 0x63, 0x6c]); // local 1: (ref null i31)
+        p.extend_from_slice(&[0x20, 0, 0xfb, 0x1c, 0x21, 1]); // local 1 = ref.i31(x)
+        p.extend_from_slice(&[0x20, 1, 0xfb, 0x1d]); // i31.get_s
+        p.extend_from_slice(&[0x20, 1, 0xfb, 0x1e, 0x41, 1, 0x74, 0x73]); // ^ (i31.get_u << 1)
+        p.extend_from_slice(&[0x20, 1, 0x20, 0, 0x41, 0x80, 0x80, 0x80, 0x80, 0x78, 0x73]); // x ^ -2147483648
+        p.extend_from_slice(&[0xfb, 0x1c, 0xd3, 0x6a, 0x0b]); // ref.i31; ref.eq; i32.add; end
+        let mut out = Vec::new();
+        leb_u32(&mut out, p.len() as u32);
+        out.extend_from_slice(&p);
+        out
+    };
+
+    // b7 ("trap_null_i31"): (signed: i32) -> i32
+    let b7 = body(
+        &[],
+        &[
+            0x20, 0, 0x04, 0x7f, // if (result i32)
+            0xd0, 0x6c, 0xfb, 0x1d, // ref.null i31; i31.get_s
+            0x05, // else
+            0xd0, 0x6c, 0xfb, 0x1e, // ref.null i31; i31.get_u
+            0x0b,
+        ],
+    );
+
+    // b8 ("walk_and_mutate_list"): (head: (ref null 0)) -> i64
+    // Traverses linked list, calls host_gc() every node (testing GC rooting of ref_bank!),
+    // mutates every field type (i32, i64, f32, f64, v128, i8, i16, i31ref), reads them back
+    // (including signed & unsigned packed i8/i16), and self-overwrites `head = head.next`!
+    // locals: 1: i64 acc, 2: (ref null 0) cur
+    let b8 = {
+        let mut p = Vec::new();
+        p.push(2);
+        p.extend_from_slice(&[1, 0x7e]); // local 1: i64
+        p.extend_from_slice(&[1, 0x63, 0]); // local 2: (ref null 0)
+        p.extend_from_slice(&[0x20, 0, 0x21, 2]); // cur = head
+        p.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block $done { loop $lp {
+        p.extend_from_slice(&[0x20, 2, 0xd1, 0x0d, 1]); // if ref.is_null(cur) br $done
+        // Call host_gc() while `head` (local 0) and `cur` (local 2) are ONLY rooted in ref_bank!
+        p.extend_from_slice(&[0x10, 0]);
+        // Mutate packed i8 field 5: cur.f5 = cur.f5_u + 0x103 (tests packing mask & 0xff)
+        p.extend_from_slice(&[
+            0x20, 2, 0x20, 2, 0xfb, 0x04, 0, 5, 0x41, 0x83, 0x02, 0x6a, 0xfb, 0x05, 0, 5,
+        ]);
+        // Mutate packed i16 field 6: cur.f6 = cur.f6_u + 0x10005 (tests packing mask & 0xffff)
+        p.extend_from_slice(&[
+            0x20, 2, 0x20, 2, 0xfb, 0x04, 0, 6, 0x41, 0x85, 0x80, 0x04, 0x6a, 0xfb, 0x05, 0, 6,
+        ]);
+        // Mutate v128 field 4: cur.f4 = cur.f4 + splat(1)
+        p.extend_from_slice(&[0x20, 2, 0x20, 2, 0xfb, 0x02, 0, 4, 0x41, 1]);
+        simd_op(&mut p, 0x11);
+        simd_op(&mut p, 0xae); // i32x4.add
+        p.extend_from_slice(&[0xfb, 0x05, 0, 4]);
+        // Mutate i31 field 8: cur.f8 = ref.i31(i31.get_s(cur.f8) - 2)
+        p.extend_from_slice(&[
+            0x20, 2, 0x20, 2, 0xfb, 0x02, 0, 8, 0xfb, 0x1d, 0x41, 2, 0x6b, 0xfb, 0x1c, 0xfb, 0x05,
+            0, 8,
+        ]);
+        // Accumulate ALL fields into local 1:
+        p.extend_from_slice(&[0x20, 1]);
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x02, 0, 0, 0xac, 0x7c]); // + f0 (i32)
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x02, 0, 1, 0x7c]); // + f1 (i64)
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x02, 0, 2, 0xbc, 0xad, 0x7c]); // + f2 (f32 bits)
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x02, 0, 3, 0xbd, 0x85]); // ^ f3 (f64 bits)
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x02, 0, 4]);
+        simd_op(&mut p, 0x1d); // i64x2.extract_lane 0
+        p.extend_from_slice(&[0, 0x7c]);
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x03, 0, 5, 0xac, 0x7c]); // + struct.get_s i8
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x04, 0, 5, 0xad, 0x7c]); // + struct.get_u i8
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x03, 0, 6, 0xac, 0x7c]); // + struct.get_s i16
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x04, 0, 6, 0xad, 0x7c]); // + struct.get_u i16
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x02, 0, 8, 0xfb, 0x1d, 0xac, 0x7c]); // + i31.get_s
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x02, 0, 8, 0xfb, 0x1e, 0xad, 0x7c]); // + i31.get_u
+        p.extend_from_slice(&[0x21, 1]);
+        // Self-overwrite ref local: cur = cur.next (exercises dst == obj in StructGet!)
+        p.extend_from_slice(&[0x20, 2, 0xfb, 0x02, 0, 7, 0x21, 2]);
+        p.extend_from_slice(&[0x0c, 0, 0x0b, 0x0b]); // br $lp; end $lp; end $done
+        p.extend_from_slice(&[0x20, 1, 0x0b]);
+        let mut out = Vec::new();
+        leb_u32(&mut out, p.len() as u32);
+        out.extend_from_slice(&p);
+        out
+    };
+
+    // b9 ("array_all_ops"): (a8: (ref 1), a16: (ref 2), a32: (ref 3), av: (ref 4), ar: (ref 5)) -> i64
+    // Tests array.len, array.set, array.get, array.get_s, array.get_u across all 5 array types!
+    // locals: 5: i32 i, 6: i32 n, 7: i64 acc
+    let mut b9_code = Vec::new();
+    b9_code.extend_from_slice(&[0x20, 0, 0xfb, 0x0f, 0x21, 6]); // n = array.len(a8)
+    b9_code.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block $done { loop $lp {
+    b9_code.extend_from_slice(&[0x20, 5, 0x20, 6, 0x4f, 0x0d, 1]); // if i >=u n br $done
+    // a8[i] = 0x17d + i (tests packing & signed/unsigned i8)
+    b9_code.extend_from_slice(&[
+        0x20, 0, 0x20, 5, 0x41, 0xfd, 0x02, 0x20, 5, 0x6a, 0xfb, 0x0e, 1,
+    ]);
+    // a16[i] = 0x17ffd + i (tests packing & signed/unsigned i16)
+    b9_code.extend_from_slice(&[
+        0x20, 1, 0x20, 5, 0x41, 0xfd, 0xff, 0x05, 0x20, 5, 0x6a, 0xfb, 0x0e, 2,
+    ]);
+    // a32[i] = i * 17 - 3
+    b9_code.extend_from_slice(&[
+        0x20, 2, 0x20, 5, 0x20, 5, 0x41, 17, 0x6c, 0x41, 3, 0x6b, 0xfb, 0x0e, 3,
+    ]);
+    // av[i] = i32x4.splat(i + 5)
+    b9_code.extend_from_slice(&[0x20, 3, 0x20, 5, 0x20, 5, 0x41, 5, 0x6a]);
+    simd_op(&mut b9_code, 0x11);
+    b9_code.extend_from_slice(&[0xfb, 0x0e, 4]);
+    // ar[i] = ar[i] (tests ref array.get + array.set!)
+    b9_code.extend_from_slice(&[
+        0x20, 4, 0x20, 5, 0x20, 4, 0x20, 5, 0xfb, 0x0b, 5, 0xfb, 0x0e, 5,
+    ]);
+    // Read back all 5 arrays and accumulate into local 7:
+    b9_code.extend_from_slice(&[0x20, 7]);
+    b9_code.extend_from_slice(&[0x20, 0, 0x20, 5, 0xfb, 0x0c, 1, 0xac, 0x7c]); // array.get_s i8
+    b9_code.extend_from_slice(&[0x20, 0, 0x20, 5, 0xfb, 0x0d, 1, 0xad, 0x7c]); // array.get_u i8
+    b9_code.extend_from_slice(&[0x20, 1, 0x20, 5, 0xfb, 0x0c, 2, 0xac, 0x7c]); // array.get_s i16
+    b9_code.extend_from_slice(&[0x20, 1, 0x20, 5, 0xfb, 0x0d, 2, 0xad, 0x7c]); // array.get_u i16
+    b9_code.extend_from_slice(&[0x20, 2, 0x20, 5, 0xfb, 0x0b, 3, 0xac, 0x7c]); // array.get i32
+    b9_code.extend_from_slice(&[0x20, 3, 0x20, 5, 0xfb, 0x0b, 4]); // array.get v128
+    simd_op(&mut b9_code, 0x1d); // i64x2.extract_lane 1
+    b9_code.extend_from_slice(&[1, 0x7c]);
+    b9_code.extend_from_slice(&[0x20, 4, 0x20, 5, 0xfb, 0x0b, 5, 0xd1, 0xad, 0x7c]); // ref.is_null(ar[i])
+    b9_code.extend_from_slice(&[0x21, 7]);
+    b9_code.extend_from_slice(&[0x20, 5, 0x41, 1, 0x6a, 0x21, 5, 0x0c, 0, 0x0b, 0x0b]);
+    // Mix array.len of all arrays into result
+    b9_code.extend_from_slice(&[
+        0x20, 7, 0x20, 1, 0xfb, 0x0f, 0x20, 2, 0xfb, 0x0f, 0x6a, 0x20, 3, 0xfb, 0x0f, 0x6a, 0x20,
+        4, 0xfb, 0x0f, 0x6a, 0xad, 0x7c,
+    ]);
+    let b9 = body(&[(2, 0x7f), (1, 0x7e)], &b9_code);
+
+    // b10 ("array_oob_inner"): (arr: (ref null 3), idx: i32) -> i32 { array.get 3(arr, idx) }
+    let b10 = body(&[], &[0x20, 0, 0x20, 1, 0xfb, 0x0b, 3]);
+    // b11 ("array_oob_outer"): calls array_oob_inner(arr, idx) + 1
+    let b11 = body(&[], &[0x20, 0, 0x20, 1, 0x10, 11, 0x41, 1, 0x6a]);
+    // b12 ("struct_null_inner"): (node: (ref null 0)) -> i32 { struct.get 0 0(node) }
+    let b12 = body(&[], &[0x20, 0, 0xfb, 0x02, 0, 0]);
+    // b13 ("struct_null_outer"): calls struct_null_inner(node) + 1
+    let b13 = body(&[], &[0x20, 0, 0x10, 13, 0x41, 1, 0x6a]);
+
+    let mut code_sec = vec![14];
+    for b in [
+        &b0, &b1, &b2, &b3, &b4, &b5, &b6, &b7, &b8, &b9, &b10, &b11, &b12, &b13,
+    ] {
+        code_sec.extend_from_slice(b);
+    }
+
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(2, &imp_sec),
+        sec(3, &func_sec),
+        sec(7, &exp_sec),
+        sec(10, &code_sec),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy, fuel: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            // All 8 non-allocating WasmGC hot bodies (6..=13) MUST compile with zero RegOp::Bail!
+            for b in 6..=13 {
+                assert!(is_admitted(&m, b), "GC body {b} must be admitted");
+                let ff = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "GC body {b} must compile with zero RegOp::Bail"
+                );
+            }
+            let f_i31 = get_or_compile_ref(&m, 6).unwrap();
+            assert!(
+                f_i31
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::RefI31 { .. }))
+            );
+            assert!(
+                f_i31
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::I31Get { .. }))
+            );
+            let f_walk = get_or_compile_ref(&m, 8).unwrap();
+            assert!(
+                f_walk
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::StructGet { .. }))
+            );
+            assert!(
+                f_walk
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::StructSet { .. }))
+            );
+            let f_arr = get_or_compile_ref(&m, 9).unwrap();
+            assert!(
+                f_arr
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::ArrayLen { .. }))
+            );
+            assert!(
+                f_arr
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::ArrayGet { .. }))
+            );
+            assert!(
+                f_arr
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::ArraySet { .. }))
+            );
+        }
+
+        let mut st = Store::new(&eng);
+        let host_gc = st
+            .create_host_func_with_caller(crate::FuncType::new(vec![], vec![]), |caller, _| {
+                caller.collect()?;
+                Ok(vec![])
+            })
+            .unwrap();
+        let mut lnk = Linker::new(&eng);
+        lnk.define("env", "host_gc", External::Func(host_gc))
+            .unwrap();
+        let ins = lnk.instantiate(&mut st, &m).unwrap();
+        let f_make_list = match ins.export(&st, "make_list").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_make_a8 = match ins.export(&st, "make_arr_i8").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_make_a16 = match ins.export(&st, "make_arr_i16").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_make_a32 = match ins.export(&st, "make_arr_i32").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_make_av = match ins.export(&st, "make_arr_v128").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_make_ar = match ins.export(&st, "make_arr_ref").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_i31_ops = match ins.export(&st, "i31_edge_ops").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_trap_i31 = match ins.export(&st, "trap_null_i31").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_walk = match ins.export(&st, "walk_and_mutate_list").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_arr_all = match ins.export(&st, "array_all_ops").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_arr_oob = match ins.export(&st, "array_oob_outer").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_struct_null = match ins.export(&st, "struct_null_outer").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+
+        let mut out = Vec::new();
+        // 1) i31 edge cases (zero heap allocation -> runs cleanly at every fuel 0..=N!)
+        for x in [
+            0i32,
+            0x3fff_ffff,
+            0x4000_0000,
+            0x7fff_ffff,
+            i32::MIN,
+            -1,
+            -42,
+        ] {
+            let r = st.invoke(f_i31_ops, &[Value::I32(x)]);
+            out.push((r, st.current_fuel));
+        }
+        // 2) i31 null traps (signed & unsigned)
+        for signed in [1i32, 0] {
+            let r = st.invoke(f_trap_i31, &[Value::I32(signed)]);
+            out.push((r, st.current_fuel));
+        }
+        // 3) Null array (with OOB index -> MUST trap NullReference, NOT OOB!) & null struct traps
+        let null_arr = Value::Ref(RefValue::Null(crate::HeapType::Defined(crate::TypeIdx(3))));
+        let null_node = Value::Ref(RefValue::Null(crate::HeapType::Defined(crate::TypeIdx(0))));
+        let r_anull = st.invoke(f_arr_oob, &[null_arr, Value::I32(999)]);
+        out.push((r_anull, st.current_fuel));
+        let r_snull = st.invoke(f_struct_null, &[null_node]);
+        out.push((r_snull, st.current_fuel));
+
+        // 4) Heap-allocated struct list & arrays (tested at None + generous/tight fuel budgets!)
+        let list_len = if fuel.is_some() { 3 } else { 8 };
+        let arr_len = if fuel.is_some() { 4 } else { 12 };
+        let list_res = st.invoke(f_make_list, &[Value::I32(list_len)]);
+        let head_opt = match &list_res {
+            Ok(RunOutcome::Returned(v)) => Some(v[0]),
+            _ => None,
+        };
+        if let Some(head) = head_opt {
+            let r_walk = st.invoke(f_walk, &[head]);
+            out.push((r_walk, st.current_fuel));
+        } else {
+            out.push((list_res, st.current_fuel));
+        }
+
+        let r_a8 = st.invoke(f_make_a8, &[Value::I32(arr_len)]);
+        let r_a16 = st.invoke(f_make_a16, &[Value::I32(arr_len)]);
+        let r_a32 = st.invoke(f_make_a32, &[Value::I32(arr_len)]);
+        let r_av = st.invoke(f_make_av, &[Value::I32(arr_len)]);
+        let r_ar = st.invoke(
+            f_make_ar,
+            &[Value::I32(arr_len), head_opt.unwrap_or(null_node)],
+        );
+        let r_a32_empty = st.invoke(f_make_a32, &[Value::I32(0)]);
+        if let (
+            Ok(RunOutcome::Returned(a8)),
+            Ok(RunOutcome::Returned(a16)),
+            Ok(RunOutcome::Returned(a32)),
+            Ok(RunOutcome::Returned(av)),
+            Ok(RunOutcome::Returned(ar)),
+            Ok(RunOutcome::Returned(a32_empty)),
+        ) = (&r_a8, &r_a16, &r_a32, &r_av, &r_ar, &r_a32_empty)
+        {
+            let r_arr = st.invoke(f_arr_all, &[a8[0], a16[0], a32[0], av[0], ar[0]]);
+            out.push((r_arr, st.current_fuel));
+            for (arr_v, ix) in [(a32[0], arr_len), (a32[0], -1), (a32_empty[0], 0)] {
+                let r = st.invoke(f_arr_oob, &[arr_v, Value::I32(ix)]);
+                out.push((r, st.current_fuel));
+            }
+        } else {
+            out.push((
+                r_a8.map(|_| RunOutcome::Returned(vec![Value::I32(1)])),
+                st.current_fuel,
+            ));
+            out.push((
+                r_a32.map(|_| RunOutcome::Returned(vec![Value::I32(1)])),
+                st.current_fuel,
+            ));
+        }
+        out
+    };
+
+    let dec = run_case(ExecutionPolicy::Decoded, None);
+    let reg = run_case(ExecutionPolicy::Register, None);
+    assert_eq!(dec, reg);
+
+    // Verify exact trap codes and 2-frame backtraces!
+    let i31_null_s = reg[7].0.as_ref().unwrap_err();
+    assert_eq!(i31_null_s.trap_code, Some(crate::TrapCode::NullReference));
+    let i31_null_u = reg[8].0.as_ref().unwrap_err();
+    assert_eq!(i31_null_u.trap_code, Some(crate::TrapCode::NullReference));
+
+    // Null array with OOB index MUST trap NullReference (null check takes precedence!)
+    let arr_null = reg[9].0.as_ref().unwrap_err();
+    assert_eq!(arr_null.trap_code, Some(crate::TrapCode::NullReference));
+    assert_eq!(arr_null.backtrace().len(), 2);
+
+    // Null struct 2-frame backtrace
+    let struct_null = reg[10].0.as_ref().unwrap_err();
+    assert_eq!(struct_null.trap_code, Some(crate::TrapCode::NullReference));
+    assert_eq!(struct_null.backtrace().len(), 2);
+    assert_eq!(
+        struct_null.backtrace()[0].func_name.as_deref(),
+        Some("struct_null_inner")
+    );
+    assert_eq!(
+        struct_null.backtrace()[1].func_name.as_deref(),
+        Some("struct_null_outer")
+    );
+
+    // Array OOB 2-frame backtrace (index 13 = a32[12])
+    let arr_oob = reg[13].0.as_ref().unwrap_err();
+    assert_eq!(arr_oob.backtrace().len(), 2);
+    assert_eq!(
+        arr_oob.backtrace()[0].func_name.as_deref(),
+        Some("array_oob_inner")
+    );
+    assert_eq!(
+        arr_oob.backtrace()[1].func_name.as_deref(),
+        Some("array_oob_outer")
+    );
+
+    // Exact source-level fuel sweep across all GC ops & traps!
+    for fuel in [0u64, 1, 2, 3, 4, 5, 7, 10, 15, 30, 80, 150, 300, 600] {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel)),
+            run_case(ExecutionPolicy::Register, Some(fuel)),
+            "WasmGC fuel parity mismatch at fuel={fuel}"
+        );
+    }
+
+    // Cancellation parity in WasmGC struct walk loop!
+    for policy in [ExecutionPolicy::Decoded, ExecutionPolicy::Register] {
+        let cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        let mut st = Store::new(&eng);
+        let host_gc = st
+            .create_host_func_with_caller(crate::FuncType::new(vec![], vec![]), |caller, _| {
+                caller.collect()?;
+                Ok(vec![])
+            })
+            .unwrap();
+        let mut lnk = Linker::new(&eng);
+        lnk.define("env", "host_gc", External::Func(host_gc))
+            .unwrap();
+        let ins = lnk.instantiate(&mut st, &m).unwrap();
+        let External::Func(f_make) = ins.export(&st, "make_list").unwrap() else {
+            panic!();
+        };
+        let External::Func(f_walk) = ins.export(&st, "walk_and_mutate_list").unwrap() else {
+            panic!();
+        };
+        let RunOutcome::Returned(list_out) = st.invoke(f_make, &[Value::I32(8)]).unwrap() else {
+            panic!();
+        };
+        st.cancellation.cancel();
+        let err = st.invoke(f_walk, &[list_out[0]]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ResourceLimit);
+    }
+}
+
+#[test]
+fn fast_register_unboxed_simd_splat_extend_lane_mem_parity() {
+    fn memarg(out: &mut Vec<u8>, mem: u32, offset: u64) {
+        if mem == 0 {
+            out.push(0x00);
+        } else {
+            out.push(0x40);
+            leb_u32(out, mem);
+        }
+        let mut v = offset;
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    // Memories:
+    //   mem 0: 32-bit, 2 pages (128 KiB — allows testing offset > 65535 on load_lane!)
+    //   mem 1: 64-bit, 1 page (64 KiB — tests SimdMemGen dense path on memory64 mem >= 1!)
+    let mut type_sec = vec![3];
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7e]); // 0: (i32) -> i64 ("all_simd_mem_ops")
+    type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 1: (i32) -> i32 ("oob_inner" / "oob_outer")
+    type_sec.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7e]); // 2: (i64) -> i64 ("mem1_simd_oob")
+
+    let func_sec = vec![4, 0, 1, 1, 2];
+    let mem_sec = vec![2, 0x00, 2, 0x04, 1];
+    let mut exp_sec = vec![4];
+    for (name, idx) in [
+        ("all_simd_mem_ops", 0u32),
+        ("oob_inner", 1),
+        ("oob_outer", 2),
+        ("mem1_simd_oob", 3),
+    ] {
+        leb_u32(&mut exp_sec, name.len() as u32);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(0x00);
+        leb_u32(&mut exp_sec, idx);
+    }
+
+    // Seed bytes containing signed/unsigned edge values (0x00, 0x7f, 0x80, 0xff, etc.) at mem0[0..16] and mem0[70000..70016]
+    let seed: [u8; 16] = [
+        0x00, 0x7f, 0x80, 0xff, 0x01, 0xfe, 0x12, 0x9a, 0x34, 0xbc, 0x56, 0xde, 0x78, 0xf0, 0xaa,
+        0x55,
+    ];
+    let mut data_sec = vec![2];
+    // Segment 0: mem0 at offset 0
+    data_sec.extend_from_slice(&[0x00, 0x41, 0x00, 0x0b, 16]);
+    data_sec.extend_from_slice(&seed);
+    // Segment 1: mem0 at offset 70000 (tests LoadV128Lane offset > u16::MAX -> SimdMemGen dense!)
+    data_sec.extend_from_slice(&[0x00, 0x41]);
+    leb_u32(&mut data_sec, 70_000);
+    data_sec.extend_from_slice(&[0x0b, 16]);
+    data_sec.extend_from_slice(&seed);
+
+    // Body 0 ("all_simd_mem_ops"): (base: i32) -> i64
+    // Locals: 1: v128 acc_v, 2: i64 acc
+    let mut b0 = Vec::new();
+    // Copy seed into mem1[0..16] via v128.load mem0 + v128.store mem1
+    b0.extend_from_slice(&[0x42, 0, 0x20, 0]);
+    simd_op(&mut b0, 0x00);
+    memarg(&mut b0, 0, 0);
+    simd_op(&mut b0, 0x0b);
+    memarg(&mut b0, 1, 0);
+
+    let mix_v = |out: &mut Vec<u8>| {
+        // Takes v128 on stack, mixes lo ^ (hi * 31) into local 2 (i64 acc), also updates local 1
+        out.extend_from_slice(&[0x22, 1]); // local.tee 1
+        simd_op(out, 0x1d); // i64x2.extract_lane 0
+        out.push(0);
+        out.extend_from_slice(&[0x20, 1]);
+        simd_op(out, 0x1d); // i64x2.extract_lane 1
+        out.push(1);
+        out.extend_from_slice(&[0x42, 31, 0x7e, 0x85, 0x20, 2, 0x7c, 0x21, 2]);
+    };
+
+    // 1) All 12 splat / extend / zero loads on mem0 (emits LoadV128Kind!)
+    for sub in [
+        0x01u32, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x5c, 0x5d,
+    ] {
+        b0.extend_from_slice(&[0x20, 0]);
+        simd_op(&mut b0, sub);
+        memarg(&mut b0, 0, 0);
+        mix_v(&mut b0);
+    }
+    // 2) Same 12 splat / extend / zero loads on mem1 (memory64 -> SimdMemGen dense path!)
+    for sub in [
+        0x01u32, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x5c, 0x5d,
+    ] {
+        b0.extend_from_slice(&[0x20, 0, 0xad]); // i64 addr
+        simd_op(&mut b0, sub);
+        memarg(&mut b0, 1, 0);
+        mix_v(&mut b0);
+    }
+    // 3) All 4 load*_lane widths across word0/word1 boundary lanes on mem0 (emits LoadV128Lane!)
+    //    AND self-overwrite local 1 (`dst == src_vec`)!
+    for (sub, lanes) in [
+        (0x54u32, &[0u8, 7, 8, 15][..]),
+        (0x55, &[0, 3, 4, 7]),
+        (0x56, &[0, 1, 2, 3]),
+        (0x57, &[0, 1]),
+    ] {
+        for &lane in lanes {
+            b0.extend_from_slice(&[0x20, 0, 0x20, 1]);
+            simd_op(&mut b0, sub);
+            memarg(&mut b0, 0, u64::from(lane));
+            b0.push(lane);
+            b0.extend_from_slice(&[0x21, 1]); // local.set 1 -> dst == src_vec!
+            b0.extend_from_slice(&[0x20, 1]);
+            mix_v(&mut b0);
+        }
+    }
+    // 4) Load*_lane with offset > 65535 (70000) on mem0 (emits SimdMemGen dense!)
+    b0.extend_from_slice(&[0x20, 0, 0x20, 1]);
+    simd_op(&mut b0, 0x56);
+    memarg(&mut b0, 0, 70_000);
+    b0.push(2);
+    mix_v(&mut b0);
+
+    // 5) All 4 store*_lane widths across boundary lanes on mem0 (emits StoreV128Lane!) + mem1 (SimdMemGen!)
+    let mut dst_off = 256u64;
+    for (sub, lanes) in [
+        (0x58u32, &[0u8, 7, 8, 15][..]),
+        (0x59, &[0, 3, 4, 7]),
+        (0x5a, &[0, 1, 2, 3]),
+        (0x5b, &[0, 1]),
+    ] {
+        for &lane in lanes {
+            // store*_lane to mem0[dst_off]
+            b0.extend_from_slice(&[0x41, 0, 0x20, 1]);
+            simd_op(&mut b0, sub);
+            memarg(&mut b0, 0, dst_off);
+            b0.push(lane);
+            // store*_lane to mem1[dst_off]
+            b0.extend_from_slice(&[0x42, 0, 0x20, 1]);
+            simd_op(&mut b0, sub);
+            memarg(&mut b0, 1, dst_off);
+            b0.push(lane);
+            dst_off += 8;
+        }
+    }
+    // Hash written region from both mem0 and mem1 into acc!
+    for off in (256u64..dst_off).step_by(8) {
+        b0.extend_from_slice(&[0x20, 2, 0x41, 0, 0x29]);
+        memarg(&mut b0, 0, off);
+        b0.extend_from_slice(&[0x7c, 0x42, 0, 0x29]);
+        memarg(&mut b0, 1, off);
+        b0.extend_from_slice(&[0x85, 0x21, 2]);
+    }
+    b0.extend_from_slice(&[0x20, 2]);
+
+    // Body 1 ("oob_inner"): (addr: i32) -> i32 { i32x4.extract_lane 0 (v128.load32_splat mem0[addr]) }
+    let mut b1 = vec![0x20, 0];
+    simd_op(&mut b1, 0x09);
+    memarg(&mut b1, 0, 0);
+    simd_op(&mut b1, 0x1b);
+    b1.push(0);
+
+    // Body 2 ("oob_outer"): calls oob_inner(addr) + 1
+    let b2 = vec![0x20, 0, 0x10, 1, 0x41, 1, 0x6a];
+
+    // Body 3 ("mem1_simd_oob"): (addr: i64) -> i64 { i64x2.extract_lane 0 (v128.load64_splat mem1[addr + 4]) }
+    let mut b3 = vec![0x20, 0];
+    simd_op(&mut b3, 0x0a);
+    memarg(&mut b3, 1, 4);
+    simd_op(&mut b3, 0x1d);
+    b3.push(0);
+
+    let mut code_sec = vec![4];
+    code_sec.extend_from_slice(&body(&[(1, 0x7b), (1, 0x7e)], &b0));
+    code_sec.extend_from_slice(&body(&[], &b1));
+    code_sec.extend_from_slice(&body(&[], &b2));
+    code_sec.extend_from_slice(&body(&[], &b3));
+
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(3, &func_sec),
+        sec(5, &mem_sec),
+        sec(7, &exp_sec),
+        sec(10, &code_sec),
+        sec(11, &data_sec),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy, fuel: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..4 {
+                assert!(is_admitted(&m, b), "SIMD mem body {b} must be admitted");
+                let ff = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "SIMD mem body {b} must compile with zero RegOp::Bail"
+                );
+            }
+            let f0 = get_or_compile_ref(&m, 0).unwrap();
+            assert!(
+                f0.ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::LoadV128Kind { .. }))
+            );
+            assert!(
+                f0.ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::LoadV128Lane { .. }))
+            );
+            assert!(
+                f0.ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::StoreV128Lane { .. }))
+            );
+            assert!(
+                f0.ops
+                    .iter()
+                    .any(|op| matches!(op, RegOp::SimdMemGen { .. }))
+            );
+        }
+        let mut st = Store::new(&eng);
+        let ins = Linker::new(&eng).instantiate(&mut st, &m).unwrap();
+        let f_all = match ins.export(&st, "all_simd_mem_ops").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_oob_outer = match ins.export(&st, "oob_outer").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_mem1_oob = match ins.export(&st, "mem1_simd_oob").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+
+        let mut out = Vec::new();
+        st.current_fuel = fuel;
+        let r_main = st.invoke(f_all, &[Value::I32(0)]);
+        out.push((r_main, st.current_fuel));
+        // Exact edge OOB on mem0 (131072 - 4 + 1 = 131069 traps!)
+        st.current_fuel = fuel;
+        let r_oob0 = st.invoke(f_oob_outer, &[Value::I32(131_069)]);
+        out.push((r_oob0, st.current_fuel));
+        // mem1 memory64 4 GiB OOB + u64 overflow trap!
+        st.current_fuel = fuel;
+        let r_oob1 = st.invoke(f_mem1_oob, &[Value::I64(1i64 << 32)]);
+        out.push((r_oob1, st.current_fuel));
+        st.current_fuel = fuel;
+        let r_ovf1 = st.invoke(f_mem1_oob, &[Value::I64((u64::MAX - 2) as i64)]);
+        out.push((r_ovf1, st.current_fuel));
+        out
+    };
+
+    let dec = run_case(ExecutionPolicy::Decoded, None);
+    let reg = run_case(ExecutionPolicy::Register, None);
+    assert_eq!(dec, reg);
+
+    // Verify 2-frame backtrace on SIMD LoadV128Kind OOB trap!
+    let oob_err = reg[1].0.as_ref().unwrap_err();
+    assert_eq!(oob_err.trap_code, Some(crate::TrapCode::MemoryOutOfBounds));
+    assert_eq!(oob_err.backtrace().len(), 2);
+    assert_eq!(
+        oob_err.backtrace()[0].func_name.as_deref(),
+        Some("oob_inner")
+    );
+    assert_eq!(
+        oob_err.backtrace()[1].func_name.as_deref(),
+        Some("oob_outer")
+    );
+    assert_eq!(
+        reg[2].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+    assert_eq!(
+        reg[3].0.as_ref().unwrap_err().trap_code,
+        Some(crate::TrapCode::MemoryOutOfBounds)
+    );
+
+    // Fuel sweep parity!
+    for fuel in [0u64, 1, 2, 3, 5, 10, 25, 100, 400] {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel)),
+            run_case(ExecutionPolicy::Register, Some(fuel)),
+            "SIMD mem fuel parity mismatch at fuel={fuel}"
+        );
+    }
+}

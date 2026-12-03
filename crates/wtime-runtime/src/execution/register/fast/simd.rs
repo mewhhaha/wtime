@@ -1,7 +1,470 @@
 use super::frames::value_to_bits;
+use super::memory::{
+    fast_read_mem0, fast_read_u8_mem0, fast_write_mem0, fast_write_u8_mem0,
+    resolve_dense_mem_access,
+};
 use super::op::RegOp;
-use super::{FastFunction, InnerExit};
 use crate::{Immediate, IndexType, Result, Store, V128, ValType, Value, range, trap};
+
+pub(super) const LOAD_V128_KIND_OPS: [u16; 12] = [
+    0xfd01, 0xfd02, 0xfd03, 0xfd04, 0xfd05, 0xfd06, 0xfd07, 0xfd08, 0xfd09, 0xfd0a, 0xfd5c, 0xfd5d,
+];
+
+#[inline(always)]
+pub(super) fn load_v128_kind_code(op: u16) -> Option<u8> {
+    Some(match op {
+        0xfd01..=0xfd0a => (op - 0xfd01) as u8,
+        0xfd5c => 10,
+        0xfd5d => 11,
+        _ => return None,
+    })
+}
+
+#[inline(always)]
+fn extend_8x8_s(b: [u8; 8]) -> [u64; 2] {
+    let lo = u64::from(b[0] as i8 as i16 as u16)
+        | (u64::from(b[1] as i8 as i16 as u16) << 16)
+        | (u64::from(b[2] as i8 as i16 as u16) << 32)
+        | (u64::from(b[3] as i8 as i16 as u16) << 48);
+    let hi = u64::from(b[4] as i8 as i16 as u16)
+        | (u64::from(b[5] as i8 as i16 as u16) << 16)
+        | (u64::from(b[6] as i8 as i16 as u16) << 32)
+        | (u64::from(b[7] as i8 as i16 as u16) << 48);
+    [lo, hi]
+}
+
+#[inline(always)]
+fn extend_8x8_u(b: [u8; 8]) -> [u64; 2] {
+    let lo = u64::from(b[0])
+        | (u64::from(b[1]) << 16)
+        | (u64::from(b[2]) << 32)
+        | (u64::from(b[3]) << 48);
+    let hi = u64::from(b[4])
+        | (u64::from(b[5]) << 16)
+        | (u64::from(b[6]) << 32)
+        | (u64::from(b[7]) << 48);
+    [lo, hi]
+}
+
+#[inline(always)]
+fn extend_16x4_s(b: [u8; 8]) -> [u64; 2] {
+    let w0 = u16::from_le_bytes([b[0], b[1]]) as i16 as i32 as u32 as u64;
+    let w1 = u16::from_le_bytes([b[2], b[3]]) as i16 as i32 as u32 as u64;
+    let w2 = u16::from_le_bytes([b[4], b[5]]) as i16 as i32 as u32 as u64;
+    let w3 = u16::from_le_bytes([b[6], b[7]]) as i16 as i32 as u32 as u64;
+    [w0 | (w1 << 32), w2 | (w3 << 32)]
+}
+
+#[inline(always)]
+fn extend_16x4_u(b: [u8; 8]) -> [u64; 2] {
+    let w0 = u64::from(u16::from_le_bytes([b[0], b[1]]));
+    let w1 = u64::from(u16::from_le_bytes([b[2], b[3]]));
+    let w2 = u64::from(u16::from_le_bytes([b[4], b[5]]));
+    let w3 = u64::from(u16::from_le_bytes([b[6], b[7]]));
+    [w0 | (w1 << 32), w2 | (w3 << 32)]
+}
+
+#[inline(always)]
+fn extend_32x2_s(b: [u8; 8]) -> [u64; 2] {
+    let lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i32 as i64 as u64;
+    let hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as i32 as i64 as u64;
+    [lo, hi]
+}
+
+#[inline(always)]
+fn extend_32x2_u(b: [u8; 8]) -> [u64; 2] {
+    let lo = u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let hi = u64::from(u32::from_le_bytes([b[4], b[5], b[6], b[7]]));
+    [lo, hi]
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fast_load_v128_kind_mem0<const DENSE: bool>(
+    kind: u8,
+    raw: u64,
+    offset: u32,
+    dst: u16,
+    regs: &mut [u64],
+    mem0_64: bool,
+    p0_base: usize,
+    p0_slice: &[u8],
+    p1_base: usize,
+    p1_slice: &[u8],
+) -> bool {
+    let words = match kind {
+        0 => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            extend_8x8_s(b)
+        }
+        1 => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            extend_8x8_u(b)
+        }
+        2 => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            extend_16x4_s(b)
+        }
+        3 => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            extend_16x4_u(b)
+        }
+        4 => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            extend_32x2_s(b)
+        }
+        5 => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            extend_32x2_u(b)
+        }
+        6 => {
+            let Some(b) = fast_read_u8_mem0::<DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            let w = u64::from_le_bytes([b; 8]);
+            [w, w]
+        }
+        7 => {
+            let Some(b) = fast_read_mem0::<2, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            let v = u64::from(u16::from_le_bytes(b));
+            let w = v | (v << 16) | (v << 32) | (v << 48);
+            [w, w]
+        }
+        8 => {
+            let Some(b) = fast_read_mem0::<4, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            let v = u64::from(u32::from_le_bytes(b));
+            let w = v | (v << 32);
+            [w, w]
+        }
+        9 => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            let w = u64::from_le_bytes(b);
+            [w, w]
+        }
+        10 => {
+            let Some(b) = fast_read_mem0::<4, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            [u64::from(u32::from_le_bytes(b)), 0]
+        }
+        _ => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            [u64::from_le_bytes(b), 0]
+        }
+    };
+    write_v128_words(regs, dst, words);
+    true
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fast_load_v128_lane_mem0<const DENSE: bool>(
+    kind_lane: u8,
+    raw: u64,
+    offset: u32,
+    dst: u16,
+    src_vec: u16,
+    regs: &mut [u64],
+    mem0_64: bool,
+    p0_base: usize,
+    p0_slice: &[u8],
+    p1_base: usize,
+    p1_slice: &[u8],
+) -> bool {
+    let wkind = kind_lane >> 4;
+    let lane = kind_lane & 0x0f;
+    let mut words = read_v128_words(regs, src_vec);
+    match wkind {
+        0 => {
+            let Some(b) = fast_read_u8_mem0::<DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            let wi = (lane >> 3) as usize;
+            let sh = (lane & 7) * 8;
+            words[wi] = (words[wi] & !(0xffu64 << sh)) | (u64::from(b) << sh);
+        }
+        1 => {
+            let Some(b) = fast_read_mem0::<2, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            let v = u64::from(u16::from_le_bytes(b));
+            let wi = (lane >> 2) as usize;
+            let sh = (lane & 3) * 16;
+            words[wi] = (words[wi] & !(0xffffu64 << sh)) | (v << sh);
+        }
+        2 => {
+            let Some(b) = fast_read_mem0::<4, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            let v = u64::from(u32::from_le_bytes(b));
+            let wi = (lane >> 1) as usize;
+            let sh = (lane & 1) * 32;
+            words[wi] = (words[wi] & !(0xffff_ffffu64 << sh)) | (v << sh);
+        }
+        _ => {
+            let Some(b) = fast_read_mem0::<8, DENSE>(
+                raw, offset, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            ) else {
+                return false;
+            };
+            words[lane as usize] = u64::from_le_bytes(b);
+        }
+    }
+    write_v128_words(regs, dst, words);
+    true
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fast_store_v128_lane_mem0<const DENSE: bool>(
+    kind_lane: u8,
+    raw: u64,
+    offset: u32,
+    src_vec: u16,
+    regs: &[u64],
+    mem0_64: bool,
+    p0_base: usize,
+    p0_slice: &mut [u8],
+    p1_base: usize,
+    p1_slice: &mut [u8],
+) -> bool {
+    let wkind = kind_lane >> 4;
+    let lane = kind_lane & 0x0f;
+    match wkind {
+        0 => {
+            let word = regs[src_vec as usize + (lane >> 3) as usize];
+            let b = (word >> ((lane & 7) * 8)) as u8;
+            fast_write_u8_mem0::<DENSE>(
+                raw, offset, b, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            )
+        }
+        1 => {
+            let word = regs[src_vec as usize + (lane >> 2) as usize];
+            let v = ((word >> ((lane & 3) * 16)) as u16).to_le_bytes();
+            fast_write_mem0::<2, DENSE>(
+                raw, offset, v, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            )
+        }
+        2 => {
+            let word = regs[src_vec as usize + (lane >> 1) as usize];
+            let v = ((word >> ((lane & 1) * 32)) as u32).to_le_bytes();
+            fast_write_mem0::<4, DENSE>(
+                raw, offset, v, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+            )
+        }
+        _ => {
+            let word = regs[src_vec as usize + lane as usize];
+            fast_write_mem0::<8, DENSE>(
+                raw,
+                offset,
+                word.to_le_bytes(),
+                mem0_64,
+                p0_base,
+                p0_slice,
+                p1_base,
+                p1_slice,
+            )
+        }
+    }
+}
+
+/// Fast path for `RegOp::SimdMemGen` across ANY unshared memory (`mem >= 0`) directly
+/// on contiguous dense slices without exiting via `InnerExit::SlowSimdMem`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fast_exec_simd_mem_gen<const DENSE: bool>(
+    op: u16,
+    mem: u32,
+    offset: u64,
+    raw: u64,
+    val_reg: u16,
+    src_vec: u16,
+    lane: u8,
+    regs: &mut [u64],
+    mem0_64: bool,
+    cur_mem0: Option<usize>,
+    mem0_split_idx: usize,
+    p0_slice: &mut [u8],
+    mems_before: &mut [crate::arena::Slot<crate::Mem>],
+    mems_after: &mut [crate::arena::Slot<crate::Mem>],
+    inst_mems: &[crate::Memory],
+    store_id: u64,
+) -> bool {
+    let sub = op & 0xff;
+    let width = match sub {
+        0 | 11 => 16,
+        1..=6 | 10 | 0x57 | 0x5b | 0x5d => 8,
+        7 | 0x54 | 0x58 => 1,
+        8 | 0x55 | 0x59 => 2,
+        9 | 0x56 | 0x5a | 0x5c => 4,
+        _ => return false,
+    };
+    if (0x54..=0x5b).contains(&sub) && ((lane as usize) + 1) * width > 16 {
+        return false;
+    }
+    let Some(bytes) = resolve_dense_mem_access::<DENSE>(
+        mem,
+        offset,
+        raw,
+        width,
+        mem0_64,
+        cur_mem0,
+        mem0_split_idx,
+        p0_slice,
+        mems_before,
+        mems_after,
+        inst_mems,
+        store_id,
+    ) else {
+        return false;
+    };
+    match sub {
+        0 => {
+            let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            write_v128_words(regs, val_reg, [lo, hi]);
+        }
+        1 => write_v128_words(regs, val_reg, extend_8x8_s(bytes.try_into().unwrap())),
+        2 => write_v128_words(regs, val_reg, extend_8x8_u(bytes.try_into().unwrap())),
+        3 => write_v128_words(regs, val_reg, extend_16x4_s(bytes.try_into().unwrap())),
+        4 => write_v128_words(regs, val_reg, extend_16x4_u(bytes.try_into().unwrap())),
+        5 => write_v128_words(regs, val_reg, extend_32x2_s(bytes.try_into().unwrap())),
+        6 => write_v128_words(regs, val_reg, extend_32x2_u(bytes.try_into().unwrap())),
+        7 => {
+            let w = u64::from_le_bytes([bytes[0]; 8]);
+            write_v128_words(regs, val_reg, [w, w]);
+        }
+        8 => {
+            let v = u64::from(u16::from_le_bytes(bytes.try_into().unwrap()));
+            let w = v | (v << 16) | (v << 32) | (v << 48);
+            write_v128_words(regs, val_reg, [w, w]);
+        }
+        9 => {
+            let v = u64::from(u32::from_le_bytes(bytes.try_into().unwrap()));
+            let w = v | (v << 32);
+            write_v128_words(regs, val_reg, [w, w]);
+        }
+        10 => {
+            let w = u64::from_le_bytes(bytes.try_into().unwrap());
+            write_v128_words(regs, val_reg, [w, w]);
+        }
+        11 => {
+            let [lo, hi] = read_v128_words(regs, src_vec);
+            bytes[0..8].copy_from_slice(&lo.to_le_bytes());
+            bytes[8..16].copy_from_slice(&hi.to_le_bytes());
+        }
+        0x54 => {
+            let mut words = read_v128_words(regs, src_vec);
+            let wi = (lane >> 3) as usize;
+            let sh = (lane & 7) * 8;
+            words[wi] = (words[wi] & !(0xffu64 << sh)) | (u64::from(bytes[0]) << sh);
+            write_v128_words(regs, val_reg, words);
+        }
+        0x55 => {
+            let mut words = read_v128_words(regs, src_vec);
+            let v = u64::from(u16::from_le_bytes(bytes.try_into().unwrap()));
+            let wi = (lane >> 2) as usize;
+            let sh = (lane & 3) * 16;
+            words[wi] = (words[wi] & !(0xffffu64 << sh)) | (v << sh);
+            write_v128_words(regs, val_reg, words);
+        }
+        0x56 => {
+            let mut words = read_v128_words(regs, src_vec);
+            let v = u64::from(u32::from_le_bytes(bytes.try_into().unwrap()));
+            let wi = (lane >> 1) as usize;
+            let sh = (lane & 1) * 32;
+            words[wi] = (words[wi] & !(0xffff_ffffu64 << sh)) | (v << sh);
+            write_v128_words(regs, val_reg, words);
+        }
+        0x57 => {
+            let mut words = read_v128_words(regs, src_vec);
+            words[lane as usize] = u64::from_le_bytes(bytes.try_into().unwrap());
+            write_v128_words(regs, val_reg, words);
+        }
+        0x58 => {
+            let word = regs[src_vec as usize + (lane >> 3) as usize];
+            bytes[0] = (word >> ((lane & 7) * 8)) as u8;
+        }
+        0x59 => {
+            let word = regs[src_vec as usize + (lane >> 2) as usize];
+            bytes.copy_from_slice(&((word >> ((lane & 3) * 16)) as u16).to_le_bytes());
+        }
+        0x5a => {
+            let word = regs[src_vec as usize + (lane >> 1) as usize];
+            bytes.copy_from_slice(&((word >> ((lane & 1) * 32)) as u32).to_le_bytes());
+        }
+        0x5b => {
+            let word = regs[src_vec as usize + lane as usize];
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+        0x5c => {
+            write_v128_words(
+                regs,
+                val_reg,
+                [u64::from(u32::from_le_bytes(bytes.try_into().unwrap())), 0],
+            );
+        }
+        0x5d => {
+            write_v128_words(
+                regs,
+                val_reg,
+                [u64::from_le_bytes(bytes.try_into().unwrap()), 0],
+            );
+        }
+        _ => return false,
+    }
+    true
+}
 
 #[inline(always)]
 pub(super) fn read_v128_words(regs: &[u64], slot: u16) -> [u64; 2] {
@@ -337,12 +800,11 @@ pub(super) fn simd_mem_slow(
 #[inline(never)]
 pub(super) fn exec_cold_simd(
     op: RegOp,
-    cur_func: &FastFunction,
     regs: &mut [u64],
     inst_globals: &[crate::Global],
     globals: &mut crate::arena::Arena<crate::Glob>,
     simd_scratch: &mut Vec<Value>,
-) -> Result<Option<InnerExit>> {
+) -> Result<()> {
     match op {
         RegOp::GlobalGetV128 { dst, global } => {
             let gh = inst_globals[global as usize];
@@ -358,32 +820,6 @@ pub(super) fn exec_cold_simd(
                 return Err(trap("global type"));
             }
             slot.value = Value::V128(V128(read_v128(regs, src)));
-        }
-        RegOp::SimdMemGen {
-            op: mop,
-            addr,
-            val,
-            arg_idx,
-            src_off,
-        } => {
-            let arg = cur_func.simd_mem_args[arg_idx as usize];
-            let raw = regs[addr as usize];
-            let sub = mop & 0xff;
-            let in_vec = if sub == 11 || (0x54..=0x5b).contains(&sub) {
-                read_v128(regs, arg.src_vec)
-            } else {
-                [0u8; 16]
-            };
-            return Ok(Some(InnerExit::SlowSimdMem {
-                op: mop,
-                mem: arg.memory,
-                offset: arg.offset,
-                raw,
-                dst: val,
-                in_vec,
-                lane: arg.lane,
-                src_off,
-            }));
         }
         RegOp::SimdUnary {
             op: sop,
@@ -412,5 +848,5 @@ pub(super) fn exec_cold_simd(
         } => simd_ternary_slow(sop, regs, dst, a, b, c, simd_scratch)?,
         _ => unreachable!(),
     }
-    Ok(None)
+    Ok(())
 }

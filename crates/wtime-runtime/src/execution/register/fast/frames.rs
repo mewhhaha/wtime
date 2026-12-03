@@ -1,7 +1,7 @@
 use super::dispatch::dispatch_inner;
 use super::memory::{
     mem_copy_slow, mem_fill_slow, mem_grow_slow, mem_load_slow, mem_store_slow, resolve_mem0,
-    try_promote_mem0_dense, try_promote_mem0_dense_if_written,
+    try_promote_inst_mem_dense, try_promote_inst_mems_dense_if_written,
 };
 use super::op::RegOp;
 use super::scalar::{eval_f64_cmp, eval_i32_cmp, eval_i64_cmp, wasm_f64_max, wasm_f64_min};
@@ -1021,7 +1021,7 @@ fn run_loop<const FUEL: bool>(
     let mut cur_reg_base: usize = 0;
     let mut cur_ref_base: usize = 0;
     let mut cur_mem0: Option<usize> = resolve_mem0(store, cur_inst);
-    try_promote_mem0_dense_if_written(store, cur_mem0);
+    try_promote_inst_mems_dense_if_written(store, cur_inst);
     let mut cache_p0_idx: usize = 0;
     let mut cache_p1_idx: usize = 1;
     let frames_len = frames.len();
@@ -1131,7 +1131,7 @@ fn run_loop<const FUEL: bool>(
                 InnerExit::SwitchInst => {
                     cache_p0_idx = 0;
                     cache_p1_idx = 1;
-                    try_promote_mem0_dense_if_written(store, cur_mem0);
+                    try_promote_inst_mems_dense_if_written(store, cur_inst);
                 }
                 InnerExit::SlowLoad {
                     op: lop,
@@ -1157,14 +1157,16 @@ fn run_loop<const FUEL: bool>(
                                 *slot = (f64::from_bits(*slot) + f64::from_bits(v)).to_bits();
                             }
                         }
-                        if mem == 0 {
-                            try_promote_mem0_dense(store, cur_mem0);
-                            if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
-                                && p != cache_p0_idx
-                            {
-                                cache_p1_idx = cache_p0_idx;
-                                cache_p0_idx = p;
-                            }
+                        try_promote_inst_mem_dense(store, cur_inst, mem);
+                        if store.instances[cur_inst]
+                            .mems
+                            .get(mem as usize)
+                            .is_some_and(|h| cur_mem0 == Some(h.0.index))
+                            && let Ok(p) = usize::try_from(eff >> PAGE_BITS)
+                            && p != cache_p0_idx
+                        {
+                            cache_p1_idx = cache_p0_idx;
+                            cache_p0_idx = p;
                         }
                     }
                     Err(e) => {
@@ -1181,14 +1183,16 @@ fn run_loop<const FUEL: bool>(
                     src_off,
                 } => match mem_store_slow(store, cur_inst, mem, sop, offset, raw, val) {
                     Ok(eff) => {
-                        if mem == 0 {
-                            try_promote_mem0_dense(store, cur_mem0);
-                            if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
-                                && p != cache_p0_idx
-                            {
-                                cache_p1_idx = cache_p0_idx;
-                                cache_p0_idx = p;
-                            }
+                        try_promote_inst_mem_dense(store, cur_inst, mem);
+                        if store.instances[cur_inst]
+                            .mems
+                            .get(mem as usize)
+                            .is_some_and(|h| cur_mem0 == Some(h.0.index))
+                            && let Ok(p) = usize::try_from(eff >> PAGE_BITS)
+                            && p != cache_p0_idx
+                        {
+                            cache_p1_idx = cache_p0_idx;
+                            cache_p0_idx = p;
                         }
                     }
                     Err(e) => {
@@ -1210,14 +1214,16 @@ fn run_loop<const FUEL: bool>(
                         if let Some(v) = res_vec {
                             write_v128(&mut reg_bank[cur_reg_base..], dst, v);
                         }
-                        if mem == 0 {
-                            try_promote_mem0_dense(store, cur_mem0);
-                            if let Ok(p) = usize::try_from(eff >> PAGE_BITS)
-                                && p != cache_p0_idx
-                            {
-                                cache_p1_idx = cache_p0_idx;
-                                cache_p0_idx = p;
-                            }
+                        try_promote_inst_mem_dense(store, cur_inst, mem);
+                        if store.instances[cur_inst]
+                            .mems
+                            .get(mem as usize)
+                            .is_some_and(|h| cur_mem0 == Some(h.0.index))
+                            && let Ok(p) = usize::try_from(eff >> PAGE_BITS)
+                            && p != cache_p0_idx
+                        {
+                            cache_p1_idx = cache_p0_idx;
+                            cache_p0_idx = p;
                         }
                     }
                     Err(e) => {
@@ -1252,8 +1258,9 @@ fn run_loop<const FUEL: bool>(
                         refund_on_trap!(src_off);
                         return Err(e);
                     }
-                    if dst_mem == 0 || src_mem == 0 {
-                        try_promote_mem0_dense(store, cur_mem0);
+                    try_promote_inst_mem_dense(store, cur_inst, dst_mem);
+                    if src_mem != dst_mem {
+                        try_promote_inst_mem_dense(store, cur_inst, src_mem);
                     }
                 }
                 InnerExit::MemFill {
@@ -1267,9 +1274,7 @@ fn run_loop<const FUEL: bool>(
                         refund_on_trap!(src_off);
                         return Err(e);
                     }
-                    if mem == 0 {
-                        try_promote_mem0_dense(store, cur_mem0);
-                    }
+                    try_promote_inst_mem_dense(store, cur_inst, mem);
                 }
                 InnerExit::MemInit {
                     mem,
@@ -1294,9 +1299,7 @@ fn run_loop<const FUEL: bool>(
                         refund_on_trap!(src_off);
                         return Err(e);
                     }
-                    if mem == 0 {
-                        try_promote_mem0_dense(store, cur_mem0);
-                    }
+                    try_promote_inst_mem_dense(store, cur_inst, mem);
                 }
                 InnerExit::DataDrop { seg } => {
                     store.instances[cur_inst].data[seg as usize] = false;
@@ -1493,7 +1496,7 @@ fn run_loop<const FUEL: bool>(
                     cur_ref_base = new_ref_base;
                     cur_logical_base = next_logical_base;
                     cur_mem0 = callee_mem0;
-                    try_promote_mem0_dense_if_written(store, cur_mem0);
+                    try_promote_inst_mems_dense_if_written(store, cur_inst);
                     cache_p0_idx = 0;
                     cache_p1_idx = 1;
                     ip = 0;
@@ -1576,7 +1579,7 @@ fn run_loop<const FUEL: bool>(
                     cur_body = callee_body;
                     cur_handle = callee_handle;
                     cur_mem0 = resolve_mem0(store, callee_inst);
-                    try_promote_mem0_dense_if_written(store, cur_mem0);
+                    try_promote_inst_mems_dense_if_written(store, cur_inst);
                     cache_p0_idx = 0;
                     cache_p1_idx = 1;
                     ip = 0;
@@ -1680,7 +1683,7 @@ fn run_loop<const FUEL: bool>(
                         cur_ref_base + arg_ref_base as usize,
                     );
                     cur_mem0 = resolve_mem0(store, cur_inst);
-                    try_promote_mem0_dense_if_written(store, cur_mem0);
+                    try_promote_inst_mems_dense_if_written(store, cur_inst);
                     cache_p0_idx = 0;
                     cache_p1_idx = 1;
                 }
@@ -1798,7 +1801,7 @@ fn run_loop<const FUEL: bool>(
                         cur_logical_base = caller.logical_base;
                         ip = caller.ip;
                         cur_mem0 = resolve_mem0(store, cur_inst);
-                        try_promote_mem0_dense_if_written(store, cur_mem0);
+                        try_promote_inst_mems_dense_if_written(store, cur_inst);
                         cache_p0_idx = 0;
                         cache_p1_idx = 1;
                     } else {

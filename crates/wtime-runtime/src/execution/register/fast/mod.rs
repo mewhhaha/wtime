@@ -10,6 +10,7 @@ mod admission;
 mod compile;
 mod dispatch;
 mod frames;
+mod gc;
 mod memory;
 mod op;
 mod scalar;

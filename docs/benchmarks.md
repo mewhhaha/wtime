@@ -162,6 +162,72 @@ Switching AArch64 `PT_LOAD` file offsets from 64 KiB padding to compact 4 KiB al
 
 ---
 
+## 3d. `v0.2.0` Benchmarks
+
+Measured `2026-12-03` on the same host (`AMD Ryzen 7 7800X3D`, 8 cores / 16 threads, AVX-512, hardware `pku + ospke`, Linux `7.3.5-2-cachyos x86_64`, `rustc 1.99.0`, `clang 23.1.5`, release profile `--release`). All compared engines and incremental ELF builds were verified for **100% bit-exact / byte-exact parity** before timing; interleaved paired rounds were used for all engine/mode comparisons.
+
+### `WtimeAotSession` In-RAM Incremental Rebuilds (`100%` Byte-Identical ELF)
+
+Median of 7 rounds (`X64Target::Cdylib`, strictly in-RAM with `inc_cache_dir: None`). Each warm build modifies a single function body in the middle of the module and asserts `100%` byte-for-byte ELF equality against a fresh cold `compile_wasm_to_x64_so` compile:
+
+| Module scale | Wasm / ELF size | Cold build (`0` reused) | 1-fn warm rebuild | Speedup (reused) | 0-fn repeat | Parity |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `256`-fn counted-loop | 11,551 B / 25,240 B | 2.980 ms | **0.428 ms** | **6.97×** (`255/256`) | **0.323 ms** *(9.24×)* | 100% byte-identical ELF |
+| `2048`-fn counted-loop | 92,194 B / 111,256 B | 12.118 ms | **1.372 ms** | **8.83×** (`2047/2048`) | **1.080 ms** *(11.22×)* | 100% byte-identical ELF |
+
+### `wtime-aot-host`: `TypedFunc::call`, Hardware MPK/PKU Overhead, & In-Place Mark-Sweep GC
+
+- **Steady-state call latency & hardware MPK/PKU (`pku + ospke`, `wtime_aot_host::mpk::is_supported() == true`)**: symmetric warmup followed by paired interleaved rounds (`2M` calls/round for `TypedFunc`, `500k` for dynamic `Func::call`, `100k` for `mem_sum(16 KiB)` reading 4,096 `i32` words; verified output hash `0xbe5a7800`):
+
+| Operation | MPK off (`pkey=None`) | MPK on (`pkey=Some(1)`) | MPK delta | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `TypedFunc::call` `noop()` | **15.30 ns/call** | 42.77 ns/call | +27.47 ns *(2.80×)* | Direct typed ABI entry; MPK adds entry/exit `WRPKRU` domain switch |
+| `TypedFunc::call` `add(i32, i32) -> i32` | **16.16 ns/call** | 43.61 ns/call | +27.45 ns *(2.70×)* | **5.87×** faster than dynamic `Func::call` (MPK off) |
+| `Func::call` `add(i32, i32) -> i32` | 94.85 ns/call | 122.60 ns/call | +27.75 ns *(+29.3%)* | Dynamic `Val` slice boxing/unboxing |
+| `TypedFunc::call` `mem_sum(16 KiB)` | **1,117.4 ns/call** | 1,168.3 ns/call | +50.9 ns *(+4.56%)* | Hardware PKU incurs zero per-access overhead inside guest memory |
+
+- **In-place Mark-Sweep Old-Gen Major GC throughput & RSS** (`Collector::Copying` generational nursery + in-place Mark-Sweep Old Space with coalesced segregated free-lists, never committing the inactive Old semi-space):
+
+| Workload | Median time / throughput | GC cycles | Memory & RSS footprint |
+| --- | --- | --- | --- |
+| Rolling Old-Gen wave pressure (`64` waves = `16.0 MiB` allocated in `64 KiB` `i8` arrays under `1 MiB` `StoreLimits` cap, `256 KiB` rotating live + `40 KiB` sentinel; median of 7 rounds) | **5.64 ms** (**2,836.1 MiB/s**) | `33` Major, `0` Minor | `old_committed_peak` = **1,028 KiB** (**~1.00×** cap vs. `2.00×` copying semi-space), end live `552 KiB` + free-list `448 KiB`, `VmRSS` delta **636 KiB** |
+| Explicit Major GC `store.gc(None)` on Old-Gen structs (`5,000` live + `5,000` dead promoted two-`i64` structs/wave; median of 15 waves) | **77.1 µs/cycle** (**12,970 cycles/s**) | `1` Major / timed wave | `old_committed` = `2,052 KiB`, `old_live` = `117 KiB`, `old_free_peak` = `0 KiB` (tail dead span swept and reclaimed by trimming `old_alloc_ptr`) |
+
+### `wtime-wasi-host` (Native AOT) vs. `wtime-wasi` (Interpreter)
+
+Median of 7 interleaved paired rounds (`_start` execution time with pre-compiled module and fresh WASI context per run; `100%` byte-identical captured stdout verified across all three tiers):
+
+| WASI Preview 1 Workload | `wtime-wasi-host` (Native AOT) | `wtime-wasi` (`Register`) | `wtime-wasi` (`Decoded`) | Captured stdout & FNV-1a parity |
+| --- | ---: | ---: | ---: | --- |
+| `wasi_compute_stdout` (`200k` compute steps + `200` `fd_write`) | **224.8 µs** | 2,026.2 µs *(9.01× AOT; 3.13× vs Dec)* | 6,334.4 µs *(28.18× AOT)* | `1,800 B`, `0x37219532c81ae41e` |
+| `wasi_file_io_hash` (`path_open` + `64 KiB` write/seek/read + FNV-1a + `fd_close`) | **125.4 µs** | 2,135.3 µs *(17.03× AOT; 2.54× vs Dec)* | 5,419.5 µs *(43.23× AOT)* | `4 B`, `0x0f5d6a96886ca581` |
+
+### `wtime-component` Canonical ABI Roundtrip Throughput
+
+Median of 7 rounds (`10,000` calls/round for `string`, `5,000` calls/round for `list<u32>` and `record`), exercising full Component Model Canonical ABI lowering, `cabi_realloc`, guest echo execution, and lifting with exact value parity verified on every call:
+
+| Canonical ABI Payload | `Decoded` latency (throughput) | `Register` latency (throughput) |
+| --- | ---: | ---: |
+| `string` (`66 B` UTF-8) | **0.747 µs/call** (**1,338,822 calls/s**) | 0.875 µs/call (1,143,350 calls/s) |
+| `list<u32>` (`64` elements) | 7.913 µs/call (126,377 calls/s) | **7.753 µs/call** (**128,984 calls/s**) |
+| `record { u64, f64, string, list<u32>(16) }` | **3.597 µs/call** (**278,028 calls/s**) | 3.735 µs/call (267,716 calls/s) |
+
+*(Guest echo functions execute only a handful of instructions plus `cabi_realloc`, so both interpreter policies reflect host Canonical ABI marshaling cost rather than guest loop speed.)*
+
+### Core `wtime-runtime` `register-executor` Expansion (Multi-Memory, WasmGC, & Unboxed SIMD Memory)
+
+7 interleaved paired rounds comparing opt-in `ExecutionPolicy::Register` against `ExecutionPolicy::Decoded` with `100%` bit-exact output parity:
+
+| Kernel | `Decoded` | `Register` | Speedup | Parity hash |
+| --- | ---: | ---: | ---: | --- |
+| Multi-memory dense fast path (`mem1` 32-bit → `mem2` 64-bit, `16k × 8` passes) | 9.887 ms | **4.826 ms** | **2.05×** | `0x00000007ffee0000` |
+| WasmGC struct walk + packed `i8`/`i31` update (`4,096` nodes `× 64` passes) | 88.571 ms | **17.928 ms** | **4.94×** | `0x0000c396f9028000` |
+| WasmGC array `i32`/`i16` transform (`array.len`/`get`/`get_s`/`set`, `16,384` elems `× 16` passes) | 47.593 ms | **9.055 ms** | **5.26×** | `0x00000007af000000` |
+| WasmGC `i31` tag/untag loop (`ref.i31` + `i31.get_s`/`get_u`, `500k` iters) | 63.020 ms | **9.054 ms** | **6.96×** | `0x00000000c8913bde` |
+| Unboxed SIMD `load32_splat` + `load16x4_s` + `load32_lane` (`mem1`) + `store32_lane` (`mem0`) (`8k × 8` passes) | 20.126 ms | **2.195 ms** | **9.17×** | `0x1ff0a59221ce0000` |
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).
@@ -180,7 +246,7 @@ Switching AArch64 `PT_LOAD` file offsets from 64 KiB padding to compact 4 KiB al
 The core interpreter (`crates/*`) intentionally excludes JIT compilation and native stack execution to keep `#![forbid(unsafe_code)]`, zero dependencies, deterministic source-level fuel, and full Core 3.0 + Phase 3–5 semantics:
 
 - **Fast cold startup & small inputs**: on short programs and uncached cold loads, `wtime-runtime` finishes in **0.06–0.15×** of V8's process time and avoids multi-second uncached JIT compilation (preparing a `7.3 MiB` compiler module in `0.20–0.29 s` vs. `5.4–7.5 s` for uncached Wasmtime).
-- **Compute-heavy steady state**: long-running CPU loops run roughly **10–120×** slower than native JIT/AOT code in the default decoded interpreter. Enabling the opt-in experimental `--features register-executor` lazy register tier (12-byte packed `RegOp`, variable 1-or-2 `u64` slots for full native 236-opcode `simd` + 20-opcode `relaxed_simd` parity, contiguous dense-memory fast path for active memories `<= 64 MiB` with fallible promotion and clean sparse demotion past `64 MiB`, zero-`Arc` intra-instance calls, O(1)-frame `tail_call` `return_call`/`return_call_indirect`, `wide-arithmetic` `0xfc13..=0xfc16`, fused integer/float/branch superinstructions, and native `call_indirect`/`memory.copy`/`memory.fill`/`memory.grow` lowering) speeds up the 4 kernel workloads by **4.09–4.67×** (`ecs_f64` `4.67×`, `parser_hash` `4.23×`, `image_filter` `4.14×`, `graph_bfs` `4.09×`) and 8-page (`512 KiB`) multi-page scatter/gather by **3.32×** (`137.7 µs` vs. `457.0 µs`) while preserving bit-exact Wasm semantics, source-level fuel, and cancellation — and lazily admitting **99.8%** (`4,443 / 4,454`) of functions in the 5.72 MiB SIMD app in `27.9 ms`. When native throughput matters, compile hot modules ahead of time with `tools/wtime-aot`.
+- **Compute-heavy steady state**: long-running CPU loops run roughly **10–120×** slower than native JIT/AOT code in the default decoded interpreter. Enabling the opt-in experimental `--features register-executor` lazy register tier (12-byte packed `RegOp`, variable 1-or-2 `u64` slots for full native 236-opcode `simd` + 20-opcode `relaxed_simd` parity including unboxed `load*_splat`/`load*_zero`/`load*x*`/`load*_lane`/`store*_lane`, contiguous dense-memory fast path across all active non-shared memories `mem >= 0` `<= 64 MiB` with fallible promotion and clean sparse demotion past `64 MiB`, inline WasmGC `ref.i31`/`i31.get_{s,u}`/`array.len`/`struct.{get,get_s,get_u,set}`/`array.{get,get_s,get_u,set}` fast paths, zero-`Arc` intra-instance calls, O(1)-frame `tail_call` `return_call`/`return_call_indirect`, `wide-arithmetic` `0xfc13..=0xfc16`, fused integer/float/branch superinstructions, and native `call_indirect`/`memory.copy`/`memory.fill`/`memory.grow` lowering) speeds up the 4 kernel workloads by **4.09–4.67×** (`ecs_f64` `4.67×`, `parser_hash` `4.23×`, `image_filter` `4.14×`, `graph_bfs` `4.09×`), 8-page (`512 KiB`) multi-page scatter/gather by **3.32×** (`137.7 µs` vs. `457.0 µs`), and the `v0.2.0` multi-memory, WasmGC `struct`/`array`/`i31`, and SIMD splat/extend/lane kernels by **2.05–9.17×** while preserving bit-exact Wasm semantics, GC rooting, source-level fuel, trap backtraces, and cancellation — and lazily admitting **99.8%** (`4,443 / 4,454`) of functions in the 5.72 MiB SIMD app in `27.9 ms`. When native throughput matters, compile hot modules ahead of time with `tools/wtime-aot`.
 
 See [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#results-2026-11-20) for the full interpreter benchmark tables.
 

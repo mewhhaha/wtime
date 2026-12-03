@@ -817,11 +817,38 @@ pub(super) enum RegOp {
         offset: u32,
         src_off: u8,
     },
+    /// Unboxed mem0 SIMD splat/extend/zero load (`kind` in `0..=11`:
+    /// `0..=5` = `load{8x8,16x4,32x2}_{s,u}`, `6..=9` = `load{8,16,32,64}_splat`,
+    /// `10..=11` = `load{32,64}_zero`).
+    LoadV128Kind {
+        kind: u8,
+        src_off: u8,
+        dst: u16,
+        addr: u16,
+        offset: u32,
+    },
+    /// Unboxed mem0 `v128.load{8,16,32,64}_lane` (`kind_lane = (width_kind << 4) | lane`).
+    LoadV128Lane {
+        kind_lane: u8,
+        src_off: u8,
+        dst: u16,
+        addr: u16,
+        src_vec: u16,
+        offset: u16,
+    },
     StoreV128 {
         addr: u16,
         val: u16,
         offset: u32,
         src_off: u8,
+    },
+    /// Unboxed mem0 `v128.store{8,16,32,64}_lane` (`kind_lane = (width_kind << 4) | lane`).
+    StoreV128Lane {
+        kind_lane: u8,
+        src_off: u8,
+        addr: u16,
+        src_vec: u16,
+        offset: u32,
     },
     SimdMemGen {
         op: u16,
@@ -1262,6 +1289,57 @@ pub(super) enum RegOp {
         val: u16,
         table: u32,
         src_off: u8,
+    },
+    // ---- Fast non-allocating WasmGC operations ----
+    /// `ref.i31`: sign-extending 31-bit tag in `refs[dst]`, zero heap access.
+    RefI31 {
+        dst: u16,
+        src: u16,
+    },
+    /// `i31.get_s` / `i31.get_u`: untag `refs[src]` into `regs[dst]` (traps on null).
+    I31Get {
+        signed: bool,
+        src_off: u8,
+        dst: u16,
+        src: u16,
+    },
+    /// `array.len`: reads length of `refs[src]` directly from `store.gc`.
+    ArrayLen {
+        dst: u16,
+        src: u16,
+        src_off: u8,
+    },
+    /// `struct.get` / `struct.get_s` / `struct.get_u` directly on `store.gc`.
+    StructGet {
+        kind: u8,
+        src_off: u8,
+        dst: u16,
+        obj: u16,
+        field: u16,
+    },
+    /// `struct.set` directly on `store.gc`.
+    StructSet {
+        kind: u8,
+        src_off: u8,
+        obj: u16,
+        val: u16,
+        field: u16,
+    },
+    /// `array.get` / `array.get_s` / `array.get_u` directly on `store.gc`.
+    ArrayGet {
+        kind: u8,
+        src_off: u8,
+        dst: u16,
+        obj: u16,
+        idx: u16,
+    },
+    /// `array.set` directly on `store.gc`.
+    ArraySet {
+        kind: u8,
+        src_off: u8,
+        obj: u16,
+        idx: u16,
+        val: u16,
     },
     Return {
         base: u16,

@@ -59,6 +59,35 @@ pub(super) fn declared_func_type(module: &Module, index: u32) -> Option<&crate::
     decoded.types.get(ti)
 }
 
+pub(super) fn declared_gc_type(module: &Module, index: u32) -> Option<&crate::SubType> {
+    let mut rem = index as usize;
+    for g in &module.data.inner.decoded().type_groups {
+        if rem < g.types.len() {
+            return Some(&g.types[rem]);
+        }
+        rem -= g.types.len();
+    }
+    None
+}
+
+pub(super) fn declared_struct_field(
+    module: &Module,
+    type_idx: u32,
+    field_idx: u32,
+) -> Option<crate::StorageType> {
+    let crate::CompositeType::Struct(st) = &declared_gc_type(module, type_idx)?.composite else {
+        return None;
+    };
+    Some(st.fields.get(field_idx as usize)?.storage)
+}
+
+pub(super) fn declared_array_storage(module: &Module, type_idx: u32) -> Option<crate::StorageType> {
+    let crate::CompositeType::Array(arr) = &declared_gc_type(module, type_idx)?.composite else {
+        return None;
+    };
+    Some(arr.field.storage)
+}
+
 #[inline(always)]
 pub(super) fn fast_from_numeric(t: ir::NumericType) -> FastType {
     match t {
@@ -360,6 +389,22 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
             };
             declared_table(module, tbl).is_some()
         }
+        0xfb02..=0xfb05 => {
+            let Immediate::Pair(ty_idx, field_idx) = insn.immediate else {
+                return false;
+            };
+            u16::try_from(field_idx).is_ok()
+                && declared_struct_field(module, ty_idx, field_idx)
+                    .is_some_and(|st| FastType::from_val(st.unpacked()).is_some())
+        }
+        0xfb0b..=0xfb0e => {
+            let Immediate::Index(ty_idx) = insn.immediate else {
+                return false;
+            };
+            declared_array_storage(module, ty_idx)
+                .is_some_and(|st| FastType::from_val(st.unpacked()).is_some())
+        }
+        0xfb0f | 0xfb1c..=0xfb1e => true,
         0xfd00..=0xfd0b | 0xfd54..=0xfd5d => match insn.immediate {
             Immediate::MemArg { memory, .. } | Immediate::MemLane { memory, .. } => {
                 declared_memory(module, memory).is_some()

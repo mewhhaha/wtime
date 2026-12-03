@@ -1,7 +1,8 @@
 use super::frames::{resolve_indirect_callee, resolve_ref_callee, valtype_to_value, value_to_bits};
+use super::gc::{exec_array_get, exec_array_len, exec_array_set, exec_struct_get, exec_struct_set};
 use super::memory::{
-    exec_cold_mem_bulk, fast_read_m32, fast_read_mem0, fast_read_u8_m32, fast_read_u8_mem0,
-    fast_write_m32, fast_write_mem0, fast_write_u8_m32, fast_write_u8_mem0,
+    exec_cold_mem_bulk, fast_exec_mem_gen, fast_read_m32, fast_read_mem0, fast_read_u8_m32,
+    fast_read_u8_mem0, fast_write_m32, fast_write_mem0, fast_write_u8_m32, fast_write_u8_mem0,
 };
 use super::op::RegOp;
 use super::scalar::{
@@ -9,9 +10,10 @@ use super::scalar::{
     wasm_f32_min, wasm_f64_max, wasm_f64_min,
 };
 use super::simd::{
-    exec_cold_simd, read_f32x4, read_u16x8, read_u32x4, read_v128, read_v128_words, swar_add_u8x8,
-    swar_add_u16x4, swar_bitmask_u8x8, swar_sub_u8x8, swar_sub_u16x4, write_f32x4, write_u16x8,
-    write_u32x4, write_v128, write_v128_words,
+    LOAD_V128_KIND_OPS, exec_cold_simd, fast_exec_simd_mem_gen, fast_load_v128_kind_mem0,
+    fast_load_v128_lane_mem0, fast_store_v128_lane_mem0, read_f32x4, read_u16x8, read_u32x4,
+    read_v128, read_v128_words, swar_add_u8x8, swar_add_u16x4, swar_bitmask_u8x8, swar_sub_u8x8,
+    swar_sub_u16x4, write_f32x4, write_u16x8, write_u32x4, write_v128, write_v128_words,
 };
 use super::{
     ActiveFrame, ExecCursors, FastFunction, InnerExit, PAGE_BITS, SlowLoadKind, get_or_compile_ref,
@@ -69,21 +71,22 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
         let funcs = &store.funcs;
         let tabs = &mut store.tabs;
         let globals = &mut store.globals;
+        let gc = &mut store.gc;
         let cancel = &store.cancellation.0;
         let canonical_lock = &store.engine.canonical;
         let max_type_work = store.engine.config.limits.max_type_work;
+        let (mems_before, mem0_opt, mems_after) = store.mems.split_index_mut(cur_mem0);
+        let mem0_split_idx = mems_before.len();
         let (p0_base, p0_slice, p1_base, p1_slice): (usize, &mut [u8], usize, &mut [u8]) = if DENSE
         {
-            match cur_mem0.and_then(|i| store.mems[i].bytes.dense_slice_mut()) {
+            match mem0_opt.and_then(|m| m.bytes.dense_slice_mut()) {
                 Some(slice) => (0, slice, 0, &mut []),
                 None => (0, &mut [], 0, &mut []),
             }
         } else {
-            match cur_mem0 {
-                Some(i) => {
-                    let (s0, s1) = store.mems[i]
-                        .bytes
-                        .allocated_two_pages_mut(cache_p0_idx, cache_p1_idx);
+            match mem0_opt {
+                Some(m) => {
+                    let (s0, s1) = m.bytes.allocated_two_pages_mut(cache_p0_idx, cache_p1_idx);
                     (cache_p0_idx << PAGE_BITS, s0, cache_p1_idx << PAGE_BITS, s1)
                 }
                 None => (0, &mut [], 0, &mut []),
@@ -93,6 +96,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
         let inst_globals = &cur_inst_ref.globals;
         let inst_funcs = &cur_inst_ref.funcs;
         let inst_tabs = &cur_inst_ref.tabs;
+        let inst_mems = &cur_inst_ref.mems;
         let inst_canonical = &cur_inst_ref.module.data.canonical;
         let inst_fast = &cur_inst_ref.module.data.register_fast;
         let mut cur_func: &FastFunction = inst_fast[cur_body]
@@ -1581,8 +1585,57 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         };
                     }
                 }
-                RegOp::MemGen { .. }
-                | RegOp::MemSize { .. }
+                RegOp::MemGen {
+                    op: mop,
+                    addr,
+                    val,
+                    arg_idx,
+                    src_off,
+                } => {
+                    let arg = cur_func.mem_args[arg_idx as usize];
+                    let raw = regs[addr as usize];
+                    if !fast_exec_mem_gen::<DENSE>(
+                        mop,
+                        arg.memory,
+                        arg.offset,
+                        raw,
+                        val,
+                        regs,
+                        mem0_64,
+                        cur_mem0,
+                        mem0_split_idx,
+                        p0_slice,
+                        mems_before,
+                        mems_after,
+                        inst_mems,
+                        store_id,
+                    ) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        if mop >= 0x36 {
+                            break InnerExit::SlowStore {
+                                op: mop,
+                                mem: arg.memory,
+                                offset: arg.offset,
+                                raw,
+                                val: regs[val as usize],
+                                src_off,
+                            };
+                        } else {
+                            break InnerExit::SlowLoad {
+                                op: mop,
+                                mem: arg.memory,
+                                offset: arg.offset,
+                                raw,
+                                dst: val,
+                                kind: SlowLoadKind::Assign,
+                                src_off,
+                            };
+                        }
+                    }
+                }
+                RegOp::MemSize { .. }
                 | RegOp::MemGrow { .. }
                 | RegOp::MemCopy0 { .. }
                 | RegOp::MemFill0 { .. }
@@ -1943,6 +1996,71 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         };
                     }
                 }
+                RegOp::LoadV128Kind {
+                    kind,
+                    src_off,
+                    dst,
+                    addr,
+                    offset,
+                } => {
+                    let raw = regs[addr as usize];
+                    if !fast_load_v128_kind_mem0::<DENSE>(
+                        kind, raw, offset, dst, regs, mem0_64, p0_base, p0_slice, p1_base, p1_slice,
+                    ) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        break InnerExit::SlowSimdMem {
+                            op: LOAD_V128_KIND_OPS[kind as usize],
+                            mem: 0,
+                            offset: offset as u64,
+                            raw,
+                            dst,
+                            in_vec: [0u8; 16],
+                            lane: 0,
+                            src_off,
+                        };
+                    }
+                }
+                RegOp::LoadV128Lane {
+                    kind_lane,
+                    src_off,
+                    dst,
+                    addr,
+                    src_vec,
+                    offset,
+                } => {
+                    let raw = regs[addr as usize];
+                    if !fast_load_v128_lane_mem0::<DENSE>(
+                        kind_lane,
+                        raw,
+                        u32::from(offset),
+                        dst,
+                        src_vec,
+                        regs,
+                        mem0_64,
+                        p0_base,
+                        p0_slice,
+                        p1_base,
+                        p1_slice,
+                    ) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        let wkind = kind_lane >> 4;
+                        let lane = kind_lane & 0x0f;
+                        break InnerExit::SlowSimdMem {
+                            op: 0xfd54 + u16::from(wkind),
+                            mem: 0,
+                            offset: u64::from(offset),
+                            raw,
+                            dst,
+                            in_vec: read_v128(regs, src_vec),
+                            lane,
+                            src_off,
+                        };
+                    }
+                }
                 RegOp::StoreV128 {
                     addr,
                     val,
@@ -1967,6 +2085,83 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                             dst: val,
                             in_vec: data,
                             lane: 0,
+                            src_off,
+                        };
+                    }
+                }
+                RegOp::StoreV128Lane {
+                    kind_lane,
+                    src_off,
+                    addr,
+                    src_vec,
+                    offset,
+                } => {
+                    let raw = regs[addr as usize];
+                    if !fast_store_v128_lane_mem0::<DENSE>(
+                        kind_lane, raw, offset, src_vec, regs, mem0_64, p0_base, p0_slice, p1_base,
+                        p1_slice,
+                    ) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        let wkind = kind_lane >> 4;
+                        let lane = kind_lane & 0x0f;
+                        break InnerExit::SlowSimdMem {
+                            op: 0xfd58 + u16::from(wkind),
+                            mem: 0,
+                            offset: offset as u64,
+                            raw,
+                            dst: src_vec,
+                            in_vec: read_v128(regs, src_vec),
+                            lane,
+                            src_off,
+                        };
+                    }
+                }
+                RegOp::SimdMemGen {
+                    op: mop,
+                    addr,
+                    val,
+                    arg_idx,
+                    src_off,
+                } => {
+                    let arg = cur_func.simd_mem_args[arg_idx as usize];
+                    let raw = regs[addr as usize];
+                    if !fast_exec_simd_mem_gen::<DENSE>(
+                        mop,
+                        arg.memory,
+                        arg.offset,
+                        raw,
+                        val,
+                        arg.src_vec,
+                        arg.lane,
+                        regs,
+                        mem0_64,
+                        cur_mem0,
+                        mem0_split_idx,
+                        p0_slice,
+                        mems_before,
+                        mems_after,
+                        inst_mems,
+                        store_id,
+                    ) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        let sub = mop & 0xff;
+                        let in_vec = if sub == 11 || (0x54..=0x5b).contains(&sub) {
+                            read_v128(regs, arg.src_vec)
+                        } else {
+                            [0u8; 16]
+                        };
+                        break InnerExit::SlowSimdMem {
+                            op: mop,
+                            mem: arg.memory,
+                            offset: arg.offset,
+                            raw,
+                            dst: val,
+                            in_vec,
+                            lane: arg.lane,
                             src_off,
                         };
                     }
@@ -2654,18 +2849,10 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                 }
                 RegOp::GlobalGetV128 { .. }
                 | RegOp::GlobalSetV128 { .. }
-                | RegOp::SimdMemGen { .. }
                 | RegOp::SimdUnary { .. }
                 | RegOp::SimdBinary { .. }
                 | RegOp::SimdTernary { .. } => {
-                    if let Some(simd_exit) =
-                        exec_cold_simd(op, cur_func, regs, inst_globals, globals, simd_scratch)?
-                    {
-                        if FUEL {
-                            *fuel = Some(remaining_fuel);
-                        }
-                        break simd_exit;
-                    }
+                    exec_cold_simd(op, regs, inst_globals, globals, simd_scratch)?;
                 }
                 // ---- Reference operations (parallel `ref_bank`) ----
                 RegOp::MovRef { dst, src } => {
@@ -2775,6 +2962,108 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         return Err(trap("table out of bounds"));
                     };
                     *slot = Value::Ref(refs[val as usize]);
+                }
+                // ---- Fast non-allocating WasmGC operations ----
+                RegOp::RefI31 { dst, src } => {
+                    let x = regs[src as usize] as u32;
+                    refs[dst as usize] = RefValue::I31(((x as i32) << 1) >> 1);
+                }
+                RegOp::I31Get {
+                    signed,
+                    src_off,
+                    dst,
+                    src,
+                } => match refs[src as usize] {
+                    RefValue::I31(x) => {
+                        regs[dst as usize] = if signed {
+                            x as u32 as u64
+                        } else {
+                            (x & 0x7fff_ffff) as u32 as u64
+                        };
+                    }
+                    RefValue::Null(_) => {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(trap("null i31 reference"));
+                    }
+                    _ => {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(trap("expected i31"));
+                    }
+                },
+                RegOp::ArrayLen { dst, src, src_off } => {
+                    if let Err(e) = exec_array_len(gc, regs, refs, dst, src) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                RegOp::StructGet {
+                    kind,
+                    src_off,
+                    dst,
+                    obj,
+                    field,
+                } => {
+                    if let Err(e) = exec_struct_get(gc, regs, refs, kind, dst, obj, field) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                RegOp::StructSet {
+                    kind,
+                    src_off,
+                    obj,
+                    val,
+                    field,
+                } => {
+                    if let Err(e) = exec_struct_set(gc, regs, refs, kind, obj, val, field) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                RegOp::ArrayGet {
+                    kind,
+                    src_off,
+                    dst,
+                    obj,
+                    idx,
+                } => {
+                    if let Err(e) = exec_array_get(gc, regs, refs, kind, dst, obj, idx) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
+                RegOp::ArraySet {
+                    kind,
+                    src_off,
+                    obj,
+                    idx,
+                    val,
+                } => {
+                    if let Err(e) = exec_array_set(gc, regs, refs, kind, obj, idx, val) {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
                 }
                 RegOp::Return {
                     base,

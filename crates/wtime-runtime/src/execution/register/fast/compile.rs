@@ -1,9 +1,12 @@
 use super::super::ir;
 use super::admission::{
-    SimdShape, block_sig, declared_func_type, declared_global_type, declared_memory,
-    declared_table, fast_from_numeric, is_supported_op, mem_sig, simd_op_shape,
+    SimdShape, block_sig, declared_array_storage, declared_func_type, declared_global_type,
+    declared_memory, declared_struct_field, declared_table, fast_from_numeric, is_supported_op,
+    mem_sig, simd_op_shape,
 };
+use super::gc::gc_field_kind;
 use super::op::RegOp;
+use super::simd::load_v128_kind_code;
 use super::{
     BLOCK_META_NONE, BlockMeta, BulkMemArg, CallIndirectSite, CallRefSite, CallSite, FastFunction,
     FastType, MAX_BLOCK_OPS, MAX_FAST_BLOCKS, MAX_FAST_PREFIX_COPIES, MAX_FAST_STACK_TYPES,
@@ -4086,6 +4089,229 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     );
                 }
             }
+            0xfb02..=0xfb04 => {
+                // struct.get / struct.get_s / struct.get_u
+                let Immediate::Pair(type_idx, field_idx) = insn.immediate else {
+                    return None;
+                };
+                let storage = declared_struct_field(module, type_idx, field_idx)?;
+                let field = u16::try_from(field_idx).ok()?;
+                let res_ty = FastType::from_val(storage.unpacked())?;
+                let kind = gc_field_kind(storage, insn.opcode == 0xfb03);
+                let obj_v = vstack.pop()?;
+                let (VVal::Slot(r_obj) | VVal::Local(r_obj)) = obj_v.src else {
+                    return None;
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, res_ty);
+                ops.push(RegOp::StructGet {
+                    kind,
+                    src_off,
+                    dst,
+                    obj: r_obj,
+                    field,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    res_ty,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb05 => {
+                // struct.set
+                let Immediate::Pair(type_idx, field_idx) = insn.immediate else {
+                    return None;
+                };
+                let storage = declared_struct_field(module, type_idx, field_idx)?;
+                let field = u16::try_from(field_idx).ok()?;
+                let kind = gc_field_kind(storage, false);
+                let val_v = vstack.pop()?;
+                let obj_v = vstack.pop()?;
+                let (VVal::Slot(r_obj) | VVal::Local(r_obj)) = obj_v.src else {
+                    return None;
+                };
+                let r_val = if val_v.ty == FastType::Ref {
+                    let (VVal::Slot(s) | VVal::Local(s)) = val_v.src else {
+                        return None;
+                    };
+                    s
+                } else {
+                    mat(
+                        val_v.src,
+                        slot_top(&vstack),
+                        &mut max_slots,
+                        &mut ops,
+                        &mut consts,
+                    )
+                };
+                ops.push(RegOp::StructSet {
+                    kind,
+                    src_off,
+                    obj: r_obj,
+                    val: r_val,
+                    field,
+                });
+            }
+            0xfb0b..=0xfb0d => {
+                // array.get / array.get_s / array.get_u
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let storage = declared_array_storage(module, type_idx)?;
+                let res_ty = FastType::from_val(storage.unpacked())?;
+                let kind = gc_field_kind(storage, insn.opcode == 0xfb0c);
+                let idx_v = vstack.pop()?;
+                let obj_v = vstack.pop()?;
+                let (VVal::Slot(r_obj) | VVal::Local(r_obj)) = obj_v.src else {
+                    return None;
+                };
+                let r_idx = mat(
+                    idx_v.src,
+                    slot_top(&vstack),
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, res_ty);
+                ops.push(RegOp::ArrayGet {
+                    kind,
+                    src_off,
+                    dst,
+                    obj: r_obj,
+                    idx: r_idx,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    res_ty,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb0e => {
+                // array.set
+                let Immediate::Index(type_idx) = insn.immediate else {
+                    return None;
+                };
+                let storage = declared_array_storage(module, type_idx)?;
+                let kind = gc_field_kind(storage, false);
+                let val_v = vstack.pop()?;
+                let idx_v = vstack.pop()?;
+                let obj_v = vstack.pop()?;
+                let (VVal::Slot(r_obj) | VVal::Local(r_obj)) = obj_v.src else {
+                    return None;
+                };
+                let base_tmp = slot_top(&vstack);
+                let r_idx = mat(idx_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_val = if val_v.ty == FastType::Ref {
+                    let (VVal::Slot(s) | VVal::Local(s)) = val_v.src else {
+                        return None;
+                    };
+                    s
+                } else {
+                    mat(
+                        val_v.src,
+                        base_tmp + 1,
+                        &mut max_slots,
+                        &mut ops,
+                        &mut consts,
+                    )
+                };
+                ops.push(RegOp::ArraySet {
+                    kind,
+                    src_off,
+                    obj: r_obj,
+                    idx: r_idx,
+                    val: r_val,
+                });
+            }
+            0xfb0f => {
+                // array.len
+                let obj_v = vstack.pop()?;
+                let (VVal::Slot(r_obj) | VVal::Local(r_obj)) = obj_v.src else {
+                    return None;
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::I32);
+                ops.push(RegOp::ArrayLen {
+                    dst,
+                    src: r_obj,
+                    src_off,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::I32,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb1c => {
+                // ref.i31
+                let val_v = vstack.pop()?;
+                let r_src = mat(
+                    val_v.src,
+                    slot_top(&vstack),
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::Ref);
+                ops.push(RegOp::RefI31 { dst, src: r_src });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::Ref,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
+            0xfb1d | 0xfb1e => {
+                // i31.get_s / i31.get_u
+                let ref_v = vstack.pop()?;
+                let (VVal::Slot(r_src) | VVal::Local(r_src)) = ref_v.src else {
+                    return None;
+                };
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, FastType::I32);
+                ops.push(RegOp::I31Get {
+                    signed: insn.opcode == 0xfb1d,
+                    src_off,
+                    dst,
+                    src: r_src,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    FastType::I32,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
             0xfd00..=0xfdff | 0xfa00..=0xfa13 => match simd_op_shape(insn.opcode)? {
                 SimdShape::Mem => {
                     let (memory, offset, lane) = match insn.immediate {
@@ -4125,6 +4351,23 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                                 offset: off32,
                                 src_off,
                             });
+                        } else if (0xfd58..=0xfd5b).contains(&insn.opcode)
+                            && memory == 0
+                            && mem0_unshared
+                            && let Ok(off32) = u32::try_from(offset)
+                            && {
+                                let wkind = (insn.opcode - 0xfd58) as u8;
+                                lane < (16u8 >> wkind)
+                            }
+                        {
+                            let wkind = (insn.opcode - 0xfd58) as u8;
+                            ops.push(RegOp::StoreV128Lane {
+                                kind_lane: (wkind << 4) | lane,
+                                src_off,
+                                addr: r_addr,
+                                src_vec: r_val,
+                                offset: off32,
+                            });
                         } else {
                             let arg_idx = simd_mem_args.len() as u32;
                             simd_mem_args.push(SimdMemArg {
@@ -4161,20 +4404,36 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                             &mut ops,
                             FastType::V128,
                         );
-                        let arg_idx = simd_mem_args.len() as u32;
-                        simd_mem_args.push(SimdMemArg {
-                            memory,
-                            offset,
-                            src_vec: r_vec,
-                            lane,
-                        });
-                        ops.push(RegOp::SimdMemGen {
-                            op: insn.opcode,
-                            addr: r_addr,
-                            val: dst,
-                            arg_idx,
-                            src_off,
-                        });
+                        let wkind = (insn.opcode - 0xfd54) as u8;
+                        if memory == 0
+                            && mem0_unshared
+                            && lane < (16u8 >> wkind)
+                            && let Ok(off16) = u16::try_from(offset)
+                        {
+                            ops.push(RegOp::LoadV128Lane {
+                                kind_lane: (wkind << 4) | lane,
+                                src_off,
+                                dst,
+                                addr: r_addr,
+                                src_vec: r_vec,
+                                offset: off16,
+                            });
+                        } else {
+                            let arg_idx = simd_mem_args.len() as u32;
+                            simd_mem_args.push(SimdMemArg {
+                                memory,
+                                offset,
+                                src_vec: r_vec,
+                                lane,
+                            });
+                            ops.push(RegOp::SimdMemGen {
+                                op: insn.opcode,
+                                addr: r_addr,
+                                val: dst,
+                                arg_idx,
+                                src_off,
+                            });
+                        }
                         finish_dst(
                             dst,
                             consumed,
@@ -4212,6 +4471,18 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                                 addr: r_addr,
                                 offset: off32,
                                 src_off,
+                            });
+                        } else if memory == 0
+                            && mem0_unshared
+                            && let Some(kind) = load_v128_kind_code(insn.opcode)
+                            && let Ok(off32) = u32::try_from(offset)
+                        {
+                            ops.push(RegOp::LoadV128Kind {
+                                kind,
+                                src_off,
+                                dst,
+                                addr: r_addr,
+                                offset: off32,
                             });
                         } else {
                             let arg_idx = simd_mem_args.len() as u32;

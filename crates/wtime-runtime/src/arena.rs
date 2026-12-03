@@ -4,6 +4,23 @@ pub(crate) struct Slot<T> {
     generation: u64,
     value: Option<T>,
 }
+#[cfg(all(
+    feature = "register-executor",
+    not(any(
+        feature = "execution-reference",
+        feature = "performance-counters",
+        feature = "opcode-coverage"
+    ))
+))]
+impl<T> Slot<T> {
+    #[inline(always)]
+    pub(crate) fn value_live_mut(&mut self, generation: u64) -> Option<&mut T> {
+        if self.generation != generation {
+            return None;
+        }
+        self.value.as_mut()
+    }
+}
 pub(super) struct Arena<T> {
     slots: Vec<Slot<T>>,
     free: Vec<usize>,
@@ -52,6 +69,28 @@ impl<T> Arena<T> {
     }
     pub fn get(&self, index: usize) -> Option<&T> {
         self.slots.get(index)?.value.as_ref()
+    }
+    #[cfg(all(
+        feature = "register-executor",
+        not(any(
+            feature = "execution-reference",
+            feature = "performance-counters",
+            feature = "opcode-coverage"
+        ))
+    ))]
+    #[inline(always)]
+    pub(crate) fn split_index_mut(
+        &mut self,
+        index: Option<usize>,
+    ) -> (&mut [Slot<T>], Option<&mut T>, &mut [Slot<T>]) {
+        match index {
+            Some(i) if i < self.slots.len() => {
+                let (before, rest) = self.slots.split_at_mut(i);
+                let (mid, after) = rest.split_first_mut().unwrap();
+                (before, mid.value.as_mut(), after)
+            }
+            _ => (&mut self.slots[..], None, &mut []),
+        }
     }
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.slots.iter().filter_map(|s| s.value.as_ref())
