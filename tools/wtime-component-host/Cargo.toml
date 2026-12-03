@@ -1,0 +1,21 @@
+[package]
+name = "wtime-component-host"
+version = "0.2.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Native AOT WebAssembly Component Model and WASI Preview 2 host runtime on wtime-aot-host and wtime-wasi-host"
+
+# Standalone tool crate, excluded from the zero-dependency core workspace.
+[workspace]
+
+[[bin]]
+name = "wtime-run"
+path = "src/main.rs"
+
+[dependencies]
+wtime-types = { path = "../../crates/wtime-types" }
+wtime-aot-host = { path = "../wtime-aot/host" }
+wtime-wasi-host = { path = "../wtime-wasi-host" }
+wtime-component = { path = "../wtime-component" }

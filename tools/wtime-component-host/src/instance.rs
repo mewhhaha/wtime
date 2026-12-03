@@ -1,0 +1,1729 @@
+//! Native AOT compiled [`NativeComponent`], instantiation engine, and [`NativeComponentInstance`].
+//!
+//! Reuses [`wtime_component::Component`] for binary decoding and static validation, compiles every
+//! embedded core WebAssembly module (including inside nested components) natively via
+//! [`wtime_aot_host::Module::new`], and instantiates components directly onto a
+//! [`wtime_aot_host::Store`].
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use wtime_aot_host::{
+    AsContextMut, Engine, Extern, Func, Global, Linker as CoreLinker, Memory, Module, Result,
+    StoreContextMut, Table, Val,
+};
+use wtime_component::{
+    ActiveCallScope, Alias, CanonFunc, Component, ComponentError, ComponentFuncType,
+    ComponentLimits, ComponentType, ComponentVal, CoreInstanceExpr, CoreSort, CoreType,
+    DecodedComponent, DecodedSection, ExternDesc, InstanceExpr, InstanceTypeDecl, RawComponentType,
+    RawDefinedType, RawFuncType, RawValType, ResourceHandle, ResourceTable, ResourceTypeId, Sort,
+    TypeBound, ValType, VariantCase, fresh_resource_type_id, validate_canon_options,
+};
+use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
+
+use crate::canon::{
+    NativeCanonOptions, core_func_type_for_lower, core_func_type_to_aot, ensure_memory32,
+    invoke_lifted, lift_lowered_args, lower_lowered_result,
+};
+use crate::linker::{
+    NativeComponentLinker, NativeHostCallContext, NativeHostFunc, NativeHostInstance,
+    func_types_compatible,
+};
+use crate::resource::{NativeResourceDestructor, NativeResources, component_err};
+
+/// Pre-compiled representation of a component tree (decoded AST + natively compiled core modules).
+#[derive(Clone)]
+pub(crate) struct CompiledComponent {
+    pub(crate) decoded: DecodedComponent,
+    pub(crate) core_modules: Vec<Module>,
+    pub(crate) nested_components: Vec<CompiledComponent>,
+}
+
+fn compile_decoded_tree(engine: &Engine, decoded: &DecodedComponent) -> Result<CompiledComponent> {
+    let mut core_modules = Vec::new();
+    let mut nested_components = Vec::new();
+    for section in &decoded.sections {
+        match section {
+            DecodedSection::CoreModule(bytes) => {
+                core_modules.push(Module::new(engine, bytes)?);
+            }
+            DecodedSection::Component(nested) => {
+                nested_components.push(compile_decoded_tree(engine, nested)?);
+            }
+            _ => {}
+        }
+    }
+    Ok(CompiledComponent {
+        decoded: decoded.clone(),
+        core_modules,
+        nested_components,
+    })
+}
+
+/// A decoded, validated, and natively AOT-compiled WebAssembly Component ready for instantiation.
+///
+/// Embedded core WebAssembly modules are compiled once via [`wtime_aot_host::Module::new`], so a
+/// single [`NativeComponent`] can be instantiated repeatedly across multiple stores with zero
+/// recompilation.
+#[derive(Clone)]
+pub struct NativeComponent {
+    engine: Engine,
+    component: Component,
+    compiled: Arc<CompiledComponent>,
+}
+
+impl std::fmt::Debug for NativeComponent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeComponent")
+            .field("limits", &self.component.limits())
+            .field("core_modules", &self.compiled.core_modules.len())
+            .field("nested_components", &self.compiled.nested_components.len())
+            .finish()
+    }
+}
+
+impl NativeComponent {
+    /// Decodes, validates, and natively compiles a Component Model binary using default
+    /// [`ComponentLimits`].
+    pub fn from_binary(engine: &Engine, bytes: &[u8]) -> Result<Self> {
+        Self::from_binary_with_limits(engine, bytes, ComponentLimits::default())
+    }
+
+    /// Convenience alias for [`Self::from_binary`].
+    pub fn from_bytes(engine: &Engine, bytes: &[u8]) -> Result<Self> {
+        Self::from_binary(engine, bytes)
+    }
+
+    /// Decodes, validates, and natively compiles a Component Model binary using explicit
+    /// [`ComponentLimits`].
+    pub fn from_binary_with_limits(
+        engine: &Engine,
+        bytes: &[u8],
+        limits: ComponentLimits,
+    ) -> Result<Self> {
+        let component = Component::from_binary_with_limits(bytes, limits).map_err(component_err)?;
+        let compiled = Arc::new(compile_decoded_tree(engine, component.decoded())?);
+        Ok(Self {
+            engine: engine.clone(),
+            component,
+            compiled,
+        })
+    }
+
+    /// Returns the [`Engine`] that compiled this component's native core modules.
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// Returns the underlying validated [`wtime_component::Component`].
+    pub fn component(&self) -> &Component {
+        &self.component
+    }
+
+    /// Returns the underlying [`DecodedComponent`] AST.
+    pub fn decoded(&self) -> &DecodedComponent {
+        self.component.decoded()
+    }
+
+    /// Returns the [`ComponentLimits`] validated for this component.
+    pub fn limits(&self) -> ComponentLimits {
+        self.component.limits()
+    }
+}
+
+/// A live callable native Component Model function (either host-implemented or `canon lift`-ed
+/// from native AOT guest Wasm).
+pub enum NativeComponentFunc<T> {
+    /// Host function registered on a [`NativeComponentLinker`].
+    Host(NativeHostFunc<T>),
+    /// Guest core WebAssembly function wrapped via `canon lift`.
+    Lifted {
+        /// Underlying native AOT guest core WebAssembly function.
+        core_func: Func,
+        /// Component function signature.
+        ty: ComponentFuncType,
+        /// Resolved canonical options (memory, realloc, post-return, string encoding).
+        opts: NativeCanonOptions,
+        /// Shared component resource table and native destructors.
+        resources: NativeResources<T>,
+    },
+}
+
+impl<T> Clone for NativeComponentFunc<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Host(h) => Self::Host(h.clone()),
+            Self::Lifted {
+                core_func,
+                ty,
+                opts,
+                resources,
+            } => Self::Lifted {
+                core_func: *core_func,
+                ty: ty.clone(),
+                opts: opts.clone(),
+                resources: resources.clone(),
+            },
+        }
+    }
+}
+
+impl<T> NativeComponentFunc<T> {
+    /// Returns this function's resolved [`ComponentFuncType`].
+    pub fn ty(&self) -> &ComponentFuncType {
+        match self {
+            Self::Host(h) => &h.ty,
+            Self::Lifted { ty, .. } => ty,
+        }
+    }
+
+    /// Invokes this component function with `args` inside `store`.
+    pub fn call(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        resources: &NativeResources<T>,
+        args: &[ComponentVal],
+    ) -> Result<Option<ComponentVal>> {
+        match self {
+            Self::Host(h) => {
+                let mut ctx = NativeHostCallContext::new(store.as_context_mut(), resources.table());
+                (h.callback)(&mut ctx, args)
+            }
+            Self::Lifted {
+                core_func,
+                ty,
+                opts,
+                resources: res,
+            } => invoke_lifted(store, *core_func, ty, opts, res.table(), args),
+        }
+    }
+}
+
+/// Resolved type entry tracked inside an instantiating component scope.
+#[derive(Clone)]
+enum ResolvedType {
+    Val(ValType),
+    Func(ComponentFuncType),
+    Resource(ResourceTypeId),
+    Instance(Vec<InstanceTypeDecl>),
+    Component,
+}
+
+/// Any exported item of an instantiated native component or host interface.
+pub enum NativeComponentExport<T> {
+    /// Exported component function.
+    Func(NativeComponentFunc<T>),
+    /// Exported nested component instance / interface.
+    Instance(NativeComponentInstanceBag<T>),
+    /// Exported value.
+    Value(ComponentVal),
+    /// Exported resource type identity.
+    ResourceType(ResourceTypeId),
+    /// Exported value or function type.
+    Type(ComponentType),
+    /// Exported nested component definition.
+    Component(DecodedComponent),
+    /// Exported native AOT core WebAssembly module.
+    CoreModule(Module),
+}
+
+impl<T> Clone for NativeComponentExport<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Func(f) => Self::Func(f.clone()),
+            Self::Instance(i) => Self::Instance(i.clone()),
+            Self::Value(v) => Self::Value(v.clone()),
+            Self::ResourceType(id) => Self::ResourceType(*id),
+            Self::Type(t) => Self::Type(t.clone()),
+            Self::Component(c) => Self::Component(c.clone()),
+            Self::CoreModule(m) => Self::CoreModule(m.clone()),
+        }
+    }
+}
+
+/// Bag of named exports produced by an instantiated native component or inline instance expression.
+pub struct NativeComponentInstanceBag<T> {
+    pub(crate) exports: BTreeMap<String, NativeComponentExport<T>>,
+}
+
+impl<T> Default for NativeComponentInstanceBag<T> {
+    fn default() -> Self {
+        Self {
+            exports: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T> Clone for NativeComponentInstanceBag<T> {
+    fn clone(&self) -> Self {
+        Self {
+            exports: self.exports.clone(),
+        }
+    }
+}
+
+impl<T> NativeComponentInstanceBag<T> {
+    /// Looks up a named export inside this instance bag.
+    pub fn get(&self, name: &str) -> Option<&NativeComponentExport<T>> {
+        self.exports.get(name)
+    }
+
+    /// Looks up an exported component function by name.
+    pub fn get_func(&self, name: &str) -> Option<&NativeComponentFunc<T>> {
+        match self.exports.get(name) {
+            Some(NativeComponentExport::Func(f)) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// Looks up an exported nested instance by name.
+    pub fn get_instance(&self, name: &str) -> Option<&NativeComponentInstanceBag<T>> {
+        match self.exports.get(name) {
+            Some(NativeComponentExport::Instance(i)) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// Looks up an exported nominal resource type ID by name.
+    pub fn get_resource_type(&self, name: &str) -> Option<ResourceTypeId> {
+        match self.exports.get(name) {
+            Some(NativeComponentExport::ResourceType(id)) => Some(*id),
+            Some(NativeComponentExport::Type(ComponentType::Resource(id))) => Some(*id),
+            _ => None,
+        }
+    }
+
+    /// Lists all export names in lexicographical order.
+    pub fn export_names(&self) -> Vec<&str> {
+        self.exports.keys().map(String::as_str).collect()
+    }
+}
+
+/// An instantiated native AOT WebAssembly Component bound to a [`wtime_aot_host::Store`] and
+/// [`ResourceTable`].
+pub struct NativeComponentInstance<T> {
+    exports: NativeComponentInstanceBag<T>,
+    resources: NativeResources<T>,
+}
+
+impl<T> Clone for NativeComponentInstance<T> {
+    fn clone(&self) -> Self {
+        Self {
+            exports: self.exports.clone(),
+            resources: self.resources.clone(),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for NativeComponentInstance<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeComponentInstance")
+            .field("exports", &self.exports.export_names())
+            .finish()
+    }
+}
+
+impl<T> NativeComponentInstance<T> {
+    /// Returns the shared [`ResourceTable`] backing all resources in this component instance.
+    pub fn resources(&self) -> &Arc<Mutex<ResourceTable>> {
+        self.resources.table()
+    }
+
+    /// Returns the native resource registry (pairing [`ResourceTable`] with native destructors).
+    pub fn native_resources(&self) -> &NativeResources<T> {
+        &self.resources
+    }
+
+    /// Returns the top-level export bag of this component instance.
+    pub fn exports(&self) -> &NativeComponentInstanceBag<T> {
+        &self.exports
+    }
+
+    /// Looks up a top-level exported component function by name.
+    pub fn get_func(&self, name: &str) -> Result<&NativeComponentFunc<T>> {
+        self.exports.get_func(name).ok_or_else(|| {
+            component_err(ComponentError::link(format!(
+                "unknown exported function '{name}'"
+            )))
+        })
+    }
+
+    /// Looks up a top-level exported interface/instance by name.
+    pub fn get_instance(&self, name: &str) -> Result<&NativeComponentInstanceBag<T>> {
+        self.exports.get_instance(name).ok_or_else(|| {
+            component_err(ComponentError::link(format!(
+                "unknown exported instance '{name}'"
+            )))
+        })
+    }
+
+    /// Looks up a top-level exported resource type by name.
+    pub fn get_resource_type(&self, name: &str) -> Result<ResourceTypeId> {
+        self.exports.get_resource_type(name).ok_or_else(|| {
+            component_err(ComponentError::link(format!(
+                "unknown exported resource type '{name}'"
+            )))
+        })
+    }
+
+    /// Invokes a top-level exported component function by name.
+    pub fn call(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        name: &str,
+        args: &[ComponentVal],
+    ) -> Result<Option<ComponentVal>> {
+        let func = self.get_func(name)?.clone();
+        func.call(store, &self.resources, args)
+    }
+
+    /// Invokes a function exported inside a named interface instance (e.g. `wasi:cli/run@0.2.0`,
+    /// `"run"`).
+    pub fn call_interface(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        interface: &str,
+        func_name: &str,
+        args: &[ComponentVal],
+    ) -> Result<Option<ComponentVal>> {
+        let iface = self.get_instance(interface)?;
+        let func = iface
+            .get_func(func_name)
+            .ok_or_else(|| {
+                component_err(ComponentError::link(format!(
+                    "unknown function '{func_name}' on exported interface '{interface}'"
+                )))
+            })?
+            .clone();
+        func.call(store, &self.resources, args)
+    }
+
+    /// Drops a resource handle owned by the host, invoking any guest or host destructor after
+    /// releasing the [`ResourceTable`] mutex.
+    pub fn drop_resource(
+        &self,
+        store: impl AsContextMut<Data = T>,
+        handle: ResourceHandle,
+    ) -> Result<()> {
+        self.resources
+            .drop_handle(store, handle.type_id, handle.table_id)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Instantiation Engine
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct CoreInstanceBag {
+    exports: BTreeMap<String, Extern>,
+}
+
+struct EvalScope<T> {
+    core_modules: Vec<Module>,
+    core_instances: Vec<CoreInstanceBag>,
+    core_funcs: Vec<Func>,
+    core_memories: Vec<Memory>,
+    core_tables: Vec<Table>,
+    core_globals: Vec<Global>,
+    core_types: Vec<CoreType>,
+
+    components: Vec<CompiledComponent>,
+    instances: Vec<NativeComponentInstanceBag<T>>,
+    types: Vec<ResolvedType>,
+    funcs: Vec<NativeComponentFunc<T>>,
+    values: Vec<ComponentVal>,
+}
+
+impl<T> Default for EvalScope<T> {
+    fn default() -> Self {
+        Self {
+            core_modules: Vec::new(),
+            core_instances: Vec::new(),
+            core_funcs: Vec::new(),
+            core_memories: Vec::new(),
+            core_tables: Vec::new(),
+            core_globals: Vec::new(),
+            core_types: Vec::new(),
+            components: Vec::new(),
+            instances: Vec::new(),
+            types: Vec::new(),
+            funcs: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+}
+
+impl<T> Clone for EvalScope<T> {
+    fn clone(&self) -> Self {
+        Self {
+            core_modules: self.core_modules.clone(),
+            core_instances: self.core_instances.clone(),
+            core_funcs: self.core_funcs.clone(),
+            core_memories: self.core_memories.clone(),
+            core_tables: self.core_tables.clone(),
+            core_globals: self.core_globals.clone(),
+            core_types: self.core_types.clone(),
+            components: self.components.clone(),
+            instances: self.instances.clone(),
+            types: self.types.clone(),
+            funcs: self.funcs.clone(),
+            values: self.values.clone(),
+        }
+    }
+}
+
+enum ImportBinding<T> {
+    Func(NativeComponentFunc<T>),
+    Instance(NativeComponentInstanceBag<T>),
+    Resource(ResourceTypeId),
+    Type(ResolvedType),
+    Value(ComponentVal),
+    Component(CompiledComponent),
+    CoreModule(Module),
+}
+
+pub(crate) fn instantiate_with_linker<T: 'static>(
+    linker: &NativeComponentLinker<T>,
+    mut store: impl AsContextMut<Data = T>,
+    component: &NativeComponent,
+) -> Result<NativeComponentInstance<T>> {
+    if !Engine::same(linker.engine(), component.engine()) {
+        return Err(component_err(ComponentError::link(
+            "NativeComponent was compiled with a different Engine than NativeComponentLinker",
+        )));
+    }
+    if !Engine::same(linker.engine(), store.as_context().engine()) {
+        return Err(component_err(ComponentError::link(
+            "Store belongs to a different Engine than NativeComponentLinker",
+        )));
+    }
+
+    let mut limits = linker.limits;
+    limits.max_resource_handles = limits
+        .max_resource_handles
+        .min(component.limits().max_resource_handles);
+
+    let resources = NativeResources::new(limits.max_resource_handles);
+    for hr in linker.collect_all_resources() {
+        resources.register_type(hr.type_id, Some(hr.name), false, hr.dtor)?;
+    }
+
+    let mut bindings = BTreeMap::new();
+    for (name, hf) in &linker.funcs {
+        bindings.insert(
+            name.clone(),
+            ImportBinding::Func(NativeComponentFunc::Host(hf.clone())),
+        );
+    }
+    for (name, hi) in &linker.instances {
+        bindings.insert(
+            name.clone(),
+            ImportBinding::Instance(host_instance_to_bag(hi)),
+        );
+    }
+    for (name, hr) in &linker.resources {
+        bindings.insert(name.clone(), ImportBinding::Resource(hr.type_id));
+    }
+    for (name, ty) in &linker.types {
+        if let Some(rt) = component_type_to_resolved(ty) {
+            bindings.insert(name.clone(), ImportBinding::Type(rt));
+        }
+    }
+    for (name, m) in &linker.core_modules {
+        bindings.insert(name.clone(), ImportBinding::CoreModule(m.clone()));
+    }
+
+    let mut ctx = store.as_context_mut();
+    let mut outer = Vec::new();
+    let exports = eval_component(
+        linker,
+        &mut ctx,
+        &component.compiled,
+        &bindings,
+        &resources,
+        &mut outer,
+        limits,
+    )?;
+
+    Ok(NativeComponentInstance { exports, resources })
+}
+
+fn host_instance_to_bag<T>(hi: &NativeHostInstance<T>) -> NativeComponentInstanceBag<T> {
+    let mut exports = BTreeMap::new();
+    for (name, hf) in &hi.funcs {
+        exports.insert(
+            name.clone(),
+            NativeComponentExport::Func(NativeComponentFunc::Host(hf.clone())),
+        );
+    }
+    for (name, hr) in &hi.resources {
+        exports.insert(
+            name.clone(),
+            NativeComponentExport::ResourceType(hr.type_id),
+        );
+    }
+    for (name, ty) in &hi.types {
+        exports.insert(name.clone(), NativeComponentExport::Type(ty.clone()));
+    }
+    for (name, sub) in &hi.instances {
+        exports.insert(
+            name.clone(),
+            NativeComponentExport::Instance(host_instance_to_bag(sub)),
+        );
+    }
+    NativeComponentInstanceBag { exports }
+}
+
+fn component_type_to_resolved(ty: &ComponentType) -> Option<ResolvedType> {
+    match ty {
+        ComponentType::Val(vt) => Some(ResolvedType::Val(vt.clone())),
+        ComponentType::Func(ft) => Some(ResolvedType::Func(ft.clone())),
+        ComponentType::Resource(id) => Some(ResolvedType::Resource(*id)),
+        ComponentType::Instance(_) | ComponentType::Component { .. } => None,
+    }
+}
+
+fn resolved_type_to_export<T>(rt: &ResolvedType) -> NativeComponentExport<T> {
+    match rt {
+        ResolvedType::Val(vt) => NativeComponentExport::Type(ComponentType::Val(vt.clone())),
+        ResolvedType::Func(ft) => NativeComponentExport::Type(ComponentType::Func(ft.clone())),
+        ResolvedType::Resource(id) => NativeComponentExport::ResourceType(*id),
+        ResolvedType::Instance(_) => {
+            NativeComponentExport::Type(ComponentType::Instance(Default::default()))
+        }
+        ResolvedType::Component => NativeComponentExport::Type(ComponentType::Component {
+            imports: BTreeMap::new(),
+            exports: BTreeMap::new(),
+        }),
+    }
+}
+
+fn eval_component<T: 'static>(
+    linker: &NativeComponentLinker<T>,
+    store: &mut StoreContextMut<'_, T>,
+    compiled: &CompiledComponent,
+    imports: &BTreeMap<String, ImportBinding<T>>,
+    resources: &NativeResources<T>,
+    outer: &mut Vec<EvalScope<T>>,
+    limits: ComponentLimits,
+) -> Result<NativeComponentInstanceBag<T>> {
+    let mut scope = EvalScope::<T>::default();
+    let mut component_exports = BTreeMap::new();
+    let mut next_core_mod = 0usize;
+    let mut next_nested_comp = 0usize;
+
+    for section in &compiled.decoded.sections {
+        match section {
+            DecodedSection::Custom(_) => {}
+            DecodedSection::CoreModule(_) => {
+                let module = compiled
+                    .core_modules
+                    .get(next_core_mod)
+                    .ok_or_else(|| {
+                        component_err(ComponentError::link("precompiled core module missing"))
+                    })?
+                    .clone();
+                next_core_mod += 1;
+                scope.core_modules.push(module);
+            }
+            DecodedSection::CoreInstances(exprs) => {
+                for expr in exprs {
+                    let bag = match expr {
+                        CoreInstanceExpr::Instantiate { module, args } => {
+                            let core_mod = scope
+                                .core_modules
+                                .get(*module as usize)
+                                .ok_or_else(|| {
+                                    component_err(ComponentError::link(format!(
+                                        "core module index {module} out of bounds"
+                                    )))
+                                })?
+                                .clone();
+                            let mut core_linker: CoreLinker<T> = CoreLinker::new(linker.engine());
+                            for (mod_name, inst_idx) in args {
+                                let arg_bag = scope
+                                    .core_instances
+                                    .get(*inst_idx as usize)
+                                    .ok_or_else(|| {
+                                        component_err(ComponentError::link(format!(
+                                            "core instance index {inst_idx} out of bounds"
+                                        )))
+                                    })?;
+                                for (field_name, ext) in &arg_bag.exports {
+                                    core_linker.define(
+                                        &*store,
+                                        mod_name,
+                                        field_name,
+                                        ext.clone(),
+                                    )?;
+                                }
+                            }
+                            let inst = core_linker.instantiate(&mut *store, &core_mod)?;
+                            let mut exports = BTreeMap::new();
+                            for exp in core_mod.exports() {
+                                let name = exp.name().to_owned();
+                                if let Some(ext) = inst.get_export(&mut *store, &name) {
+                                    exports.insert(name, ext);
+                                }
+                            }
+                            CoreInstanceBag { exports }
+                        }
+                        CoreInstanceExpr::FromExports(items) => {
+                            let mut exports = BTreeMap::new();
+                            for (name, sort, idx) in items {
+                                let i = *idx as usize;
+                                let ext = match sort {
+                                    CoreSort::Func => {
+                                        let f =
+                                            scope.core_funcs.get(i).copied().ok_or_else(|| {
+                                                component_err(ComponentError::link(format!(
+                                                    "core func index {idx} out of bounds"
+                                                )))
+                                            })?;
+                                        Extern::Func(f)
+                                    }
+                                    CoreSort::Table => {
+                                        let t =
+                                            scope.core_tables.get(i).copied().ok_or_else(|| {
+                                                component_err(ComponentError::link(format!(
+                                                    "core table index {idx} out of bounds"
+                                                )))
+                                            })?;
+                                        Extern::Table(t)
+                                    }
+                                    CoreSort::Memory => {
+                                        let m = scope.core_memories.get(i).copied().ok_or_else(
+                                            || {
+                                                component_err(ComponentError::link(format!(
+                                                    "core memory index {idx} out of bounds"
+                                                )))
+                                            },
+                                        )?;
+                                        Extern::Memory(m)
+                                    }
+                                    CoreSort::Global => {
+                                        let g = scope.core_globals.get(i).copied().ok_or_else(
+                                            || {
+                                                component_err(ComponentError::link(format!(
+                                                    "core global index {idx} out of bounds"
+                                                )))
+                                            },
+                                        )?;
+                                        Extern::Global(g)
+                                    }
+                                    other => {
+                                        return Err(component_err(ComponentError::link(format!(
+                                            "unsupported inline core export sort {other:?}"
+                                        ))));
+                                    }
+                                };
+                                exports.insert(name.clone(), ext);
+                            }
+                            CoreInstanceBag { exports }
+                        }
+                    };
+                    scope.core_instances.push(bag);
+                }
+            }
+            DecodedSection::CoreTypes(cts) => {
+                scope.core_types.extend(cts.iter().cloned());
+            }
+            DecodedSection::Component(_) => {
+                let nested = compiled
+                    .nested_components
+                    .get(next_nested_comp)
+                    .ok_or_else(|| {
+                        component_err(ComponentError::link("precompiled nested component missing"))
+                    })?
+                    .clone();
+                next_nested_comp += 1;
+                scope.components.push(nested);
+            }
+            DecodedSection::Instances(exprs) => {
+                for expr in exprs {
+                    let bag = match expr {
+                        InstanceExpr::Instantiate { component, args } => {
+                            let nested = scope
+                                .components
+                                .get(*component as usize)
+                                .ok_or_else(|| {
+                                    component_err(ComponentError::link(format!(
+                                        "component index {component} out of bounds"
+                                    )))
+                                })?
+                                .clone();
+                            let mut nested_imports = BTreeMap::new();
+                            for (name, sort, idx) in args {
+                                let binding = binding_from_sort(&scope, *sort, *idx)?;
+                                nested_imports.insert(name.clone(), binding);
+                            }
+                            outer.push(scope.clone());
+                            let res = eval_component(
+                                linker,
+                                store,
+                                &nested,
+                                &nested_imports,
+                                resources,
+                                outer,
+                                limits,
+                            );
+                            outer.pop();
+                            res?
+                        }
+                        InstanceExpr::FromExports(items) => {
+                            let mut exports = BTreeMap::new();
+                            for (name, sort, idx) in items {
+                                let exp = export_from_sort(&scope, *sort, *idx)?;
+                                exports.insert(name.name.clone(), exp);
+                            }
+                            NativeComponentInstanceBag { exports }
+                        }
+                    };
+                    scope.instances.push(bag);
+                }
+            }
+            DecodedSection::Aliases(aliases) => {
+                for alias in aliases {
+                    eval_alias(linker.engine(), alias, &mut scope, outer)?;
+                }
+            }
+            DecodedSection::Types(raw_types) => {
+                for raw in raw_types {
+                    let resolved = resolve_raw_type(raw, &scope, resources)?;
+                    scope.types.push(resolved);
+                }
+            }
+            DecodedSection::Canonicals(canons) => {
+                for canon in canons {
+                    eval_canon(linker.engine(), canon, &mut scope, store, resources, limits)?;
+                }
+            }
+            DecodedSection::Start(start) => {
+                let func = scope
+                    .funcs
+                    .get(start.func as usize)
+                    .ok_or_else(|| {
+                        component_err(ComponentError::link(format!(
+                            "start func index {} out of bounds",
+                            start.func
+                        )))
+                    })?
+                    .clone();
+                let mut call_args = Vec::with_capacity(start.args.len());
+                for &vidx in &start.args {
+                    let v = scope
+                        .values
+                        .get(vidx as usize)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "start arg value {vidx} out of bounds"
+                            )))
+                        })?
+                        .clone();
+                    call_args.push(v);
+                }
+                let result = func.call(&mut *store, resources, &call_args)?;
+                if start.results > 0 {
+                    let val = result.ok_or_else(|| {
+                        component_err(ComponentError::link(
+                            "start function expected result value but got none",
+                        ))
+                    })?;
+                    scope.values.push(val);
+                }
+            }
+            DecodedSection::Imports(imp_list) => {
+                for imp in imp_list {
+                    let binding = imports.get(&imp.name.name).ok_or_else(|| {
+                        component_err(ComponentError::link(format!(
+                            "missing component import '{}'",
+                            imp.name.name
+                        )))
+                    })?;
+                    apply_import(&mut scope, outer, &imp.name.name, imp.desc, binding)?;
+                }
+            }
+            DecodedSection::Exports(exp_list) => {
+                for exp in exp_list {
+                    let item = export_from_sort(&scope, exp.sort, exp.index)?;
+                    component_exports.insert(exp.name.name.clone(), item.clone());
+                    match item {
+                        NativeComponentExport::Func(f) => scope.funcs.push(f),
+                        NativeComponentExport::Instance(i) => scope.instances.push(i),
+                        NativeComponentExport::Value(v) => scope.values.push(v),
+                        NativeComponentExport::ResourceType(id) => {
+                            scope.types.push(ResolvedType::Resource(id));
+                        }
+                        NativeComponentExport::Type(ct) => {
+                            let rt = component_type_to_resolved(&ct)
+                                .unwrap_or(ResolvedType::Instance(Vec::new()));
+                            scope.types.push(rt);
+                        }
+                        NativeComponentExport::Component(c) => {
+                            let comp = compile_decoded_tree(linker.engine(), &c)?;
+                            scope.components.push(comp);
+                        }
+                        NativeComponentExport::CoreModule(m) => scope.core_modules.push(m),
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(NativeComponentInstanceBag {
+        exports: component_exports,
+    })
+}
+
+fn binding_from_sort<T>(scope: &EvalScope<T>, sort: Sort, idx: u32) -> Result<ImportBinding<T>> {
+    let i = idx as usize;
+    match sort {
+        Sort::Func => Ok(ImportBinding::Func(
+            scope
+                .funcs
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!("func {idx} out of bounds")))
+                })?
+                .clone(),
+        )),
+        Sort::Instance => Ok(ImportBinding::Instance(
+            scope
+                .instances
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "instance {idx} out of bounds"
+                    )))
+                })?
+                .clone(),
+        )),
+        Sort::Value => Ok(ImportBinding::Value(
+            scope
+                .values
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!("value {idx} out of bounds")))
+                })?
+                .clone(),
+        )),
+        Sort::Type => match scope.types.get(i) {
+            Some(ResolvedType::Resource(id)) => Ok(ImportBinding::Resource(*id)),
+            Some(other) => Ok(ImportBinding::Type(other.clone())),
+            None => Err(component_err(ComponentError::link(format!(
+                "type {idx} out of bounds"
+            )))),
+        },
+        Sort::Component => Ok(ImportBinding::Component(
+            scope
+                .components
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "component {idx} out of bounds"
+                    )))
+                })?
+                .clone(),
+        )),
+        Sort::Core(CoreSort::Module) => Ok(ImportBinding::CoreModule(
+            scope
+                .core_modules
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "core module {idx} out of bounds"
+                    )))
+                })?
+                .clone(),
+        )),
+        Sort::Core(other) => Err(component_err(ComponentError::link(format!(
+            "unsupported component argument sort Core({other:?})"
+        )))),
+    }
+}
+
+fn export_from_sort<T>(
+    scope: &EvalScope<T>,
+    sort: Sort,
+    idx: u32,
+) -> Result<NativeComponentExport<T>> {
+    let i = idx as usize;
+    match sort {
+        Sort::Func => Ok(NativeComponentExport::Func(
+            scope
+                .funcs
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!("func {idx} out of bounds")))
+                })?
+                .clone(),
+        )),
+        Sort::Instance => Ok(NativeComponentExport::Instance(
+            scope
+                .instances
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "instance {idx} out of bounds"
+                    )))
+                })?
+                .clone(),
+        )),
+        Sort::Value => Ok(NativeComponentExport::Value(
+            scope
+                .values
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!("value {idx} out of bounds")))
+                })?
+                .clone(),
+        )),
+        Sort::Type => {
+            let rt = scope.types.get(i).ok_or_else(|| {
+                component_err(ComponentError::link(format!("type {idx} out of bounds")))
+            })?;
+            Ok(resolved_type_to_export(rt))
+        }
+        Sort::Component => Ok(NativeComponentExport::Component(
+            scope
+                .components
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "component {idx} out of bounds"
+                    )))
+                })?
+                .decoded
+                .clone(),
+        )),
+        Sort::Core(CoreSort::Module) => Ok(NativeComponentExport::CoreModule(
+            scope
+                .core_modules
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "core module {idx} out of bounds"
+                    )))
+                })?
+                .clone(),
+        )),
+        Sort::Core(other) => Err(component_err(ComponentError::link(format!(
+            "unsupported component export sort Core({other:?})"
+        )))),
+    }
+}
+
+fn apply_import<T>(
+    scope: &mut EvalScope<T>,
+    outer: &[EvalScope<T>],
+    name: &str,
+    desc: ExternDesc,
+    binding: &ImportBinding<T>,
+) -> Result<()> {
+    match (desc, binding) {
+        (ExternDesc::Func(ty_idx), ImportBinding::Func(func)) => {
+            let expected = match scope.types.get(ty_idx as usize) {
+                Some(ResolvedType::Func(ft)) => ft,
+                _ => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "import '{name}' type {ty_idx} is not a function type"
+                    ))));
+                }
+            };
+            if !func_types_compatible(func.ty(), expected) {
+                return Err(component_err(ComponentError::link(format!(
+                    "function import '{name}' type mismatch: host provides {:?}, component expects {:?}",
+                    func.ty(),
+                    expected
+                ))));
+            }
+            scope.funcs.push(func.clone());
+            Ok(())
+        }
+        (ExternDesc::Instance(ty_idx), ImportBinding::Instance(bag)) => {
+            if let Some(ResolvedType::Instance(decls)) = scope.types.get(ty_idx as usize).cloned() {
+                validate_imported_instance(scope, outer, name, &decls, bag)?;
+            }
+            scope.instances.push(bag.clone());
+            Ok(())
+        }
+        (ExternDesc::Type(TypeBound::SubResource), ImportBinding::Resource(id)) => {
+            scope.types.push(ResolvedType::Resource(*id));
+            Ok(())
+        }
+        (ExternDesc::Type(TypeBound::Eq(idx)), ImportBinding::Resource(id)) => {
+            if let Some(ResolvedType::Resource(expected_id)) = scope.types.get(idx as usize)
+                && expected_id != id
+            {
+                return Err(component_err(ComponentError::link(format!(
+                    "resource type import '{name}' nominal mismatch"
+                ))));
+            }
+            scope.types.push(ResolvedType::Resource(*id));
+            Ok(())
+        }
+        (ExternDesc::Type(TypeBound::Eq(_)), ImportBinding::Type(rt)) => {
+            scope.types.push(rt.clone());
+            Ok(())
+        }
+        (ExternDesc::Value(_), ImportBinding::Value(v)) => {
+            scope.values.push(v.clone());
+            Ok(())
+        }
+        (ExternDesc::Component(_), ImportBinding::Component(c)) => {
+            scope.components.push(c.clone());
+            Ok(())
+        }
+        (ExternDesc::CoreModule(_), ImportBinding::CoreModule(m)) => {
+            scope.core_modules.push(m.clone());
+            Ok(())
+        }
+        _ => Err(component_err(ComponentError::link(format!(
+            "import '{name}' kind mismatch for descriptor {desc:?}"
+        )))),
+    }
+}
+
+fn validate_imported_instance<T>(
+    enclosing: &EvalScope<T>,
+    outer: &[EvalScope<T>],
+    instance_name: &str,
+    decls: &[InstanceTypeDecl],
+    bag: &NativeComponentInstanceBag<T>,
+) -> Result<()> {
+    let mut local = EvalScope::<T>::default();
+    let mut nested_outer: Vec<&EvalScope<T>> = outer.iter().collect();
+    nested_outer.push(enclosing);
+
+    for decl in decls {
+        match decl {
+            InstanceTypeDecl::CoreType(ct) => local.core_types.push(ct.clone()),
+            InstanceTypeDecl::Type(raw) => {
+                let dummy =
+                    NativeResources::<T>::new(ComponentLimits::default().max_resource_handles);
+                let rt = resolve_raw_type(raw, &local, &dummy)?;
+                local.types.push(rt);
+            }
+            InstanceTypeDecl::Alias(alias) => match alias {
+                Alias::Outer {
+                    sort: Sort::Type,
+                    count,
+                    index,
+                } => {
+                    let target = if *count == 0 {
+                        &local
+                    } else {
+                        let back = *count as usize;
+                        if back > nested_outer.len() {
+                            return Err(component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' outer alias count {count} out of bounds"
+                            ))));
+                        }
+                        nested_outer[nested_outer.len() - back]
+                    };
+                    let t = target
+                        .types
+                        .get(*index as usize)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' outer alias type {index} out of bounds"
+                            )))
+                        })?
+                        .clone();
+                    local.types.push(t);
+                }
+                Alias::InstanceExport {
+                    sort: Sort::Type,
+                    instance,
+                    name,
+                } => {
+                    let Some(inst) = local.instances.get(*instance as usize) else {
+                        return Err(component_err(ComponentError::link(format!(
+                            "instance '{instance_name}' alias instance {instance} out of bounds"
+                        ))));
+                    };
+                    let exp = inst.get(name).ok_or_else(|| {
+                        component_err(ComponentError::link(format!(
+                            "instance '{instance_name}' missing aliased type '{name}'"
+                        )))
+                    })?;
+                    let rt = match exp {
+                        NativeComponentExport::ResourceType(id) => ResolvedType::Resource(*id),
+                        NativeComponentExport::Type(ct) => component_type_to_resolved(ct)
+                            .unwrap_or(ResolvedType::Instance(Vec::new())),
+                        _ => {
+                            return Err(component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' export '{name}' is not a type"
+                            ))));
+                        }
+                    };
+                    local.types.push(rt);
+                }
+                _ => {}
+            },
+            InstanceTypeDecl::Export { name, desc } => {
+                let exp_name = &name.name;
+                match desc {
+                    ExternDesc::Type(TypeBound::SubResource) => {
+                        let id = bag.get_resource_type(exp_name).ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing resource export '{exp_name}'"
+                            )))
+                        })?;
+                        local.types.push(ResolvedType::Resource(id));
+                    }
+                    ExternDesc::Type(TypeBound::Eq(idx)) => {
+                        let expected =
+                            local.types.get(*idx as usize).cloned().ok_or_else(|| {
+                                component_err(ComponentError::link(format!(
+                                    "instance '{instance_name}' type index {idx} out of bounds"
+                                )))
+                            })?;
+                        if let ResolvedType::Resource(expected_id) = expected
+                            && let Some(actual_id) = bag.get_resource_type(exp_name)
+                            && actual_id != expected_id
+                        {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' resource '{exp_name}' nominal mismatch"
+                            ))));
+                        }
+                        local.types.push(expected);
+                    }
+                    ExternDesc::Func(ft_idx) => {
+                        let actual_fn = bag.get_func(exp_name).ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing function export '{exp_name}'"
+                            )))
+                        })?;
+                        if let Some(ResolvedType::Func(expected_ft)) =
+                            local.types.get(*ft_idx as usize)
+                            && !func_types_compatible(actual_fn.ty(), expected_ft)
+                        {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' function '{exp_name}' signature mismatch: host provides {:?}, component expects {:?}",
+                                actual_fn.ty(),
+                                expected_ft
+                            ))));
+                        }
+                    }
+                    ExternDesc::Instance(sub_idx) => {
+                        let sub_bag = bag.get_instance(exp_name).ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing instance export '{exp_name}'"
+                            )))
+                        })?;
+                        if let Some(ResolvedType::Instance(sub_decls)) =
+                            local.types.get(*sub_idx as usize).cloned()
+                        {
+                            let mut sub_outer: Vec<EvalScope<T>> = outer.to_vec();
+                            sub_outer.push(enclosing.clone());
+                            validate_imported_instance(
+                                &local, &sub_outer, exp_name, &sub_decls, sub_bag,
+                            )?;
+                        }
+                        local.instances.push(sub_bag.clone());
+                    }
+                    ExternDesc::Value(_) | ExternDesc::Component(_) | ExternDesc::CoreModule(_) => {
+                        if bag.get(exp_name).is_none() {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing export '{exp_name}'"
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eval_alias<T>(
+    engine: &Engine,
+    alias: &Alias,
+    scope: &mut EvalScope<T>,
+    outer: &[EvalScope<T>],
+) -> Result<()> {
+    match alias {
+        Alias::CoreInstanceExport {
+            sort,
+            instance,
+            name,
+        } => {
+            let bag = scope
+                .core_instances
+                .get(*instance as usize)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "core instance {instance} out of bounds"
+                    )))
+                })?;
+            let ext = bag.exports.get(name).cloned().ok_or_else(|| {
+                component_err(ComponentError::link(format!(
+                    "core instance {instance} has no export '{name}'"
+                )))
+            })?;
+            match (sort, ext) {
+                (CoreSort::Func, Extern::Func(f)) => scope.core_funcs.push(f),
+                (CoreSort::Memory, Extern::Memory(m)) => scope.core_memories.push(m),
+                (CoreSort::Table, Extern::Table(t)) => scope.core_tables.push(t),
+                (CoreSort::Global, Extern::Global(g)) => scope.core_globals.push(g),
+                (_, other) => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "core instance export '{name}' sort mismatch (expected {sort:?}, got {other:?})"
+                    ))));
+                }
+            }
+            Ok(())
+        }
+        Alias::InstanceExport {
+            sort,
+            instance,
+            name,
+        } => {
+            let bag = scope.instances.get(*instance as usize).ok_or_else(|| {
+                component_err(ComponentError::link(format!(
+                    "component instance {instance} out of bounds"
+                )))
+            })?;
+            let exp = bag.exports.get(name).ok_or_else(|| {
+                component_err(ComponentError::link(format!(
+                    "component instance {instance} has no export '{name}'"
+                )))
+            })?;
+            match (sort, exp) {
+                (Sort::Func, NativeComponentExport::Func(f)) => scope.funcs.push(f.clone()),
+                (Sort::Instance, NativeComponentExport::Instance(i)) => {
+                    scope.instances.push(i.clone());
+                }
+                (Sort::Value, NativeComponentExport::Value(v)) => scope.values.push(v.clone()),
+                (Sort::Type, NativeComponentExport::ResourceType(id)) => {
+                    scope.types.push(ResolvedType::Resource(*id));
+                }
+                (Sort::Type, NativeComponentExport::Type(ct)) => {
+                    let rt = component_type_to_resolved(ct)
+                        .unwrap_or(ResolvedType::Instance(Vec::new()));
+                    scope.types.push(rt);
+                }
+                (Sort::Component, NativeComponentExport::Component(c)) => {
+                    let comp = compile_decoded_tree(engine, c)?;
+                    scope.components.push(comp);
+                }
+                (Sort::Core(CoreSort::Module), NativeComponentExport::CoreModule(m)) => {
+                    scope.core_modules.push(m.clone());
+                }
+                _ => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "instance export '{name}' sort mismatch (expected {sort:?})"
+                    ))));
+                }
+            }
+            Ok(())
+        }
+        Alias::Outer { sort, count, index } => {
+            let target = if *count == 0 {
+                scope as &EvalScope<T>
+            } else {
+                let back = *count as usize;
+                if back > outer.len() {
+                    return Err(component_err(ComponentError::link(format!(
+                        "outer alias count {count} exceeds enclosing depth {}",
+                        outer.len()
+                    ))));
+                }
+                &outer[outer.len() - back]
+            };
+            let idx = *index as usize;
+            match sort {
+                Sort::Type => {
+                    let t = target
+                        .types
+                        .get(idx)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "outer alias type {index} out of bounds"
+                            )))
+                        })?
+                        .clone();
+                    scope.types.push(t);
+                }
+                Sort::Component => {
+                    let c = target
+                        .components
+                        .get(idx)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "outer alias component {index} out of bounds"
+                            )))
+                        })?
+                        .clone();
+                    scope.components.push(c);
+                }
+                Sort::Core(CoreSort::Module) => {
+                    let m = target
+                        .core_modules
+                        .get(idx)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "outer alias core module {index} out of bounds"
+                            )))
+                        })?
+                        .clone();
+                    scope.core_modules.push(m);
+                }
+                Sort::Core(CoreSort::Type) => {
+                    let ct = target
+                        .core_types
+                        .get(idx)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "outer alias core type {index} out of bounds"
+                            )))
+                        })?
+                        .clone();
+                    scope.core_types.push(ct);
+                }
+                _ => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "unsupported outer alias sort {sort:?}"
+                    ))));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn resolve_valtype<T>(vt: RawValType, scope: &EvalScope<T>) -> Result<ValType> {
+    match vt {
+        RawValType::Primitive(p) => Ok(ValType::from_primitive(p)),
+        RawValType::TypeIdx(idx) => match scope.types.get(idx as usize) {
+            Some(ResolvedType::Val(v)) => Ok(v.clone()),
+            _ => Err(component_err(ComponentError::validation(format!(
+                "type index {idx} is not a defined value type"
+            )))),
+        },
+    }
+}
+
+fn resolve_raw_func_type<T>(rf: &RawFuncType, scope: &EvalScope<T>) -> Result<ComponentFuncType> {
+    let mut params = Vec::with_capacity(rf.params.len());
+    for (name, vt) in &rf.params {
+        params.push((name.clone(), resolve_valtype(*vt, scope)?));
+    }
+    let result = if let Some(vt) = rf.result {
+        Some(resolve_valtype(vt, scope)?)
+    } else if rf.named_results.is_empty() {
+        None
+    } else if rf.named_results.len() == 1 {
+        Some(resolve_valtype(rf.named_results[0].1, scope)?)
+    } else {
+        let mut fields = Vec::with_capacity(rf.named_results.len());
+        for (name, vt) in &rf.named_results {
+            fields.push((name.clone(), resolve_valtype(*vt, scope)?));
+        }
+        Some(ValType::Record(fields))
+    };
+    Ok(ComponentFuncType::new(params, result))
+}
+
+fn resolve_raw_type<T>(
+    raw: &RawComponentType,
+    scope: &EvalScope<T>,
+    resources: &NativeResources<T>,
+) -> Result<ResolvedType> {
+    match raw {
+        RawComponentType::Defined(def) => {
+            let vt = match def {
+                RawDefinedType::Primitive(p) => ValType::from_primitive(*p),
+                RawDefinedType::Record(fields) => {
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (name, fty) in fields {
+                        out.push((name.clone(), resolve_valtype(*fty, scope)?));
+                    }
+                    ValType::Record(out)
+                }
+                RawDefinedType::Variant(cases) => {
+                    let mut out = Vec::with_capacity(cases.len());
+                    for c in cases {
+                        let ty = match c.ty {
+                            Some(t) => Some(resolve_valtype(t, scope)?),
+                            None => None,
+                        };
+                        out.push(VariantCase {
+                            name: c.name.clone(),
+                            ty,
+                        });
+                    }
+                    ValType::Variant(out)
+                }
+                RawDefinedType::List(elem) => ValType::list(resolve_valtype(*elem, scope)?),
+                RawDefinedType::Tuple(elems) => {
+                    let mut out = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        out.push(resolve_valtype(*e, scope)?);
+                    }
+                    ValType::Tuple(out)
+                }
+                RawDefinedType::Flags(labels) => ValType::Flags(labels.clone()),
+                RawDefinedType::Enum(cases) => ValType::Enum(cases.clone()),
+                RawDefinedType::Option(inner) => ValType::option(resolve_valtype(*inner, scope)?),
+                RawDefinedType::Result { ok, err } => {
+                    let ok_ty = match ok {
+                        Some(t) => Some(resolve_valtype(*t, scope)?),
+                        None => None,
+                    };
+                    let err_ty = match err {
+                        Some(t) => Some(resolve_valtype(*t, scope)?),
+                        None => None,
+                    };
+                    ValType::result(ok_ty, err_ty)
+                }
+                RawDefinedType::Own(idx) => {
+                    let res_id = expect_resource_type(scope, *idx)?;
+                    ValType::Own(res_id)
+                }
+                RawDefinedType::Borrow(idx) => {
+                    let res_id = expect_resource_type(scope, *idx)?;
+                    ValType::Borrow(res_id)
+                }
+            };
+            Ok(ResolvedType::Val(vt))
+        }
+        RawComponentType::Func(rf) => Ok(ResolvedType::Func(resolve_raw_func_type(rf, scope)?)),
+        RawComponentType::Resource { rep: _, dtor } => {
+            let id = fresh_resource_type_id();
+            let destructor = match dtor {
+                Some(fidx) => {
+                    let f = scope
+                        .core_funcs
+                        .get(*fidx as usize)
+                        .copied()
+                        .ok_or_else(|| {
+                            component_err(ComponentError::validation(format!(
+                                "resource destructor func index {fidx} out of bounds"
+                            )))
+                        })?;
+                    NativeResourceDestructor::Guest(f)
+                }
+                None => NativeResourceDestructor::None,
+            };
+            resources.register_type(id, None, true, destructor)?;
+            Ok(ResolvedType::Resource(id))
+        }
+        RawComponentType::Instance(decls) => Ok(ResolvedType::Instance(decls.clone())),
+        RawComponentType::Component(_) => Ok(ResolvedType::Component),
+    }
+}
+
+fn expect_resource_type<T>(scope: &EvalScope<T>, idx: u32) -> Result<ResourceTypeId> {
+    match scope.types.get(idx as usize) {
+        Some(ResolvedType::Resource(id)) => Ok(*id),
+        _ => Err(component_err(ComponentError::validation(format!(
+            "type index {idx} is not a resource type"
+        )))),
+    }
+}
+
+fn eval_canon<T: 'static>(
+    engine: &Engine,
+    canon: &CanonFunc,
+    scope: &mut EvalScope<T>,
+    store: &mut StoreContextMut<'_, T>,
+    resources: &NativeResources<T>,
+    limits: ComponentLimits,
+) -> Result<()> {
+    match canon {
+        CanonFunc::Lift {
+            core_func,
+            options,
+            func_type,
+        } => {
+            let validated = validate_canon_options(
+                options,
+                true,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )
+            .map_err(component_err)?;
+            let ty = match scope.types.get(*func_type as usize) {
+                Some(ResolvedType::Func(ft)) => ft.clone(),
+                _ => {
+                    return Err(component_err(ComponentError::validation(format!(
+                        "canon lift type {func_type} is not a function type"
+                    ))));
+                }
+            };
+            let memory = match validated.memory {
+                Some(m) => {
+                    let mem = scope.core_memories[m as usize];
+                    ensure_memory32(&*store, mem)
+                        .map_err(|e| component_err(ComponentError::validation(e.to_string())))?;
+                    Some(mem)
+                }
+                None => None,
+            };
+            let runtime_opts = NativeCanonOptions {
+                encoding: validated.encoding,
+                memory,
+                realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
+                post_return: validated.post_return.map(|f| scope.core_funcs[f as usize]),
+                limits,
+            };
+            let cf = scope
+                .core_funcs
+                .get(*core_func as usize)
+                .copied()
+                .ok_or_else(|| {
+                    component_err(ComponentError::validation(format!(
+                        "canon lift core func {core_func} out of bounds"
+                    )))
+                })?;
+            let func = NativeComponentFunc::Lifted {
+                core_func: cf,
+                ty,
+                opts: runtime_opts,
+                resources: resources.clone(),
+            };
+            scope.funcs.push(func);
+        }
+        CanonFunc::Lower { func, options } => {
+            let validated = validate_canon_options(
+                options,
+                false,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )
+            .map_err(component_err)?;
+            let target = scope
+                .funcs
+                .get(*func as usize)
+                .ok_or_else(|| {
+                    component_err(ComponentError::validation(format!(
+                        "canon lower func {func} out of bounds"
+                    )))
+                })?
+                .clone();
+            let func_ty = target.ty().clone();
+            let memory = match validated.memory {
+                Some(m) => {
+                    let mem = scope.core_memories[m as usize];
+                    ensure_memory32(&*store, mem)
+                        .map_err(|e| component_err(ComponentError::validation(e.to_string())))?;
+                    Some(mem)
+                }
+                None => None,
+            };
+            let runtime_opts = NativeCanonOptions {
+                encoding: validated.encoding,
+                memory,
+                realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
+                post_return: None,
+                limits,
+            };
+            let core_sig = core_func_type_to_aot(engine, &core_func_type_for_lower(&func_ty))?;
+            let res_handle = resources.clone();
+            let core_fn = Func::try_new(
+                &mut *store,
+                core_sig,
+                move |mut caller, core_args, core_results| {
+                    let mut borrow_guard = ActiveCallScope::new(Arc::clone(res_handle.table()));
+                    let (lifted_args, retptr) = lift_lowered_args(
+                        &caller,
+                        &func_ty,
+                        &runtime_opts,
+                        res_handle.table(),
+                        borrow_guard.scope_mut(),
+                        core_args,
+                    )?;
+                    let result = target.call(&mut caller, &res_handle, &lifted_args)?;
+                    borrow_guard.release();
+                    let lowered = lower_lowered_result(
+                        &mut caller,
+                        &func_ty,
+                        &runtime_opts,
+                        res_handle.table(),
+                        retptr,
+                        result,
+                    )?;
+                    if lowered.len() != core_results.len() {
+                        return Err(component_err(ComponentError::canon(format!(
+                            "canon lower result count mismatch: expected {}, got {}",
+                            core_results.len(),
+                            lowered.len()
+                        ))));
+                    }
+                    core_results.copy_from_slice(&lowered);
+                    Ok(())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::ResourceNew { resource_type } => {
+            let res_id = expect_resource_type(scope, *resource_type)?;
+            let table = Arc::clone(resources.table());
+            let sig = core_func_type_to_aot(
+                engine,
+                &CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
+            )?;
+            let core_fn = Func::try_new(&mut *store, sig, move |_caller, args, results| {
+                let Some(Val::I32(rep)) = args.first() else {
+                    return Err(component_err(ComponentError::resource(
+                        "canon resource.new expected i32 rep",
+                    )));
+                };
+                let handle = table
+                    .lock()
+                    .map_err(|_| {
+                        component_err(ComponentError::resource("resource table lock poisoned"))
+                    })?
+                    .new_own(res_id, *rep as u32)
+                    .map_err(component_err)?;
+                results[0] = Val::I32(handle as i32);
+                Ok(())
+            })?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::ResourceRep { resource_type } => {
+            let res_id = expect_resource_type(scope, *resource_type)?;
+            let table = Arc::clone(resources.table());
+            let sig = core_func_type_to_aot(
+                engine,
+                &CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
+            )?;
+            let core_fn = Func::try_new(&mut *store, sig, move |_caller, args, results| {
+                let Some(Val::I32(handle)) = args.first() else {
+                    return Err(component_err(ComponentError::resource(
+                        "canon resource.rep expected i32 handle",
+                    )));
+                };
+                let rep = table
+                    .lock()
+                    .map_err(|_| {
+                        component_err(ComponentError::resource("resource table lock poisoned"))
+                    })?
+                    .rep(res_id, *handle as u32)
+                    .map_err(component_err)?;
+                results[0] = Val::I32(rep as i32);
+                Ok(())
+            })?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::ResourceDrop { resource_type } => {
+            let res_id = expect_resource_type(scope, *resource_type)?;
+            let res_handle = resources.clone();
+            let sig =
+                core_func_type_to_aot(engine, &CoreFuncType::new(vec![CoreValType::I32], vec![]))?;
+            let core_fn = Func::try_new(&mut *store, sig, move |mut caller, args, _results| {
+                let Some(Val::I32(handle)) = args.first() else {
+                    return Err(component_err(ComponentError::resource(
+                        "canon resource.drop expected i32 handle",
+                    )));
+                };
+                res_handle.drop_handle(&mut caller, res_id, *handle as u32)
+            })?;
+            scope.core_funcs.push(core_fn);
+        }
+    }
+    Ok(())
+}

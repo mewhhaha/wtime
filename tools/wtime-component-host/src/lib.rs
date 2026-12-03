@@ -1,0 +1,120 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+//! Native AOT WebAssembly Component Model and WASI Preview 2 (`0.2.0`) host runtime built directly
+//! on [`wtime_aot_host`] and [`wtime_wasi_host`].
+//!
+//! `wtime-component-host` compiles embedded core WebAssembly modules natively via
+//! [`wtime_aot_host::Module::new`] (inheriting x86-64 and AArch64 native AOT code generation,
+//! optional Spectre v1 bounds clamping, fuel metering, epoch preemption, pooling, and incremental
+//! caching) while keeping this crate 100% `#![forbid(unsafe_code)]` with zero external
+//! dependencies beyond the local workspace crates.
+//!
+//! # Key Capabilities
+//!
+//! - **Zero duplicated binary decoder/validator**: reuses [`wtime_component`] directly for
+//!   Component Model binary decoding, static validation, WIT parsing ([`wit`]), [`ComponentVal`],
+//!   [`ComponentType`], [`ComponentLimits`], and [`ResourceTable`].
+//! - **Native Canonical ABI engine** ([`canon`]): spec-accurate bidirectional lifting & lowering
+//!   directly over [`wtime_aot_host::Memory`] and [`wtime_aot_host::Func`], including `cabi_realloc`,
+//!   `post-return`, `MAX_FLAT_PARAMS = 16`, `MAX_FLAT_RESULTS = 1`, UTF-8/UTF-16/Latin-1+UTF-16
+//!   strings, lists, records, tuples, variants, enums, options, results, flags, `own<R>`/`borrow<R>`
+//!   with `num_lends`, `memory64` rejection, and checked non-wrapping 32-bit pointer arithmetic.
+//! - **Lock-free deferred resource destructors** ([`resource`]): guest AOT destructors, pure host
+//!   destructors, store-aware host destructors, and owned host payload drops all execute strictly
+//!   outside the [`ResourceTable`] mutex.
+//! - **Native WASI Preview 2 (`0.2.0`)** ([`wasi_p2`]): wires all 13 core WASI `0.2.0` interfaces
+//!   backed by [`wtime_wasi_host::WasiHostCtx`] with OS handle-relative `openat2`/`RESOLVE_BENEATH`
+//!   filesystem confinement, real `poll(2)`/`FIONREAD`, atomic `O_APPEND`, RAII fd guards on
+//!   capacity errors, and bounded 4 KiB cookie-paginated directory streaming.
+//! - **Unified binary format detection** ([`detect_binary_kind`]): drives the `wtime-run` CLI to
+//!   execute both Core WASI Preview 1 and Component WASI Preview 2 binaries natively.
+//!
+//! # Example
+//!
+//! ```
+//! use wtime_component_host::{
+//!     BinaryKind, COMPONENT_HEADER, CORE_WASM_HEADER, ComponentVal, detect_binary_kind, wit,
+//! };
+//!
+//! assert_eq!(detect_binary_kind(&CORE_WASM_HEADER), Some(BinaryKind::CoreModule));
+//! assert_eq!(detect_binary_kind(&COMPONENT_HEADER), Some(BinaryKind::Component));
+//!
+//! let doc = wit::parse_wit(r#"
+//!     package demo:greeter@0.1.0;
+//!     interface greet {
+//!         hello: func(name: string) -> string;
+//!     }
+//! "#)?;
+//! let iface = doc.interface("greet").expect("greet interface");
+//! assert!(iface.funcs.contains_key("hello"));
+//! assert_eq!(ComponentVal::String("hi".into()), ComponentVal::String("hi".into()));
+//! # Ok::<(), wtime_component_host::ComponentError>(())
+//! ```
+
+pub mod canon;
+pub mod instance;
+pub mod linker;
+pub mod resource;
+pub mod wasi_p2;
+
+/// Standard 8-byte Core WebAssembly module binary header (`\0asm`, version `1`).
+pub const CORE_WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+/// Binary format detected from a WebAssembly binary's 8-byte magic/version/layer header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinaryKind {
+    /// Core WebAssembly module (`\0asm\x01\x00\x00\x00`).
+    CoreModule,
+    /// WebAssembly Component Model binary (`\0asm\x0d\x00\x01\x00`).
+    Component,
+}
+
+/// Inspects the leading 8 bytes of `bytes` to classify whether it is a Core WebAssembly module or
+/// a WebAssembly Component Model binary.
+///
+/// Returns `None` if `bytes` is shorter than 8 bytes or does not match either standard header.
+pub fn detect_binary_kind(bytes: &[u8]) -> Option<BinaryKind> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let header = &bytes[..8];
+    if header == CORE_WASM_HEADER {
+        Some(BinaryKind::CoreModule)
+    } else if header == COMPONENT_HEADER {
+        Some(BinaryKind::Component)
+    } else {
+        None
+    }
+}
+
+pub use canon::{
+    MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, NativeCanonOptions, alignment, byte_size,
+    core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
+    core_func_type_to_aot, ensure_memory32, flat_types,
+};
+pub use instance::{
+    NativeComponent, NativeComponentExport, NativeComponentFunc, NativeComponentInstance,
+    NativeComponentInstanceBag,
+};
+pub use linker::{
+    NativeComponentLinker, NativeHostCallContext, NativeHostCallback, NativeHostFunc,
+    NativeHostInstance, NativeHostResource,
+};
+pub use resource::{
+    NativePendingDtor, NativeResourceDestructor, NativeResources, StoreHostDestructor,
+    component_err, component_error_kind,
+};
+pub use wasi_p2::{
+    WASI_CLI_ENVIRONMENT, WASI_CLI_EXIT, WASI_CLI_RUN, WASI_CLI_STDERR, WASI_CLI_STDIN,
+    WASI_CLI_STDOUT, WASI_CLOCKS_MONOTONIC, WASI_CLOCKS_WALL, WASI_FILESYSTEM_PREOPENS,
+    WASI_FILESYSTEM_TYPES, WASI_IO_ERROR, WASI_IO_POLL, WASI_IO_STREAMS, WASI_RANDOM,
+    add_wasi_p2_to_linker, run_wasi_p2_command,
+};
+pub use wtime_component::{
+    ActiveCallScope, COMPONENT_HEADER, CallBorrowScope, Component, ComponentError,
+    ComponentErrorKind, ComponentFuncType, ComponentLimits, ComponentResult, ComponentType,
+    ComponentVal, DecodedComponent, DecodedSection, HostDestructor, PendingDtor, PendingHostDtor,
+    ResourceHandle, ResourceTable, ResourceTypeId, StringEncoding, ValType, VariantCase,
+    WasiP2Types, fresh_resource_type_id, wit,
+};
+pub use wtime_wasi_host::{DirPerms, FilePerms, WasiExit, WasiHostCtx, WasiHostCtxBuilder};
