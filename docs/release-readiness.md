@@ -1,4 +1,4 @@
-# Release readiness (`v0.2.0`)
+# Release readiness (`v0.3.0`)
 
 The release decision is verified by `python3 -B tools/checks/release_audit.py`.
 It joins the frozen proposal/source lock ([spec-lock.json](architecture/spec-lock.json)),
@@ -12,21 +12,22 @@ built executables, and documentation hashes, no semantic ledger owner remains
 pending, and no excluded or unspecified behavior is claimed as supported. Any
 missing, stale, unsupported, empty, or hash-mismatched item exits nonzero.
 
-## `v0.2.0` Target Scope
+## `v0.3.0` Target Scope
 
 - **Supported target**: `x86_64-unknown-linux-gnu` (`rustc 1.99.0`).
 - **CI & release binaries**: Native `ubuntu-24.04` (`x86_64-unknown-linux-gnu`)
   and `ubuntu-24.04-arm` (`aarch64-unknown-linux-gnu`) CI checks run for
-  `core`, `wtime-aot`, `wtime-wasi`, `wtime-wasi-host`, and `wtime-component`
-  in `.github/workflows/ci.yml`, `windows-latest` runs core workspace +
-  `wtime-wasi` + `wtime-component` CI checks, `macos-15`
-  (`aarch64-apple-darwin`) runs `wtime-aot-host` native Hardened Runtime +
-  `wtime-wasi` + `wtime-wasi-host` + `wtime-component` CI checks plus release
-  binary validation, and `.github/workflows/release.yml` publishes
-  checksum-verified archives for Linux x86-64, Linux ARM64, macOS Apple
-  Silicon (`wtime-aot` and `wtime-cli`), and Windows x86-64 (`wtime-cli`).
-  Local `v0.2.0` release-manifest evidence remains scoped to
-  `x86_64-unknown-linux-gnu`.
+  `core`, `wtime-aot`, `wtime-wasi`, `wtime-wasi-host`, `wtime-component`,
+  and `wtime-component-host` in `.github/workflows/ci.yml`, `windows-latest`
+  runs `core-windows` (core workspace + `wtime-wasi` + `wtime-component`) and
+  `wtime-aot-windows` (`wtime-aot` + native Windows x86-64 `wtime-aot-host`),
+  `macos-15` (`aarch64-apple-darwin`) runs `wtime-aot-host` native Hardened
+  Runtime + `wtime-wasi` + `wtime-wasi-host` + `wtime-component` +
+  `wtime-component-host` CI checks plus release binary validation, and
+  `.github/workflows/release.yml` publishes checksum-verified archives for
+  Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows x86-64 (both
+  `wtime-aot` and `wtime-cli` across all 4 targets). Local `v0.3.0`
+  release-manifest evidence remains scoped to `x86_64-unknown-linux-gnu`.
 - **Excluded scope**: JS/browser embedding APIs (`content-security-policy`,
   `ecmascript_module_integration`, `javascript_bigint_to_webassembly_i64_integration`,
   `js-promise-integration`, `js-string-builtins`), custom-descriptor JS

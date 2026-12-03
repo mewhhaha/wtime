@@ -2,6 +2,115 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.3.0] - 2026-12-03
+
+Native cross-platform AOT expansion, Component Model + WASI Preview 2 native
+execution, AOT `custom_descriptors` + polymorphic PGO + cross-module leaf
+inlining, and safe-Rust `register-executor` WasmGC/multi-memory/SIMD fast
+paths. Core crates (`wtime-types`, `wtime-decode`, `wtime-validate`,
+`wtime-runtime`) and `wtime-cli` remain `#![forbid(unsafe_code)]` with zero
+external production dependencies.
+
+### Native Windows x86-64 `wtime-aot-host`, CI, & Release Packaging
+- **Zero-dependency Win32 AOT runtime (`tools/wtime-aot/host/src/os_windows.rs`, `signal.rs`, `fiber.rs`, `abi.rs`)**:
+  - Enabled native Windows x86-64 execution of self-contained `StoreCdylib`
+    SysV x86-64 ELFs directly in `VirtualAlloc` / `VirtualProtect` memory
+    without `LoadLibrary`, bridging the guest boundary with `extern "sysv64"`
+    across all 11 host callbacks and trampolines and moving `libc` to
+    `[target.'cfg(unix)'.dependencies]`.
+  - Added Win64 `global_asm!` `wtime_win_try_call` / `wtime_win_longjmp`
+    (preserving callee-saved GPRs, `XMM6..XMM15`, MXCSR, x87 FCW, shadow
+    space, and stack alignment), Vectored Exception Handler (VEH) trap and
+    `_resetstkoflw` stack-overflow recovery gated strictly to registered guest
+    code PCs and initialized jump buffers (`recovery_ready`), Win64 guest
+    fibers with TEB stack-limit switching, fail-closed CET user-mode shadow
+    stack detection (`ProcessUserShadowStackPolicy`), and infallible in-place
+    zeroing in `reset_private_pages`.
+  - Added the `wtime-aot-windows` CI job on `windows-latest`
+    (`.github/workflows/ci.yml`) and Windows `wtime-aot-*-x86_64-pc-windows-msvc.zip`
+    release packaging (`.github/workflows/release.yml`, 9 checksum-verified
+    assets across Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows
+    x86-64).
+
+### Native AOT Component Model, WASI Preview 2 (`0.2.0`), & `wtime-run` CLI (`tools/wtime-component-host`)
+- **Native AOT Component Model runtime (`#![forbid(unsafe_code)]`, `#![warn(missing_docs)]`, zero external deps)**:
+  - Precompiles embedded core modules natively with `wtime-aot-host::Module::new`
+    while reusing `wtime-component`'s binary decoder, validator, WIT parser,
+    and `ResourceTable` (inheriting AOT x64/AArch64 execution, Spectre v1
+    opt-in, fuel, epoch preemption, pooling, and caching).
+  - Full Canonical ABI lifting and lowering with instantiation-time core
+    lift/`cabi_realloc`/`post-return`/destructor signature validation,
+    per-instance resource ownership & cross-component borrow lowering,
+    transactional `own<R>` transfer rollback on pre-call or return-area
+    failures, capacity-neutral `transfer_own` at `max_resource_handles`,
+    strict `eq` type-export checks, intersected component/linker limits, and
+    alignment-2 compact Latin-1 handling under `latin1+utf16`.
+- **Direct WASI Preview 2 (`0.2.0`) host & unified `wtime-run` CLI**:
+  - Wires all 13 core WASI `0.2.0` interfaces (including `descriptor.link-at`,
+    `descriptor.set-times-at`, `descriptor.advise`, and `requested-write-sync`
+    /`O_RSYNC` translation) directly onto `wtime-wasi-host::WasiHostCtx` with
+    refcounted shared FDs across derived streams/pollables, nonblocking
+    zero-timeout `poll` readiness checks, strict `check-write` permit
+    enforcement (zero silent truncation on `write-zeroes`), and bounded
+    streaming `fdopendir`/`readdir` directory pagination (`OsDirCursor`).
+  - Added the unified `wtime-run` CLI auto-detecting Core Wasm (WASI P1) vs
+    Component Wasm (WASI P2) with `--dir`, `--ro-dir`, `--env`, `--spectre`,
+    `--fuel`, monotonic `--epoch-ms`, and non-UTF-8 Unix path support.
+  - Added `tools/wtime-component-host` fmt/clippy/rustdoc/test checks to Linux
+    x86-64, Linux ARM64, and macOS ARM64 CI.
+
+### Ahead-of-time compiler (`tools/wtime-aot`) & `wtime-aot-host`
+- **AOT `custom_descriptors` across x86-64 & AArch64 (`Cdylib` & `StoreCdylib`)**:
+  - Enabled `custom_descriptors` (`0xfb20` `struct.new_desc`, `0xfb21`
+    `struct.new_default_desc`, `0xfb22` `ref.get_desc`, `0xfb23`/`0xfb24`
+    `ref.cast_desc_eq[ null]`, `0xfb25`/`0xfb26` `br_on_cast_desc_eq[_fail]`,
+    exact heap casts, and descriptor const expressions) with first-class
+    `descriptor`/`describes` metadata in `WTST0001` (100% bit-identical for
+    non-descriptor modules), exact `RefType` enforcement across host
+    `Global::set`, `Table::set`, imports, `StructRef`, Cheney/Mark-Sweep GC
+    tracing of the implicit `+8` descriptor slot, and `StoreSnapshot`
+    capture/verification (`Config::wasm_custom_descriptors`, `x64-inc` v47,
+    `a64-inc` v30).
+- **Polymorphic 2–3 target inline caches, `WTPGO2` edge profiles, & opt-in cross-module leaf inlining**:
+  - Extended `pgo.rs` with backward-compatible `WTPGO2` ranked 2–3 target
+    polymorphic ICs and basic-block/branch edge counts wired into x64 &
+    AArch64 devirtualization, inliner budgets, Stage 2 cold-loop suppression,
+    regalloc hot/cold block placement, and `Config::pgo_profile`.
+  - Added opt-in `CrossModuleInline` (`Config::cross_module_inlines`) with
+    strict signature validation, pure scalar/SIMD/control IR allowlist
+    (`<= 48` ops), regular/tail-call inlining, incremental cache salt binding,
+    and serialized compatibility hash binding.
+
+### Core safe-Rust `register-executor` & Fresh Benchmarks (`crates/wtime-runtime`, `docs/benchmarks.md`)
+- **Expanded safe-Rust `register-executor` fast tier (`#![forbid(unsafe_code)]`)**:
+  - Added safe `Arena::split_index_mut` for multi-memory (`mem >= 1`) dense
+    fast paths (**2.05×** vs `Decoded`), inline WasmGC `i31`/`struct`/`array`
+    fast ops (**4.94×–6.96×** vs `Decoded`), and unboxed SIMD
+    splat/extend/zero/lane loads & stores (**9.17×** vs `Decoded`) while
+    keeping `size_of::<RegOp>() <= 12` and preserving exact fuel, GC rooting,
+    cancellation, and trap backtraces.
+- **Fresh `v0.2.0` / `register-executor` benchmarks (`docs/benchmarks.md` Section 3d)**:
+  - Recorded freshly executed measurements on Ryzen 7 7800X3D (`rustc 1.99.0`):
+    `WtimeAotSession` 1-fn warm rebuild **6.97×–8.83×**, `TypedFunc::call`
+    **15.30 ns/call**, hardware MPK/PKU **+27.45 ns** (`+4.56%` on 16 KiB
+    `mem_sum`), in-place Mark-Sweep Old-Gen **2,836.1 MiB/s** at `~1.00×` cap,
+    and `wtime-wasi-host` AOT **28.18×–43.23×** faster than interpreter.
+
+### Security & Verification
+- Remediated all 21 findings from dual read-only GPT-6 Daybreak `xhigh`
+  reviews (`gpt-6.2-astra` and `gpt-6-sol`) with dedicated regression tests
+  across Windows VEH/CET/page-reset, host `ExactDefined` refs, serialized
+  cross-module-inline hashes, nested component borrow lowering, `own<R>`
+  transfer rollback, capacity-neutral `transfer_own`, refcounted WASI P2
+  derived streams, nonblocking stream readiness, write-permit enforcement,
+  incremental `readdir`, monotonic `--epoch-ms`, and non-UTF-8 Unix paths.
+- Verified with `python3 -B tools/checks/release_audit.py` (strict and
+  `--portable`), `python3 -B tools/checks/opcode_coverage.py --require-complete`,
+  `python3 -B tools/checks/dependency_budget.py`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --all-features`,
+  and full multi-OS CI across Linux x86-64/ARM64, macOS Apple Silicon, and
+  Windows x86-64.
+
 ## [0.2.0] - 2026-12-03
 
 Milestone ecosystem, async-fiber, GC, compiler, and hardware-isolation release:
