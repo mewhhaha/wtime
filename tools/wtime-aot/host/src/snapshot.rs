@@ -10,7 +10,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
 
 use sha2::{Digest, Sha256};
 use wtime_aot::x64::CTX_HEADER_BYTES;
@@ -37,7 +37,7 @@ use crate::gc::{
     EphemeronEntry, EqRef, ExternArenaSlot, GcEphemeron, I31, OwnedRooted, RootedRef, WeakAnyRef,
     WeakRefEntry, heap_family, ref_type_matches,
 };
-use crate::store::{MemRef, StoreInner};
+use crate::store::StoreInner;
 use crate::types::{CanonComposite, CanonTypeInfo, ValType};
 
 use wtime_types::{HeapType as WH, RefType as WR, TypeIdx, ValType as WV};
@@ -110,19 +110,6 @@ fn is_extern_i31(w: u64) -> bool {
 
 fn is_immediate_traced_word(w: u64) -> bool {
     is_root_immediate(w) || is_extern_i31(w) || decode_host_extern_slot(w).is_some()
-}
-
-fn check_no_shared_memory(store: &StoreInner) -> Result<()> {
-    if !store.shared_memories.is_empty()
-        || store.instances.iter().any(|inst| {
-            inst.mem_handles
-                .iter()
-                .any(|memory| matches!(memory, MemRef::Shared(_)))
-        })
-    {
-        return Err(Error::msg("StoreSnapshot does not support SharedMemory"));
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -242,9 +229,6 @@ impl StoreSnapshot {
         shared: Option<&crate::SharedMemory>,
         decode_extern: impl FnMut(&SnapshotRestoreContext, &[u8]) -> Result<Box<dyn Any + Send + Sync>>,
     ) -> Result<RestoredInstances<T>> {
-        if shared.is_some() {
-            return Err(Error::msg("StoreSnapshot does not support SharedMemory"));
-        }
         if store.instance_count() != 0
             || self.instances.len() != 1 + usize::from(dependent.is_some())
             || !std::iter::once(first)
@@ -653,9 +637,6 @@ impl StoreSnapshot {
         {
             return Err(invalid());
         }
-        if !self.shared_memories.is_empty() {
-            return Err(Error::msg("StoreSnapshot does not support SharedMemory"));
-        }
 
         let in_heap = |off: u64| off.is_multiple_of(8) && off < live_bytes as u64;
         let heap_word = |word: u64| word.checked_sub(self.source_old_base).is_some_and(in_heap);
@@ -701,7 +682,7 @@ impl StoreSnapshot {
                 |&off| off,
             )?;
         }
-        for mem in &self.memories {
+        for mem in self.memories.iter().chain(&self.shared_memories) {
             check_offsets(
                 &mem.nonzero_pages,
                 |(off, page)| {
@@ -1242,6 +1223,106 @@ fn capture_memory_pages(data: &[u8]) -> SnapshotMemory {
     }
 }
 
+fn capture_shared_memory_pages(sm: &crate::memory::SharedMemoryInner) -> SnapshotMemory {
+    let len = sm.desc.len_bytes.load(Ordering::Acquire) as usize;
+    let base = sm.desc.base;
+    let mut nonzero_pages = Vec::new();
+    let mut off = 0usize;
+    while off < len {
+        let chunk_len = (len - off).min(4096);
+        let mut page = [0u8; 4096];
+        let mut any_nonzero = 0u64;
+        let words = chunk_len / 8;
+        let base_off = unsafe { base.add(off) };
+        for i in 0..words {
+            // SAFETY: `base` is mmap page-aligned and `off` is a multiple of 4096,
+            // so `base_off.add(i * 8)` is 8-byte aligned and in `[base, base + len)`.
+            // Relaxed atomic loads avoid creating non-atomic `&[u8]` slices over shared memory.
+            let word = unsafe { AtomicU64::from_ptr(base_off.add(i * 8).cast::<u64>()) }
+                .load(Ordering::Relaxed);
+            any_nonzero |= word;
+            page[i * 8..i * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+        }
+        for (i, dst) in page.iter_mut().enumerate().take(chunk_len).skip(words * 8) {
+            // SAFETY: `off + i < len` within the committed shared memory mapping.
+            let byte = unsafe { AtomicU8::from_ptr(base_off.add(i)) }.load(Ordering::Relaxed);
+            any_nonzero |= u64::from(byte);
+            *dst = byte;
+        }
+        if any_nonzero != 0 {
+            nonzero_pages.push((off, Box::new(page)));
+        }
+        off += 4096;
+    }
+    SnapshotMemory {
+        len_bytes: len as u64,
+        nonzero_pages,
+    }
+}
+
+unsafe fn atomic_write_shared(base: *mut u8, off: usize, src: &[u8]) {
+    let mut i = 0usize;
+    let ptr = unsafe { base.add(off) };
+    while i < src.len() && !(ptr as usize + i).is_multiple_of(8) {
+        unsafe { AtomicU8::from_ptr(ptr.add(i)) }.store(src[i], Ordering::Relaxed);
+        i += 1;
+    }
+    while i + 8 <= src.len() {
+        let word = u64::from_ne_bytes(src[i..i + 8].try_into().unwrap());
+        unsafe { AtomicU64::from_ptr(ptr.add(i).cast::<u64>()) }.store(word, Ordering::Relaxed);
+        i += 8;
+    }
+    while i < src.len() {
+        unsafe { AtomicU8::from_ptr(ptr.add(i)) }.store(src[i], Ordering::Relaxed);
+        i += 1;
+    }
+}
+
+unsafe fn atomic_zero_shared(base: *mut u8, start: usize, end: usize) {
+    let mut off = start;
+    while off < end && !(unsafe { base.add(off) } as usize).is_multiple_of(8) {
+        unsafe { AtomicU8::from_ptr(base.add(off)) }.store(0, Ordering::Relaxed);
+        off += 1;
+    }
+    while off + 8 <= end {
+        unsafe { AtomicU64::from_ptr(base.add(off).cast::<u64>()) }.store(0, Ordering::Relaxed);
+        off += 8;
+    }
+    while off < end {
+        unsafe { AtomicU8::from_ptr(base.add(off)) }.store(0, Ordering::Relaxed);
+        off += 1;
+    }
+}
+
+fn restore_shared_memory_pages(
+    sm: &crate::memory::SharedMemoryInner,
+    saved: &SnapshotMemory,
+    pristine: bool,
+) {
+    let len = sm.desc.len_bytes.load(Ordering::Acquire) as usize;
+    if len == 0 {
+        return;
+    }
+    let base = sm.desc.base;
+    let mut zero_cursor = 0usize;
+    for &(off, ref page) in &saved.nonzero_pages {
+        if !pristine && zero_cursor < off {
+            // SAFETY: `zero_cursor < off < saved.len_bytes <= len`.
+            unsafe { atomic_zero_shared(base, zero_cursor, off) };
+        }
+        let copy_len = (len - off).min(page.len());
+        // SAFETY: `off + copy_len <= len`; `validate_internal_invariants` already ensures
+        // any bytes past `saved.len_bytes - off` inside `page` are zero.
+        unsafe { atomic_write_shared(base, off, &page[..copy_len]) };
+        zero_cursor = off + copy_len;
+    }
+    if !pristine && zero_cursor < len {
+        // SAFETY: `zero_cursor < len`.
+        unsafe { atomic_zero_shared(base, zero_cursor, len) };
+    }
+    fence(Ordering::Release);
+}
+
 pub(crate) fn capture_store_snapshot<R: RootedRef<EqRef>>(
     store: &mut StoreInner,
     extra_roots: &[R],
@@ -1262,8 +1343,6 @@ where
     R: RootedRef<EqRef>,
     F: FnMut(&dyn Any) -> Result<Vec<u8>>,
 {
-    check_no_shared_memory(store)?;
-
     // 1. Run a compacting Major GC so ALL live GC objects are packed densely into contiguous
     //    active Old Space (no free-list holes), Nursery is empty, and all unreachable
     //    ExternRefs / WeakRefs / Ephemerons are swept.
@@ -1502,11 +1581,16 @@ where
         });
     }
 
-    // 4. Capture private linear memories (sparse non-zero 4 KiB pages).
+    // 4. Capture private and shared linear memories (sparse non-zero 4 KiB pages).
     let memories: Vec<SnapshotMemory> = store
         .memories
         .iter()
         .map(|m| capture_memory_pages(m.data()))
+        .collect();
+    let shared_memories: Vec<SnapshotMemory> = store
+        .shared_memories
+        .iter()
+        .map(|sm| capture_shared_memory_pages(sm))
         .collect();
     // 5. Capture dynamic tables.
     let mut tables = Vec::with_capacity(store.tables.len());
@@ -1701,7 +1785,7 @@ where
         func_ref_patches,
         instances,
         memories,
-        shared_memories: Vec::new(),
+        shared_memories,
         tables,
         standalone_globals,
         host_func_canon_types,
@@ -2141,7 +2225,6 @@ fn restore_store_snapshot_inner<F>(
 where
     F: FnMut(&SnapshotRestoreContext, &[u8]) -> Result<Box<dyn Any + Send + Sync>>,
 {
-    check_no_shared_memory(store)?;
     if store.active_entry_instance.is_some() {
         return Err(Error::msg(
             "cannot restore StoreSnapshot during Wasm execution",
@@ -2211,6 +2294,7 @@ where
         None
     };
     if store.memories.len() != snap.memories.len()
+        || store.shared_memories.len() != snap.shared_memories.len()
         || store.tables.len() != snap.tables.len()
         || store.standalone_globals.len() != snap.standalone_globals.len()
         || store.host_funcs.len() != snap.host_func_canon_types.len()
@@ -2344,13 +2428,36 @@ where
     for (table, saved) in store.tables.iter_mut().zip(&snap.tables) {
         table.reserve_slots(saved.cur_len as usize)?;
     }
-    for (mem, saved) in store.memories.iter_mut().zip(&snap.memories) {
+    for (mem, saved) in store.memories.iter().zip(&snap.memories) {
         let page_size = mem.ty.page_size();
         if !saved.len_bytes.is_multiple_of(page_size) {
             return Err(Error::msg(
                 "StoreSnapshot linear memory size is not aligned to destination page size",
             ));
         }
+        let max_bytes = mem.desc.max_pages.saturating_mul(page_size);
+        if saved.len_bytes > max_bytes || saved.len_bytes > store.memory_limit_bytes as u64 {
+            return Err(Error::msg(
+                "StoreSnapshot linear memory size exceeds destination StoreLimits",
+            ));
+        }
+    }
+    for (sm, saved) in store.shared_memories.iter().zip(&snap.shared_memories) {
+        let page_size = sm.ty.page_size();
+        if !saved.len_bytes.is_multiple_of(page_size) {
+            return Err(Error::msg(
+                "StoreSnapshot shared memory size is not aligned to destination page size",
+            ));
+        }
+        let max_bytes = sm.desc.max_pages.saturating_mul(page_size);
+        if saved.len_bytes > max_bytes || saved.len_bytes > store.memory_limit_bytes as u64 {
+            return Err(Error::msg(
+                "StoreSnapshot shared memory size exceeds destination StoreLimits",
+            ));
+        }
+    }
+    for (mem, saved) in store.memories.iter_mut().zip(&snap.memories) {
+        let page_size = mem.ty.page_size();
         let cur_len = mem.desc.len_bytes.load(Ordering::Acquire);
         if cur_len < saved.len_bytes {
             let delta_pages = (saved.len_bytes - cur_len) / page_size;
@@ -2358,6 +2465,14 @@ where
                 .ok_or_else(|| {
                     Error::msg("StoreSnapshot linear memory size exceeds destination StoreLimits")
                 })?;
+        }
+    }
+    for (sm, saved) in store.shared_memories.iter().zip(&snap.shared_memories) {
+        let page_size = sm.ty.page_size();
+        let cur_len = sm.desc.len_bytes.load(Ordering::Acquire);
+        if cur_len < saved.len_bytes {
+            let delta_pages = (saved.len_bytes - cur_len) / page_size;
+            sm.grow_with_limit(delta_pages, store.memory_limit_bytes)?;
         }
     }
 
@@ -2519,7 +2634,7 @@ where
         inst.const_roots_may_have_young = false;
     }
 
-    // 4. Restore the private memory contents.
+    // 4. Restore the private and shared memory contents.
     for (mem, smem) in store.memories.iter_mut().zip(&snap.memories) {
         if !pristine {
             mem.clear_contents();
@@ -2529,6 +2644,9 @@ where
             let copy_len = (dst.len() - *off).min(page.len());
             dst[*off..*off + copy_len].copy_from_slice(&page[..copy_len]);
         }
+    }
+    for (sm, ssm) in store.shared_memories.iter().zip(&snap.shared_memories) {
+        restore_shared_memory_pages(sm, ssm, pristine);
     }
 
     // 5. Replace the table contents and scrub slots beyond the snapshot length.

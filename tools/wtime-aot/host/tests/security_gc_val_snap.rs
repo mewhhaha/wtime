@@ -398,36 +398,114 @@ fn snapshot_rejects_an_incompatible_destination_before_expiring_roots() {
 }
 
 #[test]
-fn safe_snapshot_operations_reject_shared_memory() {
+fn snapshot_shared_memory_roundtrips_scrubs_and_enforces_limits() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     let mut config = Config::new();
     config.wasm_threads(true);
     let engine = Engine::new(&config).unwrap();
     let module = module(
         &engine,
-        r#"(module (import "env" "shared" (memory 1 2 shared)))"#,
+        r#"(module
+            (import "env" "shared" (memory 1 2 shared))
+            (func (export "write") (param i32 i32)
+                (i32.atomic.store (local.get 0) (local.get 1)))
+            (func (export "read") (param i32) (result i32)
+                (i32.atomic.load (local.get 0)))
+            (func (export "grow") (param i32) (result i32)
+                (memory.grow (local.get 0))))"#,
     );
-    let shared = SharedMemory::new(&engine, MemoryType::shared(1, 2)).unwrap();
-    let mut store = Store::new(&engine, ());
-    Instance::new(&mut store, &module, &[Extern::SharedMemory(shared)]).unwrap();
-    let other = Store::new(&engine, ())
-        .capture_snapshot::<Rooted<EqRef>>(&[])
+
+    let shared_src = SharedMemory::new(&engine, MemoryType::shared(1, 2)).unwrap();
+    let mut src = Store::new(&engine, ());
+    let src_inst = Instance::new(
+        &mut src,
+        &module,
+        &[Extern::SharedMemory(shared_src.clone())],
+    )
+    .unwrap();
+    let src_write = src_inst
+        .get_typed_func::<(i32, i32), ()>(&mut src, "write")
         .unwrap();
-    assert!(
-        store
-            .capture_snapshot::<Rooted<EqRef>>(&[])
-            .err()
+    let src_grow = src_inst
+        .get_typed_func::<i32, i32>(&mut src, "grow")
+        .unwrap();
+
+    // Write page 0, grow to 2 pages, write page 1, capture & serialize through wire format.
+    src_write.call(&mut src, (0, 0x1122_3344)).unwrap();
+    assert_eq!(src_grow.call(&mut src, 1).unwrap(), 1);
+    src_write
+        .call(&mut src, (65_536 + 16, 0x5566_7788))
+        .unwrap();
+    let wire = src
+        .capture_snapshot::<Rooted<EqRef>>(&[])
+        .unwrap()
+        .to_bytes();
+    let snap = StoreSnapshot::from_bytes(&wire).unwrap();
+
+    // Mismatched shared_memories count must fail without expiring live roots.
+    let mut no_shared = Store::new(&engine, ());
+    let live_no_shared = AnyRef::from_i31(&mut no_shared, I31::new_i32(19).unwrap());
+    assert!(no_shared.restore_snapshot(&snap).is_err());
+    assert_eq!(
+        live_no_shared
+            .as_i31(&no_shared)
             .unwrap()
-            .to_string()
-            .contains("SharedMemory")
-    );
-    assert!(
-        store
-            .restore_snapshot(&other)
-            .err()
             .unwrap()
-            .to_string()
-            .contains("SharedMemory")
+            .get_i32(),
+        19
     );
+
+    // Destination StoreLimits smaller than snapshot's 2-page shared memory must fail before mutating roots.
+    let shared_limited = SharedMemory::new(&engine, MemoryType::shared(1, 2)).unwrap();
+    let mut limited = Store::new(
+        &engine,
+        StoreLimitsBuilder::new().memory_size(65_536).build(),
+    );
+    limited.limiter(|l| l);
+    Instance::new(
+        &mut limited,
+        &module,
+        &[Extern::SharedMemory(shared_limited)],
+    )
+    .unwrap();
+    let live_limited = AnyRef::from_i31(&mut limited, I31::new_i32(23).unwrap());
+    assert!(limited.restore_snapshot(&snap).is_err());
+    assert_eq!(
+        live_limited.as_i31(&limited).unwrap().unwrap().get_i32(),
+        23
+    );
+
+    // Restore into a 1-page destination grows to 2 pages, copies both pages, and scrubs dirty warm pages.
+    let shared_dst = SharedMemory::new(&engine, MemoryType::shared(1, 2)).unwrap();
+    let mut dst = Store::new(&engine, ());
+    let dst_inst = Instance::new(
+        &mut dst,
+        &module,
+        &[Extern::SharedMemory(shared_dst.clone())],
+    )
+    .unwrap();
+    let dst_write = dst_inst
+        .get_typed_func::<(i32, i32), ()>(&mut dst, "write")
+        .unwrap();
+    let dst_read = dst_inst
+        .get_typed_func::<i32, i32>(&mut dst, "read")
+        .unwrap();
+
+    // Dirty a page not present in the snapshot before warm restore.
+    dst_write.call(&mut dst, (8192, 0x7fff_1234)).unwrap();
+    dst.restore_snapshot(&snap).unwrap();
+    assert_eq!(shared_dst.size(), 2);
+    assert_eq!(dst_read.call(&mut dst, 0).unwrap(), 0x1122_3344);
+    assert_eq!(dst_read.call(&mut dst, 8192).unwrap(), 0);
+    assert_eq!(dst_read.call(&mut dst, 65_536 + 16).unwrap(), 0x5566_7788);
+
+    // Also verify atomic reads from a cloned SharedMemory handle see the restored words.
+    let word = unsafe {
+        AtomicU32::from_ptr(shared_dst.data_ptr().add(65_536 + 16).cast::<u32>())
+            .load(Ordering::Acquire)
+    };
+    assert_eq!(word, 0x5566_7788);
 }
 
 #[test]
