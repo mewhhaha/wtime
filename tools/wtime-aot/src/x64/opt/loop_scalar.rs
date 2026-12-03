@@ -2429,6 +2429,7 @@ pub(super) fn split_live_ranges_for_regalloc(
                     | Op::SlpWideChain { args, .. }
                     | Op::SimdOuterLoop { args, .. }
                     | Op::StructNew { fields: args, .. }
+                    | Op::StructNewDesc { fields: args, .. }
                     | Op::ArrayNewFixed { elems: args, .. } => {
                         *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
                     }

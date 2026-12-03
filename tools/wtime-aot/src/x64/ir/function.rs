@@ -634,6 +634,9 @@ impl IrFunc {
                     | Op::AnyConvertExtern(_)
                     | Op::StructNew { .. }
                     | Op::StructNewDefault(_)
+                    | Op::StructNewDesc { .. }
+                    | Op::StructNewDefaultDesc { .. }
+                    | Op::RefGetDesc { .. }
                     | Op::ArrayNew { .. }
                     | Op::ArrayNewDefault { .. }
                     | Op::ArrayNewFixed { .. }
@@ -648,7 +651,7 @@ impl IrFunc {
                             rk[r.0 as usize] = ValRefKind::ExternRef;
                         }
                     }
-                    Op::RefCast { heap, .. } => {
+                    Op::RefCast { heap, .. } | Op::RefCastDescEq { heap, .. } => {
                         if let Some(r) = inst.res {
                             rk[r.0 as usize] = heap.ref_kind();
                         }

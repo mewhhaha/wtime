@@ -599,14 +599,18 @@ impl<'a> Lower<'a> {
                     .cmp_ri(false, SCRATCH_GP1, GC_HDR_KIND_ARRAY as i32);
                 self.asm.jcc(Cond::Ne, lbl_false);
             }
-            GcHeapTarget::Concrete { canon_id, is_func } => {
+            GcHeapTarget::Concrete {
+                canon_id,
+                is_func,
+                exact,
+            } => {
                 let gt = &self.module.gc_canon_types[canon_id as usize];
                 if is_func {
                     if self.layout.is_store {
                         // Non-null `funcref` is `*const StoreFuncRef`; `+16` is global `canon_type_id: u32`.
                         self.asm
                             .mov_rm(false, SCRATCH_GP2, Mem::base_disp(val_reg, 16));
-                        if gt.is_final {
+                        if gt.is_final || exact {
                             self.asm.mov_rm(
                                 true,
                                 SCRATCH_GP1,
@@ -639,7 +643,7 @@ impl<'a> Lower<'a> {
                             SCRATCH_GP2,
                             Mem::indexed(SCRATCH_GP1, SCRATCH_GP2, 4, 0),
                         );
-                        if gt.is_final {
+                        if gt.is_final || exact {
                             self.asm.cmp_ri(false, SCRATCH_GP2, gt.canon_id as i32);
                             self.asm.jcc(Cond::Ne, lbl_false);
                         } else {
@@ -660,7 +664,7 @@ impl<'a> Lower<'a> {
                     self.asm.test_ri(false, val_reg, 1);
                     self.asm.jcc(Cond::Ne, lbl_false);
                     self.asm.mov_rm(false, SCRATCH_GP2, Mem::base(val_reg));
-                    if gt.is_final {
+                    if gt.is_final || exact {
                         if self.layout.is_store {
                             let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize)
                                 as i32)
@@ -1099,6 +1103,149 @@ impl<'a> Lower<'a> {
                 if matches!(self.loc(r), Loc::Spill(_)) {
                     self.sgp2_val = Some((r, self.asm.code.len()));
                 }
+            }
+            Op::StructNewDesc { ty, desc, fields } => {
+                let r = res.unwrap();
+                let gt = self.module.gc_type(ty);
+                let (field_defs, total_bytes) = match &gt.composite {
+                    GcCompositeInfo::Struct {
+                        fields,
+                        has_descriptor: true,
+                        total_bytes,
+                        ..
+                    } => (fields.as_slice(), *total_bytes),
+                    _ => return Err("x64: StructNewDesc on non-described struct type".into()),
+                };
+                if !self.is_known_nonnull(desc) {
+                    let trap = self.trap_ci_lbl();
+                    let dr = self.gp_read(desc, SCRATCH_GP1);
+                    self.asm.test_rr(true, dr, dr);
+                    self.asm.jcc(Cond::E, trap);
+                    self.mark_known_nonnull(desc);
+                }
+                self.emit_gc_alloc_fixed(total_bytes)?;
+                self.emit_write_gc_header(SCRATCH_GP2, gt, true);
+                let dr = self.gp_read(desc, SCRATCH_GP1);
+                self.asm.mov_mr(true, Mem::base_disp(SCRATCH_GP2, 8), dr);
+                let fvals = self.ir.pool_slice(fields).to_vec();
+                let mut zero_in_sgp1 = false;
+                for (&fv, fd) in fvals.iter().zip(field_defs.iter()) {
+                    let dst = Mem::base_disp(SCRATCH_GP2, fd.offset as i32);
+                    match fd.storage {
+                        GcStorageKind::I8
+                        | GcStorageKind::I16
+                        | GcStorageKind::I32
+                        | GcStorageKind::I64
+                        | GcStorageKind::GcRef
+                        | GcStorageKind::ExternRef
+                        | GcStorageKind::OtherRef => {
+                            let vr = if matches!(
+                                self.loc(fv),
+                                Loc::Remat(RematConst::I32(0) | RematConst::I64(0))
+                            ) {
+                                if !zero_in_sgp1 {
+                                    self.asm.xor_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                                    zero_in_sgp1 = true;
+                                }
+                                SCRATCH_GP1
+                            } else {
+                                let vr = self.gp_read(fv, SCRATCH_GP1);
+                                if vr == SCRATCH_GP1 {
+                                    zero_in_sgp1 = false;
+                                }
+                                vr
+                            };
+                            match fd.storage {
+                                GcStorageKind::I8 => self.asm.mov_mr8(dst, vr),
+                                GcStorageKind::I16 => self.asm.mov_mr16(dst, vr),
+                                GcStorageKind::I32 => self.asm.mov_mr(false, dst, vr),
+                                _ => self.asm.mov_mr(true, dst, vr),
+                            }
+                        }
+                        GcStorageKind::F32 => {
+                            let fx = self.fp_read(fv, SCRATCH_FP1);
+                            self.asm.movss_mx(dst, fx);
+                        }
+                        GcStorageKind::F64 => {
+                            let fx = self.fp_read(fv, SCRATCH_FP1);
+                            self.asm.movsd_mx(dst, fx);
+                        }
+                        GcStorageKind::V128 => {
+                            let fx = self.fp_read(fv, SCRATCH_FP1);
+                            self.asm.movdqu_mx(dst, fx);
+                        }
+                    }
+                }
+                let d = self.gp_write_reg(r);
+                if d != SCRATCH_GP2 {
+                    self.asm.mov_rr(true, d, SCRATCH_GP2);
+                }
+                self.gp_commit(r, d);
+                self.mark_known_nonnull(r);
+                self.mark_known_young(r);
+                if matches!(self.loc(r), Loc::Spill(_)) {
+                    self.sgp2_val = Some((r, self.asm.code.len()));
+                }
+            }
+            Op::StructNewDefaultDesc { ty, desc } => {
+                let r = res.unwrap();
+                let gt = self.module.gc_type(ty);
+                let total_bytes = match gt.composite {
+                    GcCompositeInfo::Struct {
+                        total_bytes,
+                        has_descriptor: true,
+                        ..
+                    } => total_bytes,
+                    _ => {
+                        return Err("x64: StructNewDefaultDesc on non-described struct type".into());
+                    }
+                };
+                if !self.is_known_nonnull(desc) {
+                    let trap = self.trap_ci_lbl();
+                    let dr = self.gp_read(desc, SCRATCH_GP1);
+                    self.asm.test_rr(true, dr, dr);
+                    self.asm.jcc(Cond::E, trap);
+                    self.mark_known_nonnull(desc);
+                }
+                self.emit_gc_alloc_fixed(total_bytes)?;
+                self.emit_write_gc_header(SCRATCH_GP2, gt, true);
+                let dr = self.gp_read(desc, SCRATCH_GP1);
+                self.asm.mov_mr(true, Mem::base_disp(SCRATCH_GP2, 8), dr);
+                let zero_qwords = (total_bytes - 16) / 8;
+                if zero_qwords > 0 {
+                    self.asm.xor_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                    for q in 0..zero_qwords {
+                        self.asm.mov_mr(
+                            true,
+                            Mem::base_disp(SCRATCH_GP2, 16 + (q as i32) * 8),
+                            SCRATCH_GP1,
+                        );
+                    }
+                }
+                let d = self.gp_write_reg(r);
+                if d != SCRATCH_GP2 {
+                    self.asm.mov_rr(true, d, SCRATCH_GP2);
+                }
+                self.gp_commit(r, d);
+                self.mark_known_nonnull(r);
+                self.mark_known_young(r);
+                if matches!(self.loc(r), Loc::Spill(_)) {
+                    self.sgp2_val = Some((r, self.asm.code.len()));
+                }
+            }
+            Op::RefGetDesc { ty: _, obj } => {
+                let r = res.unwrap();
+                let or = self.gp_read(obj, SCRATCH_GP2);
+                if !self.is_known_nonnull(obj) {
+                    let trap = self.trap_ci_lbl();
+                    self.asm.test_rr(true, or, or);
+                    self.asm.jcc(Cond::E, trap);
+                    self.mark_known_nonnull(obj);
+                }
+                let d = self.gp_write_reg(r);
+                self.asm.mov_rm(true, d, Mem::base_disp(or, 8));
+                self.gp_commit(r, d);
+                self.mark_known_nonnull(r);
             }
             Op::StructGet {
                 obj,
@@ -1972,6 +2119,100 @@ impl<'a> Lower<'a> {
                     self.mark_known_young(r);
                 }
             }
+            Op::RefTestDescEq {
+                val,
+                desc,
+                nullable,
+                heap,
+            } => {
+                let r = res.unwrap();
+                if !self.is_known_nonnull(desc) {
+                    let trap = self.trap_ci_lbl();
+                    let dr = self.gp_read(desc, SCRATCH_GP1);
+                    self.asm.test_rr(true, dr, dr);
+                    self.asm.jcc(Cond::E, trap);
+                    self.mark_known_nonnull(desc);
+                }
+                let lbl_true = self.asm.new_label();
+                let lbl_false = self.asm.new_label();
+                let lbl_done = self.asm.new_label();
+                let vr = self.gp_read(val, SCRATCH_GP2);
+                self.asm.test_rr(true, vr, vr);
+                self.asm
+                    .jcc(Cond::E, if nullable { lbl_true } else { lbl_false });
+                self.emit_gc_nonnull_matches_target(vr, heap, lbl_false)?;
+                let vr2 = self.gp_read(val, SCRATCH_GP2);
+                self.asm.mov_rm(true, SCRATCH_GP2, Mem::base_disp(vr2, 8));
+                let dr2 = self.gp_read(desc, SCRATCH_GP1);
+                self.asm.cmp_rr(true, SCRATCH_GP2, dr2);
+                self.asm.jcc(Cond::Ne, lbl_false);
+                self.asm.bind(lbl_true);
+                let d = self.gp_write_reg(r);
+                self.asm.mov_ri32(d, 1);
+                self.asm.jmp(lbl_done);
+                self.asm.bind(lbl_false);
+                self.asm.xor_rr(false, d, d);
+                self.asm.bind(lbl_done);
+                self.gp_commit(r, d);
+            }
+            Op::RefCastDescEq {
+                val,
+                desc,
+                nullable,
+                heap,
+            } => {
+                let r = res.unwrap();
+                let trap = self.trap_ci_lbl();
+                let lbl_ok = self.asm.new_label();
+                let was_nonnull = self.is_known_nonnull(val);
+                if !self.is_known_nonnull(desc) {
+                    let dr = self.gp_read(desc, SCRATCH_GP1);
+                    self.asm.test_rr(true, dr, dr);
+                    self.asm.jcc(Cond::E, trap);
+                    self.mark_known_nonnull(desc);
+                }
+                let vr = self.gp_read(val, SCRATCH_GP2);
+                if !was_nonnull {
+                    self.asm.test_rr(true, vr, vr);
+                    self.asm.jcc(Cond::E, if nullable { lbl_ok } else { trap });
+                }
+                self.emit_gc_nonnull_matches_target(vr, heap, trap)?;
+                let vr2 = self.gp_read(val, SCRATCH_GP2);
+                self.asm.mov_rm(true, SCRATCH_GP2, Mem::base_disp(vr2, 8));
+                let dr2 = self.gp_read(desc, SCRATCH_GP1);
+                self.asm.cmp_rr(true, SCRATCH_GP2, dr2);
+                self.asm.jcc(Cond::Ne, trap);
+                self.asm.bind(lbl_ok);
+                match (self.loc(val), self.loc(r)) {
+                    (Loc::Gp(g), _) => {
+                        let d = self.gp_write_reg(r);
+                        if d != g {
+                            self.asm.mov_rr(true, d, g);
+                        }
+                        self.gp_commit(r, d);
+                    }
+                    (_, Loc::Gp(dg)) => {
+                        let vr3 = self.gp_read(val, dg);
+                        if vr3 != dg {
+                            self.asm.mov_rr(true, dg, vr3);
+                        }
+                        self.gp_commit(r, dg);
+                    }
+                    _ => {
+                        if self.loc(val) != self.loc(r) {
+                            let vr3 = self.gp_read(val, SCRATCH_GP1);
+                            self.gp_commit(r, vr3);
+                        }
+                    }
+                }
+                if !nullable || was_nonnull {
+                    self.mark_known_nonnull(val);
+                    self.mark_known_nonnull(r);
+                }
+                if self.is_known_young(val) {
+                    self.mark_known_young(r);
+                }
+            }
             _ => unreachable!("expected a gc opcode"),
         }
         Ok(())
@@ -2038,12 +2279,18 @@ pub(super) fn compute_gc_nonnull_info(
                 | Op::RefI31(_)
                 | Op::StructNew { .. }
                 | Op::StructNewDefault(_)
+                | Op::StructNewDesc { .. }
+                | Op::StructNewDefaultDesc { .. }
+                | Op::RefGetDesc { .. }
                 | Op::ArrayNew { .. }
                 | Op::ArrayNewDefault { .. }
                 | Op::ArrayNewFixed { .. }
                 | Op::ArrayNewData { .. }
                 | Op::ArrayNewElem { .. }
                 | Op::RefCast {
+                    nullable: false, ..
+                }
+                | Op::RefCastDescEq {
                     nullable: false, ..
                 } => true,
                 // Late live-range splitting and select fusion preserve a proven
@@ -2052,6 +2299,11 @@ pub(super) fn compute_gc_nonnull_info(
                 | Op::AnyConvertExtern(v)
                 | Op::ExternConvertAny(v)
                 | Op::RefCast {
+                    val: v,
+                    nullable: true,
+                    ..
+                }
+                | Op::RefCastDescEq {
                     val: v,
                     nullable: true,
                     ..
@@ -2178,8 +2430,37 @@ pub(super) fn compute_gc_nonnull_info(
         let bb = &ir.blocks[bid as usize];
         for inst in &bb.insts {
             match inst.op {
-                Op::StructGet { obj, .. } | Op::StructSet { obj, .. } => {
+                Op::StructGet { obj, .. }
+                | Op::StructSet { obj, .. }
+                | Op::RefGetDesc { obj, .. } => {
                     insert_nn(&mut cur, &global_nn, obj);
+                }
+                Op::StructNewDesc { desc, .. }
+                | Op::StructNewDefaultDesc { desc, .. }
+                | Op::RefTestDescEq { desc, .. } => {
+                    insert_nn(&mut cur, &global_nn, desc);
+                }
+                Op::RefCastDescEq {
+                    val,
+                    desc,
+                    nullable: false,
+                    ..
+                } => {
+                    insert_nn(&mut cur, &global_nn, desc);
+                    insert_nn(&mut cur, &global_nn, val);
+                }
+                Op::RefCastDescEq {
+                    val,
+                    desc,
+                    nullable: true,
+                    ..
+                } => {
+                    insert_nn(&mut cur, &global_nn, desc);
+                    if is_nn(&cur, &global_nn, val)
+                        && let Some(r) = inst.res
+                    {
+                        insert_nn(&mut cur, &global_nn, r);
+                    }
                 }
                 Op::ArrayGet { arr, .. } | Op::ArraySet { arr, .. } | Op::ArrayLen(arr) => {
                     insert_nn(&mut cur, &global_nn, arr);

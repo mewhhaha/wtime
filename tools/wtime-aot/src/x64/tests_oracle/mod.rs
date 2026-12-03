@@ -35,9 +35,10 @@ mod size_and_opt;
 mod wave1;
 
 pub(crate) use fixtures::{
-    build_bulk_memory_and_table_ops_test_wasm, build_exception_handling_test_wasm,
-    build_multi_memory_test_wasm, build_stage9_loop_opt_test_wasm,
-    build_table64_and_funcref_test_wasm, build_wide_arithmetic_test_wasm,
+    build_bulk_memory_and_table_ops_test_wasm, build_custom_descriptors_test_wasm,
+    build_exception_handling_test_wasm, build_multi_memory_test_wasm,
+    build_stage9_loop_opt_test_wasm, build_table64_and_funcref_test_wasm,
+    build_wide_arithmetic_test_wasm,
 };
 #[cfg(all(
     target_os = "linux",

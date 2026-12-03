@@ -134,14 +134,16 @@ pub use cfg::{
 };
 pub use gvn::Stage2Scratch;
 pub use inline::{
-    InlineMode, InlineTrack, PreInlineSummary, collect_pre_inline_callees,
-    devirtualize_hot_indirect_calls, devirtualize_static_single_target_indirect_calls,
-    devirtualize_static_single_target_indirect_calls_in_func, inline_small_helpers,
-    inline_small_helpers_subset, inline_small_helpers_subset_parallel,
+    CROSS_MODULE_INLINE_MAX_INSTS, InlineMode, InlineTrack, PreInlineSummary,
+    collect_pre_inline_callees, devirtualize_hot_indirect_calls,
+    devirtualize_static_single_target_indirect_calls,
+    devirtualize_static_single_target_indirect_calls_in_func, inline_cross_module_leaves_in_func,
+    inline_small_helpers, inline_small_helpers_subset, inline_small_helpers_subset_parallel,
     inline_small_helpers_subset_parallel_with_pre,
     inline_small_helpers_subset_parallel_with_pre_and_pgo, inline_small_helpers_with_pgo,
     inline_small_helpers_with_policy, instrument_pgo, is_inlinable_ir,
-    try_collect_pre_inline_callees, try_collect_pre_inline_summary,
+    is_pure_cross_module_leaf_op, prepare_cross_module_inlines, try_collect_pre_inline_callees,
+    try_collect_pre_inline_summary, verify_pure_cross_module_leaf_ir,
 };
 pub use interprocedural::{
     ElideOutput, FnElideInput, FnElideInputRef, FnOwnEffects, FnOwnEffectsRef, ModuleEffects,
@@ -163,5 +165,5 @@ pub(super) use slp::schedule_paired_roots;
 pub use stage2::{optimize_func_stage2, optimize_func_stage2_with_scratch};
 pub use stage2::{
     optimize_func_stage2_with_fuel, optimize_func_stage2_with_options,
-    optimize_func_stage2_with_size,
+    optimize_func_stage2_with_pgo, optimize_func_stage2_with_size,
 };

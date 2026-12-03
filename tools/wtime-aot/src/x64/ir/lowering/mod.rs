@@ -1388,11 +1388,11 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let r = b.emit(Ty::I32, Op::RefEq(av, bv));
                 stack.push(r);
             }
-            0xfb00..=0xfb17 | 0xfb1a..=0xfb1e => {
+            0xfb00..=0xfb17 | 0xfb1a..=0xfb1e | 0xfb20..=0xfb24 => {
                 gc::lower(&mut b, &mut stack, insn, module, imm_idx)?
             }
-            0xfb18 | 0xfb19 => {
-                // br_on_cast / br_on_cast_fail
+            0xfb18 | 0xfb19 | 0xfb25 | 0xfb26 => {
+                // br_on_cast / br_on_cast_fail / br_on_cast_desc_eq / br_on_cast_desc_eq_fail
                 let Immediate::Cast {
                     flags,
                     label,
@@ -1404,18 +1404,39 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 };
                 let depth = label as usize;
                 let fi = frames.len() - 1 - depth;
+                let desc = if op >= 0xfb25 {
+                    Some(stack.pop().ok_or("br_on_cast_desc_eq desc")?)
+                } else {
+                    None
+                };
                 let r = *stack.last().ok_or("br_on_cast ref")?;
                 let to_nullable = (flags & 0x02) != 0;
                 let heap = GcHeapTarget::from_heap(module, to);
-                let cond = b.emit(
-                    Ty::I32,
-                    Op::RefTest {
-                        val: r,
-                        nullable: to_nullable,
-                        heap,
-                    },
-                );
-                let cmp_op = if op == 0xfb18 { CmpOp::Ne } else { CmpOp::Eq };
+                let cond = if let Some(desc) = desc {
+                    b.emit(
+                        Ty::I32,
+                        Op::RefTestDescEq {
+                            val: r,
+                            desc,
+                            nullable: to_nullable,
+                            heap,
+                        },
+                    )
+                } else {
+                    b.emit(
+                        Ty::I32,
+                        Op::RefTest {
+                            val: r,
+                            nullable: to_nullable,
+                            heap,
+                        },
+                    )
+                };
+                let cmp_op = if op == 0xfb18 || op == 0xfb25 {
+                    CmpOp::Ne
+                } else {
+                    CmpOp::Eq
+                };
                 let fall_bb = b.new_block(false)?;
                 if frames[fi].kind == FrameKind::Function {
                     let n_res = frames[fi].results.len();

@@ -550,6 +550,64 @@ impl A64Vm {
                 pc.wrapping_add(i64::from(imm21) as u64)
             };
             self.set_x(rd, res, false);
+        } else if (insn & 0x1f80_0000) == 0x1200_0000 {
+            // Logical (immediate): AND / ORR / EOR / ANDS (TST)
+            let opc = (insn >> 29) & 3;
+            let n_bit = (insn >> 22) & 1;
+            let immr = (insn >> 16) & 63;
+            let imms = (insn >> 10) & 63;
+            let combined = (n_bit << 6) | ((!imms) & 63);
+            if combined == 0 || (!sf && n_bit != 0) {
+                return Err(format!("A64Vm: invalid logical imm {insn:#010x}"));
+            }
+            let len = 31 - combined.leading_zeros();
+            let esize = 1u32 << len;
+            let levels = esize - 1;
+            let s = imms & levels;
+            let r = immr & levels;
+            let emask = if esize == 64 {
+                u64::MAX
+            } else {
+                (1u64 << esize) - 1
+            };
+            let welem = if s + 1 == 64 {
+                u64::MAX
+            } else {
+                (1u64 << (s + 1)) - 1
+            };
+            let elem = if r == 0 {
+                welem
+            } else {
+                ((welem >> r) | (welem << (esize - r))) & emask
+            };
+            let mut imm = 0u64;
+            let mut shift = 0u32;
+            while shift < 64 {
+                imm |= elem << shift;
+                shift += esize;
+            }
+            let mask = if sf { u64::MAX } else { u64::from(u32::MAX) };
+            let a = self.get_x(rn, false) & mask;
+            let b = imm & mask;
+            let res = match opc {
+                0 | 3 => (a & b) & mask,
+                1 => (a | b) & mask,
+                2 => (a ^ b) & mask,
+                _ => unreachable!(),
+            };
+            if opc == 3 {
+                self.n = if sf {
+                    (res as i64) < 0
+                } else {
+                    (res as i32) < 0
+                };
+                self.z = res == 0;
+                self.c = false;
+                self.v_flag = false;
+                self.set_x(rd, res, false);
+            } else {
+                self.set_x(rd, res, true);
+            }
         } else if (insn & 0x1f80_0000) == 0x1280_0000 {
             // MOVN / MOVZ / MOVK
             let opc = (insn >> 29) & 3;

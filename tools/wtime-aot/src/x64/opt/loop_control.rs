@@ -2710,6 +2710,9 @@ pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<Pass
                 | Op::ExternConvertAny(_)
                 | Op::StructNew { .. }
                 | Op::StructNewDefault(_)
+                | Op::StructNewDesc { .. }
+                | Op::StructNewDefaultDesc { .. }
+                | Op::RefGetDesc { .. }
                 | Op::StructGet { .. }
                 | Op::StructSet { .. }
                 | Op::ArrayNew { .. }
@@ -2726,6 +2729,8 @@ pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<Pass
                 | Op::ArrayInitElem { .. }
                 | Op::RefTest { .. }
                 | Op::RefCast { .. }
+                | Op::RefTestDescEq { .. }
+                | Op::RefCastDescEq { .. }
                 | Op::AtomicFence
                 | Op::AtomicLoad { .. }
                 | Op::AtomicStore { .. }

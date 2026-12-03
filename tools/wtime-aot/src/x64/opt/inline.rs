@@ -529,7 +529,7 @@ fn clone_callee_into_caller(
                         .saturating_add(args.len as usize)
                         .saturating_add(rets.len as usize);
                 }
-                Op::StructNew { fields, .. } => {
+                Op::StructNew { fields, .. } | Op::StructNewDesc { fields, .. } => {
                     needed_pool = needed_pool.saturating_add(fields.len as usize);
                 }
                 Op::ArrayNewFixed { elems, .. } => {
@@ -1231,6 +1231,19 @@ fn clone_callee_into_caller(
                     fields: map_range(&mut caller.val_pool, &callee.val_pool, fields)?,
                 },
                 Op::StructNewDefault(ty) => Op::StructNewDefault(ty),
+                Op::StructNewDesc { ty, desc, fields } => Op::StructNewDesc {
+                    ty,
+                    desc: map_v(desc),
+                    fields: map_range(&mut caller.val_pool, &callee.val_pool, fields)?,
+                },
+                Op::StructNewDefaultDesc { ty, desc } => Op::StructNewDefaultDesc {
+                    ty,
+                    desc: map_v(desc),
+                },
+                Op::RefGetDesc { ty, obj } => Op::RefGetDesc {
+                    ty,
+                    obj: map_v(obj),
+                },
                 Op::StructGet {
                     ty,
                     field,
@@ -1380,6 +1393,28 @@ fn clone_callee_into_caller(
                     heap,
                 } => Op::RefCast {
                     val: map_v(val),
+                    nullable,
+                    heap,
+                },
+                Op::RefTestDescEq {
+                    val,
+                    desc,
+                    nullable,
+                    heap,
+                } => Op::RefTestDescEq {
+                    val: map_v(val),
+                    desc: map_v(desc),
+                    nullable,
+                    heap,
+                },
+                Op::RefCastDescEq {
+                    val,
+                    desc,
+                    nullable,
+                    heap,
+                } => Op::RefCastDescEq {
+                    val: map_v(val),
+                    desc: map_v(desc),
                     nullable,
                     heap,
                 },
@@ -1674,6 +1709,22 @@ fn inline_single_caller(
     let caller_is_hot = pgo.is_some_and(|p| p.is_hot_func(caller_bi));
     let caller_is_cold = pgo.is_some_and(|p| p.is_cold_func(caller_bi))
         || squid_cold.get(caller_bi).copied().unwrap_or(false);
+    // Per-block edge temperature from WTPGO2 (`1` = hot edge, `-1` = cold edge, `0` = neutral).
+    // Newly cloned / split blocks inherit their call-site block's temperature.
+    let mut block_edge_temp: Option<Vec<i8>> =
+        pgo.filter(|p| p.has_func_edges(caller_bi as u32)).map(|p| {
+            (0..caller_ir.blocks.len())
+                .map(|b| {
+                    if p.is_cold_edge_site(caller_bi as u32, b as u32) {
+                        -1i8
+                    } else if p.is_hot_edge_site(caller_bi as u32, b as u32) {
+                        1i8
+                    } else {
+                        0i8
+                    }
+                })
+                .collect()
+        });
     let mut caller_insts = caller_init_insts;
     let mut caller_in_loop: Option<Vec<bool>> = None;
     let mut caller_const_nz: Option<Vec<bool>> = None;
@@ -1685,6 +1736,14 @@ fn inline_single_caller(
 
     let mut bi = 0usize;
     while bi < caller_ir.blocks.len() {
+        let edge_temp = block_edge_temp
+            .as_ref()
+            .and_then(|v| v.get(bi).copied())
+            .unwrap_or(0);
+        let edge_hot = edge_temp > 0;
+        let edge_cold = edge_temp < 0;
+        let site_is_hot = (caller_is_hot || edge_hot) && !edge_cold;
+        let site_is_cold = caller_is_cold || edge_cold;
         let mut ii = 0usize;
         while ii < caller_ir.blocks[bi].insts.len() {
             inline_steps += 1;
@@ -1697,14 +1756,14 @@ fn inline_single_caller(
                 hit_module_cap = true;
                 break;
             }
-            let max_added_cap = if caller_is_hot {
+            let max_added_cap = if site_is_hot {
                 INLINE_MAX_CONST_DIV_ADDED_PER_CALLER.max(PGO_HOT_INLINE_ADDED_PER_CALLER)
             } else if optimize_for_size {
                 12
             } else {
                 INLINE_MAX_CONST_DIV_ADDED_PER_CALLER
             };
-            let max_caller_cap = if caller_is_hot {
+            let max_caller_cap = if site_is_hot {
                 INLINE_MAX_CONST_DIV_CALLER_INSTS.max(PGO_HOT_INLINE_CALLER_INSTS)
             } else {
                 INLINE_MAX_CONST_DIV_CALLER_INSTS
@@ -1737,11 +1796,12 @@ fn inline_single_caller(
             let c_insts = inst_counts[callee_bi];
             let c_blocks = callee_ir.blocks.len();
             let c_vals = callee_ir.val_tys.len();
-            if caller_is_cold && c_insts > PGO_COLD_INLINE_CALLEE_INSTS {
+            if site_is_cold && c_insts > PGO_COLD_INLINE_CALLEE_INSTS {
                 ii += 1;
                 continue;
             }
-            let pgo_hot_pair = caller_is_hot && pgo.is_some_and(|p| p.is_hot_func(callee_bi));
+            let pgo_hot_pair = !edge_cold
+                && ((caller_is_hot && pgo.is_some_and(|p| p.is_hot_func(callee_bi))) || edge_hot);
             let hard_max_insts = if pgo_hot_pair {
                 INLINE_MAX_CONST_DIV_CALLEE_INSTS.max(PGO_HOT_INLINE_CALLEE_INSTS)
             } else {
@@ -1952,6 +2012,9 @@ fn inline_single_caller(
                 let new_blocks_len = caller_ir.blocks.len();
                 if let Some(ref mut cil) = caller_in_loop {
                     cil.resize(new_blocks_len, block_in_loop);
+                }
+                if let Some(ref mut bet) = block_edge_temp {
+                    bet.resize(new_blocks_len, edge_temp);
                 }
                 let cost = c_insts.max(1);
                 caller_insts += cost;
@@ -2207,7 +2270,7 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
                 && (inst_counts[c] <= INLINE_MAX_SINGLE_CALLEE_INSTS
                     || (inst_counts[c] <= INLINE_MAX_CONST_DIV_CALLEE_INSTS && has_div[c])
                     || (inst_counts[c] <= PGO_HOT_INLINE_CALLEE_INSTS
-                        && pgo.is_some_and(|p| p.is_hot_func(c))))
+                        && pgo.is_some_and(|p| p.is_hot_func(c) || !p.edge_counts.is_empty())))
         };
         if let Some(pc) = pre_callees
             && pc.len() == n_defs
@@ -2582,7 +2645,9 @@ pub fn inline_small_helpers_subset_parallel_with_pre_and_pgo(
         {
             bg.check_deadline()?;
         }
-        let max_caller_cap = if pgo.is_some_and(|p| p.is_hot_func(caller_bi)) {
+        let max_caller_cap = if pgo
+            .is_some_and(|p| p.is_hot_func(caller_bi) || p.has_func_edges(caller_bi as u32))
+        {
             INLINE_MAX_CONST_DIV_CALLER_INSTS.max(PGO_HOT_INLINE_CALLER_INSTS)
         } else {
             INLINE_MAX_CONST_DIV_CALLER_INSTS
@@ -2787,15 +2852,23 @@ pub fn instrument_pgo(irs: &mut [IrFunc], max_ci_sites: u32) -> Res<u32> {
     Ok(next_site)
 }
 
-/// Speculatively devirtualizes hot monomorphic `Op::CallIndirect` / `call_ref` sites using a
-/// verified `WTPGO1` profile (`--pgo-use`). Runs right BEFORE `inline_small_helpers` so hot
-/// devirtualized callees are inlined directly into the fast arm, while the slow arm preserves
-/// exact Wasm traps and polymorphic fallback semantics.
+/// Speculatively devirtualizes hot monomorphic (1-target) and polymorphic (2–3 target)
+/// `Op::CallIndirect` / `call_ref` sites using a verified `WTPGO1`/`WTPGO2` profile. Runs right
+/// BEFORE `inline_small_helpers` so every guarded direct callee arm can be inlined directly,
+/// while the trailing slow arm preserves exact Wasm traps and cold-target fallback semantics.
 pub fn devirtualize_hot_indirect_calls(
     irs: &mut [IrFunc],
     module: &X64Module,
     pgo: &crate::pgo::PgoProfile,
 ) -> Res<usize> {
+    enum GuardKind {
+        CallRefEq(i64),
+        StoreCallRef(u32),
+        UniqueSlot32(i32),
+        UniqueSlot64(i64),
+        TableCheck,
+    }
+
     let mut next_site: usize = 0;
     let mut devirt_count: usize = 0;
 
@@ -2823,26 +2896,75 @@ pub fn devirtualize_hot_indirect_calls(
                 let site = next_site;
                 next_site += 1;
 
-                let Some(expected_func) = pgo.hot_devirt_target(site) else {
+                let raw_targets = pgo.hot_devirt_targets(site);
+                if raw_targets.is_empty() {
                     ii += 1;
                     continue;
-                };
+                }
                 let Some(ci) = module.ci_sigs.get(ci_id as usize) else {
                     ii += 1;
                     continue;
                 };
-                if (expected_func as usize) >= module.func_canon_sig.len()
-                    || module.func_canon_sig[expected_func as usize] != ci.canon_sig
-                {
+
+                // Choose the cheapest exact non-trapping guard for each ranked target:
+                // - `call_ref`: `idx == expected_func + 1` (or `Op::FuncRef` compare on StoreCdylib)
+                // - static table where `expected_func` occupies a unique slot `k`: `idx == k`
+                // - dynamic table or multi-slot static table: `Op::CiCheckTarget`
+                let mut valid_targets: Vec<(u32, GuardKind)> =
+                    Vec::with_capacity(raw_targets.len());
+                for expected_func in raw_targets {
+                    if (expected_func as usize) >= module.func_canon_sig.len()
+                        || module.func_canon_sig[expected_func as usize] != ci.canon_sig
+                        || valid_targets.iter().any(|(f, _)| *f == expected_func)
+                    {
+                        continue;
+                    }
+                    let guard_kind = if ci.is_call_ref {
+                        if module.target == crate::x64::module::X64Target::StoreCdylib {
+                            GuardKind::StoreCallRef(expected_func)
+                        } else {
+                            GuardKind::CallRefEq(i64::from(expected_func) + 1)
+                        }
+                    } else if !ci.is_dynamic {
+                        let mut found_slot: Option<u32> = None;
+                        let mut multi = false;
+                        for &(slot, fi) in &ci.targets {
+                            if fi == expected_func {
+                                if found_slot.is_some() {
+                                    multi = true;
+                                    break;
+                                }
+                                found_slot = Some(slot);
+                            }
+                        }
+                        match (found_slot, multi) {
+                            (None, _) => continue,
+                            (Some(slot), false) if !ci.table_is64 => {
+                                GuardKind::UniqueSlot32(slot as i32)
+                            }
+                            (Some(slot), false) => GuardKind::UniqueSlot64(i64::from(slot)),
+                            (Some(_), true) => GuardKind::TableCheck,
+                        }
+                    } else {
+                        GuardKind::TableCheck
+                    };
+                    valid_targets.push((expected_func, guard_kind));
+                }
+                if valid_targets.is_empty() {
                     ii += 1;
                     continue;
                 }
-                let need_vals = (rets.len as usize).saturating_mul(2).saturating_add(4);
+
+                let k = valid_targets.len();
+                let new_blocks = 2 * k + 1;
+                let need_vals = (rets.len as usize)
+                    .saturating_mul(k + 1)
+                    .saturating_add(2 * k + 2);
                 let need_pool = (rets.len as usize)
                     .saturating_add(args.len as usize)
-                    .saturating_mul(2)
+                    .saturating_mul(k + 1)
                     .saturating_add(4);
-                if ir.blocks.len() + 3 > MAX_BLOCKS_PER_FN
+                if ir.blocks.len() + new_blocks > MAX_BLOCKS_PER_FN
                     || ir.val_tys.len().saturating_add(need_vals) > MAX_IR_VALS_PER_FN
                     || ir.val_pool.len().saturating_add(need_pool) > MAX_VAL_POOL_PER_FN
                 {
@@ -2850,164 +2972,185 @@ pub fn devirtualize_hot_indirect_calls(
                     continue;
                 }
 
-                // Choose the cheapest exact non-trapping guard:
-                // - `call_ref`: `idx == expected_func + 1` (pure register compare!)
-                // - static table where `expected_func` occupies a unique slot `k`: `idx == k` (pure register compare!)
-                // - dynamic table or multi-slot static table: `Op::CiCheckTarget { ci_id, idx, expected_func }`
-                enum GuardKind {
-                    CallRefEq(i64),
-                    StoreCallRef(u32),
-                    UniqueSlot32(i32),
-                    UniqueSlot64(i64),
-                    TableCheck,
-                }
-                let guard_kind = if ci.is_call_ref {
-                    if module.target == crate::x64::module::X64Target::StoreCdylib {
-                        GuardKind::StoreCallRef(expected_func)
-                    } else {
-                        GuardKind::CallRefEq(i64::from(expected_func) + 1)
-                    }
-                } else if !ci.is_dynamic {
-                    let mut found_slot: Option<u32> = None;
-                    let mut multi = false;
-                    for &(slot, fi) in &ci.targets {
-                        if fi == expected_func {
-                            if found_slot.is_some() {
-                                multi = true;
-                                break;
-                            }
-                            found_slot = Some(slot);
+                let orig_rets: Vec<Val> = ir.pool_slice(rets).to_vec();
+                let args_copy: Vec<Val> = ir.pool_slice(args).to_vec();
+                let make_arm_rets = |ir: &mut IrFunc| -> Vec<Val> {
+                    let mut out = Vec::with_capacity(orig_rets.len());
+                    for &rv in &orig_rets {
+                        let ty = ir.val_tys[rv.0 as usize];
+                        let nv = ir.push_val(ty);
+                        if ir.uses_gc {
+                            let rk = ir.val_ref_kind(rv);
+                            ir.val_ref_kinds[nv.0 as usize] = rk;
                         }
+                        out.push(nv);
                     }
-                    match (found_slot, multi) {
-                        (None, _) => {
-                            // Function is not present in this static table; do not devirtualize.
-                            ii += 1;
-                            continue;
-                        }
-                        (Some(slot), false) if !ci.table_is64 => {
-                            GuardKind::UniqueSlot32(slot as i32)
-                        }
-                        (Some(slot), false) => GuardKind::UniqueSlot64(i64::from(slot)),
-                        (Some(_), true) => GuardKind::TableCheck,
-                    }
-                } else {
-                    GuardKind::TableCheck
+                    out
                 };
 
-                let orig_rets: Vec<Val> = ir.pool_slice(rets).to_vec();
-                let mut fast_rets = Vec::with_capacity(orig_rets.len());
-                let mut slow_rets = Vec::with_capacity(orig_rets.len());
-                for &rv in &orig_rets {
-                    let ty = ir.val_tys[rv.0 as usize];
-                    fast_rets.push(ir.push_val(ty));
-                    slow_rets.push(ir.push_val(ty));
+                let mut fast_arms: Vec<(u32, ValRange, ValRange)> = Vec::with_capacity(k);
+                for &(expected_func, _) in &valid_targets {
+                    let fr = make_arm_rets(ir);
+                    let fr_r = ir.push_pool(&fr)?;
+                    let fa_r = ir.push_pool(&args_copy)?;
+                    fast_arms.push((expected_func, fa_r, fr_r));
                 }
-                let fast_rets_r = ir.push_pool(&fast_rets)?;
+                let slow_rets = make_arm_rets(ir);
                 let slow_rets_r = ir.push_pool(&slow_rets)?;
-                let args_copy: Vec<Val> = ir.pool_slice(args).to_vec();
-                let fast_args_r = ir.push_pool(&args_copy)?;
                 let slow_args_r = ir.push_pool(&args_copy)?;
 
-                // Split `cur_bi` right at instruction `ii`:
-                //   cur_bi:  ...prefix..., guard -> BranchIf(cond, fast_bb, slow_bb)
-                //   fast_bb: Call(expected_func, fast_args) -> fast_rets; Jump(merge_bb, fast_rets)
-                //   slow_bb: CallIndirect(ci_id, idx, slow_args) -> slow_rets; Jump(merge_bb, slow_rets)
+                // Split `cur_bi` right at instruction `ii` into an ordered 1..=3 target IC chain:
+                //   check_0 (`cur_bi`): guard_0 -> BranchIf(cond_0, fast_0, check_1 or slow_bb)
+                //   check_m (1..k):     guard_m -> BranchIf(cond_m, fast_m, check_{m+1} or slow_bb)
+                //   fast_m (0..k):      Call(target_m, fast_args_m) -> fast_rets_m; Jump(merge_bb, fast_rets_m)
+                //   slow_bb:            CallIndirect(ci_id, idx, slow_args) -> slow_rets; Jump(merge_bb, slow_rets)
                 //   merge_bb(params = orig_rets): ...tail..., orig_term
                 let tail_insts = ir.blocks[cur_bi].insts.split_off(ii + 1);
                 ir.blocks[cur_bi].insts.pop(); // remove original Op::CallIndirect
                 let orig_term = std::mem::replace(&mut ir.blocks[cur_bi].term, Term::Unreachable);
 
-                let cond_v = match guard_kind {
-                    GuardKind::CallRefEq(tag) => {
-                        let cv = ir.push_val(Ty::I64);
-                        ir.blocks[cur_bi].insts.push(Inst {
-                            res: Some(cv),
-                            op: Op::ConstI64(tag),
-                        });
-                        let c = ir.push_val(Ty::I32);
-                        ir.blocks[cur_bi].insts.push(Inst {
-                            res: Some(c),
-                            op: Op::I64Cmp(CmpOp::Eq, idx, cv),
-                        });
-                        c
+                let base_bb = ir.blocks.len() as u32;
+                let fast_bb_id = |m: usize| BlockId(base_bb + (m as u32));
+                let check_bb_id = |m: usize| {
+                    if m == 0 {
+                        BlockId(cur_bi as u32)
+                    } else {
+                        BlockId(base_bb + (k as u32) + ((m - 1) as u32))
                     }
-                    GuardKind::StoreCallRef(func_idx) => {
-                        let fv = ir.push_val(Ty::I64);
-                        ir.blocks[cur_bi].insts.push(Inst {
-                            res: Some(fv),
-                            op: Op::FuncRef(func_idx),
-                        });
-                        let c = ir.push_val(Ty::I32);
-                        ir.blocks[cur_bi].insts.push(Inst {
-                            res: Some(c),
-                            op: Op::I64Cmp(CmpOp::Eq, idx, fv),
-                        });
-                        c
-                    }
-                    GuardKind::UniqueSlot32(slot) => {
-                        let c = ir.push_val(Ty::I32);
-                        ir.blocks[cur_bi].insts.push(Inst {
-                            res: Some(c),
-                            op: Op::I32CmpImm(CmpOp::Eq, idx, slot),
-                        });
-                        c
-                    }
-                    GuardKind::UniqueSlot64(slot) => {
-                        let cv = ir.push_val(Ty::I64);
-                        ir.blocks[cur_bi].insts.push(Inst {
-                            res: Some(cv),
-                            op: Op::ConstI64(slot),
-                        });
-                        let c = ir.push_val(Ty::I32);
-                        ir.blocks[cur_bi].insts.push(Inst {
-                            res: Some(c),
-                            op: Op::I64Cmp(CmpOp::Eq, idx, cv),
-                        });
-                        c
-                    }
-                    GuardKind::TableCheck => {
-                        let c = ir.push_val(Ty::I32);
-                        ir.blocks[cur_bi].insts.push(Inst {
-                            res: Some(c),
-                            op: Op::CiCheckTarget {
-                                ci_id,
-                                idx,
-                                expected_func,
-                            },
-                        });
-                        c
+                };
+                let slow_bb_id = BlockId(base_bb + (2 * k - 1) as u32);
+                let merge_bb_id = BlockId(base_bb + (2 * k) as u32);
+
+                let emit_guard_into = |ir: &mut IrFunc,
+                                       insts: &mut Vec<Inst>,
+                                       expected_func: u32,
+                                       guard_kind: &GuardKind|
+                 -> Val {
+                    match *guard_kind {
+                        GuardKind::CallRefEq(tag) => {
+                            let cv = ir.push_val(Ty::I64);
+                            insts.push(Inst {
+                                res: Some(cv),
+                                op: Op::ConstI64(tag),
+                            });
+                            let c = ir.push_val(Ty::I32);
+                            insts.push(Inst {
+                                res: Some(c),
+                                op: Op::I64Cmp(CmpOp::Eq, idx, cv),
+                            });
+                            c
+                        }
+                        GuardKind::StoreCallRef(func_idx) => {
+                            let fv = ir.push_val(Ty::I64);
+                            insts.push(Inst {
+                                res: Some(fv),
+                                op: Op::FuncRef(func_idx),
+                            });
+                            let c = ir.push_val(Ty::I32);
+                            insts.push(Inst {
+                                res: Some(c),
+                                op: Op::I64Cmp(CmpOp::Eq, idx, fv),
+                            });
+                            c
+                        }
+                        GuardKind::UniqueSlot32(slot) => {
+                            let c = ir.push_val(Ty::I32);
+                            insts.push(Inst {
+                                res: Some(c),
+                                op: Op::I32CmpImm(CmpOp::Eq, idx, slot),
+                            });
+                            c
+                        }
+                        GuardKind::UniqueSlot64(slot) => {
+                            let cv = ir.push_val(Ty::I64);
+                            insts.push(Inst {
+                                res: Some(cv),
+                                op: Op::ConstI64(slot),
+                            });
+                            let c = ir.push_val(Ty::I32);
+                            insts.push(Inst {
+                                res: Some(c),
+                                op: Op::I64Cmp(CmpOp::Eq, idx, cv),
+                            });
+                            c
+                        }
+                        GuardKind::TableCheck => {
+                            let c = ir.push_val(Ty::I32);
+                            insts.push(Inst {
+                                res: Some(c),
+                                op: Op::CiCheckTarget {
+                                    ci_id,
+                                    idx,
+                                    expected_func,
+                                },
+                            });
+                            c
+                        }
                     }
                 };
 
-                let fast_bb_id = BlockId(ir.blocks.len() as u32);
-                let slow_bb_id = BlockId((ir.blocks.len() + 1) as u32);
-                let merge_bb_id = BlockId((ir.blocks.len() + 2) as u32);
-
+                // Arm 0 guard lives at the tail of `cur_bi`.
+                let mut arm0_guard_insts = Vec::with_capacity(2);
+                let cond0 = emit_guard_into(
+                    ir,
+                    &mut arm0_guard_insts,
+                    valid_targets[0].0,
+                    &valid_targets[0].1,
+                );
+                ir.blocks[cur_bi].insts.extend(arm0_guard_insts);
                 ir.blocks[cur_bi].term = Term::BranchIf {
-                    cond: cond_v,
-                    then_bb: fast_bb_id,
+                    cond: cond0,
+                    then_bb: fast_bb_id(0),
                     then_args: ValRange::EMPTY,
-                    else_bb: slow_bb_id,
+                    else_bb: if k > 1 { check_bb_id(1) } else { slow_bb_id },
                     else_args: ValRange::EMPTY,
                 };
-                ir.blocks.push(Block {
-                    params: Vec::new(),
-                    insts: vec![Inst {
-                        res: None,
-                        op: Op::Call {
-                            func: expected_func,
-                            args: fast_args_r,
-                            rets: fast_rets_r,
+
+                // Push `fast_0 .. fast_{k-1}` at `base_bb .. base_bb + k`.
+                for &(expected_func, fast_args_r, fast_rets_r) in &fast_arms {
+                    ir.blocks.push(Block {
+                        params: Vec::new(),
+                        insts: vec![Inst {
+                            res: None,
+                            op: Op::Call {
+                                func: expected_func,
+                                args: fast_args_r,
+                                rets: fast_rets_r,
+                            },
+                        }],
+                        term: Term::Jump {
+                            target: merge_bb_id,
+                            args: fast_rets_r,
                         },
-                    }],
-                    term: Term::Jump {
-                        target: merge_bb_id,
-                        args: fast_rets_r,
-                    },
-                    is_loop_header: false,
-                    preds: 1,
-                });
+                        is_loop_header: false,
+                        preds: 1,
+                    });
+                }
+
+                // Push intermediate guard blocks `check_1 .. check_{k-1}` at `base_bb + k .. base_bb + 2*k - 1`.
+                for (m, (expected_func, guard_kind)) in valid_targets.iter().enumerate().skip(1) {
+                    let mut g_insts = Vec::with_capacity(2);
+                    let cond_m = emit_guard_into(ir, &mut g_insts, *expected_func, guard_kind);
+                    ir.blocks.push(Block {
+                        params: Vec::new(),
+                        insts: g_insts,
+                        term: Term::BranchIf {
+                            cond: cond_m,
+                            then_bb: fast_bb_id(m),
+                            then_args: ValRange::EMPTY,
+                            else_bb: if m + 1 < k {
+                                check_bb_id(m + 1)
+                            } else {
+                                slow_bb_id
+                            },
+                            else_args: ValRange::EMPTY,
+                        },
+                        is_loop_header: false,
+                        preds: 1,
+                    });
+                }
+
+                // Push `slow_bb` at `base_bb + 2*k - 1`.
                 ir.blocks.push(Block {
                     params: Vec::new(),
                     insts: vec![Inst {
@@ -3026,12 +3169,14 @@ pub fn devirtualize_hot_indirect_calls(
                     is_loop_header: false,
                     preds: 1,
                 });
+
+                // Push `merge_bb` at `base_bb + 2*k`.
                 ir.blocks.push(Block {
                     params: orig_rets,
                     insts: tail_insts,
                     term: orig_term,
                     is_loop_header: false,
-                    preds: 2,
+                    preds: (k + 1) as u32,
                 });
 
                 devirt_count += 1;
@@ -3223,4 +3368,337 @@ pub fn devirtualize_static_single_target_indirect_calls(
         total += devirtualize_static_single_target_indirect_calls_in_func(ir, module)?;
     }
     Ok(total)
+}
+
+// ============================================================================
+// 4. Opt-In Cross-Module Pure Leaf Inlining
+// ============================================================================
+
+/// Maximum IR instruction count for a cross-module pure leaf inline candidate.
+pub const CROSS_MODULE_INLINE_MAX_INSTS: usize = 48;
+/// Maximum basic-block count for a cross-module pure leaf inline candidate.
+pub const CROSS_MODULE_INLINE_MAX_BLOCKS: usize = 16;
+/// Maximum SSA value count for a cross-module pure leaf inline candidate.
+pub const CROSS_MODULE_INLINE_MAX_VALS: usize = 96;
+
+/// Strict allowlist of pure, side-effect-free, module-independent scalar/SIMD IR ops permitted
+/// in opt-in cross-module leaf inlining. Excludes all memory, table, global, GC, call, exception,
+/// atomic, and profile operations.
+pub fn is_pure_cross_module_leaf_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::ConstI32(_)
+            | Op::ConstI64(_)
+            | Op::ConstF32(_)
+            | Op::ConstF64(_)
+            | Op::ConstV128(_)
+            | Op::Copy(_)
+            | Op::I32Eqz(_)
+            | Op::I64Eqz(_)
+            | Op::I32Clz(_)
+            | Op::I32Ctz(_)
+            | Op::I32Popcnt(_)
+            | Op::I64Clz(_)
+            | Op::I64Ctz(_)
+            | Op::I64Popcnt(_)
+            | Op::I32WrapI64(_)
+            | Op::I64ExtendI32S(_)
+            | Op::I64ExtendI32U(_)
+            | Op::I32Extend8S(_)
+            | Op::I32Extend16S(_)
+            | Op::I64Extend8S(_)
+            | Op::I64Extend16S(_)
+            | Op::I64Extend32S(_)
+            | Op::I32Bin(..)
+            | Op::I32BinImm(..)
+            | Op::I64Bin(..)
+            | Op::I64BinImm(..)
+            | Op::AddScaled { .. }
+            | Op::I32Cmp(..)
+            | Op::I32CmpImm(..)
+            | Op::I64Cmp(..)
+            | Op::I64CmpImm(..)
+            | Op::F32Cmp(..)
+            | Op::F64Cmp(..)
+            | Op::F32Un(..)
+            | Op::F64Un(..)
+            | Op::F32Bin(..)
+            | Op::F64Bin(..)
+            | Op::F32DemoteF64(_)
+            | Op::F64PromoteF32(_)
+            | Op::F32ConvertI32S(_)
+            | Op::F32ConvertI32U(_)
+            | Op::F32ConvertI64S(_)
+            | Op::F32ConvertI64U(_)
+            | Op::F64ConvertI32S(_)
+            | Op::F64ConvertI32U(_)
+            | Op::F64ConvertI64S(_)
+            | Op::F64ConvertI64U(_)
+            | Op::I32ReinterpretF32(_)
+            | Op::I64ReinterpretF64(_)
+            | Op::F32ReinterpretI32(_)
+            | Op::F64ReinterpretI64(_)
+            | Op::Trunc(..)
+            | Op::Select { .. }
+            | Op::CmpSelect { .. }
+            | Op::V128Splat { .. }
+            | Op::V128ExtractLane { .. }
+            | Op::V128ReplaceLane { .. }
+            | Op::V128Shuffle { .. }
+            | Op::V128Un { .. }
+            | Op::V128Bin { .. }
+            | Op::V128Ternary { .. }
+            | Op::V128ToI32 { .. }
+            | Op::V128Shift { .. }
+            | Op::Trap(_)
+    )
+}
+
+/// Strictly verifies that `ir` is a pure, side-effect-free, bounded cross-module leaf
+/// (`<= 48` IR ops, scalar/SIMD arithmetic & control only, no memory/table/global/GC/call/EH/atomic).
+pub fn verify_pure_cross_module_leaf_ir(ir: &IrFunc) -> Result<(), String> {
+    if ir.uses_gc {
+        return Err("x64: cross-module inline body must not use GC references".into());
+    }
+    if !callee_br_tables_inlinable(ir) {
+        return Err("x64: cross-module inline body exceeds br_table inline cap".into());
+    }
+    if ir.blocks.len() > CROSS_MODULE_INLINE_MAX_BLOCKS {
+        return Err(format!(
+            "x64: cross-module inline body has {} blocks (max {CROSS_MODULE_INLINE_MAX_BLOCKS})",
+            ir.blocks.len()
+        ));
+    }
+    if ir.val_tys.len() > CROSS_MODULE_INLINE_MAX_VALS {
+        return Err(format!(
+            "x64: cross-module inline body has {} SSA vals (max {CROSS_MODULE_INLINE_MAX_VALS})",
+            ir.val_tys.len()
+        ));
+    }
+    let insts = count_insts(ir);
+    if insts > CROSS_MODULE_INLINE_MAX_INSTS {
+        return Err(format!(
+            "x64: cross-module inline body has {insts} IR ops (max {CROSS_MODULE_INLINE_MAX_INSTS})"
+        ));
+    }
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        match bb.term {
+            Term::Jump { .. }
+            | Term::BranchIf { .. }
+            | Term::CmpBranch { .. }
+            | Term::BrTable { .. }
+            | Term::Return { .. }
+            | Term::Unreachable => {}
+            _ => {
+                return Err(format!(
+                    "x64: cross-module inline body block {bi} has impure terminator {:?}",
+                    bb.term
+                ));
+            }
+        }
+        for inst in &bb.insts {
+            if !is_pure_cross_module_leaf_op(&inst.op) {
+                return Err(format!(
+                    "x64: cross-module inline body block {bi} contains impure op {:?}",
+                    inst.op
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates, admits, lowers, and purity-verifies all supplied opt-in cross-module leaf inline
+/// specifications against `caller_module`, returning an `import_idx -> IrFunc` lookup table.
+pub fn prepare_cross_module_inlines(
+    specs: &[crate::x64::CrossModuleInline],
+    caller_module: &X64Module,
+    budget: Option<&CompileBudget>,
+) -> Result<std::collections::BTreeMap<u32, IrFunc>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    if specs.is_empty() {
+        return Ok(out);
+    }
+    let vfeatures = crate::x64::module::x64_validate_features();
+    let vlimits = crate::x64::module::x64_validate_limits();
+    let mut opt_scratch = crate::x64::ir::OptIrScratch::default();
+
+    for spec in specs {
+        if let Some(bg) = budget {
+            bg.check_deadline()?;
+        }
+        let imp_idx = spec.import_idx as usize;
+        if imp_idx >= caller_module.imports.len() {
+            return Err(format!(
+                "x64: cross-module inline import_idx {} out of bounds (caller has {} imports)",
+                spec.import_idx,
+                caller_module.imports.len()
+            ));
+        }
+        if out.contains_key(&spec.import_idx) {
+            return Err(format!(
+                "x64: duplicate cross-module inline for import_idx {}",
+                spec.import_idx
+            ));
+        }
+        let import_sig = &caller_module.module_types[caller_module.func_type_idx[imp_idx] as usize];
+        if import_sig
+            .params
+            .iter()
+            .chain(import_sig.results.iter())
+            .any(|vt| matches!(vt, wtime_types::ValType::Ref(_)))
+        {
+            return Err(format!(
+                "x64: cross-module inline import_idx {} uses reference types in signature",
+                spec.import_idx
+            ));
+        }
+        if spec.wasm_body_module_bytes.len() > crate::x64::MAX_WASM_BYTES_X64 {
+            return Err(format!(
+                "x64: cross-module inline wasm module ({} B) exceeds cap {} B",
+                spec.wasm_body_module_bytes.len(),
+                crate::x64::MAX_WASM_BYTES_X64
+            ));
+        }
+        let validated =
+            wtime_validate::validate(&spec.wasm_body_module_bytes, &vfeatures, &vlimits).map_err(
+                |e| {
+                    format!(
+                        "x64: cross-module inline import_idx {} invalid callee wasm: {e}",
+                        spec.import_idx
+                    )
+                },
+            )?;
+        let callee_module = crate::x64::module::admit_x64_module_for_target(
+            validated.decoded(),
+            crate::x64::module::X64Target::StoreCdylib,
+            budget,
+        )
+        .map_err(|e| {
+            format!(
+                "x64: cross-module inline import_idx {} callee admission failed: {e}",
+                spec.import_idx
+            )
+        })?;
+        let exp_idx = spec.export_func_idx as usize;
+        if exp_idx < callee_module.imports.len() || exp_idx >= callee_module.func_type_idx.len() {
+            return Err(format!(
+                "x64: cross-module inline import_idx {} export_func_idx {} does not reference a defined function (imports={}, total={})",
+                spec.import_idx,
+                spec.export_func_idx,
+                callee_module.imports.len(),
+                callee_module.func_type_idx.len()
+            ));
+        }
+        let callee_sig = &callee_module.module_types[callee_module.func_type_idx[exp_idx] as usize];
+        if callee_sig != import_sig {
+            return Err(format!(
+                "x64: cross-module inline import_idx {} signature mismatch (import={import_sig:?}, callee={callee_sig:?})",
+                spec.import_idx
+            ));
+        }
+        let mut callee_ir = crate::x64::ir::lower_wasm_to_ir_with_budget_and_scratch(
+            validated.decoded(),
+            &callee_module,
+            exp_idx,
+            true,
+            budget,
+            &mut opt_scratch,
+        )?;
+        super::prune_early_block_params(&mut callee_ir, budget)?;
+        verify_pure_cross_module_leaf_ir(&callee_ir)?;
+        out.insert(spec.import_idx, callee_ir);
+    }
+    Ok(out)
+}
+
+/// Inlines verified cross-module pure leaf imports directly into `caller` (both regular
+/// `Op::Call` and tail `Term::ReturnCall` sites).
+pub fn inline_cross_module_leaves_in_func(
+    caller: &mut IrFunc,
+    cross_inlines: &std::collections::BTreeMap<u32, IrFunc>,
+    budget: Option<&CompileBudget>,
+) -> Res<usize> {
+    if cross_inlines.is_empty() {
+        return Ok(0);
+    }
+    let mut inlined = 0usize;
+    let mut added = 0usize;
+    let mut steps = 0usize;
+    let mut bi = 0usize;
+    while bi < caller.blocks.len() {
+        let mut ii = 0usize;
+        let mut split_block = false;
+        while ii < caller.blocks[bi].insts.len() {
+            steps += 1;
+            if let Some(bg) = budget
+                && (steps & 1023) == 0
+            {
+                bg.check_deadline()?;
+            }
+            let Op::Call { func, args, rets } = caller.blocks[bi].insts[ii].op else {
+                ii += 1;
+                continue;
+            };
+            let Some(callee) = cross_inlines.get(&func) else {
+                ii += 1;
+                continue;
+            };
+            let c_insts = count_insts(callee).max(1);
+            if added + c_insts > INLINE_MAX_CONST_DIV_ADDED_PER_CALLER
+                || !caller_can_inline_br_tables(caller, callee)
+                || caller.blocks.len() + callee.blocks.len() + 1
+                    > INLINE_MAX_CONST_DIV_CALLER_BLOCKS
+                || caller.val_tys.len() + callee.val_tys.len() > INLINE_MAX_CONST_DIV_CALLER_VALS
+            {
+                ii += 1;
+                continue;
+            }
+            clone_callee_into_caller(caller, callee, bi, ii, args, rets)?;
+            added += c_insts;
+            inlined += 1;
+            split_block = true;
+            break;
+        }
+        if !split_block
+            && let Term::ReturnCall { func, args } = caller.blocks[bi].term
+            && let Some(callee) = cross_inlines.get(&func)
+        {
+            let c_insts = count_insts(callee).max(1);
+            if added + c_insts <= INLINE_MAX_CONST_DIV_ADDED_PER_CALLER
+                && caller.result_tys.len() == callee.result_tys.len()
+                && caller_can_inline_br_tables(caller, callee)
+                && caller.blocks.len() + callee.blocks.len() < INLINE_MAX_CONST_DIV_CALLER_BLOCKS
+                && caller.val_tys.len() + callee.val_tys.len() + caller.result_tys.len()
+                    <= INLINE_MAX_CONST_DIV_CALLER_VALS
+            {
+                let res_tys = caller.result_tys.clone();
+                let mut fresh_rets = Vec::with_capacity(res_tys.len());
+                for ty in res_tys {
+                    let nv = caller.push_val(ty);
+                    if caller.uses_gc {
+                        caller.val_ref_kinds[nv.0 as usize] = crate::x64::ir::ValRefKind::None;
+                    }
+                    fresh_rets.push(nv);
+                }
+                let call_rets = caller.push_pool(&fresh_rets)?;
+                let ret_vals = caller.push_pool(&fresh_rets)?;
+                let call_ii = caller.blocks[bi].insts.len();
+                caller.blocks[bi].insts.push(Inst {
+                    res: None,
+                    op: Op::Call {
+                        func,
+                        args,
+                        rets: call_rets,
+                    },
+                });
+                caller.blocks[bi].term = Term::Return { vals: ret_vals };
+                clone_callee_into_caller(caller, callee, bi, call_ii, args, call_rets)?;
+                added += c_insts;
+                inlined += 1;
+            }
+        }
+        bi += 1;
+    }
+    Ok(inlined)
 }

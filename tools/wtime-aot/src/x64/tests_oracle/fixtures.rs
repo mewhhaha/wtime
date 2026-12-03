@@ -1068,3 +1068,450 @@ pub(crate) fn build_table64_and_funcref_test_wasm() -> Vec<u8> {
         ]),
     ])
 }
+
+/// Builds a comprehensive Wasm `custom_descriptors` module exercising `struct.new_desc`,
+/// `struct.new_default_desc`, `ref.get_desc`, `ref.cast_desc_eq[ null]`,
+/// `br_on_cast_desc_eq[_fail]`, exact heap types (`exact $t`), descriptor const expressions,
+/// GC relocation of descriptors, and exact null/type/identity traps.
+pub(crate) fn build_custom_descriptors_test_wasm() -> Vec<u8> {
+    fn push_sleb_i32(out: &mut Vec<u8>, mut v: i32) {
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if (v == 0 && (byte & 0x40) == 0) || (v == -1 && (byte & 0x40) != 0) {
+                out.push(byte);
+                break;
+            }
+            out.push(byte | 0x80);
+        }
+    }
+    fn push_i32(out: &mut Vec<u8>, v: i32) {
+        out.push(0x41);
+        push_sleb_i32(out, v);
+    }
+    fn push_gc(out: &mut Vec<u8>, sub: u32) {
+        out.push(0xfb);
+        leb_u32(out, sub);
+    }
+    fn enc_gc_body(locals: &[(u32, &[u8])], instrs: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        leb_u32(&mut body, locals.len() as u32);
+        for &(cnt, vt) in locals {
+            leb_u32(&mut body, cnt);
+            body.extend_from_slice(vt);
+        }
+        body.extend_from_slice(instrs);
+        body.push(0x0b);
+        let mut out = Vec::new();
+        leb_u32(&mut out, body.len() as u32);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    let mut tsec = Vec::new();
+    leb_u32(&mut tsec, 7);
+    tsec.extend_from_slice(&[
+        0x4e, 4, // rec 4
+        0x50, 0, 0x4d, 1, 0x5f, 1, 0x7f, 1, // type 0
+        0x50, 0, 0x4c, 0, 0x5f, 1, 0x7f, 0, // type 1
+        0x50, 1, 0, 0x4d, 3, 0x5f, 2, 0x7f, 1, 0x7e, 0, // type 2
+        0x50, 1, 1, 0x4c, 2, 0x5f, 2, 0x7f, 0, 0x7f, 0, // type 3
+        0x60, 0, 1, 0x7f, // type 4
+        0x60, 1, 0x7f, 1, 0x7f, // type 5
+        0x60, 0, 1, 0x63, 0, // type 6
+        0x60, 0, 1, 0x64, 0, // type 7
+        0x60, 0, 1, 0x64, 0x62, 0, // type 8
+        0x60, 0, 1, 0x6e, // type 9
+    ]);
+
+    let mut gsec = Vec::new();
+    leb_u32(&mut gsec, 5);
+    gsec.extend_from_slice(&[0x64, 0x62, 1, 0x00]);
+    push_i32(&mut gsec, 101);
+    push_gc(&mut gsec, 0);
+    gsec.extend_from_slice(&[1, 0x0b]);
+    gsec.extend_from_slice(&[0x64, 0x62, 1, 0x00]);
+    push_i32(&mut gsec, 101);
+    push_gc(&mut gsec, 0);
+    gsec.extend_from_slice(&[1, 0x0b]);
+    gsec.extend_from_slice(&[0x64, 0x62, 3, 0x00]);
+    push_i32(&mut gsec, 202);
+    push_i32(&mut gsec, 303);
+    push_gc(&mut gsec, 0);
+    gsec.extend_from_slice(&[3, 0x0b]);
+    gsec.extend_from_slice(&[0x64, 0x62, 0, 0x00]);
+    push_i32(&mut gsec, 77);
+    gsec.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut gsec, 32);
+    gsec.extend_from_slice(&[0, 0x0b]);
+    gsec.extend_from_slice(&[0x64, 0x62, 0, 0x00]);
+    gsec.extend_from_slice(&[0x23, 1]);
+    push_gc(&mut gsec, 33);
+    gsec.extend_from_slice(&[0, 0x0b]);
+
+    let mut f0 = Vec::new();
+    f0.extend_from_slice(&[0x23, 3]);
+    push_gc(&mut f0, 2);
+    f0.extend_from_slice(&[0, 0]);
+    push_i32(&mut f0, 10_000);
+    f0.push(0x6c);
+    f0.extend_from_slice(&[0x23, 3]);
+    push_gc(&mut f0, 34);
+    f0.push(0);
+    push_gc(&mut f0, 2);
+    f0.extend_from_slice(&[1, 0]);
+    push_i32(&mut f0, 10);
+    f0.push(0x6c);
+    f0.push(0x6a);
+    f0.extend_from_slice(&[0x23, 3]);
+    push_gc(&mut f0, 34);
+    f0.push(0);
+    f0.extend_from_slice(&[0x23, 0, 0xd3]);
+    push_i32(&mut f0, 4);
+    f0.push(0x6c);
+    f0.push(0x6a);
+    f0.extend_from_slice(&[0x23, 3]);
+    push_gc(&mut f0, 34);
+    f0.push(0);
+    f0.extend_from_slice(&[0x23, 1, 0xd3]);
+    push_i32(&mut f0, 2);
+    f0.push(0x6c);
+    f0.push(0x6a);
+    f0.extend_from_slice(&[0x23, 4]);
+    push_gc(&mut f0, 2);
+    f0.extend_from_slice(&[0, 0]);
+    push_i32(&mut f0, 100);
+    f0.push(0x6c);
+    f0.push(0x6a);
+    f0.extend_from_slice(&[0x23, 4]);
+    push_gc(&mut f0, 34);
+    f0.push(0);
+    f0.extend_from_slice(&[0x23, 1, 0xd3, 0x6a]);
+
+    let mut f1 = Vec::new();
+    f1.extend_from_slice(&[0x20, 0]);
+    f1.extend_from_slice(&[0x20, 0, 0x41, 1, 0x71, 0x45]);
+    f1.extend_from_slice(&[0x04, 0x64, 0x62, 1, 0x23, 0, 0x05, 0x23, 1, 0x0b]);
+    push_gc(&mut f1, 32);
+    f1.extend_from_slice(&[0, 0x21, 1]);
+    f1.extend_from_slice(&[0x20, 1, 0x20, 0, 0x41, 10, 0x6a]);
+    push_gc(&mut f1, 5);
+    f1.extend_from_slice(&[0, 0]);
+    f1.extend_from_slice(&[0x20, 1]);
+    push_gc(&mut f1, 2);
+    f1.extend_from_slice(&[0, 0]);
+    push_i32(&mut f1, 1000);
+    f1.push(0x6c);
+    f1.extend_from_slice(&[0x20, 1]);
+    push_gc(&mut f1, 34);
+    f1.push(0);
+    push_gc(&mut f1, 2);
+    f1.extend_from_slice(&[1, 0]);
+    push_i32(&mut f1, 2);
+    f1.push(0x6c);
+    f1.push(0x6a);
+    f1.extend_from_slice(&[0x20, 1]);
+    push_gc(&mut f1, 34);
+    f1.push(0);
+    f1.extend_from_slice(&[0x23, 0, 0xd3, 0x6a]);
+
+    let mut f2 = Vec::new();
+    f2.extend_from_slice(&[0x20, 0, 0x45, 0x04, 0x40]);
+    f2.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f2, 33);
+    f2.extend_from_slice(&[0, 0x22, 1]);
+    push_gc(&mut f2, 2);
+    f2.extend_from_slice(&[0, 0]);
+    push_i32(&mut f2, 1000);
+    f2.push(0x6c);
+    f2.extend_from_slice(&[0x20, 1]);
+    push_gc(&mut f2, 34);
+    f2.push(0);
+    push_gc(&mut f2, 2);
+    f2.extend_from_slice(&[1, 0, 0x6a, 0x0f, 0x0b]);
+    f2.extend_from_slice(&[0x20, 0, 0x41, 1, 0x46, 0x04, 0x40]);
+    f2.extend_from_slice(&[0xd0, 0x62, 1]);
+    push_gc(&mut f2, 33);
+    f2.extend_from_slice(&[0, 0x1a, 0x41, 1, 0x0f, 0x0b]);
+    f2.extend_from_slice(&[0x20, 0, 0x41, 2, 0x46, 0x04, 0x40]);
+    f2.extend_from_slice(&[0x41, 9, 0xd0, 0x62, 1]);
+    push_gc(&mut f2, 32);
+    f2.extend_from_slice(&[0, 0x1a, 0x41, 2, 0x0f, 0x0b]);
+    f2.extend_from_slice(&[0x20, 0, 0x41, 3, 0x46, 0x04, 0x40]);
+    f2.extend_from_slice(&[0xd0, 0]);
+    push_gc(&mut f2, 34);
+    f2.extend_from_slice(&[0, 0x1a, 0x41, 3, 0x0f, 0x0b]);
+    push_i32(&mut f2, -99);
+
+    let mut f3 = Vec::new();
+    f3.extend_from_slice(&[0x20, 0, 0x45, 0x04, 0x40]);
+    push_i32(&mut f3, 42);
+    f3.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f3, 32);
+    f3.push(0);
+    f3.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f3, 35);
+    f3.push(0);
+    push_gc(&mut f3, 2);
+    f3.extend_from_slice(&[0, 0, 0x0f, 0x0b]);
+    f3.extend_from_slice(&[0x20, 0, 0x41, 1, 0x46, 0x04, 0x40]);
+    push_i32(&mut f3, 42);
+    f3.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f3, 32);
+    f3.push(0);
+    f3.extend_from_slice(&[0x23, 1]);
+    push_gc(&mut f3, 35);
+    f3.push(0);
+    push_gc(&mut f3, 2);
+    f3.extend_from_slice(&[0, 0, 0x0f, 0x0b]);
+    f3.extend_from_slice(&[0x20, 0, 0x41, 2, 0x46, 0x04, 0x40]);
+    push_i32(&mut f3, 55);
+    f3.extend_from_slice(&[0x42, 0xe7, 0x07, 0x23, 2]);
+    push_gc(&mut f3, 32);
+    f3.push(2);
+    f3.extend_from_slice(&[0x23, 2]);
+    push_gc(&mut f3, 35);
+    f3.push(0);
+    push_gc(&mut f3, 2);
+    f3.extend_from_slice(&[0, 0, 0x0f, 0x0b]);
+    f3.extend_from_slice(&[0x20, 0, 0x41, 3, 0x46, 0x04, 0x40]);
+    f3.extend_from_slice(&[0xd0, 0x6e, 0x23, 0]);
+    push_gc(&mut f3, 36);
+    f3.extend_from_slice(&[0, 0xd1, 0x0f, 0x0b]);
+    f3.extend_from_slice(&[0x20, 0, 0x41, 4, 0x46, 0x04, 0x40]);
+    f3.extend_from_slice(&[0xd0, 0x6e, 0x23, 0]);
+    push_gc(&mut f3, 35);
+    f3.extend_from_slice(&[0, 0x1a, 0x41, 4, 0x0f, 0x0b]);
+    f3.extend_from_slice(&[0x20, 0, 0x41, 5, 0x46, 0x04, 0x40]);
+    f3.extend_from_slice(&[0xd0, 0x6e, 0xd0, 1]);
+    push_gc(&mut f3, 36);
+    f3.extend_from_slice(&[0, 0xd1, 0x0f, 0x0b]);
+    f3.extend_from_slice(&[0x20, 0, 0x41, 6, 0x46, 0x04, 0x40]);
+    f3.push(0x41);
+    f3.push(5);
+    push_gc(&mut f3, 28);
+    f3.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f3, 36);
+    f3.extend_from_slice(&[0, 0xd1, 0x0f, 0x0b]);
+    f3.extend_from_slice(&[0x20, 0, 0x41, 7, 0x46, 0x04, 0x40]);
+    push_i32(&mut f3, 55);
+    f3.extend_from_slice(&[0x42, 0xe7, 0x07, 0x23, 2]);
+    push_gc(&mut f3, 32);
+    f3.push(2);
+    f3.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f3, 35);
+    f3.extend_from_slice(&[0x62, 0, 0x1a, 0x41, 7, 0x0f, 0x0b]);
+    push_i32(&mut f3, -1);
+
+    let mut f4 = Vec::new();
+    f4.extend_from_slice(&[0x20, 0, 0x45, 0x04, 0x40, 0x02, 7]);
+    push_i32(&mut f4, 33);
+    f4.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f4, 32);
+    f4.extend_from_slice(&[0, 0x23, 0]);
+    push_gc(&mut f4, 37);
+    f4.extend_from_slice(&[0x01, 0, 0x6e, 0, 0x1a]);
+    push_i32(&mut f4, 9999);
+    f4.extend_from_slice(&[0x0f, 0x0b]);
+    push_gc(&mut f4, 2);
+    f4.extend_from_slice(&[0, 0]);
+    push_i32(&mut f4, 1000);
+    f4.extend_from_slice(&[0x6a, 0x0f, 0x0b]);
+
+    f4.extend_from_slice(&[0x20, 0, 0x41, 1, 0x46, 0x04, 0x40, 0x02, 7]);
+    push_i32(&mut f4, 33);
+    f4.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f4, 32);
+    f4.extend_from_slice(&[0, 0x23, 1]);
+    push_gc(&mut f4, 37);
+    f4.extend_from_slice(&[0x01, 0, 0x6e, 0, 0x1a]);
+    push_i32(&mut f4, 2000);
+    f4.extend_from_slice(&[0x0f, 0x0b, 0x1a]);
+    push_i32(&mut f4, 9999);
+    f4.extend_from_slice(&[0x0f, 0x0b]);
+
+    f4.extend_from_slice(&[
+        0x20, 0, 0x41, 2, 0x46, 0x04, 0x40, 0x02, 6, 0xd0, 0x6e, 0x23, 0,
+    ]);
+    push_gc(&mut f4, 37);
+    f4.extend_from_slice(&[0x03, 0, 0x6e, 0, 0x1a]);
+    push_i32(&mut f4, 9999);
+    f4.extend_from_slice(&[0x0f, 0x0b, 0xd1]);
+    push_i32(&mut f4, 3000);
+    f4.extend_from_slice(&[0x6a, 0x0f, 0x0b]);
+
+    f4.extend_from_slice(&[
+        0x20, 0, 0x41, 3, 0x46, 0x04, 0x40, 0x02, 7, 0xd0, 0x6e, 0x23, 0,
+    ]);
+    push_gc(&mut f4, 37);
+    f4.extend_from_slice(&[0x01, 0, 0x6e, 0, 0x1a]);
+    push_i32(&mut f4, 4000);
+    f4.extend_from_slice(&[0x0f, 0x0b, 0x1a]);
+    push_i32(&mut f4, 9999);
+    f4.extend_from_slice(&[0x0f, 0x0b]);
+
+    f4.extend_from_slice(&[
+        0x20, 0, 0x41, 4, 0x46, 0x04, 0x40, 0x02, 6, 0xd0, 0x6e, 0xd0, 1,
+    ]);
+    push_gc(&mut f4, 37);
+    f4.extend_from_slice(&[
+        0x03, 0, 0x6e, 0, 0x1a, 0x41, 0, 0x0f, 0x0b, 0x1a, 0x41, 1, 0x0f, 0x0b,
+    ]);
+
+    f4.extend_from_slice(&[0x20, 0, 0x41, 5, 0x46, 0x04, 0x40, 0x02, 6, 0x41, 9]);
+    push_gc(&mut f4, 28);
+    f4.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f4, 37);
+    f4.extend_from_slice(&[0x03, 0, 0x6e, 0, 0x1a]);
+    push_i32(&mut f4, 5000);
+    f4.extend_from_slice(&[0x0f, 0x0b, 0x1a]);
+    push_i32(&mut f4, 9999);
+    f4.extend_from_slice(&[0x0f, 0x0b]);
+
+    f4.extend_from_slice(&[0x20, 0, 0x41, 6, 0x46, 0x04, 0x40, 0x02, 9]);
+    push_i32(&mut f4, 44);
+    f4.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f4, 32);
+    f4.extend_from_slice(&[0, 0x23, 0]);
+    push_gc(&mut f4, 38);
+    f4.extend_from_slice(&[0x01, 0, 0x6e, 0]);
+    push_gc(&mut f4, 2);
+    f4.extend_from_slice(&[0, 0]);
+    push_i32(&mut f4, 6000);
+    f4.extend_from_slice(&[0x6a, 0x0f, 0x0b, 0x1a]);
+    push_i32(&mut f4, 9999);
+    f4.extend_from_slice(&[0x0f, 0x0b]);
+
+    f4.extend_from_slice(&[0x20, 0, 0x41, 7, 0x46, 0x04, 0x40, 0x02, 9]);
+    push_i32(&mut f4, 44);
+    f4.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f4, 32);
+    f4.extend_from_slice(&[0, 0x23, 1]);
+    push_gc(&mut f4, 38);
+    f4.extend_from_slice(&[0x01, 0, 0x6e, 0, 0x1a]);
+    push_i32(&mut f4, 9999);
+    f4.extend_from_slice(&[0x0f, 0x0b, 0x1a]);
+    push_i32(&mut f4, 7000);
+    f4.extend_from_slice(&[0x0f, 0x0b]);
+
+    f4.extend_from_slice(&[
+        0x20, 0, 0x41, 8, 0x46, 0x04, 0x40, 0x02, 9, 0xd0, 0x6e, 0xd0, 1,
+    ]);
+    push_gc(&mut f4, 38);
+    f4.extend_from_slice(&[
+        0x03, 0, 0x6e, 0, 0x1a, 0x41, 0, 0x0f, 0x0b, 0x1a, 0x41, 1, 0x0f, 0x0b,
+    ]);
+    push_i32(&mut f4, -2);
+
+    let mut f5 = Vec::new();
+    push_i32(&mut f5, 11);
+    f5.extend_from_slice(&[0x23, 0]);
+    push_gc(&mut f5, 32);
+    f5.extend_from_slice(&[0, 0x21, 1]);
+    push_i32(&mut f5, 22);
+    f5.extend_from_slice(&[0x42, 0xd8, 0x00, 0x23, 2]);
+    push_gc(&mut f5, 32);
+    f5.extend_from_slice(&[2, 0x21, 2]);
+    f5.extend_from_slice(&[0x20, 0, 0x45, 0x04, 0x40, 0x20, 1]);
+    push_gc(&mut f5, 20);
+    f5.extend_from_slice(&[0x62, 0, 0x20, 2]);
+    push_gc(&mut f5, 20);
+    f5.extend_from_slice(&[0x62, 0, 0x41, 1, 0x74, 0x72, 0x20, 2]);
+    push_gc(&mut f5, 20);
+    f5.extend_from_slice(&[0, 0x41, 2, 0x74, 0x72, 0x20, 2]);
+    push_gc(&mut f5, 20);
+    f5.extend_from_slice(&[0x62, 2, 0x41, 3, 0x74, 0x72, 0x20, 1]);
+    push_gc(&mut f5, 20);
+    f5.extend_from_slice(&[0x62, 2, 0x41, 4, 0x74, 0x72, 0xd0, 0x6e]);
+    push_gc(&mut f5, 21);
+    f5.extend_from_slice(&[0x62, 0, 0x41, 5, 0x74, 0x72, 0xd0, 0x6e]);
+    push_gc(&mut f5, 20);
+    f5.extend_from_slice(&[0x62, 0, 0x41, 6, 0x74, 0x72, 0x0f, 0x0b]);
+    f5.extend_from_slice(&[0x20, 0, 0x41, 1, 0x46, 0x04, 0x40, 0x20, 1]);
+    push_gc(&mut f5, 22);
+    f5.extend_from_slice(&[0x62, 0]);
+    push_gc(&mut f5, 2);
+    f5.extend_from_slice(&[0, 0, 0x0f, 0x0b]);
+    f5.extend_from_slice(&[0x20, 0, 0x41, 2, 0x46, 0x04, 0x40, 0x20, 2]);
+    push_gc(&mut f5, 22);
+    f5.extend_from_slice(&[0x62, 0]);
+    push_gc(&mut f5, 2);
+    f5.extend_from_slice(&[0, 0, 0x0f, 0x0b]);
+    f5.extend_from_slice(&[0x20, 0, 0x41, 3, 0x46, 0x04, 0x40, 0x02, 8, 0x20, 1]);
+    push_gc(&mut f5, 24);
+    f5.extend_from_slice(&[0x01, 0, 0x6e, 0x62, 0, 0x1a]);
+    push_i32(&mut f5, 999);
+    f5.extend_from_slice(&[0x0f, 0x0b]);
+    push_gc(&mut f5, 2);
+    f5.extend_from_slice(&[0, 0]);
+    push_i32(&mut f5, 100);
+    f5.extend_from_slice(&[0x6a, 0x0f, 0x0b]);
+    f5.extend_from_slice(&[0x20, 0, 0x41, 4, 0x46, 0x04, 0x40, 0x02, 8, 0x20, 2]);
+    push_gc(&mut f5, 24);
+    f5.extend_from_slice(&[0x01, 0, 0x6e, 0x62, 0, 0x1a]);
+    push_i32(&mut f5, 200);
+    f5.extend_from_slice(&[0x0f, 0x0b, 0x1a]);
+    push_i32(&mut f5, 999);
+    f5.extend_from_slice(&[0x0f, 0x0b]);
+    push_i32(&mut f5, -3);
+
+    let mut f6 = Vec::new();
+    push_i32(&mut f6, 777);
+    push_gc(&mut f6, 0);
+    f6.extend_from_slice(&[1, 0x21, 1]);
+    push_i32(&mut f6, 888);
+    f6.extend_from_slice(&[0x20, 1]);
+    push_gc(&mut f6, 32);
+    f6.extend_from_slice(&[0, 0x21, 2]);
+    f6.extend_from_slice(&[0x02, 0x40, 0x03, 0x40, 0x20, 3, 0x20, 0, 0x4e, 0x0d, 1]);
+    f6.extend_from_slice(&[0x20, 3, 0x42, 42, 0x20, 3, 0x20, 3]);
+    push_gc(&mut f6, 0);
+    f6.push(3);
+    push_gc(&mut f6, 32);
+    f6.extend_from_slice(&[
+        2, 0x1a, 0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b,
+    ]);
+    f6.extend_from_slice(&[0x20, 2]);
+    push_gc(&mut f6, 34);
+    f6.extend_from_slice(&[0, 0x20, 1, 0xd3]);
+    push_i32(&mut f6, 1_000_000);
+    f6.push(0x6c);
+    f6.extend_from_slice(&[0x20, 2, 0x20, 1]);
+    push_gc(&mut f6, 35);
+    f6.push(0);
+    push_gc(&mut f6, 2);
+    f6.extend_from_slice(&[0, 0]);
+    push_i32(&mut f6, 1000);
+    f6.extend_from_slice(&[0x6c, 0x6a, 0x20, 2]);
+    push_gc(&mut f6, 34);
+    f6.push(0);
+    push_gc(&mut f6, 2);
+    f6.extend_from_slice(&[1, 0, 0x6a]);
+
+    wasm_module(&[
+        section(1, &tsec),
+        func_sec(&[4, 5, 5, 5, 5, 5, 5]),
+        section(6, &gsec),
+        export_sec(&[
+            ("const_desc_check", 0, 0),
+            ("new_and_get", 0, 1),
+            ("default_desc_and_traps", 0, 2),
+            ("cast_desc_eq_matrix", 0, 3),
+            ("br_on_cast_desc_eq_matrix", 0, 4),
+            ("exact_heap_cast_matrix", 0, 5),
+            ("gc_relocate_desc_stress", 0, 6),
+        ]),
+        code_sec(&[
+            enc_gc_body(&[], &f0),
+            enc_gc_body(&[(1, &[0x63, 0x62, 0])], &f1),
+            enc_gc_body(&[(1, &[0x63, 0x62, 0])], &f2),
+            enc_gc_body(&[(1, &[0x6e])], &f3),
+            enc_gc_body(&[], &f4),
+            enc_gc_body(&[(2, &[0x6e])], &f5),
+            enc_gc_body(
+                &[(1, &[0x63, 0x62, 1]), (1, &[0x63, 0x62, 0]), (1, &[0x7f])],
+                &f6,
+            ),
+        ]),
+    ])
+}

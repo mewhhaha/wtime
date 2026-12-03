@@ -1214,6 +1214,9 @@ fn op_may_trap_locally(op: &Op) -> bool {
         | Op::AnyConvertExtern(_)
         | Op::StructNew { .. }
         | Op::StructNewDefault(_)
+        | Op::StructNewDesc { .. }
+        | Op::StructNewDefaultDesc { .. }
+        | Op::RefGetDesc { .. }
         | Op::StructGet { .. }
         | Op::StructSet { .. }
         | Op::ArrayNew { .. }
@@ -1229,6 +1232,8 @@ fn op_may_trap_locally(op: &Op) -> bool {
         | Op::ArrayInitData { .. }
         | Op::ArrayInitElem { .. }
         | Op::RefCast { .. }
+        | Op::RefTestDescEq { .. }
+        | Op::RefCastDescEq { .. }
         | Op::AtomicLoad { .. }
         | Op::AtomicStore { .. }
         | Op::AtomicRmw { .. }

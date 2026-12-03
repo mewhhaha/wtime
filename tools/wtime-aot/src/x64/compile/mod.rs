@@ -37,6 +37,29 @@ impl std::fmt::Display for X64CompileError {
     }
 }
 
+/// Opt-in cross-module pure leaf function body supplied by an embedding host/linker to inline
+/// side-effect-free imported Wasm functions directly into x86-64 callers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrossModuleInline {
+    /// Imported function index in the caller module (`0..caller.imports.len()`).
+    pub import_idx: u32,
+    /// Validated Wasm module binary containing the pure leaf implementation.
+    pub wasm_body_module_bytes: Vec<u8>,
+    /// Function index inside `wasm_body_module_bytes` to inline (must be a defined function).
+    pub export_func_idx: u32,
+}
+
+impl CrossModuleInline {
+    /// Constructs a new cross-module pure leaf inline specification.
+    pub fn new(import_idx: u32, wasm_body_module_bytes: Vec<u8>, export_func_idx: u32) -> Self {
+        Self {
+            import_idx,
+            wasm_body_module_bytes,
+            export_func_idx,
+        }
+    }
+}
+
 /// Compilation options for `compile_wasm_to_x64_so`.
 #[derive(Clone, Debug)]
 pub struct X64CompileOptions {
@@ -62,10 +85,12 @@ pub struct X64CompileOptions {
     pub inc_cache_dir: Option<PathBuf>,
     /// Cryptographic salt (e.g. compiler binary SHA-256) bound into incremental cache keys.
     pub cache_key_salt: Option<[u8; 32]>,
-    /// Optional `--pgo-gen` profile output path (mutually exclusive with `pgo_use`).
+    /// Optional `--pgo-gen` profile output path (mutually exclusive with `pgo_use`/`pgo_profile`).
     pub pgo_gen_path: Option<PathBuf>,
-    /// Optional verified `WTPGO1` profile (`--pgo-use`) driving devirt, inlining, and `.text` layout.
+    /// Optional verified `WTPGO1`/`WTPGO2` profile (`--pgo-use`) driving devirt, inlining, and `.text` layout.
     pub pgo_use: Option<crate::pgo::PgoProfile>,
+    /// Optional shared verified `WTPGO1`/`WTPGO2` profile (mutually exclusive with `pgo_use`/`pgo_gen_path`).
+    pub pgo_profile: Option<Arc<crate::pgo::PgoProfile>>,
     /// Initial GC semi-space heap size in bytes (rounded up to 4 KiB; defaults to 4 MiB).
     pub gc_initial_heap_bytes: u64,
     /// Maximum GC semi-space heap size in bytes before trapping `TRAP_ALLOC_FAILED` (defaults to 256 MiB).
@@ -74,6 +99,8 @@ pub struct X64CompileOptions {
     pub debug_info: bool,
     /// Opt-in native backedge fuel metering on `StoreCdylib` (default `false` — zero overhead when disabled).
     pub consume_fuel: bool,
+    /// Opt-in cross-module pure leaf function bodies for imported functions (default empty).
+    pub cross_module_inlines: Vec<CrossModuleInline>,
     pub hooks: RuntimeTestHooks,
 }
 
@@ -99,12 +126,21 @@ impl Default for X64CompileOptions {
             cache_key_salt: None,
             pgo_gen_path: None,
             pgo_use: None,
+            pgo_profile: None,
             gc_initial_heap_bytes: module::DEFAULT_GC_INIT_HEAP_BYTES,
             gc_max_heap_bytes: module::DEFAULT_GC_MAX_HEAP_BYTES,
             debug_info: false,
             consume_fuel: false,
+            cross_module_inlines: Vec::new(),
             hooks: RuntimeTestHooks::default(),
         }
+    }
+}
+
+impl X64CompileOptions {
+    /// Returns the active PGO profile supplied via `pgo_profile` or `pgo_use`.
+    pub fn effective_pgo_profile(&self) -> Option<&crate::pgo::PgoProfile> {
+        self.pgo_profile.as_deref().or(self.pgo_use.as_ref())
     }
 }
 

@@ -1121,17 +1121,10 @@ fn x64_pgo_spilled_ci_check_target_preserves_mismatch_null_and_oob() {
         module_hash_lo: crate::pgo::module_hash_lo(&wasm),
         func_counts: vec![1, 500, 500, 0, 500],
         ci_sites: vec![
-            crate::pgo::CiSiteProfile {
-                total_hits: 500,
-                top_hits: 500,
-                top_target: 1,
-            },
-            crate::pgo::CiSiteProfile {
-                total_hits: 500,
-                top_hits: 500,
-                top_target: 1,
-            },
+            crate::pgo::CiSiteProfile::monomorphic(500, 500, 1),
+            crate::pgo::CiSiteProfile::monomorphic(500, 500, 1),
         ],
+        edge_counts: std::collections::BTreeMap::new(),
         total_func_calls: 1501,
         hot_threshold: 64,
         digest: [0u8; 32],
@@ -1557,7 +1550,7 @@ fn x64_store_cdylib_wasm_gc_inc_cache_parity_and_key_isolation() {
     for optimize_for_size in [false, true] {
         for restore in [StoreContextRestore::Inline, StoreContextRestore::Shared] {
             let inc_opts = X64CompileOptions {
-                target: X64Target::StoreCdylib,
+                target: crate::x64::module::X64Target::StoreCdylib,
                 store_context_restore: restore,
                 isa,
                 jobs: 2,
@@ -1698,4 +1691,696 @@ fn x64_store_cdylib_wasm_gc_inc_cache_parity_and_key_isolation() {
         "custom section addition must change structural wasm digest"
     );
     assert_eq!(scan_custom.raw_shell_digest, scan1.raw_shell_digest);
+}
+
+#[test]
+fn x64_wtpgo2_polymorphic_2_and_3_target_ic_devirt_inline_cache_and_oracle() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // 4 valid callees + 1 wrong-sig callee + 2 dispatchers (site 0 bimodal, site 1 trimodal):
+    // f0(x)=x*3+1, f1(x)=x*5+2, f2(x)=x*7+3, f3(x)=x*11+4 (cold), f4()=nop (wrong sig)
+    let f0 = vec![0x20, 0, 0x41, 3, 0x6c, 0x41, 1, 0x6a];
+    let f1 = vec![0x20, 0, 0x41, 5, 0x6c, 0x41, 2, 0x6a];
+    let f2 = vec![0x20, 0, 0x41, 7, 0x6c, 0x41, 3, 0x6a];
+    let f3 = vec![0x20, 0, 0x41, 11, 0x6c, 0x41, 4, 0x6a];
+    let f_bad = vec![];
+    // dispatch(slot: i32) -> i32: acc = 1; for i in 0..5 { acc = call_indirect(acc, slot); } return acc
+    let make_dispatch = || {
+        vec![
+            0x41, 1, 0x21, 1, // acc = 1
+            0x41, 0, 0x21, 2, // i = 0
+            0x02, 0x40, 0x03, 0x40, // block, loop
+            0x20, 2, 0x41, 5, 0x4f, 0x0d, 1, // br_if 1 (i >=u 5)
+            0x20, 1, 0x20, 0, 0x11, 0, 0, 0x21, 1, // acc = call_indirect(acc, slot)
+            0x20, 2, 0x41, 1, 0x6a, 0x21, 2, // i += 1
+            0x0c, 0, 0x0b, 0x0b, 0x20, 1,
+        ]
+    };
+    let d2 = make_dispatch();
+    let d3 = make_dispatch();
+    // Table 0 (len 6): [f0, f1, f2, f3, null, f_bad]
+    let tbl = vec![1, 0x70, 0x00, 6];
+    let elem = vec![
+        2, 0x00, 0x41, 0, 0x0b, 4, 0, 1, 2, 3, // slots 0..=3
+        0x00, 0x41, 5, 0x0b, 1, 4, // slot 5 = f_bad (slot 4 null)
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[], &[])]),
+        func_sec(&[0, 0, 0, 0, 1, 0, 0]),
+        section(4, &tbl),
+        export_sec(&[("dispatch2", 0, 5), ("dispatch3", 0, 6)]),
+        section(9, &elem),
+        code_sec(&[
+            enc_body(&[], &f0),
+            enc_body(&[], &f1),
+            enc_body(&[], &f2),
+            enc_body(&[], &f3),
+            enc_body(&[], &f_bad),
+            enc_body(&[(2, 0x7f)], &d2),
+            enc_body(&[(2, 0x7f)], &d3),
+        ]),
+    ]);
+
+    let prof = Arc::new(
+        crate::pgo::PgoProfile::from_v2(
+            crate::pgo::module_hash_lo(&wasm),
+            vec![800, 700, 420, 20, 0, 1000, 1000],
+            vec![
+                // Site 0 (`dispatch2`): 50/50 bimodal -> 2-target IC [0, 1]
+                crate::pgo::CiSiteProfile::polymorphic(1000, &[(0, 500), (1, 500)]),
+                // Site 1 (`dispatch3`): 42/33/20/5 trimodal -> 3-target IC [2, 0, 1]
+                crate::pgo::CiSiteProfile::polymorphic(1000, &[(2, 420), (0, 330), (1, 200)]),
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap(),
+    );
+    // WTPGO2 roundtrip + WTPGO1 backward-compatible parse.
+    let v2_bytes = prof.to_v2_bytes().unwrap();
+    assert_eq!(crate::pgo::PgoProfile::parse(&v2_bytes).unwrap(), *prof);
+    let v1_bytes = prof.to_bytes();
+    let v1_parsed = crate::pgo::PgoProfile::parse(&v1_bytes).unwrap();
+    assert_eq!(v1_parsed.n_defs, 7);
+    assert_eq!(v1_parsed.n_ci_sites, 2);
+
+    // 1. Verify polymorphic 2-arm & 3-arm IR devirtualization + complete inlining of all fast arms!
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let mut irs: Vec<_> = (0..7)
+        .map(|bi| crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, bi).unwrap())
+        .collect();
+    let devirted =
+        crate::x64::opt::devirtualize_hot_indirect_calls(&mut irs, &module, &prof).unwrap();
+    assert_eq!(devirted, 2);
+    let d2_calls: Vec<u32> = irs[5]
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i.op {
+            Op::Call { func, .. } => Some(func),
+            _ => None,
+        })
+        .collect();
+    let d3_calls: Vec<u32> = irs[6]
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i.op {
+            Op::Call { func, .. } => Some(func),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(d2_calls, vec![0, 1], "dispatch2 must emit 2-target IC");
+    assert_eq!(d3_calls, vec![2, 0, 1], "dispatch3 must emit 3-target IC");
+    verify_ir(&irs[5], &module).unwrap();
+    verify_ir(&irs[6], &module).unwrap();
+
+    crate::x64::opt::inline_small_helpers_with_pgo(&mut irs, &module, Some(&prof), None).unwrap();
+    verify_ir(&irs[5], &module).unwrap();
+    verify_ir(&irs[6], &module).unwrap();
+    for (bi, name) in [(5usize, "dispatch2"), (6usize, "dispatch3")] {
+        let rem_direct = irs[bi]
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.op, Op::Call { .. }))
+            .count();
+        let rem_indirect = irs[bi]
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter(|i| matches!(i.op, Op::CallIndirect { .. }))
+            .count();
+        assert_eq!(rem_direct, 0, "{name}: all guarded fast arms must inline");
+        assert_eq!(
+            rem_indirect, 1,
+            "{name}: slow CallIndirect fallback must remain"
+        );
+    }
+
+    // 2. Reject setting both `pgo_use` and `pgo_profile`.
+    assert!(
+        compile_wasm_to_x64_so(
+            &wasm,
+            &X64CompileOptions {
+                pgo_use: Some((*prof).clone()),
+                pgo_profile: Some(Arc::clone(&prof)),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    // 3. Compile via `pgo_profile: Some(Arc<PgoProfile>)` + verify `x64-inc` cache isolation & parity!
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-wtpgo2-poly");
+    let cache_dir = root.0.join("x64-inc");
+    let salt = [0x42u8; 32];
+    let base_so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            verify: true,
+            inc_cache_dir: Some(cache_dir.clone()),
+            cache_key_salt: Some(salt),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pgo_opts = X64CompileOptions {
+        verify: true,
+        inc_cache_dir: Some(cache_dir),
+        cache_key_salt: Some(salt),
+        pgo_profile: Some(Arc::clone(&prof)),
+        ..Default::default()
+    };
+    let cold_so = compile_wasm_to_x64_so(&wasm, &pgo_opts).unwrap();
+    let warm_so = compile_wasm_to_x64_so(&wasm, &pgo_opts).unwrap();
+    assert_ne!(
+        base_so, cold_so,
+        "pgo_profile must produce distinct ELF & isolated cache entry from non-PGO build"
+    );
+    assert_eq!(
+        cold_so, warm_so,
+        "x64-inc cold vs warm build with pgo_profile must be byte-identical"
+    );
+
+    // 4. Native x64 execution across all 3 hot targets, cold 4th target, null/bad-sig/OOB traps!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let expected = |slot: i32| -> u64 {
+            let mut acc = 1i32;
+            for _ in 0..5 {
+                acc = match slot {
+                    0 => acc.wrapping_mul(3).wrapping_add(1),
+                    1 => acc.wrapping_mul(5).wrapping_add(2),
+                    2 => acc.wrapping_mul(7).wrapping_add(3),
+                    3 => acc.wrapping_mul(11).wrapping_add(4),
+                    _ => unreachable!(),
+                };
+            }
+            u64::from(acc as u32)
+        };
+        let so_path = root.0.join("poly.so");
+        std::fs::write(&so_path, &cold_so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                b"call dispatch2 0\ncall dispatch2 1\ncall dispatch2 2\ncall dispatch2 3\n\
+                  call dispatch2 4\ncall dispatch2 5\ncall dispatch2 9\n\
+                  call dispatch3 0\ncall dispatch3 1\ncall dispatch3 2\ncall dispatch3 3\n\
+                  call dispatch3 4\ncall dispatch3 5\ncall dispatch3 9\n",
+            )
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let block = format!(
+            "CALL 0 {:016x} 0 0\nCALL 0 {:016x} 0 0\nCALL 0 {:016x} 0 0\nCALL 0 {:016x} 0 0\n\
+             CALL 1 deadbeefcafebabe 4 0\nCALL 1 deadbeefcafebabe 4 0\nCALL 1 deadbeefcafebabe 3 0\n",
+            expected(0),
+            expected(1),
+            expected(2),
+            expected(3),
+        );
+        assert_eq!(
+            std::str::from_utf8(&out.stdout).unwrap(),
+            format!("NEW_OK\n{block}{block}")
+        );
+    }
+}
+
+#[test]
+fn x64_wtpgo2_edge_profile_inlining_and_block_ordering() {
+    use std::collections::BTreeMap;
+
+    // big_callee: ~38 IR ops (> INLINE_MAX_CALLEE_INSTS=32, <= PGO_HOT_INLINE_CALLEE_INSTS=128)
+    let mut big_callee = vec![0x20, 0];
+    for k in 1..=18u8 {
+        big_callee.extend_from_slice(&[0x41, k, 0x6a, 0x41, 3, 0x6c]);
+    }
+    // med_callee: ~14 IR ops (> PGO_COLD_INLINE_CALLEE_INSTS=8, <= INLINE_MAX_CALLEE_INSTS=32)
+    let mut med_callee = vec![0x20, 0];
+    for k in 1..=6u8 {
+        med_callee.extend_from_slice(&[0x41, k, 0x6a, 0x41, 5, 0x6c]);
+    }
+    // caller(x): if x != 0 { call big_callee(x) } else { call med_callee(x) }
+    let caller = vec![
+        0x20, 0, 0x04, 0x7f, // if (result i32)
+        0x20, 0, 0x10, 0,    // call big_callee
+        0x05, // else
+        0x20, 0, 0x10, 1, // call med_callee
+        0x0b,
+    ];
+    // extra_caller(x): calls both so neither callee qualifies as single-site!
+    let extra_caller = vec![0x20, 0, 0x10, 0, 0x20, 0, 0x10, 1, 0x6a];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0, 0, 0]),
+        export_sec(&[("caller", 0, 2), ("extra", 0, 3)]),
+        code_sec(&[
+            enc_body(&[], &big_callee),
+            enc_body(&[], &med_callee),
+            enc_body(&[], &caller),
+            enc_body(&[], &extra_caller),
+        ]),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let base_irs: Vec<_> = (0..4)
+        .map(|bi| crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, bi).unwrap())
+        .collect();
+
+    // Locate the exact then_bb (calls func 0) and else_bb (calls func 1) in `caller` (bi = 2).
+    let (then_bb, else_bb) = match base_irs[2].blocks[0].term {
+        crate::x64::ir::Term::BranchIf {
+            then_bb, else_bb, ..
+        }
+        | crate::x64::ir::Term::CmpBranch {
+            then_bb, else_bb, ..
+        } => (then_bb.0, else_bb.0),
+        other => panic!("expected conditional branch in caller entry, got {other:?}"),
+    };
+    let (hot_bb, cold_bb) = if base_irs[2].blocks[then_bb as usize]
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, Op::Call { func: 0, .. }))
+    {
+        (then_bb, else_bb)
+    } else {
+        (else_bb, then_bb)
+    };
+
+    // 1. Edge-profile-guided inlining: low func entry count (5 < 64), hot edge on big_callee (5000),
+    //    cold edge on med_callee (1). Must inline big_callee and suppress med_callee!
+    let mut edges = BTreeMap::new();
+    edges.insert((2, 0, hot_bb), 5000);
+    edges.insert((2, 0, cold_bb), 1);
+    let prof_hot_then = crate::pgo::PgoProfile::from_v2(
+        crate::pgo::module_hash_lo(&wasm),
+        vec![5, 5, 5, 0],
+        Vec::new(),
+        edges,
+    )
+    .unwrap();
+
+    let mut irs = base_irs.clone();
+    crate::x64::opt::inline_small_helpers_with_pgo(&mut irs, &module, Some(&prof_hot_then), None)
+        .unwrap();
+    verify_ir(&irs[2], &module).unwrap();
+    let rem_calls: Vec<u32> = irs[2]
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .filter_map(|i| match i.op {
+            Op::Call { func, .. } => Some(func),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rem_calls,
+        vec![1],
+        "WTPGO2 hot edge must inline big_callee (0) while cold edge suppresses med_callee (1)"
+    );
+
+    // 2. Edge-profile-guided block placement: flipping edge weights flips fallthrough successor!
+    let mut edges_rev = BTreeMap::new();
+    edges_rev.insert((2, 0, hot_bb), 1);
+    edges_rev.insert((2, 0, cold_bb), 5000);
+    let prof_hot_else = crate::pgo::PgoProfile::from_v2(
+        crate::pgo::module_hash_lo(&wasm),
+        vec![5, 5, 5, 0],
+        Vec::new(),
+        edges_rev,
+    )
+    .unwrap();
+    let mut ra_sc = crate::x64::regalloc::RegallocScratch::default();
+    let cfg = crate::x64::regalloc::AllocConfig::default();
+    let alloc_a = crate::x64::regalloc::allocate_with_config_pgo_and_scratch(
+        &base_irs[2],
+        cfg,
+        Some(&prof_hot_then),
+        None,
+        &mut ra_sc,
+    )
+    .unwrap();
+    let alloc_b = crate::x64::regalloc::allocate_with_config_pgo_and_scratch(
+        &base_irs[2],
+        cfg,
+        Some(&prof_hot_else),
+        None,
+        &mut ra_sc,
+    )
+    .unwrap();
+    assert_eq!(alloc_a.block_order[0], 0);
+    assert_eq!(
+        alloc_a.block_order[1], hot_bb,
+        "hot_bb must fall through directly after block 0 when edge(0 -> hot_bb) is hot"
+    );
+    assert_eq!(alloc_b.block_order[0], 0);
+    assert_eq!(
+        alloc_b.block_order[1], cold_bb,
+        "cold_bb must fall through directly after block 0 when edge(0 -> cold_bb) is hot"
+    );
+}
+
+#[test]
+fn x64_cross_module_pure_leaf_inlining_validation_ir_cache_and_native_oracle() {
+    use crate::x64::CrossModuleInline;
+
+    // Callee module exporting pure leaf functions:
+    //   func 0: (i32) -> i32       : (x * 7 + 3) ^ 0x1357
+    //   func 1: (i32) -> i32       : (100 /s x) + (100 %s x) [traps TRAP_DIV_ZERO on x == 0!]
+    //   func 2: (i32) -> i32       : (i32::MIN /s x) [traps TRAP_INT_OVERFLOW on x == -1!]
+    //   func 3: (i32, i32) -> i32  : (a /s b) + (a %s b) [for signature mismatch & StoreCdylib test!]
+    let leaf0 = vec![
+        0x20, 0, 0x41, 7, 0x6c, 0x41, 3, 0x6a, 0x41, 0xd7, 0xa6, 0x00, 0x73,
+    ];
+    let leaf1 = vec![
+        0x41, 0xe4, 0x00, 0x20, 0, 0x6d, 0x41, 0xe4, 0x00, 0x20, 0, 0x6f, 0x6a,
+    ];
+    let leaf2 = vec![0x41, 0x80, 0x80, 0x80, 0x80, 0x78, 0x20, 0, 0x6d];
+    let leaf3 = vec![0x20, 0, 0x20, 1, 0x6d, 0x20, 0, 0x20, 1, 0x6f, 0x6a];
+    let pure_callee_wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[0x7f, 0x7f], &[0x7f])]),
+        func_sec(&[0, 0, 0, 1]),
+        export_sec(&[
+            ("mix", 0, 0),
+            ("div100", 0, 1),
+            ("divmin", 0, 2),
+            ("divpair", 0, 3),
+        ]),
+        code_sec(&[
+            enc_body(&[], &leaf0),
+            enc_body(&[], &leaf1),
+            enc_body(&[], &leaf2),
+            enc_body(&[], &leaf3),
+        ]),
+    ]);
+
+    // Caller module importing 3 pure leaves (1-arg Cdylib ABI so native oracle driver runs it!):
+    //   import 0: ("math", "mix")    : (i32) -> i32
+    //   import 1: ("math", "div100") : (i32) -> i32  [NOTE: oracle_host_cb returns TRAP_HOST on idx 1!]
+    //   import 2: ("math", "divmin") : (i32) -> i32
+    //   def 0 (fn 3): run_mix(x)      -> call 0(x) + call 1(x)
+    //   def 1 (fn 4): run_tail(x)     -> return_call 0(x)
+    //   def 2 (fn 5): run_overflow(x) -> call 2(x)
+    let mut imp_sec = vec![3];
+    imp_sec.extend_from_slice(&[4, b'm', b'a', b't', b'h', 3, b'm', b'i', b'x', 0x00, 0]);
+    imp_sec.extend_from_slice(&[
+        4, b'm', b'a', b't', b'h', 6, b'd', b'i', b'v', b'1', b'0', b'0', 0x00, 0,
+    ]);
+    imp_sec.extend_from_slice(&[
+        4, b'm', b'a', b't', b'h', 6, b'd', b'i', b'v', b'm', b'i', b'n', 0x00, 0,
+    ]);
+    let run_mix = vec![0x20, 0, 0x10, 0, 0x20, 0, 0x10, 1, 0x6a];
+    let run_tail = vec![0x20, 0, 0x12, 0];
+    let run_overflow = vec![0x20, 0, 0x10, 2];
+    let caller_wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        section(2, &imp_sec),
+        func_sec(&[0, 0, 0]),
+        export_sec(&[
+            ("run_mix", 0, 3),
+            ("run_tail", 0, 4),
+            ("run_overflow", 0, 5),
+        ]),
+        code_sec(&[
+            enc_body(&[], &run_mix),
+            enc_body(&[], &run_tail),
+            enc_body(&[], &run_overflow),
+        ]),
+    ]);
+
+    let val = wtime_validate::validate(
+        &caller_wasm,
+        &x64_validate_features(),
+        &x64_validate_limits(),
+    )
+    .unwrap();
+    let caller_mod = admit_x64_module(val.decoded()).unwrap();
+
+    // 1. Strict rejection tests: signature mismatch, memory, global, table, call, GC, >48 ops, OOB/dup!
+    // 1a. Signature mismatch ((i32, i32) -> i32 supplied for (i32) -> i32)
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[CrossModuleInline::new(0, pure_callee_wasm.clone(), 3)],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+    // 1b. Out-of-bounds import_idx & duplicate import_idx
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[CrossModuleInline::new(9, pure_callee_wasm.clone(), 0)],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[
+                CrossModuleInline::new(0, pure_callee_wasm.clone(), 0),
+                CrossModuleInline::new(0, pure_callee_wasm.clone(), 0),
+            ],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+    // 1c. Impure: memory load
+    let impure_mem = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        section(5, &[1, 0x00, 1]),
+        code_sec(&[enc_body(&[], &[0x20, 0, 0x28, 0x02, 0x00])]),
+    ]);
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[CrossModuleInline::new(0, impure_mem, 0)],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+    // 1d. Impure: global.get (mutable exported global so it cannot be constant-folded away)
+    let impure_global = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        section(6, &[1, 0x7f, 0x01, 0x41, 1, 0x0b]),
+        export_sec(&[("g", 3, 0)]),
+        code_sec(&[enc_body(&[], &[0x20, 0, 0x23, 0, 0x6a])]),
+    ]);
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[CrossModuleInline::new(0, impure_global, 0)],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+    // 1e. Impure: table.size
+    let impure_table = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        section(4, &[1, 0x70, 0x00, 2]),
+        code_sec(&[enc_body(&[], &[0x20, 0, 0xfc, 16, 0, 0x6a])]),
+    ]);
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[CrossModuleInline::new(0, impure_table, 0)],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+    // 1f. Impure: direct call
+    let impure_call = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0, 0]),
+        code_sec(&[
+            enc_body(&[], &[0x20, 0, 0x10, 1]),
+            enc_body(&[], &[0x20, 0, 0x41, 1, 0x6a]),
+        ]),
+    ]);
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[CrossModuleInline::new(0, impure_call, 0)],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+    // 1g. Impure: Wasm GC struct.new_default
+    let impure_gc = wasm_module(&[
+        section(1, &[2, 0x5f, 1, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]),
+        func_sec(&[1]),
+        code_sec(&[enc_body(&[], &[0xfb, 1, 0, 0xfb, 2, 0, 0, 0x20, 0, 0x6a])]),
+    ]);
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[CrossModuleInline::new(0, impure_gc, 0)],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+    // 1h. Oversized (> 48 IR ops)
+    let mut big_leaf = vec![0x20, 0];
+    for k in 1..=30u8 {
+        big_leaf.extend_from_slice(&[0x20, 0, 0x6c, 0x41, k, 0x6a]);
+    }
+    let impure_big = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        code_sec(&[enc_body(&[], &big_leaf)]),
+    ]);
+    assert!(
+        crate::x64::opt::prepare_cross_module_inlines(
+            &[CrossModuleInline::new(0, impure_big, 0)],
+            &caller_mod,
+            None,
+        )
+        .is_err()
+    );
+
+    // 2. Valid pure leaves prepare & inline cleanly, eliminating ALL `Op::Call` & `Term::ReturnCall`!
+    let specs = vec![
+        CrossModuleInline::new(0, pure_callee_wasm.clone(), 0),
+        CrossModuleInline::new(1, pure_callee_wasm.clone(), 1),
+        CrossModuleInline::new(2, pure_callee_wasm.clone(), 2),
+    ];
+    let prepared =
+        crate::x64::opt::prepare_cross_module_inlines(&specs, &caller_mod, None).unwrap();
+    assert_eq!(prepared.len(), 3);
+    for di in 0..3 {
+        let mut ir = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &caller_mod, 3 + di).unwrap();
+        let n_inlined =
+            crate::x64::opt::inline_cross_module_leaves_in_func(&mut ir, &prepared, None).unwrap();
+        assert!(n_inlined >= 1, "def {di} must inline at least one import");
+        verify_ir(&ir, &caller_mod).unwrap();
+        assert!(
+            !ir.blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| matches!(i.op, Op::Call { .. })),
+            "def {di} must have zero remaining Op::Call after cross-module inlining"
+        );
+        assert!(
+            !ir.blocks
+                .iter()
+                .any(|b| matches!(b.term, crate::x64::ir::Term::ReturnCall { .. })),
+            "def {di} must have zero remaining Term::ReturnCall after cross-module inlining"
+        );
+    }
+
+    // 2b. Multi-arg `(i32, i32) -> i32` cross-module leaf inlining on `StoreCdylib`!
+    let mut store_imp = vec![1];
+    store_imp.extend_from_slice(&[
+        4, b'm', b'a', b't', b'h', 7, b'd', b'i', b'v', b'p', b'a', b'i', b'r', 0x00, 0,
+    ]);
+    let store_caller_wasm = wasm_module(&[
+        type_sec(&[(&[0x7f, 0x7f], &[0x7f])]),
+        section(2, &store_imp),
+        func_sec(&[0]),
+        export_sec(&[("call_pair", 0, 1)]),
+        code_sec(&[enc_body(&[], &[0x20, 0, 0x20, 1, 0x10, 0])]),
+    ]);
+    let _store_so = compile_wasm_to_x64_so(
+        &store_caller_wasm,
+        &X64CompileOptions {
+            target: crate::x64::module::X64Target::StoreCdylib,
+            verify: true,
+            cross_module_inlines: vec![CrossModuleInline::new(0, pure_callee_wasm, 3)],
+            ..Default::default()
+        },
+    )
+    .expect("StoreCdylib multi-arg cross-module pure leaf inline must compile & verify");
+
+    // 3. `x64-inc` cache key isolation + cold-vs-warm byte-identical ELF parity!
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-cross-inline");
+    let cache_dir = root.0.join("x64-inc");
+    let salt = [0x99u8; 32];
+    let base_so = compile_wasm_to_x64_so(
+        &caller_wasm,
+        &X64CompileOptions {
+            verify: true,
+            inc_cache_dir: Some(cache_dir.clone()),
+            cache_key_salt: Some(salt),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cm_opts = X64CompileOptions {
+        verify: true,
+        inc_cache_dir: Some(cache_dir),
+        cache_key_salt: Some(salt),
+        cross_module_inlines: specs,
+        ..Default::default()
+    };
+    let cold_so = compile_wasm_to_x64_so(&caller_wasm, &cm_opts).unwrap();
+    let warm_so = compile_wasm_to_x64_so(&caller_wasm, &cm_opts).unwrap();
+    assert_ne!(
+        base_so, cold_so,
+        "cross_module_inlines must produce a distinct ELF & isolated cache key"
+    );
+    assert_eq!(
+        cold_so, warm_so,
+        "x64-inc cold vs warm build with cross_module_inlines must be byte-identical"
+    );
+
+    // 4. Native x64 execution proving ZERO host import invocations + exact results & exact `i32.div_s` traps!
+    //    Remember `oracle_host_cb` returns TRAP_HOST (19) whenever import 1 is called, and logs every call!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let so_path = root.0.join("cross_inlined.so");
+        std::fs::write(&so_path, &cold_so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"call run_mix 7\ncall run_tail 9\ncall run_mix 0\ncall run_overflow -1\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let exp_mix_7 = (((7i32 * 7 + 3) ^ 0x1357) + (100 / 7 + 100 % 7)) as u32;
+        let exp_tail_9 = ((9i32 * 7 + 3) ^ 0x1357) as u32;
+        assert_eq!(
+            std::str::from_utf8(&out.stdout).unwrap(),
+            format!(
+                "NEW_OK\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 1 deadbeefcafebabe {} 0\n\
+                 CALL 1 deadbeefcafebabe {} 0\n",
+                u64::from(exp_mix_7),
+                u64::from(exp_tail_9),
+                crate::x64::TRAP_DIV_ZERO,
+                crate::x64::TRAP_INT_OVERFLOW,
+            )
+        );
+    }
 }

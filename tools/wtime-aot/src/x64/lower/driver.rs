@@ -1638,6 +1638,8 @@ fn fn_has_clobbering_call_or_helper(ir: &IrFunc) -> bool {
                     | Op::TableInit { .. }
                     | Op::StructNew { .. }
                     | Op::StructNewDefault(_)
+                    | Op::StructNewDesc { .. }
+                    | Op::StructNewDefaultDesc { .. }
                     | Op::ArrayNewFixed { .. }
                     | Op::ArrayNew { .. }
                     | Op::ArrayNewDefault { .. }

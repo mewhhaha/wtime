@@ -76,7 +76,11 @@ pub enum GcHeapTarget {
     NoExtern,
     Exn,
     NoExn,
-    Concrete { canon_id: u32, is_func: bool },
+    Concrete {
+        canon_id: u32,
+        is_func: bool,
+        exact: bool,
+    },
 }
 
 impl GcHeapTarget {
@@ -94,10 +98,23 @@ impl GcHeapTarget {
             HeapType::NoExtern => GcHeapTarget::NoExtern,
             HeapType::Exn => GcHeapTarget::Exn,
             HeapType::NoExn => GcHeapTarget::NoExn,
-            HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
+            HeapType::Defined(ti) => {
                 let canon_id = module.type_canon[ti.0 as usize];
                 let is_func = module.type_kinds[ti.0 as usize] == 0;
-                GcHeapTarget::Concrete { canon_id, is_func }
+                GcHeapTarget::Concrete {
+                    canon_id,
+                    is_func,
+                    exact: false,
+                }
+            }
+            HeapType::ExactDefined(ti) => {
+                let canon_id = module.type_canon[ti.0 as usize];
+                let is_func = module.type_kinds[ti.0 as usize] == 0;
+                GcHeapTarget::Concrete {
+                    canon_id,
+                    is_func,
+                    exact: true,
+                }
             }
             HeapType::Cont | HeapType::NoCont => {
                 unreachable!("cont heap types rejected at admission")

@@ -307,6 +307,60 @@ pub(super) fn lower(
             let r = b.emit(Ty::I32, Op::I31GetU(val));
             stack.push(r);
         }
+        0xfb20 => {
+            // struct.new_desc ty: stack [field_0, ..., field_{n-1}, desc] -> [ref (exact ty)]
+            let ty = imm_idx()?;
+            let n_fields = match &module.gc_type(ty).composite {
+                GcCompositeInfo::Struct {
+                    fields,
+                    has_descriptor: true,
+                    ..
+                } => fields.len(),
+                _ => return Err("struct.new_desc on non-described struct type".into()),
+            };
+            let desc = stack.pop().ok_or("struct.new_desc desc")?;
+            let base = stack
+                .len()
+                .checked_sub(n_fields)
+                .ok_or("struct.new_desc underflow")?;
+            let fields = b.ir.push_pool(&stack[base..])?;
+            stack.truncate(base);
+            let r = b.emit(Ty::I64, Op::StructNewDesc { ty, desc, fields });
+            stack.push(r);
+        }
+        0xfb21 => {
+            // struct.new_default_desc ty: stack [desc] -> [ref (exact ty)]
+            let ty = imm_idx()?;
+            let desc = stack.pop().ok_or("struct.new_default_desc desc")?;
+            let r = b.emit(Ty::I64, Op::StructNewDefaultDesc { ty, desc });
+            stack.push(r);
+        }
+        0xfb22 => {
+            // ref.get_desc ty: stack [obj] -> [desc]
+            let ty = imm_idx()?;
+            let obj = stack.pop().ok_or("ref.get_desc obj")?;
+            let r = b.emit(Ty::I64, Op::RefGetDesc { ty, obj });
+            stack.push(r);
+        }
+        0xfb23 | 0xfb24 => {
+            // ref.cast_desc_eq / ref.cast_desc_eq null: stack [val, desc] -> [val]
+            let Immediate::Heap(ht) = insn.immediate else {
+                return Err("ref.cast_desc_eq immediate".into());
+            };
+            let desc = stack.pop().ok_or("ref.cast_desc_eq desc")?;
+            let val = stack.pop().ok_or("ref.cast_desc_eq val")?;
+            let heap = GcHeapTarget::from_heap(module, ht);
+            let r = b.emit(
+                Ty::I64,
+                Op::RefCastDescEq {
+                    val,
+                    desc,
+                    nullable: op == 0xfb24,
+                    heap,
+                },
+            );
+            stack.push(r);
+        }
         _ => unreachable!(),
     }
     Ok(())

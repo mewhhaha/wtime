@@ -2250,6 +2250,90 @@ fn verify_inst_types(
                 ));
             }
         }
+        Op::StructNewDesc { ty, desc, fields } => {
+            expect_res(ir, bi, res, Ty::I64, "StructNewDesc")?;
+            expect_ty(ir, bi, desc, Ty::I64, "StructNewDesc.desc")?;
+            check_val_range(ir, fields, "StructNewDesc.fields")?;
+            let cid = *module.type_canon.get(ty as usize).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: StructNewDesc type {ty} out of range",
+                    ir.func_index
+                )
+            })? as usize;
+            let GcCompositeInfo::Struct {
+                fields: ref fdefs,
+                has_descriptor: true,
+                ..
+            } = module.gc_canon_types[cid].composite
+            else {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: StructNewDesc type {ty} is not a described struct",
+                    ir.func_index
+                ));
+            };
+            let vals = ir.pool_slice(fields);
+            if vals.len() != fdefs.len() {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: StructNewDesc field count {} != {}",
+                    ir.func_index,
+                    vals.len(),
+                    fdefs.len()
+                ));
+            }
+            for (&v, fd) in vals.iter().zip(fdefs) {
+                expect_ty(
+                    ir,
+                    bi,
+                    v,
+                    X64Module::storage_to_ty(fd.storage),
+                    "StructNewDesc.field",
+                )?;
+            }
+        }
+        Op::StructNewDefaultDesc { ty, desc } => {
+            expect_res(ir, bi, res, Ty::I64, "StructNewDefaultDesc")?;
+            expect_ty(ir, bi, desc, Ty::I64, "StructNewDefaultDesc.desc")?;
+            let cid = *module.type_canon.get(ty as usize).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: StructNewDefaultDesc type {ty} out of range",
+                    ir.func_index
+                )
+            })? as usize;
+            if !matches!(
+                module.gc_canon_types[cid].composite,
+                GcCompositeInfo::Struct {
+                    has_descriptor: true,
+                    ..
+                }
+            ) {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: StructNewDefaultDesc type {ty} is not a described struct",
+                    ir.func_index
+                ));
+            }
+        }
+        Op::RefGetDesc { ty, obj } => {
+            expect_res(ir, bi, res, Ty::I64, "RefGetDesc")?;
+            expect_ty(ir, bi, obj, Ty::I64, "RefGetDesc.obj")?;
+            let cid = *module.type_canon.get(ty as usize).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: RefGetDesc type {ty} out of range",
+                    ir.func_index
+                )
+            })? as usize;
+            if !matches!(
+                module.gc_canon_types[cid].composite,
+                GcCompositeInfo::Struct {
+                    has_descriptor: true,
+                    ..
+                }
+            ) {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: RefGetDesc type {ty} is not a described struct",
+                    ir.func_index
+                ));
+            }
+        }
         Op::StructGet {
             ty,
             field,
@@ -2572,6 +2656,36 @@ fn verify_inst_types(
             {
                 return Err(format!(
                     "verify_ir fn {} bb{bi}: RefCast canon_id {canon_id} out of range",
+                    ir.func_index
+                ));
+            }
+        }
+        Op::RefTestDescEq {
+            val, desc, heap, ..
+        } => {
+            expect_res(ir, bi, res, Ty::I32, "RefTestDescEq")?;
+            expect_ty(ir, bi, val, Ty::I64, "RefTestDescEq.val")?;
+            expect_ty(ir, bi, desc, Ty::I64, "RefTestDescEq.desc")?;
+            if let GcHeapTarget::Concrete { canon_id, .. } = heap
+                && (canon_id as usize) >= module.gc_canon_types.len()
+            {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: RefTestDescEq canon_id {canon_id} out of range",
+                    ir.func_index
+                ));
+            }
+        }
+        Op::RefCastDescEq {
+            val, desc, heap, ..
+        } => {
+            expect_res(ir, bi, res, Ty::I64, "RefCastDescEq")?;
+            expect_ty(ir, bi, val, Ty::I64, "RefCastDescEq.val")?;
+            expect_ty(ir, bi, desc, Ty::I64, "RefCastDescEq.desc")?;
+            if let GcHeapTarget::Concrete { canon_id, .. } = heap
+                && (canon_id as usize) >= module.gc_canon_types.len()
+            {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: RefCastDescEq canon_id {canon_id} out of range",
                     ir.func_index
                 ));
             }
@@ -2972,6 +3086,8 @@ pub fn verify_alloc_with_config(
                 | Op::Trunc(_, _)
                 | Op::StructNew { .. }
                 | Op::StructNewDefault { .. }
+                | Op::StructNewDesc { .. }
+                | Op::StructNewDefaultDesc { .. }
                 | Op::ArrayNew { .. }
                 | Op::ArrayNewDefault { .. }
                 | Op::ArrayNewFixed { .. }

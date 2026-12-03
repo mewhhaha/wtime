@@ -601,7 +601,13 @@ pub(super) fn prepare_module(
     budget: &CompileBudget,
     optimize_for_size: bool,
 ) -> Result<PreparedModule, X64CompileError> {
-    if opts.pgo_gen_path.is_some() && opts.pgo_use.is_some() {
+    if opts.pgo_use.is_some() && opts.pgo_profile.is_some() {
+        return Err(X64CompileError::Failed(
+            "x64: pgo_use and pgo_profile cannot both be set".into(),
+        ));
+    }
+    let active_pgo = opts.effective_pgo_profile();
+    if opts.pgo_gen_path.is_some() && active_pgo.is_some() {
         return Err(X64CompileError::Failed(
             "x64: --pgo-gen and --pgo-use cannot be used together".into(),
         ));
@@ -610,17 +616,17 @@ pub(super) fn prepare_module(
         Some(p) => Some(crate::pgo::validate_pgo_gen_path(p).map_err(X64CompileError::Failed)?),
         None => None,
     };
-    let pgo_n_ci_sites = if pgo_gen_path_nul.is_some() || opts.pgo_use.is_some() {
+    let pgo_n_ci_sites = if pgo_gen_path_nul.is_some() || active_pgo.is_some() {
         crate::pgo::count_wasm_ci_sites(decoded).map_err(X64CompileError::Failed)?
     } else {
         0
     };
-    let pgo_mod_hash_lo = if pgo_gen_path_nul.is_some() || opts.pgo_use.is_some() {
+    let pgo_mod_hash_lo = if pgo_gen_path_nul.is_some() || active_pgo.is_some() {
         crate::pgo::module_hash_lo(wasm)
     } else {
         0
     };
-    if let Some(ref prof) = opts.pgo_use {
+    if let Some(prof) = active_pgo {
         let n_defs_u32 = u32::try_from(decoded.code.len()).map_err(|_| {
             X64CompileError::Failed("x64: defined function count exceeds u32".into())
         })?;

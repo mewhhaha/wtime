@@ -1072,6 +1072,9 @@ impl<'a> LowerA64<'a> {
             | Op::AnyConvertExtern(..)
             | Op::StructNew { .. }
             | Op::StructNewDefault(..)
+            | Op::StructNewDesc { .. }
+            | Op::StructNewDefaultDesc { .. }
+            | Op::RefGetDesc { .. }
             | Op::StructGet { .. }
             | Op::StructSet { .. }
             | Op::ArrayNew { .. }
@@ -1087,7 +1090,9 @@ impl<'a> LowerA64<'a> {
             | Op::ArrayInitData { .. }
             | Op::ArrayInitElem { .. }
             | Op::RefTest { .. }
-            | Op::RefCast { .. } => self.emit_gc_inst(res, op)?,
+            | Op::RefCast { .. }
+            | Op::RefTestDescEq { .. }
+            | Op::RefCastDescEq { .. } => self.emit_gc_inst(res, op)?,
             Op::AtomicFence
             | Op::AtomicLoad { .. }
             | Op::AtomicStore { .. }

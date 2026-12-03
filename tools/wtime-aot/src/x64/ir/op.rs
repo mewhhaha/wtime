@@ -509,6 +509,22 @@ pub enum Op {
     },
     /// `struct.new_default` (`0xfb01`, GC safepoint).
     StructNewDefault(u32),
+    /// `struct.new_desc` (`0xfb20`, GC safepoint; traps `TRAP_INDIRECT_CALL` if `desc == 0`).
+    StructNewDesc {
+        ty: u32,
+        desc: Val,
+        fields: ValRange,
+    },
+    /// `struct.new_default_desc` (`0xfb21`, GC safepoint; traps `TRAP_INDIRECT_CALL` if `desc == 0`).
+    StructNewDefaultDesc {
+        ty: u32,
+        desc: Val,
+    },
+    /// `ref.get_desc` (`0xfb22`): traps on null `obj`, loads non-null descriptor ref at `[obj + 8]`.
+    RefGetDesc {
+        ty: u32,
+        obj: Val,
+    },
     /// `struct.get` / `struct.get_s` / `struct.get_u` (`0xfb02..=0xfb04`).
     StructGet {
         ty: u32,
@@ -619,6 +635,22 @@ pub enum Op {
         nullable: bool,
         heap: GcHeapTarget,
     },
+    /// Descriptor-equality test for `br_on_cast_desc_eq` / `br_on_cast_desc_eq_fail` (`0xfb25` / `0xfb26`) -> `I32`.
+    /// Traps `TRAP_INDIRECT_CALL` unconditionally if `desc == 0` (even when `val == 0`).
+    RefTestDescEq {
+        val: Val,
+        desc: Val,
+        nullable: bool,
+        heap: GcHeapTarget,
+    },
+    /// `ref.cast_desc_eq` / `ref.cast_desc_eq null` (`0xfb23` / `0xfb24`) -> `I64`.
+    /// Traps `TRAP_INDIRECT_CALL` if `desc == 0` or if `val` does not match `(nullable, heap, desc)`.
+    RefCastDescEq {
+        val: Val,
+        desc: Val,
+        nullable: bool,
+        heap: GcHeapTarget,
+    },
 
     // ---- Wasm Threads / Atomics (`0xfe00..=0xfe4e`) ----
     /// `atomic.fence` (`0xfe03`).
@@ -720,6 +752,8 @@ impl Op {
             Op::AnyConvertExtern(_)
                 | Op::StructNew { .. }
                 | Op::StructNewDefault(_)
+                | Op::StructNewDesc { .. }
+                | Op::StructNewDefaultDesc { .. }
                 | Op::ArrayNew { .. }
                 | Op::ArrayNewDefault { .. }
                 | Op::ArrayNewFixed { .. }
@@ -751,6 +785,9 @@ impl Op {
                 | Op::ExternConvertAny(_)
                 | Op::StructNew { .. }
                 | Op::StructNewDefault(_)
+                | Op::StructNewDesc { .. }
+                | Op::StructNewDefaultDesc { .. }
+                | Op::RefGetDesc { .. }
                 | Op::StructGet { .. }
                 | Op::StructSet { .. }
                 | Op::ArrayNew { .. }
@@ -767,6 +804,8 @@ impl Op {
                 | Op::ArrayInitElem { .. }
                 | Op::RefTest { .. }
                 | Op::RefCast { .. }
+                | Op::RefTestDescEq { .. }
+                | Op::RefCastDescEq { .. }
         )
     }
 
@@ -836,6 +875,9 @@ impl Op {
             | Op::AnyConvertExtern(_)
             | Op::StructNew { .. }
             | Op::StructNewDefault(_)
+            | Op::StructNewDesc { .. }
+            | Op::StructNewDefaultDesc { .. }
+            | Op::RefGetDesc { .. }
             | Op::StructGet { .. }
             | Op::StructSet { .. }
             | Op::ArrayNew { .. }
@@ -851,6 +893,8 @@ impl Op {
             | Op::ArrayInitData { .. }
             | Op::ArrayInitElem { .. }
             | Op::RefCast { .. }
+            | Op::RefTestDescEq { .. }
+            | Op::RefCastDescEq { .. }
             | Op::AtomicFence
             | Op::AtomicLoad { .. }
             | Op::AtomicStore { .. }
@@ -947,6 +991,8 @@ impl Op {
             | Op::I31GetU(a)
             | Op::AnyConvertExtern(a)
             | Op::ExternConvertAny(a)
+            | Op::StructNewDefaultDesc { desc: a, .. }
+            | Op::RefGetDesc { obj: a, .. }
             | Op::StructGet { obj: a, .. }
             | Op::ArrayNewDefault { len: a, .. }
             | Op::ArrayLen(a)
@@ -993,6 +1039,12 @@ impl Op {
             | Op::V128Bin { a, b, .. }
             | Op::V128Shift { v: a, shift: b, .. }
             | Op::RefEq(a, b)
+            | Op::RefTestDescEq {
+                val: a, desc: b, ..
+            }
+            | Op::RefCastDescEq {
+                val: a, desc: b, ..
+            }
             | Op::StructSet { obj: a, val: b, .. }
             | Op::ArrayNew {
                 init: a, len: b, ..
@@ -1040,6 +1092,14 @@ impl Op {
                 f(src);
                 f(src_off);
                 f(len);
+            }
+            Op::StructNewDesc {
+                desc, fields: args, ..
+            } => {
+                for &v in &pool[args.start as usize..args.start as usize + args.len as usize] {
+                    f(v);
+                }
+                f(desc);
             }
             Op::StructNew { fields: args, .. } | Op::ArrayNewFixed { elems: args, .. } => {
                 for &v in &pool[args.start as usize..args.start as usize + args.len as usize] {

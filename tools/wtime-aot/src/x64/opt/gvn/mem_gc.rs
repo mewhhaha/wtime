@@ -747,6 +747,62 @@ pub(super) fn process_mem_gc_inst(
             out_insts.push(inst);
             return None;
         }
+        Op::StructNewDesc { ty, desc, .. } | Op::StructNewDefaultDesc { ty, desc } => {
+            let desc_v = *desc;
+            st.mark_non_zero(desc_v);
+            st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+            if let Some(res) = inst.res {
+                st.gc_exact_types[res.0 as usize] =
+                    Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
+                st.mark_non_zero(res);
+                st.def_op[res.0 as usize] = Some(inst.op);
+            }
+            out_insts.push(inst);
+            return None;
+        }
+        Op::RefGetDesc { obj, .. } => {
+            st.mark_non_zero(*obj);
+            if let Some(res) = inst.res {
+                st.mark_non_zero(res);
+                st.def_op[res.0 as usize] = Some(inst.op);
+            }
+            out_insts.push(inst);
+            return None;
+        }
+        Op::RefTestDescEq { desc, .. } => {
+            st.mark_non_zero(*desc);
+            if let Some(res) = inst.res {
+                st.def_op[res.0 as usize] = Some(inst.op);
+            }
+            out_insts.push(inst);
+            return None;
+        }
+        Op::RefCastDescEq {
+            val,
+            desc,
+            nullable,
+            heap,
+        } => {
+            let val_v = *val;
+            let desc_v = *desc;
+            let null_b = *nullable;
+            let heap_t = *heap;
+            st.mark_non_zero(desc_v);
+            if let Some(res) = inst.res {
+                st.push_gc_type_fact(val_v, null_b, heap_t, true);
+                st.push_gc_type_fact(res, null_b, heap_t, true);
+                if !null_b {
+                    st.mark_non_zero(val_v);
+                    st.mark_non_zero(res);
+                }
+                if let Some(ex) = st.gc_exact_types[val_v.0 as usize] {
+                    st.gc_exact_types[res.0 as usize] = Some(ex);
+                }
+                st.def_op[res.0 as usize] = Some(inst.op);
+            }
+            out_insts.push(inst);
+            return None;
+        }
         Op::ArrayNew { ty, .. }
         | Op::ArrayNewDefault { ty, .. }
         | Op::ArrayNewFixed { ty, .. }

@@ -358,11 +358,8 @@ fn aarch64_pgo_gen_and_use_speculative_devirt_parity() {
         n_ci_sites: 1,
         module_hash_lo: crate::pgo::module_hash_lo(&wasm),
         func_counts: vec![0, 500, 5],
-        ci_sites: vec![crate::pgo::CiSiteProfile {
-            total_hits: 500,
-            top_hits: 500,
-            top_target: 1,
-        }],
+        ci_sites: vec![crate::pgo::CiSiteProfile::monomorphic(500, 500, 1)],
+        edge_counts: std::collections::BTreeMap::new(),
         total_func_calls: 0,
         hot_threshold: 0,
         digest: [0; 32],
@@ -380,6 +377,93 @@ fn aarch64_pgo_gen_and_use_speculative_devirt_parity() {
     verify_disasm_aarch64("aarch64_pgo_use", &use_img.elf);
     let calls = [1, 0, 2, 7].map(|s| ("run", Value::I32(s)));
     assert_aarch64_image_matches_oracle("aarch64 pgo_use", &wasm, &calls, 0, &use_img);
+}
+
+#[test]
+fn aarch64_wtpgo2_pgo_profile_polymorphic_ic_and_inc_cache_parity() {
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, section, type_sec, wasm_module,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let f0 = vec![0x20, 0, 0x41, 3, 0x6c, 0x41, 1, 0x6a];
+    let f1 = vec![0x20, 0, 0x41, 5, 0x6c, 0x41, 2, 0x6a];
+    let f2 = vec![0x20, 0, 0x41, 7, 0x6c, 0x41, 3, 0x6a];
+    let f3 = vec![0x20, 0, 0x41, 11, 0x6c, 0x41, 4, 0x6a];
+    let f_bad = vec![];
+    let dispatch = vec![
+        0x41, 1, 0x21, 1, // acc = 1
+        0x41, 0, 0x21, 2, // i = 0
+        0x02, 0x40, 0x03, 0x40, // block, loop
+        0x20, 2, 0x41, 5, 0x4f, 0x0d, 1, // br_if 1 (i >=u 5)
+        0x20, 1, 0x20, 0, 0x11, 0, 0, 0x21, 1, // acc = call_indirect(acc, slot)
+        0x20, 2, 0x41, 1, 0x6a, 0x21, 2, // i += 1
+        0x0c, 0, 0x0b, 0x0b, 0x20, 1,
+    ];
+    let tbl = vec![1, 0x70, 0x00, 6];
+    let elem = vec![
+        2, 0x00, 0x41, 0, 0x0b, 4, 0, 1, 2, 3, 0x00, 0x41, 5, 0x0b, 1, 4,
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[], &[])]),
+        func_sec(&[0, 0, 0, 0, 1, 0]),
+        section(4, &tbl),
+        export_sec(&[("dispatch", 0, 5)]),
+        section(9, &elem),
+        code_sec(&[
+            enc_body(&[], &f0),
+            enc_body(&[], &f1),
+            enc_body(&[], &f2),
+            enc_body(&[], &f3),
+            enc_body(&[], &f_bad),
+            enc_body(&[(2, 0x7f)], &dispatch),
+        ]),
+    ]);
+
+    let prof = Arc::new(
+        crate::pgo::PgoProfile::from_v2(
+            crate::pgo::module_hash_lo(&wasm),
+            vec![400, 350, 200, 10, 0, 1000],
+            vec![crate::pgo::CiSiteProfile::polymorphic(
+                1000,
+                &[(2, 420), (0, 330), (1, 200)],
+            )],
+            BTreeMap::new(),
+        )
+        .unwrap(),
+    );
+
+    let root = crate::build::create_fresh_test_root("wtime-aot-a64-wtpgo2-poly");
+    let cache_dir = root.0.join("a64-inc");
+    let base_img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            inc_cache_dir: Some(cache_dir.clone()),
+            gen_fingerprint: [0x71u8; 32],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pgo_opts = A64CompileOptions {
+        inc_cache_dir: Some(cache_dir),
+        gen_fingerprint: [0x71u8; 32],
+        pgo_profile: Some(Arc::clone(&prof)),
+        ..Default::default()
+    };
+    let cold_img = compile_wasm_to_aarch64_for_test(&wasm, &pgo_opts).unwrap();
+    let warm_img = compile_wasm_to_aarch64_for_test(&wasm, &pgo_opts).unwrap();
+    assert_ne!(
+        base_img.elf, cold_img.elf,
+        "AArch64 pgo_profile must produce distinct ELF & isolated a64-inc cache entry"
+    );
+    assert_eq!(
+        cold_img.elf, warm_img.elf,
+        "a64-inc cold vs warm build with pgo_profile must be byte-identical"
+    );
+    verify_disasm_aarch64("aarch64_wtpgo2_poly", &cold_img.elf);
+    let calls = [0, 1, 2, 3, 4, 5, 9].map(|s| ("dispatch", Value::I32(s)));
+    assert_aarch64_image_matches_oracle("aarch64 wtpgo2 poly", &wasm, &calls, 0, &cold_img);
 }
 
 #[test]

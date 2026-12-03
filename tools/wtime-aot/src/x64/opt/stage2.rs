@@ -121,10 +121,52 @@ pub fn optimize_func_stage2_with_fuel(
     budget: Option<&CompileBudget>,
     scratch: &mut Stage2Scratch,
 ) -> Res<()> {
+    optimize_func_stage2_with_pgo(
+        ir,
+        module,
+        effects,
+        spectre_mitigations,
+        optimize_for_size,
+        consume_fuel,
+        None,
+        0,
+        budget,
+        scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_func_stage2_with_pgo(
+    ir: &mut IrFunc,
+    module: &X64Module,
+    effects: &ModuleEffects,
+    spectre_mitigations: bool,
+    optimize_for_size: bool,
+    consume_fuel: bool,
+    pgo: Option<&crate::pgo::PgoProfile>,
+    func_bi: u32,
+    budget: Option<&CompileBudget>,
+    scratch: &mut Stage2Scratch,
+) -> Res<()> {
     let allow_bce = !spectre_mitigations;
-    // WTPGO1 records function entries and indirect targets but no loop trip profile.
-    // Keep scalar cleanup active and avoid duplicating unprofiled loop bodies.
-    let expand_loops = !optimize_for_size;
+    // When a WTPGO2 edge profile is present for `func_bi` and every loop header in `ir` is
+    // profiled as cold (<2% of hottest edge / 0 hits), suppress speculative loop expansion.
+    let all_loops_cold_by_edges = pgo.is_some_and(|p| {
+        if !p.has_func_edges(func_bi) {
+            return false;
+        }
+        let mut saw_loop = false;
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            if bb.is_loop_header {
+                saw_loop = true;
+                if !p.is_cold_edge_site(func_bi, bi as u32) {
+                    return false;
+                }
+            }
+        }
+        saw_loop
+    });
+    let expand_loops = !optimize_for_size && !all_loops_cold_by_edges;
     // When native fuel metering is enabled, preserve IR loop headers instead of collapsing loops
     // into opaque native loop super-ops so every backedge charges fuel deterministically.
     let allow_loop_superops = expand_loops && allow_bce && !consume_fuel;

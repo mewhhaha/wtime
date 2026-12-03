@@ -11,7 +11,7 @@ use crate::x64::ir::{IrFunc, OptIrScratch, lower_wasm_to_ir_with_budget_and_scra
 use crate::x64::lower::lower_ir_to_x64_with_outline;
 use crate::x64::module::{CompileBudget, x64_validate_features, x64_validate_limits};
 use crate::x64::regalloc::{
-    AllocConfig, AllocResult, RegallocScratch, allocate_with_config_and_scratch,
+    AllocConfig, AllocResult, RegallocScratch, allocate_with_config_pgo_and_scratch,
 };
 use crate::x64::{
     NativeOutlinePlan, inc_cache, module, opt, runtime, verify_alloc_with_config, verify_ir,
@@ -57,8 +57,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         || session.is_some())
         && opts.opt
         && default_hooks
-        && opts.pgo_gen_path.is_none()
-        && opts.pgo_use.is_none();
+        && opts.pgo_gen_path.is_none();
 
     // 1. Validate Wasm under Stage 1's strict feature profile and resource limits.
     //    Unlock up to 16 parallel decode/validate workers for large modules (>= 256 KiB).
@@ -83,7 +82,10 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     let mut pre_raw_state: Option<([u8; 32], PreRawWait)> = None;
     let mut pre_admit_skip: Vec<bool> = Vec::new();
 
-    if inc_enabled && let Some(salt) = cache_key_salt {
+    if inc_enabled
+        && opts.effective_pgo_profile().is_none()
+        && let Some(salt) = cache_key_salt
+    {
         if let Some(pre) = precomputed.take() {
             let sh = inc_cache::finalize_shell_hash(
                 &pre.raw_shell_digest,
@@ -609,6 +611,13 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     };
     check_dl()?;
 
+    let cross_inlines = if !opts.cross_module_inlines.is_empty() {
+        opt::prepare_cross_module_inlines(&opts.cross_module_inlines, &module, Some(&budget))
+            .map_err(X64CompileError::Failed)?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
     let mut used_incremental = false;
     if let Some((abi_hash, Some(ref body_hashes), ref mut prev_opt)) = inc_ctx
         && let Some(prev_cache) = prev_opt.take()
@@ -629,6 +638,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                 &layout,
                 &ro,
                 opts,
+                &cross_inlines,
                 alloc_cfg,
                 n_workers,
                 abi_hash,
@@ -757,9 +767,16 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             &mut cfg_sc,
                             &mut prune_sc,
                         )?;
-                        if layout.pgo_gen.is_none() && opts.pgo_use.is_none() {
+                        if layout.pgo_gen.is_none() && opts.effective_pgo_profile().is_none() {
                             let _ = opt::devirtualize_static_single_target_indirect_calls_in_func(
                                 &mut ir, &module,
+                            )?;
+                        }
+                        if layout.pgo_gen.is_none() && !cross_inlines.is_empty() {
+                            let _ = opt::inline_cross_module_leaves_in_func(
+                                &mut ir,
+                                &cross_inlines,
+                                Some(&budget),
                             )?;
                         }
                     }
@@ -841,13 +858,38 @@ pub(super) fn compile_wasm_to_x64_so_inner(
         if layout.pgo_gen.is_some() {
             opt::instrument_pgo(&mut irs, pgo_n_ci_sites).map_err(X64CompileError::Failed)?;
             pre_summary_complete = false;
-        } else if let Some(ref prof) = opts.pgo_use
+        } else if let Some(prof) = opts.effective_pgo_profile()
             && opts.opt
         {
             let devirted = opt::devirtualize_hot_indirect_calls(&mut irs, &module, prof)
                 .map_err(X64CompileError::Failed)?;
             if devirted > 0 {
-                pre_summary_complete = false;
+                if !cross_inlines.is_empty() {
+                    for ir in &mut irs {
+                        let _ = opt::inline_cross_module_leaves_in_func(
+                            ir,
+                            &cross_inlines,
+                            Some(&budget),
+                        )
+                        .map_err(X64CompileError::Failed)?;
+                    }
+                }
+                if inc_ctx.is_some() && pre_summary_complete {
+                    for (bi, ir) in irs.iter().enumerate() {
+                        if let Some((ic, inl, cs)) =
+                            opt::try_collect_pre_inline_summary(ir, n_imports, n_defs)
+                        {
+                            pre_inst_counts[bi] = ic;
+                            pre_was_inlinable[bi] = inl;
+                            pre_inline_callees[bi] = cs;
+                        } else {
+                            pre_summary_complete = false;
+                            break;
+                        }
+                    }
+                } else {
+                    pre_summary_complete = false;
+                }
             }
         }
 
@@ -944,7 +986,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             Some(&pre_inline_callees),
                             Some(&pre_inst_counts),
                             Some(&pre_was_inlinable),
-                            None,
+                            opts.effective_pgo_profile(),
                             optimize_for_size,
                             Some(&budget),
                         )
@@ -998,7 +1040,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                                 .map_err(map_worker_err)?;
                             d_inline_effects = ti.elapsed();
                             Ok(Some(eff))
-                        } else if pre_summary_complete && opts.pgo_use.is_none() {
+                        } else if pre_summary_complete && opts.effective_pgo_profile().is_none() {
                             let mut counts = vec![0u32; n_defs];
                             for cs in &pre_inline_callees {
                                 for &(c, cnt) in cs {
@@ -1061,7 +1103,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             opt::inline_small_helpers_with_policy(
                                 &mut irs,
                                 &module,
-                                opts.pgo_use.as_ref(),
+                                opts.effective_pgo_profile(),
                                 optimize_for_size,
                                 Some(&budget),
                             )
@@ -1178,13 +1220,15 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                         (|| {
                             if let Some(ref eff) = effects {
                                 let ts = Instant::now();
-                                opt::optimize_func_stage2_with_fuel(
+                                opt::optimize_func_stage2_with_pgo(
                                     &mut ir,
                                     &module,
                                     eff,
                                     opts.spectre_mitigations,
                                     optimize_for_size,
                                     layout.consume_fuel,
+                                    opts.effective_pgo_profile(),
+                                    bi as u32,
                                     Some(&budget),
                                     &mut scratch,
                                 )?;
@@ -1198,9 +1242,10 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             }
                             let tr = Instant::now();
                             let alloc_cfg = alloc_cfg.for_function(&ir);
-                            let alloc = allocate_with_config_and_scratch(
+                            let alloc = allocate_with_config_pgo_and_scratch(
                                 &ir,
                                 alloc_cfg,
+                                opts.effective_pgo_profile(),
                                 Some(&budget),
                                 &mut ra_scratch,
                             )?;

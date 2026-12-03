@@ -1086,12 +1086,16 @@ impl<'a> LowerA64<'a> {
                 self.asm.cmp_imm(false, SGP1, GC_HDR_KIND_ARRAY as u16);
                 self.asm.b_cond(Cond::Ne, lbl_false);
             }
-            GcHeapTarget::Concrete { canon_id, is_func } => {
+            GcHeapTarget::Concrete {
+                canon_id,
+                is_func,
+                exact,
+            } => {
                 let gt = &self.module.gc_canon_types[canon_id as usize];
                 if is_func {
                     if self.layout.is_store {
                         self.asm.ldr_uimm(false, SGP2, val_reg, 16);
-                        if gt.is_final {
+                        if gt.is_final || exact {
                             emit_load_off(
                                 &mut self.asm,
                                 Ty::I64,
@@ -1125,7 +1129,7 @@ impl<'a> LowerA64<'a> {
                         self.asm
                             .adr_reloc(SGP1, A64RelocTarget::Rodata(gc.func_canon_ro_off));
                         self.asm.ldr_reg_scaled(false, SGP2, SGP1, SGP2, true);
-                        if gt.is_final {
+                        if gt.is_final || exact {
                             self.asm.mov_imm32(SGP1, gt.canon_id);
                             self.asm.cmp_r(false, SGP2, SGP1);
                             self.asm.b_cond(Cond::Ne, lbl_false);
@@ -1147,7 +1151,7 @@ impl<'a> LowerA64<'a> {
                     self.asm.tst_imm_low_bits(false, val_reg, 1);
                     self.asm.b_cond(Cond::Ne, lbl_false);
                     self.asm.ldr_uimm(false, SGP2, val_reg, 0);
-                    if gt.is_final {
+                    if gt.is_final || exact {
                         if self.layout.is_store {
                             let hdr_off = ((self.module.gc_canon_types.len() + gt.canon_id as usize)
                                 as i32)
@@ -1558,6 +1562,83 @@ impl<'a> LowerA64<'a> {
                 }
                 self.gp_commit(r, d);
                 self.mark_young(r);
+            }
+            Op::StructNewDesc { ty, desc, fields } => {
+                let r = res.unwrap();
+                let gt = self.module.gc_type(ty);
+                let (field_defs, total_bytes) = match &gt.composite {
+                    GcCompositeInfo::Struct {
+                        fields,
+                        has_descriptor: true,
+                        total_bytes,
+                        ..
+                    } => (fields.clone(), *total_bytes),
+                    _ => return Err("aarch64: StructNewDesc on non-described struct type".into()),
+                };
+                let dr = self.gp_read(desc, SGP1);
+                self.emit_gc_null_check(dr);
+                self.emit_gc_alloc_fixed(total_bytes)?;
+                self.emit_write_gc_header(SGP2, gt, true);
+                let dr2 = self.gp_read(desc, SGP1);
+                self.asm.str_uimm(true, dr2, SGP2, 8);
+                let fvals = self.ir.pool_slice(fields).to_vec();
+                for (&fv, fd) in fvals.iter().zip(field_defs.iter()) {
+                    self.emit_gc_storage_store(SGP2, fd.offset as i32, fd.storage, fv);
+                }
+                let d = self.gp_write_reg(r);
+                if d != SGP2 {
+                    self.asm.mov_r(true, d, SGP2);
+                }
+                self.gp_commit(r, d);
+                self.mark_young(r);
+            }
+            Op::StructNewDefaultDesc { ty, desc } => {
+                let r = res.unwrap();
+                let gt = self.module.gc_type(ty);
+                let total_bytes = match gt.composite {
+                    GcCompositeInfo::Struct {
+                        total_bytes,
+                        has_descriptor: true,
+                        ..
+                    } => total_bytes,
+                    _ => {
+                        return Err(
+                            "aarch64: StructNewDefaultDesc on non-described struct type".into()
+                        );
+                    }
+                };
+                let dr = self.gp_read(desc, SGP1);
+                self.emit_gc_null_check(dr);
+                self.emit_gc_alloc_fixed(total_bytes)?;
+                self.emit_write_gc_header(SGP2, gt, true);
+                let dr2 = self.gp_read(desc, SGP1);
+                self.asm.str_uimm(true, dr2, SGP2, 8);
+                let zero_qwords = (total_bytes - 16) / 8;
+                for q in 0..zero_qwords {
+                    emit_store_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(Reg::XZR),
+                        None,
+                        SGP2,
+                        16 + (q as i32) * 8,
+                        SGP3,
+                    );
+                }
+                let d = self.gp_write_reg(r);
+                if d != SGP2 {
+                    self.asm.mov_r(true, d, SGP2);
+                }
+                self.gp_commit(r, d);
+                self.mark_young(r);
+            }
+            Op::RefGetDesc { ty: _, obj } => {
+                let r = res.unwrap();
+                let or = self.gp_read(obj, SGP2);
+                self.emit_gc_null_check(or);
+                let d = self.gp_write_reg(r);
+                self.asm.ldr_uimm(true, d, or, 8);
+                self.gp_commit(r, d);
             }
             Op::StructGet {
                 obj,
@@ -2216,6 +2297,81 @@ impl<'a> LowerA64<'a> {
                 }
                 self.propagate_young(r, val);
             }
+            Op::RefTestDescEq {
+                val,
+                desc,
+                nullable,
+                heap,
+            } => {
+                let r = res.unwrap();
+                let trap = self.trap_label(TRAP_INDIRECT_CALL);
+                let dr = self.gp_read(desc, SGP1);
+                self.asm.cbz(true, dr, trap);
+                let lbl_true = self.asm.new_label();
+                let lbl_false = self.asm.new_label();
+                let lbl_done = self.asm.new_label();
+                let vr = self.gp_read(val, SGP2);
+                self.asm
+                    .cbz(true, vr, if nullable { lbl_true } else { lbl_false });
+                self.emit_gc_nonnull_matches_target(vr, heap, lbl_false)?;
+                let vr2 = self.gp_read(val, SGP2);
+                self.asm.ldr_uimm(true, SGP2, vr2, 8);
+                let dr2 = self.gp_read(desc, SGP1);
+                self.asm.cmp_r(true, SGP2, dr2);
+                self.asm.b_cond(Cond::Ne, lbl_false);
+                self.asm.bind(lbl_true);
+                let d = self.gp_write_reg(r);
+                self.asm.movz(false, d, 1, 0);
+                self.asm.b(lbl_done);
+                self.asm.bind(lbl_false);
+                self.asm.movz(false, d, 0, 0);
+                self.asm.bind(lbl_done);
+                self.gp_commit(r, d);
+            }
+            Op::RefCastDescEq {
+                val,
+                desc,
+                nullable,
+                heap,
+            } => {
+                let r = res.unwrap();
+                let trap = self.trap_label(TRAP_INDIRECT_CALL);
+                let lbl_ok = self.asm.new_label();
+                let dr = self.gp_read(desc, SGP1);
+                self.asm.cbz(true, dr, trap);
+                let vr = self.gp_read(val, SGP2);
+                self.asm.cbz(true, vr, if nullable { lbl_ok } else { trap });
+                self.emit_gc_nonnull_matches_target(vr, heap, trap)?;
+                let vr2 = self.gp_read(val, SGP2);
+                self.asm.ldr_uimm(true, SGP2, vr2, 8);
+                let dr2 = self.gp_read(desc, SGP1);
+                self.asm.cmp_r(true, SGP2, dr2);
+                self.asm.b_cond(Cond::Ne, trap);
+                self.asm.bind(lbl_ok);
+                match (self.loc(val), self.loc(r)) {
+                    (A64Loc::Gp(g), _) => {
+                        let d = self.gp_write_reg(r);
+                        if d != g {
+                            self.asm.mov_r(true, d, g);
+                        }
+                        self.gp_commit(r, d);
+                    }
+                    (_, A64Loc::Gp(dg)) => {
+                        let vr3 = self.gp_read(val, dg);
+                        if vr3 != dg {
+                            self.asm.mov_r(true, dg, vr3);
+                        }
+                        self.gp_commit(r, dg);
+                    }
+                    _ => {
+                        if self.loc(val) != self.loc(r) {
+                            let vr3 = self.gp_read(val, SGP1);
+                            self.gp_commit(r, vr3);
+                        }
+                    }
+                }
+                self.propagate_young(r, val);
+            }
             _ => unreachable!("expected gc IR op"),
         }
         Ok(())
@@ -2225,7 +2381,10 @@ impl<'a> LowerA64<'a> {
 /// Returns the checked operand and whether continuing proves it non-null.
 fn gc_null_check_input(op: Op) -> Option<(Val, bool)> {
     Some(match op {
-        Op::StructGet { obj, .. } | Op::StructSet { obj, .. } => (obj, true),
+        Op::StructGet { obj, .. } | Op::StructSet { obj, .. } | Op::RefGetDesc { obj, .. } => {
+            (obj, true)
+        }
+        Op::StructNewDesc { desc, .. } | Op::StructNewDefaultDesc { desc, .. } => (desc, true),
         Op::ArrayGet { arr, .. } | Op::ArraySet { arr, .. } | Op::ArrayLen(arr) => (arr, true),
         Op::I31GetS(v) | Op::I31GetU(v) => (v, true),
         Op::RefCast { val, nullable, .. } => (val, !nullable),
@@ -2261,12 +2420,19 @@ pub(super) fn elided_gc_null_checks(
                     | Op::RefI31(_)
                     | Op::StructNew { .. }
                     | Op::StructNewDefault(_)
+                    | Op::StructNewDesc { .. }
+                    | Op::StructNewDefaultDesc { .. }
+                    | Op::RefGetDesc { .. }
                     | Op::ArrayNew { .. }
                     | Op::ArrayNewDefault { .. }
                     | Op::ArrayNewFixed { .. }
                     | Op::ArrayNewData { .. }
                     | Op::ArrayNewElem { .. }
                     | Op::RefCast {
+                        nullable: false,
+                        ..
+                    }
+                    | Op::RefCastDescEq {
                         nullable: false,
                         ..
                     }

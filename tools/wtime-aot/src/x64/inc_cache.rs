@@ -33,7 +33,7 @@ use super::opt::{FnElideInputRef, FnOwnEffectsRef, ModuleEffects};
 use super::{CtxLayout, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 46;
+const FORMAT_VERSION: u32 = 47;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 2;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -602,6 +602,19 @@ pub(super) fn compute_x64_shell_salt(salt: [u8; 32], opts: &super::X64CompileOpt
     ]);
     hash_u64(&mut h, opts.gc_initial_heap_bytes);
     hash_u64(&mut h, opts.gc_max_heap_bytes);
+    if let Some(pgo) = opts.effective_pgo_profile() {
+        h.update(&[1u8]);
+        h.update(&pgo.digest);
+    } else {
+        h.update(&[0u8]);
+    }
+    hash_u32(&mut h, opts.cross_module_inlines.len() as u32);
+    for cm in &opts.cross_module_inlines {
+        hash_u32(&mut h, cm.import_idx);
+        hash_u32(&mut h, cm.export_func_idx);
+        hash_u64(&mut h, cm.wasm_body_module_bytes.len() as u64);
+        h.update(&crate::sha256::digest(&cm.wasm_body_module_bytes));
+    }
     h.finish()
 }
 
@@ -720,11 +733,12 @@ pub fn compute_abi_hash(
             GcCompositeInfo::Func => h.update(&[0]),
             GcCompositeInfo::Struct {
                 fields,
+                has_descriptor,
                 total_bytes,
                 gc_ref_offs,
                 ext_ref_offs,
             } => {
-                h.update(&[1]);
+                h.update(&[1, u8::from(*has_descriptor)]);
                 hash_u32(&mut h, *total_bytes);
                 hash_u32(&mut h, fields.len() as u32);
                 for f in fields {

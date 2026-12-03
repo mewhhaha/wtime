@@ -138,8 +138,16 @@ pub fn build_gc_rodata(
     let mut struct_ref_offs: Vec<(u32, u32)> = vec![(0, 0); n_canon];
     let mut super_overflow_offs: Vec<u32> = vec![0; n_canon];
     for (cid, gt) in module.gc_canon_types.iter().enumerate() {
-        if let GcCompositeInfo::Struct { fields, .. } = &gt.composite {
+        if let GcCompositeInfo::Struct {
+            fields,
+            has_descriptor,
+            ..
+        } = &gt.composite
+        {
             let mut traced: Vec<u16> = Vec::new();
+            if *has_descriptor {
+                traced.push(8);
+            }
             for f in fields {
                 if X64Module::storage_ref_kind(f.storage).is_traced() {
                     let off_u16 = u16::try_from(f.offset)
@@ -2083,6 +2091,37 @@ fn const_expr_frame_need(expr: &GcConstExpr, module: &X64Module) -> (usize, usiz
                 (ri.max(rl), si.max(elem_slot_bytes + sl))
             }
         }
+        GcConstExpr::StructNewDefaultDesc { desc, .. } => {
+            let (rd, sd) = const_expr_frame_need(desc, module);
+            (rd.max(1), sd)
+        }
+        GcConstExpr::StructNewDesc { ty, desc, fields } => {
+            let gt = module.gc_type(*ty);
+            let field_defs = match &gt.composite {
+                GcCompositeInfo::Struct { fields, .. } => fields.as_slice(),
+                _ => &[],
+            };
+            let (mut r_cur, mut s_cur) = (0usize, 0usize);
+            let (mut r_max, mut s_max) = (0usize, 0usize);
+            for (fe, fd) in fields.iter().zip(field_defs.iter()) {
+                let (rf, sf) = const_expr_frame_need(fe, module);
+                r_max = r_max.max(r_cur + rf);
+                s_max = s_max.max(s_cur + sf);
+                if X64Module::storage_ref_kind(fd.storage).is_traced() {
+                    r_cur += 1;
+                } else if fd.storage == GcStorageKind::V128 {
+                    s_cur = (s_cur + 15) & !15;
+                    s_cur += 16;
+                } else {
+                    s_cur += 8;
+                }
+            }
+            let (rd, sd) = const_expr_frame_need(desc, module);
+            r_max = r_max.max(r_cur + rd);
+            s_max = s_max.max(s_cur + sd);
+            r_cur += 1;
+            (r_max.max(r_cur), s_max.max(s_cur))
+        }
         GcConstExpr::StructNew { ty, fields } => {
             let gt = module.gc_type(*ty);
             let field_defs = match &gt.composite {
@@ -2139,6 +2178,7 @@ struct InitExprCtx<'a> {
     gc_off: i32,
     scalar_base: i32,
     lbl_trap_alloc: Label,
+    lbl_trap_null: Label,
 }
 
 impl<'a> InitExprCtx<'a> {
@@ -2451,6 +2491,113 @@ impl<'a> InitExprCtx<'a> {
                     other => return Err(format!("x64: unsupported i64 const op 0x{other:x}")),
                 }
             }
+            GcConstExpr::StructNewDefaultDesc { ty, desc } => {
+                let gt = self.module.gc_type(*ty);
+                let size = match gt.composite {
+                    GcCompositeInfo::Struct {
+                        total_bytes,
+                        has_descriptor: true,
+                        ..
+                    } => total_bytes,
+                    _ => return Err("x64: StructNewDefaultDesc on non-described struct".into()),
+                };
+                self.emit_eval(a, desc, false, r_cur, s_cur)?;
+                a.test_rr(true, Gp::Rax, Gp::Rax);
+                a.jcc(Cond::E, self.lbl_trap_null);
+                let desc_off = (r_cur as i32) * 8;
+                a.mov_mr(true, Mem::base_disp(Gp::Rsp, desc_off), Gp::Rax);
+                self.emit_set_init_roots_len(a, r_cur + 1);
+                self.emit_alloc_fixed(a, size);
+                self.emit_write_header(a, Gp::Rax, gt, true);
+                a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, desc_off));
+                a.mov_mr(true, Mem::base_disp(Gp::Rax, 8), Gp::Rcx);
+                let zero_qwords = (size - 16) / 8;
+                if zero_qwords > 0 {
+                    a.xor_rr(false, Gp::Rcx, Gp::Rcx);
+                    for q in 0..zero_qwords {
+                        a.mov_mr(true, Mem::base_disp(Gp::Rax, 16 + (q as i32) * 8), Gp::Rcx);
+                    }
+                }
+                self.emit_set_init_roots_len(a, r_cur);
+            }
+            GcConstExpr::StructNewDesc { ty, desc, fields } => {
+                let gt = self.module.gc_type(*ty);
+                let (field_defs, size) = match &gt.composite {
+                    GcCompositeInfo::Struct {
+                        fields,
+                        has_descriptor: true,
+                        total_bytes,
+                        ..
+                    } => (fields.as_slice(), *total_bytes),
+                    _ => return Err("x64: StructNewDesc on non-described struct".into()),
+                };
+                let mut r_next = r_cur;
+                let mut s_next = s_cur;
+                let mut saved_locs: Vec<(i32, GcStorageKind)> = Vec::with_capacity(fields.len());
+                for (fe, fd) in fields.iter().zip(field_defs.iter()) {
+                    let is_v128 = fd.storage == GcStorageKind::V128;
+                    self.emit_eval(a, fe, is_v128, r_next, s_next)?;
+                    if X64Module::storage_ref_kind(fd.storage).is_traced() {
+                        let off = (r_next as i32) * 8;
+                        a.mov_mr(true, Mem::base_disp(Gp::Rsp, off), Gp::Rax);
+                        r_next += 1;
+                        self.emit_set_init_roots_len(a, r_next);
+                        saved_locs.push((off, fd.storage));
+                    } else if is_v128 {
+                        s_next = (s_next + 15) & !15;
+                        let off = self.scalar_base + s_next as i32;
+                        a.movdqu_mx(Mem::base_disp(Gp::Rsp, off), Xmm::Xmm15);
+                        s_next += 16;
+                        saved_locs.push((off, fd.storage));
+                    } else {
+                        let off = self.scalar_base + s_next as i32;
+                        a.mov_mr(true, Mem::base_disp(Gp::Rsp, off), Gp::Rax);
+                        s_next += 8;
+                        saved_locs.push((off, fd.storage));
+                    }
+                }
+                self.emit_eval(a, desc, false, r_next, s_next)?;
+                a.test_rr(true, Gp::Rax, Gp::Rax);
+                a.jcc(Cond::E, self.lbl_trap_null);
+                let desc_off = (r_next as i32) * 8;
+                a.mov_mr(true, Mem::base_disp(Gp::Rsp, desc_off), Gp::Rax);
+                r_next += 1;
+                self.emit_set_init_roots_len(a, r_next);
+                self.emit_alloc_fixed(a, size);
+                self.emit_write_header(a, Gp::Rax, gt, true);
+                a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, desc_off));
+                a.mov_mr(true, Mem::base_disp(Gp::Rax, 8), Gp::Rcx);
+                for (&(src_off, st), fd) in saved_locs.iter().zip(field_defs.iter()) {
+                    let dst = Mem::base_disp(Gp::Rax, fd.offset as i32);
+                    match st {
+                        GcStorageKind::I8 => {
+                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.mov_mr8(dst, Gp::Rcx);
+                        }
+                        GcStorageKind::I16 => {
+                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.mov_mr16(dst, Gp::Rcx);
+                        }
+                        GcStorageKind::I32 | GcStorageKind::F32 => {
+                            a.mov_rm(false, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.mov_mr(false, dst, Gp::Rcx);
+                        }
+                        GcStorageKind::I64
+                        | GcStorageKind::F64
+                        | GcStorageKind::GcRef
+                        | GcStorageKind::ExternRef
+                        | GcStorageKind::OtherRef => {
+                            a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::Rsp, src_off));
+                            a.mov_mr(true, dst, Gp::Rcx);
+                        }
+                        GcStorageKind::V128 => {
+                            a.movdqu_xm(Xmm::Xmm15, Mem::base_disp(Gp::Rsp, src_off));
+                            a.movdqu_mx(dst, Xmm::Xmm15);
+                        }
+                    }
+                }
+                self.emit_set_init_roots_len(a, r_cur);
+            }
             GcConstExpr::StructNewDefault(ty) => {
                 let gt = self.module.gc_type(*ty);
                 let size = match gt.composite {
@@ -2685,19 +2832,43 @@ impl<'a> InitExprCtx<'a> {
     }
 }
 
+pub(crate) fn const_expr_uses_desc(expr: &GcConstExpr) -> bool {
+    match expr {
+        GcConstExpr::StructNewDesc { .. } | GcConstExpr::StructNewDefaultDesc { .. } => true,
+        GcConstExpr::Scalar(_) | GcConstExpr::GlobalGet(_) | GcConstExpr::StructNewDefault(_) => {
+            false
+        }
+        GcConstExpr::RefI31(x)
+        | GcConstExpr::AnyConvertExtern(x)
+        | GcConstExpr::ExternConvertAny(x)
+        | GcConstExpr::ArrayNewDefault { len: x, .. } => const_expr_uses_desc(x),
+        GcConstExpr::I32Bin(_, a, b)
+        | GcConstExpr::I64Bin(_, a, b)
+        | GcConstExpr::ArrayNew {
+            init: a, len: b, ..
+        } => const_expr_uses_desc(a) || const_expr_uses_desc(b),
+        GcConstExpr::StructNew { fields: xs, .. }
+        | GcConstExpr::ArrayNewFixed { elems: xs, .. } => xs.iter().any(const_expr_uses_desc),
+    }
+}
+
 /// Emits GC constant-expression initializers inside `wt_initialize` (runtime GC globals,
 /// runtime GC table initializers, and active/passive GC element segments).
 ///
 /// Called with `rsp % 16 == 8` (directly inside `wt_initialize` before `start`).
-/// On allocation failure, jumps to `lbl_trap_alloc`; on active table OOB, jumps to `lbl_trap_table_oob`.
+/// On allocation failure, jumps to `lbl_trap_alloc`; on active table OOB, jumps to `lbl_trap_table_oob`;
+/// on null descriptor in `struct.new[_default]_desc`, jumps to `lbl_trap_null`.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_gc_const_inits(
     a: &mut Asm,
     module: &X64Module,
     layout: &CtxLayout,
     lbl_trap_table_oob: Label,
     lbl_trap_alloc: Label,
+    lbl_trap_null: Label,
     need_table_oob: &mut bool,
     need_alloc_trap: &mut bool,
+    need_null_trap: &mut bool,
 ) -> Result<(), String> {
     let Some(ref gc) = layout.gc else {
         return Ok(());
@@ -2713,15 +2884,18 @@ pub fn emit_gc_const_inits(
     // Compute exact stack frame size needed for rooted intermediate values across all GC const exprs.
     let mut max_roots = 0usize;
     let mut max_scalar_bytes = 0usize;
+    let mut local_null_trap = false;
     for (_, expr) in &module.runtime_global_inits {
         let (r, s) = const_expr_frame_need(expr, module);
         max_roots = max_roots.max(r);
         max_scalar_bytes = max_scalar_bytes.max(s);
+        local_null_trap |= const_expr_uses_desc(expr);
     }
     for (_, expr) in &module.runtime_table_inits {
         let (r, s) = const_expr_frame_need(expr, module);
         max_roots = max_roots.max(r);
         max_scalar_bytes = max_scalar_bytes.max(s);
+        local_null_trap |= const_expr_uses_desc(expr);
     }
     for seg in &module.elem_segs {
         if let Some(ref ge) = seg.gc_entries {
@@ -2729,8 +2903,12 @@ pub fn emit_gc_const_inits(
                 let (r, s) = const_expr_frame_need(expr, module);
                 max_roots = max_roots.max(r);
                 max_scalar_bytes = max_scalar_bytes.max(s);
+                local_null_trap |= const_expr_uses_desc(expr);
             }
         }
+    }
+    if local_null_trap {
+        *need_null_trap = true;
     }
     let root_bytes = (max_roots * 8 + 15) & !15;
     let scalar_bytes = (max_scalar_bytes + 15) & !15;
@@ -2749,6 +2927,7 @@ pub fn emit_gc_const_inits(
     let gc_off = gc.gc_state_off;
 
     let lbl_local_alloc_trap = a.new_label();
+    let lbl_local_null_trap = a.new_label();
     let lbl_local_table_oob = a.new_label();
     let lbl_init_done = a.new_label();
 
@@ -2807,6 +2986,7 @@ pub fn emit_gc_const_inits(
         gc_off,
         scalar_base: root_bytes as i32,
         lbl_trap_alloc: lbl_local_alloc_trap,
+        lbl_trap_null: lbl_local_null_trap,
     };
 
     // 1. Runtime GC globals in declaration order (defined globals only; imported globals are already initialized).
@@ -2986,6 +3166,12 @@ pub fn emit_gc_const_inits(
     a.bind(lbl_local_alloc_trap);
     emit_teardown(a);
     a.jmp(lbl_trap_alloc);
+
+    if local_null_trap {
+        a.bind(lbl_local_null_trap);
+        emit_teardown(a);
+        a.jmp(lbl_trap_null);
+    }
 
     if local_table_oob {
         a.bind(lbl_local_table_oob);

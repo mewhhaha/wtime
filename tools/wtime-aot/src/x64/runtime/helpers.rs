@@ -445,9 +445,11 @@ pub fn emit_helper_initialize(
     let lbl_trap_table_oob = a.new_label();
     let lbl_trap_oob = a.new_label();
     let lbl_trap_alloc = a.new_label();
+    let lbl_trap_null = a.new_label();
     let mut need_table_oob = false;
     let mut need_oob = false;
     let mut need_alloc_trap = false;
+    let mut need_null_trap = false;
 
     // 1. Initialize all non-folded globals in Ctx.
     let mut v128_iter = tables.v128_global_inits.iter().peekable();
@@ -534,8 +536,10 @@ pub fn emit_helper_initialize(
         layout,
         lbl_trap_table_oob,
         lbl_trap_alloc,
+        lbl_trap_null,
         &mut need_table_oob,
         &mut need_alloc_trap,
+        &mut need_null_trap,
     )?;
 
     // 3a. Active element bounds checks using 64-bit unsigned arithmetic `(base + len) > table_len`.
@@ -670,6 +674,11 @@ pub fn emit_helper_initialize(
     if need_alloc_trap {
         a.bind(lbl_trap_alloc);
         a.mov_ri32(Gp::R11, u32::from(TRAP_ALLOC_FAILED));
+        a.ret();
+    }
+    if need_null_trap {
+        a.bind(lbl_trap_null);
+        a.mov_ri32(Gp::R11, u32::from(crate::x64::TRAP_INDIRECT_CALL));
         a.ret();
     }
 

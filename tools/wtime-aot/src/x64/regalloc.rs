@@ -973,6 +973,18 @@ pub fn allocate_with_config_and_scratch(
     budget: Option<&CompileBudget>,
     scratch: &mut RegallocScratch,
 ) -> Result<AllocResult, String> {
+    allocate_with_config_pgo_and_scratch(ir, cfg, None, budget, scratch)
+}
+
+/// Same as `allocate_with_config_and_scratch`, additionally guiding hot/cold block placement
+/// with `WTPGO2` edge weights when `pgo` is supplied.
+pub fn allocate_with_config_pgo_and_scratch(
+    ir: &IrFunc,
+    cfg: AllocConfig,
+    pgo: Option<&crate::pgo::PgoProfile>,
+    budget: Option<&CompileBudget>,
+    scratch: &mut RegallocScratch,
+) -> Result<AllocResult, String> {
     if let Some(b) = budget {
         b.check_deadline()?;
     }
@@ -1248,10 +1260,14 @@ pub fn allocate_with_config_and_scratch(
         let has_unchecked_mem_blk = &scratch.has_unchecked_mem_blk;
         let rpo_pos_ro = &scratch.rpo_pos;
         let rpo_depth_ro = &scratch.rpo_depth;
+        let func_bi = ir.func_index.saturating_sub(cfg.n_imports) as u32;
+        let pgo_edges = pgo.filter(|p| p.has_func_edges(func_bi));
         let cand_score = |cur: u32, cand: u32, is_then: bool, placed: &[bool]| -> i32 {
             let mut s = 0i32;
             if is_trap_blk[cand as usize] {
                 s += 1000;
+            } else if pgo_edges.is_some_and(|p| p.is_cold_edge_site(func_bi, cand)) {
+                s += 400;
             }
             let cur_ri = rpo_pos_ro[cur as usize] as usize;
             let cand_ri = rpo_pos_ro[cand as usize] as usize;
@@ -1324,7 +1340,11 @@ pub fn allocate_with_config_and_scratch(
                 if placed[seed as usize] {
                     continue;
                 }
-                if pass == 0 && seed != 0 && is_trap_blk[seed as usize] {
+                if pass == 0
+                    && seed != 0
+                    && (is_trap_blk[seed as usize]
+                        || pgo_edges.is_some_and(|p| p.is_cold_edge_site(func_bi, seed)))
+                {
                     continue;
                 }
                 let mut cur = seed;
@@ -1347,6 +1367,17 @@ pub fn allocate_with_config_and_scratch(
                                 (true, true) => {
                                     let mut ts = cand_score(cur, then_bb.0, true, placed);
                                     let mut es = cand_score(cur, else_bb.0, false, placed);
+                                    if let Some(p) = pgo_edges
+                                        && let Some(prefer_then) = p.preferred_branch_succ(
+                                            func_bi, cur, then_bb.0, else_bb.0,
+                                        )
+                                    {
+                                        if prefer_then {
+                                            ts -= 600;
+                                        } else {
+                                            es -= 600;
+                                        }
+                                    }
                                     // Prefer linear fallthrough on triangle `if` diamonds
                                     // (`cur -> arm -> merge`, e.g. `if right < end { ... }`) so
                                     // the single-pred arm falls straight into `merge` without a

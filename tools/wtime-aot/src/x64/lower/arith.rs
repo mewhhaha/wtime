@@ -2601,6 +2601,9 @@ impl<'a> Lower<'a> {
             | Op::AnyConvertExtern(..)
             | Op::StructNew { .. }
             | Op::StructNewDefault(..)
+            | Op::StructNewDesc { .. }
+            | Op::StructNewDefaultDesc { .. }
+            | Op::RefGetDesc { .. }
             | Op::StructGet { .. }
             | Op::StructSet { .. }
             | Op::ArrayNew { .. }
@@ -2616,7 +2619,9 @@ impl<'a> Lower<'a> {
             | Op::ArrayInitData { .. }
             | Op::ArrayInitElem { .. }
             | Op::RefTest { .. }
-            | Op::RefCast { .. } => self.emit_gc_inst(res, op)?,
+            | Op::RefCast { .. }
+            | Op::RefTestDescEq { .. }
+            | Op::RefCastDescEq { .. } => self.emit_gc_inst(res, op)?,
             Op::Trap(code) => {
                 let lbl = self.trap_label(code);
                 self.asm.jmp(lbl);

@@ -711,6 +711,8 @@ pub(super) fn rewrite_op_uses_with<F: Fn(&mut Val)>(op: &mut Op, pool: &mut [Val
         | Op::I31GetU(a)
         | Op::AnyConvertExtern(a)
         | Op::ExternConvertAny(a)
+        | Op::StructNewDefaultDesc { desc: a, .. }
+        | Op::RefGetDesc { obj: a, .. }
         | Op::StructGet { obj: a, .. }
         | Op::ArrayNewDefault { len: a, .. }
         | Op::ArrayLen(a)
@@ -765,6 +767,12 @@ pub(super) fn rewrite_op_uses_with<F: Fn(&mut Val)>(op: &mut Op, pool: &mut [Val
             base: a, count: b, ..
         }
         | Op::RefEq(a, b)
+        | Op::RefTestDescEq {
+            val: a, desc: b, ..
+        }
+        | Op::RefCastDescEq {
+            val: a, desc: b, ..
+        }
         | Op::StructSet { obj: a, val: b, .. }
         | Op::ArrayNew {
             init: a, len: b, ..
@@ -932,6 +940,14 @@ pub(super) fn rewrite_op_uses_with<F: Fn(&mut Val)>(op: &mut Op, pool: &mut [Val
             r(dst);
             r(val);
             r(len);
+        }
+        Op::StructNewDesc {
+            desc, fields: args, ..
+        } => {
+            for v in &mut pool[args.start as usize..args.start as usize + args.len as usize] {
+                r(v);
+            }
+            r(desc);
         }
         Op::Call { args, .. }
         | Op::ExnAlloc { args, .. }
@@ -1041,6 +1057,8 @@ pub(super) fn remap_op_uses_map(op: &mut Op, val_map: &HashMap<Val, Val>) {
         | Op::I31GetU(a)
         | Op::AnyConvertExtern(a)
         | Op::ExternConvertAny(a)
+        | Op::StructNewDefaultDesc { desc: a, .. }
+        | Op::RefGetDesc { obj: a, .. }
         | Op::StructGet { obj: a, .. }
         | Op::ArrayNewDefault { len: a, .. }
         | Op::ArrayLen(a)
@@ -1095,6 +1113,12 @@ pub(super) fn remap_op_uses_map(op: &mut Op, val_map: &HashMap<Val, Val>) {
             base: a, count: b, ..
         }
         | Op::RefEq(a, b)
+        | Op::RefTestDescEq {
+            val: a, desc: b, ..
+        }
+        | Op::RefCastDescEq {
+            val: a, desc: b, ..
+        }
         | Op::StructSet { obj: a, val: b, .. }
         | Op::ArrayNew {
             init: a, len: b, ..
@@ -1262,6 +1286,10 @@ pub(super) fn remap_op_uses_map(op: &mut Op, val_map: &HashMap<Val, Val>) {
             r(dst);
             r(val);
             r(len);
+        }
+        Op::StructNewDesc { desc, .. } => {
+            r(desc);
+            // `fields: ValRange` remapped by callers (e.g. `split_live_ranges_for_regalloc`).
         }
         Op::SlpWideChain { .. }
         | Op::SimdOuterLoop { .. }
@@ -2209,6 +2237,7 @@ fn prune_block_params_impl(
                         }
                         Op::ExnAlloc { args, .. }
                         | Op::StructNew { fields: args, .. }
+                        | Op::StructNewDesc { fields: args, .. }
                         | Op::ArrayNewFixed { elems: args, .. } => {
                             *args = push_verbatim(&mut new_pool, *args);
                         }

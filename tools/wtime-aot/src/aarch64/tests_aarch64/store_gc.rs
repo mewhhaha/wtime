@@ -2495,3 +2495,224 @@ fn aarch64_regalloc_parity_caller_saved_gc_roots_known_young_and_x25_x27_reclaim
     assert_eq!(hi_vm.x[26], 0xbbbb_2626);
     assert_eq!(hi_vm.x[27], 0xcccc_2727);
 }
+
+#[test]
+fn aarch64_store_cdylib_custom_descriptors_a64vm_oracle_and_inc_parity() {
+    use crate::x64::gc_rt::{GC_OFF_ALLOC_LIMIT, GC_OFF_ALLOC_PTR};
+    use crate::x64::module::admit_x64_module_for_target;
+    use crate::x64::{
+        OFF_MEM_RESERVE_BYTES, OFF_STORE_CANON_MAP, OFF_STORE_INTERRUPT_WORD, OFF_STORE_PTR,
+        STORE_OFF_TYPE_DESCS_PTR,
+    };
+    use wtime_types::{CompositeType, HeapType, ValType};
+
+    let wasm = crate::x64::tests_oracle::build_custom_descriptors_test_wasm();
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None).unwrap();
+
+    // Compile cold + warm through `a64-inc` to verify byte-for-byte cold-vs-warm ELF parity!
+    let root = crate::build::create_fresh_test_root("wtime-aot-a64-custom-desc-inc");
+    let cache_dir = root.0.join("a64-inc");
+    let opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: true,
+        verify: true,
+        inc_cache_dir: Some(cache_dir),
+        gen_fingerprint: [0x6du8; 32],
+        ..Default::default()
+    };
+    let cold_img = compile_wasm_to_aarch64_for_test(&wasm, &opts)
+        .expect("cold AArch64 StoreCdylib custom_descriptors");
+    let warm_img = compile_wasm_to_aarch64_for_test(&wasm, &opts)
+        .expect("warm AArch64 StoreCdylib custom_descriptors");
+    assert_eq!(
+        cold_img.elf, warm_img.elf,
+        "a64-inc cold vs warm StoreCdylib custom_descriptors ELF must be byte-identical"
+    );
+
+    // Verify StoreCdylib descriptor, disassembly, and host-transparent WTST0001 descriptor slot!
+    let (meta, flags, _, _, sp_hdr, _) =
+        verify_store_elf_and_desc("a64_store_custom_descriptors", &cold_img);
+    assert_ne!(flags & 1, 0, "uses_gc flag must be set");
+    assert_ne!(sp_hdr, 0, "GC safepoint header must be emitted");
+    // Host-side StoreTypeDesc transformation: types 0 & 2 must have prepended traced descriptor
+    // field at index 0 and cleared `descriptor`/`describes` clauses so `wtime-aot-host` traces
+    // descriptors with zero host changes!
+    let rec0 = &meta.raw_type_groups[0].types;
+    assert_eq!(rec0.len(), 4);
+    for (ti, expected_user_fields, expected_desc_ty) in [(0usize, 1usize, 1u32), (2, 2, 3)] {
+        assert!(rec0[ti].descriptor.is_none());
+        assert!(rec0[ti].describes.is_none());
+        let CompositeType::Struct(st) = &rec0[ti].composite else {
+            panic!("expected struct for type {ti}");
+        };
+        assert_eq!(st.fields.len(), expected_user_fields + 1);
+        assert!(matches!(
+            st.fields[0].storage,
+            wtime_types::StorageType::Val(ValType::Ref(rt))
+                if !rt.nullable && rt.heap == HeapType::ExactDefined(wtime_types::TypeIdx(expected_desc_ty))
+        ));
+    }
+
+    // Build reference `wtime-runtime` oracle instance.
+    let engine = Engine::new(Config {
+        features: x64_validate_features(),
+        limits: x64_validate_limits(),
+    })
+    .unwrap();
+    let mut store = Store::new(&engine);
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &engine.compile(&wasm).unwrap())
+        .unwrap();
+
+    // Execute every single export and trap case in `A64Vm` (for BOTH opt & unopt images)!
+    for optimize in [false, true] {
+        let img = if optimize {
+            &cold_img
+        } else {
+            &compile_wasm_to_aarch64_for_test(
+                &wasm,
+                &A64CompileOptions {
+                    target: X64Target::StoreCdylib,
+                    optimize: false,
+                    verify: true,
+                    ..Default::default()
+                },
+            )
+            .expect("unopt AArch64 StoreCdylib custom_descriptors")
+        };
+        if !optimize {
+            verify_disasm_aarch64("a64_store_custom_desc_unopt", &img.elf);
+        }
+
+        let mut vm = A64Vm::new(img);
+        let desc = vm.alloc_seg(128);
+        vm.x[0] = desc;
+        vm.run_until_ret(img.export_vaddrs[0].1, 100).unwrap();
+        let ctx_size = vm.read_u64(desc + 8).unwrap() as usize;
+        let init_fn = vm.read_u64(desc + 64).unwrap();
+        let def_table = vm.read_u64(desc + 72).unwrap();
+        let defs: Vec<u64> = (0..7)
+            .map(|i| {
+                let rel = vm.read_u32(def_table + (i as u64) * 4).unwrap() as i32;
+                def_table.wrapping_add_signed(i64::from(rel))
+            })
+            .collect();
+
+        // Wire minimal StoreState + canon_map + StoreTypeDesc[n_types] + 64 KiB nursery.
+        let n_types = module.gc_canon_types.len();
+        let ctx = vm.alloc_seg(ctx_size.max(4096));
+        let state = vm.alloc_seg(4096);
+        let canon = vm.alloc_seg((n_types * 8).max(64));
+        let type_descs = vm.alloc_seg((n_types * 64).max(64));
+        let heap = vm.alloc_seg(65536);
+        let int_word = vm.alloc_seg(16);
+        let mem0_desc = vm.alloc_seg(32);
+        for (ci, gt) in module.gc_canon_types.iter().enumerate() {
+            vm.write_bytes(canon + (ci as u64) * 4, &(ci as u32).to_le_bytes())
+                .unwrap();
+            vm.write_bytes(
+                canon + ((n_types + ci) as u64) * 4,
+                &gt.header_word().to_le_bytes(),
+            )
+            .unwrap();
+            let td_base = type_descs + (ci as u64) * 64;
+            vm.write_bytes(td_base + 8, &gt.depth.to_le_bytes())
+                .unwrap();
+            for d in 0..gt.display.len() {
+                vm.write_bytes(td_base + 16 + (d as u64) * 4, &gt.display[d].to_le_bytes())
+                    .unwrap();
+            }
+        }
+        for (addr, v) in [
+            (ctx + OFF_MEM_RESERVE_BYTES as u64, mem0_desc),
+            (ctx + OFF_STORE_PTR as u64, state),
+            (ctx + OFF_STORE_CANON_MAP as u64, canon),
+            (ctx + OFF_STORE_INTERRUPT_WORD as u64, int_word),
+            (state + GC_OFF_ALLOC_PTR as u64, heap),
+            (state + GC_OFF_ALLOC_LIMIT as u64, heap + 65536),
+            (state + STORE_OFF_TYPE_DESCS_PTR as u64, type_descs),
+        ] {
+            vm.write_bytes(addr, &v.to_le_bytes()).unwrap();
+        }
+
+        // Run `wt_store_init_instance(ctx)` to materialize global `struct.new_desc` & `struct.new_default_desc`!
+        vm.x[0] = ctx;
+        vm.run_until_ret(init_fn, 50_000).unwrap();
+        assert_eq!(vm.x[0] as u32, 0, "init_instance failed (opt={optimize})");
+
+        let cases: Vec<(&str, usize, Option<i32>)> = vec![
+            ("const_desc_check", 0, None),
+            ("new_and_get", 1, Some(12)),
+            ("new_and_get", 1, Some(13)),
+            ("default_desc_and_traps", 2, Some(0)),
+            ("default_desc_and_traps", 2, Some(1)),
+            ("default_desc_and_traps", 2, Some(2)),
+            ("default_desc_and_traps", 2, Some(3)),
+            ("default_desc_and_traps", 2, Some(4)),
+            ("cast_desc_eq_matrix", 3, Some(0)),
+            ("cast_desc_eq_matrix", 3, Some(1)),
+            ("cast_desc_eq_matrix", 3, Some(2)),
+            ("cast_desc_eq_matrix", 3, Some(3)),
+            ("cast_desc_eq_matrix", 3, Some(4)),
+            ("cast_desc_eq_matrix", 3, Some(5)),
+            ("cast_desc_eq_matrix", 3, Some(6)),
+            ("cast_desc_eq_matrix", 3, Some(7)),
+            ("cast_desc_eq_matrix", 3, Some(8)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(0)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(1)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(2)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(3)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(4)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(5)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(6)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(7)),
+            ("br_on_cast_desc_eq_matrix", 4, Some(8)),
+            ("exact_heap_cast_matrix", 5, Some(0)),
+            ("exact_heap_cast_matrix", 5, Some(1)),
+            ("exact_heap_cast_matrix", 5, Some(2)),
+            ("exact_heap_cast_matrix", 5, Some(3)),
+            ("exact_heap_cast_matrix", 5, Some(4)),
+            ("exact_heap_cast_matrix", 5, Some(5)),
+            ("gc_relocate_desc_stress", 6, Some(40)),
+        ];
+
+        for (name, def_idx, arg) in cases {
+            let External::Func(func) = inst.export(&store, name).unwrap() else {
+                panic!("missing export {name}");
+            };
+            let ref_args: Vec<Value> = arg.map(Value::I32).into_iter().collect();
+            let oracle = store.invoke(func, &ref_args);
+
+            vm.x[28] = ctx;
+            vm.x[16] = 0;
+            if let Some(a) = arg {
+                vm.x[0] = (a as u32) as u64;
+            }
+            vm.run_until_ret(defs[def_idx], 200_000).unwrap();
+            let trap = vm.x[16] as u32;
+            match oracle {
+                Ok(RunOutcome::Returned(vals)) => {
+                    assert_eq!(
+                        trap, 0,
+                        "AArch64 unexpected trap {trap} for {name}({arg:?}) (opt={optimize})"
+                    );
+                    assert_eq!(
+                        vals,
+                        vec![Value::I32(vm.x[0] as i32)],
+                        "AArch64 result mismatch for {name}({arg:?}) (opt={optimize})"
+                    );
+                }
+                Err(_) => {
+                    assert_ne!(
+                        trap, 0,
+                        "AArch64 expected trap for {name}({arg:?}) (opt={optimize}), got {}",
+                        vm.x[0] as i32
+                    );
+                }
+                Ok(other) => panic!("unexpected oracle outcome {other:?}"),
+            }
+        }
+    }
+}

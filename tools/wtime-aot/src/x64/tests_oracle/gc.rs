@@ -1286,3 +1286,51 @@ fn oracle_x64_spilled_immediate_and_gc_safepoints() {
         0,
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn oracle_x64_custom_descriptors_all_opcodes_gc_relocation_and_inc_parity() {
+    let wasm = super::build_custom_descriptors_test_wasm();
+    let mut calls: Vec<OracleCall> = vec![
+        c("const_desc_check", ArgSpec::None),
+        c("new_and_get", ArgSpec::I32(12)),
+        c("new_and_get", ArgSpec::I32(13)),
+        c("gc_relocate_desc_stress", ArgSpec::I32(180)),
+    ];
+    for m in 0..=4 {
+        calls.push(c("default_desc_and_traps", ArgSpec::I32(m)));
+    }
+    for m in 0..=8 {
+        calls.push(c("cast_desc_eq_matrix", ArgSpec::I32(m)));
+    }
+    for m in 0..=8 {
+        calls.push(c("br_on_cast_desc_eq_matrix", ArgSpec::I32(m)));
+    }
+    for m in 0..=5 {
+        calls.push(c("exact_heap_cast_matrix", ArgSpec::I32(m)));
+    }
+
+    // 1. Native x64 oracle matrix (both unopt & opt) against `wtime-runtime` under 4 KiB Cheney GC!
+    assert_oracle_matrix_with_gc_heap("custom_descriptors_4kib", &wasm, &calls, &[], &[], 4096, 0);
+
+    // 2. StoreCdylib compilation + `x64-inc` cold-vs-warm byte-identical ELF parity!
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-custom-desc-inc");
+    let cache_dir = root.0.join("x64-inc");
+    let salt = [0x5du8; 32];
+    let opts = X64CompileOptions {
+        target: super::module::X64Target::StoreCdylib,
+        opt: true,
+        verify: true,
+        inc_cache_dir: Some(cache_dir),
+        cache_key_salt: Some(salt),
+        ..Default::default()
+    };
+    let cold_so =
+        compile_wasm_to_x64_so(&wasm, &opts).expect("cold StoreCdylib custom_descriptors");
+    let warm_so =
+        compile_wasm_to_x64_so(&wasm, &opts).expect("warm StoreCdylib custom_descriptors");
+    assert_eq!(
+        cold_so, warm_so,
+        "x64-inc cold vs warm StoreCdylib custom_descriptors ELF must be byte-identical"
+    );
+}

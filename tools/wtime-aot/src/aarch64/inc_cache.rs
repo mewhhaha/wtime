@@ -39,7 +39,7 @@ use super::HELPER_STORE_COLLECT_COMMON;
 use super::asm::{A64Asm, A64Reloc, A64RelocKind, A64RelocTarget};
 
 const MAGIC: &[u8; 8] = b"WTA64INC";
-const FORMAT_VERSION: u32 = 29;
+const FORMAT_VERSION: u32 = 30;
 const DELTA_MAGIC: &[u8; 8] = b"WTA64DLT";
 const DELTA_VERSION: u32 = 1;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -150,6 +150,12 @@ pub fn compute_a64_shell_salt(opts: &super::A64CompileOptions) -> [u8; 32] {
     ]);
     hash_u64(&mut h, opts.gc_initial_heap_bytes);
     hash_u64(&mut h, opts.gc_max_heap_bytes);
+    if let Some(pgo) = opts.effective_pgo_profile() {
+        h.update(&[1u8]);
+        h.update(&pgo.digest);
+    } else {
+        h.update(&[0u8]);
+    }
     h.finish()
 }
 
@@ -174,6 +180,12 @@ pub fn compute_a64_abi_hash(
     ]);
     hash_u64(&mut salt_h, opts.gc_initial_heap_bytes);
     hash_u64(&mut salt_h, opts.gc_max_heap_bytes);
+    if let Some(pgo) = opts.effective_pgo_profile() {
+        salt_h.update(&[1u8]);
+        salt_h.update(&pgo.digest);
+    } else {
+        salt_h.update(&[0u8]);
+    }
     hash_u32(&mut salt_h, layout.passive_data_table_off);
     hash_u32(&mut salt_h, module.data_seg_count as u32);
     hash_u32(&mut salt_h, module.elem_segs.len() as u32);
@@ -238,11 +250,12 @@ pub fn compute_a64_abi_hash(
             GcCompositeInfo::Func => salt_h.update(&[0]),
             GcCompositeInfo::Struct {
                 fields,
+                has_descriptor,
                 total_bytes,
                 gc_ref_offs,
                 ext_ref_offs,
             } => {
-                salt_h.update(&[1]);
+                salt_h.update(&[1, u8::from(*has_descriptor)]);
                 hash_u32(&mut salt_h, *total_bytes);
                 hash_u32(&mut salt_h, fields.len() as u32);
                 for f in fields {

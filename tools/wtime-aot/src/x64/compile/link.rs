@@ -300,9 +300,8 @@ impl ImageSections {
             )?);
         }
         let pgo_order = opts
-            .pgo_use
-            .as_ref()
-            .filter(|_| link_cache.is_none() && defined_order.is_empty())
+            .effective_pgo_profile()
+            .filter(|_| defined_order.is_empty())
             .map(|profile| profile.text_layout_order());
         let cold_tail_order: Option<Vec<usize>> = if pgo_order.is_none()
             && defined_order.is_empty()
@@ -378,7 +377,9 @@ impl ImageSections {
                 len,
                 optimize_for_size
                     && !split_layout
-                    && !opts.pgo_use.as_ref().is_some_and(|p| p.is_hot_func(bi)),
+                    && !opts
+                        .effective_pgo_profile()
+                        .is_some_and(|p| p.is_hot_func(bi)),
             )?;
         }
         if split_layout {

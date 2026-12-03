@@ -32,8 +32,7 @@ pub enum X64Target {
 }
 
 /// Exact Wasm feature profile enforced right at the front door of `wtime_validate::validate`,
-/// disabling unsupported proposals (threads, custom page sizes/descriptors, stack switching)
-/// before decoding/validation.
+/// disabling unsupported proposals (stack switching) before decoding/validation.
 pub const fn x64_validate_features() -> FeatureSet {
     FeatureSet {
         mutable_globals: true,
@@ -52,6 +51,7 @@ pub const fn x64_validate_features() -> FeatureSet {
         exception_handling: true,
         function_references: true,
         gc: true,
+        custom_descriptors: true,
         threads: true,
         branch_hinting: true,
         custom_page_sizes: true,
@@ -365,9 +365,12 @@ pub enum GcCompositeInfo {
     Func,
     Struct {
         fields: Vec<GcStructField>,
-        /// 8-byte aligned total object byte size including the 8-byte header (`>= 8`).
+        /// `true` iff this struct type has a Wasm `(descriptor $d)` clause, stored in an
+        /// implicit traced 8-byte `GcRef` slot at byte offset `+8` (before user `fields`).
+        has_descriptor: bool,
+        /// 8-byte aligned total object byte size including the 8-byte header (`>= 8`, `>= 16` when `has_descriptor`).
         total_bytes: u32,
-        /// Byte offsets of fields holding `GcRef` (`any` hierarchy).
+        /// Byte offsets of fields holding `GcRef` (`any` hierarchy), including `+8` when `has_descriptor`.
         gc_ref_offs: Vec<u32>,
         /// Byte offsets of fields holding `ExternRef` (`extern` hierarchy).
         ext_ref_offs: Vec<u32>,
@@ -434,6 +437,15 @@ pub enum GcConstExpr {
         fields: Vec<GcConstExpr>,
     },
     StructNewDefault(u32),
+    StructNewDesc {
+        ty: u32,
+        desc: Box<GcConstExpr>,
+        fields: Vec<GcConstExpr>,
+    },
+    StructNewDefaultDesc {
+        ty: u32,
+        desc: Box<GcConstExpr>,
+    },
     ArrayNew {
         ty: u32,
         init: Box<GcConstExpr>,
@@ -978,6 +990,8 @@ impl GcConstExpr {
             GcConstExpr::Scalar(_) | GcConstExpr::GlobalGet(_) => false,
             GcConstExpr::StructNew { .. }
             | GcConstExpr::StructNewDefault(_)
+            | GcConstExpr::StructNewDesc { .. }
+            | GcConstExpr::StructNewDefaultDesc { .. }
             | GcConstExpr::ArrayNew { .. }
             | GcConstExpr::ArrayNewDefault { .. }
             | GcConstExpr::ArrayNewFixed { .. }
@@ -1100,6 +1114,41 @@ fn eval_const_expr_gc(
                 GcConstExpr::StructNew { ty: *ty, fields }
             }
             (0xfb01, Immediate::Index(ty)) => GcConstExpr::StructNewDefault(*ty),
+            (0xfb20, Immediate::Index(ty)) => {
+                let cid = *type_canon
+                    .get(*ty as usize)
+                    .ok_or("struct.new_desc const type out of range")?
+                    as usize;
+                let n_fields = match &gc_canon_types[cid].composite {
+                    GcCompositeInfo::Struct {
+                        fields,
+                        has_descriptor: true,
+                        ..
+                    } => fields.len(),
+                    _ => return Err("struct.new_desc const on non-described struct type".into()),
+                };
+                let desc = stk
+                    .pop()
+                    .ok_or("struct.new_desc const descriptor underflow")?;
+                if stk.len() < n_fields {
+                    return Err("struct.new_desc const stack underflow".into());
+                }
+                let fields = stk.split_off(stk.len() - n_fields);
+                GcConstExpr::StructNewDesc {
+                    ty: *ty,
+                    desc: Box::new(desc),
+                    fields,
+                }
+            }
+            (0xfb21, Immediate::Index(ty)) => {
+                let desc = stk
+                    .pop()
+                    .ok_or("struct.new_default_desc const descriptor underflow")?;
+                GcConstExpr::StructNewDefaultDesc {
+                    ty: *ty,
+                    desc: Box::new(desc),
+                }
+            }
             (0xfb06, Immediate::Index(ty)) => {
                 let len = stk.pop().ok_or("array.new const stack underflow")?;
                 let init = stk.pop().ok_or("array.new const stack underflow")?;
@@ -1146,7 +1195,9 @@ fn is_gc_heap_type(ht: HeapType, type_kinds: &[u8]) -> bool {
         | HeapType::NoFunc
         | HeapType::NoExtern
         | HeapType::NoExn => true,
-        HeapType::Defined(ti) => type_kinds.get(ti.0 as usize).copied().unwrap_or(0) != 0,
+        HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
+            type_kinds.get(ti.0 as usize).copied().unwrap_or(0) != 0
+        }
         _ => false,
     }
 }
@@ -1169,7 +1220,7 @@ fn check_heap_type(ht: HeapType, n_types: usize) -> Res<()> {
         | HeapType::NoFunc
         | HeapType::NoExtern
         | HeapType::NoExn => Ok(()),
-        HeapType::Defined(ti) if (ti.0 as usize) < n_types => Ok(()),
+        HeapType::Defined(ti) | HeapType::ExactDefined(ti) if (ti.0 as usize) < n_types => Ok(()),
         _ => Err(format!("x64: unsupported heap type {ht:?}")),
     }
 }
@@ -1424,8 +1475,8 @@ fn check_supported_opcode(
             Immediate::Index(_) | Immediate::None => Ok(()),
             _ => Err("x64: malformed memory.fill immediate".into()),
         },
-        // Wasm GC (`0xfb00..=0xfb1e`)
-        0xfb00 | 0xfb01 | 0xfb06 | 0xfb07 | 0xfb0b..=0xfb0e | 0xfb10 => {
+        // Wasm GC (`0xfb00..=0xfb26`, including custom descriptors)
+        0xfb00 | 0xfb01 | 0xfb06 | 0xfb07 | 0xfb0b..=0xfb0e | 0xfb10 | 0xfb20..=0xfb22 => {
             *uses_gc = true;
             match imm {
                 Immediate::Index(ti) if (*ti as usize) < n_types => Ok(()),
@@ -1443,7 +1494,7 @@ fn check_supported_opcode(
             *uses_gc = true;
             Ok(())
         }
-        0xfb14..=0xfb17 => {
+        0xfb14..=0xfb17 | 0xfb23 | 0xfb24 => {
             *uses_gc = true;
             match imm {
                 Immediate::Heap(ht) => check_heap_type(*ht, n_types),
@@ -1452,7 +1503,7 @@ fn check_supported_opcode(
                 )),
             }
         }
-        0xfb18 | 0xfb19 => {
+        0xfb18 | 0xfb19 | 0xfb25 | 0xfb26 => {
             *uses_gc = true;
             match imm {
                 Immediate::Cast { from, to, .. } => {
@@ -1732,8 +1783,11 @@ fn rewrite_subtype_indices(
             Err("x64: type reference outside recursion group".into())
         }
     };
-    if let Some(ref mut s) = ty.supertype {
-        *s = map_idx(*s)?;
+    for slot in [&mut ty.supertype, &mut ty.descriptor, &mut ty.describes]
+        .into_iter()
+        .flatten()
+    {
+        *slot = map_idx(*slot)?;
     }
     let map_val = |v: &mut ValType| -> Res<()> {
         if let ValType::Ref(r) = v
@@ -1789,7 +1843,7 @@ fn storage_to_gc_kind(st: StorageType, type_kinds: &[u8]) -> Res<GcStorageKind> 
                 HeapType::Func | HeapType::NoFunc | HeapType::Exn | HeapType::NoExn => {
                     GcStorageKind::OtherRef
                 }
-                HeapType::Defined(ti) => {
+                HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
                     if type_kinds.get(ti.0 as usize).copied().unwrap_or(0) == 0 {
                         GcStorageKind::OtherRef
                     } else {
@@ -1813,7 +1867,7 @@ fn ref_family_from_heap(ht: HeapType, type_kinds: &[u8]) -> Res<GcRefFamily> {
         | HeapType::Struct
         | HeapType::Array
         | HeapType::None => GcRefFamily::Any,
-        HeapType::Defined(ti) => {
+        HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
             if type_kinds.get(ti.0 as usize).copied().unwrap_or(0) == 0 {
                 GcRefFamily::Func
             } else {
@@ -1997,7 +2051,10 @@ fn admit_x64_module_for_target_inner(
         }
         for st in &group.types {
             if st.descriptor.is_some() || st.describes.is_some() {
-                return Err("x64: custom descriptor types are not supported".into());
+                if !matches!(st.composite, CompositeType::Struct(_)) {
+                    return Err("x64: custom descriptor types must be struct types".into());
+                }
+                uses_gc = true;
             }
             if !st.final_ || st.supertype.is_some() {
                 uses_gc = true;
@@ -2205,9 +2262,13 @@ fn admit_x64_module_for_target_inner(
                         GcCompositeInfo::Func
                     }
                     CompositeType::Struct(s) => {
-                        let mut off: u32 = 8;
+                        let has_descriptor = orig_st.descriptor.is_some();
+                        let mut off: u32 = if has_descriptor { 16 } else { 8 };
                         let mut fields = Vec::with_capacity(s.fields.len());
                         let mut gc_ref_offs = Vec::new();
+                        if has_descriptor {
+                            gc_ref_offs.push(8);
+                        }
                         let mut ext_ref_offs = Vec::new();
                         for f in &s.fields {
                             let sk = storage_to_gc_kind(f.storage, &type_kinds)?;
@@ -2236,10 +2297,11 @@ fn admit_x64_module_for_target_inner(
                         }
                         let total_bytes = off
                             .checked_add(7)
-                            .map(|v| (v & !7).max(8))
+                            .map(|v| (v & !7).max(if has_descriptor { 16 } else { 8 }))
                             .ok_or("x64: GC struct aligned size overflow")?;
                         GcCompositeInfo::Struct {
                             fields,
+                            has_descriptor,
                             total_bytes,
                             gc_ref_offs,
                             ext_ref_offs,

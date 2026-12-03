@@ -25,7 +25,7 @@ mod tests_aarch64;
 use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use asm::{A64Asm, A64RelocTarget, patch_a64_relocs, patch_a64_relocs_in_slice};
@@ -41,6 +41,7 @@ use lower::{
 };
 use regalloc::{
     A64AllocConfig, A64AllocResult, A64RegAllocScratch, allocate_with_config_and_scratch,
+    allocate_with_config_pgo_and_scratch,
 };
 use runtime::{
     emit_a64_cdylib_import_trampoline, emit_a64_exports, emit_a64_helper_host_call,
@@ -71,7 +72,7 @@ use crate::x64::module::{
 use crate::x64::opt::{
     self, FnOwnEffects, InlineMode, ModuleEffects, Stage2Scratch,
     compute_module_effects_from_summaries, inline_small_helpers, optimize_func_stage2_with_fuel,
-    try_compute_fn_own_effects,
+    optimize_func_stage2_with_pgo, try_compute_fn_own_effects,
 };
 use crate::x64::runtime::{EXPORT_NAMES, RuntimeTables, TRAP_MESSAGES, global_kind_code};
 use crate::x64::store_rt as x64_store_rt;
@@ -111,10 +112,12 @@ pub struct A64CompileOptions {
     pub inc_cache_dir: Option<PathBuf>,
     /// Generator build fingerprint bound into incremental cache keys.
     pub gen_fingerprint: [u8; 32],
-    /// Optional `--pgo-gen` profile output path (mutually exclusive with `pgo_use`).
+    /// Optional `--pgo-gen` profile output path (mutually exclusive with `pgo_use`/`pgo_profile`).
     pub pgo_gen_path: Option<PathBuf>,
-    /// Optional verified `WTPGO1` profile (`--pgo-use`) driving devirt, inlining, and `.text` layout.
+    /// Optional verified `WTPGO1`/`WTPGO2` profile (`--pgo-use`) driving devirt, inlining, and `.text` layout.
     pub pgo_use: Option<crate::pgo::PgoProfile>,
+    /// Optional shared verified `WTPGO1`/`WTPGO2` profile (mutually exclusive with `pgo_use`/`pgo_gen_path`).
+    pub pgo_profile: Option<Arc<crate::pgo::PgoProfile>>,
     /// Initial Wasm GC semi-space heap size in bytes (`0` = default 4 MiB).
     pub gc_initial_heap_bytes: u64,
     /// Maximum Wasm GC semi-space heap size in bytes (`0` = default 512 MiB).
@@ -141,11 +144,19 @@ impl Default for A64CompileOptions {
             gen_fingerprint: [0u8; 32],
             pgo_gen_path: None,
             pgo_use: None,
+            pgo_profile: None,
             gc_initial_heap_bytes: 0,
             gc_max_heap_bytes: 0,
             debug_info: false,
             consume_fuel: false,
         }
+    }
+}
+
+impl A64CompileOptions {
+    /// Returns the active PGO profile supplied via `pgo_profile` or `pgo_use`.
+    pub fn effective_pgo_profile(&self) -> Option<&crate::pgo::PgoProfile> {
+        self.pgo_profile.as_deref().or(self.pgo_use.as_ref())
     }
 }
 
@@ -641,6 +652,9 @@ fn try_compile_a64_incremental(
         }
         return Ok(Some((fn_asms, None, n_defs, topo, in_cycle)));
     }
+    if opts.effective_pgo_profile().is_some() {
+        return Ok(None);
+    }
 
     // 1. Lower `direct_dirty` bodies to compute their new `pre_inline_callees` and inlinability.
     let mut lowered_irs: Vec<Option<IrFunc>> = (0..n_defs).map(|_| None).collect();
@@ -671,7 +685,10 @@ fn try_compile_a64_incremental(
             .map_err(X64CompileError::AdmissionRejected)?;
             opt::prune_early_block_params(&mut ir, Some(budget))
                 .map_err(X64CompileError::Failed)?;
-            if opts.optimize && opts.pgo_gen_path.is_none() && opts.pgo_use.is_none() {
+            if opts.optimize
+                && opts.pgo_gen_path.is_none()
+                && opts.effective_pgo_profile().is_none()
+            {
                 let _ =
                     opt::devirtualize_static_single_target_indirect_calls_in_func(&mut ir, module)
                         .map_err(X64CompileError::Failed)?;
@@ -809,7 +826,10 @@ fn try_compile_a64_incremental(
                 .map_err(X64CompileError::AdmissionRejected)?;
                 opt::prune_early_block_params(&mut ir, Some(budget))
                     .map_err(X64CompileError::Failed)?;
-                if opts.optimize && opts.pgo_gen_path.is_none() && opts.pgo_use.is_none() {
+                if opts.optimize
+                    && opts.pgo_gen_path.is_none()
+                    && opts.effective_pgo_profile().is_none()
+                {
                     let _ = opt::devirtualize_static_single_target_indirect_calls_in_func(
                         &mut ir, module,
                     )
@@ -924,7 +944,10 @@ fn try_compile_a64_incremental(
             .map_err(X64CompileError::AdmissionRejected)?;
             opt::prune_early_block_params(&mut ir, Some(budget))
                 .map_err(X64CompileError::Failed)?;
-            if opts.optimize && opts.pgo_gen_path.is_none() && opts.pgo_use.is_none() {
+            if opts.optimize
+                && opts.pgo_gen_path.is_none()
+                && opts.effective_pgo_profile().is_none()
+            {
                 let _ =
                     opt::devirtualize_static_single_target_indirect_calls_in_func(&mut ir, module)
                         .map_err(X64CompileError::Failed)?;
@@ -1205,7 +1228,13 @@ fn compile_wasm_to_aarch64_detailed(
             "aarch64: --guard-pages cannot be combined with --spectre-mitigations".into(),
         ));
     }
-    if opts.pgo_gen_path.is_some() && opts.pgo_use.is_some() {
+    if opts.pgo_use.is_some() && opts.pgo_profile.is_some() {
+        return Err(X64CompileError::Failed(
+            "aarch64: pgo_use and pgo_profile cannot both be set".into(),
+        ));
+    }
+    let active_pgo = opts.effective_pgo_profile();
+    if opts.pgo_gen_path.is_some() && active_pgo.is_some() {
         return Err(X64CompileError::Failed(
             "aarch64: --pgo-gen and --pgo-use cannot be used together".into(),
         ));
@@ -1215,10 +1244,7 @@ fn compile_wasm_to_aarch64_detailed(
         None => None,
     };
 
-    let inc_enabled = opts.inc_cache_dir.is_some()
-        && opts.optimize
-        && opts.pgo_gen_path.is_none()
-        && opts.pgo_use.is_none();
+    let inc_enabled = opts.inc_cache_dir.is_some() && opts.optimize && opts.pgo_gen_path.is_none();
     let mut vlimits = x64_validate_limits();
     vlimits.compile_threads = if wasm.len() >= 256 * 1024 {
         resolve_a64_jobs(opts.jobs).min(16)
@@ -1232,7 +1258,10 @@ fn compile_wasm_to_aarch64_detailed(
     let mut pre_vidx: Option<ValIndexData> = None;
     let mut pre_admit_skip: Vec<bool> = Vec::new();
 
-    if inc_enabled && let Some(cache_dir) = opts.inc_cache_dir.as_deref() {
+    if inc_enabled
+        && active_pgo.is_none()
+        && let Some(cache_dir) = opts.inc_cache_dir.as_deref()
+    {
         let shell_salt = compute_a64_shell_salt(opts);
         if let Some((sh, spans)) = scan_wasm_shell_and_body_spans(
             wasm,
@@ -1338,17 +1367,17 @@ fn compile_wasm_to_aarch64_detailed(
         rodata[pos + 4..pos + 8].copy_from_slice(&(msg.len() as u32).to_le_bytes());
     }
 
-    let pgo_n_ci_sites = if pgo_gen_path_nul.is_some() || opts.pgo_use.is_some() {
+    let pgo_n_ci_sites = if pgo_gen_path_nul.is_some() || active_pgo.is_some() {
         crate::pgo::count_wasm_ci_sites(validated.decoded()).map_err(X64CompileError::Failed)?
     } else {
         0
     };
-    let pgo_mod_hash_lo = if pgo_gen_path_nul.is_some() || opts.pgo_use.is_some() {
+    let pgo_mod_hash_lo = if pgo_gen_path_nul.is_some() || active_pgo.is_some() {
         crate::pgo::module_hash_lo(wasm)
     } else {
         0
     };
-    if let Some(ref prof) = opts.pgo_use {
+    if let Some(prof) = active_pgo {
         let n_defs_u32 = u32::try_from(validated.decoded().code.len()).map_err(|_| {
             X64CompileError::Failed("aarch64: defined function count exceeds u32".into())
         })?;
@@ -1926,7 +1955,7 @@ fn compile_wasm_to_aarch64_detailed(
                 if opts.optimize {
                     opt::prune_early_block_params(&mut ir, Some(&budget))
                         .map_err(X64CompileError::Failed)?;
-                    if layout.pgo_gen.is_none() && opts.pgo_use.is_none() {
+                    if layout.pgo_gen.is_none() && active_pgo.is_none() {
                         let _ = opt::devirtualize_static_single_target_indirect_calls_in_func(
                             &mut ir, &module,
                         )
@@ -1970,7 +1999,7 @@ fn compile_wasm_to_aarch64_detailed(
                             if opts.optimize {
                                 opt::prune_early_block_params(&mut ir, Some(&budget))
                                     .map_err(X64CompileError::Failed)?;
-                                if layout.pgo_gen.is_none() && opts.pgo_use.is_none() {
+                                if layout.pgo_gen.is_none() && active_pgo.is_none() {
                                     let _ =
                                         opt::devirtualize_static_single_target_indirect_calls_in_func(
                                             &mut ir, &module,
@@ -2025,7 +2054,7 @@ fn compile_wasm_to_aarch64_detailed(
 
         if layout.pgo_gen.is_some() {
             opt::instrument_pgo(&mut irs, pgo_n_ci_sites).map_err(X64CompileError::Failed)?;
-        } else if let Some(ref prof) = opts.pgo_use
+        } else if let Some(prof) = active_pgo
             && opts.optimize
         {
             let _ = opt::devirtualize_hot_indirect_calls(&mut irs, &module, prof)
@@ -2035,15 +2064,6 @@ fn compile_wasm_to_aarch64_detailed(
         let (effects, own_effs_save) = if opts.optimize && n_defs > 0 {
             if layout.pgo_gen.is_some() {
                 // Keep exact un-inlined call-entry counts during `--pgo-gen`.
-            } else if opts.pgo_use.is_some() && !opts.optimize_for_size {
-                opt::inline_small_helpers_with_pgo(
-                    &mut irs,
-                    &module,
-                    opts.pgo_use.as_ref(),
-                    Some(&budget),
-                )
-                .map_err(X64CompileError::Failed)?;
-                hit_inline_cap = true;
             } else {
                 let mut pre_inst_counts: Vec<usize> = Vec::with_capacity(n_defs);
                 let mut pre_was_inlinable: Vec<bool> = Vec::with_capacity(n_defs);
@@ -2077,21 +2097,45 @@ fn compile_wasm_to_aarch64_detailed(
                     } else {
                         InlineMode::ColdNoCache
                     };
-                    let res = opt::inline_small_helpers_subset_parallel_with_pre(
-                        &mut opt_irs,
-                        &inline_exclusions(&in_cycle, &pre_was_inlinable, opts.optimize_for_size),
-                        &topo,
-                        &counts,
-                        &module,
-                        0,
-                        mode,
-                        n_workers,
-                        Some(&pre_callees),
-                        Some(&pre_inst_counts),
-                        Some(&pre_was_inlinable),
-                        Some(&budget),
-                    )
-                    .map_err(X64CompileError::Failed)?;
+                    let res = if active_pgo.is_some() {
+                        opt::inline_small_helpers_subset_parallel_with_pre_and_pgo(
+                            &mut opt_irs,
+                            &in_cycle,
+                            &topo,
+                            &counts,
+                            &module,
+                            0,
+                            mode,
+                            n_workers,
+                            Some(&pre_callees),
+                            Some(&pre_inst_counts),
+                            Some(&pre_was_inlinable),
+                            active_pgo,
+                            opts.optimize_for_size,
+                            Some(&budget),
+                        )
+                        .map_err(X64CompileError::Failed)?
+                    } else {
+                        opt::inline_small_helpers_subset_parallel_with_pre(
+                            &mut opt_irs,
+                            &inline_exclusions(
+                                &in_cycle,
+                                &pre_was_inlinable,
+                                opts.optimize_for_size,
+                            ),
+                            &topo,
+                            &counts,
+                            &module,
+                            0,
+                            mode,
+                            n_workers,
+                            Some(&pre_callees),
+                            Some(&pre_inst_counts),
+                            Some(&pre_was_inlinable),
+                            Some(&budget),
+                        )
+                        .map_err(X64CompileError::Failed)?
+                    };
                     if let Some(track) = res {
                         hit_inline_cap = track.hit_module_cap;
                         tracking_ok = track.tracking_complete;
@@ -2275,15 +2319,17 @@ fn compile_wasm_to_aarch64_detailed(
             let mut out = Vec::with_capacity(n_defs);
             let mut scratch = Stage2Scratch::default();
             let mut ra_scratch = A64RegAllocScratch::default();
-            for mut ir in irs {
+            for (di, mut ir) in irs.into_iter().enumerate() {
                 if let Some(ref eff) = effects {
-                    optimize_func_stage2_with_fuel(
+                    optimize_func_stage2_with_pgo(
                         &mut ir,
                         &module,
                         eff,
                         opts.spectre_mitigations,
                         opts.optimize_for_size,
                         layout.consume_fuel,
+                        active_pgo,
+                        di as u32,
                         Some(&budget),
                         &mut scratch,
                     )
@@ -2292,9 +2338,10 @@ fn compile_wasm_to_aarch64_detailed(
                 if opts.verify {
                     verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
                 }
-                let alloc = allocate_with_config_and_scratch(
+                let alloc = allocate_with_config_pgo_and_scratch(
                     &ir,
                     alloc_cfg,
+                    active_pgo,
                     Some(&budget),
                     &mut ra_scratch,
                 )
@@ -2346,13 +2393,15 @@ fn compile_wasm_to_aarch64_detailed(
                         }
                         let res = (|| -> Result<A64Asm, X64CompileError> {
                             if let Some(eff) = eff_ref {
-                                optimize_func_stage2_with_fuel(
+                                optimize_func_stage2_with_pgo(
                                     &mut ir,
                                     &module,
                                     eff,
                                     opts.spectre_mitigations,
                                     opts.optimize_for_size,
                                     layout.consume_fuel,
+                                    active_pgo,
+                                    di as u32,
                                     Some(&budget),
                                     &mut scratch,
                                 )
@@ -2361,9 +2410,10 @@ fn compile_wasm_to_aarch64_detailed(
                             if opts.verify {
                                 verify_ir(&ir, &module).map_err(X64CompileError::Failed)?;
                             }
-                            let alloc = allocate_with_config_and_scratch(
+                            let alloc = allocate_with_config_pgo_and_scratch(
                                 &ir,
                                 alloc_cfg,
+                                active_pgo,
                                 Some(&budget),
                                 &mut ra_scratch,
                             )
@@ -2846,7 +2896,7 @@ fn compile_wasm_to_aarch64_detailed(
     }
     let mut a64_text_order = if !defined_order.is_empty() {
         data_order
-    } else if let Some(p) = opts.pgo_use.as_ref() {
+    } else if let Some(p) = active_pgo {
         p.text_layout_order()
     } else if !module.squid_cold_funcs.is_empty() {
         (0..n_defs)

@@ -22,6 +22,7 @@ pub(super) fn try_compile_defs_incremental(
     layout: &CtxLayout,
     ro: &RodataConsts,
     opts: &X64CompileOptions,
+    cross_inlines: &std::collections::BTreeMap<u32, IrFunc>,
     alloc_cfg: AllocConfig,
     n_workers: usize,
     abi_hash: [u8; 32],
@@ -74,6 +75,9 @@ pub(super) fn try_compile_defs_incremental(
         }
     }
     if changed_indices.len() > n_defs / 2 {
+        return Ok(None);
+    }
+    if opts.effective_pgo_profile().is_some() && !changed_indices.is_empty() {
         return Ok(None);
     }
 
@@ -134,9 +138,19 @@ pub(super) fn try_compile_defs_incremental(
                 )
                 .and_then(|mut ir| {
                     opt::prune_early_block_params(&mut ir, Some(budget))?;
-                    if opts.opt && opts.pgo_gen_path.is_none() && opts.pgo_use.is_none() {
+                    if opts.opt
+                        && opts.pgo_gen_path.is_none()
+                        && opts.effective_pgo_profile().is_none()
+                    {
                         let _ = opt::devirtualize_static_single_target_indirect_calls_in_func(
                             &mut ir, module,
+                        )?;
+                    }
+                    if opts.opt && opts.pgo_gen_path.is_none() && !cross_inlines.is_empty() {
+                        let _ = opt::inline_cross_module_leaves_in_func(
+                            &mut ir,
+                            cross_inlines,
+                            Some(budget),
                         )?;
                     }
                     Ok(ir)

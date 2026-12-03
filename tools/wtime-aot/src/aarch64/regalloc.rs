@@ -728,6 +728,18 @@ pub fn allocate_with_config_and_scratch(
     budget: Option<&CompileBudget>,
     scratch: &mut A64RegAllocScratch,
 ) -> Result<A64AllocResult, String> {
+    allocate_with_config_pgo_and_scratch(ir, cfg, None, budget, scratch)
+}
+
+/// Same as [`allocate_with_config_and_scratch`], additionally guiding hot/cold block placement
+/// with `WTPGO2` edge weights when `pgo` is supplied.
+pub fn allocate_with_config_pgo_and_scratch(
+    ir: &IrFunc,
+    cfg: A64AllocConfig,
+    pgo: Option<&crate::pgo::PgoProfile>,
+    budget: Option<&CompileBudget>,
+    scratch: &mut A64RegAllocScratch,
+) -> Result<A64AllocResult, String> {
     let n_blocks = ir.blocks.len();
     let n_vals = ir.val_tys.len();
 
@@ -873,11 +885,15 @@ pub fn allocate_with_config_and_scratch(
         }
     }
 
+    let func_bi = ir.func_index.saturating_sub(cfg.n_imports) as u32;
+    let pgo_edges = pgo.filter(|p| p.has_func_edges(func_bi));
     let cand_score = |cand: u32, placed: &[bool]| -> i32 {
         let cu = cand as usize;
         let mut s = 0i32;
         if is_trap_blk[cu] {
             s += 1000;
+        } else if pgo_edges.is_some_and(|p| p.is_cold_edge_site(func_bi, cand)) {
+            s += 400;
         }
         let cbb = &ir.blocks[cu];
         let backedges_to_placed_hdr = succs_of(cu)
@@ -916,7 +932,11 @@ pub fn allocate_with_config_and_scratch(
             if placed[seed as usize] {
                 continue;
             }
-            if pass == 0 && seed != 0 && is_trap_blk[seed as usize] {
+            if pass == 0
+                && seed != 0
+                && (is_trap_blk[seed as usize]
+                    || pgo_edges.is_some_and(|p| p.is_cold_edge_site(func_bi, seed)))
+            {
                 continue;
             }
             let mut cur = seed;
@@ -939,6 +959,16 @@ pub fn allocate_with_config_and_scratch(
                             (true, true) => {
                                 let mut ts = cand_score(then_bb.0, placed);
                                 let mut es = cand_score(else_bb.0, placed);
+                                if let Some(p) = pgo_edges
+                                    && let Some(prefer_then) =
+                                        p.preferred_branch_succ(func_bi, cur, then_bb.0, else_bb.0)
+                                {
+                                    if prefer_then {
+                                        ts -= 600;
+                                    } else {
+                                        es -= 600;
+                                    }
+                                }
                                 let resolve_merge = |b: u32| -> u32 {
                                     let bb = &ir.blocks[b as usize];
                                     if bb.params.is_empty()

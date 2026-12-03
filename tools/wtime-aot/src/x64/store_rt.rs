@@ -1183,6 +1183,42 @@ pub fn build_store_rodata(
         0
     };
 
+    // Transform `raw_type_groups` for `wtime-aot-host`: materialize every Wasm `(descriptor $d)`
+    // clause as an implicit immutable non-null `(ref (exact $d))` field at index 0 (byte offset `+8`)
+    // so `wtime-aot-host`'s existing Mark-Sweep/Cheney GC, write barriers, `StoreTypeDesc`, and
+    // `StoreSnapshot` automatically trace and relocate descriptor objects with zero host edits.
+    let store_type_groups: Vec<TypeGroup> = module
+        .raw_type_groups
+        .iter()
+        .map(|tg| TypeGroup {
+            explicit: tg.explicit,
+            types: tg
+                .types
+                .iter()
+                .map(|st| {
+                    let mut st_out = st.clone();
+                    if let Some(desc_ti) = st_out.descriptor
+                        && let CompositeType::Struct(ref mut s) = st_out.composite
+                    {
+                        s.fields.insert(
+                            0,
+                            FieldType {
+                                storage: StorageType::Val(ValType::Ref(RefType::new(
+                                    false,
+                                    HeapType::ExactDefined(desc_ti),
+                                ))),
+                                mutable: false,
+                            },
+                        );
+                    }
+                    st_out.descriptor = None;
+                    st_out.describes = None;
+                    st_out
+                })
+                .collect(),
+        })
+        .collect();
+
     let mut meta = StoreModuleMeta {
         abi_version: STORE_ABI_VERSION,
         uses_gc: module.uses_gc,
@@ -1194,7 +1230,7 @@ pub fn build_store_rodata(
         n_defs: n_defs as u32,
         n_local_canon: module.gc_canon_types.len() as u32,
         start_func: module.start,
-        raw_type_groups: module.raw_type_groups.clone(),
+        raw_type_groups: store_type_groups,
         type_canon: module.type_canon.clone(),
         func_type_idx: module.func_type_idx.clone(),
         import_order: module.import_order.clone(),
@@ -2523,6 +2559,7 @@ fn emit_store_init_instance(
     let lbl_trap_oob = a.new_label();
     let lbl_trap_table_oob = a.new_label();
     let lbl_trap_alloc = a.new_label();
+    let lbl_trap_null = a.new_label();
     let lbl_done = a.new_label();
 
     // Save SysV callee-saved regs (6 pushes = 48B; entry rsp % 16 == 8 -> after 6 pushes rsp % 16 == 8).
@@ -2669,6 +2706,7 @@ fn emit_store_init_instance(
     // 3. Evaluate GC const expressions (runtime globals, runtime table inits, active/passive GC elem segs).
     let mut need_table_oob = false;
     let mut need_alloc_trap = false;
+    let mut need_null_trap = false;
     let mut need_oob = false;
     if module.uses_gc {
         gc_rt::emit_gc_const_inits(
@@ -2677,8 +2715,10 @@ fn emit_store_init_instance(
             layout,
             lbl_trap_table_oob,
             lbl_trap_alloc,
+            lbl_trap_null,
             &mut need_table_oob,
             &mut need_alloc_trap,
+            &mut need_null_trap,
         )?;
     }
 
@@ -2824,6 +2864,11 @@ fn emit_store_init_instance(
     if need_alloc_trap {
         a.bind(lbl_trap_alloc);
         a.mov_ri32(Gp::R11, u32::from(TRAP_ALLOC_FAILED));
+        a.jmp(lbl_done);
+    }
+    if need_null_trap {
+        a.bind(lbl_trap_null);
+        a.mov_ri32(Gp::R11, u32::from(crate::x64::TRAP_INDIRECT_CALL));
         a.jmp(lbl_done);
     }
 

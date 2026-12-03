@@ -156,9 +156,28 @@ fn gc_heap_implies(
             .get(canon_id as usize)
             .is_some_and(|gt| matches!(gt.composite, GcCompositeInfo::Array { .. })),
         (
-            GcHeapTarget::Concrete { canon_id: tc, .. },
-            GcHeapTarget::Concrete { canon_id: uc, .. },
-        ) => gc_canon_is_subtype_of(module, tc, uc),
+            GcHeapTarget::Concrete {
+                canon_id: tc,
+                exact: te,
+                ..
+            },
+            GcHeapTarget::Concrete {
+                canon_id: uc,
+                exact: ue,
+                ..
+            },
+        ) => {
+            if ue {
+                tc == uc
+                    && (te
+                        || module
+                            .gc_canon_types
+                            .get(tc as usize)
+                            .is_some_and(|gt| gt.is_final))
+            } else {
+                gc_canon_is_subtype_of(module, tc, uc)
+            }
+        }
         _ => false,
     }
 }
@@ -207,9 +226,27 @@ fn gc_heap_disjoint(
             .get(canon_id as usize)
             .is_some_and(|gt| !matches!(gt.composite, GcCompositeInfo::Array { .. })),
         (
-            GcHeapTarget::Concrete { canon_id: tc, .. },
-            GcHeapTarget::Concrete { canon_id: uc, .. },
-        ) => !gc_canon_is_subtype_of(module, tc, uc) && !gc_canon_is_subtype_of(module, uc, tc),
+            GcHeapTarget::Concrete {
+                canon_id: tc,
+                exact: te,
+                ..
+            },
+            GcHeapTarget::Concrete {
+                canon_id: uc,
+                exact: ue,
+                ..
+            },
+        ) => {
+            if te && ue {
+                tc != uc
+            } else if te {
+                !gc_canon_is_subtype_of(module, tc, uc)
+            } else if ue {
+                !gc_canon_is_subtype_of(module, uc, tc)
+            } else {
+                !gc_canon_is_subtype_of(module, tc, uc) && !gc_canon_is_subtype_of(module, uc, tc)
+            }
+        }
         _ => false,
     }
 }
@@ -682,8 +719,15 @@ impl<'a> GvnState<'a> {
                     ),
                     GcHeapTarget::Concrete {
                         canon_id: target_cid,
+                        exact: target_exact,
                         ..
-                    } => gc_canon_is_subtype_of(self.module, cid, target_cid),
+                    } => {
+                        if target_exact {
+                            cid == target_cid
+                        } else {
+                            gc_canon_is_subtype_of(self.module, cid, target_cid)
+                        }
+                    }
                     _ => false,
                 },
             });
