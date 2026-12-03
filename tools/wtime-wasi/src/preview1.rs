@@ -12,10 +12,12 @@ use wtime_types::{FuncType, ValType};
 use crate::WasiCtx;
 use crate::clock::WasiClock;
 use crate::fs_sandbox::{
-    FileStat, apply_file_times, collect_dir_entries, file_pread, file_pwrite, io_err_to_errno,
-    metadata_to_filestat, resolve_sandboxed_path, symlink_escapes_root,
+    FileStat, apply_file_times, apply_no_follow, collect_dir_entries, file_pread, file_pwrite,
+    io_err_to_errno, metadata_to_filestat, open_append_handle, open_sandboxed_file,
+    resolve_sandboxed_path, symlink_escapes_root, verify_opened_file_within_root,
 };
 use crate::state::{DirEntry, FdEntry, FileEntry, PROC_EXIT_TRAP_PREFIX, WasiState};
+use crate::stdio::PollStatus;
 use crate::types::{
     ClockId, DirPerms, Errno, FilePerms, FileType, WASI_SNAPSHOT_PREVIEW1, fdflags, lookupflags,
     oflags, poll, rights, whence,
@@ -787,35 +789,75 @@ fn fd_write(caller: &mut Caller<'_>, state: &Mutex<WasiState>, args: &[Value]) -
     if let FdEntry::File(f) = entry
         && (f.flags & fdflags::APPEND) != 0
     {
-        f.file.seek(SeekFrom::End(0)).map_err(io_err_to_errno)?;
-    }
+        if f.append_file.is_none() {
+            f.append_file = Some(open_append_handle(&f.path, &f.root_canonical, &f.file)?);
+        }
+        let append_file = f.append_file.as_mut().expect("append handle initialized");
+        let mut wrote_any = false;
+        let mut pending = Vec::new();
 
-    'iov: for (ptr, len) in iovs {
-        let mut remaining = len as usize;
-        let mut cursor = ptr;
-        while remaining > 0 {
-            let step = remaining.min(IO_CHUNK_BYTES);
-            let data = read_mem(caller.store(), mem, cursor, step)?;
-            let n = match entry {
-                FdEntry::Stdout { stream, .. } => stream.write_bytes(&data)?,
-                FdEntry::File(f) => f.file.write(&data).map_err(io_err_to_errno)?,
-                FdEntry::Dir(_) => return Err(Errno::IsDir.into()),
-                FdEntry::Stdin { .. } => return Err(Errno::NotCapable.into()),
-            };
-            total_written = total_written.saturating_add(n as u32);
-            cursor = cursor.wrapping_add(n as u32);
-            remaining -= n;
-            if n < step {
-                break 'iov;
+        'iov: for (ptr, len) in iovs {
+            let mut remaining = len as usize;
+            let mut cursor = ptr;
+            while remaining > 0 {
+                if pending.len() >= IO_CHUNK_BYTES {
+                    let n = append_file.write(&pending).map_err(io_err_to_errno)?;
+                    wrote_any |= n > 0;
+                    total_written = total_written.saturating_add(n as u32);
+                    if n < pending.len() {
+                        pending.clear();
+                        break 'iov;
+                    }
+                    pending.clear();
+                }
+                let step = remaining.min(IO_CHUNK_BYTES - pending.len());
+                let data = read_mem(caller.store(), mem, cursor, step)?;
+                pending.extend_from_slice(&data);
+                cursor = cursor.wrapping_add(step as u32);
+                remaining -= step;
             }
         }
-    }
-
-    if let FdEntry::File(f) = entry {
+        if !pending.is_empty() {
+            let n = append_file.write(&pending).map_err(io_err_to_errno)?;
+            wrote_any |= n > 0;
+            total_written = total_written.saturating_add(n as u32);
+        }
+        if wrote_any && let Ok(pos) = append_file.stream_position() {
+            let _ = f.file.seek(SeekFrom::Start(pos));
+        }
         if (f.flags & fdflags::SYNC) != 0 {
-            f.file.sync_all().map_err(io_err_to_errno)?;
+            append_file.sync_all().map_err(io_err_to_errno)?;
         } else if (f.flags & fdflags::DSYNC) != 0 {
-            f.file.sync_data().map_err(io_err_to_errno)?;
+            append_file.sync_data().map_err(io_err_to_errno)?;
+        }
+    } else {
+        'iov: for (ptr, len) in iovs {
+            let mut remaining = len as usize;
+            let mut cursor = ptr;
+            while remaining > 0 {
+                let step = remaining.min(IO_CHUNK_BYTES);
+                let data = read_mem(caller.store(), mem, cursor, step)?;
+                let n = match entry {
+                    FdEntry::Stdout { stream, .. } => stream.write_bytes(&data)?,
+                    FdEntry::File(f) => f.file.write(&data).map_err(io_err_to_errno)?,
+                    FdEntry::Dir(_) => return Err(Errno::IsDir.into()),
+                    FdEntry::Stdin { .. } => return Err(Errno::NotCapable.into()),
+                };
+                total_written = total_written.saturating_add(n as u32);
+                cursor = cursor.wrapping_add(n as u32);
+                remaining -= n;
+                if n < step {
+                    break 'iov;
+                }
+            }
+        }
+
+        if let FdEntry::File(f) = entry {
+            if (f.flags & fdflags::SYNC) != 0 {
+                f.file.sync_all().map_err(io_err_to_errno)?;
+            } else if (f.flags & fdflags::DSYNC) != 0 {
+                f.file.sync_data().map_err(io_err_to_errno)?;
+            }
         }
     }
 
@@ -1028,6 +1070,13 @@ fn fd_fdstat_set_flags(
         return Err(Errno::IsDir.into());
     }
     entry.require_right(rights::FD_FDSTAT_SET_FLAGS)?;
+    if let FdEntry::File(f) = entry
+        && (flags & fdflags::APPEND) != 0
+        && (f.rights_base & rights::FD_WRITE) != 0
+        && f.append_file.is_none()
+    {
+        f.append_file = Some(open_append_handle(&f.path, &f.root_canonical, &f.file)?);
+    }
     entry.set_flags(flags);
     Ok(())
 }
@@ -1437,10 +1486,21 @@ fn path_open(caller: &mut Caller<'_>, state: &Mutex<WasiState>, args: &[Value]) 
         if symlink_escapes_root(&root_canon, &resolved.path) {
             return Err(Errno::NotCapable.into());
         }
+        if want_creat && want_excl {
+            return Err(Errno::Exist.into());
+        }
         return Err(Errno::Loop.into());
     }
 
     let existing_meta = fs::symlink_metadata(&resolved.path).ok();
+    if let Some(meta) = &existing_meta
+        && meta.file_type().is_symlink()
+    {
+        if symlink_escapes_root(&root_canon, &resolved.path) {
+            return Err(Errno::NotCapable.into());
+        }
+        return Err(Errno::Loop.into());
+    }
     if let Some(meta) = &existing_meta
         && meta.is_dir()
     {
@@ -1481,26 +1541,28 @@ fn path_open(caller: &mut Caller<'_>, state: &Mutex<WasiState>, args: &[Value]) 
     let open_write = want_write || want_creat || want_trunc;
     let open_read = want_read || !open_write;
 
-    let mut opts = OpenOptions::new();
-    opts.read(open_read);
-    if want_creat && want_excl {
-        opts.write(true).create_new(true);
-    } else {
-        opts.write(open_write)
-            .create(want_creat)
-            .truncate(want_trunc);
-    }
-
-    let file = opts.open(&resolved.path).map_err(io_err_to_errno)?;
-    let canon = fs::canonicalize(&resolved.path).map_err(io_err_to_errno)?;
-    if !canon.starts_with(&root_canon) {
-        return Err(Errno::NotCapable.into());
-    }
+    let (file, canon) = open_sandboxed_file(
+        &resolved.path,
+        &root_canon,
+        open_read,
+        open_write,
+        want_creat,
+        want_excl,
+        want_trunc,
+    )?;
 
     let eff_base = fs_rights_base & dir_inheriting & rights::file_base_rights(file_perms);
     let eff_inh = fs_rights_inheriting & dir_inheriting;
+    let append_file = if (fdflags & fdflags::APPEND) != 0 && (eff_base & rights::FD_WRITE) != 0 {
+        Some(open_append_handle(&canon, &root_canon, &file)?)
+    } else {
+        None
+    };
+
     let new_fd = lock_state(state)?.allocate_fd(FdEntry::File(FileEntry {
         file,
+        append_file,
+        root_canonical: root_canon,
         path: canon,
         rights_base: eff_base,
         rights_inheriting: eff_inh,
@@ -1563,10 +1625,22 @@ fn path_filestat_set_times(
         (r, b, guard.clock.peek_ns(ClockId::Realtime))
     };
     let resolved = resolve_sandboxed_path(&root_canon, &base_canon, &guest_path, follow, false)?;
-    let file = OpenOptions::new()
-        .write(true)
-        .open(&resolved.path)
-        .map_err(io_err_to_errno)?;
+    if resolved.is_existing_symlink {
+        return Err(Errno::NotSup.into());
+    }
+    let meta = fs::symlink_metadata(&resolved.path).map_err(io_err_to_errno)?;
+    if meta.file_type().is_symlink() {
+        return Err(if follow { Errno::Loop } else { Errno::NotSup }.into());
+    }
+    if meta.is_dir() {
+        return Err(Errno::NotSup.into());
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    apply_no_follow(&mut opts);
+    let file = opts.open(&resolved.path).map_err(io_err_to_errno)?;
+    verify_opened_file_within_root(&file, &resolved.path, &root_canon)?;
     apply_file_times(&file, atim, mtim, fst_flags, now_ns)?;
     Ok(())
 }
@@ -1587,7 +1661,7 @@ fn path_create_directory(
         get_dir_snapshot(&guard, fd, rights::PATH_CREATE_DIRECTORY, true)?
     };
     let resolved = resolve_sandboxed_path(&root_canon, &base_canon, &guest_path, false, true)?;
-    if resolved.path == root_canon {
+    if resolved.path == root_canon || resolved.is_existing_symlink {
         return Err(Errno::Exist.into());
     }
     fs::create_dir(&resolved.path).map_err(io_err_to_errno)?;
@@ -1903,16 +1977,24 @@ fn poll_oneoff(
                             } else {
                                 match entry {
                                     FdEntry::Stdin { stream, .. } => {
-                                        let (nbytes, hangup) = stream.poll_read_state();
-                                        PollEvent {
-                                            userdata,
-                                            error: Errno::Success,
-                                            event_type: poll::EVENTTYPE_FD_READ,
-                                            nbytes,
-                                            flags: if hangup {
-                                                poll::EVENTRWFLAGS_FD_READWRITE_HANGUP
-                                            } else {
-                                                0
+                                        match stream.poll_read_ready() {
+                                            PollStatus::Ready { nbytes, hangup } => PollEvent {
+                                                userdata,
+                                                error: Errno::Success,
+                                                event_type: poll::EVENTTYPE_FD_READ,
+                                                nbytes,
+                                                flags: if hangup {
+                                                    poll::EVENTRWFLAGS_FD_READWRITE_HANGUP
+                                                } else {
+                                                    0
+                                                },
+                                            },
+                                            PollStatus::Unsupported => PollEvent {
+                                                userdata,
+                                                error: Errno::NoSys,
+                                                event_type: poll::EVENTTYPE_FD_READ,
+                                                nbytes: 0,
+                                                flags: 0,
                                             },
                                         }
                                     }

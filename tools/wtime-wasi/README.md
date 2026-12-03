@@ -38,6 +38,20 @@ fn run_wasi(wasm_bytes: &[u8], sandbox_dir: &Path) -> Result<(i32, String), Box<
 }
 ```
 
+## Security & Confinement Threat Model
+
+Because `wtime-wasi` enforces `#![forbid(unsafe_code)]` with zero external dependencies, all filesystem operations use Rust's standard library rather than `unsafe` descriptor-relative kernel confinement syscalls (`openat2(..., RESOLVE_BENEATH)`).
+
+Within that constraint, `wtime-wasi` applies defense-in-depth confinement:
+
+- Guest paths are resolved component-by-component against the canonicalized preopen root, rejecting absolute paths, `..` escapes, and symlink escapes with `ENOTCAPABLE`.
+- On Unix, resolved file opens pass `O_NOFOLLOW` so a concurrently substituted final-component symlink cannot be followed by the kernel.
+- Destructive file operations (`O_TRUNC` truncation via `File::set_len(0)` and `path_filestat_set_times`) occur only after post-open canonical confinement verification (and Unix `(dev, ino)` identity verification) succeeds.
+- File creation uses atomic exclusive `create_new(true)` after re-verifying parent confinement rather than opening with `O_CREAT | O_TRUNC`.
+- `FdFlags::APPEND` writes execute through a dedicated OS `O_APPEND` handle so concurrent writers cannot overwrite each other, while `fd_pwrite` remains strictly positional on the primary handle.
+
+**Host-concurrency assumption**: Without kernel-enforced `openat2`/`RESOLVE_BENEATH`, path-based host calls cannot completely prevent host-side TOCTOU races if an untrusted host process concurrently mutates directory layout (e.g., renaming ancestor directories or swapping intermediate directories for symlinks) inside a preopened tree. Preopened host directories MUST NOT be concurrently mutated by untrusted host processes.
+
 ## Verification
 
 ```bash

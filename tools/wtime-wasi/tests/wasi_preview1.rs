@@ -10,8 +10,8 @@ use wtime_runtime::{
 use wtime_wasi::{
     ClockId, DeterministicClock, DirPerms, Errno, FilePerms, FileType, MemoryPipe, RandomSource,
     WASI_SNAPSHOT_PREVIEW1, WasiClock, WasiCtx, WasiCtxBuilder, WasiExit, add_to_linker, fdflags,
-    instantiate_wasi, lookupflags, oflags, poll, register_wasi_preview1, rights, run_wasi_start,
-    whence,
+    fstflags, instantiate_wasi, lookupflags, oflags, poll, register_wasi_preview1, rights,
+    run_wasi_start, whence,
 };
 
 // -----------------------------------------------------------------------------
@@ -212,6 +212,11 @@ const ALL_WASI_IMPORTS: &[ImportSpec] = &[
     ImportSpec {
         name: "path_filestat_get",
         params: &[I32, I32, I32, I32, I32],
+        results: &[I32],
+    },
+    ImportSpec {
+        name: "path_filestat_set_times",
+        params: &[I32, I32, I32, I32, I64, I64, I32],
         results: &[I32],
     },
     ImportSpec {
@@ -1984,4 +1989,755 @@ fn missing_memory_attachment_returns_host_error() {
         .unwrap_err();
     assert_eq!(err.kind, wtime_types::ErrorKind::Host);
     assert!(err.message.contains("memory not attached"));
+}
+
+// -----------------------------------------------------------------------------
+// 8. Security audit regression tests
+// -----------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn path_filestat_set_times_nofollow_does_not_modify_symlink_targets() {
+    use std::fs::{FileTimes, OpenOptions};
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let outer = TempDir::new("set-times-nofollow");
+    let sandbox = outer.path().join("jail");
+    fs::create_dir_all(&sandbox).unwrap();
+
+    let outside_file = outer.path().join("outside_secret.txt");
+    let inside_file = sandbox.join("inside.txt");
+    fs::write(&outside_file, "SECRET").unwrap();
+    fs::write(&inside_file, "INSIDE").unwrap();
+
+    let initial_time = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    let initial_times = FileTimes::new()
+        .set_accessed(initial_time)
+        .set_modified(initial_time);
+    OpenOptions::new()
+        .write(true)
+        .open(&outside_file)
+        .unwrap()
+        .set_times(initial_times)
+        .unwrap();
+    OpenOptions::new()
+        .write(true)
+        .open(&inside_file)
+        .unwrap()
+        .set_times(initial_times)
+        .unwrap();
+
+    let outside_before_mtime = fs::metadata(&outside_file).unwrap().modified().unwrap();
+    let outside_before_atime = fs::metadata(&outside_file).unwrap().accessed().unwrap();
+    let inside_before_mtime = fs::metadata(&inside_file).unwrap().modified().unwrap();
+
+    symlink("../outside_secret.txt", sandbox.join("escape_rel")).unwrap();
+    symlink(&outside_file, sandbox.join("escape_abs")).unwrap();
+    symlink("inside.txt", sandbox.join("inside_link")).unwrap();
+
+    let ctx = WasiCtxBuilder::new()
+        .preopened_dir(&sandbox, "/jail", DirPerms::all(), FilePerms::all())
+        .unwrap()
+        .build();
+    let mut h = Harness::new(ctx);
+
+    let new_ts_ns: u64 = 1_700_000_000 * 1_000_000_000;
+    let flags = (fstflags::ATIM | fstflags::MTIM) as i32;
+
+    // SYMLINK_FOLLOW = 0 on symlinks pointing outside the preopen MUST NOT follow them!
+    for link_name in ["escape_rel", "escape_abs"] {
+        h.write(0x100, link_name.as_bytes());
+        let errno = h.call_errno(
+            "path_filestat_set_times",
+            &[
+                Value::I32(3),
+                Value::I32(0), // SYMLINK_FOLLOW clear
+                Value::I32(0x100),
+                Value::I32(link_name.len() as i32),
+                Value::I64(new_ts_ns as i64),
+                Value::I64(new_ts_ns as i64),
+                Value::I32(flags),
+            ],
+        );
+        assert_eq!(
+            errno,
+            Errno::NotSup.raw(),
+            "path_filestat_set_times(NOFOLLOW, {link_name}) returned {errno}"
+        );
+        assert_eq!(
+            fs::metadata(&outside_file).unwrap().modified().unwrap(),
+            outside_before_mtime
+        );
+        assert_eq!(
+            fs::metadata(&outside_file).unwrap().accessed().unwrap(),
+            outside_before_atime
+        );
+
+        // With SYMLINK_FOLLOW set, escaping symlinks must return ENOTCAPABLE and not touch target.
+        let follow_errno = h.call_errno(
+            "path_filestat_set_times",
+            &[
+                Value::I32(3),
+                Value::I32(lookupflags::SYMLINK_FOLLOW as i32),
+                Value::I32(0x100),
+                Value::I32(link_name.len() as i32),
+                Value::I64(new_ts_ns as i64),
+                Value::I64(new_ts_ns as i64),
+                Value::I32(flags),
+            ],
+        );
+        assert_eq!(follow_errno, Errno::NotCapable.raw());
+        assert_eq!(
+            fs::metadata(&outside_file).unwrap().modified().unwrap(),
+            outside_before_mtime
+        );
+    }
+
+    // SYMLINK_FOLLOW = 0 on an internal symlink must also return ENOTSUP without touching target.
+    h.write(0x100, b"inside_link");
+    assert_eq!(
+        h.call_errno(
+            "path_filestat_set_times",
+            &[
+                Value::I32(3),
+                Value::I32(0),
+                Value::I32(0x100),
+                Value::I32(11),
+                Value::I64(new_ts_ns as i64),
+                Value::I64(new_ts_ns as i64),
+                Value::I32(flags),
+            ],
+        ),
+        Errno::NotSup.raw()
+    );
+    assert_eq!(
+        fs::metadata(&inside_file).unwrap().modified().unwrap(),
+        inside_before_mtime
+    );
+
+    // SYMLINK_FOLLOW = 1 on a valid internal symlink resolves inside the sandbox and succeeds.
+    assert_eq!(
+        h.call_errno(
+            "path_filestat_set_times",
+            &[
+                Value::I32(3),
+                Value::I32(lookupflags::SYMLINK_FOLLOW as i32),
+                Value::I32(0x100),
+                Value::I32(11),
+                Value::I64(new_ts_ns as i64),
+                Value::I64(new_ts_ns as i64),
+                Value::I32(flags),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    let updated_mtime = fs::metadata(&inside_file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(updated_mtime, 1_700_000_000);
+
+    // Regular file directly with SYMLINK_FOLLOW = 0 succeeds as well.
+    let newer_ts_ns: u64 = 1_710_000_000 * 1_000_000_000;
+    h.write(0x100, b"inside.txt");
+    assert_eq!(
+        h.call_errno(
+            "path_filestat_set_times",
+            &[
+                Value::I32(3),
+                Value::I32(0),
+                Value::I32(0x100),
+                Value::I32(10),
+                Value::I64(newer_ts_ns as i64),
+                Value::I64(newer_ts_ns as i64),
+                Value::I32(flags),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    let updated_mtime_2 = fs::metadata(&inside_file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    assert_eq!(updated_mtime_2, 1_710_000_000);
+
+    drop(h);
+}
+
+#[test]
+fn path_open_create_trunc_and_excl_preserve_confinement() {
+    let outer = TempDir::new("open-trunc-creat");
+    let sandbox = outer.path().join("jail");
+    fs::create_dir_all(&sandbox).unwrap();
+    fs::write(sandbox.join("existing.txt"), "keep-until-trunc").unwrap();
+    let outside_file = outer.path().join("outside.txt");
+    fs::write(&outside_file, "OUTSIDE_INTACT").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("../outside.txt", sandbox.join("esc_link")).unwrap();
+        symlink("created_via_link.txt", sandbox.join("dangling_internal")).unwrap();
+        symlink("../outside_new.txt", sandbox.join("dangling_escape")).unwrap();
+    }
+
+    let ctx = WasiCtxBuilder::new()
+        .preopened_dir(&sandbox, "/jail", DirPerms::all(), FilePerms::all())
+        .unwrap()
+        .build();
+    let mut h = Harness::new(ctx);
+    let rw_rights = rights::file_base_rights(FilePerms::all());
+
+    // O_CREAT | O_EXCL | O_TRUNC on existing file MUST fail with EEXIST and NOT truncate it.
+    let (e_excl, _) = h.path_open(
+        3,
+        0,
+        "existing.txt",
+        oflags::CREAT | oflags::EXCL | oflags::TRUNC,
+        rw_rights,
+        0,
+        0,
+    );
+    assert_eq!(e_excl, Errno::Exist.raw());
+    assert_eq!(
+        fs::read_to_string(sandbox.join("existing.txt")).unwrap(),
+        "keep-until-trunc"
+    );
+
+    // O_CREAT | O_TRUNC on existing file truncates only after post-open verification.
+    let (e_trunc, fd) = h.path_open(
+        3,
+        0,
+        "existing.txt",
+        oflags::CREAT | oflags::TRUNC,
+        rw_rights,
+        0,
+        0,
+    );
+    assert_eq!(e_trunc, Errno::Success.raw());
+    assert_eq!(
+        fs::read_to_string(sandbox.join("existing.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        h.call_errno("fd_close", &[Value::I32(fd as i32)]),
+        Errno::Success.raw()
+    );
+
+    // O_CREAT without O_EXCL on a missing file creates it atomically.
+    let (e_new, fd2) = h.path_open(
+        3,
+        0,
+        "brand_new.txt",
+        oflags::CREAT | oflags::TRUNC,
+        rw_rights,
+        0,
+        0,
+    );
+    assert_eq!(e_new, Errno::Success.raw());
+    assert!(sandbox.join("brand_new.txt").exists());
+    assert_eq!(
+        h.call_errno("fd_close", &[Value::I32(fd2 as i32)]),
+        Errno::Success.raw()
+    );
+
+    // Cross-platform path_filestat_set_times sanity: updates in-sandbox file, blocks escape.
+    h.write(0x100, b"brand_new.txt");
+    let ts_ns: u64 = 1_705_000_000 * 1_000_000_000;
+    assert_eq!(
+        h.call_errno(
+            "path_filestat_set_times",
+            &[
+                Value::I32(3),
+                Value::I32(0),
+                Value::I32(0x100),
+                Value::I32(13),
+                Value::I64(ts_ns as i64),
+                Value::I64(ts_ns as i64),
+                Value::I32((fstflags::ATIM | fstflags::MTIM) as i32),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    h.write(0x120, b"../outside.txt");
+    assert_eq!(
+        h.call_errno(
+            "path_filestat_set_times",
+            &[
+                Value::I32(3),
+                Value::I32(0),
+                Value::I32(0x120),
+                Value::I32(14),
+                Value::I64(ts_ns as i64),
+                Value::I64(ts_ns as i64),
+                Value::I32((fstflags::ATIM | fstflags::MTIM) as i32),
+            ],
+        ),
+        Errno::NotCapable.raw()
+    );
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "OUTSIDE_INTACT");
+
+    #[cfg(unix)]
+    {
+        // Escaping symlink with O_CREAT | O_TRUNC never truncates outside file.
+        for dirflags in [0, lookupflags::SYMLINK_FOLLOW] {
+            let (e, _) = h.path_open(
+                3,
+                dirflags,
+                "esc_link",
+                oflags::CREAT | oflags::TRUNC,
+                rw_rights,
+                0,
+                0,
+            );
+            assert_eq!(e, Errno::NotCapable.raw());
+            assert_eq!(fs::read_to_string(&outside_file).unwrap(), "OUTSIDE_INTACT");
+        }
+
+        // Dangling internal symlink with SYMLINK_FOLLOW + O_CREAT creates inside sandbox.
+        let (e_int, fd_int) = h.path_open(
+            3,
+            lookupflags::SYMLINK_FOLLOW,
+            "dangling_internal",
+            oflags::CREAT | oflags::TRUNC,
+            rw_rights,
+            0,
+            0,
+        );
+        assert_eq!(e_int, Errno::Success.raw());
+        assert!(sandbox.join("created_via_link.txt").exists());
+        assert_eq!(
+            h.call_errno("fd_close", &[Value::I32(fd_int as i32)]),
+            Errno::Success.raw()
+        );
+
+        // Dangling escaping symlink with SYMLINK_FOLLOW + O_CREAT is blocked.
+        let (e_esc_new, _) = h.path_open(
+            3,
+            lookupflags::SYMLINK_FOLLOW,
+            "dangling_escape",
+            oflags::CREAT,
+            rw_rights,
+            0,
+            0,
+        );
+        assert_eq!(e_esc_new, Errno::NotCapable.raw());
+        assert!(!outer.path().join("outside_new.txt").exists());
+    }
+
+    drop(h);
+}
+
+#[test]
+fn append_fd_write_uses_os_append_and_fd_pwrite_stays_positional() {
+    use std::collections::BTreeSet;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let dir = TempDir::new("os-append");
+    let log_path = dir.path().join("append.log");
+    let ctx = WasiCtxBuilder::new()
+        .preopened_dir(dir.path(), "/work", DirPerms::all(), FilePerms::all())
+        .unwrap()
+        .build();
+    let mut h = Harness::new(ctx);
+    let rw_rights = rights::file_base_rights(FilePerms::all());
+
+    // Open with fdflags::APPEND directly via path_open.
+    let (e_open, fd) = h.path_open(
+        3,
+        0,
+        "append.log",
+        oflags::CREAT | oflags::TRUNC,
+        rw_rights,
+        0,
+        fdflags::APPEND,
+    );
+    assert_eq!(e_open, Errno::Success.raw());
+
+    // Initial write "AAAA\n" (5 bytes).
+    h.write(0x100, b"AAAA\n");
+    h.write_iov(0x200, &[(0x100, 5)]);
+    assert_eq!(
+        h.call_errno(
+            "fd_write",
+            &[
+                Value::I32(fd as i32),
+                Value::I32(0x200),
+                Value::I32(1),
+                Value::I32(0x280),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    assert_eq!(h.read_u32(0x280), 5);
+
+    // Deterministic interleave: guest seeks to 0, external host appends, guest writes scatter iovecs.
+    assert_eq!(
+        h.call_errno(
+            "fd_seek",
+            &[
+                Value::I32(fd as i32),
+                Value::I64(0),
+                Value::I32(whence::SET as i32),
+                Value::I32(0x290),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    {
+        let mut host = OpenOptions::new().append(true).open(&log_path).unwrap();
+        host.write_all(b"HOST0\n").unwrap();
+    }
+    h.write(0x120, b"GUE");
+    h.write(0x130, b"ST0\n");
+    h.write_iov(0x200, &[(0x120, 3), (0x130, 4)]);
+    assert_eq!(
+        h.call_errno(
+            "fd_write",
+            &[
+                Value::I32(fd as i32),
+                Value::I32(0x200),
+                Value::I32(2),
+                Value::I32(0x280),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    assert_eq!(h.read_u32(0x280), 7);
+    assert_eq!(
+        fs::read_to_string(&log_path).unwrap(),
+        "AAAA\nHOST0\nGUEST0\n"
+    );
+    assert_eq!(
+        h.call_errno("fd_tell", &[Value::I32(fd as i32), Value::I32(0x290)]),
+        Errno::Success.raw()
+    );
+    assert_eq!(h.read_u64(0x290), 18);
+
+    // Concurrent stress: host thread appends 200 lines while guest appends 200 lines (seeking to 0).
+    let count = 200usize;
+    let barrier = Arc::new(Barrier::new(2));
+    let host_barrier = Arc::clone(&barrier);
+    let host_path = log_path.clone();
+    let host_thread = thread::spawn(move || {
+        let mut host = OpenOptions::new().append(true).open(&host_path).unwrap();
+        host_barrier.wait();
+        for i in 0..count {
+            let line = format!("H:{i:04}\n");
+            host.write_all(line.as_bytes()).unwrap();
+        }
+    });
+
+    barrier.wait();
+    for i in 0..count {
+        if i % 4 == 0 {
+            assert_eq!(
+                h.call_errno(
+                    "fd_seek",
+                    &[
+                        Value::I32(fd as i32),
+                        Value::I64(0),
+                        Value::I32(whence::SET as i32),
+                        Value::I32(0x290),
+                    ],
+                ),
+                Errno::Success.raw()
+            );
+        }
+        let line = format!("G:{i:04}\n");
+        h.write(0x300, line.as_bytes());
+        h.write_iov(0x200, &[(0x300, line.len() as u32)]);
+        assert_eq!(
+            h.call_errno(
+                "fd_write",
+                &[
+                    Value::I32(fd as i32),
+                    Value::I32(0x200),
+                    Value::I32(1),
+                    Value::I32(0x280),
+                ],
+            ),
+            Errno::Success.raw()
+        );
+        assert_eq!(h.read_u32(0x280), line.len() as u32);
+    }
+    host_thread.join().unwrap();
+
+    let contents = fs::read_to_string(&log_path).unwrap();
+    let expected_len = 18 + (count * 2) * 7;
+    assert_eq!(
+        contents.len(),
+        expected_len,
+        "concurrent APPEND writes must never lose or overwrite bytes"
+    );
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(lines[0], "AAAA");
+    assert_eq!(lines[1], "HOST0");
+    assert_eq!(lines[2], "GUEST0");
+    let concurrent_set: BTreeSet<&str> = lines[3..].iter().copied().collect();
+    assert_eq!(concurrent_set.len(), count * 2);
+    for i in 0..count {
+        assert!(concurrent_set.contains(format!("H:{i:04}").as_str()));
+        assert!(concurrent_set.contains(format!("G:{i:04}").as_str()));
+    }
+
+    // fd_pwrite on the SAME APPEND fd MUST write positionally at offset 0 (NOT append at EOF!).
+    h.write(0x340, b"ZZZZ");
+    h.write_iov(0x200, &[(0x340, 4)]);
+    assert_eq!(
+        h.call_errno(
+            "fd_pwrite",
+            &[
+                Value::I32(fd as i32),
+                Value::I32(0x200),
+                Value::I32(1),
+                Value::I64(0),
+                Value::I32(0x280),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    assert_eq!(h.read_u32(0x280), 4);
+
+    let after_pwrite = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(
+        after_pwrite.len(),
+        expected_len,
+        "fd_pwrite at offset 0 must overwrite in place rather than appending at EOF"
+    );
+    assert!(after_pwrite.starts_with("ZZZZ\nHOST0\nGUEST0\n"));
+
+    assert_eq!(
+        h.call_errno("fd_close", &[Value::I32(fd as i32)]),
+        Errno::Success.raw()
+    );
+
+    // Also verify dynamic APPEND enabled via fd_fdstat_set_flags preserves host writes & pwrite.
+    let dyn_path = dir.path().join("dynamic.log");
+    let (e_dyn, dyn_fd) = h.path_open(
+        3,
+        0,
+        "dynamic.log",
+        oflags::CREAT | oflags::TRUNC,
+        rw_rights,
+        0,
+        0,
+    );
+    assert_eq!(e_dyn, Errno::Success.raw());
+    h.write(0x100, b"INIT");
+    h.write_iov(0x200, &[(0x100, 4)]);
+    assert_eq!(
+        h.call_errno(
+            "fd_write",
+            &[
+                Value::I32(dyn_fd as i32),
+                Value::I32(0x200),
+                Value::I32(1),
+                Value::I32(0x280),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    assert_eq!(
+        h.call_errno(
+            "fd_fdstat_set_flags",
+            &[
+                Value::I32(dyn_fd as i32),
+                Value::I32(fdflags::APPEND as i32)
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    assert_eq!(
+        h.call_errno(
+            "fd_seek",
+            &[
+                Value::I32(dyn_fd as i32),
+                Value::I64(0),
+                Value::I32(whence::SET as i32),
+                Value::I32(0x290),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    {
+        let mut host = OpenOptions::new().append(true).open(&dyn_path).unwrap();
+        host.write_all(b"|HOST|").unwrap();
+    }
+    h.write(0x100, b"GUEST");
+    h.write_iov(0x200, &[(0x100, 5)]);
+    assert_eq!(
+        h.call_errno(
+            "fd_write",
+            &[
+                Value::I32(dyn_fd as i32),
+                Value::I32(0x200),
+                Value::I32(1),
+                Value::I32(0x280),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    assert_eq!(fs::read_to_string(&dyn_path).unwrap(), "INIT|HOST|GUEST");
+
+    h.write(0x100, b"XXXX");
+    h.write_iov(0x200, &[(0x100, 4)]);
+    assert_eq!(
+        h.call_errno(
+            "fd_pwrite",
+            &[
+                Value::I32(dyn_fd as i32),
+                Value::I32(0x200),
+                Value::I32(1),
+                Value::I64(0),
+                Value::I32(0x280),
+            ],
+        ),
+        Errno::Success.raw()
+    );
+    assert_eq!(fs::read_to_string(&dyn_path).unwrap(), "XXXX|HOST|GUEST");
+    assert_eq!(
+        h.call_errno("fd_close", &[Value::I32(dyn_fd as i32)]),
+        Errno::Success.raw()
+    );
+
+    drop(h);
+}
+
+#[test]
+fn poll_oneoff_inherit_stdin_reports_nosys_while_pipe_and_null_stay_exact() {
+    // 1. Inherited stdin MUST NOT fabricate 1 readable byte; report event.error = ENOSYS.
+    {
+        let ctx = WasiCtxBuilder::new().inherit_stdin().build();
+        let mut h = Harness::new(ctx);
+
+        let mut subs = [0u8; 96];
+        // sub 0: FD_READ on inherited stdin (fd 0)
+        subs[0..8].copy_from_slice(&0xdead_beef_u64.to_le_bytes());
+        subs[8] = poll::EVENTTYPE_FD_READ;
+        subs[16..20].copy_from_slice(&0u32.to_le_bytes());
+        // sub 1: FD_WRITE on capturing stdout (fd 1)
+        subs[48..56].copy_from_slice(&0xcafe_babe_u64.to_le_bytes());
+        subs[56] = poll::EVENTTYPE_FD_WRITE;
+        subs[64..68].copy_from_slice(&1u32.to_le_bytes());
+        h.write(0x100, &subs);
+
+        assert_eq!(
+            h.call_errno(
+                "poll_oneoff",
+                &[
+                    Value::I32(0x100),
+                    Value::I32(0x200),
+                    Value::I32(2),
+                    Value::I32(0x300),
+                ],
+            ),
+            Errno::Success.raw()
+        );
+        assert_eq!(h.read_u32(0x300), 2);
+
+        // Event 0: inherited stdin -> error == ENOSYS, nbytes == 0, flags == 0
+        assert_eq!(h.read_u64(0x200), 0xdead_beef);
+        assert_eq!(
+            u16::from_le_bytes(h.read(0x208, 2).try_into().unwrap()),
+            Errno::NoSys.raw()
+        );
+        assert_eq!(h.read(0x20a, 1)[0], poll::EVENTTYPE_FD_READ);
+        assert_eq!(h.read_u64(0x200 + 16), 0);
+        assert_eq!(
+            u16::from_le_bytes(h.read(0x200 + 24, 2).try_into().unwrap()),
+            0
+        );
+
+        // Event 1: stdout write remains ready.
+        assert_eq!(h.read_u64(0x220), 0xcafe_babe);
+        assert_eq!(
+            u16::from_le_bytes(h.read(0x228, 2).try_into().unwrap()),
+            Errno::Success.raw()
+        );
+        assert!(h.read_u64(0x220 + 16) > 0);
+    }
+
+    // 2. MemoryPipe stdin still reports exact available bytes.
+    {
+        let pipe = MemoryPipe::from_bytes(b"hello!");
+        let ctx = WasiCtxBuilder::new().stdin_pipe(pipe).build();
+        let mut h = Harness::new(ctx);
+
+        let mut sub = [0u8; 48];
+        sub[0..8].copy_from_slice(&42u64.to_le_bytes());
+        sub[8] = poll::EVENTTYPE_FD_READ;
+        sub[16..20].copy_from_slice(&0u32.to_le_bytes());
+        h.write(0x100, &sub);
+
+        assert_eq!(
+            h.call_errno(
+                "poll_oneoff",
+                &[
+                    Value::I32(0x100),
+                    Value::I32(0x200),
+                    Value::I32(1),
+                    Value::I32(0x300),
+                ],
+            ),
+            Errno::Success.raw()
+        );
+        assert_eq!(h.read_u32(0x300), 1);
+        assert_eq!(h.read_u64(0x200), 42);
+        assert_eq!(
+            u16::from_le_bytes(h.read(0x208, 2).try_into().unwrap()),
+            Errno::Success.raw()
+        );
+        assert_eq!(h.read_u64(0x200 + 16), 6);
+        assert_eq!(
+            u16::from_le_bytes(h.read(0x200 + 24, 2).try_into().unwrap()),
+            0
+        );
+    }
+
+    // 3. Null stdin reports immediate EOF / HANGUP with 0 bytes.
+    {
+        let ctx = WasiCtxBuilder::new().null_stdin().build();
+        let mut h = Harness::new(ctx);
+
+        let mut sub = [0u8; 48];
+        sub[0..8].copy_from_slice(&99u64.to_le_bytes());
+        sub[8] = poll::EVENTTYPE_FD_READ;
+        sub[16..20].copy_from_slice(&0u32.to_le_bytes());
+        h.write(0x100, &sub);
+
+        assert_eq!(
+            h.call_errno(
+                "poll_oneoff",
+                &[
+                    Value::I32(0x100),
+                    Value::I32(0x200),
+                    Value::I32(1),
+                    Value::I32(0x300),
+                ],
+            ),
+            Errno::Success.raw()
+        );
+        assert_eq!(h.read_u32(0x300), 1);
+        assert_eq!(h.read_u64(0x200), 99);
+        assert_eq!(
+            u16::from_le_bytes(h.read(0x208, 2).try_into().unwrap()),
+            Errno::Success.raw()
+        );
+        assert_eq!(h.read_u64(0x200 + 16), 0);
+        assert_eq!(
+            u16::from_le_bytes(h.read(0x200 + 24, 2).try_into().unwrap()),
+            poll::EVENTRWFLAGS_FD_READWRITE_HANGUP
+        );
+    }
 }

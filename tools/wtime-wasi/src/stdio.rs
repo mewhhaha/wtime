@@ -107,6 +107,15 @@ impl MemoryPipe {
     }
 }
 
+/// Non-blocking readiness result for polling a [`StdinStream`] in `poll_oneoff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PollStatus {
+    /// Readiness is known: `nbytes` bytes can be read without blocking, and `hangup` marks EOF.
+    Ready { nbytes: u64, hangup: bool },
+    /// Non-blocking readiness polling is unsupported for this stream (e.g., inherited host stdin).
+    Unsupported,
+}
+
 /// Configuration for guest standard input (FD 0).
 #[derive(Clone, Debug, Default)]
 pub enum StdinStream {
@@ -133,14 +142,20 @@ impl StdinStream {
         }
     }
 
-    pub(crate) fn poll_read_state(&self) -> (u64, bool) {
+    pub(crate) fn poll_read_ready(&self) -> PollStatus {
         match self {
-            Self::Null => (0, true),
+            Self::Null => PollStatus::Ready {
+                nbytes: 0,
+                hangup: true,
+            },
             Self::Pipe(pipe) => {
                 let rem = pipe.remaining();
-                (rem as u64, rem == 0)
+                PollStatus::Ready {
+                    nbytes: rem as u64,
+                    hangup: rem == 0,
+                }
             }
-            Self::Inherit => (1, false),
+            Self::Inherit => PollStatus::Unsupported,
         }
     }
 }

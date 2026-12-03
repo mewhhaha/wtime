@@ -37,9 +37,13 @@ pub(crate) struct DirEntry {
 }
 
 pub(crate) struct FileEntry {
-    /// Underlying host file handle.
+    /// Primary host file handle (opened without OS `O_APPEND` so positional `fd_pwrite` works).
     pub file: File,
-    /// Canonical host path (used for cross-platform metadata fallback).
+    /// Dedicated OS `O_APPEND` write handle used by `fd_write` when [`crate::types::fdflags::APPEND`] is set.
+    pub append_file: Option<File>,
+    /// Canonical preopen root bounding this file handle (used to verify lazy `O_APPEND` re-opens).
+    pub root_canonical: PathBuf,
+    /// Canonical host path (used for cross-platform metadata fallback and `O_APPEND` handle opens).
     pub path: PathBuf,
     /// Active WASI base rights mask.
     pub rights_base: u64,

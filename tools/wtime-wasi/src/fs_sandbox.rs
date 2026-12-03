@@ -1,10 +1,33 @@
 //! Capability-sandboxed filesystem operations and cross-platform metadata/I/O helpers.
+//!
+//! # Safe-Rust Confinement Threat Model
+//!
+//! `wtime-wasi` is strictly `#![forbid(unsafe_code)]` with zero external dependencies and
+//! performs all filesystem access through Rust's standard library. Every guest `path_*` call:
+//!
+//! 1. Resolves components lexically and step-by-step against the canonicalized preopen root,
+//!    rejecting absolute paths, `..` traversal escapes, and escaping symlinks with
+//!    [`Errno::NotCapable`].
+//! 2. Opens resolved targets on Unix with `O_NOFOLLOW` so a concurrently substituted final-component
+//!    symlink is never followed by the kernel.
+//! 3. Defers destructive mutations (such as truncation via `File::set_len(0)` or timestamp updates)
+//!    until after post-open canonical confinement verification (and Unix `(dev, ino)` identity
+//!    matching) succeeds.
+//! 4. Uses atomic exclusive creation (`create_new(true)`) after re-verifying parent confinement
+//!    when creating new files.
+//!
+//! Because safe Rust `std` does not expose descriptor-relative kernel confinement syscalls such as
+//! `openat2(..., RESOLVE_BENEATH)`, path-based operations cannot eliminate host-side TOCTOU races
+//! if an **untrusted host process** concurrently mutates directory structure (for example,
+//! renaming an ancestor directory or swapping an intermediate directory for a symlink) inside a
+//! preopened tree. Embedders must ensure that preopened host directories are not concurrently
+//! mutated by untrusted host processes.
 
 use std::collections::VecDeque;
 #[cfg(not(unix))]
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 #[cfg(not(unix))]
 use std::hash::{Hash, Hasher};
 use std::io;
@@ -268,13 +291,303 @@ fn push_relative_steps_front(queue: &mut VecDeque<PathStep>, rel: &Path) -> Resu
     Ok(())
 }
 
-fn verify_parent_inside_root(candidate: &Path, root_canon: &Path) -> Result<(), Errno> {
+pub(crate) fn verify_parent_inside_root(candidate: &Path, root_canon: &Path) -> Result<(), Errno> {
     let parent = candidate.parent().ok_or(Errno::NotCapable)?;
     let parent_canon = fs::canonicalize(parent).map_err(io_err_to_errno)?;
     if !parent_canon.starts_with(root_canon) {
         return Err(Errno::NotCapable);
     }
     Ok(())
+}
+
+/// Returns the platform-specific Unix `O_NOFOLLOW` open flag when known for the current target.
+#[cfg(unix)]
+pub(crate) const fn unix_o_nofollow() -> Option<i32> {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "m68k",
+        )
+    ))]
+    {
+        Some(0o100000) // 0x8000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "s390x",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+            target_arch = "loongarch64",
+            target_arch = "csky",
+            target_arch = "hexagon",
+        )
+    ))]
+    {
+        Some(0o400000) // 0x20000
+    }
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        Some(0x20000)
+    }
+    #[cfg(not(any(
+        all(
+            any(target_os = "linux", target_os = "android"),
+            any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "m68k",
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "riscv32",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "s390x",
+                target_arch = "sparc",
+                target_arch = "sparc64",
+                target_arch = "loongarch64",
+                target_arch = "csky",
+                target_arch = "hexagon",
+            )
+        ),
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    {
+        None
+    }
+}
+
+/// Returns the platform-specific Unix `ELOOP` errno value when known for the current target.
+#[cfg(unix)]
+const fn unix_eloop() -> Option<i32> {
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "mips", target_arch = "mips64")
+    ))]
+    {
+        Some(90)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        Some(62)
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "sparc",
+            target_arch = "sparc64",
+        ))
+    ))]
+    {
+        Some(40)
+    }
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        Some(62)
+    }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    {
+        Some(90)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    {
+        None
+    }
+}
+
+/// Configures `opts` to reject following a final-component symbolic link when supported
+/// by the host OS (`O_NOFOLLOW` on Unix).
+pub(crate) fn apply_no_follow(opts: &mut OpenOptions) {
+    #[cfg(unix)]
+    if let Some(flag) = unix_o_nofollow() {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(flag);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = opts;
+    }
+}
+
+/// Verifies after opening `file` at `path` that `path` canonicalizes inside `root_canon`
+/// and (on Unix) that the opened descriptor's `(dev, ino)` still matches the verified path.
+pub(crate) fn verify_opened_file_within_root(
+    file: &File,
+    path: &Path,
+    root_canon: &Path,
+) -> Result<PathBuf, Errno> {
+    let canon = fs::canonicalize(path).map_err(io_err_to_errno)?;
+    if !canon.starts_with(root_canon) {
+        return Err(Errno::NotCapable);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened_meta = file.metadata().map_err(io_err_to_errno)?;
+        let path_meta = fs::symlink_metadata(&canon).map_err(io_err_to_errno)?;
+        if opened_meta.dev() != path_meta.dev() || opened_meta.ino() != path_meta.ino() {
+            return Err(Errno::NotCapable);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+    }
+    Ok(canon)
+}
+
+/// Opens a regular file at `resolved_path` within `root_canon` without pre-verification
+/// truncation, enforcing `O_NOFOLLOW` on Unix and deferring truncation (`set_len(0)`) until
+/// after post-open canonical confinement verification succeeds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_sandboxed_file(
+    resolved_path: &Path,
+    root_canon: &Path,
+    open_read: bool,
+    open_write: bool,
+    want_creat: bool,
+    want_excl: bool,
+    want_trunc: bool,
+) -> Result<(File, PathBuf), Errno> {
+    let open_existing = || -> Result<io::Result<File>, Errno> {
+        if let Ok(meta) = fs::symlink_metadata(resolved_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(Errno::Loop);
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(open_read).write(open_write).create(false);
+        apply_no_follow(&mut opts);
+        Ok(opts.open(resolved_path))
+    };
+
+    let create_exclusive = || -> Result<io::Result<File>, Errno> {
+        verify_parent_inside_root(resolved_path, root_canon)?;
+        let mut opts = OpenOptions::new();
+        opts.read(open_read).write(true).create_new(true);
+        apply_no_follow(&mut opts);
+        Ok(opts.open(resolved_path))
+    };
+
+    let (file, created_new) = if want_creat && want_excl {
+        let f = create_exclusive()?.map_err(io_err_to_errno)?;
+        (f, true)
+    } else if want_creat {
+        // Open existing file first without creating or truncating (`O_NOFOLLOW` on Unix);
+        // only fall back to atomic `create_new` after re-verifying the parent on `NotFound`.
+        match open_existing()? {
+            Ok(f) => (f, false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match create_exclusive()? {
+                Ok(f) => (f, true),
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let f = open_existing()?.map_err(io_err_to_errno)?;
+                    (f, false)
+                }
+                Err(create_err) => return Err(io_err_to_errno(create_err)),
+            },
+            Err(err) => return Err(io_err_to_errno(err)),
+        }
+    } else {
+        let f = open_existing()?.map_err(io_err_to_errno)?;
+        (f, false)
+    };
+
+    let opened_meta = file.metadata().map_err(io_err_to_errno)?;
+    if opened_meta.is_dir() {
+        return Err(Errno::IsDir);
+    }
+
+    let canon = verify_opened_file_within_root(&file, resolved_path, root_canon)?;
+
+    // Truncate only after post-open canonical confinement verification succeeds.
+    if want_trunc && !created_new {
+        file.set_len(0).map_err(io_err_to_errno)?;
+    }
+
+    Ok((file, canon))
+}
+
+/// Opens a dedicated OS-enforced `O_APPEND` write handle to `path`, verifying confinement inside
+/// `root_canon` and (on Unix) inode identity with `primary`.
+pub(crate) fn open_append_handle(
+    path: &Path,
+    root_canon: &Path,
+    primary: &File,
+) -> Result<File, Errno> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(Errno::Loop);
+    }
+    let mut opts = OpenOptions::new();
+    opts.append(true);
+    apply_no_follow(&mut opts);
+    let append_file = opts.open(path).map_err(io_err_to_errno)?;
+    let _canon = verify_opened_file_within_root(&append_file, path, root_canon)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let primary_meta = primary.metadata().map_err(io_err_to_errno)?;
+        let append_meta = append_file.metadata().map_err(io_err_to_errno)?;
+        if primary_meta.dev() != append_meta.dev() || primary_meta.ino() != append_meta.ino() {
+            return Err(Errno::NotCapable);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = primary;
+    }
+    Ok(append_file)
 }
 
 /// Maps a [`std::io::Error`] into a WASI [`Errno`].
@@ -301,7 +614,15 @@ pub(crate) fn io_err_to_errno(err: io::Error) -> Errno {
         io::ErrorKind::TooManyLinks => Errno::MLink,
         io::ErrorKind::InvalidFilename => Errno::NameTooLong,
         io::ErrorKind::OutOfMemory => Errno::NoMem,
-        _ => Errno::Io,
+        _ => {
+            #[cfg(unix)]
+            if let (Some(raw), Some(eloop)) = (err.raw_os_error(), unix_eloop())
+                && raw == eloop
+            {
+                return Errno::Loop;
+            }
+            Errno::Io
+        }
     }
 }
 
@@ -522,4 +843,126 @@ fn hash_path(path: &Path) -> u64 {
     path.hash(&mut hasher);
     let h = hasher.finish();
     if h == 0 { 1 } else { h }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_o_nofollow_rejects_valid_and_dangling_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "wtime-wasi-nofollow-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        assert!(
+            unix_o_nofollow().is_some(),
+            "expected known O_NOFOLLOW constant on this Unix target"
+        );
+
+        let target = dir.join("real.txt");
+        let link = dir.join("sym.txt");
+        let dangling = dir.join("dangling.txt");
+        fs::write(&target, b"real").unwrap();
+        symlink(&target, &link).unwrap();
+        symlink(dir.join("missing.txt"), &dangling).unwrap();
+
+        // Opening the real file with O_NOFOLLOW succeeds.
+        let mut real_opts = OpenOptions::new();
+        real_opts.read(true);
+        apply_no_follow(&mut real_opts);
+        assert!(real_opts.open(&target).is_ok());
+
+        // Opening a valid symlink with O_NOFOLLOW must fail (ELOOP on Linux/macOS/OpenBSD).
+        let mut link_opts = OpenOptions::new();
+        link_opts.read(true);
+        apply_no_follow(&mut link_opts);
+        let link_err = link_opts
+            .open(&link)
+            .expect_err("O_NOFOLLOW must reject symlink");
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "openbsd"))]
+        assert_eq!(io_err_to_errno(link_err), Errno::Loop);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "openbsd")))]
+        let _ = link_err;
+
+        // Opening a dangling symlink with O_NOFOLLOW must also fail with ELOOP (not NotFound).
+        let mut dangling_opts = OpenOptions::new();
+        dangling_opts.read(true);
+        apply_no_follow(&mut dangling_opts);
+        let dangling_err = dangling_opts
+            .open(&dangling)
+            .expect_err("O_NOFOLLOW must reject dangling symlink");
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "openbsd"))]
+        assert_eq!(io_err_to_errno(dangling_err), Errno::Loop);
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "openbsd")))]
+        let _ = dangling_err;
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_sandboxed_file_never_truncates_outside_root_or_follows_swapped_symlink() {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let outer = std::env::temp_dir().join(format!(
+            "wtime-wasi-postverify-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let sandbox = outer.join("jail");
+        let _ = fs::remove_dir_all(&outer);
+        fs::create_dir_all(&sandbox).unwrap();
+
+        let root_canon = fs::canonicalize(&sandbox).unwrap();
+        let outside_file = outer.join("outside.txt");
+        fs::write(&outside_file, b"OUTSIDE_DO_NOT_TRUNCATE").unwrap();
+
+        // 1. Even if a TOCTOU race caused open_sandboxed_file to be invoked on a path
+        //    outside root_canon with want_creat + want_trunc, truncation is deferred until
+        //    after post-open canonical verification, so the outside file stays intact!
+        let err = open_sandboxed_file(&outside_file, &root_canon, true, true, true, false, true)
+            .expect_err("path outside root_canon must fail post-open verification");
+        assert_eq!(err, Errno::NotCapable);
+        assert_eq!(
+            fs::read(&outside_file).unwrap(),
+            b"OUTSIDE_DO_NOT_TRUNCATE",
+            "outside file must never be truncated before canonical verification"
+        );
+
+        // 2. Even if a TOCTOU race swapped a final path inside root_canon into a symlink
+        //    pointing outside with want_creat + want_trunc, O_NOFOLLOW refuses it without
+        //    touching the outside target.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let swapped = sandbox.join("swapped.txt");
+            symlink(&outside_file, &swapped).unwrap();
+            let sym_err = open_sandboxed_file(&swapped, &root_canon, true, true, true, false, true)
+                .expect_err("swapped symlink must be rejected");
+            assert_eq!(sym_err, Errno::Loop);
+            assert_eq!(
+                fs::read(&outside_file).unwrap(),
+                b"OUTSIDE_DO_NOT_TRUNCATE",
+                "swapped symlink target must never be truncated"
+            );
+        }
+
+        // 3. A missing path whose parent is outside root_canon must NOT be created by want_creat.
+        let outside_missing = outer.join("never_created.txt");
+        let creat_err =
+            open_sandboxed_file(&outside_missing, &root_canon, true, true, true, false, true)
+                .expect_err("missing path outside root_canon must be rejected before create_new");
+        assert_eq!(creat_err, Errno::NotCapable);
+        assert!(!outside_missing.exists());
+
+        let _ = fs::remove_dir_all(&outer);
+    }
 }
