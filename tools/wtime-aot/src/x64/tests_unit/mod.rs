@@ -33,5 +33,6 @@ mod regalloc;
 mod scalar;
 mod simd;
 mod spectre;
+mod wave1;
 
 pub use helpers::*;

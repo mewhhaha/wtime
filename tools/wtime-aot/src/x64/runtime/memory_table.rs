@@ -10,14 +10,20 @@ use super::{MprotectSiteMarker, PROT_RW, RuntimeTestHooks, SYS_MPROTECT, emit_mp
 /// Shared syscall-only `grow_core(R15 = Ctx*, Rdi = delta: u64) -> Rax (old_pages | -1i64)`.
 /// Updates `ctx->mem_len` (and `R13` when `!fixed_mem`) ONLY after `mprotect` succeeds;
 /// never touches `R14`, `Xmm*`, or (when `fixed_mem`) `R13`.
-pub fn emit_helper_grow_core(fixed_mem: bool, hooks: RuntimeTestHooks) -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(128);
+pub fn emit_helper_grow_core(
+    fixed_mem: bool,
+    page_size_log2: u8,
+    hooks: RuntimeTestHooks,
+) -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(160);
     let lbl_ok = a.new_label();
     let lbl_fail = a.new_label();
 
-    // old_pages = ctx->mem_len >> 16
+    // old_pages = ctx->mem_len >> page_size_log2
     a.mov_rm(true, Gp::Rax, Mem::base_disp(Gp::R15, OFF_MEM_LEN));
-    a.shr_imm(true, Gp::Rax, 16);
+    if page_size_log2 != 0 {
+        a.shr_imm(true, Gp::Rax, page_size_log2);
+    }
 
     // delta == 0 -> return old_pages immediately without mprotect.
     a.test_rr(true, Gp::Rdi, Gp::Rdi);
@@ -35,19 +41,39 @@ pub fn emit_helper_grow_core(fixed_mem: bool, hooks: RuntimeTestHooks) -> Result
         a.cmp_rr(true, Gp::Rax, Gp::Rcx);
         a.jcc(Cond::A, lbl_fail);
 
-        // Save old_pages in R8, delta_bytes = delta << 16 in R9.
+        // Save old_pages in R8, delta_bytes = delta << page_size_log2 in R9.
         a.mov_rr(true, Gp::R8, Gp::Rax);
         a.mov_rr(true, Gp::R9, Gp::Rdi);
-        a.shl_imm(true, Gp::R9, 16);
+        if page_size_log2 != 0 {
+            a.shl_imm(true, Gp::R9, page_size_log2);
 
-        // mprotect(ctx->mem_base + old_len, delta_bytes, PROT_READ | PROT_WRITE)
-        a.mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_MEM_BASE));
-        a.add_rr(true, Gp::Rdi, Gp::R13);
-        a.mov_rr(true, Gp::Rsi, Gp::R9);
-        a.mov_ri32(Gp::Rdx, PROT_RW);
-        emit_mprotect_syscall(&mut a, hooks, MprotectSiteMarker::grow_memory());
-        a.cmp_ri(true, Gp::Rax, -4095);
-        a.jcc(Cond::Ae, lbl_fail);
+            // mprotect(ctx->mem_base + old_len, delta_bytes, PROT_READ | PROT_WRITE)
+            a.mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_MEM_BASE));
+            a.add_rr(true, Gp::Rdi, Gp::R13);
+            a.mov_rr(true, Gp::Rsi, Gp::R9);
+            a.mov_ri32(Gp::Rdx, PROT_RW);
+            emit_mprotect_syscall(&mut a, hooks, MprotectSiteMarker::grow_memory());
+            a.cmp_ri(true, Gp::Rax, -4095);
+            a.jcc(Cond::Ae, lbl_fail);
+        } else {
+            // Custom 1-byte pages: commit OS 4 KiB pages on demand while keeping exact byte limit in R13/OFF_MEM_LEN.
+            // old_commit = align_up(old_len, 4096) in R10; new_commit = align_up(old_len + delta, 4096) in Rsi.
+            let lbl_skip_mprotect = a.new_label();
+            a.lea(true, Gp::R10, Mem::base_disp(Gp::R8, 4095));
+            a.and_ri(true, Gp::R10, !4095i32);
+            a.lea(true, Gp::Rsi, Mem::indexed(Gp::R8, Gp::R9, 1, 4095));
+            a.and_ri(true, Gp::Rsi, !4095i32);
+            a.sub_rr(true, Gp::Rsi, Gp::R10);
+            a.jcc(Cond::E, lbl_skip_mprotect);
+
+            a.mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_MEM_BASE));
+            a.add_rr(true, Gp::Rdi, Gp::R10);
+            a.mov_ri32(Gp::Rdx, PROT_RW);
+            emit_mprotect_syscall(&mut a, hooks, MprotectSiteMarker::grow_memory());
+            a.cmp_ri(true, Gp::Rax, -4095);
+            a.jcc(Cond::Ae, lbl_fail);
+            a.bind(lbl_skip_mprotect);
+        }
 
         // Commit new mem_len to both R13 and ctx->mem_len.
         a.add_rr(true, Gp::R13, Gp::R9);
@@ -419,13 +445,20 @@ pub fn emit_helper_mem_fill(fixed_mem: bool, memory64: bool, spectre: bool) -> R
     Ok(a)
 }
 
-/// Multi-memory `memory.grow(Rdi = delta, Rsi = desc_off) -> Rax (old_pages | u64::MAX)`.
+/// Multi-memory `memory.grow(Rdi = delta, Rsi = desc_off, Rdx = page_size_log2) -> Rax (old_pages | u64::MAX)`.
 pub(super) fn emit_helper_extra_mem_grow() -> Result<Asm, String> {
-    let mut a = Asm::with_capacity(128);
+    let mut a = Asm::with_capacity(224);
     let lbl_ok = a.new_label();
     let lbl_fail = a.new_label();
+    let lbl_ps0 = a.new_label();
+    let lbl_ps0_commit = a.new_label();
+
     a.mov_rm(true, Gp::R10, Mem::indexed(Gp::R15, Gp::Rsi, 1, 8)); // old_len
     a.mov_rr(true, Gp::Rax, Gp::R10);
+    a.test_rr(false, Gp::Rdx, Gp::Rdx);
+    a.jcc(Cond::E, lbl_ps0);
+
+    // Standard 64 KiB page path (`page_size_log2 == 16`).
     a.shr_imm(true, Gp::Rax, 16); // old_pages
     a.test_rr(true, Gp::Rdi, Gp::Rdi);
     a.jcc(Cond::E, lbl_ok);
@@ -452,6 +485,39 @@ pub(super) fn emit_helper_extra_mem_grow() -> Result<Asm, String> {
     a.add_rr(true, Gp::Rcx, Gp::R9);
     a.mov_mr(true, Mem::indexed(Gp::R15, Gp::R10, 1, 8), Gp::Rcx);
     a.mov_rr(true, Gp::Rax, Gp::R8);
+    a.jmp(lbl_ok);
+
+    // Custom 1-byte page path (`page_size_log2 == 0`): OS 4 KiB page-aligned mprotect.
+    a.bind(lbl_ps0);
+    a.test_rr(true, Gp::Rdi, Gp::Rdi);
+    a.jcc(Cond::E, lbl_ok);
+    a.mov_rm(true, Gp::Rcx, Mem::indexed(Gp::R15, Gp::Rsi, 1, 16)); // max_pages
+    a.cmp_rr(true, Gp::Rdi, Gp::Rcx);
+    a.jcc(Cond::A, lbl_fail);
+    a.sub_rr(true, Gp::Rcx, Gp::Rdi);
+    a.cmp_rr(true, Gp::Rax, Gp::Rcx);
+    a.jcc(Cond::A, lbl_fail);
+    a.mov_rr(true, Gp::R8, Gp::Rax); // old_len == old_pages
+    a.mov_rr(true, Gp::R9, Gp::Rdi); // delta == delta_bytes
+    a.mov_rr(true, Gp::R10, Gp::Rsi); // desc_off
+    a.lea(true, Gp::Rcx, Mem::base_disp(Gp::R8, 4095));
+    a.and_ri(true, Gp::Rcx, !4095i32); // old_commit
+    a.lea(true, Gp::Rsi, Mem::indexed(Gp::R8, Gp::R9, 1, 4095));
+    a.and_ri(true, Gp::Rsi, !4095i32); // new_commit
+    a.sub_rr(true, Gp::Rsi, Gp::Rcx); // delta_commit
+    a.jcc(Cond::E, lbl_ps0_commit);
+    a.mov_rm(true, Gp::Rdi, Mem::indexed(Gp::R15, Gp::R10, 1, 0));
+    a.add_rr(true, Gp::Rdi, Gp::Rcx);
+    a.mov_ri32(Gp::Rdx, PROT_RW);
+    a.mov_ri32(Gp::Rax, SYS_MPROTECT);
+    a.syscall();
+    a.cmp_ri(true, Gp::Rax, -4095);
+    a.jcc(Cond::Ae, lbl_fail);
+    a.bind(lbl_ps0_commit);
+    a.lea(true, Gp::Rcx, Mem::indexed(Gp::R8, Gp::R9, 1, 0));
+    a.mov_mr(true, Mem::indexed(Gp::R15, Gp::R10, 1, 8), Gp::Rcx);
+    a.mov_rr(true, Gp::Rax, Gp::R8);
+
     a.bind(lbl_ok);
     a.ret();
     a.bind(lbl_fail);

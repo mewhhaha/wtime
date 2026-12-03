@@ -36,6 +36,7 @@ use crate::x64::{
     STORE_OFF_RET_SPILL_PTR, STORE_OFF_TABLE_GROW_FN, TRAP_ALLOC_FAILED, TRAP_INDIRECT_CALL,
     TRAP_OOB, TRAP_TABLE_OOB,
 };
+pub use crate::x64::{OFF_STORE_FUEL, TRAP_OUT_OF_FUEL};
 
 const ALL_Q_REGS: [(VReg, VReg); 16] = [
     (VReg::V0, VReg::V1),

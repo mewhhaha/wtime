@@ -988,6 +988,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
             DynEmitCtx {
                 ir,
                 dom,
+                mem_page_size_log2: module.memory_page_size_log2,
                 budget,
                 def_block: &mut def_block,
                 def_inst: &mut def_inst,

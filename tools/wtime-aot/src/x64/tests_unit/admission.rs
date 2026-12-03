@@ -30,6 +30,7 @@ fn verifiers_catch_invalid_ir_and_alloc() {
         memory: None,
         memory64: false,
         memory_shared: false,
+        memory_page_size_log2: 16,
         extra_memories: Vec::new(),
         tags: Vec::new(),
         uses_exceptions: false,

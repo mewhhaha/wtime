@@ -441,7 +441,11 @@ pub fn emit_all_helpers(
     debug_assert_eq!(helpers.len(), HELPER_HOST_CALL as usize);
     helpers.push(emit_helper_host_call(module, layout, ro)?);
     debug_assert_eq!(helpers.len(), HELPER_GROW_CORE as usize);
-    helpers.push(emit_helper_grow_core(fixed_mem, hooks)?);
+    helpers.push(emit_helper_grow_core(
+        fixed_mem,
+        module.memory_page_size_log2,
+        hooks,
+    )?);
     debug_assert_eq!(helpers.len(), HELPER_INITIALIZE as usize);
     helpers.push(emit_helper_initialize(module, layout, tables)?);
     debug_assert_eq!(helpers.len(), HELPER_READ_GLOBAL as usize);

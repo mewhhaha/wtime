@@ -844,10 +844,17 @@ pub fn emit_standalone_entry(
     // Linear memory (Wasm32 or memory64)
     a.xor_rr(false, Gp::R14, Gp::R14);
     a.xor_rr(false, Gp::R13, Gp::R13);
+    let ps0 = module.memory_page_size_log2;
     if let Some((mem_min, declared_max)) = module.memory {
         let lbl_have_lim = a.new_label();
         let lbl_mem_done = a.new_label();
-        let default_lim = if module.memory64 {
+        let default_lim = if ps0 == 0 {
+            if module.memory64 {
+                mem_min.max(256u64 << 30)
+            } else {
+                u32::MAX as u64
+            }
+        } else if module.memory64 {
             mem_min.max(1 << 22) // 256 GiB virtual cap (MAP_NORESERVE; 0 physical RAM until touched)
         } else {
             65_536
@@ -862,7 +869,17 @@ pub fn emit_standalone_entry(
         a.cmp_rr(true, Gp::Rax, Gp::Rbx);
         a.jcc(Cond::A, lbl_fail_alloc);
 
-        let hard_cap = if module.memory64 { 1u64 << 28 } else { 65_536 };
+        let hard_cap = if ps0 == 0 {
+            if module.memory64 {
+                1u64 << 44
+            } else {
+                u32::MAX as u64
+            }
+        } else if module.memory64 {
+            1u64 << 28
+        } else {
+            65_536
+        };
         let clamped_decl = declared_max.min(hard_cap);
         a.mov_ri64(Gp::Rbp, clamped_decl);
         a.cmp_rr(true, Gp::Rbx, Gp::Rbp);
@@ -877,8 +894,13 @@ pub fn emit_standalone_entry(
             a.test_rr(true, Gp::Rbp, Gp::Rbp);
             a.jcc(Cond::E, lbl_mem_done);
             a.mov_mr(true, Mem::base_disp(Gp::R15, OFF_MEM_MAX_PAGES), Gp::Rbp);
-            a.mov_rr(true, Gp::Rbx, Gp::Rbp);
-            a.shl_imm(true, Gp::Rbx, 16);
+            if ps0 != 0 {
+                a.mov_rr(true, Gp::Rbx, Gp::Rbp);
+                a.shl_imm(true, Gp::Rbx, ps0);
+            } else {
+                a.lea(true, Gp::Rbx, Mem::base_disp(Gp::Rbp, 4095));
+                a.and_ri(true, Gp::Rbx, !4095i32);
+            }
         }
         a.xor_rr(false, Gp::Rdi, Gp::Rdi);
         a.mov_rr(true, Gp::Rsi, Gp::Rbx);
@@ -899,9 +921,11 @@ pub fn emit_standalone_entry(
             Gp::Rbx,
         );
         if mem_min > 0 && mem_min <= hard_cap {
-            a.mov_ri64(Gp::R13, mem_min << 16);
+            let init_guest_bytes = mem_min << ps0;
+            let init_commit_bytes = (init_guest_bytes + 4095) & !4095;
+            a.mov_ri64(Gp::R13, init_guest_bytes);
             a.mov_rr(true, Gp::Rdi, Gp::R14);
-            a.mov_rr(true, Gp::Rsi, Gp::R13);
+            a.mov_ri64(Gp::Rsi, init_commit_bytes);
             a.mov_ri32(Gp::Rdx, PROT_RW);
             a.mov_ri32(Gp::Rax, SYS_MPROTECT);
             a.syscall();
@@ -915,12 +939,29 @@ pub fn emit_standalone_entry(
     // ---- Step 3a2: Additional linear memories `1..N` (`multi-memory`) ----
     for (mi, em) in module.extra_memories.iter().enumerate() {
         let desc_off = layout.extra_mem_offs[mi];
-        let hard_cap = if em.memory64 { 1u64 << 28 } else { 65_536 };
+        let eps = em.page_size_log2;
+        let hard_cap = if eps == 0 {
+            if em.memory64 {
+                1u64 << 44
+            } else {
+                u32::MAX as u64
+            }
+        } else if em.memory64 {
+            1u64 << 28
+        } else {
+            65_536
+        };
         if em.min_pages > hard_cap {
             a.jmp(lbl_fail_alloc);
             continue;
         }
-        let default_cap = if em.memory64 {
+        let default_cap = if eps == 0 {
+            if em.memory64 {
+                em.min_pages.max(8u64 << 30).min(hard_cap)
+            } else {
+                u32::MAX as u64
+            }
+        } else if em.memory64 {
             em.min_pages.max(131_072).min(hard_cap)
         } else {
             65_536
@@ -931,7 +972,7 @@ pub fn emit_standalone_entry(
         }
         a.mov_ri64(Gp::Rax, eff_max);
         a.mov_mr(true, Mem::base_disp(Gp::R15, desc_off + 16), Gp::Rax);
-        let reserve_bytes = eff_max << 16;
+        let reserve_bytes = ((eff_max << eps) + 4095) & !4095;
         a.mov_ri64(Gp::Rbx, reserve_bytes);
         a.xor_rr(false, Gp::Rdi, Gp::Rdi);
         a.mov_rr(true, Gp::Rsi, Gp::Rbx);
@@ -946,9 +987,10 @@ pub fn emit_standalone_entry(
         a.mov_mr(true, Mem::base_disp(Gp::R15, desc_off), Gp::Rax);
         a.mov_mr(true, Mem::base_disp(Gp::R15, desc_off + 24), Gp::Rbx);
         if em.min_pages > 0 {
-            let init_len = em.min_pages << 16;
+            let init_len = em.min_pages << eps;
+            let init_commit = (init_len + 4095) & !4095;
             a.mov_rr(true, Gp::Rdi, Gp::Rax);
-            a.mov_ri64(Gp::Rsi, init_len);
+            a.mov_ri64(Gp::Rsi, init_commit);
             a.mov_ri32(Gp::Rdx, PROT_RW);
             a.mov_ri32(Gp::Rax, SYS_MPROTECT);
             a.syscall();

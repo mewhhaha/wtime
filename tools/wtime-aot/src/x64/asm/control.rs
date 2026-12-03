@@ -12,6 +12,7 @@ impl Asm {
             local_rodata: Vec::new(),
             jt_patches: Vec::new(),
             safepoints: Vec::new(),
+            debug_info: None,
             layout_profiled: false,
             block_labels: Vec::new(),
             fragment_split: None,
@@ -37,6 +38,7 @@ impl Asm {
             local_rodata: Vec::new(),
             jt_patches: Vec::new(),
             safepoints: Vec::new(),
+            debug_info: None,
             layout_profiled: false,
             block_labels: Vec::new(),
             fragment_split: None,
@@ -449,6 +451,13 @@ impl Asm {
             for sp in &mut self.safepoints {
                 sp.code_off -= shift_of(sp.code_off);
             }
+            if let Some(ref mut dbg) = self.debug_info {
+                for act in &mut dbg.unwind_actions {
+                    let off = act.code_off_mut();
+                    *off -= shift_of(*off);
+                }
+                dbg.prologue_end_off -= shift_of(dbg.prologue_end_off);
+            }
 
             let total_saved = saved_prefix[n_fix] as usize;
             let mut new_code = Vec::with_capacity(self.code.len() - total_saved);
@@ -676,6 +685,15 @@ impl Asm {
                     let idx = pads.partition_point(|&(poff, _)| poff < sp.code_off);
                     sp.code_off += pad_prefix[idx];
                 }
+                if let Some(ref mut dbg) = self.debug_info {
+                    for act in &mut dbg.unwind_actions {
+                        let off = act.code_off_mut();
+                        let idx = pads.partition_point(|&(poff, _)| poff < *off);
+                        *off += pad_prefix[idx];
+                    }
+                    let pidx = pads.partition_point(|&(poff, _)| poff < dbg.prologue_end_off);
+                    dbg.prologue_end_off += pad_prefix[pidx];
+                }
                 self.code = padded;
                 self.pre_relax_code_len = self.pre_relax_code_len.max(self.code.len() as u32);
             }
@@ -732,6 +750,7 @@ impl Asm {
             local_rodata,
             jt_patches,
             safepoints,
+            debug_info: None,
             layout_profiled: false,
             block_labels: Vec::new(),
             fragment_split: None,

@@ -6,8 +6,8 @@ use crate::x64::module::X64Target;
 use crate::x64::runtime::RuntimeTestHooks;
 use crate::x64::{NativeOutlinePlan, NativeStartupLayout, NativeStartupPlan, inc_cache, module};
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use wtime_validate::DecodedModule;
 
@@ -70,6 +70,10 @@ pub struct X64CompileOptions {
     pub gc_initial_heap_bytes: u64,
     /// Maximum GC semi-space heap size in bytes before trapping `TRAP_ALLOC_FAILED` (defaults to 256 MiB).
     pub gc_max_heap_bytes: u64,
+    /// Emit opt-in DWARF `.eh_frame` unwind tables and `.debug_line` PC-to-Wasm-offset mappings (default `false`).
+    pub debug_info: bool,
+    /// Opt-in native backedge fuel metering on `StoreCdylib` (default `false` — zero overhead when disabled).
+    pub consume_fuel: bool,
     pub hooks: RuntimeTestHooks,
 }
 
@@ -97,6 +101,8 @@ impl Default for X64CompileOptions {
             pgo_use: None,
             gc_initial_heap_bytes: module::DEFAULT_GC_INIT_HEAP_BYTES,
             gc_max_heap_bytes: module::DEFAULT_GC_MAX_HEAP_BYTES,
+            debug_info: false,
+            consume_fuel: false,
             hooks: RuntimeTestHooks::default(),
         }
     }
@@ -220,6 +226,125 @@ pub(crate) fn wait_pending_inc_cache_save(done: PendingIncCacheSave, deadline: O
     }
 }
 
+/// Maximum resident snapshots retained per cache table in [`WtimeAotSession`].
+const MAX_SESSION_SNAPSHOTS: usize = 16;
+
+#[derive(Default)]
+struct SessionState {
+    /// Warm `.vidx` validation/admission snapshots keyed by `shell_hash` (MRU at back).
+    vidx_entries: Vec<([u8; 32], Arc<inc_cache::X64ValIndexData>)>,
+    /// Warm compacted CSR `IncCacheData` snapshots keyed by `abi_hash` (MRU at back).
+    inc_entries: Vec<([u8; 32], Arc<inc_cache::IncCacheData>)>,
+}
+
+/// Thread-safe resident in-memory incremental AOT compilation session (`#![forbid(unsafe_code)]`).
+///
+/// Holds warm CSR `IncCacheData` and `.vidx` snapshots in RAM keyed by cache hash so embedding
+/// hosts can perform 1-function incremental x86-64 rebuilds completely in memory with zero disk
+/// `.bin`/`.vidx` reload I/O and 100% byte-identical ELF parity against fresh cold builds.
+pub struct WtimeAotSession {
+    state: RwLock<SessionState>,
+    last_reused_funcs: AtomicUsize,
+}
+
+impl Default for WtimeAotSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WtimeAotSession {
+    /// Creates an empty resident compilation session.
+    pub fn new() -> Self {
+        Self {
+            state: RwLock::new(SessionState::default()),
+            last_reused_funcs: AtomicUsize::new(0),
+        }
+    }
+
+    /// Compiles Wasm module bytes into a self-contained Linux x86-64 ELF64 `.so` image,
+    /// reusing warm in-memory `.vidx` and CSR function snapshots whenever available and updating
+    /// the session cache on completion.
+    pub fn compile_x64(
+        &self,
+        wasm: &[u8],
+        opts: &X64CompileOptions,
+    ) -> Result<Vec<u8>, X64CompileError> {
+        let (img, pending) = compile_with_pending_layout(
+            wasm,
+            opts,
+            &[],
+            &NativeOutlinePlan::default(),
+            None,
+            None,
+            Some(self),
+        )?;
+        if let Some(done) = pending {
+            wait_pending_inc_cache_save(done, opts.deadline);
+        }
+        Ok(img)
+    }
+
+    /// Returns the number of defined functions reused from the resident cache on the most recent
+    /// `compile_x64` call.
+    pub fn last_reused_funcs(&self) -> usize {
+        self.last_reused_funcs.load(Ordering::Acquire)
+    }
+
+    /// Evicts all resident snapshots held by this session.
+    pub fn clear(&self) {
+        let mut st = self.state.write().unwrap_or_else(|g| g.into_inner());
+        st.vidx_entries.clear();
+        st.inc_entries.clear();
+        self.last_reused_funcs.store(0, Ordering::Release);
+    }
+
+    pub(super) fn get_vidx(
+        &self,
+        shell_hash: &[u8; 32],
+    ) -> Option<Arc<inc_cache::X64ValIndexData>> {
+        let st = self.state.read().unwrap_or_else(|g| g.into_inner());
+        st.vidx_entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == shell_hash)
+            .map(|(_, v)| Arc::clone(v))
+    }
+
+    pub(super) fn put_vidx(&self, shell_hash: [u8; 32], vidx: Arc<inc_cache::X64ValIndexData>) {
+        let mut st = self.state.write().unwrap_or_else(|g| g.into_inner());
+        if let Some(pos) = st.vidx_entries.iter().position(|(k, _)| *k == shell_hash) {
+            st.vidx_entries.remove(pos);
+        } else if st.vidx_entries.len() >= MAX_SESSION_SNAPSHOTS {
+            st.vidx_entries.remove(0);
+        }
+        st.vidx_entries.push((shell_hash, vidx));
+    }
+
+    pub(super) fn get_inc(&self, abi_hash: &[u8; 32]) -> Option<Arc<inc_cache::IncCacheData>> {
+        let st = self.state.read().unwrap_or_else(|g| g.into_inner());
+        st.inc_entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == abi_hash)
+            .map(|(_, v)| Arc::clone(v))
+    }
+
+    pub(super) fn put_inc(&self, abi_hash: [u8; 32], data: Arc<inc_cache::IncCacheData>) {
+        let mut st = self.state.write().unwrap_or_else(|g| g.into_inner());
+        if let Some(pos) = st.inc_entries.iter().position(|(k, _)| *k == abi_hash) {
+            st.inc_entries.remove(pos);
+        } else if st.inc_entries.len() >= MAX_SESSION_SNAPSHOTS {
+            st.inc_entries.remove(0);
+        }
+        st.inc_entries.push((abi_hash, data));
+    }
+
+    pub(super) fn set_last_reused_funcs(&self, reused: usize) {
+        self.last_reused_funcs.store(reused, Ordering::Release);
+    }
+}
+
 /// Compiles Wasm module bytes directly into a self-contained Linux x86-64 ELF64 `.so` image.
 ///
 /// Catches unexpected internal panics at the compiler boundary and converts them into
@@ -311,7 +436,7 @@ fn compile_native_store_layout(
         opts
     };
     let (img, pending) =
-        compile_with_pending_layout(wasm, opts, defined_order, outline, startup, None)?;
+        compile_with_pending_layout(wasm, opts, defined_order, outline, startup, None, None)?;
     if let Some(done) = pending {
         wait_pending_inc_cache_save(done, opts.deadline);
     }
@@ -333,6 +458,7 @@ pub(crate) fn compile_wasm_to_x64_so_with_pending_save(
         &NativeOutlinePlan::default(),
         None,
         precomputed,
+        None,
     )
 }
 
@@ -343,9 +469,18 @@ fn compile_with_pending_layout(
     outline: &NativeOutlinePlan,
     startup: Option<StartupBuild<'_>>,
     precomputed: Option<inc_cache::PrecomputedWasmScan>,
+    session: Option<&WtimeAotSession>,
 ) -> Result<(Vec<u8>, Option<PendingIncCacheSave>), X64CompileError> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compile_wasm_to_x64_so_inner(wasm, opts, defined_order, outline, startup, precomputed)
+        compile_wasm_to_x64_so_inner(
+            wasm,
+            opts,
+            defined_order,
+            outline,
+            startup,
+            precomputed,
+            session,
+        )
     })) {
         Ok(res) => res,
         Err(payload) => {

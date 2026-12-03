@@ -87,9 +87,7 @@ pub(in crate::x64::opt) fn version_checked_counted_loops(
     if ir.blocks.len() <= 1 || dom.rpo.is_empty() || module.memory64 {
         return Ok(false);
     }
-    let mem_min_bytes = module
-        .memory
-        .map_or(0u64, |(min_p, _)| min_p.saturating_mul(65_536));
+    let mem_min_bytes = module.mem_min_bytes(0);
     if mem_min_bytes == 0 {
         return Ok(false);
     }

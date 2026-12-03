@@ -30,6 +30,13 @@ fn elf_hash(name: &[u8]) -> u32 {
     h
 }
 
+/// Optional DWARF debug/unwind sections embedded when `debug_info == true`.
+#[derive(Clone, Copy, Debug)]
+pub struct DebugSections<'a> {
+    pub eh_frame: &'a [u8],
+    pub debug_line: &'a [u8],
+}
+
 /// Keyed export symbol placement within `.text`, verified by name against `ElfLayout::plan`.
 #[derive(Clone, Copy, Debug)]
 pub struct ExportDef<'a> {
@@ -45,9 +52,11 @@ pub struct ExportDef<'a> {
 /// strictly by `emit`, preventing positional drift or sub-page size changes.
 pub struct ElfLayout {
     pub rodata_vaddr: usize,
+    pub eh_frame_vaddr: usize,
     pub text_vaddr: usize,
     pub dyn_vaddr: usize,
     planned_rodata_len: usize,
+    planned_eh_frame_len: usize,
     export_names: Vec<String>,
     dynsym_off: usize,
     dynsym_len: usize,
@@ -61,6 +70,14 @@ pub struct ElfLayout {
 
 impl ElfLayout {
     pub fn plan(export_names: &[&str], rodata_len: usize) -> Result<Self, String> {
+        Self::plan_with_eh_frame(export_names, rodata_len, 0)
+    }
+
+    pub fn plan_with_eh_frame(
+        export_names: &[&str],
+        rodata_len: usize,
+        eh_frame_len: usize,
+    ) -> Result<Self, String> {
         let mut seen = BTreeSet::new();
         for &name in export_names {
             if name.is_empty() || name.as_bytes().contains(&0) {
@@ -105,9 +122,18 @@ impl ElfLayout {
 
         cur = checked_align_up(cur, 16)?;
         let rodata_vaddr = cur;
-        let seg0_end = rodata_vaddr
+        let rodata_end = rodata_vaddr
             .checked_add(rodata_len)
             .ok_or("rodata size overflow")?;
+        let (eh_frame_vaddr, seg0_end) = if eh_frame_len > 0 {
+            let eh_va = checked_align_up(rodata_end, 8)?;
+            let end = eh_va
+                .checked_add(eh_frame_len)
+                .ok_or(".eh_frame size overflow")?;
+            (eh_va, end)
+        } else {
+            (0, rodata_end)
+        };
         let text_vaddr = checked_align_up(seg0_end, PAGE)?;
         if text_vaddr >= i32::MAX as usize {
             return Err(format!(
@@ -117,9 +143,11 @@ impl ElfLayout {
 
         Ok(Self {
             rodata_vaddr,
+            eh_frame_vaddr,
             text_vaddr,
             dyn_vaddr: 0,
             planned_rodata_len: rodata_len,
+            planned_eh_frame_len: eh_frame_len,
             export_names: owned_names,
             dynsym_off,
             dynsym_len,
@@ -193,17 +221,41 @@ impl ElfLayout {
     /// `(img, text_off)` so callers can emit and relocate `.text` directly in-place inside
     /// `&mut img[text_off..text_off + text_len]` without allocating a separate `.text` buffer.
     pub fn prepare_image_with_guard_pages(
+        self,
+        rodata: &[u8],
+        text_len: usize,
+        exports: &[ExportDef<'_>],
+        use_guard_pages: bool,
+    ) -> Result<(Vec<u8>, usize), String> {
+        self.prepare_image_with_guard_pages_and_debug(
+            rodata,
+            text_len,
+            exports,
+            use_guard_pages,
+            None,
+        )
+    }
+
+    pub fn prepare_image_with_guard_pages_and_debug(
         mut self,
         rodata: &[u8],
         text_len: usize,
         exports: &[ExportDef<'_>],
         use_guard_pages: bool,
+        debug: Option<DebugSections<'_>>,
     ) -> Result<(Vec<u8>, usize), String> {
         if rodata.len() != self.planned_rodata_len {
             return Err(format!(
                 "ELF rodata length changed after plan: planned {} vs emitted {}",
                 self.planned_rodata_len,
                 rodata.len()
+            ));
+        }
+        let eh_len = debug.map_or(0, |d| d.eh_frame.len());
+        if eh_len != self.planned_eh_frame_len {
+            return Err(format!(
+                "ELF .eh_frame length changed after plan: planned {} vs emitted {eh_len}",
+                self.planned_eh_frame_len
             ));
         }
         if text_len == 0 {
@@ -238,10 +290,17 @@ impl ElfLayout {
             }
         }
 
-        let seg0_end = self
+        let rodata_end = self
             .rodata_vaddr
             .checked_add(rodata.len())
             .ok_or("rodata size overflow")?;
+        let seg0_end = if self.planned_eh_frame_len > 0 {
+            self.eh_frame_vaddr
+                .checked_add(self.planned_eh_frame_len)
+                .ok_or(".eh_frame size overflow")?
+        } else {
+            rodata_end
+        };
         let seg1_end = self
             .text_vaddr
             .checked_add(text_len)
@@ -263,7 +322,7 @@ impl ElfLayout {
             dyn_size
         };
 
-        // Non-allocated `.shstrtab` and 8-entry Section Header Table appended after `.dynamic`.
+        // Non-allocated `.debug_line` (when `debug` is present), `.shstrtab`, and Section Header Table.
         // Section indices:
         //   0: SHN_UNDEF
         //   1: .dynsym
@@ -272,28 +331,54 @@ impl ElfLayout {
         //   4: .rodata
         //   5: .text      <-- st_shndx for all exported functions!
         //   6: .dynamic
-        //   7: .shstrtab
+        //   [without debug] 7: .shstrtab
+        //   [with debug]    7: .eh_frame, 8: .debug_line, 9: .shstrtab
         const SHNDX_TEXT: u16 = 5;
-        let sh_names = [
-            "",
-            ".dynsym",
-            ".hash",
-            ".dynstr",
-            ".rodata",
-            ".text",
-            ".dynamic",
-            ".shstrtab",
-        ];
+        let has_debug = debug.is_some();
+        let sh_names: Vec<&str> = if has_debug {
+            vec![
+                "",
+                ".dynsym",
+                ".hash",
+                ".dynstr",
+                ".rodata",
+                ".text",
+                ".dynamic",
+                ".eh_frame",
+                ".debug_line",
+                ".shstrtab",
+            ]
+        } else {
+            vec![
+                "",
+                ".dynsym",
+                ".hash",
+                ".dynstr",
+                ".rodata",
+                ".text",
+                ".dynamic",
+                ".shstrtab",
+            ]
+        };
+        let n_sh = sh_names.len();
+        let shstrndx = (n_sh - 1) as u16;
         let mut shstrtab = Vec::new();
-        let mut sh_name_offs = [0u32; 8];
-        for (i, name) in sh_names.iter().enumerate() {
-            sh_name_offs[i] = shstrtab.len() as u32;
+        let mut sh_name_offs = Vec::with_capacity(n_sh);
+        for name in &sh_names {
+            sh_name_offs.push(shstrtab.len() as u32);
             shstrtab.extend_from_slice(name.as_bytes());
             shstrtab.push(0);
         }
-        let shstrtab_off = dyn_vaddr
+        let after_rw = dyn_vaddr
             .checked_add(rw_size)
             .ok_or("ELF section table overflow")?;
+        let debug_line_off = after_rw;
+        let shstrtab_off = match debug {
+            Some(dbg) => debug_line_off
+                .checked_add(dbg.debug_line.len())
+                .ok_or("ELF .debug_line overflow")?,
+            None => after_rw,
+        };
         let shoff = checked_align_up(
             shstrtab_off
                 .checked_add(shstrtab.len())
@@ -301,7 +386,7 @@ impl ElfLayout {
             8,
         )?;
         let total_size = shoff
-            .checked_add(8 * 64)
+            .checked_add(n_sh * 64)
             .ok_or("ELF total image overflow")?;
         let mut img = vec![0u8; total_size];
 
@@ -322,8 +407,8 @@ impl ElfLayout {
         put_u16(&mut img, 54, 56); // e_phentsize
         put_u16(&mut img, 56, 5); // e_phnum
         put_u16(&mut img, 58, 64); // e_shentsize
-        put_u16(&mut img, 60, 8); // e_shnum
-        put_u16(&mut img, 62, 7); // e_shstrndx (.shstrtab)
+        put_u16(&mut img, 60, n_sh as u16); // e_shnum
+        put_u16(&mut img, 62, shstrndx); // e_shstrndx (.shstrtab)
 
         // ---- Program Headers (5 * 56 bytes at offset 64) ----
         let ph = |img: &mut [u8],
@@ -418,9 +503,19 @@ impl ElfLayout {
             hpos += 4;
         }
 
-        // ---- .dynstr & .rodata ----
+        // ---- .dynstr, .rodata & optional .eh_frame ----
         img[self.dynstr_off..self.dynstr_off + self.dynstr.len()].copy_from_slice(&self.dynstr);
         img[self.rodata_vaddr..self.rodata_vaddr + rodata.len()].copy_from_slice(rodata);
+        if let Some(dbg) = debug {
+            if !dbg.eh_frame.is_empty() {
+                img[self.eh_frame_vaddr..self.eh_frame_vaddr + dbg.eh_frame.len()]
+                    .copy_from_slice(dbg.eh_frame);
+            }
+            if !dbg.debug_line.is_empty() {
+                img[debug_line_off..debug_line_off + dbg.debug_line.len()]
+                    .copy_from_slice(dbg.debug_line);
+            }
+        }
 
         // ---- .dynamic ----
         let mut dpos = dyn_vaddr;
@@ -554,19 +649,62 @@ impl ElfLayout {
             8,
             16,
         );
-        sh(
-            &mut img,
-            7,
-            SHT_STRTAB,
-            0,
-            0,
-            shstrtab_off,
-            shstrtab.len(),
-            0,
-            0,
-            1,
-            0,
-        );
+        if let Some(dbg) = debug {
+            const SHT_X86_64_UNWIND: u32 = 0x7000_0001;
+            sh(
+                &mut img,
+                7,
+                SHT_X86_64_UNWIND,
+                SHF_ALLOC,
+                self.eh_frame_vaddr,
+                self.eh_frame_vaddr,
+                dbg.eh_frame.len(),
+                0,
+                0,
+                8,
+                0,
+            );
+            sh(
+                &mut img,
+                8,
+                SHT_PROGBITS,
+                0,
+                0,
+                debug_line_off,
+                dbg.debug_line.len(),
+                0,
+                0,
+                1,
+                0,
+            );
+            sh(
+                &mut img,
+                9,
+                SHT_STRTAB,
+                0,
+                0,
+                shstrtab_off,
+                shstrtab.len(),
+                0,
+                0,
+                1,
+                0,
+            );
+        } else {
+            sh(
+                &mut img,
+                7,
+                SHT_STRTAB,
+                0,
+                0,
+                shstrtab_off,
+                shstrtab.len(),
+                0,
+                0,
+                1,
+                0,
+            );
+        }
 
         Ok((img, self.text_vaddr))
     }
@@ -583,22 +721,45 @@ pub const EXEC_BASE_VADDR: usize = 0x0040_0000;
 pub struct ElfExecLayout {
     pub rodata_off: usize,
     pub rodata_vaddr: usize,
+    pub eh_frame_off: usize,
+    pub eh_frame_vaddr: usize,
     pub text_off: usize,
     pub text_vaddr: usize,
     planned_rodata_len: usize,
+    planned_eh_frame_len: usize,
 }
 
 impl ElfExecLayout {
     pub fn plan(rodata_len: usize) -> Result<Self, String> {
+        Self::plan_with_eh_frame(rodata_len, 0)
+    }
+
+    pub fn plan_with_eh_frame(rodata_len: usize, eh_frame_len: usize) -> Result<Self, String> {
         // 64-byte Ehdr + 3 * 56-byte Phdrs = 232 bytes.
         let rodata_off = checked_align_up(64 + 3 * 56, 16)?;
-        let seg0_end = rodata_off
+        let rodata_end = rodata_off
             .checked_add(rodata_len)
             .ok_or("ELF exec rodata size overflow")?;
+        let (eh_frame_off, seg0_end) = if eh_frame_len > 0 {
+            let off = checked_align_up(rodata_end, 8)?;
+            let end = off
+                .checked_add(eh_frame_len)
+                .ok_or("ELF exec .eh_frame size overflow")?;
+            (off, end)
+        } else {
+            (0, rodata_end)
+        };
         let text_off = checked_align_up(seg0_end, PAGE)?;
         let rodata_vaddr = EXEC_BASE_VADDR
             .checked_add(rodata_off)
             .ok_or("ELF exec rodata vaddr overflow")?;
+        let eh_frame_vaddr = if eh_frame_len > 0 {
+            EXEC_BASE_VADDR
+                .checked_add(eh_frame_off)
+                .ok_or("ELF exec .eh_frame vaddr overflow")?
+        } else {
+            0
+        };
         let text_vaddr = EXEC_BASE_VADDR
             .checked_add(text_off)
             .ok_or("ELF exec text vaddr overflow")?;
@@ -610,9 +771,12 @@ impl ElfExecLayout {
         Ok(Self {
             rodata_off,
             rodata_vaddr,
+            eh_frame_off,
+            eh_frame_vaddr,
             text_off,
             text_vaddr,
             planned_rodata_len: rodata_len,
+            planned_eh_frame_len: eh_frame_len,
         })
     }
 
@@ -632,11 +796,28 @@ impl ElfExecLayout {
         text_len: usize,
         entry_off: u64,
     ) -> Result<(Vec<u8>, usize), String> {
+        self.prepare_image_with_debug(rodata, text_len, entry_off, None)
+    }
+
+    pub fn prepare_image_with_debug(
+        self,
+        rodata: &[u8],
+        text_len: usize,
+        entry_off: u64,
+        debug: Option<DebugSections<'_>>,
+    ) -> Result<(Vec<u8>, usize), String> {
         if rodata.len() != self.planned_rodata_len {
             return Err(format!(
                 "ELF exec rodata length changed after plan: planned {} vs emitted {}",
                 self.planned_rodata_len,
                 rodata.len()
+            ));
+        }
+        let eh_len = debug.map_or(0, |d| d.eh_frame.len());
+        if eh_len != self.planned_eh_frame_len {
+            return Err(format!(
+                "ELF exec .eh_frame length changed after plan: planned {} vs emitted {eh_len}",
+                self.planned_eh_frame_len
             ));
         }
         if text_len == 0 {
@@ -647,10 +828,17 @@ impl ElfExecLayout {
                 "ELF exec entry offset ({entry_off}) exceeds .text ({text_len})",
             ));
         }
-        let seg0_end = self
+        let rodata_end = self
             .rodata_off
             .checked_add(rodata.len())
             .ok_or("ELF exec rodata overflow")?;
+        let seg0_end = if self.planned_eh_frame_len > 0 {
+            self.eh_frame_off
+                .checked_add(self.planned_eh_frame_len)
+                .ok_or("ELF exec .eh_frame overflow")?
+        } else {
+            rodata_end
+        };
         let seg1_end = self
             .text_off
             .checked_add(text_len)
@@ -660,15 +848,34 @@ impl ElfExecLayout {
                 "ELF exec image ({seg1_end} B) exceeds rel32 addressable 2 GiB range"
             ));
         }
-        let sh_names = ["", ".rodata", ".text", ".shstrtab"];
+        let sh_names: Vec<&str> = if debug.is_some() {
+            vec![
+                "",
+                ".rodata",
+                ".text",
+                ".eh_frame",
+                ".debug_line",
+                ".shstrtab",
+            ]
+        } else {
+            vec!["", ".rodata", ".text", ".shstrtab"]
+        };
+        let n_sh = sh_names.len();
+        let shstrndx = (n_sh - 1) as u16;
         let mut shstrtab = Vec::new();
-        let mut sh_name_offs = [0u32; 4];
-        for (i, name) in sh_names.iter().enumerate() {
-            sh_name_offs[i] = shstrtab.len() as u32;
+        let mut sh_name_offs = Vec::with_capacity(n_sh);
+        for name in &sh_names {
+            sh_name_offs.push(shstrtab.len() as u32);
             shstrtab.extend_from_slice(name.as_bytes());
             shstrtab.push(0);
         }
-        let shstrtab_off = seg1_end;
+        let debug_line_off = seg1_end;
+        let shstrtab_off = match debug {
+            Some(dbg) => debug_line_off
+                .checked_add(dbg.debug_line.len())
+                .ok_or("ELF exec .debug_line overflow")?,
+            None => seg1_end,
+        };
         let shoff = checked_align_up(
             shstrtab_off
                 .checked_add(shstrtab.len())
@@ -676,7 +883,7 @@ impl ElfExecLayout {
             8,
         )?;
         let total_size = shoff
-            .checked_add(4 * 64)
+            .checked_add(n_sh * 64)
             .ok_or("ELF exec total image overflow")?;
         let mut img = vec![0u8; total_size];
 
@@ -697,8 +904,8 @@ impl ElfExecLayout {
         put_u16(&mut img, 54, 56); // e_phentsize
         put_u16(&mut img, 56, 3); // e_phnum
         put_u16(&mut img, 58, 64); // e_shentsize
-        put_u16(&mut img, 60, 4); // e_shnum
-        put_u16(&mut img, 62, 3); // e_shstrndx (.shstrtab)
+        put_u16(&mut img, 60, n_sh as u16); // e_shnum
+        put_u16(&mut img, 62, shstrndx); // e_shstrndx (.shstrtab)
 
         let ph = |img: &mut [u8],
                   idx: usize,
@@ -747,6 +954,16 @@ impl ElfExecLayout {
         ph(&mut img, 2, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 16);
 
         img[self.rodata_off..self.rodata_off + rodata.len()].copy_from_slice(rodata);
+        if let Some(dbg) = debug {
+            if !dbg.eh_frame.is_empty() {
+                img[self.eh_frame_off..self.eh_frame_off + dbg.eh_frame.len()]
+                    .copy_from_slice(dbg.eh_frame);
+            }
+            if !dbg.debug_line.is_empty() {
+                img[debug_line_off..debug_line_off + dbg.debug_line.len()]
+                    .copy_from_slice(dbg.debug_line);
+            }
+        }
         img[shstrtab_off..shstrtab_off + shstrtab.len()].copy_from_slice(&shstrtab);
 
         #[allow(clippy::too_many_arguments)]
@@ -795,16 +1012,50 @@ impl ElfExecLayout {
             text_len,
             16,
         );
-        sh(
-            &mut img,
-            3,
-            SHT_STRTAB,
-            0,
-            0,
-            shstrtab_off,
-            shstrtab.len(),
-            1,
-        );
+        if let Some(dbg) = debug {
+            const SHT_X86_64_UNWIND: u32 = 0x7000_0001;
+            sh(
+                &mut img,
+                3,
+                SHT_X86_64_UNWIND,
+                SHF_ALLOC,
+                self.eh_frame_vaddr,
+                self.eh_frame_off,
+                dbg.eh_frame.len(),
+                8,
+            );
+            sh(
+                &mut img,
+                4,
+                SHT_PROGBITS,
+                0,
+                0,
+                debug_line_off,
+                dbg.debug_line.len(),
+                1,
+            );
+            sh(
+                &mut img,
+                5,
+                SHT_STRTAB,
+                0,
+                0,
+                shstrtab_off,
+                shstrtab.len(),
+                1,
+            );
+        } else {
+            sh(
+                &mut img,
+                3,
+                SHT_STRTAB,
+                0,
+                0,
+                shstrtab_off,
+                shstrtab.len(),
+                1,
+            );
+        }
 
         Ok((img, self.text_off))
     }

@@ -3,7 +3,8 @@
 use super::prepare::ImageSections;
 use super::{StartupBuild, X64CompileError, X64CompileOptions};
 use crate::x64::asm::{Asm, Reloc, RelocTarget};
-use crate::x64::elf::{ElfExecLayout, ElfLayout, ExportDef};
+use crate::x64::dwarf::{DebugFnInput, DwarfArch, build_debug_line, plan_eh_frame};
+use crate::x64::elf::{DebugSections, ElfExecLayout, ElfLayout, ExportDef};
 use crate::x64::layout::{CtxLayout, align_up_checked};
 use crate::x64::module::{
     CompileBudget, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_RODATA_BYTES, X64Module, X64Target,
@@ -127,6 +128,7 @@ impl ImageSections {
         defined_order: &[u32],
         outline: &NativeOutlinePlan,
         startup: Option<StartupBuild<'_>>,
+        fn_wasm_body_offs: &[u32],
         budget: &CompileBudget,
         n_workers: usize,
         optimize_for_size: bool,
@@ -472,31 +474,99 @@ impl ImageSections {
         let store_metadata_offset = store_ro_info
             .as_ref()
             .map(|info| late_store_meta_off.unwrap_or(u64::from(info.meta_ro_off)));
+        // 6b2. Plan optional DWARF `.eh_frame` (size must be known before ELF layout planning).
+        let debug_fn_inputs: Vec<DebugFnInput<'_>> = if opts.debug_info {
+            let mut inputs = Vec::with_capacity(n_defs);
+            for bi in 0..n_defs {
+                let (code_len, info) = match &link_cache {
+                    Some(cache) => (
+                        cache.funcs[bi].code.len() as u32,
+                        cache.funcs[bi].debug_info.as_ref(),
+                    ),
+                    None => {
+                        let a = &def_asms[bi];
+                        let len = a.fragment_split().unwrap_or(a.code.len() as u32);
+                        (len, a.debug_info.as_ref())
+                    }
+                };
+                inputs.push(DebugFnInput {
+                    wasm_func_idx: (n_imports + bi) as u32,
+                    wasm_body_off: fn_wasm_body_offs.get(bi).copied().unwrap_or(1),
+                    text_off: func_text_offs[n_imports + bi],
+                    code_len,
+                    info,
+                });
+            }
+            inputs
+        } else {
+            Vec::new()
+        };
+        let planned_eh = if opts.debug_info {
+            Some(
+                plan_eh_frame(DwarfArch::X86_64, &debug_fn_inputs)
+                    .map_err(X64CompileError::Failed)?,
+            )
+        } else {
+            None
+        };
+        let planned_eh_len = planned_eh.as_ref().map_or(0, |p| p.len());
+
         // 6c. Plan ELF64 layout (shared object or static executable).
         enum PlannedElf {
             So(ElfLayout),
             Exec(ElfExecLayout),
         }
-        let (planned_elf, ro_vaddr, tx_vaddr) = match opts.target {
+        let (planned_elf, ro_vaddr, tx_vaddr, eh_vaddr) = match opts.target {
             X64Target::Cdylib => {
-                let lay = ElfLayout::plan(&EXPORT_NAMES, planned_rodata_len)
-                    .map_err(X64CompileError::Failed)?;
-                let (rv, tv) = (lay.rodata_vaddr as u64, lay.text_vaddr as u64);
-                (PlannedElf::So(lay), rv, tv)
+                let lay = ElfLayout::plan_with_eh_frame(
+                    &EXPORT_NAMES,
+                    planned_rodata_len,
+                    planned_eh_len,
+                )
+                .map_err(X64CompileError::Failed)?;
+                let (rv, tv, ev) = (
+                    lay.rodata_vaddr as u64,
+                    lay.text_vaddr as u64,
+                    lay.eh_frame_vaddr as u64,
+                );
+                (PlannedElf::So(lay), rv, tv, ev)
             }
             X64Target::StoreCdylib => {
-                let lay = ElfLayout::plan(&store_rt::STORE_EXPORT_NAMES, planned_rodata_len)
-                    .map_err(X64CompileError::Failed)?;
-                let (rv, tv) = (lay.rodata_vaddr as u64, lay.text_vaddr as u64);
-                (PlannedElf::So(lay), rv, tv)
+                let lay = ElfLayout::plan_with_eh_frame(
+                    &store_rt::STORE_EXPORT_NAMES,
+                    planned_rodata_len,
+                    planned_eh_len,
+                )
+                .map_err(X64CompileError::Failed)?;
+                let (rv, tv, ev) = (
+                    lay.rodata_vaddr as u64,
+                    lay.text_vaddr as u64,
+                    lay.eh_frame_vaddr as u64,
+                );
+                (PlannedElf::So(lay), rv, tv, ev)
             }
             X64Target::StandaloneExec => {
-                let lay =
-                    ElfExecLayout::plan(planned_rodata_len).map_err(X64CompileError::Failed)?;
-                let (rv, tv) = (lay.rodata_vaddr as u64, lay.text_vaddr as u64);
-                (PlannedElf::Exec(lay), rv, tv)
+                let lay = ElfExecLayout::plan_with_eh_frame(planned_rodata_len, planned_eh_len)
+                    .map_err(X64CompileError::Failed)?;
+                let (rv, tv, ev) = (
+                    lay.rodata_vaddr as u64,
+                    lay.text_vaddr as u64,
+                    lay.eh_frame_vaddr as u64,
+                );
+                (PlannedElf::Exec(lay), rv, tv, ev)
             }
         };
+        let finalized_debug: Option<(Vec<u8>, Vec<u8>)> = if let Some(peh) = planned_eh {
+            let eh = peh
+                .finalize(eh_vaddr, tx_vaddr)
+                .map_err(X64CompileError::Failed)?;
+            let dl = build_debug_line(DwarfArch::X86_64, tx_vaddr, &debug_fn_inputs)
+                .map_err(X64CompileError::Failed)?;
+            Some((eh, dl))
+        } else {
+            None
+        };
+        drop(debug_fn_inputs);
 
         // 6d. Append `local_rodata` for exports, imports, and defined functions (patching jump tables).
         rodata.reserve_exact(planned_rodata_len.saturating_sub(rodata.len()));
@@ -731,16 +801,24 @@ impl ImageSections {
         };
         let rodata_len = rodata.len();
         let text_len = planned_text_len;
+        let debug_sections = finalized_debug.as_ref().map(|(eh, dl)| DebugSections {
+            eh_frame: eh.as_slice(),
+            debug_line: dl.as_slice(),
+        });
         let (mut img, text_off) = match planned_elf {
-            PlannedElf::So(lay) => lay.prepare_image_with_guard_pages(
+            PlannedElf::So(lay) => lay.prepare_image_with_guard_pages_and_debug(
                 &rodata,
                 planned_text_len,
                 &export_defs,
                 layout.use_guard_pages,
+                debug_sections,
             ),
-            PlannedElf::Exec(lay) => {
-                lay.prepare_image(&rodata, planned_text_len, export_text_offs[0])
-            }
+            PlannedElf::Exec(lay) => lay.prepare_image_with_debug(
+                &rodata,
+                planned_text_len,
+                export_text_offs[0],
+                debug_sections,
+            ),
         }
         .map_err(X64CompileError::Failed)?;
         drop(rodata);

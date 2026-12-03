@@ -360,6 +360,8 @@ pub struct Asm {
     pub jt_patches: Vec<JumpTablePatch>,
     /// GC safepoint records emitted after safepoint `call`s (empty for non-GC modules).
     pub safepoints: Vec<SafepointRecord>,
+    /// Optional DWARF `.eh_frame`/`.debug_line` metadata (`Some` only when `debug_info == true`).
+    pub debug_info: Option<crate::x64::dwarf::FnDebugInfo>,
     labels: Vec<Option<u32>>,
     /// Optional per-label code alignment (`0` = none, `16` = loop header, `32` = hot AVX2 loop).
     align_labels: Vec<u8>,

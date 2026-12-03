@@ -11,6 +11,7 @@ use super::{
 };
 use crate::aarch64::asm::{A64Asm, Cond, Label, Reg};
 use crate::aarch64::regalloc::{A64AbiSlot, A64AllocResult, A64Loc, layout_args};
+use crate::x64::dwarf::{FnDebugInfo, UnwindAction};
 use crate::x64::ir::{Inst, IntBinOp, IrFunc, Op, Ty};
 use crate::x64::module::{CompileBudget, X64Module};
 use crate::x64::{
@@ -394,6 +395,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         stack_check_trap: None,
         trap_prop: None,
         trap_interrupt: None,
+        trap_out_of_fuel: None,
         epilogue_ok: None,
         epilogue_trap: None,
         restore_ctx_stub: None,
@@ -440,9 +442,16 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         l.asm.b_cond(Cond::Lo, stack_lbl);
     }
 
+    let mut dbg_actions: Vec<UnwindAction> = Vec::new();
     if l.frame_size > 0 {
         l.asm
             .add_i32_checked(true, Reg::SP, Reg::SP, -l.frame_size, SGP3);
+        if layout.debug_info {
+            dbg_actions.push(UnwindAction::DefCfaOffset {
+                code_off: l.asm.pos() as u32,
+                cfa_offset: l.frame_size as u32,
+            });
+        }
     }
     // Standalone/Cdylib targets maintain a private guest stack scrubbed on teardown via
     // `OFF_GUEST_STACK_LOW_WATER`; `StoreCdylib` executes directly on the host thread stack
@@ -494,8 +503,30 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
                 SGP3,
             );
         }
+        if layout.debug_info {
+            let off = l.asm.pos() as u32;
+            let fp_neg = (l.frame_size - fp_lr_off) as u32;
+            let lr_neg = (l.frame_size - (fp_lr_off + 8)) as u32;
+            dbg_actions.push(UnwindAction::SaveReg {
+                code_off: off,
+                dwarf_reg: 29,
+                neg_offset: fp_neg,
+            });
+            dbg_actions.push(UnwindAction::SaveReg {
+                code_off: off,
+                dwarf_reg: 30,
+                neg_offset: lr_neg,
+            });
+        }
         l.asm
             .add_i32_checked(true, Reg::FP, Reg::SP, fp_lr_off, SGP3);
+        if layout.debug_info {
+            dbg_actions.push(UnwindAction::DefCfa {
+                code_off: l.asm.pos() as u32,
+                dwarf_reg: 29,
+                cfa_offset: (l.frame_size - fp_lr_off) as u32,
+            });
+        }
     }
     {
         let mut gp_off = l.saved_gp_base;
@@ -505,9 +536,29 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
                 && let Some(high) = regs.next()
             {
                 l.asm.stp_x(low, high, Reg::SP, gp_off);
+                if layout.debug_info {
+                    let off = l.asm.pos() as u32;
+                    dbg_actions.push(UnwindAction::SaveReg {
+                        code_off: off,
+                        dwarf_reg: low.id(),
+                        neg_offset: (l.frame_size - gp_off) as u32,
+                    });
+                    dbg_actions.push(UnwindAction::SaveReg {
+                        code_off: off,
+                        dwarf_reg: high.id(),
+                        neg_offset: (l.frame_size - (gp_off + 8)) as u32,
+                    });
+                }
                 gp_off += 16;
             } else {
                 emit_store_off(&mut l.asm, Ty::I64, Some(low), None, Reg::SP, gp_off, SGP3);
+                if layout.debug_info {
+                    dbg_actions.push(UnwindAction::SaveReg {
+                        code_off: l.asm.pos() as u32,
+                        dwarf_reg: low.id(),
+                        neg_offset: (l.frame_size - gp_off) as u32,
+                    });
+                }
                 gp_off += 8;
             }
         }
@@ -517,6 +568,19 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
             let off = l.alloc.saved_fp_base + (fi as i32) * 16;
             if fi + 1 < fps.len() && (off & 15) == 0 && (-1024..=1008).contains(&off) {
                 l.asm.stp_q(fps[fi], fps[fi + 1], Reg::SP, off);
+                if layout.debug_info {
+                    let pos = l.asm.pos() as u32;
+                    dbg_actions.push(UnwindAction::SaveReg {
+                        code_off: pos,
+                        dwarf_reg: 64 + fps[fi].id(),
+                        neg_offset: (l.frame_size - off) as u32,
+                    });
+                    dbg_actions.push(UnwindAction::SaveReg {
+                        code_off: pos,
+                        dwarf_reg: 64 + fps[fi + 1].id(),
+                        neg_offset: (l.frame_size - (off + 16)) as u32,
+                    });
+                }
                 fi += 2;
             } else {
                 emit_store_off(
@@ -528,6 +592,13 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
                     off,
                     SGP3,
                 );
+                if layout.debug_info {
+                    dbg_actions.push(UnwindAction::SaveReg {
+                        code_off: l.asm.pos() as u32,
+                        dwarf_reg: 64 + fps[fi].id(),
+                        neg_offset: (l.frame_size - off) as u32,
+                    });
+                }
                 fi += 1;
             }
         }
@@ -645,6 +716,12 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         }
     }
 
+    let prologue_end_off = l.asm.pos() as u32;
+    if l.layout.consume_fuel && !ir.blocks[0].is_loop_header {
+        let entry_cost = (ir.blocks[0].insts.len() as u32).clamp(1, i32::MAX as u32);
+        l.emit_fuel_check(entry_cost);
+    }
+
     // Count value uses once so adjacent single-use `mul` + `add`/`sub` fuse into `madd`/`msub`!
     let mut use_cnt = vec![0u32; ir.val_tys.len()];
     for &bid in &l.alloc.block_order {
@@ -714,6 +791,11 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
                 l.asm.ldr_uimm(false, SGP1, SGP1, 0);
             }
             l.asm.cbnz(false, SGP1, trap_int);
+        }
+        if l.layout.consume_fuel && l.ir.blocks[bid as usize].is_loop_header {
+            let loop_cost =
+                (l.ir.blocks[bid as usize].insts.len() as u32).clamp(1, i32::MAX as u32);
+            l.emit_fuel_check(loop_cost);
         }
         let gc_alloc_batch = if let Some(batch) = batches.get_mut(bid as usize) {
             std::mem::take(batch)
@@ -837,6 +919,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
     let has_trap_epilogue = l.epilogue_trap.is_some()
         || l.trap_prop.is_some()
         || l.trap_interrupt.is_some()
+        || l.trap_out_of_fuel.is_some()
         || !l.trap_stubs.is_empty();
     let share_ok_trap_epilogue =
         !split && l.alloc.optimize_for_size && l.epilogue_ok.is_some() && has_trap_epilogue;
@@ -853,9 +936,13 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         for (idx, (code, lbl)) in l.trap_stubs.iter().copied().enumerate() {
             l.asm.bind(lbl);
             l.asm.mov_imm32(SGP1, u32::from(code));
-            if idx + 1 < n_traps {
+            if idx + 1 < n_traps || l.trap_out_of_fuel.is_some() {
                 l.asm.b(ep_trap);
             }
+        }
+        if let Some(lbl) = l.trap_out_of_fuel {
+            l.asm.bind(lbl);
+            l.asm.mov_imm32(SGP1, crate::x64::TRAP_OUT_OF_FUEL);
         }
         if let Some(lbl) = l.trap_interrupt {
             l.asm.bind(lbl);
@@ -874,11 +961,24 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
     // instructions still need the regular framed trap epilogue.
     if let Some(lbl) = l.stack_check_trap {
         l.asm.bind(lbl);
+        if layout.debug_info && !split {
+            dbg_actions.push(UnwindAction::DefCfa {
+                code_off: l.asm.pos() as u32,
+                dwarf_reg: 31,
+                cfa_offset: 0,
+            });
+        }
         l.asm.mov_imm32(SGP1, u32::from(TRAP_CALL_STACK));
         l.asm.ret();
     }
 
-    let (asm, cold) = l.asm.finish()?;
+    let (mut asm, cold) = l.asm.finish()?;
+    if layout.debug_info {
+        asm.debug_info = Some(FnDebugInfo {
+            unwind_actions: dbg_actions,
+            prologue_end_off,
+        });
+    }
     if let (Some((_, output)), Some(ranges)) = (startup, ranges_by_id) {
         output.blocks = alloc
             .block_order

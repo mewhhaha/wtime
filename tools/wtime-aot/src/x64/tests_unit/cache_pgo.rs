@@ -539,6 +539,7 @@ fn stage3_council_round1_regressions() {
                     } else {
                         entries.extend_from_slice(&0u32.to_le_bytes()); // n_sp = 0
                     }
+                    entries.push(0); // debug_info = None
                     offsets.push(entries.len() as u32);
                 }
                 let mut crafted = orig[..53].to_vec();

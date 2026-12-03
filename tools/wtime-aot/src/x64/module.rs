@@ -54,6 +54,7 @@ pub const fn x64_validate_features() -> FeatureSet {
         gc: true,
         threads: true,
         branch_hinting: true,
+        custom_page_sizes: true,
         ..FeatureSet::mvp()
     }
 }
@@ -510,6 +511,7 @@ pub struct ElemSegInit {
 pub struct ExtraMemMeta {
     pub min_pages: u64,
     pub max_pages: u64,
+    pub page_size_log2: u8,
     pub memory64: bool,
     pub shared: bool,
     /// `true` iff exported as `"squid:host_ro"` / `"squid:host_ro_*"` (statically verified
@@ -526,7 +528,9 @@ impl ExtraMemMeta {
         } else {
             1u64 << 32
         };
-        self.max_pages.saturating_mul(65_536).min(address_limit)
+        self.max_pages
+            .saturating_mul(1u64 << self.page_size_log2)
+            .min(address_limit)
     }
 }
 
@@ -660,6 +664,8 @@ pub struct X64Module {
     pub memory64: bool,
     /// `true` iff memory 0 is declared `shared` (`threads`).
     pub memory_shared: bool,
+    /// Base-2 logarithm of linear memory 0 page size (`0` = 1 byte, `16` = 64 KiB).
+    pub memory_page_size_log2: u8,
     /// `Some(fixed_bytes)` iff memory 0 exists with `min == max`.
     pub fixed32: Option<u64>,
     /// Additional linear memories `1..N` (`multi-memory`; empty for all 0/1-memory modules).
@@ -744,6 +750,56 @@ impl X64Module {
             self.extra_memories
                 .get((mem - 1) as usize)
                 .is_some_and(|em| em.shared)
+        }
+    }
+
+    /// Returns `page_size_log2` (`0` for 1-byte pages, `16` for 64 KiB pages) for linear memory `mem`.
+    #[inline]
+    pub fn mem_page_size_log2(&self, mem: u32) -> u8 {
+        if mem == 0 {
+            self.memory_page_size_log2
+        } else {
+            self.extra_memories
+                .get((mem - 1) as usize)
+                .map_or(16, |em| em.page_size_log2)
+        }
+    }
+
+    /// Returns the page size in bytes (`1 << page_size_log2`) for linear memory `mem`.
+    #[inline]
+    pub fn mem_page_bytes(&self, mem: u32) -> u64 {
+        1u64 << self.mem_page_size_log2(mem)
+    }
+
+    /// Returns the guaranteed minimum byte length of linear memory `mem`.
+    #[inline]
+    pub fn mem_min_bytes(&self, mem: u32) -> u64 {
+        if mem == 0 {
+            self.memory.map_or(0u64, |(min_p, _)| {
+                min_p.saturating_mul(1u64 << self.memory_page_size_log2)
+            })
+        } else {
+            self.extra_memories
+                .get((mem - 1) as usize)
+                .map_or(0u64, |em| {
+                    em.min_pages.saturating_mul(1u64 << em.page_size_log2)
+                })
+        }
+    }
+
+    /// Returns the maximum byte length of linear memory `mem`.
+    #[inline]
+    pub fn mem_max_bytes(&self, mem: u32) -> u64 {
+        if mem == 0 {
+            self.memory.map_or(0u64, |(_, max_p)| {
+                max_p.saturating_mul(1u64 << self.memory_page_size_log2)
+            })
+        } else {
+            self.extra_memories
+                .get((mem - 1) as usize)
+                .map_or(0u64, |em| {
+                    em.max_pages.saturating_mul(1u64 << em.page_size_log2)
+                })
         }
     }
 
@@ -2018,16 +2074,24 @@ fn admit_x64_module_for_target_inner(
             1 + MAX_EXTRA_MEMORIES
         ));
     }
-    let check_mem = |mi: usize, mt: &wtime_types::MemoryType| -> Res<(u64, u64, bool, bool)> {
+    let check_mem = |mi: usize, mt: &wtime_types::MemoryType| -> Res<(u64, u64, u8, bool, bool)> {
         let is_mem64 = mt.index_type == IndexType::I64;
-        if mt.page_size_log2 != 16 {
+        if mt.page_size_log2 != 16 && mt.page_size_log2 != 0 {
             return Err(format!(
                 "x64: custom memory page size (2^{}) on memory {mi} is not supported",
                 mt.page_size_log2
             ));
         }
+        if is_store && mt.page_size_log2 != 16 {
+            return Err(format!(
+                "x64: custom memory page size (2^{}) on memory {mi} is not supported for StoreCdylib",
+                mt.page_size_log2
+            ));
+        }
         let max_limit = if is_mem64 {
             MAX_MEM64_PAGES
+        } else if mt.page_size_log2 == 0 {
+            u32::MAX as u64
         } else {
             MAX_MEM_PAGES
         };
@@ -2047,16 +2111,16 @@ fn admit_x64_module_for_target_inner(
                 mt.limits.min
             ));
         }
-        Ok((mt.limits.min, max_p, is_mem64, mt.shared))
+        Ok((mt.limits.min, max_p, mt.page_size_log2, is_mem64, mt.shared))
     };
     let mut uses_threads = false;
-    let mut all_mems_checked: Vec<(u64, u64, bool, bool)> = Vec::with_capacity(total_mems);
+    let mut all_mems_checked: Vec<(u64, u64, u8, bool, bool)> = Vec::with_capacity(total_mems);
     let mut all_mem_declared_max: Vec<Option<u64>> = Vec::with_capacity(total_mems);
     let mut imported_mems = Vec::with_capacity(imp_mem_defs.len());
     for (mi, (m_mod, m_name, mt)) in imp_mem_defs.iter().enumerate() {
-        let (min_p, max_p, m64, is_shared) = check_mem(mi, mt)?;
+        let (min_p, max_p, ps_log2, m64, is_shared) = check_mem(mi, mt)?;
         uses_threads |= is_shared;
-        all_mems_checked.push((min_p, max_p, m64, is_shared));
+        all_mems_checked.push((min_p, max_p, ps_log2, m64, is_shared));
         all_mem_declared_max.push(mt.limits.max);
         imported_mems.push((
             m_mod.clone(),
@@ -2070,27 +2134,28 @@ fn admit_x64_module_for_target_inner(
     }
     for (di, mt) in decoded.memories.iter().enumerate() {
         let mi = imp_mem_defs.len() + di;
-        let (min_p, max_p, m64, is_shared) = check_mem(mi, mt)?;
+        let (min_p, max_p, ps_log2, m64, is_shared) = check_mem(mi, mt)?;
         uses_threads |= is_shared;
-        all_mems_checked.push((min_p, max_p, m64, is_shared));
+        all_mems_checked.push((min_p, max_p, ps_log2, m64, is_shared));
         all_mem_declared_max.push(mt.limits.max);
     }
-    let (memory, memory64, memory_shared, fixed32) =
-        if let Some(&(min_p, max_p, is_mem64, is_shared)) = all_mems_checked.first() {
+    let (memory, memory64, memory_shared, memory_page_size_log2, fixed32) =
+        if let Some(&(min_p, max_p, ps_log2, is_mem64, is_shared)) = all_mems_checked.first() {
             let fixed = if !is_store && min_p == max_p {
-                min_p.checked_mul(65_536)
+                min_p.checked_mul(1u64 << ps_log2)
             } else {
                 None
             };
-            (Some((min_p, max_p)), is_mem64, is_shared, fixed)
+            (Some((min_p, max_p)), is_mem64, is_shared, ps_log2, fixed)
         } else {
-            (None, false, false, None)
+            (None, false, false, 16u8, None)
         };
     let mut extra_memories = Vec::with_capacity(all_mems_checked.len().saturating_sub(1));
-    for &(min_pages, max_pages, m64, is_shared) in all_mems_checked.iter().skip(1) {
+    for &(min_pages, max_pages, page_size_log2, m64, is_shared) in all_mems_checked.iter().skip(1) {
         extra_memories.push(ExtraMemMeta {
             min_pages,
             max_pages,
+            page_size_log2,
             memory64: m64,
             shared: is_shared,
             host_ro: false,
@@ -2737,6 +2802,7 @@ fn admit_x64_module_for_target_inner(
                     if em.min_pages != 0
                         || em.shared
                         || em.memory64
+                        || em.page_size_log2 != 16
                         || all_mem_declared_max[mi].is_none()
                     {
                         return Err(format!(
@@ -3985,6 +4051,7 @@ fn admit_x64_module_for_target_inner(
             memory,
             memory64,
             memory_shared,
+            memory_page_size_log2,
             fixed32,
             extra_memories,
             tags,

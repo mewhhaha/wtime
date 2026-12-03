@@ -1126,6 +1126,7 @@ impl<'a> Lower<'a> {
             Op::MemSize => {
                 let r = res.unwrap();
                 let d = self.gp_write_reg(r);
+                let ps_log2 = self.layout.mem_page_size_log2;
                 if self.layout.is_store {
                     self.asm.mov_rm(
                         true,
@@ -1134,16 +1135,22 @@ impl<'a> Lower<'a> {
                     );
                     self.asm.mov_rm(true, Gp::R13, Mem::base_disp(Gp::R13, 8));
                     self.asm.mov_rr(true, d, Gp::R13);
-                    self.asm.shr_imm(true, d, 16);
+                    if ps_log2 != 0 {
+                        self.asm.shr_imm(true, d, ps_log2);
+                    }
                 } else if let Some(cap) = self.layout.fixed_mem_bytes {
+                    let pages = cap >> ps_log2;
                     if self.layout.memory64 {
-                        self.asm.mov_ri64(d, cap >> 16);
+                        self.asm.mov_ri64(d, pages);
                     } else {
-                        self.asm.mov_ri32(d, (cap >> 16) as u32);
+                        self.asm.mov_ri32(d, pages as u32);
                     }
                 } else {
-                    self.asm.mov_rr(true, d, Gp::R13);
-                    self.asm.shr_imm(true, d, 16);
+                    self.asm
+                        .mov_rr(self.layout.memory64 || ps_log2 != 0, d, Gp::R13);
+                    if ps_log2 != 0 {
+                        self.asm.shr_imm(true, d, ps_log2);
+                    }
                 }
                 self.gp_commit(r, d);
             }
@@ -1278,13 +1285,19 @@ impl<'a> Lower<'a> {
                     self.asm
                         .mov_rm(true, d, Mem::base_disp(Gp::R15, desc_off + 8));
                 }
-                self.asm.shr_imm(true, d, 16);
+                let ps_log2 = self.layout.mem_page_size_log2(mem);
+                if ps_log2 != 0 {
+                    self.asm.shr_imm(true, d, ps_log2);
+                } else if !self.layout.mem_is64(mem) {
+                    self.asm.mov_rr(false, d, d);
+                }
                 self.gp_commit(r, d);
             }
             Op::MemGrowIdx { mem, delta } => {
                 let r = res.unwrap();
                 let desc_off = self.layout.mem_desc_off(mem);
                 let is64 = self.layout.mem_is64(mem);
+                let ps_log2 = self.layout.mem_page_size_log2(mem);
                 let dr = self.gp_read(delta, Gp::Rdi);
                 if is64 {
                     if dr != Gp::Rdi {
@@ -1294,6 +1307,9 @@ impl<'a> Lower<'a> {
                     self.asm.mov_rr(false, Gp::Rdi, dr);
                 }
                 self.asm.mov_ri32(Gp::Rsi, desc_off as u32);
+                if !self.layout.is_store {
+                    self.asm.mov_ri32(Gp::Rdx, u32::from(ps_log2));
+                }
                 self.asm
                     .call_reloc(RelocTarget::Helper(HELPER_EXTRA_MEM_GROW));
                 if !is64 {

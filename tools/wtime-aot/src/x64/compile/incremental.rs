@@ -787,12 +787,13 @@ pub(super) fn try_compile_defs_incremental(
                     };
                     let step_res: Result<AllocResult, String> = (|| {
                         let ts = Instant::now();
-                        opt::optimize_func_stage2_with_size(
+                        opt::optimize_func_stage2_with_fuel(
                             &mut ir,
                             module,
                             &effects,
                             opts.spectre_mitigations,
                             opts.optimize_for_size,
+                            layout.consume_fuel,
                             Some(budget),
                             &mut scratch,
                         )?;
@@ -951,7 +952,11 @@ pub(super) fn try_compile_defs_incremental(
         let next_pos = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let first_err: Mutex<Option<(usize, String)>> = Mutex::new(None);
-        let fn_can_trap_ref = Some(elide_out.fn_can_trap.as_slice());
+        let fn_can_trap_ref = if layout.consume_fuel {
+            None
+        } else {
+            Some(elide_out.fn_can_trap.as_slice())
+        };
         let workers = n_workers.min(dirty_indices.len());
         let run_worker = || {
             let mut loc_em = 0u64;
@@ -1177,6 +1182,7 @@ pub(super) fn try_compile_defs_incremental(
                     local_rodata: inc_cache::CachedBytes::Owned(asm.local_rodata),
                     jt_entries: inc_cache::CachedSlice::Owned(jt_entries),
                     safepoints: cached_safepoints,
+                    debug_info: asm.debug_info,
                     jt_labels: Vec::new(),
                     jt_patches: Vec::new(),
                 });

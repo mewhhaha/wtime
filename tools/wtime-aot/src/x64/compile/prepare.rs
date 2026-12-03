@@ -669,6 +669,8 @@ pub(super) fn prepare_module(
         } else {
             StoreContextRestore::Inline
         },
+        debug_info: opts.debug_info,
+        consume_fuel: opts.consume_fuel && preliminary_layout.is_store,
         ci_tables,
         func_sig_ro_off: tables.func_sig_ro_off,
         func_addr_ro_off: tables.func_addr_ro_off,

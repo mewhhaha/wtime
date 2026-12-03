@@ -1494,15 +1494,22 @@ impl<'a> LowerA64<'a> {
             Op::MemSize => {
                 let r = res.unwrap();
                 let d = self.gp_write_reg(r);
+                let ps_log2 = self.layout.mem_page_size_log2;
                 if let Some(cap) = self.layout.fixed_mem_bytes {
-                    self.asm.mov_imm64(d, cap >> 16);
+                    self.asm.mov_imm64(d, cap >> ps_log2);
                 } else {
                     if self.layout.is_store {
                         self.asm
                             .ldr_uimm(true, MEM_LEN_REG, CTX_REG, OFF_MEM_RESERVE_BYTES as u32);
                         self.asm.ldr_uimm(true, MEM_LEN_REG, MEM_LEN_REG, 8);
                     }
-                    self.asm.lsr_imm(true, d, MEM_LEN_REG, 16);
+                    if ps_log2 != 0 {
+                        self.asm.lsr_imm(true, d, MEM_LEN_REG, ps_log2);
+                    } else if self.layout.memory64 {
+                        self.asm.mov_r(true, d, MEM_LEN_REG);
+                    } else {
+                        self.asm.uxtw(d, MEM_LEN_REG);
+                    }
                 }
                 self.gp_commit(r, d);
             }
@@ -1889,13 +1896,19 @@ impl<'a> LowerA64<'a> {
                         SGP3,
                     );
                 }
-                self.asm.lsr_imm(true, d, d, 16);
+                let ps_log2 = self.layout.mem_page_size_log2(mem);
+                if ps_log2 != 0 {
+                    self.asm.lsr_imm(true, d, d, ps_log2);
+                } else if !self.layout.mem_is64(mem) {
+                    self.asm.uxtw(d, d);
+                }
                 self.gp_commit(r, d);
             }
             Op::MemGrowIdx { mem, delta } => {
                 let r = res.unwrap();
                 let desc_off = self.layout.mem_desc_off(mem);
                 let is64 = self.layout.mem_is64(mem);
+                let ps_log2 = self.layout.mem_page_size_log2(mem);
                 let dr = self.gp_read(delta, Reg::X0);
                 if is64 {
                     self.asm.mov_r(true, Reg::X0, dr);
@@ -1903,6 +1916,9 @@ impl<'a> LowerA64<'a> {
                     self.asm.uxtw(Reg::X0, dr);
                 }
                 self.asm.mov_imm32(Reg::X1, desc_off as u32);
+                if !self.layout.is_store {
+                    self.asm.mov_imm32(Reg::X2, u32::from(ps_log2));
+                }
                 self.asm
                     .bl_reloc(A64RelocTarget::Helper(HELPER_EXTRA_MEM_GROW));
                 if !is64 {

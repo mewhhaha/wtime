@@ -162,9 +162,7 @@ pub(super) fn run_licm_with_guarded_preheader(
     }
 
     let any_mem_can_grow = module.fixed32.is_none() || !module.extra_memories.is_empty();
-    let mem0_min_bytes = module
-        .memory
-        .map_or(0u64, |(min_p, _)| min_p.saturating_mul(65_536));
+    let mem0_min_bytes = module.mem_min_bytes(0);
     let mut guarded_candidates = Vec::new();
     let mut loop_written_globals = vec![0u64; effects.global_words];
     let mut known_nonnull_at_pre = fx_set();
@@ -452,7 +450,10 @@ pub(super) fn run_licm_with_guarded_preheader(
             let (is64, min_bytes) = if mem == 0 {
                 (module.memory64, mem0_min_bytes)
             } else if let Some(em) = module.extra_memories.get((mem - 1) as usize) {
-                (em.memory64, em.min_pages.saturating_mul(65_536))
+                (
+                    em.memory64,
+                    em.min_pages.saturating_mul(1u64 << em.page_size_log2),
+                )
             } else {
                 return false;
             };
@@ -1714,6 +1715,467 @@ pub(super) fn schedule_loop_fp_chains(ir: &mut IrFunc, dom: &CfgDom) -> bool {
             let old = std::mem::take(&mut bb.insts);
             bb.insts = order.into_iter().map(|idx| old[idx]).collect();
             changed = true;
+        }
+    }
+    changed
+}
+
+/// Fast single-block latency-hiding list scheduler for inner loop bodies containing memory loads
+/// and arithmetic/FP/SIMD compute instructions.
+///
+/// Builds an exact intra-block dependency DAG over `5..=128` instructions using `[u128; 128]`
+/// bitmasks:
+/// - RAW value dependencies (`def -> use`),
+/// - Strict total ordering across ALL trapping, memory-writing, `BoundsCheck`, and stateful ops
+///   (zero trap reordering or memory hazard is ever possible!),
+/// - Memory anti-dependencies (`load -> subsequent store/barrier`) and barrier-to-load edges
+///   (`preceding store/BoundsCheck/trap -> load`),
+/// - While allowing memory loads (and their pure address computations) to hoist ahead of
+///   independent pure non-trapping ALU/FP/SIMD ops to hide L1 load-to-use latency on both
+///   x86-64 and AArch64.
+///
+/// Commits a rescheduled block ONLY when the simulated critical-path cycle makespan strictly
+/// improves without inflating peak intra-block live value pressure beyond `+2`.
+pub(crate) fn schedule_loop_block_list(ir: &mut IrFunc, dom: &CfgDom) -> bool {
+    let n_blocks = ir.blocks.len();
+    if n_blocks <= 1 || !ir.blocks.iter().any(|b| b.is_loop_header) {
+        return false;
+    }
+
+    // Mark blocks belonging to any natural loop (prioritizing inner loops).
+    let mut in_any_loop = vec![false; n_blocks];
+    for lp in dom.natural_loops() {
+        for &b in &lp.body {
+            in_any_loop[b as usize] = true;
+        }
+    }
+
+    #[inline]
+    fn is_sched_load(op: Op) -> bool {
+        matches!(
+            op,
+            Op::Load { .. } | Op::LoadScaled { .. } | Op::LoadMem { .. } | Op::V128LoadLane { .. }
+        )
+    }
+
+    #[inline]
+    fn is_pure_non_trapping(op: Op) -> bool {
+        match op {
+            Op::ConstI32(_)
+            | Op::ConstI64(_)
+            | Op::ConstF32(_)
+            | Op::ConstF64(_)
+            | Op::ConstV128(_)
+            | Op::Copy(_)
+            | Op::I32Eqz(_)
+            | Op::I64Eqz(_)
+            | Op::I32Clz(_)
+            | Op::I32Ctz(_)
+            | Op::I32Popcnt(_)
+            | Op::I64Clz(_)
+            | Op::I64Ctz(_)
+            | Op::I64Popcnt(_)
+            | Op::I32WrapI64(_)
+            | Op::I64ExtendI32S(_)
+            | Op::I64ExtendI32U(_)
+            | Op::I32Extend8S(_)
+            | Op::I32Extend16S(_)
+            | Op::I64Extend8S(_)
+            | Op::I64Extend16S(_)
+            | Op::I64Extend32S(_)
+            | Op::AddScaled { .. }
+            | Op::I32Cmp(..)
+            | Op::I32CmpImm(..)
+            | Op::I64Cmp(..)
+            | Op::I64CmpImm(..)
+            | Op::F32Cmp(..)
+            | Op::F64Cmp(..)
+            | Op::F32Un(..)
+            | Op::F64Un(..)
+            | Op::F32Bin(..)
+            | Op::F64Bin(..)
+            | Op::F32DemoteF64(_)
+            | Op::F64PromoteF32(_)
+            | Op::F32ConvertI32S(_)
+            | Op::F32ConvertI32U(_)
+            | Op::F32ConvertI64S(_)
+            | Op::F32ConvertI64U(_)
+            | Op::F64ConvertI32S(_)
+            | Op::F64ConvertI32U(_)
+            | Op::F64ConvertI64S(_)
+            | Op::F64ConvertI64U(_)
+            | Op::I32ReinterpretF32(_)
+            | Op::I64ReinterpretF64(_)
+            | Op::F32ReinterpretI32(_)
+            | Op::F64ReinterpretI64(_)
+            | Op::Select { .. }
+            | Op::CmpSelect { .. }
+            | Op::V128Splat { .. }
+            | Op::V128ExtractLane { .. }
+            | Op::V128ReplaceLane { .. }
+            | Op::V128Shuffle { .. }
+            | Op::V128Un { .. }
+            | Op::V128Bin { .. }
+            | Op::V128Ternary { .. }
+            | Op::V128ToI32 { .. }
+            | Op::V128Shift { .. } => true,
+            Op::I32Bin(bop, ..) | Op::I64Bin(bop, ..) => !matches!(
+                bop,
+                IntBinOp::DivS | IntBinOp::DivU | IntBinOp::RemS | IntBinOp::RemU
+            ),
+            Op::I32BinImm(bop, _, imm) | Op::I64BinImm(bop, _, imm) => {
+                !matches!(
+                    bop,
+                    IntBinOp::DivS | IntBinOp::DivU | IntBinOp::RemS | IntBinOp::RemU
+                ) || (imm != 0 && !(bop == IntBinOp::DivS && imm == -1))
+            }
+            Op::Trunc(t, _) => !t.can_trap(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn op_latency(op: Op) -> u16 {
+        match op {
+            Op::Load { .. }
+            | Op::LoadScaled { .. }
+            | Op::LoadMem { .. }
+            | Op::V128LoadLane { .. } => 5,
+            Op::F32Bin(FloatBinOp::Div, ..)
+            | Op::F64Bin(FloatBinOp::Div, ..)
+            | Op::F32Un(FloatUnOp::Sqrt, _)
+            | Op::F64Un(FloatUnOp::Sqrt, _) => 12,
+            Op::I32Bin(IntBinOp::DivS | IntBinOp::DivU | IntBinOp::RemS | IntBinOp::RemU, ..)
+            | Op::I64Bin(IntBinOp::DivS | IntBinOp::DivU | IntBinOp::RemS | IntBinOp::RemU, ..) => {
+                12
+            }
+            Op::F32Bin(..)
+            | Op::F64Bin(..)
+            | Op::V128Bin { .. }
+            | Op::V128Ternary { .. }
+            | Op::F32DemoteF64(_)
+            | Op::F64PromoteF32(_)
+            | Op::F32ConvertI32S(_)
+            | Op::F32ConvertI32U(_)
+            | Op::F32ConvertI64S(_)
+            | Op::F32ConvertI64U(_)
+            | Op::F64ConvertI32S(_)
+            | Op::F64ConvertI32U(_)
+            | Op::F64ConvertI64S(_)
+            | Op::F64ConvertI64U(_)
+            | Op::Trunc(..) => 4,
+            Op::I32Bin(IntBinOp::Mul, ..)
+            | Op::I32BinImm(IntBinOp::Mul, ..)
+            | Op::I64Bin(IntBinOp::Mul, ..)
+            | Op::I64BinImm(IntBinOp::Mul, ..) => 3,
+            _ => 1,
+        }
+    }
+
+    let pool = &ir.val_pool;
+    let br_tables = &ir.br_tables;
+    let mut changed = false;
+
+    for (bi, bb) in ir.blocks.iter_mut().enumerate() {
+        if !in_any_loop[bi] {
+            continue;
+        }
+        let n = bb.insts.len();
+        if !(5..=128).contains(&n) {
+            continue;
+        }
+        let mut n_loads = 0usize;
+        let mut n_compute = 0usize;
+        for inst in &bb.insts {
+            if is_sched_load(inst.op) {
+                n_loads += 1;
+            } else if is_pure_non_trapping(inst.op)
+                && !matches!(
+                    inst.op,
+                    Op::ConstI32(_)
+                        | Op::ConstI64(_)
+                        | Op::ConstF32(_)
+                        | Op::ConstF64(_)
+                        | Op::ConstV128(_)
+                        | Op::Copy(_)
+                )
+            {
+                n_compute += 1;
+            }
+        }
+        if n_loads == 0 || n_compute < 2 {
+            continue;
+        }
+
+        // Build exact intra-block dependency DAG (`n <= 128`).
+        let mut preds_mask = [0u128; 128];
+        let mut succs_mask = [0u128; 128];
+        let mut raw_preds_mask = [0u128; 128];
+        let mut in_deg = [0u8; 128];
+        let mut res_vals: [Option<Val>; 128] = [None; 128];
+        let mut lat = [1u16; 128];
+        let mut is_load = [false; 128];
+
+        let mut add_edge = |from: usize, to: usize, is_raw: bool| {
+            debug_assert!(from < to);
+            let bit = 1u128 << from;
+            if is_raw {
+                raw_preds_mask[to] |= bit;
+            }
+            if (preds_mask[to] & bit) == 0 {
+                preds_mask[to] |= bit;
+                succs_mask[from] |= 1u128 << to;
+                in_deg[to] += 1;
+            }
+        };
+
+        let mut last_barrier: Option<usize> = None;
+        let mut pending_loads: Vec<usize> = Vec::with_capacity(n_loads);
+
+        for (i, inst) in bb.insts.iter().enumerate() {
+            res_vals[i] = inst.res;
+            lat[i] = op_latency(inst.op);
+            let ld = is_sched_load(inst.op);
+            is_load[i] = ld;
+
+            // 1. Exact RAW value dependencies.
+            inst.op.for_each_use(pool, |u| {
+                for (j, rv) in res_vals.iter().enumerate().take(i) {
+                    if *rv == Some(u) {
+                        add_edge(j, i, true);
+                        break;
+                    }
+                }
+            });
+
+            // 2. Memory, BoundsCheck, and Trap ordering edges (strictly zero trap reordering).
+            if ld {
+                let checked_ld = matches!(
+                    inst.op,
+                    Op::Load { checked: true, .. }
+                        | Op::LoadScaled { .. }
+                        | Op::V128LoadLane { checked: true, .. }
+                );
+                if let Some(b) = last_barrier {
+                    add_edge(b, i, false);
+                }
+                if !checked_ld {
+                    // Potentially trapping load: stay strictly ordered with all other barriers
+                    // (including prior trapping loads, stores, BoundsChecks, traps), while still
+                    // allowed to hoist ahead of independent pure non-trapping ALU/FP ops.
+                    last_barrier = Some(i);
+                }
+                pending_loads.push(i);
+            } else if !is_pure_non_trapping(inst.op) {
+                // Barrier: memory write, call, BoundsCheck, div/rem/trunc trap, global/mem/GC/atomic.
+                if let Some(b) = last_barrier {
+                    add_edge(b, i, false);
+                }
+                for &l_idx in &pending_loads {
+                    add_edge(l_idx, i, false);
+                }
+                pending_loads.clear();
+                last_barrier = Some(i);
+            }
+        }
+
+        // Compute backward critical-path heights (`height[i]`).
+        let mut height = [0u16; 128];
+        for i in (0..n).rev() {
+            let mut max_succ = 0u16;
+            let mut m = succs_mask[i];
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
+                max_succ = max_succ.max(height[s]);
+            }
+            height[i] = lat[i].saturating_add(max_succ);
+        }
+
+        // Identify which local defs remain live into the block terminator (so we can measure
+        // intra-block peak live value pressure accurately).
+        let mut term_uses_mask = 0u128;
+        bb.term.for_each_use(pool, br_tables, |u| {
+            for (j, rv) in res_vals.iter().enumerate().take(n) {
+                if *rv == Some(u) {
+                    term_uses_mask |= 1u128 << j;
+                    break;
+                }
+            }
+        });
+        let mut raw_use_count = [0u8; 128];
+        for &mask in raw_preds_mask.iter().take(n) {
+            let mut m = mask;
+            while m != 0 {
+                let p = m.trailing_zeros() as usize;
+                m &= m - 1;
+                raw_use_count[p] = raw_use_count[p].saturating_add(1);
+            }
+        }
+        for (i, uc) in raw_use_count.iter_mut().enumerate().take(n) {
+            if (term_uses_mask & (1u128 << i)) != 0 {
+                *uc = uc.saturating_add(1);
+            }
+        }
+
+        // Simulate 2-wide in-order/short-window latency model & peak intra-block live pressure.
+        let simulate = |order: &[usize]| -> (u32, usize) {
+            let mut finish_at = [0u32; 128];
+            let mut rem_uses = raw_use_count;
+            let mut cur_cycle = 0u32;
+            let mut issued_in_cycle = 0u8;
+            let mut cur_live = 0usize;
+            let mut peak_live = 0usize;
+            for &idx in order {
+                let mut earliest = cur_cycle;
+                let mut m = raw_preds_mask[idx];
+                while m != 0 {
+                    let p = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    earliest = earliest.max(finish_at[p]);
+                }
+                if earliest > cur_cycle {
+                    cur_cycle = earliest;
+                    issued_in_cycle = 0;
+                } else if issued_in_cycle >= 2 {
+                    cur_cycle += 1;
+                    issued_in_cycle = 0;
+                }
+                finish_at[idx] = cur_cycle + u32::from(lat[idx]);
+                issued_in_cycle += 1;
+
+                if res_vals[idx].is_some() && rem_uses[idx] > 0 {
+                    cur_live += 1;
+                }
+                peak_live = peak_live.max(cur_live);
+                let mut um = raw_preds_mask[idx];
+                while um != 0 {
+                    let p = um.trailing_zeros() as usize;
+                    um &= um - 1;
+                    if rem_uses[p] > 0 {
+                        rem_uses[p] -= 1;
+                        if rem_uses[p] == 0 {
+                            cur_live = cur_live.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            let makespan = finish_at[..n].iter().copied().max().unwrap_or(0);
+            (makespan, peak_live)
+        };
+
+        let orig_order: Vec<usize> = (0..n).collect();
+        let (orig_cycles, orig_peak_live) = simulate(&orig_order);
+
+        // Greedy latency-aware list scheduler with live-pressure awareness.
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+        let mut scheduled = 0u128;
+        let mut ready_at = [0u32; 128];
+        let mut cur_cycle = 0u32;
+        let mut issued_in_cycle = 0u8;
+        let mut rem_uses = raw_use_count;
+        let mut cur_live = 0usize;
+        let max_live_budget = orig_peak_live.saturating_add(2);
+
+        for _ in 0..n {
+            // Find minimum `ready_at` among all ready nodes.
+            let mut min_ready = u32::MAX;
+            for i in 0..n {
+                if (scheduled & (1u128 << i)) == 0 && in_deg[i] == 0 {
+                    min_ready = min_ready.min(ready_at[i]);
+                }
+            }
+            if min_ready > cur_cycle {
+                cur_cycle = min_ready;
+                issued_in_cycle = 0;
+            } else if issued_in_cycle >= 2 {
+                cur_cycle += 1;
+                issued_in_cycle = 0;
+            }
+
+            let high_pressure = cur_live >= max_live_budget;
+            let mut pick: Option<usize> = None;
+            let mut pick_key: (u8, i8, u16, u8, usize) = (0, 0, 0, 0, usize::MAX);
+            for i in 0..n {
+                if (scheduled & (1u128 << i)) != 0 || in_deg[i] != 0 {
+                    continue;
+                }
+                let is_ready_now = u8::from(ready_at[i] <= cur_cycle);
+                // Under high live pressure, prefer instructions that kill more live values.
+                let mut kills = 0i8;
+                if high_pressure {
+                    let mut um = raw_preds_mask[i];
+                    while um != 0 {
+                        let p = um.trailing_zeros() as usize;
+                        um &= um - 1;
+                        if rem_uses[p] == 1 {
+                            kills += 1;
+                        }
+                    }
+                    if res_vals[i].is_some() && rem_uses[i] > 0 {
+                        kills -= 1;
+                    }
+                }
+                // Higher `(is_ready_now, kills_under_pressure, height, is_load)` wins, tie-breaking
+                // by smaller original index (`usize::MAX - i` higher).
+                let key = (
+                    is_ready_now,
+                    kills,
+                    height[i],
+                    u8::from(is_load[i]),
+                    usize::MAX - i,
+                );
+                if pick.is_none() || key > pick_key {
+                    pick = Some(i);
+                    pick_key = key;
+                }
+            }
+            let p = pick.expect("DAG inside basic block is acyclic");
+            if ready_at[p] > cur_cycle {
+                cur_cycle = ready_at[p];
+                issued_in_cycle = 0;
+            }
+            let p_finish = cur_cycle + u32::from(lat[p]);
+            issued_in_cycle += 1;
+            scheduled |= 1u128 << p;
+            order.push(p);
+
+            if res_vals[p].is_some() && rem_uses[p] > 0 {
+                cur_live += 1;
+            }
+            let mut um = raw_preds_mask[p];
+            while um != 0 {
+                let u = um.trailing_zeros() as usize;
+                um &= um - 1;
+                if rem_uses[u] > 0 {
+                    rem_uses[u] -= 1;
+                    if rem_uses[u] == 0 {
+                        cur_live = cur_live.saturating_sub(1);
+                    }
+                }
+            }
+
+            let mut m = succs_mask[p];
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
+                in_deg[s] -= 1;
+                let dep_ready = if (raw_preds_mask[s] & (1u128 << p)) != 0 {
+                    p_finish
+                } else {
+                    cur_cycle
+                };
+                ready_at[s] = ready_at[s].max(dep_ready);
+            }
+        }
+
+        if order.iter().enumerate().any(|(pos, &idx)| pos != idx) {
+            let (new_cycles, new_peak_live) = simulate(&order);
+            if new_cycles < orig_cycles && new_peak_live <= max_live_budget {
+                let old = std::mem::take(&mut bb.insts);
+                bb.insts = order.into_iter().map(|idx| old[idx]).collect();
+                changed = true;
+            }
         }
     }
     changed
@@ -3066,9 +3528,7 @@ pub(super) fn forward_loop_carried_scaled_loads(
     if module.memory64 || ir.blocks.len() <= 1 {
         return PassResult::default();
     }
-    let mem_min_bytes = module
-        .memory
-        .map_or(0u64, |(min_p, _)| min_p.saturating_mul(65_536));
+    let mem_min_bytes = module.mem_min_bytes(0);
     if mem_min_bytes == 0 {
         return PassResult::default();
     }

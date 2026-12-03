@@ -3166,12 +3166,12 @@ pub(super) fn slp_fuse_byte_mask32(ir: &mut IrFunc, module: &X64Module) -> bool 
 
     let mem_no_wrap_32 = |mem: u32| -> bool {
         if mem == 0 {
-            !module.memory64 && module.memory.is_some_and(|(_, max_p)| max_p < 65_536)
+            !module.memory64 && module.memory.is_some() && module.mem_max_bytes(0) < (1u64 << 32)
         } else {
             module
                 .extra_memories
                 .get((mem - 1) as usize)
-                .is_some_and(|em| !em.memory64 && em.max_pages < 65_536)
+                .is_some_and(|em| !em.memory64 && module.mem_max_bytes(mem) < (1u64 << 32))
         }
     };
 
@@ -3510,5 +3510,1321 @@ pub(super) fn slp_fuse_byte_mask32(ir: &mut IrFunc, module: &X64Module) -> bool 
             changed_any = true;
         }
     }
+    changed_any
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntSlpWidth {
+    /// 4 × `i32` (`i32x4`), 4 bytes/lane.
+    I32x4,
+    /// 2 × `i64` (`i64x2`), 8 bytes/lane.
+    I64x2,
+}
+
+impl IntSlpWidth {
+    #[inline]
+    const fn lanes(self) -> usize {
+        match self {
+            Self::I32x4 => 4,
+            Self::I64x2 => 2,
+        }
+    }
+
+    #[inline]
+    const fn lane_bytes(self) -> u64 {
+        match self {
+            Self::I32x4 => 4,
+            Self::I64x2 => 8,
+        }
+    }
+
+    #[inline]
+    const fn load_kind(self) -> LoadKind {
+        match self {
+            Self::I32x4 => LoadKind::I32,
+            Self::I64x2 => LoadKind::I64,
+        }
+    }
+
+    #[inline]
+    const fn store_kind(self) -> StoreKind {
+        match self {
+            Self::I32x4 => StoreKind::I32,
+            Self::I64x2 => StoreKind::I64,
+        }
+    }
+
+    #[inline]
+    const fn splat_kind(self) -> SimdSplatKind {
+        match self {
+            Self::I32x4 => SimdSplatKind::I32x4,
+            Self::I64x2 => SimdSplatKind::I64x2,
+        }
+    }
+
+    #[inline]
+    const fn lane_kind(self) -> SimdLaneKind {
+        match self {
+            Self::I32x4 => SimdLaneKind::I32x4,
+            Self::I64x2 => SimdLaneKind::I64x2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IntSlpOpKind {
+    Bin(u16, bool), // (v128 bin opcode, commutative)
+    Un(u16),        // v128 unary opcode (neg / not)
+    Shift(u16),     // v128 shift opcode
+}
+
+fn classify_int_slp_op(
+    width: IntSlpWidth,
+    op: Op,
+    const_i32: &[Option<i32>],
+    const_i64: &[Option<i64>],
+) -> Option<(IntSlpOpKind, Val, Option<Val>, Option<i64>)> {
+    // Returns `(kind, lhs, rhs_val_opt, rhs_imm_opt)`.
+    match (width, op) {
+        (IntSlpWidth::I32x4, Op::I32Bin(bop, a, b)) => match bop {
+            IntBinOp::Sub if const_i32.get(a.0 as usize).copied().flatten() == Some(0) => {
+                Some((IntSlpOpKind::Un(0xfda1), b, None, None))
+            }
+            IntBinOp::Xor if const_i32.get(b.0 as usize).copied().flatten() == Some(-1) => {
+                Some((IntSlpOpKind::Un(0xfd4d), a, None, None))
+            }
+            IntBinOp::Xor if const_i32.get(a.0 as usize).copied().flatten() == Some(-1) => {
+                Some((IntSlpOpKind::Un(0xfd4d), b, None, None))
+            }
+            IntBinOp::Add => Some((IntSlpOpKind::Bin(0xfdae, true), a, Some(b), None)),
+            IntBinOp::Sub => Some((IntSlpOpKind::Bin(0xfdb1, false), a, Some(b), None)),
+            IntBinOp::Mul => Some((IntSlpOpKind::Bin(0xfdb5, true), a, Some(b), None)),
+            IntBinOp::And => Some((IntSlpOpKind::Bin(0xfd4e, true), a, Some(b), None)),
+            IntBinOp::Or => Some((IntSlpOpKind::Bin(0xfd50, true), a, Some(b), None)),
+            IntBinOp::Xor => Some((IntSlpOpKind::Bin(0xfd51, true), a, Some(b), None)),
+            IntBinOp::Shl => Some((IntSlpOpKind::Shift(0xfdab), a, Some(b), None)),
+            IntBinOp::ShrS => Some((IntSlpOpKind::Shift(0xfdac), a, Some(b), None)),
+            IntBinOp::ShrU => Some((IntSlpOpKind::Shift(0xfdad), a, Some(b), None)),
+            _ => None,
+        },
+        (IntSlpWidth::I32x4, Op::I32BinImm(bop, a, imm)) => match bop {
+            IntBinOp::Xor if imm == -1 => Some((IntSlpOpKind::Un(0xfd4d), a, None, None)),
+            IntBinOp::Add => Some((
+                IntSlpOpKind::Bin(0xfdae, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Sub => Some((
+                IntSlpOpKind::Bin(0xfdb1, false),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Mul => Some((
+                IntSlpOpKind::Bin(0xfdb5, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::And => Some((
+                IntSlpOpKind::Bin(0xfd4e, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Or => Some((
+                IntSlpOpKind::Bin(0xfd50, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Xor => Some((
+                IntSlpOpKind::Bin(0xfd51, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Shl => Some((
+                IntSlpOpKind::Shift(0xfdab),
+                a,
+                None,
+                Some(i64::from(imm & 31)),
+            )),
+            IntBinOp::ShrS => Some((
+                IntSlpOpKind::Shift(0xfdac),
+                a,
+                None,
+                Some(i64::from(imm & 31)),
+            )),
+            IntBinOp::ShrU => Some((
+                IntSlpOpKind::Shift(0xfdad),
+                a,
+                None,
+                Some(i64::from(imm & 31)),
+            )),
+            _ => None,
+        },
+        (
+            IntSlpWidth::I32x4,
+            Op::CmpSelect {
+                kind: CmpBranchKind::I32(cop),
+                a,
+                b,
+                tv,
+                fv,
+            },
+        ) => {
+            let direct = tv == a && fv == b;
+            let swapped = tv == b && fv == a;
+            if !direct && !swapped {
+                return None;
+            }
+            let vop = match (cop, direct) {
+                (CmpOp::LtS | CmpOp::LeS, true) | (CmpOp::GtS | CmpOp::GeS, false) => 0xfdb6,
+                (CmpOp::LtU | CmpOp::LeU, true) | (CmpOp::GtU | CmpOp::GeU, false) => 0xfdb7,
+                (CmpOp::GtS | CmpOp::GeS, true) | (CmpOp::LtS | CmpOp::LeS, false) => 0xfdb8,
+                (CmpOp::GtU | CmpOp::GeU, true) | (CmpOp::LtU | CmpOp::LeU, false) => 0xfdb9,
+                _ => return None,
+            };
+            Some((IntSlpOpKind::Bin(vop, true), a, Some(b), None))
+        }
+        (IntSlpWidth::I64x2, Op::I64Bin(bop, a, b)) => match bop {
+            IntBinOp::Sub if const_i64.get(a.0 as usize).copied().flatten() == Some(0) => {
+                Some((IntSlpOpKind::Un(0xfdc1), b, None, None))
+            }
+            IntBinOp::Xor if const_i64.get(b.0 as usize).copied().flatten() == Some(-1) => {
+                Some((IntSlpOpKind::Un(0xfd4d), a, None, None))
+            }
+            IntBinOp::Xor if const_i64.get(a.0 as usize).copied().flatten() == Some(-1) => {
+                Some((IntSlpOpKind::Un(0xfd4d), b, None, None))
+            }
+            IntBinOp::Add => Some((IntSlpOpKind::Bin(0xfdce, true), a, Some(b), None)),
+            IntBinOp::Sub => Some((IntSlpOpKind::Bin(0xfdd1, false), a, Some(b), None)),
+            IntBinOp::Mul => Some((IntSlpOpKind::Bin(0xfdd5, true), a, Some(b), None)),
+            IntBinOp::And => Some((IntSlpOpKind::Bin(0xfd4e, true), a, Some(b), None)),
+            IntBinOp::Or => Some((IntSlpOpKind::Bin(0xfd50, true), a, Some(b), None)),
+            IntBinOp::Xor => Some((IntSlpOpKind::Bin(0xfd51, true), a, Some(b), None)),
+            IntBinOp::Shl => Some((IntSlpOpKind::Shift(0xfdcb), a, Some(b), None)),
+            IntBinOp::ShrS => Some((IntSlpOpKind::Shift(0xfdcc), a, Some(b), None)),
+            IntBinOp::ShrU => Some((IntSlpOpKind::Shift(0xfdcd), a, Some(b), None)),
+            _ => None,
+        },
+        (IntSlpWidth::I64x2, Op::I64BinImm(bop, a, imm)) => match bop {
+            IntBinOp::Xor if imm == -1 => Some((IntSlpOpKind::Un(0xfd4d), a, None, None)),
+            IntBinOp::Add => Some((
+                IntSlpOpKind::Bin(0xfdce, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Sub => Some((
+                IntSlpOpKind::Bin(0xfdd1, false),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Mul => Some((
+                IntSlpOpKind::Bin(0xfdd5, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::And => Some((
+                IntSlpOpKind::Bin(0xfd4e, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Or => Some((
+                IntSlpOpKind::Bin(0xfd50, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Xor => Some((
+                IntSlpOpKind::Bin(0xfd51, true),
+                a,
+                None,
+                Some(i64::from(imm)),
+            )),
+            IntBinOp::Shl => Some((
+                IntSlpOpKind::Shift(0xfdcb),
+                a,
+                None,
+                Some(i64::from(imm & 63)),
+            )),
+            IntBinOp::ShrS => Some((
+                IntSlpOpKind::Shift(0xfdcc),
+                a,
+                None,
+                Some(i64::from(imm & 63)),
+            )),
+            IntBinOp::ShrU => Some((
+                IntSlpOpKind::Shift(0xfdcd),
+                a,
+                None,
+                Some(i64::from(imm & 63)),
+            )),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+enum IntSlpNode {
+    LoadPack {
+        addr: Val,
+        base_off: u64,
+        lane_vals: [Val; 4],
+        checked: bool,
+        place_at: usize,
+    },
+    ConstVec([u8; 16]),
+    Splat(Val),
+    Un {
+        op: u16,
+        a: usize,
+    },
+    Bin {
+        op: u16,
+        a: usize,
+        b: usize,
+    },
+    Shift {
+        op: u16,
+        v: usize,
+        shift_val: Option<Val>,
+        shift_imm: Option<i32>,
+    },
+}
+
+#[inline]
+fn range_disjoint(a_off: u64, a_sz: u64, b_off: u64, b_sz: u64) -> bool {
+    a_off.checked_add(a_sz).is_some_and(|e| e <= b_off)
+        || b_off.checked_add(b_sz).is_some_and(|e| e <= a_off)
+}
+
+#[inline]
+fn is_non_trapping_mem_free(op: Op) -> bool {
+    !op.has_side_effect()
+        && !matches!(
+            op,
+            Op::Load { .. }
+                | Op::LoadScaled { .. }
+                | Op::LoadMem { .. }
+                | Op::V128LoadLane { .. }
+                | Op::V128LoadLaneMem { .. }
+        )
+}
+
+/// General intra-block Integer Superword-Level Parallelism (SLP) vectorizer: detects 4-lane
+/// `i32` (`i32x4`) and 2-lane `i64` (`i64x2`) adjacent load -> binary/unary/shift -> adjacent
+/// store chains inside basic blocks and vectorizes them into packed `V128` SIMD operations while
+/// strictly preserving memory aliasing and exact Wasm trap semantics.
+pub(super) fn slp_vectorize_int(ir: &mut IrFunc, _dom: &CfgDom, module: &X64Module) -> bool {
+    if ir.uses_gc || ir.val_tys.len() > 65_536 {
+        return false;
+    }
+
+    // Fast-path scan: find blocks with >= 4 `I32` stores or >= 2 `I64` stores.
+    let mut cand_blocks: Vec<usize> = Vec::new();
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        let mut n_i32_st = 0usize;
+        let mut n_i64_st = 0usize;
+        for inst in &bb.insts {
+            match inst.op {
+                Op::Store {
+                    kind: StoreKind::I32,
+                    ..
+                } => n_i32_st += 1,
+                Op::Store {
+                    kind: StoreKind::I64,
+                    ..
+                } => n_i64_st += 1,
+                _ => {}
+            }
+        }
+        if n_i32_st >= 4 || n_i64_st >= 2 {
+            cand_blocks.push(bi);
+        }
+    }
+    if cand_blocks.is_empty() {
+        return false;
+    }
+
+    // Collect global scalar constants & total uses across the function.
+    let n_vals = ir.val_tys.len();
+    let mut const_i32: Vec<Option<i32>> = vec![None; n_vals];
+    let mut const_i64: Vec<Option<i64>> = vec![None; n_vals];
+    let mut total_uses: Vec<u32> = vec![0; n_vals];
+    for bb in &ir.blocks {
+        for inst in &bb.insts {
+            if let Some(r) = inst.res {
+                match inst.op {
+                    Op::ConstI32(c) => const_i32[r.0 as usize] = Some(c),
+                    Op::ConstI64(c) => const_i64[r.0 as usize] = Some(c),
+                    _ => {}
+                }
+            }
+            inst.op.for_each_use(&ir.val_pool, |u| {
+                total_uses[u.0 as usize] = total_uses[u.0 as usize].saturating_add(1);
+            });
+        }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |u| {
+            total_uses[u.0 as usize] = total_uses[u.0 as usize].saturating_add(1);
+        });
+    }
+
+    let min_mem0_bytes = module.mem_min_bytes(0);
+    let mut changed_any = false;
+
+    for bi in cand_blocks {
+        if ir.val_tys.len() + 128 > MAX_IR_VALS_PER_FN {
+            break;
+        }
+        for width in [IntSlpWidth::I32x4, IntSlpWidth::I64x2] {
+            if ir.val_tys.len() + 64 > MAX_IR_VALS_PER_FN {
+                break;
+            }
+            let lanes = width.lanes();
+            let lane_bytes = width.lane_bytes();
+            let st_kind = width.store_kind();
+            let ld_kind = width.load_kind();
+
+            let insts = &ir.blocks[bi].insts;
+            let n_insts = insts.len();
+            if n_insts < lanes {
+                continue;
+            }
+
+            // Map SSA values defined in `bi` to their instruction index.
+            let mut def_in_bb: HashMap<Val, usize> = fx_map_cap(n_insts);
+            for (idx, inst) in insts.iter().enumerate() {
+                if let Some(r) = inst.res {
+                    def_in_bb.insert(r, idx);
+                }
+            }
+
+            // Collect candidate stores of `st_kind` in `bi`.
+            struct StoreRec {
+                idx: usize,
+                addr: Val,
+                off: u64,
+                val: Val,
+                checked: bool,
+            }
+            let mut stores: Vec<StoreRec> = Vec::new();
+            for (idx, inst) in insts.iter().enumerate() {
+                if let Op::Store {
+                    kind,
+                    addr,
+                    val,
+                    offset,
+                    checked,
+                } = inst.op
+                    && kind == st_kind
+                {
+                    stores.push(StoreRec {
+                        idx,
+                        addr,
+                        off: offset,
+                        val,
+                        checked,
+                    });
+                }
+            }
+            if stores.len() < lanes {
+                continue;
+            }
+
+            // Helper: checks if an earlier access in `bi` BEFORE `limit_idx` (with no intervening
+            // `MemGrow` or `Call`) already bounds-checked `addr` up to `>= req_end`.
+            let has_dom_bounds_check = |addr: Val, req_end: u64, limit_idx: usize| -> bool {
+                if !module.memory64
+                    && let Some(c) = const_i32.get(addr.0 as usize).copied().flatten()
+                    && u64::from(c as u32)
+                        .checked_add(req_end)
+                        .is_some_and(|e| e <= min_mem0_bytes)
+                {
+                    return true;
+                }
+                let mut seen = false;
+                for inst in &insts[..limit_idx] {
+                    match inst.op {
+                        Op::BoundsCheck {
+                            addr: a, end_off, ..
+                        } if a == addr && end_off >= req_end => {
+                            seen = true;
+                        }
+                        Op::Load {
+                            kind,
+                            addr: a,
+                            offset,
+                            ..
+                        } if a == addr
+                            && offset
+                                .checked_add(kind.bytes())
+                                .is_some_and(|e| e >= req_end) =>
+                        {
+                            seen = true;
+                        }
+                        Op::Store {
+                            kind,
+                            addr: a,
+                            offset,
+                            ..
+                        } if a == addr
+                            && offset
+                                .checked_add(kind.bytes())
+                                .is_some_and(|e| e >= req_end) =>
+                        {
+                            seen = true;
+                        }
+                        Op::MemGrow(_)
+                        | Op::MemGrowIdx { .. }
+                        | Op::Call { .. }
+                        | Op::CallIndirect { .. } => {
+                            seen = false;
+                        }
+                        _ => {}
+                    }
+                }
+                seen
+            };
+
+            // Track instructions already consumed by an accepted SLP pack in this block.
+            let mut claimed = vec![false; n_insts];
+            let mut insert_before: Vec<(usize, Vec<Inst>)> = Vec::new();
+            let mut replace_at: HashMap<usize, Vec<Inst>> = fx_map();
+            let mut remove_idxs: HashSet<usize> = fx_set();
+            let mut new_val_tys: Vec<Ty> = Vec::new();
+            let mut new_v128_consts: Vec<[u8; 16]> = Vec::new();
+            let base_val_len = ir.val_tys.len();
+            let base_const_len = ir.v128_consts.len();
+
+            for si in 0..stores.len() {
+                let s0 = &stores[si];
+                if claimed[s0.idx] || s0.off.checked_add(16).is_none() {
+                    continue;
+                }
+                // Match contiguous lanes `s0.off + lane * lane_bytes` on the same `addr`.
+                let mut lane_s: [Option<usize>; 4] = [None; 4];
+                lane_s[0] = Some(si);
+                for (sj, cand) in stores.iter().enumerate() {
+                    if sj == si || claimed[cand.idx] || cand.addr != s0.addr {
+                        continue;
+                    }
+                    let Some(delta) = cand.off.checked_sub(s0.off) else {
+                        continue;
+                    };
+                    if delta % lane_bytes != 0 {
+                        continue;
+                    }
+                    let lane = (delta / lane_bytes) as usize;
+                    if lane >= 1 && lane < lanes && lane_s[lane].is_none() {
+                        // Prefer nearest store in program order.
+                        lane_s[lane] = Some(sj);
+                    }
+                }
+                if lane_s[..lanes].iter().any(Option::is_none) {
+                    continue;
+                }
+                let mut s_idxs = [0usize; 4];
+                let mut s_vals = [Val(0); 4];
+                let mut s_checked = [false; 4];
+                for lane in 0..lanes {
+                    let rec = &stores[lane_s[lane].unwrap()];
+                    s_idxs[lane] = rec.idx;
+                    s_vals[lane] = rec.val;
+                    s_checked[lane] = rec.checked;
+                }
+                let s_min = s_idxs[..lanes].iter().copied().min().unwrap();
+                let s_max = s_idxs[..lanes].iter().copied().max().unwrap();
+
+                // Build SLP expression tree bottom-up from `s_vals[..lanes]`.
+                let mut nodes: Vec<IntSlpNode> = Vec::new();
+                let mut node_cache: HashMap<[Val; 4], usize> = fx_map();
+                let mut tree_load_idxs: HashSet<usize> = fx_set();
+                let mut tree_uses: HashMap<Val, u32> = fx_map();
+                let mut n_vec_loads = 0usize;
+                let mut n_vec_alu = 0usize;
+
+                #[allow(clippy::too_many_arguments)]
+                fn build_tree(
+                    lanes_vals: [Val; 4],
+                    lanes: usize,
+                    lane_bytes: u64,
+                    width: IntSlpWidth,
+                    ld_kind: LoadKind,
+                    depth: u8,
+                    insts: &[Inst],
+                    def_in_bb: &HashMap<Val, usize>,
+                    claimed: &[bool],
+                    const_i32: &[Option<i32>],
+                    const_i64: &[Option<i64>],
+                    total_uses: &[u32],
+                    has_dom_bc: &dyn Fn(Val, u64, usize) -> bool,
+                    nodes: &mut Vec<IntSlpNode>,
+                    node_cache: &mut HashMap<[Val; 4], usize>,
+                    tree_load_idxs: &mut HashSet<usize>,
+                    tree_uses: &mut HashMap<Val, u32>,
+                    n_vec_loads: &mut usize,
+                    n_vec_alu: &mut usize,
+                ) -> Option<usize> {
+                    if let Some(&existing) = node_cache.get(&lanes_vals) {
+                        return Some(existing);
+                    }
+                    if nodes.len() >= 32 {
+                        return None;
+                    }
+                    // 1. Uniform scalar splat.
+                    if lanes_vals[..lanes].iter().all(|&v| v == lanes_vals[0]) {
+                        let id = nodes.len();
+                        nodes.push(IntSlpNode::Splat(lanes_vals[0]));
+                        node_cache.insert(lanes_vals, id);
+                        return Some(id);
+                    }
+                    // 2. Compile-time constant vector.
+                    match width {
+                        IntSlpWidth::I32x4 => {
+                            if let (Some(c0), Some(c1), Some(c2), Some(c3)) = (
+                                const_i32.get(lanes_vals[0].0 as usize).copied().flatten(),
+                                const_i32.get(lanes_vals[1].0 as usize).copied().flatten(),
+                                const_i32.get(lanes_vals[2].0 as usize).copied().flatten(),
+                                const_i32.get(lanes_vals[3].0 as usize).copied().flatten(),
+                            ) {
+                                let mut bytes = [0u8; 16];
+                                bytes[0..4].copy_from_slice(&c0.to_le_bytes());
+                                bytes[4..8].copy_from_slice(&c1.to_le_bytes());
+                                bytes[8..12].copy_from_slice(&c2.to_le_bytes());
+                                bytes[12..16].copy_from_slice(&c3.to_le_bytes());
+                                let id = nodes.len();
+                                nodes.push(IntSlpNode::ConstVec(bytes));
+                                node_cache.insert(lanes_vals, id);
+                                return Some(id);
+                            }
+                        }
+                        IntSlpWidth::I64x2 => {
+                            if let (Some(c0), Some(c1)) = (
+                                const_i64.get(lanes_vals[0].0 as usize).copied().flatten(),
+                                const_i64.get(lanes_vals[1].0 as usize).copied().flatten(),
+                            ) {
+                                let mut bytes = [0u8; 16];
+                                bytes[0..8].copy_from_slice(&c0.to_le_bytes());
+                                bytes[8..16].copy_from_slice(&c1.to_le_bytes());
+                                let id = nodes.len();
+                                nodes.push(IntSlpNode::ConstVec(bytes));
+                                node_cache.insert(lanes_vals, id);
+                                return Some(id);
+                            }
+                        }
+                    }
+
+                    // All remaining cases require every lane to be defined in this basic block.
+                    let mut def_idxs = [0usize; 4];
+                    for l in 0..lanes {
+                        let idx = *def_in_bb.get(&lanes_vals[l])?;
+                        if claimed[idx] {
+                            return None;
+                        }
+                        def_idxs[l] = idx;
+                    }
+                    // Reject duplicate lane defs (distinct scalar instructions required).
+                    for a in 0..lanes {
+                        for b in (a + 1)..lanes {
+                            if def_idxs[a] == def_idxs[b] {
+                                return None;
+                            }
+                        }
+                    }
+
+                    // 3. Contiguous memory loads on the exact same base pointer.
+                    if let Op::Load {
+                        kind,
+                        addr,
+                        offset: base_off,
+                        ..
+                    } = insts[def_idxs[0]].op
+                        && kind == ld_kind
+                        && base_off.checked_add(16).is_some()
+                    {
+                        let mut all_adj = true;
+                        let mut all_checked = true;
+                        for l in 0..lanes {
+                            if let Op::Load {
+                                kind: lk,
+                                addr: la,
+                                offset: lo,
+                                checked: lc,
+                            } = insts[def_idxs[l]].op
+                                && lk == ld_kind
+                                && la == addr
+                                && lo == base_off + (l as u64) * lane_bytes
+                            {
+                                all_checked &= lc;
+                            } else {
+                                all_adj = false;
+                                break;
+                            }
+                        }
+                        if all_adj {
+                            let place_at = def_idxs[..lanes].iter().copied().min().unwrap();
+                            let last_ld = def_idxs[..lanes].iter().copied().max().unwrap();
+                            let effective_checked =
+                                all_checked || has_dom_bc(addr, base_off + 16, place_at);
+
+                            // Alias & trap check for hoisting each lane `l` from `def_idxs[l]`
+                            // up to `place_at`.
+                            let mut load_ok = true;
+                            for l in 0..lanes {
+                                let l_off = base_off + (l as u64) * lane_bytes;
+                                for (m, min_inst) in
+                                    insts.iter().enumerate().take(def_idxs[l]).skip(place_at)
+                                {
+                                    if def_idxs[..lanes].contains(&m) {
+                                        continue;
+                                    }
+                                    if !effective_checked {
+                                        // Unchecked vector load can trap OOB: allow ONLY pure
+                                        // non-trapping ops or other unchecked `Op::Load`s (which
+                                        // also only produce `TRAP_OOB` with zero side effects).
+                                        if !is_non_trapping_mem_free(min_inst.op)
+                                            && !matches!(min_inst.op, Op::Load { .. })
+                                        {
+                                            load_ok = false;
+                                            break;
+                                        }
+                                    } else {
+                                        match min_inst.op {
+                                            Op::Store {
+                                                kind: sk,
+                                                addr: sa,
+                                                offset: soff,
+                                                ..
+                                            } => {
+                                                if sa != addr
+                                                    || !range_disjoint(
+                                                        soff,
+                                                        sk.bytes(),
+                                                        l_off,
+                                                        lane_bytes,
+                                                    )
+                                                {
+                                                    load_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            op if op.has_side_effect()
+                                                && !matches!(
+                                                    op,
+                                                    Op::BoundsCheck { .. } | Op::Load { .. }
+                                                ) =>
+                                            {
+                                                load_ok = false;
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                if !load_ok {
+                                    break;
+                                }
+                            }
+                            if !effective_checked && load_ok {
+                                // Also ensure no non-load trapping/side-effecting op between
+                                // `place_at` and `last_ld` (for any lane order).
+                                for (m, min_inst) in
+                                    insts.iter().enumerate().take(last_ld).skip(place_at)
+                                {
+                                    if def_idxs[..lanes].contains(&m) {
+                                        continue;
+                                    }
+                                    if !is_non_trapping_mem_free(min_inst.op)
+                                        && !matches!(min_inst.op, Op::Load { .. })
+                                    {
+                                        load_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if load_ok
+                                && !def_idxs[..lanes]
+                                    .iter()
+                                    .any(|idx| tree_load_idxs.contains(idx))
+                            {
+                                for l in 0..lanes {
+                                    tree_load_idxs.insert(def_idxs[l]);
+                                    *tree_uses.entry(lanes_vals[l]).or_insert(0) += 1;
+                                }
+                                *n_vec_loads += 1;
+                                let id = nodes.len();
+                                nodes.push(IntSlpNode::LoadPack {
+                                    addr,
+                                    base_off,
+                                    lane_vals: lanes_vals,
+                                    checked: effective_checked,
+                                    place_at,
+                                });
+                                node_cache.insert(lanes_vals, id);
+                                return Some(id);
+                            }
+                        }
+                    }
+
+                    // 4. Recursive isomorphic integer unary / binary / shift operations.
+                    if depth >= 8 {
+                        return None;
+                    }
+                    // Require interior ALU results to be single-use so we never duplicate scalar work.
+                    if lanes_vals[..lanes]
+                        .iter()
+                        .any(|&v| total_uses.get(v.0 as usize).copied().unwrap_or(0) != 1)
+                    {
+                        return None;
+                    }
+                    let (k0, lhs0, rhs0_v, rhs0_imm) =
+                        classify_int_slp_op(width, insts[def_idxs[0]].op, const_i32, const_i64)?;
+                    let mut lhs_lanes = [Val(0); 4];
+                    let mut rhs_lanes = [Val(0); 4];
+                    let mut rhs_imms = [0i64; 4];
+                    let mut has_rhs_val = [false; 4];
+                    lhs_lanes[0] = lhs0;
+                    if let Some(rv) = rhs0_v {
+                        rhs_lanes[0] = rv;
+                        has_rhs_val[0] = true;
+                    }
+                    if let Some(ri) = rhs0_imm {
+                        rhs_imms[0] = ri;
+                    }
+                    for l in 1..lanes {
+                        let (kl, lhsl, rhsl_v, rhsl_imm) = classify_int_slp_op(
+                            width,
+                            insts[def_idxs[l]].op,
+                            const_i32,
+                            const_i64,
+                        )?;
+                        if kl != k0 {
+                            return None;
+                        }
+                        lhs_lanes[l] = lhsl;
+                        if let Some(rv) = rhsl_v {
+                            rhs_lanes[l] = rv;
+                            has_rhs_val[l] = true;
+                        }
+                        if let Some(ri) = rhsl_imm {
+                            rhs_imms[l] = ri;
+                        }
+                    }
+
+                    match k0 {
+                        IntSlpOpKind::Un(uop) => {
+                            let a_id = build_tree(
+                                lhs_lanes,
+                                lanes,
+                                lane_bytes,
+                                width,
+                                ld_kind,
+                                depth + 1,
+                                insts,
+                                def_in_bb,
+                                claimed,
+                                const_i32,
+                                const_i64,
+                                total_uses,
+                                has_dom_bc,
+                                nodes,
+                                node_cache,
+                                tree_load_idxs,
+                                tree_uses,
+                                n_vec_loads,
+                                n_vec_alu,
+                            )?;
+                            *n_vec_alu += 1;
+                            let id = nodes.len();
+                            nodes.push(IntSlpNode::Un { op: uop, a: a_id });
+                            node_cache.insert(lanes_vals, id);
+                            Some(id)
+                        }
+                        IntSlpOpKind::Shift(sop) => {
+                            let (shift_val, shift_imm) = if has_rhs_val[..lanes].iter().all(|&b| b)
+                            {
+                                if rhs_lanes[..lanes].iter().all(|&v| v == rhs_lanes[0]) {
+                                    (Some(rhs_lanes[0]), None)
+                                } else {
+                                    return None;
+                                }
+                            } else if has_rhs_val[..lanes].iter().all(|&b| !b) {
+                                if rhs_imms[..lanes].iter().all(|&c| c == rhs_imms[0]) {
+                                    (None, Some(rhs_imms[0] as i32))
+                                } else {
+                                    return None;
+                                }
+                            } else {
+                                return None;
+                            };
+                            let v_id = build_tree(
+                                lhs_lanes,
+                                lanes,
+                                lane_bytes,
+                                width,
+                                ld_kind,
+                                depth + 1,
+                                insts,
+                                def_in_bb,
+                                claimed,
+                                const_i32,
+                                const_i64,
+                                total_uses,
+                                has_dom_bc,
+                                nodes,
+                                node_cache,
+                                tree_load_idxs,
+                                tree_uses,
+                                n_vec_loads,
+                                n_vec_alu,
+                            )?;
+                            *n_vec_alu += 1;
+                            let id = nodes.len();
+                            nodes.push(IntSlpNode::Shift {
+                                op: sop,
+                                v: v_id,
+                                shift_val,
+                                shift_imm,
+                            });
+                            node_cache.insert(lanes_vals, id);
+                            Some(id)
+                        }
+                        IntSlpOpKind::Bin(bop, comm) => {
+                            let all_val_rhs = has_rhs_val[..lanes].iter().all(|&b| b);
+                            let all_imm_rhs = has_rhs_val[..lanes].iter().all(|&b| !b);
+                            if !all_val_rhs && !all_imm_rhs {
+                                return None;
+                            }
+                            let a_id = build_tree(
+                                lhs_lanes,
+                                lanes,
+                                lane_bytes,
+                                width,
+                                ld_kind,
+                                depth + 1,
+                                insts,
+                                def_in_bb,
+                                claimed,
+                                const_i32,
+                                const_i64,
+                                total_uses,
+                                has_dom_bc,
+                                nodes,
+                                node_cache,
+                                tree_load_idxs,
+                                tree_uses,
+                                n_vec_loads,
+                                n_vec_alu,
+                            );
+                            let (a_id, b_id) = if let Some(aid) = a_id {
+                                let bid = if all_imm_rhs {
+                                    let mut bytes = [0u8; 16];
+                                    match width {
+                                        IntSlpWidth::I32x4 => {
+                                            for (l, &imm) in rhs_imms.iter().enumerate() {
+                                                bytes[l * 4..l * 4 + 4]
+                                                    .copy_from_slice(&(imm as i32).to_le_bytes());
+                                            }
+                                        }
+                                        IntSlpWidth::I64x2 => {
+                                            for (l, &imm) in rhs_imms[..2].iter().enumerate() {
+                                                bytes[l * 8..l * 8 + 8]
+                                                    .copy_from_slice(&imm.to_le_bytes());
+                                            }
+                                        }
+                                    }
+                                    let id = nodes.len();
+                                    nodes.push(IntSlpNode::ConstVec(bytes));
+                                    id
+                                } else {
+                                    build_tree(
+                                        rhs_lanes,
+                                        lanes,
+                                        lane_bytes,
+                                        width,
+                                        ld_kind,
+                                        depth + 1,
+                                        insts,
+                                        def_in_bb,
+                                        claimed,
+                                        const_i32,
+                                        const_i64,
+                                        total_uses,
+                                        has_dom_bc,
+                                        nodes,
+                                        node_cache,
+                                        tree_load_idxs,
+                                        tree_uses,
+                                        n_vec_loads,
+                                        n_vec_alu,
+                                    )?
+                                };
+                                (aid, bid)
+                            } else if comm && all_val_rhs {
+                                // Try swapping commutative operands on lanes 1..lanes if needed
+                                // is unnecessary for uniform trees, but try swapping ALL lanes
+                                // `(rhs_lanes, lhs_lanes)`? No, swapping all lanes gives the same
+                                // failure on `lhs_lanes`. Only partial swaps could help; bail cleanly.
+                                return None;
+                            } else {
+                                return None;
+                            };
+                            *n_vec_alu += 1;
+                            let id = nodes.len();
+                            nodes.push(IntSlpNode::Bin {
+                                op: bop,
+                                a: a_id,
+                                b: b_id,
+                            });
+                            node_cache.insert(lanes_vals, id);
+                            Some(id)
+                        }
+                    }
+                }
+
+                let Some(root_id) = build_tree(
+                    s_vals,
+                    lanes,
+                    lane_bytes,
+                    width,
+                    ld_kind,
+                    0,
+                    insts,
+                    &def_in_bb,
+                    &claimed,
+                    &const_i32,
+                    &const_i64,
+                    &total_uses,
+                    &has_dom_bounds_check,
+                    &mut nodes,
+                    &mut node_cache,
+                    &mut tree_load_idxs,
+                    &mut tree_uses,
+                    &mut n_vec_loads,
+                    &mut n_vec_alu,
+                ) else {
+                    continue;
+                };
+
+                // Profitability: require at least one vectorized load pack or ALU op (avoid packing
+                // unrelated scalars just to store them).
+                if n_vec_loads == 0 && n_vec_alu == 0 {
+                    continue;
+                }
+
+                // Verify store-pack delaying to `s_max` preserves exact aliasing & trap order.
+                let mut store_ok = true;
+                for l in 0..lanes {
+                    let s_l_idx = s_idxs[l];
+                    let s_l_off = s0.off + (l as u64) * lane_bytes;
+                    for (m, min_inst) in insts.iter().enumerate().take(s_max).skip(s_l_idx + 1) {
+                        if s_idxs[..lanes].contains(&m) || tree_load_idxs.contains(&m) {
+                            continue;
+                        }
+                        match min_inst.op {
+                            Op::Load {
+                                kind: lk,
+                                addr: la,
+                                offset: lo,
+                                checked: true,
+                            } => {
+                                if la != s0.addr
+                                    || !range_disjoint(lo, lk.bytes(), s_l_off, lane_bytes)
+                                {
+                                    store_ok = false;
+                                    break;
+                                }
+                            }
+                            Op::Store {
+                                kind: sk,
+                                addr: sa,
+                                offset: soff,
+                                checked: true,
+                                ..
+                            } => {
+                                if sa != s0.addr
+                                    || !range_disjoint(soff, sk.bytes(), s_l_off, lane_bytes)
+                                {
+                                    store_ok = false;
+                                    break;
+                                }
+                            }
+                            op if is_non_trapping_mem_free(op) => {}
+                            _ => {
+                                store_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if !store_ok {
+                        break;
+                    }
+                }
+                if !store_ok {
+                    continue;
+                }
+
+                // Determine whether a single `Store(V128)` is 100% trap-exact (no partial-write
+                // difference on OOB): true if all stores are already `checked: true`, or an earlier
+                // dominating access covers `[s0.off, s0.off + 16)`, or one of this tree's hoisted
+                // `Load(V128)`s already checked `s0.addr` up to `>= s0.off + 16` with no intervening
+                // `MemGrow`/`Call`!
+                let mut store_in_bounds = s_checked[..lanes].iter().all(|&c| c)
+                    || has_dom_bounds_check(s0.addr, s0.off + 16, s_min);
+                if !store_in_bounds {
+                    for node in &nodes {
+                        if let IntSlpNode::LoadPack {
+                            addr: la,
+                            base_off: lo,
+                            place_at,
+                            ..
+                        } = *node
+                            && la == s0.addr
+                            && lo + 16 >= s0.off + 16
+                            && place_at < s_max
+                            && !insts[place_at..s_max].iter().any(|ins| {
+                                matches!(
+                                    ins.op,
+                                    Op::MemGrow(_)
+                                        | Op::MemGrowIdx { .. }
+                                        | Op::Call { .. }
+                                        | Op::CallIndirect { .. }
+                                )
+                            })
+                        {
+                            store_in_bounds = true;
+                            break;
+                        }
+                    }
+                }
+                // For `V128StoreLane` fallback (unchecked separate write-only `dst`), only transform
+                // when we vectorized at least one ALU op (so we still strictly cut instruction count).
+                if !store_in_bounds && n_vec_alu == 0 {
+                    continue;
+                }
+
+                // Check value-count headroom before emitting.
+                if base_val_len + new_val_tys.len() + nodes.len() + 8 > MAX_IR_VALS_PER_FN {
+                    break;
+                }
+
+                // Mark stores and loads claimed so overlapping seeds in this block do not conflict.
+                for l in 0..lanes {
+                    claimed[s_idxs[l]] = true;
+                    remove_idxs.insert(s_idxs[l]);
+                }
+                for &li in &tree_load_idxs {
+                    claimed[li] = true;
+                    remove_idxs.insert(li);
+                }
+
+                let mut alloc_val = |ty: Ty| -> Val {
+                    let v = Val((base_val_len + new_val_tys.len()) as u32);
+                    new_val_tys.push(ty);
+                    v
+                };
+
+                let mut node_vals: Vec<Val> = vec![Val(0); nodes.len()];
+                let mut tail_insts: Vec<Inst> = Vec::with_capacity(nodes.len() + lanes);
+
+                for (nid, node) in nodes.iter().enumerate() {
+                    match *node {
+                        IntSlpNode::LoadPack {
+                            addr,
+                            base_off,
+                            lane_vals,
+                            checked,
+                            place_at,
+                        } => {
+                            let vec_v = alloc_val(Ty::V128);
+                            node_vals[nid] = vec_v;
+                            let mut ld_emit = vec![Inst {
+                                res: Some(vec_v),
+                                op: Op::Load {
+                                    kind: LoadKind::V128,
+                                    addr,
+                                    offset: base_off,
+                                    checked,
+                                },
+                            }];
+                            for (lane, &lv) in lane_vals[..lanes].iter().enumerate() {
+                                let ext_uses = total_uses
+                                    .get(lv.0 as usize)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_sub(tree_uses.get(&lv).copied().unwrap_or(0));
+                                if ext_uses > 0 {
+                                    ld_emit.push(Inst {
+                                        res: Some(lv),
+                                        op: Op::V128ExtractLane {
+                                            kind: width.lane_kind(),
+                                            v: vec_v,
+                                            lane: lane as u8,
+                                        },
+                                    });
+                                }
+                            }
+                            insert_before.push((place_at, ld_emit));
+                        }
+                        IntSlpNode::ConstVec(bytes) => {
+                            let cidx = (base_const_len + new_v128_consts.len()) as u32;
+                            new_v128_consts.push(bytes);
+                            let v = alloc_val(Ty::V128);
+                            node_vals[nid] = v;
+                            tail_insts.push(Inst {
+                                res: Some(v),
+                                op: Op::ConstV128(cidx),
+                            });
+                        }
+                        IntSlpNode::Splat(sv) => {
+                            let v = alloc_val(Ty::V128);
+                            node_vals[nid] = v;
+                            tail_insts.push(Inst {
+                                res: Some(v),
+                                op: Op::V128Splat {
+                                    kind: width.splat_kind(),
+                                    val: sv,
+                                },
+                            });
+                        }
+                        IntSlpNode::Un { op, a } => {
+                            let v = alloc_val(Ty::V128);
+                            node_vals[nid] = v;
+                            tail_insts.push(Inst {
+                                res: Some(v),
+                                op: Op::V128Un {
+                                    op,
+                                    a: node_vals[a],
+                                },
+                            });
+                        }
+                        IntSlpNode::Bin { op, a, b } => {
+                            let v = alloc_val(Ty::V128);
+                            node_vals[nid] = v;
+                            tail_insts.push(Inst {
+                                res: Some(v),
+                                op: Op::V128Bin {
+                                    op,
+                                    a: node_vals[a],
+                                    b: node_vals[b],
+                                },
+                            });
+                        }
+                        IntSlpNode::Shift {
+                            op,
+                            v: src_id,
+                            shift_val,
+                            shift_imm,
+                        } => {
+                            let sh_i32 = if let Some(imm) = shift_imm {
+                                let sv = alloc_val(Ty::I32);
+                                tail_insts.push(Inst {
+                                    res: Some(sv),
+                                    op: Op::ConstI32(imm),
+                                });
+                                sv
+                            } else {
+                                let sv = shift_val.unwrap();
+                                match width {
+                                    IntSlpWidth::I32x4 => sv,
+                                    IntSlpWidth::I64x2 => {
+                                        let w = alloc_val(Ty::I32);
+                                        tail_insts.push(Inst {
+                                            res: Some(w),
+                                            op: Op::I32WrapI64(sv),
+                                        });
+                                        w
+                                    }
+                                }
+                            };
+                            let v = alloc_val(Ty::V128);
+                            node_vals[nid] = v;
+                            tail_insts.push(Inst {
+                                res: Some(v),
+                                op: Op::V128Shift {
+                                    op,
+                                    v: node_vals[src_id],
+                                    shift: sh_i32,
+                                },
+                            });
+                        }
+                    }
+                }
+
+                let root_vec = node_vals[root_id];
+                if store_in_bounds {
+                    tail_insts.push(Inst {
+                        res: None,
+                        op: Op::Store {
+                            kind: StoreKind::V128,
+                            addr: s0.addr,
+                            val: root_vec,
+                            offset: s0.off,
+                            checked: true,
+                        },
+                    });
+                } else {
+                    // Emit lane stores in exact original store program order to preserve exact
+                    // partial-write-before-trap behavior on OOB.
+                    let mut order: [(usize, usize); 4] = [(0, 0); 4];
+                    for (l, slot) in order[..lanes].iter_mut().enumerate() {
+                        *slot = (s_idxs[l], l);
+                    }
+                    order[..lanes].sort_unstable_by_key(|&(idx, _)| idx);
+                    for &(_, lane) in &order[..lanes] {
+                        tail_insts.push(Inst {
+                            res: None,
+                            op: Op::V128StoreLane {
+                                width: lane_bytes as u8,
+                                addr: s0.addr,
+                                vec: root_vec,
+                                offset: s0.off + (lane as u64) * lane_bytes,
+                                lane: lane as u8,
+                                checked: s_checked[lane],
+                            },
+                        });
+                    }
+                }
+                replace_at.insert(s_max, tail_insts);
+            }
+
+            if !replace_at.is_empty() {
+                ir.val_tys.extend(&new_val_tys);
+                const_i32.resize(ir.val_tys.len(), None);
+                const_i64.resize(ir.val_tys.len(), None);
+                total_uses.resize(ir.val_tys.len(), 0);
+                ir.v128_consts.extend(new_v128_consts);
+
+                let mut before_map: HashMap<usize, Vec<Inst>> = fx_map_cap(insert_before.len());
+                for (pos, ins) in insert_before {
+                    before_map.entry(pos).or_default().extend(ins);
+                }
+
+                let old = std::mem::take(&mut ir.blocks[bi].insts);
+                let mut rebuilt = Vec::with_capacity(old.len() + 16);
+                for (idx, inst) in old.into_iter().enumerate() {
+                    if let Some(pre) = before_map.remove(&idx) {
+                        rebuilt.extend(pre);
+                    }
+                    if let Some(rep) = replace_at.remove(&idx) {
+                        rebuilt.extend(rep);
+                    } else if !remove_idxs.contains(&idx) {
+                        rebuilt.push(inst);
+                    }
+                }
+                ir.blocks[bi].insts = rebuilt;
+                changed_any = true;
+            }
+        }
+    }
+
     changed_any
 }

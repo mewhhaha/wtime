@@ -86,6 +86,7 @@ struct LowerA64<'a> {
     stack_check_trap: Option<Label>,
     trap_prop: Option<Label>,
     trap_interrupt: Option<Label>,
+    trap_out_of_fuel: Option<Label>,
     epilogue_ok: Option<Label>,
     epilogue_trap: Option<Label>,
     restore_ctx_stub: Option<Label>,

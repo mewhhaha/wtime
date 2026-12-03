@@ -39,7 +39,7 @@ use super::HELPER_STORE_COLLECT_COMMON;
 use super::asm::{A64Asm, A64Reloc, A64RelocKind, A64RelocTarget};
 
 const MAGIC: &[u8; 8] = b"WTA64INC";
-const FORMAT_VERSION: u32 = 26;
+const FORMAT_VERSION: u32 = 27;
 const DELTA_MAGIC: &[u8; 8] = b"WTA64DLT";
 const DELTA_VERSION: u32 = 1;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -54,7 +54,7 @@ const VIDX_VERSION: u32 = 1;
 const MAX_VIDX_FILE_BYTES: usize = 32 << 20;
 
 /// Fixed wire size per `CachedA64Fn` excluding `global_words * 8` and variable vectors.
-const FIXED_FN_WIRE_BASE: usize = 113;
+const FIXED_FN_WIRE_BASE: usize = 114;
 
 static NEXT_A64_INC_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -74,6 +74,7 @@ pub struct CachedA64Fn {
     pub local_rodata: CachedBytes,
     pub jump_tables: Vec<(u32, Vec<u32>)>,
     pub safepoints: Vec<SafepointRecord>,
+    pub debug_info: Option<crate::x64::dwarf::FnDebugInfo>,
 }
 
 impl CachedA64Fn {
@@ -85,6 +86,7 @@ impl CachedA64Fn {
             self.jump_tables,
         );
         asm.safepoints = self.safepoints;
+        asm.debug_info = self.debug_info;
         asm
     }
 }
@@ -143,6 +145,8 @@ pub fn compute_a64_shell_salt(opts: &super::A64CompileOptions) -> [u8; 32] {
         u8::from(opts.guard_pages),
         u8::from(opts.spectre_mitigations),
         u8::from(opts.verify),
+        u8::from(opts.debug_info),
+        u8::from(opts.consume_fuel && opts.target == crate::x64::module::X64Target::StoreCdylib),
     ]);
     hash_u64(&mut h, opts.gc_initial_heap_bytes);
     hash_u64(&mut h, opts.gc_max_heap_bytes);
@@ -165,6 +169,8 @@ pub fn compute_a64_abi_hash(
         u8::from(opts.store_context_restore == crate::x64::StoreContextRestore::Shared),
         u8::from(layout.use_guard_pages),
         u8::from(opts.verify),
+        u8::from(opts.debug_info),
+        u8::from(layout.consume_fuel),
     ]);
     hash_u64(&mut salt_h, opts.gc_initial_heap_bytes);
     hash_u64(&mut salt_h, opts.gc_max_heap_bytes);
@@ -493,6 +499,11 @@ fn fn_wire_len(f: &CachedA64Fn, fixed_fn: usize) -> Option<usize> {
             .checked_add(sp.gc_slots.len().checked_mul(4)?)?
             .checked_add(sp.ext_slots.len().checked_mul(4)?)?;
     }
+    if let Some(ref di) = f.debug_info {
+        len = len
+            .checked_add(8)?
+            .checked_add(di.unwind_actions.len().checked_mul(10)?)?;
+    }
     Some(len)
 }
 
@@ -588,6 +599,35 @@ fn write_cached_a64_fn(
         for &slot in &sp.ext_slots {
             w.i32(slot);
         }
+    }
+    if let Some(ref di) = f.debug_info {
+        w.u8(1);
+        w.u32(di.prologue_end_off);
+        w.u32(di.unwind_actions.len() as u32);
+        for &act in &di.unwind_actions {
+            let (tag, reg, code_off, val) = match act {
+                crate::x64::dwarf::UnwindAction::DefCfaOffset {
+                    code_off,
+                    cfa_offset,
+                } => (0u8, 0u8, code_off, cfa_offset),
+                crate::x64::dwarf::UnwindAction::DefCfa {
+                    code_off,
+                    dwarf_reg,
+                    cfa_offset,
+                } => (1u8, dwarf_reg, code_off, cfa_offset),
+                crate::x64::dwarf::UnwindAction::SaveReg {
+                    code_off,
+                    dwarf_reg,
+                    neg_offset,
+                } => (2u8, dwarf_reg, code_off, neg_offset),
+            };
+            w.u8(tag);
+            w.u8(reg);
+            w.u32(code_off);
+            w.u32(val);
+        }
+    } else {
+        w.u8(0);
     }
 }
 
@@ -906,6 +946,81 @@ fn decode_cached_a64_fn(
         }
     }
 
+    let has_debug = r.u8()?;
+    let debug_info = match has_debug {
+        0 => None,
+        1 => {
+            let prologue_end_off = r.u32()?;
+            if (prologue_end_off as usize) > code_len || (prologue_end_off & 3) != 0 {
+                return None;
+            }
+            let n_act = r.u32()? as usize;
+            if n_act > 512 {
+                return None;
+            }
+            r.check_remaining(n_act, 10)?;
+            let mut actions = if is_changed {
+                Vec::new()
+            } else {
+                try_vec_with_capacity(n_act)?
+            };
+            let max_cfa = (MAX_FRAME_BYTES as u32).saturating_add(512);
+            for _ in 0..n_act {
+                let tag = r.u8()?;
+                let dwarf_reg = r.u8()?;
+                let code_off = r.u32()?;
+                let val = r.u32()?;
+                if (code_off as usize) > code_len || (code_off & 3) != 0 {
+                    return None;
+                }
+                let act = match tag {
+                    0 => {
+                        if dwarf_reg != 0 || val > max_cfa {
+                            return None;
+                        }
+                        crate::x64::dwarf::UnwindAction::DefCfaOffset {
+                            code_off,
+                            cfa_offset: val,
+                        }
+                    }
+                    1 => {
+                        if val > max_cfa {
+                            return None;
+                        }
+                        crate::x64::dwarf::UnwindAction::DefCfa {
+                            code_off,
+                            dwarf_reg,
+                            cfa_offset: val,
+                        }
+                    }
+                    2 => {
+                        if val == 0 || !val.is_multiple_of(8) || val > max_cfa {
+                            return None;
+                        }
+                        crate::x64::dwarf::UnwindAction::SaveReg {
+                            code_off,
+                            dwarf_reg,
+                            neg_offset: val,
+                        }
+                    }
+                    _ => return None,
+                };
+                if !is_changed {
+                    actions.push(act);
+                }
+            }
+            if is_changed {
+                None
+            } else {
+                Some(crate::x64::dwarf::FnDebugInfo {
+                    unwind_actions: actions,
+                    prologue_end_off,
+                })
+            }
+        }
+        _ => return None,
+    };
+
     if r.pos != slice.len() {
         return None;
     }
@@ -926,6 +1041,7 @@ fn decode_cached_a64_fn(
             local_rodata,
             jump_tables,
             safepoints,
+            debug_info,
         },
         code_len,
         lro_len,
@@ -1705,5 +1821,6 @@ pub fn try_build_cached_a64_fn(
         local_rodata: CachedBytes::Owned(local_rodata),
         jump_tables,
         safepoints,
+        debug_info: asm.debug_info.clone(),
     })
 }

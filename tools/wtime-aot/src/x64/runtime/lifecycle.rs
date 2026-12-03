@@ -325,14 +325,32 @@ pub(super) fn emit_export_new(
     a.bind(lbl_cet_done);
 
     // ---- Step B: Memory limit validation BEFORE any mmap ----
+    let ps0 = module.memory_page_size_log2;
+    let mem0_hard_cap = if ps0 == 0 {
+        if module.memory64 {
+            1u64 << 44
+        } else {
+            u32::MAX as u64
+        }
+    } else if module.memory64 {
+        1u64 << 28
+    } else {
+        65_536
+    };
     if let Some((mem_min, declared_max)) = module.memory {
         let lbl_have_lim = a.new_label();
-        let default_lim = if module.memory64 {
+        let default_lim = if ps0 == 0 {
+            if module.memory64 {
+                mem_min.max(8u64 << 30)
+            } else {
+                u32::MAX as u64
+            }
+        } else if module.memory64 {
             mem_min.max(131_072) // 8 GiB default reservation ceiling for memory64
         } else {
             65_536
         };
-        let hard_cap = if module.memory64 { 1u64 << 28 } else { 65_536 };
+        let hard_cap = mem0_hard_cap;
         a.mov_rm(true, Gp::Rbx, Mem::base_disp(Gp::Rsp, 24)); // mem_limit_pages
         a.test_rr(true, Gp::Rbx, Gp::Rbx);
         a.jcc(Cond::Ne, lbl_have_lim);
@@ -354,7 +372,17 @@ pub(super) fn emit_export_new(
         a.xor_rr(false, Gp::Rbp, Gp::Rbp);
     }
     for em in &module.extra_memories {
-        let hard_cap = if em.memory64 { 1u64 << 28 } else { 65_536 };
+        let hard_cap = if em.page_size_log2 == 0 {
+            if em.memory64 {
+                1u64 << 44
+            } else {
+                u32::MAX as u64
+            }
+        } else if em.memory64 {
+            1u64 << 28
+        } else {
+            65_536
+        };
         if em.min_pages > hard_cap {
             a.jmp(lbl_fail_mem_too_large);
         }
@@ -488,9 +516,15 @@ pub(super) fn emit_export_new(
             a.jcc(Cond::E, lbl_mem_done);
 
             a.mov_mr(true, Mem::base_disp(Gp::R15, OFF_MEM_MAX_PAGES), Gp::Rbp);
-            // 64-bit shift so 65_536 << 16 == 4 GiB never truncates!
-            a.mov_rr(true, Gp::Rbx, Gp::Rbp);
-            a.shl_imm(true, Gp::Rbx, 16);
+            if ps0 != 0 {
+                // 64-bit shift so 65_536 << 16 == 4 GiB never truncates!
+                a.mov_rr(true, Gp::Rbx, Gp::Rbp);
+                a.shl_imm(true, Gp::Rbx, ps0);
+            } else {
+                // Align virtual reservation up to OS 4 KiB page granularity.
+                a.lea(true, Gp::Rbx, Mem::base_disp(Gp::Rbp, 4095));
+                a.and_ri(true, Gp::Rbx, !4095i32);
+            }
 
             a.xor_rr(false, Gp::Rdi, Gp::Rdi);
             a.mov_rr(true, Gp::Rsi, Gp::Rbx);
@@ -511,11 +545,12 @@ pub(super) fn emit_export_new(
                 Gp::Rbx,
             );
 
-            let mem0_hard_cap = if module.memory64 { 1u64 << 28 } else { 65_536 };
             if mem_min > 0 && mem_min <= mem0_hard_cap {
-                a.mov_ri64(Gp::R13, mem_min << 16);
+                let init_guest_bytes = mem_min << ps0;
+                let init_commit_bytes = (init_guest_bytes + 4095) & !4095;
+                a.mov_ri64(Gp::R13, init_guest_bytes);
                 a.mov_rr(true, Gp::Rdi, Gp::R14);
-                a.mov_rr(true, Gp::Rsi, Gp::R13);
+                a.mov_ri64(Gp::Rsi, init_commit_bytes);
                 a.mov_ri32(Gp::Rdx, PROT_RW);
                 emit_mprotect_syscall(&mut a, hooks, MprotectSiteMarker::initial_memory());
                 a.cmp_ri(true, Gp::Rax, -4095);
@@ -533,12 +568,29 @@ pub(super) fn emit_export_new(
             continue;
         }
         let desc_off = layout.extra_mem_offs[mi];
-        let hard_cap = if em.memory64 { 1u64 << 28 } else { 65_536 };
+        let eps = em.page_size_log2;
+        let hard_cap = if eps == 0 {
+            if em.memory64 {
+                1u64 << 44
+            } else {
+                u32::MAX as u64
+            }
+        } else if em.memory64 {
+            1u64 << 28
+        } else {
+            65_536
+        };
         if em.min_pages > hard_cap {
             // Already rejected unconditionally in Step B above; skip dead compile-time shift.
             continue;
         }
-        let default_cap = if em.memory64 {
+        let default_cap = if eps == 0 {
+            if em.memory64 {
+                em.min_pages.max(8u64 << 30).min(hard_cap)
+            } else {
+                u32::MAX as u64
+            }
+        } else if em.memory64 {
             em.min_pages.max(131_072).min(hard_cap)
         } else {
             65_536
@@ -549,7 +601,7 @@ pub(super) fn emit_export_new(
         }
         a.mov_ri64(Gp::Rax, eff_max);
         a.mov_mr(true, Mem::base_disp(Gp::R15, desc_off + 16), Gp::Rax);
-        let reserve_bytes = eff_max << 16;
+        let reserve_bytes = ((eff_max << eps) + 4095) & !4095;
         a.mov_ri64(Gp::Rbx, reserve_bytes);
         a.xor_rr(false, Gp::Rdi, Gp::Rdi);
         a.mov_rr(true, Gp::Rsi, Gp::Rbx);
@@ -564,9 +616,10 @@ pub(super) fn emit_export_new(
         a.mov_mr(true, Mem::base_disp(Gp::R15, desc_off), Gp::Rax);
         a.mov_mr(true, Mem::base_disp(Gp::R15, desc_off + 24), Gp::Rbx);
         if em.min_pages > 0 {
-            let init_len = em.min_pages << 16;
+            let init_len = em.min_pages << eps;
+            let init_commit = (init_len + 4095) & !4095;
             a.mov_rr(true, Gp::Rdi, Gp::Rax);
-            a.mov_ri64(Gp::Rsi, init_len);
+            a.mov_ri64(Gp::Rsi, init_commit);
             a.mov_ri32(Gp::Rdx, PROT_RW);
             a.mov_ri32(Gp::Rax, SYS_MPROTECT);
             a.syscall();

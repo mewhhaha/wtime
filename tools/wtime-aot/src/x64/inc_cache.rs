@@ -33,7 +33,7 @@ use super::opt::{FnElideInputRef, FnOwnEffectsRef, ModuleEffects};
 use super::{CtxLayout, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 43;
+const FORMAT_VERSION: u32 = 44;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 2;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -43,7 +43,7 @@ const MAX_DELTA_READ_BYTES: usize = 1 << 20; // 1 MiB read cap
 const PARALLEL_INC_MIN_FUNCS: usize = 256;
 const MAX_CACHE_FILE_BYTES: usize = 128 << 20; // 128 MiB cap on read
 /// Minimum fixed wire size per `CachedFn` entry excluding `global_words * 8` and variable arrays.
-const MIN_FN_WIRE_BASE: usize = 166;
+const MIN_FN_WIRE_BASE: usize = 167;
 
 /// Computes a deterministic SHA-256 Merkle root over 64 KiB chunks in parallel across worker
 /// threads using dynamic work-stealing. Uses fallible allocation and `spawn_scoped` with inline
@@ -207,7 +207,7 @@ impl CachedSafepoint {
 
 /// Compact flat CSR backing arrays eliminating tens of thousands of tiny per-function `Vec`
 /// allocations when loading large `.bin` incremental caches from disk.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct IncCachePools {
     pub pre_inline_callees: Vec<(u32, u32)>,
     pub inlined_callees: Vec<u32>,
@@ -257,6 +257,8 @@ pub struct CachedFn {
     pub local_rodata: CachedBytes,
     pub jt_entries: CachedSlice<(u32, u32, u32)>,
     pub safepoints: CachedSlice<CachedSafepoint>,
+    /// Optional DWARF `.eh_frame`/`.debug_line` metadata (`Some` only when `debug_info == true`).
+    pub debug_info: Option<super::dwarf::FnDebugInfo>,
     /// Pre-built jump-table metadata so `into_asm` moves in O(1) with zero heap allocations.
     pub jt_labels: Vec<Option<u32>>,
     pub jt_patches: Vec<JumpTablePatch>,
@@ -307,7 +309,7 @@ impl CachedFn {
                     .collect()
             }
         };
-        Asm::from_cached_parts(
+        let mut asm = Asm::from_cached_parts(
             self.code.into_vec(backing),
             self.pre_relax_code_len,
             self.relocs.into_vec(&pools.relocs),
@@ -315,10 +317,13 @@ impl CachedFn {
             jt_labels,
             jt_patches,
             safepoints,
-        )
+        );
+        asm.debug_info = self.debug_info;
+        asm
     }
 }
 
+#[derive(Clone)]
 pub struct IncCacheData {
     pub abi_hash: [u8; 32],
     pub global_words: usize,
@@ -332,6 +337,180 @@ pub struct IncCacheData {
     pub base_checksum: Option<[u8; 32]>,
     /// Sorted, deduplicated indices modified relative to the on-disk base `<abi_hash>.bin`.
     pub delta_dirty: Vec<usize>,
+}
+
+impl IncCacheData {
+    /// Compacts `Owned` machine code, local rodata, and per-function slices into a single
+    /// immutable `Arc<Vec<u8>>` backing buffer and flat CSR `IncCachePools` so resident in-memory
+    /// sessions (`WtimeAotSession`) can reuse snapshots across warm rebuilds via O(1) `Arc::clone`
+    /// on the code/rodata buffer without cloning megabytes of unchanged machine code.
+    pub fn compact_for_session(src: &std::sync::Arc<Self>) -> std::sync::Arc<Self> {
+        let owned_byte_fns = src
+            .funcs
+            .iter()
+            .filter(|f| {
+                matches!(f.code, CachedBytes::Owned(ref v) if !v.is_empty())
+                    || matches!(f.local_rodata, CachedBytes::Owned(ref v) if !v.is_empty())
+            })
+            .count();
+        // When already backed by an `Arc<Vec<u8>>` and only a handful of functions were edited
+        // since the last compaction, keep the existing Arc untouched in O(1)!
+        if src.backing.is_some() && owned_byte_fns <= 8 {
+            return std::sync::Arc::clone(src);
+        }
+
+        let old_backing = src.backing.as_deref().map(Vec::as_slice);
+        let old_pools = &src.pools;
+        let total_bytes: usize = src
+            .funcs
+            .iter()
+            .map(|f| f.code.len().saturating_add(f.local_rodata.len()))
+            .sum();
+        if total_bytes > u32::MAX as usize {
+            return std::sync::Arc::clone(src);
+        }
+        let Some(mut backing) = try_vec_with_capacity::<u8>(total_bytes) else {
+            return std::sync::Arc::clone(src);
+        };
+        let mut pools = IncCachePools::default();
+        let Some(mut funcs) = try_vec_with_capacity::<CachedFn>(src.funcs.len()) else {
+            return std::sync::Arc::clone(src);
+        };
+
+        fn push_pool_slice<T: Clone>(dst: &mut Vec<T>, slice: &[T]) -> CachedSlice<T> {
+            if slice.is_empty() {
+                return CachedSlice::empty();
+            }
+            let start = dst.len() as u32;
+            dst.extend_from_slice(slice);
+            CachedSlice::Pool {
+                start,
+                len: slice.len() as u32,
+            }
+        }
+
+        for f in &src.funcs {
+            let code = {
+                let bytes = f.code.as_slice(old_backing);
+                let start = backing.len() as u32;
+                backing.extend_from_slice(bytes);
+                CachedBytes::Slice {
+                    start,
+                    len: bytes.len() as u32,
+                }
+            };
+            let local_rodata = {
+                let bytes = f.local_rodata.as_slice(old_backing);
+                let start = backing.len() as u32;
+                backing.extend_from_slice(bytes);
+                CachedBytes::Slice {
+                    start,
+                    len: bytes.len() as u32,
+                }
+            };
+            let pre_inline_callees = push_pool_slice(
+                &mut pools.pre_inline_callees,
+                f.pre_inline_callees.as_slice(&old_pools.pre_inline_callees),
+            );
+            let inlined_callees = push_pool_slice(
+                &mut pools.inlined_callees,
+                f.inlined_callees.as_slice(&old_pools.inlined_callees),
+            );
+            let written_globals = push_pool_slice(
+                &mut pools.written_globals,
+                f.written_globals.as_slice(&old_pools.written_globals),
+            );
+            let direct_callees = push_pool_slice(
+                &mut pools.direct_callees,
+                f.direct_callees.as_slice(&old_pools.direct_callees),
+            );
+            let direct_def_callees = push_pool_slice(
+                &mut pools.elide_callees,
+                f.direct_def_callees.as_slice(&old_pools.elide_callees),
+            );
+            let tail_callees = push_pool_slice(
+                &mut pools.tail_callees,
+                f.tail_callees.as_slice(&old_pools.tail_callees),
+            );
+            let relocs = push_pool_slice(&mut pools.relocs, f.relocs.as_slice(&old_pools.relocs));
+            let jt_entries = push_pool_slice(
+                &mut pools.jt_entries,
+                f.jt_entries.as_slice(&old_pools.jt_entries),
+            );
+            let sp_slice = f.safepoints.as_slice(&old_pools.safepoints);
+            let safepoints = if sp_slice.is_empty() {
+                CachedSlice::empty()
+            } else {
+                let sp_start = pools.safepoints.len() as u32;
+                for sp in sp_slice {
+                    let gc_slots = push_pool_slice(
+                        &mut pools.sp_slots,
+                        sp.gc_slots.as_slice(&old_pools.sp_slots),
+                    );
+                    let ext_slots = push_pool_slice(
+                        &mut pools.sp_slots,
+                        sp.ext_slots.as_slice(&old_pools.sp_slots),
+                    );
+                    pools.safepoints.push(CachedSafepoint {
+                        code_off: sp.code_off,
+                        frame_caller_ret_off: sp.frame_caller_ret_off,
+                        gc_slots,
+                        ext_slots,
+                        live_callee_mask: sp.live_callee_mask,
+                        pushed_callee_mask: sp.pushed_callee_mask,
+                    });
+                }
+                CachedSlice::Pool {
+                    start: sp_start,
+                    len: sp_slice.len() as u32,
+                }
+            };
+            funcs.push(CachedFn {
+                raw_body_hash: f.raw_body_hash,
+                was_inlinable: f.was_inlinable,
+                ctx_local_flags: f.ctx_local_flags,
+                pre_inline_callees,
+                inlined_callees,
+                inline_added_insts: f.inline_added_insts,
+                writes_mem: f.writes_mem,
+                grows_mem: f.grows_mem,
+                writes_all_globals: f.writes_all_globals,
+                written_globals,
+                writes_all_tables: f.writes_all_tables,
+                written_tables: f.written_tables,
+                direct_callees,
+                own_stack_bytes: f.own_stack_bytes,
+                local_may_trap: f.local_may_trap,
+                calls_import_or_indirect: f.calls_import_or_indirect,
+                max_helper_bytes: f.max_helper_bytes,
+                direct_def_callees,
+                tail_callees,
+                callee_effects_hash: f.callee_effects_hash,
+                needs_stack_check: f.needs_stack_check,
+                elided_callee_stack_bytes: f.elided_callee_stack_bytes,
+                callee_trap_hash: f.callee_trap_hash,
+                pre_relax_code_len: f.pre_relax_code_len,
+                code,
+                relocs,
+                local_rodata,
+                jt_entries,
+                safepoints,
+                debug_info: f.debug_info.clone(),
+                jt_labels: f.jt_labels.clone(),
+                jt_patches: f.jt_patches.clone(),
+            });
+        }
+        std::sync::Arc::new(Self {
+            abi_hash: src.abi_hash,
+            global_words: src.global_words,
+            hit_inline_cap: src.hit_inline_cap,
+            funcs,
+            pools,
+            backing: Some(std::sync::Arc::new(backing)),
+            base_checksum: src.base_checksum,
+            delta_dirty: src.delta_dirty.clone(),
+        })
+    }
 }
 
 /// Verified raw base `.bin` buffer plus optional matching `.delta` override buffer.
@@ -418,6 +597,8 @@ pub(super) fn compute_x64_shell_salt(salt: [u8; 32], opts: &super::X64CompileOpt
         u8::from(shared_restore),
         u8::from(opts.guard_pages),
         u8::from(opts.spectre_mitigations),
+        u8::from(opts.debug_info),
+        u8::from(opts.consume_fuel && opts.target == super::module::X64Target::StoreCdylib),
     ]);
     hash_u64(&mut h, opts.gc_initial_heap_bytes);
     hash_u64(&mut h, opts.gc_max_heap_bytes);
@@ -451,6 +632,8 @@ pub fn compute_abi_hash(
         u8::from(verify),
         u8::from(spectre_mitigations),
         u8::from(layout.use_guard_pages),
+        u8::from(layout.debug_info),
+        u8::from(layout.consume_fuel),
         u8::from(module.memory64),
         match module.target {
             super::module::X64Target::Cdylib => 0,
@@ -593,7 +776,7 @@ pub fn compute_abi_hash(
     match module.memory {
         None => h.update(&[0]),
         Some((min_p, max_p)) => {
-            h.update(&[1]);
+            h.update(&[1, module.memory_page_size_log2]);
             hash_u64(&mut h, min_p);
             hash_u64(&mut h, max_p);
         }
@@ -610,6 +793,7 @@ pub fn compute_abi_hash(
         hash_u64(&mut h, em.min_pages);
         hash_u64(&mut h, em.max_pages);
         h.update(&[
+            em.page_size_log2,
             u8::from(em.memory64),
             u8::from(em.shared),
             u8::from(em.host_ro),
@@ -1408,6 +1592,81 @@ fn decode_cached_fn(
         }
     };
 
+    let has_debug = r.read_u8()?;
+    let debug_info = match has_debug {
+        0 => None,
+        1 => {
+            let prologue_end_off = r.read_u32()?;
+            if (prologue_end_off as usize) > code_len {
+                return None;
+            }
+            let n_act = r.read_u32()? as usize;
+            if n_act > 512 {
+                return None;
+            }
+            r.check_remaining(n_act, 10)?;
+            let mut actions = if is_changed {
+                Vec::new()
+            } else {
+                try_vec_with_capacity(n_act)?
+            };
+            let max_cfa = (MAX_FRAME_BYTES as u32).saturating_add(512);
+            for _ in 0..n_act {
+                let tag = r.read_u8()?;
+                let dwarf_reg = r.read_u8()?;
+                let code_off = r.read_u32()?;
+                let val = r.read_u32()?;
+                if (code_off as usize) > code_len {
+                    return None;
+                }
+                let act = match tag {
+                    0 => {
+                        if dwarf_reg != 0 || val > max_cfa {
+                            return None;
+                        }
+                        super::dwarf::UnwindAction::DefCfaOffset {
+                            code_off,
+                            cfa_offset: val,
+                        }
+                    }
+                    1 => {
+                        if val > max_cfa {
+                            return None;
+                        }
+                        super::dwarf::UnwindAction::DefCfa {
+                            code_off,
+                            dwarf_reg,
+                            cfa_offset: val,
+                        }
+                    }
+                    2 => {
+                        if val == 0 || !val.is_multiple_of(8) || val > max_cfa {
+                            return None;
+                        }
+                        super::dwarf::UnwindAction::SaveReg {
+                            code_off,
+                            dwarf_reg,
+                            neg_offset: val,
+                        }
+                    }
+                    _ => return None,
+                };
+                if !is_changed {
+                    actions.push(act);
+                }
+            }
+            if is_changed {
+                None
+            } else {
+                Some(super::dwarf::FnDebugInfo {
+                    unwind_actions: actions,
+                    prologue_end_off,
+                })
+            }
+        }
+        _ => return None,
+    };
+
     if r.pos != slice.len() {
         return None;
     }
@@ -1447,6 +1706,7 @@ fn decode_cached_fn(
             local_rodata,
             jt_entries,
             safepoints,
+            debug_info,
             jt_labels,
             jt_patches,
         },
@@ -2086,6 +2346,11 @@ fn fn_wire_len(f: &CachedFn, fixed_fn: usize, pools: &IncCachePools) -> Option<u
             .checked_add(sp.gc_slots.len().checked_mul(4)?)?
             .checked_add(sp.ext_slots.len().checked_mul(4)?)?;
     }
+    if let Some(ref di) = f.debug_info {
+        len = len
+            .checked_add(8)?
+            .checked_add(di.unwind_actions.len().checked_mul(10)?)?;
+    }
     Some(len)
 }
 
@@ -2206,6 +2471,35 @@ fn write_cached_fn(
         for &slot in exts {
             w.write_i32(slot);
         }
+    }
+    if let Some(ref di) = f.debug_info {
+        w.write_u8(1);
+        w.write_u32(di.prologue_end_off);
+        w.write_u32(di.unwind_actions.len() as u32);
+        for &act in &di.unwind_actions {
+            let (tag, reg, code_off, val) = match act {
+                super::dwarf::UnwindAction::DefCfaOffset {
+                    code_off,
+                    cfa_offset,
+                } => (0u8, 0u8, code_off, cfa_offset),
+                super::dwarf::UnwindAction::DefCfa {
+                    code_off,
+                    dwarf_reg,
+                    cfa_offset,
+                } => (1u8, dwarf_reg, code_off, cfa_offset),
+                super::dwarf::UnwindAction::SaveReg {
+                    code_off,
+                    dwarf_reg,
+                    neg_offset,
+                } => (2u8, dwarf_reg, code_off, neg_offset),
+            };
+            w.write_u8(tag);
+            w.write_u8(reg);
+            w.write_u32(code_off);
+            w.write_u32(val);
+        }
+    } else {
+        w.write_u8(0);
     }
 }
 
@@ -2541,6 +2835,7 @@ pub struct X64ValBodyEntry {
 
 /// Flat CSR validation/admission/call-graph index for `--backend x64` (7 allocations total
 /// instead of ~4 tiny `Vec` allocations per function).
+#[derive(Clone)]
 pub struct X64ValIndexData {
     pub shell_hash: [u8; 32],
     pub abi_hash: [u8; 32],

@@ -31,6 +31,8 @@ mod scalar;
 mod simd;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod size_and_opt;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod wave1;
 
 pub(crate) use fixtures::{
     build_bulk_memory_and_table_ops_test_wasm, build_exception_handling_test_wasm,

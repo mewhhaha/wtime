@@ -528,7 +528,14 @@ pub fn emit_a64_standalone_start(
     if let Some((min_pages, declared_max)) = module.memory {
         let lbl_have_lim = a.new_label();
         let lbl_mem_done = a.new_label();
-        let default_lim = if module.memory64 {
+        let ps0 = module.memory_page_size_log2;
+        let default_lim = if ps0 == 0 {
+            if module.memory64 {
+                min_pages.max(256u64 << 30)
+            } else {
+                u32::MAX as u64
+            }
+        } else if module.memory64 {
             min_pages.max(1 << 22) // 256 GiB virtual cap (MAP_NORESERVE; 0 physical RAM until touched)
         } else {
             65_536
@@ -548,7 +555,17 @@ pub fn emit_a64_standalone_start(
         a.mov_imm64(Reg::X4, min_pages);
         a.cmp_r(true, Reg::X4, Reg::X19);
         a.b_cond(Cond::Hi, fail_alloc);
-        let hard_cap = if module.memory64 { 1u64 << 28 } else { 65_536 };
+        let hard_cap = if ps0 == 0 {
+            if module.memory64 {
+                1u64 << 44
+            } else {
+                u32::MAX as u64
+            }
+        } else if module.memory64 {
+            1u64 << 28
+        } else {
+            65_536
+        };
         a.mov_imm64(Reg::X20, declared_max.min(hard_cap));
         a.cmp_r(true, Reg::X19, Reg::X20);
         a.csel(true, Reg::X20, Reg::X19, Reg::X20, Cond::Lo);
@@ -576,7 +593,14 @@ pub fn emit_a64_standalone_start(
                 OFF_MEM_MAX_PAGES,
                 SGP3,
             );
-            a.lsl_imm(true, Reg::X19, Reg::X20, 16);
+            if ps0 != 0 {
+                a.lsl_imm(true, Reg::X19, Reg::X20, ps0);
+            } else {
+                a.mov_imm64(Reg::X4, 65_535);
+                a.mov_imm64(Reg::X5, !65_535u64);
+                a.add_r(true, Reg::X19, Reg::X20, Reg::X4);
+                a.and_r(true, Reg::X19, Reg::X19, Reg::X5);
+            }
         }
         a.movz(true, Reg::X0, 0, 0);
         a.mov_r(true, Reg::X1, Reg::X19);
@@ -608,9 +632,11 @@ pub fn emit_a64_standalone_start(
             SGP3,
         );
         if min_pages > 0 && min_pages <= hard_cap {
-            a.mov_imm64(MEM_LEN_REG, min_pages << 16);
+            let init_guest = min_pages << ps0;
+            let init_commit = (init_guest + 65_535) & !65_535;
+            a.mov_imm64(MEM_LEN_REG, init_guest);
             a.mov_r(true, Reg::X0, MEM_BASE_REG);
-            a.mov_r(true, Reg::X1, MEM_LEN_REG);
+            a.mov_imm64(Reg::X1, init_commit);
             a.mov_imm32(Reg::X2, 3);
             emit_syscall(&mut a, SYS_MPROTECT);
             a.mov_imm64(Reg::X4, (-4095i64) as u64);
@@ -632,12 +658,29 @@ pub fn emit_a64_standalone_start(
     // Reserve & commit additional linear memories `1..N` (`multi-memory`).
     for (mi, em) in module.extra_memories.iter().enumerate() {
         let desc_off = layout.extra_mem_offs[mi];
-        let hard_cap = if em.memory64 { 1u64 << 28 } else { 65_536 };
+        let eps = em.page_size_log2;
+        let hard_cap = if eps == 0 {
+            if em.memory64 {
+                1u64 << 44
+            } else {
+                u32::MAX as u64
+            }
+        } else if em.memory64 {
+            1u64 << 28
+        } else {
+            65_536
+        };
         if em.min_pages > hard_cap {
             a.b(fail_alloc);
             continue;
         }
-        let default_cap = if em.memory64 {
+        let default_cap = if eps == 0 {
+            if em.memory64 {
+                em.min_pages.max(8u64 << 30).min(hard_cap)
+            } else {
+                u32::MAX as u64
+            }
+        } else if em.memory64 {
             em.min_pages.max(131_072).min(hard_cap)
         } else {
             65_536
@@ -656,7 +699,7 @@ pub fn emit_a64_standalone_start(
             desc_off + 16,
             SGP3,
         );
-        let reserve_bytes = eff_max << 16;
+        let reserve_bytes = ((eff_max << eps) + 65_535) & !65_535;
         a.mov_imm64(Reg::X1, reserve_bytes);
         a.mov_r(true, Reg::X19, Reg::X1);
         a.movz(true, Reg::X0, 0, 0);
@@ -688,9 +731,10 @@ pub fn emit_a64_standalone_start(
             SGP3,
         );
         if em.min_pages > 0 {
-            let init_len = em.min_pages << 16;
+            let init_len = em.min_pages << eps;
+            let init_commit = (init_len + 65_535) & !65_535;
             a.mov_r(true, Reg::X0, Reg::X20);
-            a.mov_imm64(Reg::X1, init_len);
+            a.mov_imm64(Reg::X1, init_commit);
             a.mov_imm32(Reg::X2, 3);
             emit_syscall(&mut a, SYS_MPROTECT);
             a.mov_imm64(Reg::X4, (-4095i64) as u64);

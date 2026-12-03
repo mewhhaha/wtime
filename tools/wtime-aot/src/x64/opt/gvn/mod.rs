@@ -44,12 +44,8 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     let mut ir_mutated = false;
     let mut deferred_const_mul_hi: Vec<(u32, Val, Val, i64)> = Vec::new();
 
-    let mem_min_bytes = module
-        .memory
-        .map_or(0u64, |(min_p, _)| min_p.saturating_mul(65_536));
-    let mem_max_bytes = module
-        .memory
-        .map_or(0u64, |(_, max_p)| max_p.saturating_mul(65_536));
+    let mem_min_bytes = module.mem_min_bytes(0);
+    let mem_max_bytes = module.mem_max_bytes(0);
 
     let FnEffectSummary {
         fn_may_grow,

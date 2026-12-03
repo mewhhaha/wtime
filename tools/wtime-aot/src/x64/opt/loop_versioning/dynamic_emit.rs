@@ -36,6 +36,7 @@ pub(super) struct DynLoopPlan<'a> {
 pub(super) struct DynEmitCtx<'a> {
     pub(super) ir: &'a mut IrFunc,
     pub(super) dom: &'a CfgDom,
+    pub(super) mem_page_size_log2: u8,
     pub(super) budget: Option<&'a CompileBudget>,
     pub(super) def_block: &'a mut Vec<u32>,
     pub(super) def_inst: &'a mut Vec<Option<Op>>,
@@ -82,6 +83,7 @@ pub(super) fn try_emit_dynamic_versioned_loop(
     let DynEmitCtx {
         ir,
         dom,
+        mem_page_size_log2,
         budget,
         def_block,
         def_inst,
@@ -832,14 +834,18 @@ pub(super) fn try_emit_dynamic_versioned_loop(
         Ty::I64,
         Op::I64ExtendI32U(mem_pages),
     );
-    let mem_bytes_64 = emit_val(
-        ir,
-        def_block,
-        def_inst,
-        &mut cur_insts,
-        Ty::I64,
-        Op::I64BinImm(IntBinOp::Shl, mem_pages_64, 16),
-    );
+    let mem_bytes_64 = if mem_page_size_log2 == 0 {
+        mem_pages_64
+    } else {
+        emit_val(
+            ir,
+            def_block,
+            def_inst,
+            &mut cur_insts,
+            Ty::I64,
+            Op::I64BinImm(IntBinOp::Shl, mem_pages_64, i32::from(mem_page_size_log2)),
+        )
+    };
 
     let any_scaled = grouped.iter().any(|(_, sc, _)| *sc > 0);
     let max_idx_const_or_val: Option<Result<u64, Val>> = if !any_scaled {

@@ -331,6 +331,7 @@ fn ctx_layout_enforces_16_mib_cap() {
         memory: None,
         memory64: false,
         memory_shared: false,
+        memory_page_size_log2: 16,
         extra_memories: Vec::new(),
         tags: Vec::new(),
         uses_exceptions: false,

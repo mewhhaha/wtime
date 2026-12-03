@@ -381,21 +381,26 @@ pub fn emit_a64_helpers(
     // 1. HELPER_MEM_GROW: X0 = delta_pages -> returns old_pages or u64::MAX (-1) in X0, updates X26 & [X28+OFF_MEM_LEN].
     {
         let mut a = A64Asm::new();
+        let ps0 = layout.mem_page_size_log2;
         if let Some(cap) = layout.fixed_mem_bytes {
-            // Fixed-size memory (`min == max`): delta == 0 returns `cap >> 16`, any positive
+            // Fixed-size memory (`min == max`): delta == 0 returns `cap >> ps0`, any positive
             // delta fails without reading or modifying `MEM_LEN_REG (X26)`.
             let ok_zero = a.new_label();
             a.cbz(true, Reg::X0, ok_zero);
             a.mov_imm64(Reg::X0, u64::MAX);
             a.ret();
             a.bind(ok_zero);
-            a.mov_imm64(Reg::X0, cap >> 16);
+            a.mov_imm64(Reg::X0, cap >> ps0);
             a.ret();
         } else {
             let fail = a.new_label();
             let ok_zero = a.new_label();
             a.stp_x_pre(Reg::FP, Reg::LR, Reg::SP, -16);
-            a.lsr_imm(true, Reg::X1, MEM_LEN_REG, 16); // old_pages
+            if ps0 != 0 {
+                a.lsr_imm(true, Reg::X1, MEM_LEN_REG, ps0); // old_pages
+            } else {
+                a.mov_r(true, Reg::X1, MEM_LEN_REG); // old_pages == old_len
+            }
             a.cbz(true, Reg::X0, ok_zero);
             // Check old_pages + delta <= max_pages (stored at [X28 + OFF_MEM_MAX_PAGES])
             a.adds_r(true, Reg::X2, Reg::X1, Reg::X0);
@@ -411,16 +416,37 @@ pub fn emit_a64_helpers(
             );
             a.cmp_r(true, Reg::X2, Reg::X3);
             a.b_cond(Cond::Hi, fail);
-            // mprotect(mem_base + old_len, delta * 65536, PROT_READ | PROT_WRITE)
             a.mov_r(true, Reg::X9, Reg::X1); // save old_pages
-            a.lsl_imm(true, Reg::X10, Reg::X2, 16); // new_len
-            a.lsl_imm(true, Reg::X1, Reg::X0, 16); // len = delta << 16
-            a.add_r(true, Reg::X0, MEM_BASE_REG, MEM_LEN_REG);
-            a.mov_imm32(Reg::X2, 3); // PROT_READ | PROT_WRITE
-            emit_syscall(&mut a, SYS_MPROTECT);
-            a.mov_imm64(Reg::X3, (-4095i64) as u64);
-            a.cmp_r(true, Reg::X0, Reg::X3);
-            a.b_cond(Cond::Hs, fail);
+            if ps0 != 0 {
+                // mprotect(mem_base + old_len, delta << ps0, PROT_READ | PROT_WRITE)
+                a.lsl_imm(true, Reg::X10, Reg::X2, ps0); // new_len
+                a.lsl_imm(true, Reg::X1, Reg::X0, ps0); // len = delta << ps0
+                a.add_r(true, Reg::X0, MEM_BASE_REG, MEM_LEN_REG);
+                a.mov_imm32(Reg::X2, 3); // PROT_READ | PROT_WRITE
+                emit_syscall(&mut a, SYS_MPROTECT);
+                a.mov_imm64(Reg::X3, (-4095i64) as u64);
+                a.cmp_r(true, Reg::X0, Reg::X3);
+                a.b_cond(Cond::Hs, fail);
+            } else {
+                // Custom 1-byte pages: commit OS 64 KiB pages on demand while keeping exact byte limit in X26/OFF_MEM_LEN.
+                let skip_mprotect = a.new_label();
+                a.mov_r(true, Reg::X10, Reg::X2); // new_len == new_pages
+                a.mov_imm64(Reg::X4, 65_535);
+                a.mov_imm64(Reg::X5, !65_535u64);
+                a.add_r(true, Reg::X11, Reg::X9, Reg::X4);
+                a.and_r(true, Reg::X11, Reg::X11, Reg::X5); // old_commit
+                a.add_r(true, Reg::X12, Reg::X10, Reg::X4);
+                a.and_r(true, Reg::X12, Reg::X12, Reg::X5); // new_commit
+                a.subs_r(true, Reg::X1, Reg::X12, Reg::X11); // delta_commit
+                a.b_cond(Cond::Eq, skip_mprotect);
+                a.add_r(true, Reg::X0, MEM_BASE_REG, Reg::X11);
+                a.mov_imm32(Reg::X2, 3); // PROT_READ | PROT_WRITE
+                emit_syscall(&mut a, SYS_MPROTECT);
+                a.mov_imm64(Reg::X3, (-4095i64) as u64);
+                a.cmp_r(true, Reg::X0, Reg::X3);
+                a.b_cond(Cond::Hs, fail);
+                a.bind(skip_mprotect);
+            }
             a.mov_r(true, MEM_LEN_REG, Reg::X10);
             emit_store_off(
                 &mut a,
@@ -779,14 +805,19 @@ pub fn emit_a64_helpers(
 
     // 5-7. Multi-memory helpers (`HELPER_EXTRA_MEM_GROW`, `HELPER_EXTRA_MEM_COPY`, `HELPER_EXTRA_MEM_FILL`).
     if !module.extra_memories.is_empty() {
-        // HELPER_EXTRA_MEM_GROW: X0 = delta_pages, X1 = desc_off -> X0 = old_pages | u64::MAX.
+        // HELPER_EXTRA_MEM_GROW: X0 = delta_pages, X1 = desc_off, X2 = page_size_log2 -> X0 = old_pages | u64::MAX.
         {
             let mut a = A64Asm::new();
             let fail = a.new_label();
             let ok_zero = a.new_label();
+            let ps0_lbl = a.new_label();
+            let ps0_commit = a.new_label();
             a.stp_x_pre(Reg::FP, Reg::LR, Reg::SP, -16);
             a.add_r(true, Reg::X11, CTX_REG, Reg::X1); // desc_ptr
             a.ldr_uimm(true, Reg::X12, Reg::X11, 8); // old_len
+            a.cbz(false, Reg::X2, ps0_lbl);
+
+            // Standard 64 KiB page path (`page_size_log2 == 16`).
             a.lsr_imm(true, Reg::X9, Reg::X12, 16); // old_pages
             a.cbz(true, Reg::X0, ok_zero);
             a.adds_r(true, Reg::X2, Reg::X9, Reg::X0);
@@ -807,6 +838,37 @@ pub fn emit_a64_helpers(
             a.mov_r(true, Reg::X0, Reg::X9);
             a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
             a.ret();
+
+            // Custom 1-byte page path (`page_size_log2 == 0`): 64 KiB OS-page-aligned commit.
+            a.bind(ps0_lbl);
+            a.mov_r(true, Reg::X9, Reg::X12); // old_pages == old_len
+            a.cbz(true, Reg::X0, ok_zero);
+            a.adds_r(true, Reg::X10, Reg::X9, Reg::X0); // new_len == new_pages
+            a.b_cond(Cond::Hs, fail);
+            a.ldr_uimm(true, Reg::X3, Reg::X11, 16); // max_pages
+            a.cmp_r(true, Reg::X10, Reg::X3);
+            a.b_cond(Cond::Hi, fail);
+            a.mov_imm64(Reg::X4, 65_535);
+            a.mov_imm64(Reg::X5, !65_535u64);
+            a.add_r(true, Reg::X13, Reg::X9, Reg::X4);
+            a.and_r(true, Reg::X13, Reg::X13, Reg::X5); // old_commit
+            a.add_r(true, Reg::X14, Reg::X10, Reg::X4);
+            a.and_r(true, Reg::X14, Reg::X14, Reg::X5); // new_commit
+            a.subs_r(true, Reg::X1, Reg::X14, Reg::X13); // delta_commit
+            a.b_cond(Cond::Eq, ps0_commit);
+            a.ldr_uimm(true, Reg::X0, Reg::X11, 0); // base
+            a.add_r(true, Reg::X0, Reg::X0, Reg::X13); // base + old_commit
+            a.mov_imm32(Reg::X2, 3); // PROT_RW
+            emit_syscall(&mut a, SYS_MPROTECT);
+            a.mov_imm64(Reg::X3, (-4095i64) as u64);
+            a.cmp_r(true, Reg::X0, Reg::X3);
+            a.b_cond(Cond::Hs, fail);
+            a.bind(ps0_commit);
+            a.str_uimm(true, Reg::X10, Reg::X11, 8);
+            a.mov_r(true, Reg::X0, Reg::X9);
+            a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
+            a.ret();
+
             a.bind(ok_zero);
             a.mov_r(true, Reg::X0, Reg::X9);
             a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
@@ -2382,10 +2444,27 @@ pub fn emit_a64_exports(
         a.mov_r(true, Reg::X22, Reg::X3); // out_trap
 
         let (min_pages, declared_max) = module.memory.unwrap_or((0, 0));
-        let mem0_hard_cap = if module.memory64 { 1u64 << 28 } else { 65_536 };
+        let ps0 = module.memory_page_size_log2;
+        let mem0_hard_cap = if ps0 == 0 {
+            if module.memory64 {
+                1u64 << 44
+            } else {
+                u32::MAX as u64
+            }
+        } else if module.memory64 {
+            1u64 << 28
+        } else {
+            65_536
+        };
         if module.memory.is_some() {
             let have_lim = a.new_label();
-            let default_lim = if module.memory64 {
+            let default_lim = if ps0 == 0 {
+                if module.memory64 {
+                    min_pages.max(8u64 << 30)
+                } else {
+                    u32::MAX as u64
+                }
+            } else if module.memory64 {
                 min_pages.max(131_072)
             } else {
                 65_536
@@ -2408,7 +2487,17 @@ pub fn emit_a64_exports(
             a.movz(true, Reg::X23, 0, 0);
         }
         for em in &module.extra_memories {
-            let hard_cap = if em.memory64 { 1u64 << 28 } else { 65_536 };
+            let hard_cap = if em.page_size_log2 == 0 {
+                if em.memory64 {
+                    1u64 << 44
+                } else {
+                    u32::MAX as u64
+                }
+            } else if em.memory64 {
+                1u64 << 28
+            } else {
+                65_536
+            };
             if em.min_pages > hard_cap {
                 a.b(fail_mem_too_large);
             }
@@ -2547,7 +2636,15 @@ pub fn emit_a64_exports(
             a.mov_r(true, Reg::X1, Reg::X19);
         } else {
             a.cbz(true, Reg::X23, skip_mem);
-            a.lsl_imm(true, Reg::X1, Reg::X23, 16); // reserve_bytes
+            if ps0 != 0 {
+                a.lsl_imm(true, Reg::X1, Reg::X23, ps0); // reserve_bytes
+            } else {
+                // Align virtual reservation up to OS 64 KiB page granularity.
+                a.mov_imm64(Reg::X4, 65_535);
+                a.mov_imm64(Reg::X5, !65_535u64);
+                a.add_r(true, Reg::X1, Reg::X23, Reg::X4);
+                a.and_r(true, Reg::X1, Reg::X1, Reg::X5);
+            }
             a.mov_r(true, Reg::X19, Reg::X1);
         }
         a.movz(true, Reg::X0, 0, 0);
@@ -2579,9 +2676,11 @@ pub fn emit_a64_exports(
             SGP3,
         );
         if min_pages > 0 && min_pages <= mem0_hard_cap {
-            a.mov_imm64(MEM_LEN_REG, min_pages << 16);
+            let init_guest = min_pages << ps0;
+            let init_commit = (init_guest + 65_535) & !65_535;
+            a.mov_imm64(MEM_LEN_REG, init_guest);
             a.mov_r(true, Reg::X0, MEM_BASE_REG);
-            a.mov_r(true, Reg::X1, MEM_LEN_REG);
+            a.mov_imm64(Reg::X1, init_commit);
             a.mov_imm32(Reg::X2, 3);
             emit_syscall(&mut a, SYS_MPROTECT);
             a.mov_imm64(Reg::X4, (-4095i64) as u64);
@@ -2606,12 +2705,29 @@ pub fn emit_a64_exports(
                 continue;
             }
             let desc_off = layout.extra_mem_offs[mi];
-            let hard_cap = if em.memory64 { 1u64 << 28 } else { 65_536 };
+            let eps = em.page_size_log2;
+            let hard_cap = if eps == 0 {
+                if em.memory64 {
+                    1u64 << 44
+                } else {
+                    u32::MAX as u64
+                }
+            } else if em.memory64 {
+                1u64 << 28
+            } else {
+                65_536
+            };
             if em.min_pages > hard_cap {
                 // Already rejected unconditionally before `mmap Ctx`; skip dead compile-time shift.
                 continue;
             }
-            let default_cap = if em.memory64 {
+            let default_cap = if eps == 0 {
+                if em.memory64 {
+                    em.min_pages.max(8u64 << 30).min(hard_cap)
+                } else {
+                    u32::MAX as u64
+                }
+            } else if em.memory64 {
                 em.min_pages.max(131_072).min(hard_cap)
             } else {
                 65_536
@@ -2630,7 +2746,7 @@ pub fn emit_a64_exports(
                 desc_off + 16,
                 SGP3,
             );
-            let reserve_bytes = eff_max << 16;
+            let reserve_bytes = ((eff_max << eps) + 65_535) & !65_535;
             a.mov_imm64(Reg::X1, reserve_bytes);
             a.mov_r(true, Reg::X19, Reg::X1);
             a.movz(true, Reg::X0, 0, 0);
@@ -2662,9 +2778,10 @@ pub fn emit_a64_exports(
                 SGP3,
             );
             if em.min_pages > 0 {
-                let init_len = em.min_pages << 16;
+                let init_len = em.min_pages << eps;
+                let init_commit = (init_len + 65_535) & !65_535;
                 a.mov_r(true, Reg::X0, Reg::X20);
-                a.mov_imm64(Reg::X1, init_len);
+                a.mov_imm64(Reg::X1, init_commit);
                 a.mov_imm32(Reg::X2, 3);
                 emit_syscall(&mut a, SYS_MPROTECT);
                 a.mov_imm64(Reg::X4, (-4095i64) as u64);
@@ -3777,10 +3894,14 @@ pub fn emit_a64_exports(
             a.str_uimm(true, MEM_BASE_REG, CTX_REG, OFF_MEM_BASE as u32);
             a.ldr_uimm(true, MEM_LEN_REG, CTX_REG, OFF_MEM_LEN as u32);
 
-            // Isolate worker_ctx: disable host_fn, freeze mem.max_pages = mem_len >> 16, set stack_floor.
+            // Isolate worker_ctx: disable host_fn, freeze mem.max_pages = mem_len >> page_size_log2, set stack_floor.
             a.str_uimm(true, Reg::XZR, CTX_REG, OFF_HOST_USER_CTX as u32);
             a.str_uimm(true, Reg::XZR, CTX_REG, OFF_HOST_FN as u32);
-            a.lsr_imm(true, Reg::X10, MEM_LEN_REG, 16);
+            if module.memory_page_size_log2 != 0 {
+                a.lsr_imm(true, Reg::X10, MEM_LEN_REG, module.memory_page_size_log2);
+            } else {
+                a.mov_r(true, Reg::X10, MEM_LEN_REG);
+            }
             a.str_uimm(true, Reg::X10, CTX_REG, OFF_MEM_MAX_PAGES as u32);
             a.mov_r(true, Reg::X10, Reg::SP);
             a.mov_imm64(Reg::X11, 512 << 10);

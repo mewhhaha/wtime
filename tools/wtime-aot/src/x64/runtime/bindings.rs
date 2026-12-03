@@ -309,12 +309,14 @@ pub(super) fn emit_export_call_pure_worker(
     a.mov_mr(true, Mem::base_disp(Gp::R15, OFF_MEM_BASE), Gp::R14);
     a.mov_rm(true, Gp::R13, Mem::base_disp(Gp::R15, OFF_MEM_LEN));
 
-    // Isolate worker_ctx: disable host_fn, freeze mem.max_pages = mem_len >> 16, set thread-local stack_floor.
+    // Isolate worker_ctx: disable host_fn, freeze mem.max_pages = mem_len >> page_size_log2, set thread-local stack_floor.
     a.xor_rr(false, Gp::Rax, Gp::Rax);
     a.mov_mr(true, Mem::base_disp(Gp::R15, OFF_HOST_USER_CTX), Gp::Rax);
     a.mov_mr(true, Mem::base_disp(Gp::R15, OFF_HOST_FN), Gp::Rax);
     a.mov_rr(true, Gp::Rax, Gp::R13);
-    a.shr_imm(true, Gp::Rax, 16);
+    if module.memory_page_size_log2 != 0 {
+        a.shr_imm(true, Gp::Rax, module.memory_page_size_log2);
+    }
     a.mov_mr(true, Mem::base_disp(Gp::R15, OFF_MEM_MAX_PAGES), Gp::Rax);
     a.mov_rr(true, Gp::Rax, Gp::Rsp);
     a.mov_ri64(Gp::Rbx, 512 << 10);

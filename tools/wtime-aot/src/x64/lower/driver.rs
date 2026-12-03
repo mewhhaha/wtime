@@ -10,6 +10,7 @@ use super::moves::{MoveLoc, emit_fp_load, emit_parallel_moves};
 use super::simd::paired_root_inputs;
 use super::{Lower, SCRATCH_FP1, SCRATCH_FP2, SCRATCH_GP1, SCRATCH_GP2, SpillRegCache};
 use crate::x64::asm::{Asm, Cond, Gp, Label, Mem, RelocTarget};
+use crate::x64::dwarf::{FnDebugInfo, UnwindAction, x64_gp_dwarf_reg};
 use crate::x64::ir::{CmpBranchKind, CmpOp, IntBinOp, IrFunc, Op, Term, Ty, Val, ValRange};
 use crate::x64::module::{
     CompileBudget, MAX_BLOCKS_PER_FN, MAX_FN_CODE_BYTES, MAX_FN_LOCAL_RODATA_BYTES, X64Module,
@@ -217,6 +218,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         extra_traps: Vec::new(),
         aliased_trap: vec![false; ir.blocks.len()],
         trap_interrupt: None,
+        trap_out_of_fuel: None,
         trap_prop: None,
         restore_ctx: None,
         epilogue_ok: None,
@@ -315,11 +317,33 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     };
 
     // ---- Prologue ----
+    let mut dbg_actions: Vec<UnwindAction> = Vec::new();
+    let mut cfa_off: u32 = 8;
     for &g in &l.used_callee_gp {
         l.asm.push(g);
+        if layout.debug_info {
+            cfa_off += 8;
+            let off = l.asm.pos();
+            dbg_actions.push(UnwindAction::DefCfaOffset {
+                code_off: off,
+                cfa_offset: cfa_off,
+            });
+            dbg_actions.push(UnwindAction::SaveReg {
+                code_off: off,
+                dwarf_reg: x64_gp_dwarf_reg(g),
+                neg_offset: cfa_off,
+            });
+        }
     }
     if l.frame_size > 0 {
         l.asm.sub_ri(true, Gp::Rsp, l.frame_size);
+        if layout.debug_info {
+            cfa_off += l.frame_size as u32;
+            dbg_actions.push(UnwindAction::DefCfaOffset {
+                code_off: l.asm.pos(),
+                cfa_offset: cfa_off,
+            });
+        }
     }
     // The guest cannot mutate this memory and bind/unbind reject active calls.
     if let Some(mem) = alloc.cached_host_ro {
@@ -341,10 +365,21 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         l.asm.mov_mr(true, Mem::base_disp(Gp::Rsp, slot), Gp::R15);
     }
     for (i, &x) in alloc.used_callee_xmm.iter().enumerate() {
-        l.asm.movdqu_mx(
-            Mem::base_disp(Gp::Rsp, alloc.saved_xmm_base + (i as i32) * 16),
-            x,
-        );
+        let slot = alloc.saved_xmm_base + (i as i32) * 16;
+        l.asm.movdqu_mx(Mem::base_disp(Gp::Rsp, slot), x);
+        if layout.debug_info
+            && x.id() < 16
+            && slot >= 0
+            && let Some(neg_off) = cfa_off.checked_sub(slot as u32)
+            && neg_off > 0
+            && neg_off.is_multiple_of(8)
+        {
+            dbg_actions.push(UnwindAction::SaveReg {
+                code_off: l.asm.pos(),
+                dwarf_reg: 17 + x.id(),
+                neg_offset: neg_off,
+            });
+        }
     }
     if let Some(ptr_slot) = alloc.saved_ret_ptr_off {
         if layout.is_store {
@@ -540,6 +575,13 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             *code_len = l.asm.code.len();
         }
     }
+    if layout.consume_fuel && !ir.blocks[0].is_loop_header {
+        let entry_cost = (ir.blocks[0].insts.len() as u32).clamp(1, i32::MAX as u32);
+        l.emit_fuel_check(entry_cost);
+        if let Some((ref mut code_len, _)) = l.entry_call_args {
+            *code_len = l.asm.code.len();
+        }
+    }
 
     if let Some((plan, _)) = outline {
         // A leaf CALL pushes precisely eight bytes. Reuse headroom already
@@ -563,6 +605,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         }
         l.asm.begin_outlining(plan);
     }
+    let prologue_end_off = l.asm.pos();
     // ---- Basic Blocks ----
     let packed_blocks = placement.map(|f| f.order(&alloc.block_order)).transpose()?;
     l.asm.layout_profiled = placement.is_some();
@@ -677,6 +720,10 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
                 l.asm.cmp_mi8(false, Mem::base(SCRATCH_GP1), 0);
             }
             l.asm.jcc(Cond::Ne, trap_int);
+        }
+        if layout.consume_fuel && bb.is_loop_header {
+            let loop_cost = (bb.insts.len() as u32).clamp(1, i32::MAX as u32);
+            l.emit_fuel_check(loop_cost);
         }
         let gc_alloc_batch = if let Some(batch) = batches.get_mut(bid as usize) {
             std::mem::take(batch)
@@ -1359,6 +1406,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         || l.trap_alloc.is_some()
         || l.trap_unaligned.is_some()
         || l.trap_interrupt.is_some()
+        || l.trap_out_of_fuel.is_some()
         || !l.extra_traps.is_empty()
         || l.trap_prop.is_some()
         || l.epilogue_trap.is_some();
@@ -1383,7 +1431,10 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         for (idx, (lbl, code)) in active_stubs.iter().copied().enumerate() {
             l.asm.bind(lbl);
             l.asm.mov_ri32(SCRATCH_GP1, u32::from(code));
-            if idx + 1 < active_stubs.len() || l.trap_interrupt.is_some() {
+            if idx + 1 < active_stubs.len()
+                || l.trap_interrupt.is_some()
+                || l.trap_out_of_fuel.is_some()
+            {
                 l.asm.jmp(ep_trap);
             }
         }
@@ -1395,6 +1446,13 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
                 Mem::base_disp(Gp::R15, crate::x64::OFF_STORE_INTERRUPT_WORD),
             );
             l.asm.mov_rm(false, SCRATCH_GP1, Mem::base(SCRATCH_GP1));
+            if l.trap_out_of_fuel.is_some() {
+                l.asm.jmp(ep_trap);
+            }
+        }
+        if let Some(fuel_lbl) = l.trap_out_of_fuel {
+            l.asm.bind(fuel_lbl);
+            l.asm.mov_ri32(SCRATCH_GP1, crate::x64::TRAP_OUT_OF_FUEL);
         }
         if let Some(prop) = l.trap_prop {
             l.asm.bind(prop);
@@ -1406,8 +1464,21 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     // Early pre-prologue stack trap returns directly without popping callee-saved regs.
     if let Some(early) = early_stack_trap {
         l.asm.bind(early);
+        if layout.debug_info {
+            dbg_actions.push(UnwindAction::DefCfaOffset {
+                code_off: l.asm.pos(),
+                cfa_offset: 8,
+            });
+        }
         l.asm.mov_ri32(SCRATCH_GP1, u32::from(TRAP_CALL_STACK));
         l.asm.ret();
+    }
+
+    if layout.debug_info {
+        l.asm.debug_info = Some(FnDebugInfo {
+            unwind_actions: dbg_actions,
+            prologue_end_off,
+        });
     }
 
     check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
@@ -1427,6 +1498,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
             l.trap_unreach,
             l.trap_alloc,
             l.trap_unaligned,
+            l.trap_out_of_fuel,
             l.trap_prop,
             l.epilogue_trap,
         ]);

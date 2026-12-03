@@ -246,6 +246,33 @@ impl<'a> Lower<'a> {
             .get_or_insert_with(|| self.asm.new_label())
     }
 
+    pub(super) fn trap_out_of_fuel_lbl(&mut self) -> Label {
+        *self
+            .trap_out_of_fuel
+            .get_or_insert_with(|| self.asm.new_label())
+    }
+
+    /// Decrements `[R15 + OFF_STORE_FUEL]` (`i64`) by `cost` (`1..=i32::MAX`), jumping to the
+    /// cold `TRAP_OUT_OF_FUEL` stub when remaining fuel is `< cost` while leaving the stored
+    /// fuel counter intact on trap. Clobbers `SCRATCH_GP1` and `RFLAGS` only.
+    pub(super) fn emit_fuel_check(&mut self, cost: u32) {
+        let cost_i32 = cost.clamp(1, i32::MAX as u32) as i32;
+        let trap_fuel = self.trap_out_of_fuel_lbl();
+        self.asm.mov_rm(
+            true,
+            SCRATCH_GP1,
+            Mem::base_disp(Gp::R15, crate::x64::OFF_STORE_FUEL as i32),
+        );
+        self.asm.cmp_ri(true, SCRATCH_GP1, cost_i32);
+        self.asm.jcc(Cond::L, trap_fuel);
+        self.asm.sub_ri(true, SCRATCH_GP1, cost_i32);
+        self.asm.mov_mr(
+            true,
+            Mem::base_disp(Gp::R15, crate::x64::OFF_STORE_FUEL as i32),
+            SCRATCH_GP1,
+        );
+    }
+
     /// Publishes caller's overflow return buffer pointer (`reg`, must be `SCRATCH_GP1`).
     /// Clobbers `SCRATCH_GP2` when `self.layout.is_store`.
     fn emit_publish_ret_spill(&mut self, reg: Gp) {

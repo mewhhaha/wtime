@@ -30,3 +30,4 @@ mod scalar;
 mod simd;
 mod startup_outline;
 mod store_gc;
+mod wave1;

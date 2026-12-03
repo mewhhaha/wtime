@@ -14,8 +14,9 @@ use super::loop_control::{
 };
 use super::loop_scalar::{
     fold_scaled_mem_addrs, forward_loop_carried_scaled_loads, lower_loop_magic_div_i32,
-    optimize_sift_down_loops, run_licm_with_guarded_preheader, schedule_loop_fp_chains,
-    share_const_div_rem, split_live_ranges_for_regalloc, strength_reduce_loop_add_scaled,
+    optimize_sift_down_loops, run_licm_with_guarded_preheader, schedule_loop_block_list,
+    schedule_loop_fp_chains, share_const_div_rem, split_live_ranges_for_regalloc,
+    strength_reduce_loop_add_scaled,
 };
 use super::loop_vector::{
     vectorize_byte_blur3_loops, vectorize_byte_sum_loops, vectorize_f64_axpy_loops,
@@ -26,14 +27,15 @@ use super::loop_versioning::{
 };
 use super::slp::{
     narrow_checked_vector_loads, slp_fuse_byte_mask32, slp_fuse_f64x4, slp_fuse_v128_wide,
-    slp_vectorize_f32_packs, slp_vectorize_f64x2,
+    slp_vectorize_f32_packs, slp_vectorize_f64x2, slp_vectorize_int,
 };
 use super::{
     HashMap, HashSet, ModuleEffects, PassResult, Res, Stage2Scratch, fx_map, fx_map_cap, fx_set,
     intern_v128_const,
 };
 use crate::x64::ir::{
-    CmpBranchKind, CmpOp, Inst, IntBinOp, IrFunc, Op, OptIrScratch, Ty, Val, ValRange,
+    BlockId, CmpBranchKind, CmpOp, GcFieldLoadKind, Inst, IntBinOp, IrFunc, Op, OptIrScratch, Term,
+    Ty, Val, ValRange, ValRefKind,
 };
 use crate::x64::module::{CompileBudget, MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64Module};
 
@@ -96,10 +98,36 @@ pub fn optimize_func_stage2_with_size(
     budget: Option<&CompileBudget>,
     scratch: &mut Stage2Scratch,
 ) -> Res<()> {
+    optimize_func_stage2_with_fuel(
+        ir,
+        module,
+        effects,
+        spectre_mitigations,
+        optimize_for_size,
+        false,
+        budget,
+        scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn optimize_func_stage2_with_fuel(
+    ir: &mut IrFunc,
+    module: &X64Module,
+    effects: &ModuleEffects,
+    spectre_mitigations: bool,
+    optimize_for_size: bool,
+    consume_fuel: bool,
+    budget: Option<&CompileBudget>,
+    scratch: &mut Stage2Scratch,
+) -> Res<()> {
     let allow_bce = !spectre_mitigations;
     // WTPGO1 records function entries and indirect targets but no loop trip profile.
     // Keep scalar cleanup active and avoid duplicating unprofiled loop bodies.
     let expand_loops = !optimize_for_size;
+    // When native fuel metering is enabled, preserve IR loop headers instead of collapsing loops
+    // into opaque native loop super-ops so every backedge charges fuel deterministically.
+    let allow_loop_superops = expand_loops && allow_bce && !consume_fuel;
     let pack_slp = allow_bce && !optimize_for_size;
     // Keep CFG analysis separate from the GVN and instruction scratch borrows.
     let mut cfg = std::mem::take(&mut scratch.cfg);
@@ -147,7 +175,7 @@ pub fn optimize_func_stage2_with_size(
                 }
             }
             if pack_slp {
-                let packed = pack_slp_loads(ir, &mut cfg, op_flags, budget)?;
+                let packed = pack_slp_loads(ir, &mut cfg, op_flags, module, budget)?;
                 if packed {
                     cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                 }
@@ -188,7 +216,7 @@ pub fn optimize_func_stage2_with_size(
                 let op_flags = scratch.op_flags;
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                 if pack_slp {
-                    let packed = pack_slp_loads(ir, &mut cfg, op_flags, budget)?;
+                    let packed = pack_slp_loads(ir, &mut cfg, op_flags, module, budget)?;
                     if packed {
                         cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                     }
@@ -406,10 +434,9 @@ pub fn optimize_func_stage2_with_size(
                 cfg.prune(ir, budget)?;
                 cfg.prune_nonempty_params(ir, budget)?;
             }
-            if allow_bce
+            if allow_loop_superops
                 && (op_flags & (OP_FLAG_BYTE_LOAD | OP_FLAG_BYTE_STORE))
                     == (OP_FLAG_BYTE_LOAD | OP_FLAG_BYTE_STORE)
-                && expand_loops
                 && vectorize_byte_blur3_loops(ir, module)
             {
                 cfg.invalidate_cfg();
@@ -417,9 +444,8 @@ pub fn optimize_func_stage2_with_size(
                 cfg.prune(ir, budget)?;
                 cfg.prune_nonempty_params(ir, budget)?;
             }
-            if allow_bce
+            if allow_loop_superops
                 && (op_flags & OP_FLAG_BYTE_LOAD) != 0
-                && expand_loops
                 && vectorize_byte_sum_loops(ir, module)
             {
                 cfg.invalidate_cfg();
@@ -427,9 +453,8 @@ pub fn optimize_func_stage2_with_size(
                 cfg.prune(ir, budget)?;
                 cfg.prune_nonempty_params(ir, budget)?;
             }
-            if allow_bce
+            if allow_loop_superops
                 && (op_flags & OP_FLAG_F64_LOAD) != 0
-                && expand_loops
                 && vectorize_f64_axpy_loops(ir, cfg.analysis(ir, budget)?, module)
             {
                 cfg.invalidate_cfg();
@@ -437,8 +462,7 @@ pub fn optimize_func_stage2_with_size(
                 cfg.prune(ir, budget)?;
                 cfg.prune_nonempty_params(ir, budget)?;
             }
-            if expand_loops
-                && allow_bce
+            if allow_loop_superops
                 && vectorize_general_counted_loops(ir, cfg.analysis(ir, budget)?, module)
             {
                 cfg.invalidate_cfg();
@@ -446,7 +470,7 @@ pub fn optimize_func_stage2_with_size(
                 cfg.prune(ir, budget)?;
                 cfg.prune_nonempty_params(ir, budget)?;
             }
-            if expand_loops && allow_bce {
+            if allow_loop_superops {
                 if cfg.thread_empty_trampolines(ir) {
                     cfg.prune(ir, budget)?;
                 }
@@ -510,7 +534,7 @@ pub fn optimize_func_stage2_with_size(
             }
         }
         if pack_slp {
-            let packed = pack_slp_loads(ir, &mut cfg, op_flags, budget)?;
+            let packed = pack_slp_loads(ir, &mut cfg, op_flags, module, budget)?;
             if packed {
                 cfg.optimize_ir(ir, budget, &mut scratch.opt_ir)?;
                 cfg.prune(ir, budget)?;
@@ -571,6 +595,9 @@ pub fn optimize_func_stage2_with_size(
             cfg.prune(ir, budget)?;
         }
         let _ = schedule_loop_fp_chains(ir, cfg.analysis(ir, budget)?);
+        if expand_loops {
+            let _ = schedule_loop_block_list(ir, cfg.analysis(ir, budget)?);
+        }
         if ir.uses_gc {
             ir.recompute_val_ref_kinds(module);
         }
@@ -620,6 +647,7 @@ fn pack_slp_loads(
     ir: &mut IrFunc,
     cfg: &mut CfgCache,
     op_flags: u8,
+    module: &X64Module,
     budget: Option<&CompileBudget>,
 ) -> Res<bool> {
     let mut packed = false;
@@ -632,6 +660,7 @@ fn pack_slp_loads(
     }
     packed |= slp_vectorize_f32_packs(ir);
     packed |= (op_flags & OP_FLAG_V128_MEM) != 0 && narrow_checked_vector_loads(ir);
+    packed |= slp_vectorize_int(ir, cfg.analysis(ir, budget)?, module);
     Ok(packed)
 }
 
@@ -1215,8 +1244,8 @@ fn propagate_trivial_copies(ir: &mut IrFunc) {
 }
 
 /// Runs non-escaping `ArrayNewFixed` and `StructNew`/`StructNewDefault` scalar replacement
-/// up to two rounds (with copy propagation between steps) so nested non-escaping struct/array
-/// pairs collapse completely to SSA values.
+/// (single-block AND acyclic multi-block with SSA field phis) plus partial-escape allocation
+/// sinking into cold escaping branches, up to two rounds so nested allocations collapse cleanly.
 fn scalar_replace_non_escaping_gc(
     ir: &mut IrFunc,
     module: &X64Module,
@@ -1241,11 +1270,1163 @@ fn scalar_replace_non_escaping_gc(
             propagate_trivial_copies(ir);
             cfg.optimize_ir(ir, budget, opt_ir_sc)?;
         }
-        if !(a || s) {
+        let mb = if ir.blocks.len() > 1 {
+            scalar_replace_non_escaping_gc_multiblock(ir, module, cfg, budget)?
+        } else {
+            false
+        };
+        if mb {
+            any = true;
+            propagate_trivial_copies(ir);
+            cfg.optimize_ir(ir, budget, opt_ir_sc)?;
+            cfg.prune_nonempty_params(ir, budget)?;
+        }
+        let sunk = if ir.blocks.len() > 1 {
+            sink_partially_escaping_gc_allocs(ir, module, cfg, budget)?
+        } else {
+            false
+        };
+        if sunk {
+            any = true;
+            propagate_trivial_copies(ir);
+            cfg.optimize_ir(ir, budget, opt_ir_sc)?;
+        }
+        if !(a || s || mb || sunk) {
             break;
         }
     }
     Ok(any)
+}
+
+#[inline]
+fn gc_storage_ty_and_zero(
+    ir: &mut IrFunc,
+    storage: crate::x64::module::GcStorageKind,
+) -> (Ty, Op, ValRefKind) {
+    let rk = X64Module::storage_ref_kind(storage);
+    let (ty, op) = match storage {
+        crate::x64::module::GcStorageKind::I8
+        | crate::x64::module::GcStorageKind::I16
+        | crate::x64::module::GcStorageKind::I32 => (Ty::I32, Op::ConstI32(0)),
+        crate::x64::module::GcStorageKind::I64 | crate::x64::module::GcStorageKind::OtherRef => {
+            (Ty::I64, Op::ConstI64(0))
+        }
+        crate::x64::module::GcStorageKind::GcRef => (Ty::I64, Op::GcNull),
+        crate::x64::module::GcStorageKind::ExternRef => (Ty::I64, Op::ExternNull),
+        crate::x64::module::GcStorageKind::F32 => (Ty::F32, Op::ConstF32(0)),
+        crate::x64::module::GcStorageKind::F64 => (Ty::F64, Op::ConstF64(0)),
+        crate::x64::module::GcStorageKind::V128 => {
+            let idx = intern_v128_const(ir, [0u8; 16]);
+            (Ty::V128, Op::ConstV128(idx))
+        }
+    };
+    (ty, op, rk)
+}
+
+#[inline]
+fn gc_storage_ty(storage: crate::x64::module::GcStorageKind) -> Ty {
+    match storage {
+        crate::x64::module::GcStorageKind::I8
+        | crate::x64::module::GcStorageKind::I16
+        | crate::x64::module::GcStorageKind::I32 => Ty::I32,
+        crate::x64::module::GcStorageKind::I64
+        | crate::x64::module::GcStorageKind::GcRef
+        | crate::x64::module::GcStorageKind::ExternRef
+        | crate::x64::module::GcStorageKind::OtherRef => Ty::I64,
+        crate::x64::module::GcStorageKind::F32 => Ty::F32,
+        crate::x64::module::GcStorageKind::F64 => Ty::F64,
+        crate::x64::module::GcStorageKind::V128 => Ty::V128,
+    }
+}
+
+#[inline]
+fn gc_field_read_op(kind: GcFieldLoadKind, fv: Val) -> Op {
+    match kind {
+        GcFieldLoadKind::Val(_) => Op::Copy(fv),
+        GcFieldLoadKind::I8S => Op::I32Extend8S(fv),
+        GcFieldLoadKind::I8U => Op::I32BinImm(IntBinOp::And, fv, 0xff),
+        GcFieldLoadKind::I16S => Op::I32Extend16S(fv),
+        GcFieldLoadKind::I16U => Op::I32BinImm(IntBinOp::And, fv, 0xffff),
+    }
+}
+
+fn append_edge_arg(ir: &mut IrFunc, pred_bb: usize, target_bb: BlockId, val: Val) -> Res<()> {
+    let push_one = |range: ValRange, ir: &mut IrFunc| -> Res<ValRange> {
+        let mut buf: Vec<Val> = Vec::with_capacity(range.len as usize + 1);
+        buf.extend_from_slice(ir.pool_slice(range));
+        buf.push(val);
+        ir.push_pool(&buf)
+    };
+    match ir.blocks[pred_bb].term {
+        Term::Jump { target, args } if target == target_bb => {
+            let new_args = push_one(args, ir)?;
+            ir.blocks[pred_bb].term = Term::Jump {
+                target,
+                args: new_args,
+            };
+        }
+        Term::BranchIf {
+            cond,
+            then_bb,
+            mut then_args,
+            else_bb,
+            mut else_args,
+        } => {
+            if then_bb == target_bb {
+                then_args = push_one(then_args, ir)?;
+            }
+            if else_bb == target_bb {
+                else_args = push_one(else_args, ir)?;
+            }
+            ir.blocks[pred_bb].term = Term::BranchIf {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            };
+        }
+        Term::CmpBranch {
+            kind,
+            a,
+            b,
+            then_bb,
+            mut then_args,
+            else_bb,
+            mut else_args,
+        } => {
+            if then_bb == target_bb {
+                then_args = push_one(then_args, ir)?;
+            }
+            if else_bb == target_bb {
+                else_args = push_one(else_args, ir)?;
+            }
+            ir.blocks[pred_bb].term = Term::CmpBranch {
+                kind,
+                a,
+                b,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            };
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum GcAllocKind {
+    Struct {
+        ty: u32,
+        init_fields: Option<ValRange>,
+    },
+    Array {
+        ty: u32,
+        elems: ValRange,
+    },
+}
+
+/// Multi-block acyclic Scalar Replacement of Aggregates (SRA) for strictly non-escaping
+/// `StructNew` / `StructNewDefault` / `ArrayNewFixed` allocations whose fields are read and/or
+/// mutated across acyclic multi-block control flow (such as `if`/`else` diamonds), promoting
+/// fields into SSA values with block-parameter phis at merge points and eliminating the GC
+/// allocation completely.
+fn scalar_replace_non_escaping_gc_multiblock(
+    ir: &mut IrFunc,
+    module: &X64Module,
+    cfg: &mut CfgCache,
+    budget: Option<&CompileBudget>,
+) -> Res<bool> {
+    const MAX_ARRAY_SRA_LEN: usize = 8;
+    const MAX_FIELDS: usize = 32;
+    const MAX_MB_CANDIDATES: usize = 64;
+
+    // Ensure every block in `ir.blocks` is reachable so block-param edits cannot leave stale
+    // unreachable predecessors with mismatched edge argument counts.
+    let dom = cfg.analysis(ir, budget)?;
+    if dom.rpo.len() != ir.blocks.len() {
+        return Ok(false);
+    }
+
+    struct MbCand {
+        obj: Val,
+        def_bb: u32,
+        kind: GcAllocKind,
+        escaped: bool,
+        has_use: bool,
+        use_bbs: Vec<u32>,
+    }
+
+    let mut const_i32: HashMap<Val, i32> = fx_map();
+    let mut cand_map: HashMap<Val, usize> = fx_map();
+    let mut cands: Vec<MbCand> = Vec::new();
+
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            let Some(r) = inst.res else { continue };
+            match inst.op {
+                Op::ConstI32(c) => {
+                    const_i32.insert(r, c);
+                }
+                Op::StructNew { ty, fields } if cands.len() < MAX_MB_CANDIDATES => {
+                    if (fields.len as usize) <= MAX_FIELDS {
+                        cand_map.insert(r, cands.len());
+                        cands.push(MbCand {
+                            obj: r,
+                            def_bb: bi as u32,
+                            kind: GcAllocKind::Struct {
+                                ty,
+                                init_fields: Some(fields),
+                            },
+                            escaped: false,
+                            has_use: false,
+                            use_bbs: Vec::new(),
+                        });
+                    }
+                }
+                Op::StructNewDefault(ty) if cands.len() < MAX_MB_CANDIDATES => {
+                    if let crate::x64::module::GcCompositeInfo::Struct { ref fields, .. } =
+                        module.gc_type(ty).composite
+                        && fields.len() <= MAX_FIELDS
+                    {
+                        cand_map.insert(r, cands.len());
+                        cands.push(MbCand {
+                            obj: r,
+                            def_bb: bi as u32,
+                            kind: GcAllocKind::Struct {
+                                ty,
+                                init_fields: None,
+                            },
+                            escaped: false,
+                            has_use: false,
+                            use_bbs: Vec::new(),
+                        });
+                    }
+                }
+                Op::ArrayNewFixed { ty, elems }
+                    if (elems.len as usize) <= MAX_ARRAY_SRA_LEN
+                        && cands.len() < MAX_MB_CANDIDATES =>
+                {
+                    cand_map.insert(r, cands.len());
+                    cands.push(MbCand {
+                        obj: r,
+                        def_bb: bi as u32,
+                        kind: GcAllocKind::Array { ty, elems },
+                        escaped: false,
+                        has_use: false,
+                        use_bbs: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if cands.is_empty() {
+        return Ok(false);
+    }
+
+    let mark_use = |c: &mut MbCand, bi: u32| {
+        c.has_use = true;
+        if c.use_bbs.last() != Some(&bi) {
+            c.use_bbs.push(bi);
+        }
+    };
+
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        let bu = bi as u32;
+        for inst in &bb.insts {
+            match inst.op {
+                Op::StructGet { obj, .. } => {
+                    if let Some(&ci) = cand_map.get(&obj) {
+                        if matches!(cands[ci].kind, GcAllocKind::Struct { .. }) {
+                            mark_use(&mut cands[ci], bu);
+                        } else {
+                            cands[ci].escaped = true;
+                        }
+                    }
+                }
+                Op::StructSet { obj, val, .. } => {
+                    if let Some(&ci) = cand_map.get(&obj) {
+                        if matches!(cands[ci].kind, GcAllocKind::Struct { .. }) && val != obj {
+                            mark_use(&mut cands[ci], bu);
+                        } else {
+                            cands[ci].escaped = true;
+                        }
+                    }
+                    if let Some(&vi) = cand_map.get(&val) {
+                        cands[vi].escaped = true;
+                    }
+                }
+                Op::ArrayLen(arr) => {
+                    if let Some(&ci) = cand_map.get(&arr) {
+                        if matches!(cands[ci].kind, GcAllocKind::Array { .. }) {
+                            mark_use(&mut cands[ci], bu);
+                        } else {
+                            cands[ci].escaped = true;
+                        }
+                    }
+                }
+                Op::ArrayGet { arr, idx, .. } => {
+                    if let Some(&ci) = cand_map.get(&arr) {
+                        let ok = match cands[ci].kind {
+                            GcAllocKind::Array { elems, .. } => const_i32
+                                .get(&idx)
+                                .is_some_and(|&k| k >= 0 && (k as usize) < elems.len as usize),
+                            _ => false,
+                        };
+                        if ok {
+                            mark_use(&mut cands[ci], bu);
+                        } else {
+                            cands[ci].escaped = true;
+                        }
+                    }
+                    if let Some(&ii) = cand_map.get(&idx) {
+                        cands[ii].escaped = true;
+                    }
+                }
+                Op::ArraySet { arr, idx, val, .. } => {
+                    if let Some(&ci) = cand_map.get(&arr) {
+                        let ok = match cands[ci].kind {
+                            GcAllocKind::Array { elems, .. } => {
+                                val != arr
+                                    && const_i32.get(&idx).is_some_and(|&k| {
+                                        k >= 0 && (k as usize) < elems.len as usize
+                                    })
+                            }
+                            _ => false,
+                        };
+                        if ok {
+                            mark_use(&mut cands[ci], bu);
+                        } else {
+                            cands[ci].escaped = true;
+                        }
+                    }
+                    if let Some(&ii) = cand_map.get(&idx) {
+                        cands[ii].escaped = true;
+                    }
+                    if let Some(&vi) = cand_map.get(&val) {
+                        cands[vi].escaped = true;
+                    }
+                }
+                Op::I64Eqz(v) => {
+                    if let Some(&ci) = cand_map.get(&v) {
+                        mark_use(&mut cands[ci], bu);
+                    }
+                }
+                _ => {
+                    inst.op.for_each_use(&ir.val_pool, |u| {
+                        if let Some(&ci) = cand_map.get(&u) {
+                            cands[ci].escaped = true;
+                        }
+                    });
+                }
+            }
+        }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |u| {
+            if let Some(&ci) = cand_map.get(&u) {
+                cands[ci].escaped = true;
+            }
+        });
+    }
+
+    let mut changed = false;
+    for cand in cands {
+        if cand.escaped || !cand.has_use {
+            continue;
+        }
+        let def_bb = cand.def_bb;
+
+        // Collect all blocks dominated by `def_bb` on any path from `def_bb` to a use of `obj`,
+        // verifying that the region (excluding backedges to `def_bb` itself, which re-allocates)
+        // is strictly acyclic and every merge block's predecessors support edge-argument appends.
+        let (active_rpo, preds_by_block) = {
+            let dom = cfg.analysis(ir, budget)?;
+            let mut active: HashSet<u32> = fx_set();
+            let mut wl: Vec<u32> = Vec::new();
+            active.insert(def_bb);
+            for &ub in &cand.use_bbs {
+                if !dom.dominates(def_bb, ub) {
+                    active.clear();
+                    break;
+                }
+                if active.insert(ub) {
+                    wl.push(ub);
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            while let Some(b) = wl.pop() {
+                if b == def_bb {
+                    continue;
+                }
+                for &p in dom.preds(b) {
+                    if !dom.dominates(def_bb, p) {
+                        active.clear();
+                        break;
+                    }
+                    if active.insert(p) {
+                        wl.push(p);
+                    }
+                }
+                if active.is_empty() {
+                    break;
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            let mut acyclic = true;
+            'check: for &u in &active {
+                for &v in dom.succs(u) {
+                    if v != def_bb
+                        && active.contains(&v)
+                        && dom.rpo_pos[u as usize] >= dom.rpo_pos[v as usize]
+                    {
+                        acyclic = false;
+                        break 'check;
+                    }
+                }
+            }
+            if !acyclic {
+                continue;
+            }
+            let mut ordered: Vec<u32> = dom
+                .rpo
+                .iter()
+                .copied()
+                .filter(|b| active.contains(b))
+                .collect();
+            if ordered.first() != Some(&def_bb) {
+                continue;
+            }
+            let mut preds_map: Vec<Vec<u32>> = Vec::with_capacity(ordered.len());
+            let mut terminators_ok = true;
+            for &b in &ordered {
+                if b == def_bb {
+                    preds_map.push(Vec::new());
+                    continue;
+                }
+                let mut uniq_preds: Vec<u32> = Vec::new();
+                for &p in dom.preds(b) {
+                    if !uniq_preds.contains(&p) {
+                        uniq_preds.push(p);
+                    }
+                }
+                if uniq_preds.len() >= 2 {
+                    for &p in &uniq_preds {
+                        if !matches!(
+                            ir.blocks[p as usize].term,
+                            Term::Jump { .. } | Term::BranchIf { .. } | Term::CmpBranch { .. }
+                        ) {
+                            terminators_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !terminators_ok {
+                    break;
+                }
+                preds_map.push(uniq_preds);
+            }
+            if !terminators_ok {
+                continue;
+            }
+            ordered.shrink_to_fit();
+            (ordered, preds_map)
+        };
+
+        // Determine per-field types & storage kinds, and validate value/pool headroom up front.
+        let field_storages: Vec<crate::x64::module::GcStorageKind> = match cand.kind {
+            GcAllocKind::Struct { ty, .. } => match module.gc_type(ty).composite {
+                crate::x64::module::GcCompositeInfo::Struct { ref fields, .. } => {
+                    fields.iter().map(|f| f.storage).collect()
+                }
+                _ => continue,
+            },
+            GcAllocKind::Array { ty, elems } => match module.gc_type(ty).composite {
+                crate::x64::module::GcCompositeInfo::Array { elem, .. } => {
+                    vec![elem; elems.len as usize]
+                }
+                _ => continue,
+            },
+        };
+        let n_fields = field_storages.len();
+        let merge_blocks = preds_by_block.iter().filter(|ps| ps.len() >= 2).count();
+        let merge_edges: usize = preds_by_block
+            .iter()
+            .filter(|ps| ps.len() >= 2)
+            .map(|ps| ps.len() * 2)
+            .sum();
+        let max_new_vals = n_fields.saturating_mul(merge_blocks.saturating_add(1));
+        let max_new_pool = n_fields.saturating_mul(merge_edges.saturating_mul(8).max(16));
+        if ir.val_tys.len().saturating_add(max_new_vals) > MAX_IR_VALS_PER_FN
+            || ir.val_pool.len().saturating_add(max_new_pool) > MAX_VAL_POOL_PER_FN
+        {
+            continue;
+        }
+
+        // Materialize initial field values (for `StructNewDefault`, materialize zero constants at
+        // the removed allocation site inside `def_bb`).
+        let mut default_defs: Vec<(Val, Op)> = Vec::new();
+        let init_vals: Vec<Val> = match cand.kind {
+            GcAllocKind::Struct {
+                init_fields: Some(r),
+                ..
+            } => ir.pool_slice(r).to_vec(),
+            GcAllocKind::Array { elems, .. } => ir.pool_slice(elems).to_vec(),
+            GcAllocKind::Struct {
+                init_fields: None, ..
+            } => {
+                let mut fvals = Vec::with_capacity(n_fields);
+                for &st in &field_storages {
+                    let (z_ty, z_op, rk) = gc_storage_ty_and_zero(ir, st);
+                    let zv = ir.push_val(z_ty);
+                    if ir.uses_gc {
+                        ir.val_ref_kinds[zv.0 as usize] = rk;
+                    }
+                    fvals.push(zv);
+                    default_defs.push((zv, z_op));
+                }
+                fvals
+            }
+        };
+        if init_vals.len() != n_fields {
+            continue;
+        }
+
+        let obj = cand.obj;
+        let mut exit_state: HashMap<u32, Vec<Val>> = fx_map_cap(active_rpo.len());
+
+        for (idx_in_rpo, &b) in active_rpo.iter().enumerate() {
+            let mut cur: Vec<Val> = if b == def_bb {
+                init_vals.clone()
+            } else {
+                let preds = &preds_by_block[idx_in_rpo];
+                let mut in_state = Vec::with_capacity(n_fields);
+                for f in 0..n_fields {
+                    let first = exit_state[&preds[0]][f];
+                    let all_same = preds.iter().skip(1).all(|p| exit_state[p][f] == first);
+                    if all_same {
+                        in_state.push(first);
+                    } else {
+                        let f_ty = gc_storage_ty(field_storages[f]);
+                        let rk = X64Module::storage_ref_kind(field_storages[f]);
+                        let phi_v = ir.push_val(f_ty);
+                        if ir.uses_gc {
+                            ir.val_ref_kinds[phi_v.0 as usize] = rk;
+                        }
+                        ir.blocks[b as usize].params.push(phi_v);
+                        for &p in preds {
+                            let incoming = exit_state[&p][f];
+                            append_edge_arg(ir, p as usize, BlockId(b), incoming)?;
+                        }
+                        in_state.push(phi_v);
+                    }
+                }
+                in_state
+            };
+
+            let old_insts = std::mem::take(&mut ir.blocks[b as usize].insts);
+            let mut new_insts = Vec::with_capacity(old_insts.len() + default_defs.len());
+            for mut inst in old_insts {
+                if b == def_bb
+                    && inst.res == Some(obj)
+                    && matches!(
+                        inst.op,
+                        Op::StructNew { .. } | Op::StructNewDefault(_) | Op::ArrayNewFixed { .. }
+                    )
+                {
+                    for (zv, z_op) in default_defs.drain(..) {
+                        new_insts.push(Inst {
+                            res: Some(zv),
+                            op: z_op,
+                        });
+                    }
+                    continue;
+                }
+                match inst.op {
+                    Op::StructSet {
+                        field,
+                        obj: target,
+                        val,
+                        ..
+                    } if target == obj => {
+                        cur[field as usize] = val;
+                        continue;
+                    }
+                    Op::StructGet {
+                        field,
+                        kind,
+                        obj: target,
+                        ..
+                    } if target == obj => {
+                        inst.op = gc_field_read_op(kind, cur[field as usize]);
+                        new_insts.push(inst);
+                    }
+                    Op::ArraySet { arr, idx, val, .. } if arr == obj => {
+                        let k = const_i32[&idx] as usize;
+                        cur[k] = val;
+                        continue;
+                    }
+                    Op::ArrayGet { kind, arr, idx, .. } if arr == obj => {
+                        let k = const_i32[&idx] as usize;
+                        inst.op = gc_field_read_op(kind, cur[k]);
+                        new_insts.push(inst);
+                    }
+                    Op::ArrayLen(arr) if arr == obj => {
+                        inst.op = Op::ConstI32(n_fields as i32);
+                        new_insts.push(inst);
+                    }
+                    Op::I64Eqz(v) if v == obj => {
+                        inst.op = Op::ConstI32(0);
+                        new_insts.push(inst);
+                    }
+                    _ => new_insts.push(inst),
+                }
+            }
+            ir.blocks[b as usize].insts = new_insts;
+            exit_state.insert(b, cur);
+        }
+        changed = true;
+    }
+
+    Ok(changed)
+}
+
+/// Partial Escape Analysis / Allocation Sinking: when a `StructNew` / `StructNewDefault` /
+/// `ArrayNewFixed` allocated in `def_bb` never escapes inside `def_bb` and escapes (or mutates)
+/// ONLY inside a single dominated cold/slow successor `sink_bb` (with sole predecessor `def_bb`
+/// and at least one non-escaping sibling successor), replaces all hot-path reads with SSA field
+/// values and sinks the GC allocation to the entry of `sink_bb` so the hot non-escaping path
+/// performs ZERO GC allocation.
+fn sink_partially_escaping_gc_allocs(
+    ir: &mut IrFunc,
+    module: &X64Module,
+    cfg: &mut CfgCache,
+    budget: Option<&CompileBudget>,
+) -> Res<bool> {
+    const MAX_ARRAY_SINK_LEN: usize = 8;
+    const MAX_SINK_CANDIDATES: usize = 64;
+
+    let dom = cfg.analysis(ir, budget)?;
+    if dom.rpo.len() != ir.blocks.len() {
+        return Ok(false);
+    }
+
+    struct SinkCand {
+        obj: Val,
+        def_bb: u32,
+        kind: GcAllocKind,
+        escaped_in_def: bool,
+        has_mut_in_def: bool,
+        has_non_sink_read: bool,
+        escape_or_mut_bbs: Vec<u32>,
+        read_only_bbs: Vec<u32>,
+    }
+
+    let mut const_i32: HashMap<Val, i32> = fx_map();
+    let mut cand_map: HashMap<Val, usize> = fx_map();
+    let mut cands: Vec<SinkCand> = Vec::new();
+
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        let bu = bi as u32;
+        let has_branch_succs = {
+            let succs = dom.succs(bu);
+            succs.len() >= 2 && succs.iter().any(|&s| s != succs[0])
+        };
+        for inst in &bb.insts {
+            let Some(r) = inst.res else { continue };
+            match inst.op {
+                Op::ConstI32(c) => {
+                    const_i32.insert(r, c);
+                }
+                Op::StructNew { ty, fields }
+                    if has_branch_succs && cands.len() < MAX_SINK_CANDIDATES =>
+                {
+                    cand_map.insert(r, cands.len());
+                    cands.push(SinkCand {
+                        obj: r,
+                        def_bb: bu,
+                        kind: GcAllocKind::Struct {
+                            ty,
+                            init_fields: Some(fields),
+                        },
+                        escaped_in_def: false,
+                        has_mut_in_def: false,
+                        has_non_sink_read: false,
+                        escape_or_mut_bbs: Vec::new(),
+                        read_only_bbs: Vec::new(),
+                    });
+                }
+                Op::StructNewDefault(ty)
+                    if has_branch_succs && cands.len() < MAX_SINK_CANDIDATES =>
+                {
+                    if let crate::x64::module::GcCompositeInfo::Struct { .. } =
+                        module.gc_type(ty).composite
+                    {
+                        cand_map.insert(r, cands.len());
+                        cands.push(SinkCand {
+                            obj: r,
+                            def_bb: bu,
+                            kind: GcAllocKind::Struct {
+                                ty,
+                                init_fields: None,
+                            },
+                            escaped_in_def: false,
+                            has_mut_in_def: false,
+                            has_non_sink_read: false,
+                            escape_or_mut_bbs: Vec::new(),
+                            read_only_bbs: Vec::new(),
+                        });
+                    }
+                }
+                Op::ArrayNewFixed { ty, elems }
+                    if has_branch_succs
+                        && (elems.len as usize) <= MAX_ARRAY_SINK_LEN
+                        && cands.len() < MAX_SINK_CANDIDATES =>
+                {
+                    cand_map.insert(r, cands.len());
+                    cands.push(SinkCand {
+                        obj: r,
+                        def_bb: bu,
+                        kind: GcAllocKind::Array { ty, elems },
+                        escaped_in_def: false,
+                        has_mut_in_def: false,
+                        has_non_sink_read: false,
+                        escape_or_mut_bbs: Vec::new(),
+                        read_only_bbs: Vec::new(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    if cands.is_empty() {
+        return Ok(false);
+    }
+
+    let push_uniq = |v: &mut Vec<u32>, b: u32| {
+        if v.last() != Some(&b) && !v.contains(&b) {
+            v.push(b);
+        }
+    };
+
+    for (bi, bb) in ir.blocks.iter().enumerate() {
+        let bu = bi as u32;
+        for inst in &bb.insts {
+            match inst.op {
+                Op::StructGet { obj, .. } => {
+                    if let Some(&ci) = cand_map.get(&obj) {
+                        let c = &mut cands[ci];
+                        if matches!(c.kind, GcAllocKind::Struct { .. }) {
+                            if bu == c.def_bb {
+                                c.has_non_sink_read = true;
+                            } else {
+                                push_uniq(&mut c.read_only_bbs, bu);
+                            }
+                        } else if bu == c.def_bb {
+                            c.escaped_in_def = true;
+                        } else {
+                            push_uniq(&mut c.escape_or_mut_bbs, bu);
+                        }
+                    }
+                }
+                Op::StructSet { obj, val, .. } => {
+                    if let Some(&ci) = cand_map.get(&obj) {
+                        let c = &mut cands[ci];
+                        if bu == c.def_bb {
+                            if matches!(c.kind, GcAllocKind::Struct { .. }) && val != obj {
+                                c.has_mut_in_def = true;
+                            } else {
+                                c.escaped_in_def = true;
+                            }
+                        } else {
+                            push_uniq(&mut c.escape_or_mut_bbs, bu);
+                        }
+                    }
+                    if let Some(&vi) = cand_map.get(&val) {
+                        let vc = &mut cands[vi];
+                        if bu == vc.def_bb {
+                            vc.escaped_in_def = true;
+                        } else {
+                            push_uniq(&mut vc.escape_or_mut_bbs, bu);
+                        }
+                    }
+                }
+                Op::ArrayLen(arr) => {
+                    if let Some(&ci) = cand_map.get(&arr) {
+                        let c = &mut cands[ci];
+                        if matches!(c.kind, GcAllocKind::Array { .. }) {
+                            if bu == c.def_bb {
+                                c.has_non_sink_read = true;
+                            } else {
+                                push_uniq(&mut c.read_only_bbs, bu);
+                            }
+                        } else if bu == c.def_bb {
+                            c.escaped_in_def = true;
+                        } else {
+                            push_uniq(&mut c.escape_or_mut_bbs, bu);
+                        }
+                    }
+                }
+                Op::ArrayGet { arr, idx, .. } => {
+                    if let Some(&ci) = cand_map.get(&arr) {
+                        let c = &mut cands[ci];
+                        let ok = match c.kind {
+                            GcAllocKind::Array { elems, .. } => const_i32
+                                .get(&idx)
+                                .is_some_and(|&k| k >= 0 && (k as usize) < elems.len as usize),
+                            _ => false,
+                        };
+                        if ok {
+                            if bu == c.def_bb {
+                                c.has_non_sink_read = true;
+                            } else {
+                                push_uniq(&mut c.read_only_bbs, bu);
+                            }
+                        } else if bu == c.def_bb {
+                            c.escaped_in_def = true;
+                        } else {
+                            push_uniq(&mut c.escape_or_mut_bbs, bu);
+                        }
+                    }
+                    if let Some(&ii) = cand_map.get(&idx) {
+                        let ic = &mut cands[ii];
+                        if bu == ic.def_bb {
+                            ic.escaped_in_def = true;
+                        } else {
+                            push_uniq(&mut ic.escape_or_mut_bbs, bu);
+                        }
+                    }
+                }
+                Op::ArraySet { arr, idx, val, .. } => {
+                    if let Some(&ci) = cand_map.get(&arr) {
+                        let c = &mut cands[ci];
+                        let ok = match c.kind {
+                            GcAllocKind::Array { elems, .. } => {
+                                val != arr
+                                    && const_i32.get(&idx).is_some_and(|&k| {
+                                        k >= 0 && (k as usize) < elems.len as usize
+                                    })
+                            }
+                            _ => false,
+                        };
+                        if bu == c.def_bb {
+                            if ok {
+                                c.has_mut_in_def = true;
+                            } else {
+                                c.escaped_in_def = true;
+                            }
+                        } else {
+                            push_uniq(&mut c.escape_or_mut_bbs, bu);
+                        }
+                    }
+                    if let Some(&ii) = cand_map.get(&idx) {
+                        let ic = &mut cands[ii];
+                        if bu == ic.def_bb {
+                            ic.escaped_in_def = true;
+                        } else {
+                            push_uniq(&mut ic.escape_or_mut_bbs, bu);
+                        }
+                    }
+                    if let Some(&vi) = cand_map.get(&val) {
+                        let vc = &mut cands[vi];
+                        if bu == vc.def_bb {
+                            vc.escaped_in_def = true;
+                        } else {
+                            push_uniq(&mut vc.escape_or_mut_bbs, bu);
+                        }
+                    }
+                }
+                Op::I64Eqz(v) => {
+                    if let Some(&ci) = cand_map.get(&v) {
+                        let c = &mut cands[ci];
+                        if bu == c.def_bb {
+                            c.has_non_sink_read = true;
+                        } else {
+                            push_uniq(&mut c.read_only_bbs, bu);
+                        }
+                    }
+                }
+                _ => {
+                    inst.op.for_each_use(&ir.val_pool, |u| {
+                        if let Some(&ci) = cand_map.get(&u) {
+                            let c = &mut cands[ci];
+                            if bu == c.def_bb {
+                                c.escaped_in_def = true;
+                            } else {
+                                push_uniq(&mut c.escape_or_mut_bbs, bu);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |u| {
+            if let Some(&ci) = cand_map.get(&u) {
+                let c = &mut cands[ci];
+                if bu == c.def_bb {
+                    c.escaped_in_def = true;
+                } else {
+                    push_uniq(&mut c.escape_or_mut_bbs, bu);
+                }
+            }
+        });
+    }
+
+    // Select eligible `(cand_idx, sink_bb)` pairs using `dom` before mutating `ir`.
+    struct SinkPlan {
+        obj: Val,
+        def_bb: u32,
+        sink_bb: u32,
+        kind: GcAllocKind,
+        has_mut_in_def: bool,
+        non_sink_read_bbs: Vec<u32>,
+        need_field_vals: bool,
+    }
+    let mut plans: Vec<SinkPlan> = Vec::new();
+    for c in cands {
+        if c.escaped_in_def || c.escape_or_mut_bbs.is_empty() {
+            continue;
+        }
+        let succs = dom.succs(c.def_bb);
+        let mut chosen_sink: Option<u32> = None;
+        for &s in succs {
+            if s == c.def_bb {
+                continue;
+            }
+            let preds = dom.preds(s);
+            if preds.is_empty() || !preds.iter().all(|&p| p == c.def_bb) {
+                continue;
+            }
+            if !succs.iter().any(|&other| other != s) {
+                continue;
+            }
+            if c.escape_or_mut_bbs.iter().all(|&eb| dom.dominates(s, eb)) {
+                chosen_sink = Some(s);
+                break;
+            }
+        }
+        let Some(sink_bb) = chosen_sink else {
+            continue;
+        };
+
+        // Ensure no read-only block outside `dom(sink_bb)` is reachable from `sink_bb`
+        // (without returning to `def_bb`, which re-allocates `obj`), so mutations inside
+        // `sink_bb` can never be observed at non-dominated read blocks.
+        let mut reach_from_sink: HashSet<u32> = fx_set();
+        let mut wl = vec![sink_bb];
+        reach_from_sink.insert(sink_bb);
+        while let Some(cur) = wl.pop() {
+            for &nx in dom.succs(cur) {
+                if nx != c.def_bb && reach_from_sink.insert(nx) {
+                    wl.push(nx);
+                }
+            }
+        }
+        let mut non_sink_read_bbs = Vec::new();
+        let mut safe = true;
+        for &rb in &c.read_only_bbs {
+            if !dom.dominates(sink_bb, rb) {
+                if reach_from_sink.contains(&rb) {
+                    safe = false;
+                    break;
+                }
+                non_sink_read_bbs.push(rb);
+            }
+        }
+        if !safe {
+            continue;
+        }
+        let need_field_vals =
+            c.has_mut_in_def || c.has_non_sink_read || !non_sink_read_bbs.is_empty();
+        plans.push(SinkPlan {
+            obj: c.obj,
+            def_bb: c.def_bb,
+            sink_bb,
+            kind: c.kind,
+            has_mut_in_def: c.has_mut_in_def,
+            non_sink_read_bbs,
+            need_field_vals,
+        });
+    }
+    if plans.is_empty() {
+        return Ok(false);
+    }
+
+    let mut changed = false;
+    // Collect sunk instructions per `sink_bb` (preserving `def_bb` instruction order).
+    let mut sunk_for_bb: HashMap<u32, Vec<Inst>> = fx_map();
+
+    for plan in plans {
+        let field_storages: Vec<crate::x64::module::GcStorageKind> = match plan.kind {
+            GcAllocKind::Struct { ty, .. } => match module.gc_type(ty).composite {
+                crate::x64::module::GcCompositeInfo::Struct { ref fields, .. } => {
+                    fields.iter().map(|f| f.storage).collect()
+                }
+                _ => continue,
+            },
+            GcAllocKind::Array { ty, elems } => match module.gc_type(ty).composite {
+                crate::x64::module::GcCompositeInfo::Array { elem, .. } => {
+                    vec![elem; elems.len as usize]
+                }
+                _ => continue,
+            },
+        };
+        let n_fields = field_storages.len();
+        if ir.val_tys.len().saturating_add(n_fields) > MAX_IR_VALS_PER_FN
+            || ir.val_pool.len().saturating_add(n_fields) > MAX_VAL_POOL_PER_FN
+        {
+            continue;
+        }
+
+        let mut default_defs: Vec<(Val, Op)> = Vec::new();
+        let mut cur_fields: Vec<Val> = match plan.kind {
+            GcAllocKind::Struct {
+                init_fields: Some(r),
+                ..
+            } => ir.pool_slice(r).to_vec(),
+            GcAllocKind::Array { elems, .. } => ir.pool_slice(elems).to_vec(),
+            GcAllocKind::Struct {
+                init_fields: None, ..
+            } => {
+                if plan.need_field_vals {
+                    let mut fvals = Vec::with_capacity(n_fields);
+                    for &st in &field_storages {
+                        let (z_ty, z_op, rk) = gc_storage_ty_and_zero(ir, st);
+                        let zv = ir.push_val(z_ty);
+                        if ir.uses_gc {
+                            ir.val_ref_kinds[zv.0 as usize] = rk;
+                        }
+                        fvals.push(zv);
+                        default_defs.push((zv, z_op));
+                    }
+                    fvals
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+
+        let obj = plan.obj;
+        let old_def = std::mem::take(&mut ir.blocks[plan.def_bb as usize].insts);
+        let mut new_def = Vec::with_capacity(old_def.len() + default_defs.len());
+        for mut inst in old_def {
+            if inst.res == Some(obj)
+                && matches!(
+                    inst.op,
+                    Op::StructNew { .. } | Op::StructNewDefault(_) | Op::ArrayNewFixed { .. }
+                )
+            {
+                for (zv, z_op) in default_defs.drain(..) {
+                    new_def.push(Inst {
+                        res: Some(zv),
+                        op: z_op,
+                    });
+                }
+                continue;
+            }
+            match inst.op {
+                Op::StructSet {
+                    field,
+                    obj: target,
+                    val,
+                    ..
+                } if target == obj => {
+                    cur_fields[field as usize] = val;
+                    continue;
+                }
+                Op::StructGet {
+                    field,
+                    kind,
+                    obj: target,
+                    ..
+                } if target == obj => {
+                    inst.op = gc_field_read_op(kind, cur_fields[field as usize]);
+                    new_def.push(inst);
+                }
+                Op::ArraySet { arr, idx, val, .. } if arr == obj => {
+                    let k = const_i32[&idx] as usize;
+                    cur_fields[k] = val;
+                    continue;
+                }
+                Op::ArrayGet { kind, arr, idx, .. } if arr == obj => {
+                    let k = const_i32[&idx] as usize;
+                    inst.op = gc_field_read_op(kind, cur_fields[k]);
+                    new_def.push(inst);
+                }
+                Op::ArrayLen(arr) if arr == obj => {
+                    inst.op = Op::ConstI32(n_fields as i32);
+                    new_def.push(inst);
+                }
+                Op::I64Eqz(v) if v == obj => {
+                    inst.op = Op::ConstI32(0);
+                    new_def.push(inst);
+                }
+                _ => new_def.push(inst),
+            }
+        }
+        ir.blocks[plan.def_bb as usize].insts = new_def;
+
+        // Replace non-escaping reads in all hot blocks outside `dom(sink_bb)`.
+        for rb in plan.non_sink_read_bbs {
+            for inst in &mut ir.blocks[rb as usize].insts {
+                match inst.op {
+                    Op::StructGet {
+                        field,
+                        kind,
+                        obj: target,
+                        ..
+                    } if target == obj => {
+                        inst.op = gc_field_read_op(kind, cur_fields[field as usize]);
+                    }
+                    Op::ArrayGet { kind, arr, idx, .. } if arr == obj => {
+                        let k = const_i32[&idx] as usize;
+                        inst.op = gc_field_read_op(kind, cur_fields[k]);
+                    }
+                    Op::ArrayLen(arr) if arr == obj => {
+                        inst.op = Op::ConstI32(n_fields as i32);
+                    }
+                    Op::I64Eqz(v) if v == obj => {
+                        inst.op = Op::ConstI32(0);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Materialize the sunk allocation instruction for the entry of `sink_bb`.
+        let sunk_op = match plan.kind {
+            GcAllocKind::Struct { ty, init_fields } => {
+                if init_fields.is_none() && !plan.has_mut_in_def {
+                    Op::StructNewDefault(ty)
+                } else {
+                    let fields = ir.push_pool(&cur_fields)?;
+                    Op::StructNew { ty, fields }
+                }
+            }
+            GcAllocKind::Array { ty, .. } => {
+                let elems = ir.push_pool(&cur_fields)?;
+                Op::ArrayNewFixed { ty, elems }
+            }
+        };
+        sunk_for_bb.entry(plan.sink_bb).or_default().push(Inst {
+            res: Some(obj),
+            op: sunk_op,
+        });
+        changed = true;
+    }
+
+    for (sink_bb, mut prefix) in sunk_for_bb {
+        let old = std::mem::take(&mut ir.blocks[sink_bb as usize].insts);
+        prefix.extend(old);
+        ir.blocks[sink_bb as usize].insts = prefix;
+    }
+
+    Ok(changed)
 }
 
 /// Late scaled-addition folding: rewrites `base + (idx << {1,2,3})`, `base + (idx * {2,4,8})`,

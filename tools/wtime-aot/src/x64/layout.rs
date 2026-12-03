@@ -96,6 +96,9 @@ pub const OFF_STORE_INSTANCE_ID: i32 = 208;
 pub const OFF_STORE_INTERRUPT_WORD: i32 = 216;
 /// When set during snapshot topology reconstruction, skip the module's start function.
 pub const OFF_STORE_SKIP_START: i32 = 224;
+/// Remaining native fuel budget (`i64`) decremented at function entry and loop backedges
+/// when `consume_fuel` is enabled on `StoreCdylib`.
+pub const OFF_STORE_FUEL: usize = 232;
 /// 16-byte aligned header size (`240 + 8` padded to `256` so subsequent `v128` globals stay aligned).
 pub const CTX_HEADER_BYTES: usize = 256;
 
@@ -140,6 +143,9 @@ pub const TRAP_EXIT: u8 = 20;
 #[allow(dead_code)]
 pub const TRAP_STOP_ITER: u8 = 21;
 pub const TRAP_UNSUPPORTED_ISA: u8 = 22;
+/// Store-level trap code returned in `R11d` / `W16` when native fuel metering exhausts
+/// `[CTX + OFF_STORE_FUEL]` (leaving remaining fuel intact).
+pub const TRAP_OUT_OF_FUEL: u32 = 0x7fff_0004;
 /// Internal guest-only trap register sentinel (`R11d` / `W16`) signalling an in-flight Wasm
 /// exception. Caught exclusively by `try_table` handlers; mapped to `TRAP_UNREACHABLE` at wtime-aot cdylib ABI 8
 /// outer boundaries so the canonical cdylib trap table `1..=22` remains unchanged across all backends.
@@ -233,8 +239,10 @@ pub struct CtxLayout {
     pub pinned_global_2: Option<u32>,
     /// `Some(fixed_bytes)` iff memory 0 is fixed-size (`min == max`), freeing `R13` as a 4th callee-saved GP reg.
     pub fixed_mem_bytes: Option<u64>,
-    /// Minimum guaranteed byte length of linear memory 0 (`min_pages * 65_536`; never shrinks).
+    /// Minimum guaranteed byte length of linear memory 0 (`min_pages << mem_page_size_log2`; never shrinks).
     pub mem_min_bytes: u64,
+    /// Base-2 logarithm of linear memory 0 page size (`0` = 1-byte pages, `16` = 64 KiB pages).
+    pub mem_page_size_log2: u8,
     /// `true` iff linear memory 0 uses 64-bit (`memory64`) addressing.
     pub memory64: bool,
     /// `true` iff linear memory 0 reserves an `8 GiB + 64 KiB` `PROT_NONE` guard region with
@@ -243,6 +251,10 @@ pub struct CtxLayout {
     pub use_guard_pages: bool,
     /// Emit hardware speculation barriers after guest bounds and dispatch checks.
     pub spectre_mitigations: bool,
+    /// Capture DWARF `.eh_frame` unwind metadata and `.debug_line` prologue-end offsets.
+    pub debug_info: bool,
+    /// Emit native backedge fuel metering checks against `[CTX + OFF_STORE_FUEL]` (`StoreCdylib`).
+    pub consume_fuel: bool,
     pub global_offs: Vec<i32>,
     pub table_lens: Vec<u32>,
     pub table_is64: Vec<bool>,
@@ -265,8 +277,10 @@ pub struct CtxLayout {
     pub extra_mem_offs: Vec<i32>,
     /// `memory64` flag for each extra linear memory `1..N`.
     pub extra_mem_is64: Vec<bool>,
-    /// Minimum guaranteed byte length (`min_pages * 65_536`) for each extra linear memory `1..N`.
+    /// Minimum guaranteed byte length (`min_pages << page_size_log2`) for each extra linear memory `1..N`.
     pub extra_mem_min_bytes: Vec<u64>,
+    /// Base-2 logarithm of page size (`0` or `16`) for each extra linear memory `1..N`.
+    pub extra_mem_page_size_log2: Vec<u8>,
     /// `true` iff extra linear memory `1..N` is a host-bound read-only view (`squid:host_ro*`).
     pub extra_mem_host_ro: Vec<bool>,
     /// `Some(off)` when module uses Wasm `exception_handling` (`+0: active_exn, +8: slab_ptr, +16: slab_cursor, +24: slab_cap`).
@@ -294,7 +308,12 @@ impl CtxLayout {
     }
 
     pub(crate) fn with_guard_pages(mut self, enabled: bool, has_memory: bool) -> Self {
-        if enabled && !self.memory64 && has_memory && !self.spectre_mitigations {
+        if enabled
+            && !self.memory64
+            && has_memory
+            && !self.spectre_mitigations
+            && self.mem_page_size_log2 == 16
+        {
             self.use_guard_pages = true;
         }
         self
@@ -361,6 +380,16 @@ impl CtxLayout {
             self.mem_min_bytes
         } else {
             self.extra_mem_min_bytes[(mem as usize) - 1]
+        }
+    }
+
+    /// Returns `page_size_log2` (`0` or `16`) for linear memory `mem`.
+    #[inline]
+    pub fn mem_page_size_log2(&self, mem: u32) -> u8 {
+        if mem == 0 {
+            self.mem_page_size_log2
+        } else {
+            self.extra_mem_page_size_log2[(mem as usize) - 1]
         }
     }
 
@@ -439,6 +468,7 @@ impl CtxLayout {
         let mut extra_mem_offs = Vec::with_capacity(module.extra_memories.len());
         let mut extra_mem_is64 = Vec::with_capacity(module.extra_memories.len());
         let mut extra_mem_min_bytes = Vec::with_capacity(module.extra_memories.len());
+        let mut extra_mem_page_size_log2 = Vec::with_capacity(module.extra_memories.len());
         let mut extra_mem_host_ro = Vec::with_capacity(module.extra_memories.len());
         for (emi, em) in module.extra_memories.iter().enumerate() {
             if is_store {
@@ -457,7 +487,8 @@ impl CtxLayout {
                 extra_mem_offs.push(off);
             }
             extra_mem_is64.push(em.memory64);
-            extra_mem_min_bytes.push(em.min_pages.saturating_mul(65_536));
+            extra_mem_min_bytes.push(em.min_pages.saturating_mul(1u64 << em.page_size_log2));
+            extra_mem_page_size_log2.push(em.page_size_log2);
             extra_mem_host_ro.push(em.host_ro);
         }
         let exn_state_off = if module.uses_exceptions {
@@ -565,14 +596,16 @@ impl CtxLayout {
             pinned_global: module.pinned_global,
             pinned_global_2: module.pinned_global_2,
             fixed_mem_bytes: module.fixed32,
-            mem_min_bytes: module
-                .memory
-                .map_or(0u64, |(min_p, _)| min_p.saturating_mul(65_536)),
+            mem_min_bytes: module.mem_min_bytes(0),
+            mem_page_size_log2: module.memory_page_size_log2,
             memory64: module.memory64,
             use_guard_pages: module.target == X64Target::StandaloneExec
                 && !module.memory64
-                && module.memory.is_some(),
+                && module.memory.is_some()
+                && module.memory_page_size_log2 == 16,
             spectre_mitigations: false,
+            debug_info: false,
+            consume_fuel: false,
             store_context_restore: StoreContextRestore::Inline,
             global_offs,
             table_lens: module.table_lens.clone(),
@@ -587,6 +620,7 @@ impl CtxLayout {
             extra_mem_offs,
             extra_mem_is64,
             extra_mem_min_bytes,
+            extra_mem_page_size_log2,
             extra_mem_host_ro,
             exn_state_off,
             tag_layouts,

@@ -156,7 +156,12 @@ pub use interprocedural::{
     try_run_stack_and_trap_elision_from_summaries,
 };
 pub use loop_scalar::run_licm;
+#[cfg(test)]
+pub(crate) use loop_scalar::schedule_loop_block_list as schedule_loop_block_list_for_test;
 pub(super) use slp::schedule_paired_roots;
 #[cfg(test)]
 pub use stage2::{optimize_func_stage2, optimize_func_stage2_with_scratch};
-pub use stage2::{optimize_func_stage2_with_options, optimize_func_stage2_with_size};
+pub use stage2::{
+    optimize_func_stage2_with_fuel, optimize_func_stage2_with_options,
+    optimize_func_stage2_with_size,
+};

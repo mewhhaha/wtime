@@ -2,6 +2,7 @@
 //! ELF64 `.so` compiler (`wtime-aot --backend x64`).
 
 pub mod asm;
+pub mod dwarf;
 pub mod elf;
 pub mod gc_rt;
 pub mod inc_cache;

@@ -1157,7 +1157,19 @@ pub(in crate::x64::opt) fn vectorize_general_counted_loops(
 
         let mem_pages = emit_pre(ir, Ty::I32, Op::MemSize);
         let mem_pages64 = emit_pre(ir, Ty::I64, Op::I64ExtendI32U(mem_pages));
-        let mem_bytes64 = emit_pre(ir, Ty::I64, Op::I64BinImm(IntBinOp::Shl, mem_pages64, 16));
+        let mem_bytes64 = if module.memory_page_size_log2 == 0 {
+            mem_pages64
+        } else {
+            emit_pre(
+                ir,
+                Ty::I64,
+                Op::I64BinImm(
+                    IntBinOp::Shl,
+                    mem_pages64,
+                    i32::from(module.memory_page_size_log2),
+                ),
+            )
+        };
 
         let check_no_partial_overlap =
             |ir: &mut IrFunc, ds: Val, de: Val, ss: Val, se: Val, guard_ok: &mut Val| {

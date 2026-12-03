@@ -52,7 +52,8 @@ use standalone_rt::{
     emit_a64_standalone_start,
 };
 
-use crate::x64::elf::ExportDef;
+use crate::x64::dwarf::{DebugFnInput, DwarfArch, build_debug_line, plan_eh_frame};
+use crate::x64::elf::{DebugSections, ExportDef};
 use crate::x64::gc_rt;
 use crate::x64::inc_cache::{
     self as x64_inc, ValBodyEntry, ValIndexData, hash_callee_effects,
@@ -69,7 +70,7 @@ use crate::x64::module::{
 };
 use crate::x64::opt::{
     self, FnOwnEffects, InlineMode, ModuleEffects, Stage2Scratch,
-    compute_module_effects_from_summaries, inline_small_helpers, optimize_func_stage2_with_size,
+    compute_module_effects_from_summaries, inline_small_helpers, optimize_func_stage2_with_fuel,
     try_compute_fn_own_effects,
 };
 use crate::x64::runtime::{EXPORT_NAMES, RuntimeTables, TRAP_MESSAGES, global_kind_code};
@@ -118,6 +119,10 @@ pub struct A64CompileOptions {
     pub gc_initial_heap_bytes: u64,
     /// Maximum Wasm GC semi-space heap size in bytes (`0` = default 512 MiB).
     pub gc_max_heap_bytes: u64,
+    /// Emit opt-in DWARF `.eh_frame` unwind tables and `.debug_line` PC-to-Wasm-offset mappings (default `false`).
+    pub debug_info: bool,
+    /// Opt-in native backedge fuel metering on `StoreCdylib` (default `false` — zero overhead when disabled).
+    pub consume_fuel: bool,
 }
 
 impl Default for A64CompileOptions {
@@ -138,6 +143,8 @@ impl Default for A64CompileOptions {
             pgo_use: None,
             gc_initial_heap_bytes: 0,
             gc_max_heap_bytes: 0,
+            debug_info: false,
+            consume_fuel: false,
         }
     }
 }
@@ -950,12 +957,13 @@ fn try_compile_a64_incremental(
             let mut ra_scratch = A64RegAllocScratch::default();
             for &bi in &dirty_list {
                 let mut ir = lowered_irs[bi].take().unwrap();
-                optimize_func_stage2_with_size(
+                optimize_func_stage2_with_fuel(
                     &mut ir,
                     module,
                     &effects,
                     opts.spectre_mitigations,
                     opts.optimize_for_size,
+                    layout.consume_fuel,
                     Some(budget),
                     &mut scratch,
                 )
@@ -1013,12 +1021,13 @@ fn try_compile_a64_incremental(
                             break 'outer;
                         }
                         let res = (|| -> Result<A64Asm, X64CompileError> {
-                            optimize_func_stage2_with_size(
+                            optimize_func_stage2_with_fuel(
                                 &mut ir,
                                 module,
                                 &effects,
                                 opts.spectre_mitigations,
                                 opts.optimize_for_size,
+                                layout.consume_fuel,
                                 Some(budget),
                                 &mut scratch,
                             )
@@ -1494,6 +1503,8 @@ fn compile_wasm_to_aarch64_detailed(
     if layout.is_store {
         layout.store_context_restore = opts.store_context_restore;
     }
+    layout.debug_info = opts.debug_info;
+    layout.consume_fuel = opts.consume_fuel && layout.is_store;
     for (ci_sig, ci_lay) in module.ci_sigs.iter().zip(&mut layout.ci_tables) {
         if ci_sig.is_dynamic {
             ci_lay.dyn_table_desc_off = layout.dyn_tables[&ci_sig.table].0;
@@ -1723,6 +1734,16 @@ fn compile_wasm_to_aarch64_detailed(
 
     // 2. Try incremental compilation against `a64-inc`, falling back cleanly to full parallel cold compile.
     let n_defs = validated.decoded().code.len();
+    let fn_wasm_body_offs: Vec<u32> = if opts.debug_info {
+        validated
+            .decoded()
+            .code
+            .iter()
+            .map(|b| (b.span.start as u32).max(1))
+            .collect()
+    } else {
+        Vec::new()
+    };
     outline
         .check_definitions(n_defs)
         .map_err(X64CompileError::Failed)?;
@@ -2254,12 +2275,13 @@ fn compile_wasm_to_aarch64_detailed(
             let mut ra_scratch = A64RegAllocScratch::default();
             for mut ir in irs {
                 if let Some(ref eff) = effects {
-                    optimize_func_stage2_with_size(
+                    optimize_func_stage2_with_fuel(
                         &mut ir,
                         &module,
                         eff,
                         opts.spectre_mitigations,
                         opts.optimize_for_size,
+                        layout.consume_fuel,
                         Some(&budget),
                         &mut scratch,
                     )
@@ -2322,12 +2344,13 @@ fn compile_wasm_to_aarch64_detailed(
                         }
                         let res = (|| -> Result<A64Asm, X64CompileError> {
                             if let Some(eff) = eff_ref {
-                                optimize_func_stage2_with_size(
+                                optimize_func_stage2_with_fuel(
                                     &mut ir,
                                     &module,
                                     eff,
                                     opts.spectre_mitigations,
                                     opts.optimize_for_size,
+                                    layout.consume_fuel,
                                     Some(&budget),
                                     &mut scratch,
                                 )
@@ -2760,29 +2783,7 @@ fn compile_wasm_to_aarch64_detailed(
         export_lro.push(0);
     }
 
-    // 5. Plan ELF layout (`rodata_vaddr`, `text_vaddr`).
-    enum PlannedElf {
-        So(A64ElfSoLayout),
-        Exec(A64ElfExecLayout),
-    }
-    let planned = match opts.target {
-        X64Target::Cdylib => PlannedElf::So(
-            A64ElfSoLayout::plan(&EXPORT_NAMES, rodata.len()).map_err(X64CompileError::Failed)?,
-        ),
-        X64Target::StoreCdylib => PlannedElf::So(
-            A64ElfSoLayout::plan(&x64_store_rt::STORE_EXPORT_NAMES, rodata.len())
-                .map_err(X64CompileError::Failed)?,
-        ),
-        X64Target::StandaloneExec => {
-            PlannedElf::Exec(A64ElfExecLayout::plan(rodata.len()).map_err(X64CompileError::Failed)?)
-        }
-    };
-    let (rodata_vaddr, text_vaddr, text_off) = match &planned {
-        PlannedElf::So(p) => (p.rodata_vaddr as u64, p.text_vaddr as u64, p.text_off),
-        PlannedElf::Exec(p) => (p.rodata_vaddr as u64, p.text_vaddr as u64, p.text_off),
-    };
-
-    // 6. Place all `.text` sections (16-byte aligned in Speed mode, 4-byte aligned in Size mode).
+    // 5. Place all `.text` sections (16-byte aligned in Speed mode, 4-byte aligned in Size mode).
     let fn_align = if opts.optimize_for_size { 4 } else { 16 };
     let mut text = Vec::new();
     let pad_text = |text: &mut Vec<u8>| {
@@ -2941,6 +2942,77 @@ fn compile_wasm_to_aarch64_detailed(
             ));
         }
     }
+
+    // 6. Plan optional DWARF `.eh_frame` & final ELF layout (`rodata_vaddr`, `eh_frame_vaddr`, `text_vaddr`).
+    let debug_fn_inputs: Vec<DebugFnInput<'_>> = if opts.debug_info {
+        let mut inputs = Vec::with_capacity(n_defs);
+        for (di, a) in fn_asms.iter().enumerate() {
+            inputs.push(DebugFnInput {
+                wasm_func_idx: (n_imports + di) as u32,
+                wasm_body_off: fn_wasm_body_offs.get(di).copied().unwrap_or(1),
+                text_off: func_offs[n_imports + di] as u64,
+                code_len: a.code.len() as u32,
+                info: a.debug_info.as_ref(),
+            });
+        }
+        inputs
+    } else {
+        Vec::new()
+    };
+    let planned_eh = if opts.debug_info {
+        Some(plan_eh_frame(DwarfArch::AArch64, &debug_fn_inputs).map_err(X64CompileError::Failed)?)
+    } else {
+        None
+    };
+    let planned_eh_len = planned_eh.as_ref().map_or(0, |p| p.len());
+
+    enum PlannedElf {
+        So(A64ElfSoLayout),
+        Exec(A64ElfExecLayout),
+    }
+    let planned = match opts.target {
+        X64Target::Cdylib => PlannedElf::So(
+            A64ElfSoLayout::plan_with_eh_frame(&EXPORT_NAMES, rodata.len(), planned_eh_len)
+                .map_err(X64CompileError::Failed)?,
+        ),
+        X64Target::StoreCdylib => PlannedElf::So(
+            A64ElfSoLayout::plan_with_eh_frame(
+                &x64_store_rt::STORE_EXPORT_NAMES,
+                rodata.len(),
+                planned_eh_len,
+            )
+            .map_err(X64CompileError::Failed)?,
+        ),
+        X64Target::StandaloneExec => PlannedElf::Exec(
+            A64ElfExecLayout::plan_with_eh_frame(rodata.len(), planned_eh_len)
+                .map_err(X64CompileError::Failed)?,
+        ),
+    };
+    let (rodata_vaddr, eh_frame_vaddr, text_vaddr, text_off) = match &planned {
+        PlannedElf::So(p) => (
+            p.rodata_vaddr as u64,
+            p.eh_frame_vaddr as u64,
+            p.text_vaddr as u64,
+            p.text_off,
+        ),
+        PlannedElf::Exec(p) => (
+            p.rodata_vaddr as u64,
+            p.eh_frame_vaddr as u64,
+            p.text_vaddr as u64,
+            p.text_off,
+        ),
+    };
+    let finalized_debug: Option<(Vec<u8>, Vec<u8>)> = if let Some(peh) = planned_eh {
+        let eh = peh
+            .finalize(eh_frame_vaddr, text_vaddr)
+            .map_err(X64CompileError::Failed)?;
+        let dl = build_debug_line(DwarfArch::AArch64, text_vaddr, &debug_fn_inputs)
+            .map_err(X64CompileError::Failed)?;
+        Some((eh, dl))
+    } else {
+        None
+    };
+    drop(debug_fn_inputs);
 
     // 7. Patch jump tables, safepoint table, call_indirect tables, and StoreCdylib rel32 tables in `.rodata`.
     for (di, a) in fn_asms.iter_mut().enumerate() {
@@ -3349,6 +3421,10 @@ fn compile_wasm_to_aarch64_detailed(
     }
 
     // 9. Emit final ELF64 image and persist incremental cache (`a64-inc` + `.vidx`) concurrently.
+    let debug_sections = finalized_debug.as_ref().map(|(eh, dl)| DebugSections {
+        eh_frame: eh.as_slice(),
+        debug_line: dl.as_slice(),
+    });
     let emit_elf = || -> Result<Vec<u8>, X64CompileError> {
         match planned {
             PlannedElf::So(p) => {
@@ -3360,11 +3436,22 @@ fn compile_wasm_to_aarch64_detailed(
                         size: *s,
                     })
                     .collect();
-                p.emit_with_guard_pages(&rodata, &text, &defs, layout.use_guard_pages)
-                    .map_err(X64CompileError::Failed)
+                p.emit_with_guard_pages_and_debug(
+                    &rodata,
+                    &text,
+                    &defs,
+                    layout.use_guard_pages,
+                    debug_sections,
+                )
+                .map_err(X64CompileError::Failed)
             }
             PlannedElf::Exec(p) => p
-                .emit(&rodata, &text, standalone_off.unwrap() as u64)
+                .emit_with_debug(
+                    &rodata,
+                    &text,
+                    standalone_off.unwrap() as u64,
+                    debug_sections,
+                )
                 .map_err(X64CompileError::Failed),
         }
     };

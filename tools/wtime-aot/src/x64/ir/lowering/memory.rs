@@ -209,10 +209,11 @@ pub(super) fn lower(
                 if b.const_fold
                     && let Some(bytes) = module.fixed32
                 {
+                    let pages = bytes >> module.memory_page_size_log2;
                     if mem64 {
-                        b.const_i64((bytes >> 16) as i64)
+                        b.const_i64(pages as i64)
                     } else {
-                        b.const_i32((bytes >> 16) as i32)
+                        b.const_i32(pages as i32)
                     }
                 } else {
                     b.emit(addr_ty, Op::MemSize)

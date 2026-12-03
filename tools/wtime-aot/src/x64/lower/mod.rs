@@ -88,6 +88,7 @@ struct Lower<'a> {
     extra_traps: Vec<(Label, u8)>,
     aliased_trap: Vec<bool>,
     trap_interrupt: Option<Label>,
+    trap_out_of_fuel: Option<Label>,
     trap_prop: Option<Label>,
     restore_ctx: Option<Label>,
     epilogue_ok: Option<Label>,

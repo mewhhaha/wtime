@@ -34,6 +34,8 @@ use super::{
 /// Current `StoreCdylib` binary ABI version verified by `wtime-aot-host`.
 pub const STORE_ABI_VERSION: u32 = 3;
 
+pub use super::{OFF_STORE_FUEL, TRAP_OUT_OF_FUEL};
+
 /// Descriptor flag for modules whose initializer honors the skip-start header field.
 pub const STORE_FLAG_SKIP_START: u32 = 1 << 3;
 
