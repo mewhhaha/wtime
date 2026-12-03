@@ -82,8 +82,53 @@ jobs:
           name: dist-${{ matrix.target }}
           path: dist/*
 
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.99.0
+      - name: Determine release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and -not [string]::IsNullOrEmpty("${{ inputs.tag }}")) {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = $env:GITHUB_REF_NAME
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+      - name: Build Windows wtime-cli release binary
+        shell: pwsh
+        run: cargo build --release --locked -p wtime-cli
+      - name: Smoke test built Windows binary
+        shell: pwsh
+        run: .\target\release\wtime-cli.exe --help | Out-Null
+      - name: Package zip archive and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $target = "x86_64-pc-windows-msvc"
+          $archive = "wtime-cli-$tag-$target.zip"
+          New-Item -ItemType Directory -Force -Path dist, stage\wtime-cli | Out-Null
+          Copy-Item target\release\wtime-cli.exe, LICENSE-MIT, LICENSE-APACHE, README.md -Destination stage\wtime-cli\
+          Compress-Archive -Path stage\wtime-cli\wtime-cli.exe, stage\wtime-cli\LICENSE-MIT, stage\wtime-cli\LICENSE-APACHE, stage\wtime-cli\README.md -DestinationPath "dist\$archive" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist\$archive").Hash.ToLowerInvariant()
+          $distDir = (Resolve-Path dist).Path
+          [System.IO.File]::WriteAllText(
+            (Join-Path $distDir "SHA256SUMS-$target.txt"),
+            "$hash  $archive`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-x86_64-pc-windows-msvc
+          path: dist/*
+
   publish:
-    needs: build
+    needs: [build, build-windows]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

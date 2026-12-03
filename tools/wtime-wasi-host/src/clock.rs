@@ -1,0 +1,172 @@
+//! Wall-clock and monotonic clock implementations (system and deterministic virtual clocks).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::types::ClockId;
+
+/// Handle to a deterministic virtual clock shared with a [`crate::WasiHostCtx`].
+///
+/// Both real-time (nanoseconds since Unix epoch) and monotonic timestamps can be inspected
+/// or manually advanced between guest calls, and `poll_oneoff` clock timeouts advance the
+/// virtual clock instantaneously without sleeping.
+#[derive(Clone, Debug)]
+pub struct DeterministicClock {
+    inner: Arc<Mutex<DeterministicClockState>>,
+}
+
+#[derive(Debug)]
+struct DeterministicClockState {
+    realtime_ns: u64,
+    monotonic_ns: u64,
+    resolution_ns: u64,
+    auto_step_ns: u64,
+}
+
+impl DeterministicClock {
+    /// Creates a new deterministic clock with explicit initial real-time and monotonic timestamps
+    /// (in nanoseconds).
+    pub fn new(realtime_ns: u64, monotonic_ns: u64) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DeterministicClockState {
+                realtime_ns,
+                monotonic_ns,
+                resolution_ns: 1_000,
+                auto_step_ns: 0,
+            })),
+        }
+    }
+
+    /// Configures the reported clock resolution in nanoseconds (defaults to `1_000` ns).
+    pub fn with_resolution_ns(self, resolution_ns: u64) -> Self {
+        if let Ok(mut state) = self.inner.lock() {
+            state.resolution_ns = resolution_ns.max(1);
+        }
+        self
+    }
+
+    /// Configures an optional automatic nanosecond increment applied on every `clock_time_get` read.
+    pub fn with_auto_step_ns(self, step_ns: u64) -> Self {
+        if let Ok(mut state) = self.inner.lock() {
+            state.auto_step_ns = step_ns;
+        }
+        self
+    }
+
+    /// Advances both the real-time and monotonic clocks by `delta_ns` nanoseconds.
+    pub fn advance_ns(&self, delta_ns: u64) {
+        if let Ok(mut state) = self.inner.lock() {
+            state.realtime_ns = state.realtime_ns.saturating_add(delta_ns);
+            state.monotonic_ns = state.monotonic_ns.saturating_add(delta_ns);
+        }
+    }
+
+    /// Returns the current real-time timestamp in nanoseconds without stepping the clock.
+    pub fn realtime_ns(&self) -> u64 {
+        self.inner.lock().map(|g| g.realtime_ns).unwrap_or(0)
+    }
+
+    /// Returns the current monotonic timestamp in nanoseconds without stepping the clock.
+    pub fn monotonic_ns(&self) -> u64 {
+        self.inner.lock().map(|g| g.monotonic_ns).unwrap_or(0)
+    }
+
+    pub(crate) fn resolution(&self) -> u64 {
+        self.inner.lock().map(|g| g.resolution_ns).unwrap_or(1_000)
+    }
+
+    pub(crate) fn now(&self, clock: ClockId) -> u64 {
+        let Ok(mut state) = self.inner.lock() else {
+            return 0;
+        };
+        let value = match clock {
+            ClockId::Realtime => state.realtime_ns,
+            ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
+                state.monotonic_ns
+            }
+        };
+        if state.auto_step_ns > 0 {
+            let step = state.auto_step_ns;
+            state.realtime_ns = state.realtime_ns.saturating_add(step);
+            state.monotonic_ns = state.monotonic_ns.saturating_add(step);
+        }
+        value
+    }
+}
+
+/// Clock backend configured on a [`crate::WasiHostCtxBuilder`].
+#[derive(Clone, Debug)]
+pub enum WasiClock {
+    /// Real host system clocks backed by [`SystemTime`] and [`Instant`].
+    System {
+        /// Reference instant captured when the clock was created.
+        origin: Instant,
+    },
+    /// Deterministic virtual clock for reproducible execution and testing.
+    Deterministic(DeterministicClock),
+}
+
+impl Default for WasiClock {
+    fn default() -> Self {
+        Self::system()
+    }
+}
+
+impl WasiClock {
+    /// Creates a real host system clock anchored at [`Instant::now`].
+    pub fn system() -> Self {
+        Self::System {
+            origin: Instant::now(),
+        }
+    }
+
+    /// Creates a deterministic virtual clock starting at the given timestamps (in nanoseconds).
+    pub fn deterministic(realtime_ns: u64, monotonic_ns: u64) -> Self {
+        Self::Deterministic(DeterministicClock::new(realtime_ns, monotonic_ns))
+    }
+
+    /// Returns `true` when backed by a deterministic virtual clock.
+    pub(crate) fn is_deterministic(&self) -> bool {
+        matches!(self, Self::Deterministic(_))
+    }
+
+    /// Returns the resolution in nanoseconds for `clock`.
+    pub(crate) fn resolution_ns(&self, clock: ClockId) -> u64 {
+        match self {
+            Self::System { .. } => match clock {
+                ClockId::Realtime => 1_000,
+                ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => 1,
+            },
+            Self::Deterministic(det) => det.resolution(),
+        }
+    }
+
+    /// Returns the current timestamp in nanoseconds for `clock`.
+    pub(crate) fn now_ns(&self, clock: ClockId) -> u64 {
+        match self {
+            Self::System { origin } => match clock {
+                ClockId::Realtime => SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+                    .unwrap_or(0),
+                ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
+                    u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                }
+            },
+            Self::Deterministic(det) => det.now(clock),
+        }
+    }
+
+    /// Returns the current timestamp without triggering any deterministic auto-step.
+    pub(crate) fn peek_ns(&self, clock: ClockId) -> u64 {
+        match self {
+            Self::System { .. } => self.now_ns(clock),
+            Self::Deterministic(det) => match clock {
+                ClockId::Realtime => det.realtime_ns(),
+                ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
+                    det.monotonic_ns()
+                }
+            },
+        }
+    }
+}

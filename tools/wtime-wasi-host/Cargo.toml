@@ -1,0 +1,24 @@
+[package]
+name = "wtime-wasi-host"
+version = "0.1.22"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "WASI Preview 1 host implementation with OS handle-relative filesystem sandboxing for wtime-aot-host"
+
+# Standalone tool crate, excluded from the zero-dependency core workspace.
+[workspace]
+
+[[bin]]
+name = "wtime-wasi-run"
+path = "src/main.rs"
+
+[dependencies]
+wtime-aot-host = { path = "../wtime-aot/host" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+wat = "1"
