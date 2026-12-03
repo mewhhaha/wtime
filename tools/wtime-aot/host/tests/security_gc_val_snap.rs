@@ -539,3 +539,152 @@ fn snapshot_rejects_resigned_forged_immediate_and_unaligned_relocation() {
         "re-signed snapshot with unaligned GC relocation offset must be rejected"
     );
 }
+
+#[test]
+fn numeric_caller_callbacks_pop_temporary_root_scopes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use wtime_aot_host::{Caller, Linker, ValRaw};
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    struct State {
+        limits: wtime_aot_host::StoreLimits,
+        stashed: Option<Rooted<ExternRef>>,
+    }
+
+    let engine = engine();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let mut store = Store::new(
+        &engine,
+        State {
+            limits: StoreLimitsBuilder::new().memory_size(96 * 1024).build(),
+            stashed: None,
+        },
+    );
+    store.limiter(|s| &mut s.limits);
+
+    let arr_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I8));
+    let arr_pre = ArrayRefPre::new(&store, arr_ty);
+
+    let module = module(
+        &engine,
+        r#"(module
+            (import "env" "typed_cb" (func $typed_cb (result i32)))
+            (import "env" "dyn_cb" (func $dyn_cb (result i32)))
+            (import "env" "unchecked_cb" (func $unchecked_cb (result i32)))
+            (func (export "run_all") (param i32) (result i32)
+                (local $i i32)
+                (local $acc i32)
+                (loop $l
+                    (if (i32.lt_u (local.get $i) (local.get 0))
+                        (then
+                            (local.set $acc (i32.add (local.get $acc) (call $typed_cb)))
+                            (local.set $acc (i32.add (local.get $acc) (call $dyn_cb)))
+                            (local.set $acc (i32.add (local.get $acc) (call $unchecked_cb)))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $l))))
+                (local.get $acc)))"#,
+    );
+
+    let mut linker = Linker::new(&engine);
+    let d1 = Arc::clone(&dropped);
+    let pre1 = arr_pre.clone();
+    linker
+        .func_wrap(
+            "env",
+            "typed_cb",
+            move |mut caller: Caller<'_, State>| -> i32 {
+                let mut last = None;
+                for _ in 0..8 {
+                    let ext = ExternRef::new(&mut caller, DropCounter(Arc::clone(&d1))).unwrap();
+                    last = Some(ext);
+                }
+                // Allocate a 24 KiB GC array per call under a 96 KiB cap; leaking roots would OOM!
+                let _tmp_arr = ArrayRef::new(&mut caller, &pre1, &Val::I32(1), 24 * 1024).unwrap();
+                caller.data_mut().stashed = last;
+                1
+            },
+        )
+        .unwrap();
+
+    let d2 = Arc::clone(&dropped);
+    linker
+        .func_new(
+            "env",
+            "dyn_cb",
+            FuncType::new(&engine, [], [ValType::I32]),
+            move |mut caller: Caller<'_, State>, _params, results| {
+                for _ in 0..8 {
+                    let _ext = ExternRef::new(&mut caller, DropCounter(Arc::clone(&d2))).unwrap();
+                }
+                results[0] = Val::I32(2);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    let d3 = Arc::clone(&dropped);
+    unsafe {
+        linker
+            .func_new_unchecked(
+                "env",
+                "unchecked_cb",
+                FuncType::new(&engine, [], [ValType::I32]),
+                move |mut caller: Caller<'_, State>, raw| {
+                    for _ in 0..8 {
+                        let _ext =
+                            ExternRef::new(&mut caller, DropCounter(Arc::clone(&d3))).unwrap();
+                    }
+                    raw[0].write(ValRaw::i32(3));
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let run_all = inst
+        .get_typed_func::<i32, i32>(&mut store, "run_all")
+        .unwrap();
+    let iters = 16;
+    assert_eq!(
+        run_all.call(&mut store, iters).unwrap(),
+        iters * (1 + 2 + 3)
+    );
+
+    // Also test direct host-to-host invocation of a numeric-only `Func::wrap(Caller)` callback.
+    let d4 = Arc::clone(&dropped);
+    let direct_cb = Func::wrap(&mut store, move |mut caller: Caller<'_, State>| -> i32 {
+        for _ in 0..8 {
+            let _ext = ExternRef::new(&mut caller, DropCounter(Arc::clone(&d4))).unwrap();
+        }
+        9
+    });
+    let mut out = [Val::I32(0)];
+    direct_cb.call(&mut store, &[], &mut out).unwrap();
+    assert_eq!(out[0].i32(), Some(9));
+
+    // The temporary `Rooted<ExternRef>` created inside `typed_cb` must have expired on return.
+    let stashed = store.data().stashed.expect("stashed handle");
+    assert!(
+        stashed.data(&store).is_err(),
+        "temporary callback root must expire once the callback returns"
+    );
+
+    // Major GC must reclaim every temporary `ExternRef` payload with zero leak.
+    store.gc(None).unwrap();
+    let expected_drops = (iters as usize) * (8 + 8 + 8) + 8;
+    assert_eq!(
+        dropped.load(Ordering::Relaxed),
+        expected_drops,
+        "all temporary ExternRefs created in numeric Caller callbacks must be reclaimed"
+    );
+}

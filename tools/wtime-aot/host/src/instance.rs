@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use wtime_aot::x64::module::GcRefFamily;
 use wtime_aot::x64::store_rt::{ty_to_code, val_type_to_machine_ty};
@@ -681,6 +681,7 @@ fn invoke_store_func_raw(
     };
 
     inner.sync_type_descs();
+    inner.sync_pinned_code_ranges();
     inner.stamp_stack_floors();
     ensure_thread_altstack();
     inner.state.last_trap_code = 0;
@@ -698,6 +699,7 @@ fn invoke_store_func_raw(
     let saved_chain = inner.state.gc_stack_chain;
     let saved_init_ptr = inner.state.gc_init_roots_ptr;
     let saved_init_len = inner.state.gc_init_roots_len;
+    let (code_ranges_ptr, code_ranges_len) = inner.pinned_code_ranges_raw();
     let store_state_ptr = std::ptr::addr_of_mut!(inner.state);
 
     let mut frame = ActiveWasmFrame {
@@ -706,6 +708,10 @@ fn invoke_store_func_raw(
         store_ptr: store_state_ptr,
         trap_code: 0,
         stack_lo: inner.stamped_stack_lo,
+        stack_hi: inner.stamped_stack_hi,
+        stack_floor: inner.stamped_stack_floor as usize,
+        code_ranges_ptr: AtomicUsize::new(code_ranges_ptr as usize),
+        code_ranges_len: AtomicUsize::new(code_ranges_len),
         backtrace_len: 0,
         backtrace_pcs: MaybeUninit::uninit(),
     };
@@ -1486,6 +1492,7 @@ impl Instance {
             global_ptrs,
             _pool_guard: instance_pool_guard,
         });
+        inner.sync_pinned_code_ranges();
 
         // 10. Sync type descriptors & stack floors, then run `init_instance_fn(ctx_ptr)` inside `ActiveWasmFrame`!
         inner.check_entry_epoch()?;
@@ -1511,12 +1518,17 @@ impl Instance {
         let saved_chain = inner.state.gc_stack_chain;
         let saved_init_ptr = inner.state.gc_init_roots_ptr;
         let saved_init_len = inner.state.gc_init_roots_len;
+        let (code_ranges_ptr, code_ranges_len) = inner.pinned_code_ranges_raw();
         let mut frame = ActiveWasmFrame {
             prev: std::ptr::null_mut(),
             jmp_buf: MaybeUninit::uninit(),
             store_ptr: store_state_ptr,
             trap_code: 0,
             stack_lo: inner.stamped_stack_lo,
+            stack_hi: inner.stamped_stack_hi,
+            stack_floor: inner.stamped_stack_floor as usize,
+            code_ranges_ptr: AtomicUsize::new(code_ranges_ptr as usize),
+            code_ranges_len: AtomicUsize::new(code_ranges_len),
             backtrace_len: 0,
             backtrace_pcs: MaybeUninit::uninit(),
         };
@@ -2101,73 +2113,79 @@ fn register_host_func_in_store(
     }
 }
 
+/// RAII guard that pops a callback's GC root scope on normal return, error return, or panic unwind.
+struct CallbackRootScopeGuard(*mut StoreInner);
+
+impl CallbackRootScopeGuard {
+    #[inline]
+    unsafe fn enter(store_ptr: *mut StoreInner) -> Self {
+        unsafe { (*store_ptr).gc.push_root_scope() };
+        Self(store_ptr)
+    }
+}
+
+impl Drop for CallbackRootScopeGuard {
+    #[inline]
+    fn drop(&mut self) {
+        unsafe { (*self.0).gc.pop_root_scope() };
+    }
+}
+
 fn make_dynamic_host_callback<T: 'static>(
     ty: &FuncType,
     func: impl Fn(Caller<'_, T>, &[Val], &mut [Val]) -> Result<()> + Send + Sync + 'static,
 ) -> ErasedHostCallback {
     let (wparams, wresults) = ty.wasm_params_results();
-    let need_scope = wparams
-        .iter()
-        .chain(&wresults)
-        .any(|vt| matches!(vt, wtime_types::ValType::Ref(_)));
     Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
+        // Dynamic callbacks always receive `Caller<'_, T>` and can allocate temporary GC/extern
+        // roots regardless of whether their Wasm signature contains reference types.
+        let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
         let inner = unsafe { &mut *store_ptr };
-        if need_scope {
-            inner.gc.push_root_scope();
-        }
-        let res = (|| {
-            let data = unsafe { &mut *(user_data as *mut T) };
-            let mut in_stack = [const { Val::I32(0) }; 16];
-            let mut in_heap;
-            let in_vals = match in_stack.get_mut(..wparams.len()) {
-                Some(values) => values,
-                None => {
-                    in_heap = vec![Val::I32(0); wparams.len()];
-                    in_heap.as_mut_slice()
-                }
+        let data = unsafe { &mut *(user_data as *mut T) };
+        let mut in_stack = [const { Val::I32(0) }; 16];
+        let mut in_heap;
+        let in_vals = match in_stack.get_mut(..wparams.len()) {
+            Some(values) => values,
+            None => {
+                in_heap = vec![Val::I32(0); wparams.len()];
+                in_heap.as_mut_slice()
+            }
+        };
+        let mut out_stack = [const { Val::I32(0) }; 4];
+        let mut out_heap;
+        let out_vals = match out_stack.get_mut(..wresults.len()) {
+            Some(values) => values,
+            None => {
+                out_heap = vec![Val::I32(0); wresults.len()];
+                out_heap.as_mut_slice()
+            }
+        };
+
+        let mut cursor = 0usize;
+        for (slot, &vt) in in_vals.iter_mut().zip(&wparams) {
+            let n = if vt == wtime_types::ValType::V128 {
+                2
+            } else {
+                1
             };
-            let mut out_stack = [const { Val::I32(0) }; 4];
-            let mut out_heap;
-            let out_vals = match out_stack.get_mut(..wresults.len()) {
-                Some(values) => values,
-                None => {
-                    out_heap = vec![Val::I32(0); wresults.len()];
-                    out_heap.as_mut_slice()
-                }
-            };
-
-            let mut cursor = 0usize;
-            for (slot, &vt) in in_vals.iter_mut().zip(&wparams) {
-                let n = if vt == wtime_types::ValType::V128 {
-                    2
-                } else {
-                    1
-                };
-                let words = unsafe { std::slice::from_raw_parts(args_ptr.add(cursor), n) };
-                cursor += n;
-                *slot = Val::from_abi_words(inner, vt, words)?;
-            }
-            for (slot, &vt) in out_vals.iter_mut().zip(&wresults) {
-                *slot = default_val_for(vt);
-            }
-            func(Caller { inner, data }, in_vals, out_vals)?;
-
-            let inner = unsafe { &mut *store_ptr };
-            let mut cursor = 0usize;
-            for (val, &vt) in out_vals.iter().zip(&wresults) {
-                append_flat_words(inner, val, vt, |word| {
-                    unsafe { *rets_ptr.add(cursor) = word };
-                    cursor += 1;
-                })?;
-            }
-            Ok(())
-        })();
-
-        if need_scope {
-            let inner = unsafe { &mut *store_ptr };
-            inner.gc.pop_root_scope();
+            let words = unsafe { std::slice::from_raw_parts(args_ptr.add(cursor), n) };
+            cursor += n;
+            *slot = Val::from_abi_words(inner, vt, words)?;
         }
-        res
+        for (slot, &vt) in out_vals.iter_mut().zip(&wresults) {
+            *slot = default_val_for(vt);
+        }
+        func(Caller { inner, data }, in_vals, out_vals)?;
+
+        let inner = unsafe { &mut *store_ptr };
+        let mut cursor = 0usize;
+        for (val, &vt) in out_vals.iter().zip(&wresults) {
+            append_flat_words(inner, val, vt, |word| {
+                unsafe { *rets_ptr.add(cursor) = word };
+                cursor += 1;
+            })?;
+        }
+        Ok(())
     })
 }
 
@@ -2179,6 +2197,8 @@ fn make_unchecked_host_callback<T: 'static>(
     let n_slots = wparams.len().max(wresults.len());
     Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
         const STACK_SLOTS: usize = 16;
+        // Unchecked callbacks also receive `Caller<'_, T>` and may allocate temporary roots.
+        let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
         let inner = unsafe { &mut *store_ptr };
         let data = unsafe { &mut *(user_data as *mut T) };
         let mut stack_buf = [const { MaybeUninit::<ValRaw>::uninit() }; STACK_SLOTS];
@@ -2905,34 +2925,28 @@ macro_rules! impl_into_func {
                 let n_params = ft.params().len();
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, _user_data, args_ptr, rets_ptr| {
+                    // Pure non-`Caller` callbacks cannot access `Store` or allocate roots inside
+                    // `self`, so root-scope management is only needed when params/results carry refs.
                     let need_scope: bool = false $(|| $p::NEEDS_ROOT_SCOPE)* || R::Results::NEEDS_ROOT_SCOPE;
+                    let _scope_guard = need_scope
+                        .then(|| unsafe { CallbackRootScopeGuard::enter(store_ptr) });
                     let inner = unsafe { &mut *store_ptr };
-                    if need_scope {
-                        inner.gc.push_root_scope();
-                    }
-                    let write_res = (|| {
-                        let args_slice = if n_params == 0 {
-                            &[]
-                        } else {
-                            unsafe { std::slice::from_raw_parts(args_ptr, n_params) }
-                        };
-                        let mut ac = 0usize;
-                        $(let $p = $p::read_word(inner, args_slice, &mut ac)?;)*
-                        let ret_val = (self)($($p),*).into_results()?;
-                        let inner = unsafe { &mut *store_ptr };
-                        let rets_slice = if n_results == 0 {
-                            &mut []
-                        } else {
-                            unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_results) }
-                        };
-                        let mut rc = 0usize;
-                        ret_val.write_flat(inner, rets_slice, &mut rc)
-                    })();
-                    if need_scope {
-                        let inner = unsafe { &mut *store_ptr };
-                        inner.gc.pop_root_scope();
-                    }
-                    write_res
+                    let args_slice = if n_params == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(args_ptr, n_params) }
+                    };
+                    let mut ac = 0usize;
+                    $(let $p = $p::read_word(inner, args_slice, &mut ac)?;)*
+                    let ret_val = (self)($($p),*).into_results()?;
+                    let inner = unsafe { &mut *store_ptr };
+                    let rets_slice = if n_results == 0 {
+                        &mut []
+                    } else {
+                        unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_results) }
+                    };
+                    let mut rc = 0usize;
+                    ret_val.write_flat(inner, rets_slice, &mut rc)
                 });
                 (ft, cb)
             }
@@ -2956,36 +2970,28 @@ macro_rules! impl_into_func {
                 let n_params = ft.params().len();
                 let n_results = ft.results().len();
                 let cb: ErasedHostCallback = Arc::new(move |store_ptr, user_data, args_ptr, rets_ptr| {
-                    let need_scope: bool = false $(|| $p::NEEDS_ROOT_SCOPE)* || R::Results::NEEDS_ROOT_SCOPE;
+                    // Callbacks receiving `Caller<'_, T>` can allocate temporary roots via `Store`
+                    // even when their Wasm signature is numeric-only.
+                    let _scope_guard = unsafe { CallbackRootScopeGuard::enter(store_ptr) };
                     let inner = unsafe { &mut *store_ptr };
-                    if need_scope {
-                        inner.gc.push_root_scope();
-                    }
-                    let write_res = (|| {
-                        let data = unsafe { &mut *(user_data as *mut T) };
-                        let args_slice = if n_params == 0 {
-                            &[]
-                        } else {
-                            unsafe { std::slice::from_raw_parts(args_ptr, n_params) }
-                        };
-                        let mut ac = 0usize;
-                        $(let $p = $p::read_word(inner, args_slice, &mut ac)?;)*
-                        let caller = Caller { inner, data };
-                        let ret_val = (self)(caller, $($p),*).into_results()?;
-                        let inner = unsafe { &mut *store_ptr };
-                        let rets_slice = if n_results == 0 {
-                            &mut []
-                        } else {
-                            unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_results) }
-                        };
-                        let mut rc = 0usize;
-                        ret_val.write_flat(inner, rets_slice, &mut rc)
-                    })();
-                    if need_scope {
-                        let inner = unsafe { &mut *store_ptr };
-                        inner.gc.pop_root_scope();
-                    }
-                    write_res
+                    let data = unsafe { &mut *(user_data as *mut T) };
+                    let args_slice = if n_params == 0 {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(args_ptr, n_params) }
+                    };
+                    let mut ac = 0usize;
+                    $(let $p = $p::read_word(inner, args_slice, &mut ac)?;)*
+                    let caller = Caller { inner, data };
+                    let ret_val = (self)(caller, $($p),*).into_results()?;
+                    let inner = unsafe { &mut *store_ptr };
+                    let rets_slice = if n_results == 0 {
+                        &mut []
+                    } else {
+                        unsafe { std::slice::from_raw_parts_mut(rets_ptr, n_results) }
+                    };
+                    let mut rc = 0usize;
+                    ret_val.write_flat(inner, rets_slice, &mut rc)
                 });
                 (ft, cb)
             }

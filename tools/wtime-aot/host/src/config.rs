@@ -889,10 +889,6 @@ pub(crate) struct EngineInner {
     /// Lock-free-to-read per-Store snapshot of `CanonicalTypeRegistry::infos` updated on type writes.
     pub(crate) types_snapshot: RwLock<Arc<[CanonTypeInfo]>>,
     pub(crate) types_version: AtomicU64,
-    /// Sorted by `code_start` for O(log M) binary search during GC stack walking.
-    pub(crate) code_ranges: RwLock<Vec<RegisteredCodeRange>>,
-    pub(crate) code_ranges_snapshot: RwLock<Arc<[RegisteredCodeRange]>>,
-    pub(crate) code_ranges_version: AtomicU64,
     /// Cross-Store pooling state (`None` for OnDemand).
     pub(crate) pool: Option<Arc<EnginePool>>,
     /// Monotonic Engine epoch counter incremented via `Engine::increment_epoch`.
@@ -991,9 +987,6 @@ impl Engine {
                 types: RwLock::new(CanonicalTypeRegistry::new()),
                 types_snapshot: RwLock::new(Arc::from([])),
                 types_version: AtomicU64::new(0),
-                code_ranges: RwLock::new(Vec::new()),
-                code_ranges_snapshot: RwLock::new(Arc::from([])),
-                code_ranges_version: AtomicU64::new(0),
                 pool,
                 epoch: AtomicU64::new(0),
                 epoch_stores: Mutex::new(Vec::new()),
@@ -1333,51 +1326,10 @@ impl Engine {
     }
 
     pub(crate) fn register_code_range(&self, range: RegisteredCodeRange) -> Result<usize> {
-        let slot = crate::signal::register_global_code_range(
-            range.code_start,
-            range.code_end,
-            range.safepoint_header,
-        )?;
-        let mut ranges = self
-            .inner
-            .code_ranges
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let pos = ranges.partition_point(|r| r.code_start < range.code_start);
-        ranges.insert(pos, range);
-        let snap: Arc<[RegisteredCodeRange]> = Arc::from(ranges.as_slice());
-        *self
-            .inner
-            .code_ranges_snapshot
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = snap;
-        self.inner
-            .code_ranges_version
-            .fetch_add(1, Ordering::Release);
-        Ok(slot)
+        crate::signal::register_global_code_range(range.code_start, range.code_end)
     }
 
-    pub(crate) fn unregister_code_range(&self, slot: usize, code_start: usize, code_end: usize) {
-        let mut ranges = self
-            .inner
-            .code_ranges
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = ranges
-            .iter()
-            .position(|r| r.code_start == code_start && r.code_end == code_end)
-        {
-            ranges.remove(pos);
-        }
-        let snap: Arc<[RegisteredCodeRange]> = Arc::from(ranges.as_slice());
-        *self
-            .inner
-            .code_ranges_snapshot
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = snap;
-        self.inner
-            .code_ranges_version
-            .fetch_add(1, Ordering::Release);
+    pub(crate) fn unregister_code_range(&self, slot: usize, _code_start: usize, _code_end: usize) {
         crate::signal::unregister_global_code_range(slot);
     }
 }

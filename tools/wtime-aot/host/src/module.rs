@@ -1009,13 +1009,50 @@ impl ModuleInner {
     }
 }
 
+/// Sanitizes a Wasm export name for Linux `perf` map output by replacing `\n`, `\r`, `\0`,
+/// and all ASCII control characters (`b < 0x20 || b == 0x7f`) with `_`.
+#[cfg(unix)]
+fn push_sanitized_perf_symbol(out: &mut String, name: &str) {
+    for ch in name.chars() {
+        if ch.is_ascii_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+/// Opens `/tmp/perf-<pid>.map` without following symlinks or blocking on FIFOs, then verifies
+/// via `fstat` that the open descriptor is a private regular file owned by the current EUID.
+#[cfg(unix)]
+fn open_verified_perf_map_file(path: &str) -> Option<File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    // SAFETY: `geteuid` is always safe to call on Unix.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file() || meta.uid() != euid || meta.nlink() != 1 {
+        return None;
+    }
+    Some(file)
+}
+
 /// Appends Linux `perf` map entries (`<hex_addr> <hex_size> <symbol>\n`) to `/tmp/perf-<pid>.map`.
 fn write_perf_map_entries(inner: &ModuleInner) {
     #[cfg(unix)]
     {
         use std::fmt::Write as _;
         use std::io::Write as _;
-        static PERF_MAP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        use std::sync::Mutex;
+
+        static PERF_MAP_FILE: OnceLock<Mutex<(u32, Option<File>)>> = OnceLock::new();
 
         let syms = inner.symtab();
         if syms.is_empty() {
@@ -1028,11 +1065,13 @@ fn write_perf_map_entries(inner: &ModuleInner) {
                 continue;
             }
             if let Some(ref name) = sym.name {
-                let _ = writeln!(
+                let _ = write!(
                     buf,
-                    "{:x} {:x} wasm[mod{}]::func[{}]::{}",
-                    sym.start_addr, size, inner.id, sym.func_index, name
+                    "{:x} {:x} wasm[mod{}]::func[{}]::",
+                    sym.start_addr, size, inner.id, sym.func_index
                 );
+                push_sanitized_perf_symbol(&mut buf, name);
+                buf.push('\n');
             } else {
                 let _ = writeln!(
                     buf,
@@ -1044,13 +1083,17 @@ fn write_perf_map_entries(inner: &ModuleInner) {
         if buf.is_empty() {
             return;
         }
-        let path = format!("/tmp/perf-{}.map", std::process::id());
-        let _guard = PERF_MAP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
+        let pid = std::process::id();
+        let lock = PERF_MAP_FILE.get_or_init(|| {
+            let path = format!("/tmp/perf-{pid}.map");
+            Mutex::new((pid, open_verified_perf_map_file(&path)))
+        });
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 != pid {
+            let path = format!("/tmp/perf-{pid}.map");
+            *guard = (pid, open_verified_perf_map_file(&path));
+        }
+        if let Some(ref mut f) = guard.1 {
             let _ = f.write_all(buf.as_bytes());
         }
     }
@@ -2463,5 +2506,68 @@ mod tests {
                 assert!(!id.is_empty());
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn perf_map_open_rejects_special_files_and_sanitizes_control_bytes() {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+        let dir = std::env::temp_dir().join(format!(
+            "wtime-perf-unit-{}-{}",
+            std::process::id(),
+            NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Symlink -> rejected.
+        let target = dir.join("target");
+        std::fs::write(&target, "keep").unwrap();
+        let link = dir.join("symlink.map");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_verified_perf_map_file(link.to_str().unwrap()).is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+
+        // 2. FIFO without reader -> rejected without blocking; FIFO with open reader -> rejected by fstat.
+        let fifo = dir.join("fifo.map");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(open_verified_perf_map_file(fifo.to_str().unwrap()).is_none());
+        let _reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        assert!(open_verified_perf_map_file(fifo.to_str().unwrap()).is_none());
+        drop(_reader);
+
+        // 3. Hardlink (`nlink > 1`) -> rejected.
+        let hard_a = dir.join("hard_a");
+        let hard_b = dir.join("hard_b");
+        std::fs::write(&hard_a, "x").unwrap();
+        std::fs::hard_link(&hard_a, &hard_b).unwrap();
+        assert!(open_verified_perf_map_file(hard_b.to_str().unwrap()).is_none());
+
+        // 4. Directory -> rejected.
+        let subdir = dir.join("subdir.map");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(open_verified_perf_map_file(subdir.to_str().unwrap()).is_none());
+
+        // 5. Fresh regular file -> accepted with private 0o600 permissions.
+        let good = dir.join("good.map");
+        let file = open_verified_perf_map_file(good.to_str().unwrap())
+            .expect("fresh regular file should open cleanly");
+        let meta = file.metadata().unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        drop(file);
+
+        // 6. Control-character sanitization replaces all `b < 0x20 || b == 0x7f` with `_`.
+        let mut out = String::new();
+        push_sanitized_perf_symbol(&mut out, "a\nb\rc\0d\x1fe\x7ff λ");
+        assert_eq!(out, "a_b_c_d_e_f λ");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

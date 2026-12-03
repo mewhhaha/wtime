@@ -346,8 +346,11 @@ pub struct StoreInner {
     pub(crate) stamped_floor_is_os_bound: bool,
     pub(crate) types_snapshot: Arc<[CanonTypeInfo]>,
     pub(crate) synced_types_version: u64,
-    pub(crate) code_ranges_snapshot: Arc<[RegisteredCodeRange]>,
-    pub(crate) synced_code_ranges_version: u64,
+    /// Sorted, deduplicated code ranges for all modules instantiated in this `Store`.
+    /// Every entry's backing `LoadedSo` is retained by `self.instances[..].module`
+    /// (`Arc<ModuleInner>`) for the entire lifetime of this `Store`.
+    pub(crate) pinned_code_ranges: Box<[RegisteredCodeRange]>,
+    pub(crate) pinned_code_ranges_instances_len: usize,
     pub(crate) _pool_guard: Option<PoolStoreGuard>,
     pub(crate) _epoch_guard: Option<crate::config::EpochStoreGuard>,
 }
@@ -376,17 +379,6 @@ impl StoreInner {
             );
             let ver = engine.inner.types_version.load(Ordering::Acquire);
             (reg.descs_ptr(), reg.len() as u64, snap, ver)
-        };
-        let (code_ranges_snapshot, synced_code_ranges_version) = {
-            let snap = Arc::clone(
-                &*engine
-                    .inner
-                    .code_ranges_snapshot
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
-            let ver = engine.inner.code_ranges_version.load(Ordering::Acquire);
-            (snap, ver)
         };
 
         let nursery_base = gc.nursery_base();
@@ -469,8 +461,8 @@ impl StoreInner {
             stamped_floor_is_os_bound: false,
             types_snapshot,
             synced_types_version,
-            code_ranges_snapshot,
-            synced_code_ranges_version,
+            pinned_code_ranges: Box::new([]),
+            pinned_code_ranges_instances_len: 0,
             _pool_guard: None,
             _epoch_guard: epoch_guard,
         }))
@@ -551,31 +543,72 @@ impl StoreInner {
         &self.types_snapshot[cid as usize]
     }
 
+    /// Synchronizes `self.pinned_code_ranges` with `self.instances`, updating any active
+    /// `ActiveWasmFrame` on the current thread before replacing the previous slice allocation.
     #[inline]
-    pub(crate) fn sync_code_ranges(&mut self) -> Arc<[RegisteredCodeRange]> {
-        let cur_ver = self
-            .engine
-            .inner
-            .code_ranges_version
-            .load(Ordering::Acquire);
-        if cur_ver != self.synced_code_ranges_version {
-            let snap = Arc::clone(
-                &*self
-                    .engine
-                    .inner
-                    .code_ranges_snapshot
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner()),
-            );
-            let final_ver = self
-                .engine
-                .inner
-                .code_ranges_version
-                .load(Ordering::Acquire);
-            self.code_ranges_snapshot = snap;
-            self.synced_code_ranges_version = final_ver;
+    pub(crate) fn sync_pinned_code_ranges(&mut self) {
+        if self.pinned_code_ranges_instances_len == self.instances.len() {
+            return;
         }
-        Arc::clone(&self.code_ranges_snapshot)
+        self.sync_pinned_code_ranges_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_pinned_code_ranges_slow(&mut self) {
+        let start_idx = self
+            .pinned_code_ranges_instances_len
+            .min(self.instances.len());
+        let mut merged: Option<Vec<RegisteredCodeRange>> = None;
+        for inst in &self.instances[start_idx..] {
+            let d = &inst.module.inner.so.desc;
+            if d.code_start == 0 || d.code_end <= d.code_start {
+                continue;
+            }
+            let range = RegisteredCodeRange {
+                code_start: d.code_start,
+                code_end: d.code_end,
+                safepoint_header: d.safepoint_header,
+            };
+            let existing = merged.as_deref().unwrap_or(&self.pinned_code_ranges);
+            let pos = existing.partition_point(|r| r.code_start < range.code_start);
+            if existing
+                .get(pos)
+                .is_some_and(|r| r.code_start == range.code_start && r.code_end == range.code_end)
+            {
+                continue;
+            }
+            let vec = merged.get_or_insert_with(|| {
+                let mut v = Vec::with_capacity(self.pinned_code_ranges.len() + 1);
+                v.extend_from_slice(&self.pinned_code_ranges);
+                v
+            });
+            let ins_pos = vec.partition_point(|r| r.code_start < range.code_start);
+            vec.insert(ins_pos, range);
+        }
+        if let Some(vec) = merged {
+            let new_ranges = vec.into_boxed_slice();
+            let store_state_ptr = std::ptr::addr_of_mut!(self.state);
+            // Update every active frame on the current thread for this Store BEFORE dropping
+            // the previous `self.pinned_code_ranges` buffer.
+            unsafe {
+                crate::signal::update_active_frames_code_ranges(
+                    store_state_ptr,
+                    new_ranges.as_ptr(),
+                    new_ranges.len(),
+                );
+            }
+            self.pinned_code_ranges = new_ranges;
+        }
+        self.pinned_code_ranges_instances_len = self.instances.len();
+    }
+
+    #[inline]
+    pub(crate) fn pinned_code_ranges_raw(&self) -> (*const RegisteredCodeRange, usize) {
+        (
+            self.pinned_code_ranges.as_ptr(),
+            self.pinned_code_ranges.len(),
+        )
     }
 
     pub(crate) fn drain_dropped_owned_roots(&mut self) {
@@ -893,7 +926,8 @@ impl StoreInner {
         chain_ptr: u64,
         extra_leading_pc: Option<usize>,
     ) -> WasmBacktrace {
-        let code_ranges = self.sync_code_ranges();
+        self.sync_pinned_code_ranges();
+        let code_ranges = &self.pinned_code_ranges;
         let mut pcs: Vec<usize> = Vec::new();
         if let Some(pc) = extra_leading_pc
             && pc != 0
@@ -1029,7 +1063,7 @@ pub(crate) fn current_os_thread_stack_bounds() -> Option<(usize, usize)> {
                     let mut stack_size: usize = 0;
                     let rc = libc::pthread_attr_getstack(&attr, &mut stack_addr, &mut stack_size);
                     libc::pthread_attr_destroy(&mut attr);
-                    if rc == 0 && !stack_addr.is_null() && stack_size > 256 * 1024 {
+                    if rc == 0 && !stack_addr.is_null() && stack_size > 0 {
                         let lo = stack_addr as usize;
                         Some((lo, lo.saturating_add(stack_size)))
                     } else {
@@ -1060,11 +1094,21 @@ fn current_thread_stack_floor_info(
         && sp_approx >= lo
         && sp_approx <= hi
     {
-        // Running on the OS thread stack: keep 128 KiB headroom above the guard page.
-        let os_floor = lo.saturating_add(128 * 1024);
-        let cfg_floor = sp_approx.saturating_sub(max_span);
-        let is_os_bound = hi.saturating_sub(lo) <= max_span.saturating_add(128 * 1024);
-        return (os_floor.max(cfg_floor) as u64, Some((lo, hi)), is_os_bound);
+        let stack_size = hi.saturating_sub(lo);
+        if stack_size > 256 * 1024 {
+            // Running on the OS thread stack: keep 128 KiB headroom above the guard page.
+            let os_floor = lo.saturating_add(128 * 1024);
+            let cfg_floor = sp_approx.saturating_sub(max_span);
+            let is_os_bound = stack_size <= max_span.saturating_add(128 * 1024);
+            return (os_floor.max(cfg_floor) as u64, Some((lo, hi)), is_os_bound);
+        }
+        // Small OS thread stack (<= 256 KiB): preserve OS bounds on `ActiveWasmFrame` so
+        // guard-page classification and stack-scan lower bounds stay exact.
+        return (
+            sp_approx.saturating_sub(max_span) as u64,
+            Some((lo, hi)),
+            false,
+        );
     }
     // Running on a custom fiber stack (e.g. Scriptw's 64 MiB fiber): bound below current RSP.
     (sp_approx.saturating_sub(max_span) as u64, None, false)

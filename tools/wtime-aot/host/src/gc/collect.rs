@@ -497,8 +497,8 @@ pub(super) unsafe fn collect_minor_gc(
     reserved_old_cap: usize,
 ) {
     store.sync_type_descs();
+    store.sync_pinned_code_ranges();
     let types_snap = Arc::clone(&store.types_snapshot);
-    let code_ranges = store.sync_code_ranges();
 
     let old_is_b = store.gc.old_active_is_b;
     let old_space_start = store.gc.old_space_start(old_is_b);
@@ -546,7 +546,7 @@ pub(super) unsafe fn collect_minor_gc(
             &store.tables,
             &mut store.gc.host_roots,
             &store.gc.exn_objects,
-            &code_ranges,
+            &store.pinned_code_ranges,
             gc_call_ret_rsp,
             true,
             scan_host_roots,
@@ -911,8 +911,8 @@ pub(super) unsafe fn collect_major_gc(
     let to_base = store.gc.old_base(to_is_b);
 
     store.sync_type_descs();
+    store.sync_pinned_code_ranges();
     let types_snap = Arc::clone(&store.types_snapshot);
-    let code_ranges = store.sync_code_ranges();
 
     let mut extern_live = vec![false; store.gc.extern_arena.len()];
     store.gc.old_weak_tables.clear();
@@ -951,7 +951,7 @@ pub(super) unsafe fn collect_major_gc(
             &store.tables,
             &mut store.gc.host_roots,
             &store.gc.exn_objects,
-            &code_ranges,
+            &store.pinned_code_ranges,
             gc_call_ret_rsp,
             false,
             true,

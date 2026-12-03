@@ -12,10 +12,13 @@
 //!   cleanly (the deadline thread re-applies `interrupt()` shortly after).
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence, fence,
+};
 use std::sync::{Arc, Mutex, Once};
 
 use crate::abi::{GcStackChainNode, SafepointHeader, StoreState, TRAP_INTERRUPT_CODE};
+use crate::config::RegisteredCodeRange;
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy)]
@@ -49,6 +52,16 @@ pub(crate) struct ActiveWasmFrame {
     pub(crate) trap_code: u32,
     /// Lower bound of the current OS thread stack (0 if unknown / custom fiber) for stack-guard classification.
     pub(crate) stack_lo: usize,
+    /// Upper bound of the current OS thread stack (0 if unknown / custom fiber) for stack-scan validation.
+    pub(crate) stack_hi: usize,
+    /// Stamped Wasm stack floor (known readable lower bound when OS stack bounds are unavailable).
+    pub(crate) stack_floor: usize,
+    /// Pointer to the active `Store`'s pinned, sorted `RegisteredCodeRange` slice.
+    /// Every entry's backing `LoadedSo` is retained by `StoreInner::instances` for the
+    /// lifetime of this frame.
+    pub(crate) code_ranges_ptr: AtomicUsize,
+    /// Number of entries in `code_ranges_ptr`.
+    pub(crate) code_ranges_len: AtomicUsize,
     /// Number of valid raw PCs recorded in `backtrace_pcs` on signal unwind (`0` on normal return).
     pub(crate) backtrace_len: usize,
     pub(crate) backtrace_pcs: std::mem::MaybeUninit<[usize; MAX_BACKTRACE_FRAMES]>,
@@ -180,6 +193,80 @@ pub(crate) unsafe fn pop_active_frame(frame: *mut ActiveWasmFrame) {
     });
 }
 
+/// Updates the pinned code-range slice pointer/length on every `ActiveWasmFrame` on the
+/// current thread belonging to `store_ptr`, before the previous slice allocation is dropped.
+pub(crate) unsafe fn update_active_frames_code_ranges(
+    store_ptr: *mut StoreState,
+    ptr: *const RegisteredCodeRange,
+    len: usize,
+) {
+    ACTIVE_FRAME.with(|slot| {
+        let mut cur = slot.get();
+        while !cur.is_null() {
+            // SAFETY: Every frame in the thread-local linked list is live on the current stack.
+            let frame = unsafe { &*cur };
+            if frame.store_ptr == store_ptr {
+                // Clear length first so an asynchronous same-thread signal never observes a
+                // mismatched `(ptr, len)` pair while updating the pointer.
+                frame.code_ranges_len.store(0, Ordering::Release);
+                compiler_fence(Ordering::SeqCst);
+                frame.code_ranges_ptr.store(ptr as usize, Ordering::Relaxed);
+                compiler_fence(Ordering::SeqCst);
+                frame.code_ranges_len.store(len, Ordering::Release);
+            }
+            cur = frame.prev;
+        }
+    });
+}
+
+/// Resolves `pc` exclusively against the `Store`-pinned code ranges attached to `frame`
+/// and any enclosing `ActiveWasmFrame` on the current thread.
+///
+/// Because every `ActiveWasmFrame` on the current thread's call stack keeps its owning
+/// `Store` (and therefore every `Arc<ModuleInner>` / `LoadedSo` in its slice) alive for
+/// the entire duration of the signal handler, any returned `safepoint_header` and code
+/// range is guaranteed mapped and readable.
+#[cfg(any(
+    test,
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+#[inline]
+unsafe fn lookup_pinned_code_range(
+    mut frame: *mut ActiveWasmFrame,
+    pc: usize,
+) -> Option<(usize, usize, *const SafepointHeader)> {
+    let mut last_ptr = 0usize;
+    let mut last_len = 0usize;
+    while !frame.is_null() {
+        // SAFETY: `frame` is live on the current thread's call stack.
+        let f = unsafe { &*frame };
+        let len = f.code_ranges_len.load(Ordering::Acquire);
+        if len != 0 {
+            let ptr = f.code_ranges_ptr.load(Ordering::Relaxed);
+            if ptr != 0 && (ptr != last_ptr || len != last_len) {
+                last_ptr = ptr;
+                last_len = len;
+                // SAFETY: `ptr..ptr + len` points to `StoreInner::pinned_code_ranges`, which
+                // stays allocated and immutable while this frame is active.
+                let ranges =
+                    unsafe { std::slice::from_raw_parts(ptr as *const RegisteredCodeRange, len) };
+                let idx = ranges.partition_point(|r| r.code_end <= pc);
+                if let Some(r) = ranges.get(idx)
+                    && pc >= r.code_start
+                    && pc < r.code_end
+                {
+                    return Some((r.code_start, r.code_end, r.safepoint_header));
+                }
+            }
+        }
+        frame = f.prev;
+    }
+    None
+}
+
 // ---- Lock-free signal-safe global registries ----
 // Signal handlers cannot acquire `Mutex`! We maintain compact fixed-capacity atomic-published
 // snapshots (updated under a write mutex outside signal handlers; read lock-free inside handlers).
@@ -191,7 +278,6 @@ struct AddrRange {
     seq: AtomicU64,
     start: AtomicUsize,
     end: AtomicUsize,
-    safepoint_header: AtomicUsize,
 }
 
 impl AddrRange {
@@ -200,46 +286,34 @@ impl AddrRange {
             seq: AtomicU64::new(0),
             start: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
-            safepoint_header: AtomicUsize::new(0),
         }
     }
 
     // Only the writer holding FREE_CODE_SLOTS may publish this slot.
-    fn publish(&self, start: usize, end: usize, safepoint_header: usize) {
+    fn publish(&self, start: usize, end: usize) {
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Release);
         fence(Ordering::Release);
         self.start.store(start, Ordering::Relaxed);
         self.end.store(end, Ordering::Relaxed);
-        self.safepoint_header
-            .store(safepoint_header, Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(2), Ordering::Release);
     }
 
-    fn lookup(&self, pc: usize) -> Option<(usize, usize, *const SafepointHeader)> {
+    fn contains(&self, pc: usize) -> bool {
         // A signal can interrupt the writer itself, so retries must be bounded.
         for _ in 0..64 {
             let seq = self.seq.load(Ordering::Acquire);
             if seq & 1 == 0 {
                 let start = self.start.load(Ordering::Relaxed);
                 let end = self.end.load(Ordering::Relaxed);
-                let sp_hdr = self.safepoint_header.load(Ordering::Relaxed);
                 fence(Ordering::Acquire);
                 if self.seq.load(Ordering::Acquire) == seq {
-                    if start != 0 && start <= pc && pc < end {
-                        return Some((start, end, sp_hdr as *const SafepointHeader));
-                    }
-                    return None;
+                    return start != 0 && start <= pc && pc < end;
                 }
             }
             std::hint::spin_loop();
         }
-        None
-    }
-
-    #[cfg(test)]
-    fn contains(&self, pc: usize) -> bool {
-        self.lookup(pc).is_some()
+        false
     }
 }
 
@@ -248,11 +322,7 @@ static CODE_TABLE: [AddrRange; MAX_GLOBAL_CODE_RANGES] =
 static CODE_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
 static FREE_CODE_SLOTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-pub(crate) fn register_global_code_range(
-    start: usize,
-    end: usize,
-    safepoint_header: *const SafepointHeader,
-) -> crate::Result<usize> {
+pub(crate) fn register_global_code_range(start: usize, end: usize) -> crate::Result<usize> {
     ensure_signal_handlers_installed();
     let mut free = FREE_CODE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     let high_water = CODE_HIGH_WATER.load(Ordering::Relaxed);
@@ -260,7 +330,7 @@ pub(crate) fn register_global_code_range(
     let range = CODE_TABLE
         .get(slot)
         .ok_or_else(|| crate::Error::msg("StoreCdylib signal code range registry is full"))?;
-    range.publish(start, end, safepoint_header as usize);
+    range.publish(start, end);
     if slot == high_water {
         CODE_HIGH_WATER.store(slot + 1, Ordering::Release);
     }
@@ -269,23 +339,20 @@ pub(crate) fn register_global_code_range(
 
 pub(crate) fn unregister_global_code_range(slot: usize) {
     let mut free = FREE_CODE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
-    CODE_TABLE[slot].publish(0, 0, 0);
+    CODE_TABLE[slot].publish(0, 0);
     free.push(slot);
 }
 
-#[inline]
-fn lookup_wasm_code_range(pc: usize) -> Option<(usize, usize, *const SafepointHeader)> {
-    for r in &CODE_TABLE[..CODE_HIGH_WATER.load(Ordering::Acquire)] {
-        if let Some(found) = r.lookup(pc) {
-            return Some(found);
-        }
-    }
-    None
-}
-
+/// Address-range-only fallback predicate for faulting-PC classification; never exposes or
+/// dereferences unpinned module metadata or instruction bytes.
 #[inline]
 fn is_in_wasm_code(pc: usize) -> bool {
-    lookup_wasm_code_range(pc).is_some()
+    for r in &CODE_TABLE[..CODE_HIGH_WATER.load(Ordering::Acquire)] {
+        if r.contains(pc) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Signal-safe entry representing one currently `PROT_NONE`-protected Store memory region.
@@ -654,15 +721,34 @@ pub(crate) unsafe fn is_call_return_pc(code_start: usize, code_end: usize, ret_p
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
+#[inline]
+fn stack_word_in_bounds(addr: usize, stack_low: usize, limit: usize, stack_hi: usize) -> bool {
+    stack_low != 0
+        && addr >= stack_low
+        && addr < limit
+        && limit.saturating_sub(addr) >= std::mem::size_of::<usize>()
+        && (stack_hi == 0 || limit <= stack_hi)
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 unsafe fn walk_safepoint_pcs_signal_safe(
     frame: *mut ActiveWasmFrame,
     len: &mut usize,
     mut cur_ret_rsp: usize,
     stop_rsp: usize,
+    stack_low: usize,
+    stack_hi: usize,
 ) {
-    while cur_ret_rsp != 0 && cur_ret_rsp < stop_rsp && *len < MAX_BACKTRACE_FRAMES {
+    while stack_word_in_bounds(cur_ret_rsp, stack_low, stop_rsp, stack_hi)
+        && *len < MAX_BACKTRACE_FRAMES
+    {
         let ret_pc = unsafe { *(cur_ret_rsp as *const usize) };
-        let Some((code_start, code_end, sp_hdr)) = lookup_wasm_code_range(ret_pc) else {
+        let Some((code_start, code_end, sp_hdr)) =
+            (unsafe { lookup_pinned_code_range(frame, ret_pc) })
+        else {
             break;
         };
         if let Some(frame_off) = unsafe {
@@ -687,9 +773,11 @@ unsafe fn walk_safepoint_pcs_signal_safe(
             let scan_end = stop_rsp.min(cur_ret_rsp.saturating_add(4096));
             let mut probe = cur_ret_rsp.saturating_add(8);
             let mut next_found = 0usize;
-            while probe < scan_end && *len < MAX_BACKTRACE_FRAMES {
+            while stack_word_in_bounds(probe, stack_low, scan_end, stack_hi)
+                && *len < MAX_BACKTRACE_FRAMES
+            {
                 let cand = unsafe { *(probe as *const usize) };
-                if let Some((cs, ce, hdr)) = lookup_wasm_code_range(cand) {
+                if let Some((cs, ce, hdr)) = unsafe { lookup_pinned_code_range(frame, cand) } {
                     if unsafe {
                         crate::gc::safepoints::lookup_safepoint_frame_off_raw(cs, ce, hdr, cand)
                     }
@@ -702,7 +790,10 @@ unsafe fn walk_safepoint_pcs_signal_safe(
                         unsafe { push_bt_pc(frame, len, cand) };
                     }
                 }
-                probe += 8;
+                probe = match probe.checked_add(8) {
+                    Some(next) => next,
+                    None => break,
+                };
             }
             if next_found != 0 {
                 cur_ret_rsp = next_found;
@@ -710,6 +801,21 @@ unsafe fn walk_safepoint_pcs_signal_safe(
                 break;
             }
         }
+    }
+}
+
+/// Captures only the single faulting PC without dereferencing any stack memory (used for
+/// `Trap::StackOverflow` / stack-guard faults where `sp` may lie in an unmapped guard page).
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[inline]
+unsafe fn capture_fault_pc_only_backtrace(frame: *mut ActiveWasmFrame, pc: usize) {
+    let mut len = 0usize;
+    unsafe {
+        push_bt_pc(frame, &mut len, pc);
+        (*frame).backtrace_len = len;
     }
 }
 
@@ -722,18 +828,29 @@ unsafe fn capture_signal_backtrace(frame: *mut ActiveWasmFrame, pc: usize, sp: u
     let mut len = 0usize;
     unsafe { push_bt_pc(frame, &mut len, pc) };
     let store_ptr = unsafe { (*frame).store_ptr };
-    if !store_ptr.is_null() {
+    let stack_lo = unsafe { (*frame).stack_lo };
+    let stack_hi = unsafe { (*frame).stack_hi };
+    let stack_floor = unsafe { (*frame).stack_floor };
+    let stack_low = stack_lo.max(stack_floor);
+    if !store_ptr.is_null() && stack_low != 0 {
         let stop_rsp = unsafe { (*store_ptr).gc_walk_stop_rsp as usize };
-        if sp != 0 && stop_rsp > sp && stop_rsp - sp <= 16 * 1024 * 1024 {
+        if sp != 0
+            && sp >= stack_low
+            && sp < stop_rsp
+            && stop_rsp - sp <= 16 * 1024 * 1024
+            && (stack_hi == 0 || stop_rsp <= stack_hi)
+        {
             // Find the innermost call-site return address above the faulting leaf frame,
             // then switch to exact SafepointsV3/legacy frame-size stepping up to `stop_rsp`.
-            let scan_start = (sp + 7) & !7;
+            let scan_start = sp.saturating_add(7) & !7;
             let scan_end = stop_rsp.min(scan_start.saturating_add(4096));
             let mut found_ret_rsp = 0usize;
             let mut probe = scan_start;
-            while probe < scan_end {
+            while stack_word_in_bounds(probe, stack_low, scan_end, stack_hi) {
                 let candidate_pc = unsafe { *(probe as *const usize) };
-                if let Some((cs, ce, hdr)) = lookup_wasm_code_range(candidate_pc) {
+                if let Some((cs, ce, hdr)) =
+                    unsafe { lookup_pinned_code_range(frame, candidate_pc) }
+                {
                     let is_sp = unsafe {
                         crate::gc::safepoints::lookup_safepoint_frame_off_raw(
                             cs,
@@ -750,30 +867,58 @@ unsafe fn capture_signal_backtrace(frame: *mut ActiveWasmFrame, pc: usize, sp: u
                         break;
                     }
                 }
-                probe += 8;
+                probe = match probe.checked_add(8) {
+                    Some(next) => next,
+                    None => break,
+                };
             }
             if found_ret_rsp != 0 {
-                unsafe { walk_safepoint_pcs_signal_safe(frame, &mut len, found_ret_rsp, stop_rsp) };
-            } else if lr != 0 && lr != pc && is_in_wasm_code(lr) {
+                unsafe {
+                    walk_safepoint_pcs_signal_safe(
+                        frame,
+                        &mut len,
+                        found_ret_rsp,
+                        stop_rsp,
+                        stack_low,
+                        stack_hi,
+                    );
+                }
+            } else if lr != 0
+                && lr != pc
+                && unsafe { lookup_pinned_code_range(frame, lr).is_some() }
+            {
                 // AArch64 leaf function whose return address is still in X30 (LR).
                 unsafe { push_bt_pc(frame, &mut len, lr) };
             }
         }
         // Walk paused outer Wasm stack segments across reentrant Wasm -> Host -> Wasm calls.
-        let mut chain_ptr = unsafe { (*store_ptr).gc_stack_chain };
-        while chain_ptr != 0 && len < MAX_BACKTRACE_FRAMES {
+        let mut chain_ptr = unsafe { (*store_ptr).gc_stack_chain as usize };
+        let mut chain_steps = 0usize;
+        while chain_ptr != 0 && len < MAX_BACKTRACE_FRAMES && chain_steps < MAX_BACKTRACE_FRAMES {
+            if chain_ptr < stack_low
+                || (stack_hi != 0
+                    && chain_ptr
+                        .checked_add(std::mem::size_of::<GcStackChainNode>())
+                        .is_none_or(|end| end > stack_hi))
+            {
+                break;
+            }
             let node = unsafe { *(chain_ptr as *const GcStackChainNode) };
-            if node.outer_paused_ret_rsp != 0 && node.outer_stop_rsp != 0 {
+            let outer_ret = node.outer_paused_ret_rsp as usize;
+            let outer_stop = node.outer_stop_rsp as usize;
+            if stack_word_in_bounds(outer_ret, stack_low, outer_stop, stack_hi) {
                 unsafe {
                     walk_safepoint_pcs_signal_safe(
-                        frame,
-                        &mut len,
-                        node.outer_paused_ret_rsp as usize,
-                        node.outer_stop_rsp as usize,
+                        frame, &mut len, outer_ret, outer_stop, stack_low, stack_hi,
                     );
                 }
             }
-            chain_ptr = node.prev_chain;
+            let next_chain = node.prev_chain as usize;
+            if next_chain == chain_ptr {
+                break;
+            }
+            chain_ptr = next_chain;
+            chain_steps += 1;
         }
     }
     unsafe { (*frame).backtrace_len = len };
@@ -794,7 +939,12 @@ unsafe extern "C" fn trap_signal_handler(
     } else {
         0
     };
-    let in_wasm = is_in_wasm_code(pc);
+    let frame = ACTIVE_FRAME.with(|c| c.get());
+    let in_wasm = if !frame.is_null() {
+        (unsafe { lookup_pinned_code_range(frame, pc).is_some() }) || is_in_wasm_code(pc)
+    } else {
+        false
+    };
 
     // 1. Check if this protection fault hit an `InterruptHandle`-protected region.
     if matches!(sig, libc::SIGSEGV | libc::SIGBUS) && fault_addr != 0 {
@@ -819,7 +969,6 @@ unsafe extern "C" fn trap_signal_handler(
                     return;
                 }
                 // Wasm code hit the interrupt: unwind via active frame with `Trap::Interrupt`.
-                let frame = ACTIVE_FRAME.with(|c| c.get());
                 if !frame.is_null() {
                     unsafe {
                         capture_signal_backtrace(frame, pc, sp, lr);
@@ -832,47 +981,48 @@ unsafe extern "C" fn trap_signal_handler(
     }
 
     // 2. If RIP is inside compiled Wasm code and we have an active frame, unwind with the exact trap.
-    if in_wasm {
-        let frame = ACTIVE_FRAME.with(|c| c.get());
-        if !frame.is_null() {
-            let stack_lo = unsafe { (*frame).stack_lo };
-            let is_stack_guard_fault = matches!(sig, libc::SIGSEGV | libc::SIGBUS)
-                && fault_addr >= 4096
-                && ((stack_lo != 0
-                    && fault_addr < stack_lo
-                    && stack_lo.saturating_sub(fault_addr) <= 256 * 1024)
-                    || (sp != 0 && fault_addr <= sp && sp.saturating_sub(fault_addr) <= 4096));
-            let code: u32 = match sig {
-                libc::SIGSEGV | libc::SIGBUS => {
-                    if is_stack_guard_fault {
-                        wtime_aot::x64::TRAP_CALL_STACK as u32
-                    } else if fault_addr < 4096 {
-                        wtime_aot::x64::TRAP_UNREACHABLE as u32
-                    } else {
-                        wtime_aot::x64::TRAP_OOB as u32
-                    }
+    if in_wasm && !frame.is_null() {
+        let stack_lo = unsafe { (*frame).stack_lo };
+        let is_stack_guard_fault = matches!(sig, libc::SIGSEGV | libc::SIGBUS)
+            && fault_addr >= 4096
+            && ((stack_lo != 0
+                && fault_addr < stack_lo
+                && stack_lo.saturating_sub(fault_addr) <= 256 * 1024)
+                || (sp != 0 && sp.abs_diff(fault_addr) <= 4096));
+        let code: u32 = match sig {
+            libc::SIGSEGV | libc::SIGBUS => {
+                if is_stack_guard_fault {
+                    wtime_aot::x64::TRAP_CALL_STACK as u32
+                } else if fault_addr < 4096 {
+                    wtime_aot::x64::TRAP_UNREACHABLE as u32
+                } else {
+                    wtime_aot::x64::TRAP_OOB as u32
                 }
-                libc::SIGFPE => wtime_aot::x64::TRAP_DIV_ZERO as u32,
-                libc::SIGILL | libc::SIGTRAP => {
-                    let store_ptr = unsafe { (*frame).store_ptr };
-                    let stored = if !store_ptr.is_null() {
-                        unsafe { (*store_ptr).last_trap_code }
-                    } else {
-                        0
-                    };
-                    if stored != 0 {
-                        stored
-                    } else {
-                        wtime_aot::x64::TRAP_UNREACHABLE as u32
-                    }
-                }
-                _ => wtime_aot::x64::TRAP_UNREACHABLE as u32,
-            };
-            unsafe {
-                capture_signal_backtrace(frame, pc, sp, lr);
-                (*frame).trap_code = code;
-                siglongjmp((*frame).jmp_buf.as_mut_ptr(), 1);
             }
+            libc::SIGFPE => wtime_aot::x64::TRAP_DIV_ZERO as u32,
+            libc::SIGILL | libc::SIGTRAP => {
+                let store_ptr = unsafe { (*frame).store_ptr };
+                let stored = if !store_ptr.is_null() {
+                    unsafe { (*store_ptr).last_trap_code }
+                } else {
+                    0
+                };
+                if stored != 0 {
+                    stored
+                } else {
+                    wtime_aot::x64::TRAP_UNREACHABLE as u32
+                }
+            }
+            _ => wtime_aot::x64::TRAP_UNREACHABLE as u32,
+        };
+        unsafe {
+            if code == wtime_aot::x64::TRAP_CALL_STACK as u32 {
+                capture_fault_pc_only_backtrace(frame, pc);
+            } else {
+                capture_signal_backtrace(frame, pc, sp, lr);
+            }
+            (*frame).trap_code = code;
+            siglongjmp((*frame).jmp_buf.as_mut_ptr(), 1);
         }
     }
 
@@ -919,9 +1069,9 @@ mod tests {
             scope.spawn(|| {
                 start.wait();
                 for _ in 0..100_000 {
-                    slot.publish(10, 20, 0);
-                    slot.publish(0, 0, 0);
-                    slot.publish(30, 40, 0);
+                    slot.publish(10, 20);
+                    slot.publish(0, 0);
+                    slot.publish(30, 40);
                 }
             });
             start.wait();
@@ -955,5 +1105,146 @@ mod tests {
         handle.interrupt();
         assert!(handle.is_interrupted());
         handle.cancel();
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn signal_backtrace_uses_only_pinned_ranges_and_validated_stack_bounds() {
+        let page = crate::memory::host_page_size();
+        // Map a 2-page region: [guard_page (PROT_NONE) | stack_page (PROT_READ|PROT_WRITE)].
+        let two_pages = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(two_pages, libc::MAP_FAILED);
+        assert_eq!(
+            unsafe { libc::mprotect(two_pages, page, libc::PROT_NONE) },
+            0
+        );
+
+        // Also map an unrelated PROT_NONE range and register it ONLY in global CODE_TABLE
+        // (never in the active frame's pinned code ranges).
+        let unpinned_page = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(unpinned_page, libc::MAP_FAILED);
+        let unpinned_start = unpinned_page as usize;
+        let unpinned_end = unpinned_start + page;
+        let global_slot = register_global_code_range(unpinned_start, unpinned_end).unwrap();
+
+        // Construct a tiny readable fake "code" buffer containing a valid call-return pattern
+        // so non-GC call-return detection accepts `pinned_ret_pc`.
+        #[cfg(target_arch = "x86_64")]
+        let fake_code: [u8; 32] = {
+            let mut buf = [0x90u8; 32];
+            buf[3] = 0xE8; // `call rel32` ending at offset 8
+            buf
+        };
+        #[cfg(target_arch = "aarch64")]
+        let fake_code: [u32; 8] = {
+            let mut buf = [0xD503_201Fu32; 8]; // NOP
+            buf[1] = 0x9400_0001; // `bl +4` ending at byte offset 8
+            buf
+        };
+        let pinned_start = fake_code.as_ptr() as usize;
+        let pinned_end = pinned_start + std::mem::size_of_val(&fake_code);
+        let fault_pc = pinned_start + 16;
+        let pinned_ret_pc = pinned_start + 8;
+        let pinned_ranges = [RegisteredCodeRange {
+            code_start: pinned_start,
+            code_end: pinned_end,
+            safepoint_header: std::ptr::null(),
+        }];
+
+        let stack_page = two_pages as usize + page;
+        let stack_hi = stack_page + page;
+        let stop_rsp = stack_page + 128;
+        let sp = stack_page + 32;
+        // Write a bogus unpinned PC (pointing into PROT_NONE!) before the real pinned return PC.
+        let bogus_unpinned_pc = unpinned_start + 16;
+        unsafe {
+            *(sp as *mut usize) = bogus_unpinned_pc;
+            *((sp + 8) as *mut usize) = pinned_ret_pc;
+        }
+
+        let engine = crate::Engine::default();
+        let mut store = crate::Store::new(&engine, ());
+        let store_state_ptr = std::ptr::addr_of_mut!(store.inner.state);
+        unsafe {
+            (*store_state_ptr).gc_walk_stop_rsp = stop_rsp as u64;
+            (*store_state_ptr).gc_stack_chain = 0;
+        }
+
+        let mut frame = ActiveWasmFrame {
+            prev: std::ptr::null_mut(),
+            jmp_buf: std::mem::MaybeUninit::uninit(),
+            store_ptr: store_state_ptr,
+            trap_code: 0,
+            stack_lo: stack_page,
+            stack_hi,
+            stack_floor: stack_page,
+            code_ranges_ptr: AtomicUsize::new(pinned_ranges.as_ptr() as usize),
+            code_ranges_len: AtomicUsize::new(pinned_ranges.len()),
+            backtrace_len: 0,
+            backtrace_pcs: std::mem::MaybeUninit::uninit(),
+        };
+
+        // 1. Valid `sp` inside readable stack: ignores `bogus_unpinned_pc` without dereferencing
+        //    its PROT_NONE mapping, and still captures `pinned_ret_pc`.
+        unsafe { capture_signal_backtrace(&mut frame, fault_pc, sp, 0) };
+        let pcs = unsafe {
+            std::slice::from_raw_parts(
+                frame.backtrace_pcs.as_ptr().cast::<usize>(),
+                frame.backtrace_len,
+            )
+        };
+        assert_eq!(pcs, &[fault_pc, pinned_ret_pc]);
+
+        // 2. Out-of-bounds `sp` inside the PROT_NONE guard page (below `stack_lo` while still
+        //    within 16 MiB of `stop_rsp`): must NOT dereference guard memory and must record only
+        //    the single faulting PC.
+        frame.backtrace_len = 0;
+        let guard_sp = two_pages as usize + 64;
+        unsafe { capture_signal_backtrace(&mut frame, fault_pc, guard_sp, 0) };
+        let pcs = unsafe {
+            std::slice::from_raw_parts(
+                frame.backtrace_pcs.as_ptr().cast::<usize>(),
+                frame.backtrace_len,
+            )
+        };
+        assert_eq!(pcs, &[fault_pc]);
+
+        // 3. `capture_fault_pc_only_backtrace` records only the single faulting PC.
+        frame.backtrace_len = 0;
+        unsafe { capture_fault_pc_only_backtrace(&mut frame, fault_pc) };
+        let pcs = unsafe {
+            std::slice::from_raw_parts(
+                frame.backtrace_pcs.as_ptr().cast::<usize>(),
+                frame.backtrace_len,
+            )
+        };
+        assert_eq!(pcs, &[fault_pc]);
+
+        unregister_global_code_range(global_slot);
+        unsafe {
+            let _ = libc::munmap(unpinned_page, page);
+            let _ = libc::munmap(two_pages, page * 2);
+        }
     }
 }

@@ -895,3 +895,400 @@ fn epoch_interruption_preempts_live_native_loop_and_blocks_until_raised() {
     drop(store);
     assert_eq!(engine.registered_epoch_store_count(), 0);
 }
+
+#[test]
+fn signal_backtrace_pins_store_modules_during_concurrent_unmap_and_ignores_unrelated_stack_words() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use wtime_aot_host::Caller;
+
+    let engine = Engine::default();
+    // Non-GC module (uses raw stack-word scanning during signal backtrace capture) and GC module
+    // (uses SafepointsV3 tables) whose trapping leaf arms `PROT_NONE` interrupt on linear memory
+    // and faults with a real hardware `SIGSEGV` inside `trap_signal_handler`.
+    let non_gc_mod = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (type $fn2 (func (param i64 i64) (result i32)))
+                (import "env" "arm_interrupt" (func $arm_interrupt (result i32)))
+                (memory 1 1)
+                (table (export "t") 1 funcref)
+                (elem (i32.const 0) $inner_trap)
+                (func $inner_trap (export "inner_trap") (type $fn2)
+                    (local $a i64)
+                    (local $b i64)
+                    (local.set $a (local.get 0))
+                    (local.set $b (local.get 1))
+                    (drop (call $arm_interrupt))
+                    (i32.add
+                        (i32.wrap_i64 (i64.xor (local.get $a) (local.get $b)))
+                        (i32.load (i32.const 0))))
+                (func (export "outer_trap") (param i64 i64) (result i32)
+                    (i32.add
+                        (i32.const 1)
+                        (call_indirect (type $fn2) (local.get 0) (local.get 1) (i32.const 0)))))"#,
+        ),
+    )
+    .unwrap();
+    let gc_mod = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (type $box (struct (field i64)))
+                (type $fn1 (func (param i64) (result i32)))
+                (import "env" "arm_interrupt" (func $arm_interrupt (result i32)))
+                (memory 1 1)
+                (table (export "t") 1 funcref)
+                (elem (i32.const 0) $inner_gc)
+                (func $inner_gc (export "inner_gc") (type $fn1)
+                    (local $b (ref $box))
+                    (local.set $b (struct.new $box (local.get 0)))
+                    (drop (call $arm_interrupt))
+                    (i32.add
+                        (i32.wrap_i64 (struct.get $box 0 (local.get $b)))
+                        (i32.load (i32.const 0))))
+                (func (export "outer_gc") (param i64) (result i32)
+                    (i32.add
+                        (i32.const 1)
+                        (call_indirect (type $fn1) (local.get 0) (i32.const 0)))))"#,
+        ),
+    )
+    .unwrap();
+    let other_artifact = engine
+        .precompile_module(&wasm(
+            r#"(module
+                (func $callee (param i32) (result i32)
+                    (i32.add (local.get 0) (i32.const 3)))
+                (func (export "unrelated_fn") (param i32) (result i32)
+                    (i32.add (call $callee (local.get 0)) (i32.const 5))))"#,
+        ))
+        .unwrap();
+
+    // Part A: An unrelated live module's PC passed as stack data must never appear in backtraces.
+    let unrelated = unsafe { Module::deserialize(&engine, &other_artifact) }.unwrap();
+    let unrelated_text = unrelated.text();
+    let unrelated_start = unrelated_text.as_ptr() as usize;
+    let unrelated_pc1 = unrelated_start + (unrelated_text.len() / 2).min(16);
+    let unrelated_pc2 = unrelated_start + unrelated_text.len().saturating_sub(4);
+
+    let mut store = Store::new(&engine, ());
+    let handle = store.interrupt_handle();
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap(
+            "env",
+            "arm_interrupt",
+            move |_caller: Caller<'_, ()>| -> i32 {
+                handle.interrupt();
+                0
+            },
+        )
+        .unwrap();
+    let inst = linker.instantiate(&mut store, &non_gc_mod).unwrap();
+    let gc_inst = linker.instantiate(&mut store, &gc_mod).unwrap();
+    let outer_trap = inst
+        .get_typed_func::<(i64, i64), i32>(&mut store, "outer_trap")
+        .unwrap();
+    let outer_gc = gc_inst
+        .get_typed_func::<i64, i32>(&mut store, "outer_gc")
+        .unwrap();
+
+    let err = outer_trap
+        .call(&mut store, (unrelated_pc1 as i64, unrelated_pc2 as i64))
+        .unwrap_err();
+    store.interrupt_handle().cancel();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
+    let bt = err
+        .wasm_backtrace()
+        .expect("signal trap must carry WasmBacktrace");
+    let names: Vec<Option<&str>> = bt.frames().iter().map(|f| f.func_name()).collect();
+    assert!(
+        names.iter().all(|n| *n != Some("unrelated_fn")),
+        "unrelated module frame leaked into backtrace: {names:?}"
+    );
+    assert_eq!(names, vec![Some("inner_trap"), Some("outer_trap")]);
+    drop(unrelated);
+
+    // Part B: Concurrent drop/unmap of unrelated modules on other threads while trapping &
+    // capturing backtraces (with stale PCs of the churning modules passed on the Wasm stack).
+    let stop = Arc::new(AtomicBool::new(false));
+    let churning_pc = Arc::new(AtomicUsize::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            let stop = Arc::clone(&stop);
+            let churning_pc = Arc::clone(&churning_pc);
+            let engine = &engine;
+            let other_artifact = &other_artifact;
+            scope.spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let m = unsafe { Module::deserialize(engine, other_artifact) }.unwrap();
+                    let text = m.text();
+                    let pc = text.as_ptr() as usize + (text.len() / 2).min(16);
+                    churning_pc.store(pc, Ordering::Release);
+                    drop(m);
+                }
+            });
+        }
+
+        for _ in 0..128 {
+            let stale_pc = churning_pc.load(Ordering::Acquire) as i64;
+            let err = outer_trap
+                .call(&mut store, (stale_pc, stale_pc.wrapping_add(8)))
+                .unwrap_err();
+            store.interrupt_handle().cancel();
+            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
+            let bt = err.wasm_backtrace().expect("non-GC signal backtrace");
+            let names: Vec<Option<&str>> = bt.frames().iter().map(|f| f.func_name()).collect();
+            assert_eq!(names, vec![Some("inner_trap"), Some("outer_trap")]);
+
+            let err = outer_gc.call(&mut store, stale_pc).unwrap_err();
+            store.interrupt_handle().cancel();
+            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
+            let bt = err.wasm_backtrace().expect("GC signal backtrace");
+            let names: Vec<Option<&str>> = bt.frames().iter().map(|f| f.func_name()).collect();
+            assert_eq!(names, vec![Some("inner_gc"), Some("outer_gc")]);
+        }
+        stop.store(true, Ordering::Release);
+    });
+
+    // Part C: Dynamic instantiation inside a host callback while an outer `ActiveWasmFrame` is
+    // live on the same `Store` updates the outer frame's pinned code-range slice safely.
+    let late_mod = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (import "env" "arm_late" (func $arm_late (result i32)))
+                (memory 1 1)
+                (func (export "late_sig") (result i32)
+                    (drop (call $arm_late))
+                    (i32.load (i32.const 0))))"#,
+        ),
+    )
+    .unwrap();
+    let driver_mod = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (type $f0 (func (result i32)))
+                (import "env" "install_late" (func $install_late))
+                (table (export "tbl") 1 funcref)
+                (func (export "drive") (result i32)
+                    (call $install_late)
+                    (call_indirect (type $f0) (i32.const 0))))"#,
+        ),
+    )
+    .unwrap();
+    let mut store2 = Store::new(&engine, ());
+    let handle2 = store2.interrupt_handle();
+    let mut linker2 = Linker::new(&engine);
+    let mut late_linker = Linker::new(&engine);
+    late_linker
+        .func_wrap("env", "arm_late", move |_caller: Caller<'_, ()>| -> i32 {
+            handle2.interrupt();
+            0
+        })
+        .unwrap();
+    let late_clone = late_mod.clone();
+    linker2
+        .func_wrap("env", "install_late", move |mut caller: Caller<'_, ()>| {
+            let late_inst = late_linker.instantiate(&mut caller, &late_clone).unwrap();
+            let late_fn = late_inst.get_func(&mut caller, "late_sig").unwrap();
+            let tbl = caller
+                .get_export("tbl")
+                .and_then(|e| e.into_table())
+                .unwrap();
+            tbl.set(&mut caller, 0, wtime_aot_host::Val::FuncRef(Some(late_fn)))
+                .unwrap();
+        })
+        .unwrap();
+    let driver_inst = linker2.instantiate(&mut store2, &driver_mod).unwrap();
+    let drive = driver_inst
+        .get_typed_func::<(), i32>(&mut store2, "drive")
+        .unwrap();
+    let err = drive.call(&mut store2, ()).unwrap_err();
+    store2.interrupt_handle().cancel();
+    assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
+    let bt = err
+        .wasm_backtrace()
+        .expect("late-instantiated signal trap must carry backtrace");
+    let names: Vec<Option<&str>> = bt.frames().iter().map(|f| f.func_name()).collect();
+    assert_eq!(names, vec![Some("late_sig"), Some("drive")]);
+}
+
+#[cfg(unix)]
+#[test]
+fn stack_guard_overflow_recovers_with_single_frame_fault_pc_backtrace() {
+    // Configure `max_wasm_stack` larger than this worker thread's 192 KiB OS stack so infinite
+    // recursion in `inner_overflow` reaches the real OS `PROT_NONE` stack guard page and enters
+    // `trap_signal_handler` on `SA_ONSTACK` with `sp` at/inside the guard page.
+    let engine = Engine::new(Config::new().max_wasm_stack(2 * 1024 * 1024)).unwrap();
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (type $fn1 (func (param i32) (result i32)))
+                (table (export "t") 1 funcref)
+                (elem (i32.const 0) $inner_overflow)
+                (func $inner_overflow (export "inner_overflow") (type $fn1)
+                    (i32.add
+                        (i32.const 1)
+                        (call $inner_overflow (i32.add (local.get 0) (i32.const 1)))))
+                (func (export "outer_overflow") (param i32) (result i32)
+                    (call_indirect (type $fn1) (local.get 0) (i32.const 0)))
+                (func (export "ping") (result i32)
+                    (i32.const 77)))"#,
+        ),
+    )
+    .unwrap();
+
+    let handle = std::thread::Builder::new()
+        .name("stack-guard-test".to_string())
+        .stack_size(192 * 1024)
+        .spawn(move || {
+            let mut store = Store::new(&engine, ());
+            let inst = Instance::new(&mut store, &module, &[]).unwrap();
+            let outer = inst
+                .get_typed_func::<i32, i32>(&mut store, "outer_overflow")
+                .unwrap();
+            let ping = inst.get_typed_func::<(), i32>(&mut store, "ping").unwrap();
+
+            let err = outer.call(&mut store, 0).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<Trap>(),
+                Some(&Trap::StackOverflow),
+                "stack-guard fault must classify as Trap::StackOverflow, got: {err:?}"
+            );
+            let bt = err
+                .wasm_backtrace()
+                .expect("StackOverflow must carry a 1-frame fault-PC WasmBacktrace");
+            assert_eq!(
+                bt.frames().len(),
+                1,
+                "stack-guard recovery must record only the single faulting PC, got: {bt}"
+            );
+            assert_eq!(
+                bt.frames()[0].func_name(),
+                Some("inner_overflow"),
+                "fault-PC frame must point at inner_overflow (real guard-page fault), got: {bt}"
+            );
+            assert_eq!(ping.call(&mut store, ()).unwrap(), 77);
+        })
+        .unwrap();
+    handle.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn profiler_perf_map_rejects_precreated_symlink() {
+    if !isolated("profiler_perf_map_rejects_precreated_symlink") {
+        return;
+    }
+    let pid = std::process::id();
+    let map_path = format!("/tmp/perf-{pid}.map");
+    let victim_path = format!("/tmp/wtime-perf-symlink-victim-{pid}");
+    let _ = std::fs::remove_file(&map_path);
+    let _ = std::fs::remove_file(&victim_path);
+
+    std::fs::write(&victim_path, "untouched").unwrap();
+    std::os::unix::fs::symlink(&victim_path, &map_path).unwrap();
+
+    let mut cfg = Config::new();
+    cfg.profiler_perf_map(true);
+    let engine = Engine::new(&cfg).unwrap();
+    let _module = Module::new(
+        &engine,
+        wasm(r#"(module (func (export "symlink_probe") (result i32) i32.const 1))"#),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&victim_path).unwrap(),
+        "untouched",
+        "perf-map writer must never follow a precreated symlink"
+    );
+    let _ = std::fs::remove_file(&map_path);
+    let _ = std::fs::remove_file(&victim_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn profiler_perf_map_rejects_precreated_fifo_without_blocking() {
+    if !isolated("profiler_perf_map_rejects_precreated_fifo_without_blocking") {
+        return;
+    }
+    let pid = std::process::id();
+    let map_path = format!("/tmp/perf-{pid}.map");
+    let _ = std::fs::remove_file(&map_path);
+
+    let c_path = std::ffi::CString::new(map_path.as_str()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    let start = std::time::Instant::now();
+    let mut cfg = Config::new();
+    cfg.profiler_perf_map(true);
+    let engine = Engine::new(&cfg).unwrap();
+    let _module = Module::new(
+        &engine,
+        wasm(r#"(module (func (export "fifo_probe") (result i32) i32.const 1))"#),
+    )
+    .unwrap();
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "opening a precreated FIFO at perf-map path must fail non-blocking"
+    );
+    let _ = std::fs::remove_file(&map_path);
+}
+
+#[cfg(unix)]
+#[test]
+fn profiler_perf_map_sanitizes_export_control_characters() {
+    if !isolated("profiler_perf_map_sanitizes_export_control_characters") {
+        return;
+    }
+    let pid = std::process::id();
+    let map_path = format!("/tmp/perf-{pid}.map");
+    let _ = std::fs::remove_file(&map_path);
+
+    let mut cfg = Config::new();
+    cfg.profiler_perf_map(true);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (func (export "bad\0a0 100 fake\0d\00\07\1b\7fname") (result i32)
+                    i32.const 42))"#,
+        ),
+    )
+    .unwrap();
+
+    let contents = std::fs::read_to_string(&map_path).expect("read /tmp/perf-<pid>.map");
+    let lines: Vec<&str> = contents.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "sanitized export name must produce exactly one perf-map line, got: {contents:?}"
+    );
+    let line = lines[0];
+    assert!(
+        !line.bytes().any(|b| b < 0x20 || b == 0x7f),
+        "perf-map line must not contain ASCII control characters: {line:?}"
+    );
+    let mut parts = line.splitn(3, ' ');
+    let addr = usize::from_str_radix(parts.next().unwrap(), 16).unwrap();
+    let size = usize::from_str_radix(parts.next().unwrap(), 16).unwrap();
+    let sym = parts.next().unwrap();
+    let text = module.text();
+    let text_start = text.as_ptr() as usize;
+    let text_end = text_start + text.len();
+    assert!(size > 0 && addr >= text_start && addr + size <= text_end);
+    assert!(
+        sym.ends_with("::bad_0 100 fake_____name"),
+        "unexpected sanitized symbol: {sym:?}"
+    );
+
+    let _ = std::fs::remove_file(&map_path);
+}
