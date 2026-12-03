@@ -454,7 +454,8 @@ fn signal_handler_uses_sa_onstack_and_installs_thread_altstack() {
         let disable = libc::stack_t {
             ss_sp: std::ptr::null_mut(),
             ss_flags: libc::SS_DISABLE,
-            ss_size: 0,
+            // macOS UNIX2003 sigaltstack validates ss_size >= MINSIGSTKSZ even with SS_DISABLE.
+            ss_size: libc::SIGSTKSZ,
         };
         assert_eq!(
             unsafe { libc::sigaltstack(&disable, std::ptr::null_mut()) },

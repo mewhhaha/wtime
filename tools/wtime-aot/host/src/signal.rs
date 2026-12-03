@@ -137,7 +137,9 @@ impl Drop for ThreadAltStack {
                 let disable = libc::stack_t {
                     ss_sp: std::ptr::null_mut(),
                     ss_flags: libc::SS_DISABLE,
-                    ss_size: 0,
+                    // macOS UNIX2003 sigaltstack validates ss_size >= MINSIGSTKSZ even when
+                    // SS_DISABLE is set, returning ENOMEM if ss_size == 0.
+                    ss_size: self.size.max(libc::SIGSTKSZ),
                 };
                 unsafe {
                     let _ = libc::sigaltstack(&disable, std::ptr::null_mut());
