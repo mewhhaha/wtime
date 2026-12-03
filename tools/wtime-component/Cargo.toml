@@ -1,0 +1,18 @@
+[package]
+name = "wtime-component"
+version = "0.1.22"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Standalone WebAssembly Component Model and WASI Preview 2 implementation for wtime-runtime"
+
+# Isolated from the zero-dependency core workspace, like tools/wtime-wasi and tools/wtime-aot.
+[workspace]
+
+[dependencies]
+wtime-types = { path = "../../crates/wtime-types" }
+wtime-decode = { path = "../../crates/wtime-decode" }
+wtime-validate = { path = "../../crates/wtime-validate" }
+wtime-runtime = { path = "../../crates/wtime-runtime" }
+wtime-wasi = { path = "../wtime-wasi" }
