@@ -66,6 +66,15 @@ pub(crate) struct DirEntryInfo {
     pub ino: u64,
 }
 
+/// A single directory entry yielded by [`crate::DirReadCursor::read_batch`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirReadEntry {
+    /// Entry filename (excluding `"."` and `".."`).
+    pub name: String,
+    /// WASI file type classification.
+    pub filetype: FileType,
+}
+
 /// Options passed from WASI `path_open` to [`OsDir::open_path`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OpenPathOptions {
@@ -506,7 +515,11 @@ mod unix_impl {
         raw_os_errno_to_wasi(err)
     }
 
-    fn build_open_flags(opts: OpenPathOptions) -> (libc::c_int, libc::c_uint) {
+    fn build_open_flags(opts: OpenPathOptions) -> Result<(libc::c_int, libc::c_uint), Errno> {
+        #[cfg(not(target_os = "linux"))]
+        if (opts.fdflags & fdflags::RSYNC) != 0 {
+            return Err(Errno::NotSup);
+        }
         let mut flags: libc::c_int = libc::O_CLOEXEC;
         let mode: libc::c_uint;
         if opts.want_dir {
@@ -548,7 +561,7 @@ mod unix_impl {
                 flags |= libc::O_RSYNC;
             }
         }
-        (flags, mode)
+        Ok((flags, mode))
     }
 
     /// Handle referencing either the root `BorrowedFd` itself or an owned opened parent dir FD.
@@ -764,7 +777,7 @@ mod unix_impl {
         let lexical_escapes = path_lexically_escapes(guest_path);
         let mut dir_stack: Vec<OwnedFd> = Vec::new();
         let mut symlink_hops = MAX_SYMLINK_HOPS;
-        let (base_flags, mode) = build_open_flags(opts);
+        let (base_flags, mode) = build_open_flags(opts)?;
 
         while let Some(step) = queue.pop_front() {
             let is_last = queue.is_empty();
@@ -1043,6 +1056,31 @@ mod unix_impl {
             Ok(())
         }
 
+        /// Opens an incremental streaming cursor over this directory's entries via `openat(".")` +
+        /// `fdopendir`, without materializing the entire directory upfront.
+        pub(crate) fn open_cursor(&self) -> Result<OsDirCursor, Errno> {
+            let fresh_fd = openat_raw(
+                self.as_fd(),
+                c".",
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+            )
+            .map_err(raw_os_errno_to_wasi)?;
+
+            let raw_fd = std::os::fd::IntoRawFd::into_raw_fd(fresh_fd);
+            // SAFETY: `raw_fd` is a fresh open directory FD whose ownership transfers to `fdopendir`.
+            let dirp = unsafe { libc::fdopendir(raw_fd) };
+            if dirp.is_null() {
+                let err = last_errno();
+                // SAFETY: `fdopendir` failed so we still own `raw_fd` and must close it.
+                unsafe {
+                    libc::close(raw_fd);
+                }
+                return Err(raw_os_errno_to_wasi(err));
+            }
+            Ok(OsDirCursor { dirp, eof: false })
+        }
+
         /// Reads entries directly from the retained directory descriptor via `openat(".")` +
         /// `fdopendir` + `readdir`, without touching host path strings.
         pub(crate) fn readdir(&self) -> Result<Vec<DirEntryInfo>, Errno> {
@@ -1168,7 +1206,7 @@ mod unix_impl {
             #[cfg(target_os = "linux")]
             {
                 let c_rel = CString::new(guest_path).map_err(|_| Errno::Inval)?;
-                let (mut flags, mode) = build_open_flags(opts);
+                let (mut flags, mode) = build_open_flags(opts)?;
                 if !opts.follow_symlinks {
                     flags |= libc::O_NOFOLLOW;
                 }
@@ -1524,6 +1562,111 @@ mod unix_impl {
         }
     }
 
+    /// Incremental OS directory stream cursor backed by `fdopendir`/`readdir`.
+    pub(crate) struct OsDirCursor {
+        dirp: *mut libc::DIR,
+        eof: bool,
+    }
+
+    // SAFETY: `OsDirCursor` exclusively owns a freshly opened `DIR*` stream from `fdopendir`,
+    // never exposes it concurrently (callers serialize access via `&mut self` / `Mutex`), and
+    // closes it deterministically on EOF or `Drop`.
+    unsafe impl Send for OsDirCursor {}
+
+    impl OsDirCursor {
+        fn close_stream(&mut self) {
+            if !self.dirp.is_null() {
+                // SAFETY: `self.dirp` is exclusively owned by `self` and was returned by `fdopendir`.
+                unsafe {
+                    libc::closedir(self.dirp);
+                }
+                self.dirp = std::ptr::null_mut();
+            }
+            self.eof = true;
+        }
+
+        pub(crate) fn read_batch(
+            &mut self,
+            max_entries: usize,
+            max_bytes: usize,
+        ) -> Result<(Vec<DirReadEntry>, bool), Errno> {
+            if self.eof || self.dirp.is_null() {
+                return Ok((Vec::new(), true));
+            }
+            let max_entries = max_entries.max(1);
+            let max_bytes = max_bytes.max(1);
+            let mut batch = Vec::new();
+            let mut total_bytes = 0usize;
+
+            loop {
+                clear_errno();
+                // SAFETY: `self.dirp` is a valid non-null open `DIR*` owned exclusively by `self`.
+                let ent = unsafe { libc::readdir(self.dirp) };
+                if ent.is_null() {
+                    let err = last_errno();
+                    self.close_stream();
+                    if err != 0 {
+                        return Err(raw_os_errno_to_wasi(err));
+                    }
+                    return Ok((batch, true));
+                }
+                // SAFETY: `ent` is a valid non-null `dirent` pointer from `readdir`, copied out
+                // before the next `readdir`/`closedir` call.
+                let (name_bytes, d_type) = unsafe {
+                    let cstr = CStr::from_ptr((*ent).d_name.as_ptr());
+                    (cstr.to_bytes().to_vec(), (*ent).d_type)
+                };
+                if name_bytes == b"." || name_bytes == b".." {
+                    continue;
+                }
+                let filetype = match d_type {
+                    libc::DT_REG => FileType::RegularFile,
+                    libc::DT_DIR => FileType::Directory,
+                    libc::DT_LNK => FileType::SymbolicLink,
+                    libc::DT_CHR => FileType::CharacterDevice,
+                    libc::DT_BLK => FileType::BlockDevice,
+                    libc::DT_SOCK => FileType::SocketStream,
+                    _ => {
+                        // SAFETY: `self.dirp` is open; `dirfd` borrows its underlying OS fd.
+                        let dfd = unsafe { libc::dirfd(self.dirp) };
+                        if dfd >= 0
+                            && let Ok(c_name) = CString::new(name_bytes.as_slice())
+                            // SAFETY: `dfd` remains open for the duration of this `fstatat` call.
+                            && let Ok(st) =
+                                fstatat_nofollow(unsafe { BorrowedFd::borrow_raw(dfd) }, &c_name)
+                        {
+                            let fs = stat_to_filestat(&st);
+                            match fs.filetype {
+                                1 => FileType::BlockDevice,
+                                2 => FileType::CharacterDevice,
+                                3 => FileType::Directory,
+                                4 => FileType::RegularFile,
+                                5 => FileType::SocketDgram,
+                                6 => FileType::SocketStream,
+                                7 => FileType::SymbolicLink,
+                                _ => FileType::Unknown,
+                            }
+                        } else {
+                            FileType::Unknown
+                        }
+                    }
+                };
+                let name = String::from_utf8_lossy(&name_bytes).into_owned();
+                total_bytes = total_bytes.saturating_add(24usize.saturating_add(name.len()));
+                batch.push(DirReadEntry { name, filetype });
+                if batch.len() >= max_entries || total_bytes >= max_bytes {
+                    return Ok((batch, false));
+                }
+            }
+        }
+    }
+
+    impl Drop for OsDirCursor {
+        fn drop(&mut self) {
+            self.close_stream();
+        }
+    }
+
     #[inline]
     fn clear_errno() {
         #[cfg(target_os = "linux")]
@@ -1692,6 +1835,10 @@ mod unix_impl {
         }
 
         pub(crate) fn set_fdflags(&self, new_flags: u16) -> Result<(), Errno> {
+            #[cfg(not(target_os = "linux"))]
+            if (new_flags & fdflags::RSYNC) != 0 {
+                return Err(Errno::NotSup);
+            }
             let raw_fd = self.file.as_raw_fd();
             // SAFETY: `raw_fd` is a valid open file descriptor.
             let cur = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
@@ -1733,6 +1880,18 @@ mod unix_impl {
         } else {
             None
         }
+    }
+
+    /// Returns `true` if `raw_fd` refers to a Unix pipe/FIFO or socket where only `PIPE_BUF`
+    /// bytes are guaranteed non-blocking after `poll(POLLOUT)`.
+    pub(crate) fn is_pipe_or_socket(raw_fd: libc::c_int) -> bool {
+        // SAFETY: `st` is zero-initialized and populated by `fstat`.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `raw_fd` is queried with `fstat`; errors simply return `false`.
+        if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
+            return false;
+        }
+        matches!(st.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
     }
 
     #[cfg(test)]
@@ -1803,6 +1962,10 @@ mod non_unix_impl {
 
         pub(crate) fn sync_all(&self) -> Result<(), Errno> {
             Ok(())
+        }
+
+        pub(crate) fn open_cursor(&self) -> Result<OsDirCursor, Errno> {
+            Err(Errno::NotSup)
         }
 
         pub(crate) fn readdir(&self) -> Result<Vec<DirEntryInfo>, Errno> {
@@ -1890,6 +2053,18 @@ mod non_unix_impl {
         }
     }
 
+    pub(crate) struct OsDirCursor;
+
+    impl OsDirCursor {
+        pub(crate) fn read_batch(
+            &mut self,
+            _max_entries: usize,
+            _max_bytes: usize,
+        ) -> Result<(Vec<DirReadEntry>, bool), Errno> {
+            Err(Errno::NotSup)
+        }
+    }
+
     #[derive(Debug)]
     pub(crate) struct OsFile {
         file: File,
@@ -1963,10 +2138,10 @@ mod non_unix_impl {
 }
 
 #[cfg(unix)]
-pub(crate) use unix_impl::{OsDir, OsFile, fionread};
+pub(crate) use unix_impl::{OsDir, OsDirCursor, OsFile, fionread, is_pipe_or_socket};
 
 #[cfg(not(unix))]
-pub(crate) use non_unix_impl::{OsDir, OsFile};
+pub(crate) use non_unix_impl::{OsDir, OsDirCursor, OsFile};
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -2544,5 +2719,50 @@ mod tests {
         assert!(jail.join("child").is_dir());
         assert!(jail.join("file.txt").is_file());
         let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn incremental_dir_cursor_streams_bounded_batches() {
+        let root = temp_dir("dir-cursor");
+        let total = 55usize;
+        let mut expected = Vec::with_capacity(total);
+        for i in 0..total {
+            let name = format!("item_{i:03}_stream.txt");
+            fs::write(root.join(&name), b"v").unwrap();
+            expected.push(name);
+        }
+        expected.sort();
+
+        let dir = OsDir::open_preopen(&root).unwrap();
+        let mut cursor = dir.open_cursor().unwrap();
+        let mut collected = Vec::new();
+        let mut batches = 0usize;
+        loop {
+            let (batch, eof) = cursor.read_batch(10, 4096).unwrap();
+            assert!(batch.len() <= 10, "batch exceeded max_entries cap");
+            batches += 1;
+            for entry in batch {
+                assert_ne!(entry.name, ".");
+                assert_ne!(entry.name, "..");
+                assert_eq!(entry.filetype, FileType::RegularFile);
+                collected.push(entry.name);
+            }
+            if eof {
+                break;
+            }
+        }
+        assert!(
+            batches >= 6,
+            "expected at least 6 bounded batches for 55 entries (cap 10), got {batches}"
+        );
+        collected.sort();
+        assert_eq!(collected, expected);
+
+        // Subsequent reads after EOF return empty + eof=true cleanly.
+        let (tail, eof) = cursor.read_batch(10, 4096).unwrap();
+        assert!(tail.is_empty());
+        assert!(eof);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use wtime_aot_host::{AsContextMut, Error, Func, Result, StoreContextMut, Val};
 use wtime_component::{
-    ComponentError, ComponentErrorKind, HostDestructor, PendingDtor, PendingHostDtor,
-    ResourceDestructor, ResourceTable, ResourceTypeId,
+    ComponentError, ComponentErrorKind, ComponentVal, HostDestructor, PendingDtor, PendingHostDtor,
+    ResourceDestructor, ResourceHandle, ResourceTable, ResourceTypeId,
 };
 
 /// Converts a [`ComponentError`] into a [`wtime_aot_host::Error`] while preserving downcastability
@@ -172,11 +172,12 @@ impl<T> NativePendingDtor<T> {
 /// Shared per-component-instance resource table pairing [`wtime_component::ResourceTable`] with
 /// native AOT guest and store-aware host destructors.
 ///
-/// Lock discipline: `table` and `extra_dtors` are NEVER locked simultaneously, guaranteeing
-/// deadlock-free reentrant destruction.
+/// Lock discipline: `table`, `extra_dtors`, and `defining_instances` are NEVER locked
+/// simultaneously, guaranteeing deadlock-free reentrant destruction.
 pub struct NativeResources<T> {
     table: Arc<Mutex<ResourceTable>>,
     extra_dtors: Arc<Mutex<BTreeMap<ResourceTypeId, ExtraDtor<T>>>>,
+    defining_instances: Arc<Mutex<BTreeMap<ResourceTypeId, u64>>>,
 }
 
 impl<T> Clone for NativeResources<T> {
@@ -184,6 +185,7 @@ impl<T> Clone for NativeResources<T> {
         Self {
             table: Arc::clone(&self.table),
             extra_dtors: Arc::clone(&self.extra_dtors),
+            defining_instances: Arc::clone(&self.defining_instances),
         }
     }
 }
@@ -194,6 +196,7 @@ impl<T> NativeResources<T> {
         Self {
             table: Arc::new(Mutex::new(ResourceTable::new(max_handles))),
             extra_dtors: Arc::new(Mutex::new(BTreeMap::new())),
+            defining_instances: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -202,12 +205,31 @@ impl<T> NativeResources<T> {
         &self.table
     }
 
+    /// Returns the shared map recording the defining component instance ID for each locally
+    /// defined guest resource type.
+    pub fn defining_instances(&self) -> &Arc<Mutex<BTreeMap<ResourceTypeId, u64>>> {
+        &self.defining_instances
+    }
+
     /// Registers a nominal resource type and its native destructor.
     pub fn register_type(
         &self,
         id: ResourceTypeId,
         name: Option<String>,
         locally_defined: bool,
+        dtor: NativeResourceDestructor<T>,
+    ) -> Result<()> {
+        self.register_type_with_owner(id, name, locally_defined, None, dtor)
+    }
+
+    /// Registers a nominal resource type, its optional defining component instance ID, and its
+    /// native destructor.
+    pub fn register_type_with_owner(
+        &self,
+        id: ResourceTypeId,
+        name: Option<String>,
+        locally_defined: bool,
+        defining_instance_id: Option<u64>,
         dtor: NativeResourceDestructor<T>,
     ) -> Result<()> {
         let (table_dtor, extra) = match dtor {
@@ -223,7 +245,17 @@ impl<T> NativeResources<T> {
             ),
         };
 
-        // Never hold both locks at once.
+        // Never hold more than one lock at once.
+        {
+            let mut owners = self.defining_instances.lock().map_err(|_| {
+                component_err(ComponentError::resource("resource owner map poisoned"))
+            })?;
+            if let Some(inst_id) = defining_instance_id {
+                owners.insert(id, inst_id);
+            } else {
+                owners.remove(&id);
+            }
+        }
         {
             let mut extras = self
                 .extra_dtors
@@ -302,5 +334,46 @@ impl<T> NativeResources<T> {
             dtor.invoke(store)?;
         }
         Ok(())
+    }
+
+    /// Best-effort drops every `ComponentVal::Own(h)` handle embedded anywhere inside `val`,
+    /// executing all host/store-aware/guest destructors outside locks so failed return lowering
+    /// never leaks OS file descriptors or table entries.
+    pub(crate) fn drop_owned_handles_in_val(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        val: &ComponentVal,
+    ) {
+        let mut owned = Vec::new();
+        collect_owned_handles(val, &mut owned);
+        let mut ctx = store.as_context_mut();
+        for h in owned {
+            let _ = self.drop_handle(&mut ctx, h.type_id, h.table_id);
+        }
+    }
+}
+
+/// Recursively collects all `ComponentVal::Own(handle)` entries contained in `val`.
+pub(crate) fn collect_owned_handles(val: &ComponentVal, out: &mut Vec<ResourceHandle>) {
+    match val {
+        ComponentVal::Own(h) => out.push(*h),
+        ComponentVal::List(items) | ComponentVal::Tuple(items) => {
+            for item in items {
+                collect_owned_handles(item, out);
+            }
+        }
+        ComponentVal::Record(fields) => {
+            for (_, v) in fields {
+                collect_owned_handles(v, out);
+            }
+        }
+        ComponentVal::Variant {
+            payload: Some(v), ..
+        }
+        | ComponentVal::Option(Some(v))
+        | ComponentVal::Result(Ok(Some(v)) | Err(Some(v))) => {
+            collect_owned_handles(v, out);
+        }
+        _ => {}
     }
 }

@@ -228,7 +228,20 @@ impl ResourceTable {
     }
 
     fn alloc_id(&mut self) -> ComponentResult<u32> {
-        if self.handles.len() >= self.max_handles {
+        self.alloc_id_inner(None, false)
+    }
+
+    fn alloc_id_inner(
+        &mut self,
+        excluded: Option<u32>,
+        replacing_existing: bool,
+    ) -> ComponentResult<u32> {
+        let effective_len = if replacing_existing {
+            self.handles.len().saturating_sub(1)
+        } else {
+            self.handles.len()
+        };
+        if effective_len >= self.max_handles {
             return Err(ComponentError::limit(format!(
                 "resource handle table limit {} exceeded",
                 self.max_handles
@@ -237,7 +250,10 @@ impl ResourceTable {
         let start = self.next_handle.max(1);
         let mut candidate = start;
         loop {
-            if candidate != 0 && !self.handles.contains_key(&candidate) {
+            if candidate != 0
+                && excluded != Some(candidate)
+                && !self.handles.contains_key(&candidate)
+            {
                 self.next_handle = candidate.wrapping_add(1).max(1);
                 return Ok(candidate);
             }
@@ -348,6 +364,9 @@ impl ResourceTable {
 
     /// Transfers ownership of `handle` (`own<R>`) to a fresh handle slot, invalidating `handle`.
     ///
+    /// Moving ownership replaces one live handle with one live handle (zero net growth), so it
+    /// remains capacity-neutral even when [`Self::live_count`] equals `max_handles`.
+    ///
     /// Traps if `handle` is invalid, has the wrong `type_id`, is a borrow rather than owned,
     /// or currently has active borrows (`num_lends > 0`).
     pub fn transfer_own(
@@ -369,11 +388,39 @@ impl ResourceTable {
                 )));
             }
         }
-        let new_id = self.alloc_id()?;
+        let new_id = self.alloc_id_inner(Some(handle), true)?;
         let entry = self.handles.remove(&handle).expect("checked above");
         let rep = entry.rep;
         self.handles.insert(new_id, entry);
         Ok(ResourceHandle::own(type_id, rep, new_id))
+    }
+
+    /// Reverts a previous [`Self::transfer_own`] (`old_handle -> new_handle`), restoring the entry
+    /// back to `old_handle` if `new_handle` is still live and `old_handle` is unoccupied.
+    ///
+    /// Returns `true` if the entry was restored, or `false` if the table state no longer matches
+    /// the recorded transfer.
+    pub fn rollback_transfer_own(
+        &mut self,
+        type_id: ResourceTypeId,
+        old_handle: u32,
+        new_handle: u32,
+    ) -> bool {
+        if old_handle == 0 || self.handles.contains_key(&old_handle) {
+            return false;
+        }
+        let matches = self
+            .handles
+            .get(&new_handle)
+            .is_some_and(|e| e.type_id == type_id && e.owned && e.num_lends == 0);
+        if !matches {
+            return false;
+        }
+        if let Some(entry) = self.handles.remove(&new_handle) {
+            self.handles.insert(old_handle, entry);
+            return true;
+        }
+        false
     }
 
     /// Lends `handle` directly for the duration of a call without creating a new table slot.
@@ -607,5 +654,63 @@ impl ActiveCallScope {
 impl Drop for ActiveCallScope {
     fn drop(&mut self) {
         self.release_inner();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ComponentErrorKind;
+
+    #[test]
+    fn transfer_own_is_capacity_neutral_at_max_handles() {
+        let ty = fresh_resource_type_id();
+        let mut table = ResourceTable::new(1);
+        table.register_type(ty, Some("fd".into()), false, ResourceDestructor::None);
+
+        let h1 = table.new_host_own(ty, "payload-1".to_owned()).unwrap();
+        assert_eq!(table.live_count(), 1);
+
+        // Table is at exact capacity: allocating a new handle must fail with Limit.
+        let overflow = table.new_own(ty, 99).unwrap_err();
+        assert_eq!(overflow.kind, ComponentErrorKind::LimitExceeded);
+
+        // Transferring ownership of the sole handle is capacity-neutral and must succeed.
+        let h2 = table.transfer_own(ty, h1.table_id).unwrap();
+        assert_ne!(h2.table_id, h1.table_id);
+        assert_eq!(h2.rep, h1.rep);
+        assert_eq!(table.live_count(), 1);
+        assert!(!table.contains(h1.table_id));
+        assert!(table.contains(h2.table_id));
+        assert_eq!(
+            table.get_payload::<String>(ty, h2.table_id).unwrap(),
+            "payload-1"
+        );
+
+        // A second consecutive transfer at capacity also succeeds, and drop frees the slot.
+        let h3 = table.transfer_own(ty, h2.table_id).unwrap();
+        assert_ne!(h3.table_id, h2.table_id);
+        assert_eq!(table.live_count(), 1);
+        let pending = table.drop_handle(ty, h3.table_id).unwrap();
+        assert!(pending.is_some());
+        assert_eq!(table.live_count(), 0);
+    }
+
+    #[test]
+    fn rollback_transfer_own_restores_original_handle() {
+        let ty = fresh_resource_type_id();
+        let mut table = ResourceTable::new(1);
+        table.register_type(ty, Some("res".into()), true, ResourceDestructor::None);
+
+        let h1 = table.new_host_own(ty, 42u32).unwrap();
+        let h2 = table.transfer_own(ty, h1.table_id).unwrap();
+        assert!(!table.contains(h1.table_id));
+        assert!(table.contains(h2.table_id));
+
+        assert!(table.rollback_transfer_own(ty, h1.table_id, h2.table_id));
+        assert!(table.contains(h1.table_id));
+        assert!(!table.contains(h2.table_id));
+        assert_eq!(table.live_count(), 1);
+        assert_eq!(*table.get_payload::<u32>(ty, h1.table_id).unwrap(), 42);
     }
 }

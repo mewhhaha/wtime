@@ -16,21 +16,22 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use wtime_aot_host::{Config, Engine, Memory, MemoryType, Store, Trap};
 use wtime_component_host::canon::{self, NativeCanonOptions, load_from_memory, store_to_memory};
 use wtime_component_host::{
     BinaryKind, COMPONENT_HEADER, CORE_WASM_HEADER, CallBorrowScope, ComponentErrorKind,
-    ComponentFuncType, ComponentLimits, ComponentVal, DirPerms, FilePerms, NativeComponent,
-    NativeComponentLinker, NativeResourceDestructor, ResourceTable, ValType, VariantCase,
-    WASI_CLI_ENVIRONMENT, WASI_CLI_EXIT, WASI_CLI_RUN, WASI_CLI_STDERR, WASI_CLI_STDIN,
-    WASI_CLI_STDOUT, WASI_CLOCKS_MONOTONIC, WASI_CLOCKS_WALL, WASI_FILESYSTEM_PREOPENS,
-    WASI_FILESYSTEM_TYPES, WASI_IO_POLL, WASI_IO_STREAMS, WASI_RANDOM, WasiExit, WasiHostCtx,
-    WasiHostCtxBuilder, add_wasi_p2_to_linker, component_error_kind, detect_binary_kind,
-    run_wasi_p2_command,
+    ComponentFuncType, ComponentLimits, ComponentType, ComponentVal, DirPerms, FilePerms,
+    NativeComponent, NativeComponentLinker, NativeResourceDestructor, ResourceTable,
+    StringEncoding, ValType, VariantCase, WASI_CLI_ENVIRONMENT, WASI_CLI_EXIT, WASI_CLI_RUN,
+    WASI_CLI_STDERR, WASI_CLI_STDIN, WASI_CLI_STDOUT, WASI_CLOCKS_MONOTONIC, WASI_CLOCKS_WALL,
+    WASI_FILESYSTEM_PREOPENS, WASI_FILESYSTEM_TYPES, WASI_IO_POLL, WASI_IO_STREAMS, WASI_RANDOM,
+    WasiExit, WasiHostCtx, WasiHostCtxBuilder, add_wasi_p2_to_linker, component_error_kind,
+    detect_binary_kind, run_wasi_p2_command,
 };
 
 // =============================================================================
@@ -2740,4 +2741,1959 @@ fn nested_component_composition_executes_natively() {
             .unwrap(),
         Some(ComponentVal::U32(41))
     );
+}
+
+// =============================================================================
+// 6. Security & Spec-Compliance Regression Tests (Findings 1–15)
+// =============================================================================
+
+/// Finding 1: Nested component B borrowing a resource defined by component A must receive a valid
+/// table-resident borrow handle (NOT A's raw `rep`), be able to forward it back to A (which
+/// receives raw `rep`), and clean up the lend cleanly via `canon resource.drop`.
+#[test]
+fn nested_component_borrow_lowering_creates_borrow_handle_for_non_defining_instance() {
+    // Component A: defines resource R with guest dtor, exports R, `make(rep) -> own<R>`,
+    // `get-rep(b: borrow<R>) -> u32`, and `dtor-count() -> u32`.
+    let mut m_a_dtor = CoreMod::new();
+    let g_dtor_cnt = m_a_dtor.global_i32_mut(0);
+    let t_dtor = m_a_dtor.ty(&[CORE_I32], &[]);
+    let t_cnt = m_a_dtor.ty(&[], &[CORE_I32]);
+    let mut dtor_body = vec![0x23];
+    push_leb_u32(&mut dtor_body, g_dtor_cnt);
+    dtor_body.extend_from_slice(&[0x41, 1, 0x6a, 0x24]);
+    push_leb_u32(&mut dtor_body, g_dtor_cnt);
+    dtor_body.push(0x0b);
+    let f_dtor = m_a_dtor.func(t_dtor, &[], dtor_body);
+    let mut cnt_body = vec![0x23];
+    push_leb_u32(&mut cnt_body, g_dtor_cnt);
+    cnt_body.push(0x0b);
+    let f_cnt = m_a_dtor.func(t_cnt, &[], cnt_body);
+    m_a_dtor.export_func("dtor", f_dtor);
+    m_a_dtor.export_func("dtor_count", f_cnt);
+
+    let mut m_a_impl = CoreMod::new();
+    let t_i32_i32 = m_a_impl.ty(&[CORE_I32], &[CORE_I32]);
+    let imp_new = m_a_impl.import_func("res", "new", t_i32_i32);
+    let mut make_body = vec![0x20, 0, 0x10];
+    push_leb_u32(&mut make_body, imp_new);
+    make_body.push(0x0b);
+    let f_make = m_a_impl.func(t_i32_i32, &[], make_body);
+    // Because A IS the defining instance of R, `get_rep(b: borrow<R>)` receives raw `rep`.
+    let f_get_rep = m_a_impl.func(t_i32_i32, &[], vec![0x20, 0, 0x0b]);
+    m_a_impl.export_func("make", f_make);
+    m_a_impl.export_func("get_rep", f_get_rep);
+
+    let mut cb_a = CompBuilder::new();
+    let ma0 = cb_a.core_module(&m_a_dtor.finish());
+    let cia0 = cb_a.instantiate_core(ma0, &[]);
+    let cf_dtor = cb_a.alias_core_func(cia0, "dtor");
+    let cf_cnt = cb_a.alias_core_func(cia0, "dtor_count");
+
+    let r_ty = cb_a.resource_type(Some(cf_dtor));
+    let own_r = cb_a.own_type(r_ty);
+    let borrow_r = cb_a.borrow_type(r_ty);
+    let cf_new = cb_a.canon_resource_new(r_ty);
+
+    let ci_res = cb_a.core_instance_from_exports(&[("new", 0x00, cf_new)]);
+    let ma1 = cb_a.core_module(&m_a_impl.finish());
+    let cia1 = cb_a.instantiate_core(ma1, &[("res", ci_res)]);
+    let cf_make = cb_a.alias_core_func(cia1, "make");
+    let cf_get_rep = cb_a.alias_core_func(cia1, "get_rep");
+
+    let ty_make = cb_a.func_type(
+        &[("rep", ValTypeEnc::Prim(COMP_U32))],
+        Some(ValTypeEnc::Idx(own_r)),
+    );
+    let ty_get_rep = cb_a.func_type(
+        &[("b", ValTypeEnc::Idx(borrow_r))],
+        Some(ValTypeEnc::Prim(COMP_U32)),
+    );
+    let ty_cnt = cb_a.func_type(&[], Some(ValTypeEnc::Prim(COMP_U32)));
+
+    let fn_make = cb_a.canon_lift(cf_make, &[], ty_make);
+    let fn_get_rep = cb_a.canon_lift(cf_get_rep, &[], ty_get_rep);
+    let fn_cnt = cb_a.canon_lift(cf_cnt, &[], ty_cnt);
+
+    cb_a.export_type("r", r_ty);
+    cb_a.export_func("make", fn_make);
+    cb_a.export_func("get-rep", fn_get_rep);
+    cb_a.export_func("dtor-count", fn_cnt);
+    let comp_a_bytes = cb_a.finish();
+
+    // Component B: imports resource `r` and `get-rep(borrow<r>) -> u32`, exports
+    // `inspect-and-drop(b: borrow<r>) -> tuple<u32, u32>`:
+    // returns `(raw_i32_received_by_b, rep_returned_by_a)` after explicitly calling `resource.drop(b)`.
+    let mut m_b = CoreMod::new();
+    m_b.memory(1);
+    m_b.export_memory("memory");
+    let t_i32_i32 = m_b.ty(&[CORE_I32], &[CORE_I32]);
+    let t_drop = m_b.ty(&[CORE_I32], &[]);
+    let imp_get_rep = m_b.import_func("env", "get_rep", t_i32_i32);
+    let imp_drop = m_b.import_func("env", "drop_r", t_drop);
+
+    // Core func for `inspect-and-drop(b: i32) -> retptr(i32)` storing `(b, get_rep(b))` at offset 64.
+    let mut body_b = Vec::new();
+    // store b at mem[64]
+    body_b.extend_from_slice(&[0x41]);
+    push_leb_i32(&mut body_b, 64);
+    body_b.extend_from_slice(&[0x20, 0, 0x36, 0x02, 0x00]);
+    // call get_rep(b) -> local 1
+    body_b.extend_from_slice(&[0x20, 0, 0x10]);
+    push_leb_u32(&mut body_b, imp_get_rep);
+    body_b.extend_from_slice(&[0x21, 1]);
+    // store rep at mem[68]
+    body_b.extend_from_slice(&[0x41]);
+    push_leb_i32(&mut body_b, 68);
+    body_b.extend_from_slice(&[0x20, 1, 0x36, 0x02, 0x00]);
+    // explicitly drop borrow handle `b` inside B!
+    body_b.extend_from_slice(&[0x20, 0, 0x10]);
+    push_leb_u32(&mut body_b, imp_drop);
+    // return retptr = 64
+    body_b.push(0x41);
+    push_leb_i32(&mut body_b, 64);
+    body_b.push(0x0b);
+    let f_inspect = m_b.func(t_i32_i32, &[(1, CORE_I32)], body_b);
+    m_b.export_func("inspect", f_inspect);
+
+    let mut cb_b = CompBuilder::new();
+    let imp_r = cb_b.import_resource("r");
+    let borrow_imp_r = cb_b.borrow_type(imp_r);
+    let ty_imp_get_rep = cb_b.func_type(
+        &[("b", ValTypeEnc::Idx(borrow_imp_r))],
+        Some(ValTypeEnc::Prim(COMP_U32)),
+    );
+    let imp_fn_get_rep = cb_b.import_func("get-rep", ty_imp_get_rep);
+    let cf_get_rep_b = cb_b.canon_lower(imp_fn_get_rep, &[]);
+    let cf_drop_r_b = cb_b.canon_resource_drop(imp_r);
+
+    let ci_env_b = cb_b.core_instance_from_exports(&[
+        ("get_rep", 0x00, cf_get_rep_b),
+        ("drop_r", 0x00, cf_drop_r_b),
+    ]);
+    let mb0 = cb_b.core_module(&m_b.finish());
+    let cib0 = cb_b.instantiate_core(mb0, &[("env", ci_env_b)]);
+    let mem_b = cb_b.alias_core_memory(cib0, "memory");
+    let cf_inspect = cb_b.alias_core_func(cib0, "inspect");
+
+    let ty_pair = cb_b.tuple_type(&[ValTypeEnc::Prim(COMP_U32), ValTypeEnc::Prim(COMP_U32)]);
+    let ty_inspect = cb_b.func_type(
+        &[("b", ValTypeEnc::Idx(borrow_imp_r))],
+        Some(ValTypeEnc::Idx(ty_pair)),
+    );
+    let fn_inspect = cb_b.canon_lift(cf_inspect, &[CanonOptEnc::Memory(mem_b)], ty_inspect);
+    cb_b.export_func("inspect-and-drop", fn_inspect);
+    let comp_b_bytes = cb_b.finish();
+
+    // Outer composition: instantiate A and B, pass A's resource type & `get-rep` into B.
+    let mut outer = CompBuilder::new();
+    let ca = outer.nested_component(&comp_a_bytes);
+    let cb = outer.nested_component(&comp_b_bytes);
+    let ia = outer.instantiate_component(ca, &[]);
+    let ty_a_r = outer.alias_instance_type(ia, "r");
+    let fn_a_make = outer.alias_instance_func(ia, "make");
+    let fn_a_get_rep = outer.alias_instance_func(ia, "get-rep");
+    let fn_a_cnt = outer.alias_instance_func(ia, "dtor-count");
+    let ib =
+        outer.instantiate_component(cb, &[("r", 0x03, ty_a_r), ("get-rep", 0x01, fn_a_get_rep)]);
+    let fn_b_inspect = outer.alias_instance_func(ib, "inspect-and-drop");
+
+    outer.export_type("r", ty_a_r);
+    outer.export_func("make", fn_a_make);
+    outer.export_func("inspect-and-drop", fn_b_inspect);
+    outer.export_func("dtor-count", fn_a_cnt);
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let component = NativeComponent::from_binary(&engine, &outer.finish()).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&engine);
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &component).unwrap();
+
+    // Create resource in A with rep = 0x1337 (distinct from handle ID 1).
+    let Some(ComponentVal::Own(h)) = inst
+        .call(&mut store, "make", &[ComponentVal::U32(0x1337)])
+        .unwrap()
+    else {
+        panic!("expected own<r>");
+    };
+    assert_eq!(h.rep, 0x1337);
+    assert_ne!(h.table_id, 0x1337);
+
+    // Borrow `h` into B: B MUST receive a valid borrow handle ID (neither raw rep nor owner ID),
+    // forwarding it to A must yield raw rep 0x1337, and B's `resource.drop` must release the lend.
+    let Some(ComponentVal::Tuple(vals)) = inst
+        .call(&mut store, "inspect-and-drop", &[ComponentVal::Borrow(h)])
+        .unwrap()
+    else {
+        panic!("expected tuple<u32, u32>");
+    };
+    let ComponentVal::U32(b_seen_handle) = vals[0] else {
+        panic!("expected u32");
+    };
+    let ComponentVal::U32(a_seen_rep) = vals[1] else {
+        panic!("expected u32");
+    };
+    assert_ne!(
+        b_seen_handle, 0x1337,
+        "non-defining component B must receive a borrow handle, never A's raw rep"
+    );
+    assert_ne!(
+        b_seen_handle, h.table_id,
+        "non-defining component B must receive its own borrow handle slot"
+    );
+    assert_eq!(
+        a_seen_rep, 0x1337,
+        "defining component A must receive its raw rep when B forwards the borrow"
+    );
+
+    // Verify borrow lend was cleaned up and owner handle drops cleanly invoking A's dtor once.
+    {
+        let table = inst.resources().lock().unwrap();
+        assert_eq!(table.num_lends(h.table_id).unwrap(), 0);
+        assert_eq!(table.live_count(), 1);
+    }
+    inst.drop_resource(&mut store, h).unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 0);
+    assert_eq!(
+        inst.call(&mut store, "dtor-count", &[]).unwrap(),
+        Some(ComponentVal::U32(1))
+    );
+}
+
+/// Finding 2: Failing while marshalling a later argument (e.g. `(own<R>, oversized_string)`)
+/// must atomically roll back earlier `own<R>` handle transfers on BOTH lifted and lowered calls so
+/// the caller's original `own<R>` remains valid, intact, and droppable with zero leaked handles.
+#[test]
+fn failed_call_rolls_back_own_handle_transfer_on_lift_and_lower() {
+    // Part A: `invoke_lifted` (host -> guest) with `(own<R>, oversized_string)`.
+    let mut m_lift = CoreMod::new();
+    m_lift.memory(1);
+    m_lift.export_memory("m");
+    let t_new = m_lift.ty(&[CORE_I32], &[CORE_I32]);
+    let t_consume = m_lift.ty(&[CORE_I32, CORE_I32, CORE_I32], &[CORE_I32]);
+    let t_drop = m_lift.ty(&[CORE_I32], &[]);
+    let imp_new = m_lift.import_func("e", "n", t_new);
+    let imp_drop = m_lift.import_func("e", "d", t_drop);
+    let realloc_idx = m_lift.add_bump_realloc(1024);
+    m_lift.export_func("r", realloc_idx);
+    let mut make_body = vec![0x20, 0, 0x10];
+    push_leb_u32(&mut make_body, imp_new);
+    make_body.push(0x0b);
+    let f_make = m_lift.func(t_new, &[], make_body);
+    // consume(own_h, str_ptr, str_len) -> drops own_h and returns str_len
+    let mut cons_body = vec![0x20, 0, 0x10];
+    push_leb_u32(&mut cons_body, imp_drop);
+    cons_body.extend_from_slice(&[0x20, 2, 0x0b]);
+    let f_consume = m_lift.func(t_consume, &[], cons_body);
+    m_lift.export_func("mk", f_make);
+    m_lift.export_func("go", f_consume);
+
+    let mut cb = CompBuilder::new();
+    let r_ty = cb.resource_type(None);
+    let own_r = cb.own_type(r_ty);
+    let cf_new = cb.canon_resource_new(r_ty);
+    let cf_drop = cb.canon_resource_drop(r_ty);
+    let ci_res = cb.core_instance_from_exports(&[("n", 0x00, cf_new), ("d", 0x00, cf_drop)]);
+    let m0 = cb.core_module(&m_lift.finish());
+    let ci0 = cb.instantiate_core(m0, &[("e", ci_res)]);
+    let mem0 = cb.alias_core_memory(ci0, "m");
+    let realloc0 = cb.alias_core_func(ci0, "r");
+    let cf_make = cb.alias_core_func(ci0, "mk");
+    let cf_consume = cb.alias_core_func(ci0, "go");
+
+    let ty_make = cb.func_type(
+        &[("v", ValTypeEnc::Prim(COMP_U32))],
+        Some(ValTypeEnc::Idx(own_r)),
+    );
+    let ty_consume = cb.func_type(
+        &[
+            ("r", ValTypeEnc::Idx(own_r)),
+            ("s", ValTypeEnc::Prim(COMP_STRING)),
+        ],
+        Some(ValTypeEnc::Prim(COMP_U32)),
+    );
+    let fn_make = cb.canon_lift(cf_make, &[], ty_make);
+    let fn_consume = cb.canon_lift(
+        cf_consume,
+        &[
+            CanonOptEnc::Utf8,
+            CanonOptEnc::Memory(mem0),
+            CanonOptEnc::Realloc(realloc0),
+        ],
+        ty_consume,
+    );
+    cb.export_func("mk", fn_make);
+    cb.export_func("go", fn_consume);
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let limits = ComponentLimits {
+        max_string_bytes: 4,
+        ..ComponentLimits::default()
+    };
+    let comp = NativeComponent::from_binary_with_limits(&engine, &cb.finish(), limits).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&engine).with_limits(limits);
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+    let Some(ComponentVal::Own(h)) = inst
+        .call(&mut store, "mk", &[ComponentVal::U32(77)])
+        .unwrap()
+    else {
+        panic!("expected own<R>");
+    };
+
+    // Pass `(own<R>, oversized_string)` -> fails on arg 1; arg 0's transfer MUST be rolled back!
+    let err = inst
+        .call(
+            &mut store,
+            "go",
+            &[
+                ComponentVal::Own(h),
+                ComponentVal::String("exceeds-4-bytes".into()),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(
+        component_error_kind(&err),
+        Some(ComponentErrorKind::LimitExceeded)
+    );
+    {
+        let table = inst.resources().lock().unwrap();
+        assert!(
+            table.contains(h.table_id),
+            "caller's original own<R> handle must still be live after failed arg lowering"
+        );
+        assert_eq!(table.live_count(), 1, "no orphan handle may be leaked");
+    }
+    // Original handle remains valid and droppable afterward!
+    inst.drop_resource(&mut store, h).unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 0);
+
+    // Part B: `canon lower` (guest -> host) with `(own<R>, oversized_string)`.
+    let mut m_low = CoreMod::new();
+    m_low.memory(1);
+    m_low.export_memory("m");
+    m_low.data(64, b"0123456789");
+    let g_handle = m_low.global_i32_mut(0);
+    let t_new = m_low.ty(&[], &[CORE_I32]);
+    let t_sink = m_low.ty(&[CORE_I32, CORE_I32, CORE_I32], &[]);
+    let t_void = m_low.ty(&[], &[]);
+    let t_get = m_low.ty(&[], &[CORE_I32]);
+    let imp_new = m_low.import_func("e", "n", t_new);
+    let imp_sink = m_low.import_func("e", "s", t_sink);
+    let t_drop = m_low.ty(&[CORE_I32], &[]);
+    let imp_drop = m_low.import_func("e", "d", t_drop);
+
+    // `tr()` allocates `h = mk()`, saves `h` in global, then calls `sink(h, 64, 10)` which traps.
+    let mut trig_body = vec![0x10];
+    push_leb_u32(&mut trig_body, imp_new);
+    trig_body.push(0x24);
+    push_leb_u32(&mut trig_body, g_handle);
+    trig_body.push(0x23);
+    push_leb_u32(&mut trig_body, g_handle);
+    trig_body.push(0x41);
+    push_leb_i32(&mut trig_body, 64);
+    trig_body.extend_from_slice(&[0x41, 10, 0x10]);
+    push_leb_u32(&mut trig_body, imp_sink);
+    trig_body.push(0x0b);
+    let f_trig = m_low.func(t_void, &[], trig_body);
+
+    // `dr()` drops the saved handle `g_handle` if it is still valid!
+    let mut drop_saved_body = vec![0x23];
+    push_leb_u32(&mut drop_saved_body, g_handle);
+    drop_saved_body.push(0x10);
+    push_leb_u32(&mut drop_saved_body, imp_drop);
+    drop_saved_body.push(0x0b);
+    let f_drop_saved = m_low.func(t_void, &[], drop_saved_body);
+
+    let mut get_saved_body = vec![0x23];
+    push_leb_u32(&mut get_saved_body, g_handle);
+    get_saved_body.push(0x0b);
+    let f_get_saved = m_low.func(t_get, &[], get_saved_body);
+
+    m_low.export_func("tr", f_trig);
+    m_low.export_func("dr", f_drop_saved);
+    m_low.export_func("gt", f_get_saved);
+
+    let mut cb2 = CompBuilder::new();
+    let imp_r2 = cb2.import_resource("r");
+    let own_r2 = cb2.own_type(imp_r2);
+    let ty_mk = cb2.func_type(&[], Some(ValTypeEnc::Idx(own_r2)));
+    let imp_fn_mk = cb2.import_func("mk", ty_mk);
+    let ty_sink = cb2.func_type(
+        &[
+            ("r", ValTypeEnc::Idx(own_r2)),
+            ("s", ValTypeEnc::Prim(COMP_STRING)),
+        ],
+        None,
+    );
+    let imp_fn_sink = cb2.import_func("sink", ty_sink);
+    let mut m_mem2 = CoreMod::new();
+    m_mem2.memory(1);
+    m_mem2.export_memory("m");
+    m_mem2.data(64, b"0123456789");
+    let m_mem2_idx = cb2.core_module(&m_mem2.finish());
+    let ci_mem2 = cb2.instantiate_core(m_mem2_idx, &[]);
+    let mem2 = cb2.alias_core_memory(ci_mem2, "m");
+
+    let cf_new2 = cb2.canon_lower(imp_fn_mk, &[]);
+    let cf_drop2 = cb2.canon_resource_drop(imp_r2);
+    let cf_sink2 = cb2.canon_lower(imp_fn_sink, &[CanonOptEnc::Utf8, CanonOptEnc::Memory(mem2)]);
+    let ci_env2 = cb2.core_instance_from_exports(&[
+        ("n", 0x00, cf_new2),
+        ("s", 0x00, cf_sink2),
+        ("d", 0x00, cf_drop2),
+    ]);
+    let m_low_idx = cb2.core_module(&m_low.finish());
+    let ci_low = cb2.instantiate_core(m_low_idx, &[("e", ci_env2)]);
+    let cf_trig = cb2.alias_core_func(ci_low, "tr");
+    let cf_drop_saved = cb2.alias_core_func(ci_low, "dr");
+    let cf_get_saved = cb2.alias_core_func(ci_low, "gt");
+    let ty_void = cb2.func_type(&[], None);
+    let ty_get = cb2.func_type(&[], Some(ValTypeEnc::Prim(COMP_U32)));
+    let fn_trig = cb2.canon_lift(cf_trig, &[], ty_void);
+    let fn_drop_saved = cb2.canon_lift(cf_drop_saved, &[], ty_void);
+    let fn_get_saved = cb2.canon_lift(cf_get_saved, &[], ty_get);
+    cb2.export_func("tr", fn_trig);
+    cb2.export_func("dr", fn_drop_saved);
+    cb2.export_func("gt", fn_get_saved);
+
+    let comp2 = NativeComponent::from_binary_with_limits(&engine, &cb2.finish(), limits).unwrap();
+    let host_called = Arc::new(AtomicBool::new(false));
+    let host_called_cb = Arc::clone(&host_called);
+    let mut linker2 = NativeComponentLinker::<()>::new(&engine).with_limits(limits);
+    let r2_id = linker2
+        .define_resource("r", NativeResourceDestructor::None)
+        .unwrap();
+    linker2
+        .func(
+            "mk",
+            ComponentFuncType::new(vec![], Some(ValType::Own(r2_id))),
+            move |ctx, _args| {
+                let h = ctx.with_resources(|res| res.new_host_own(r2_id, 55u32))?;
+                Ok(Some(ComponentVal::Own(h)))
+            },
+        )
+        .unwrap();
+    linker2
+        .func(
+            "sink",
+            ComponentFuncType::new(
+                vec![
+                    ("r".into(), ValType::Own(r2_id)),
+                    ("s".into(), ValType::String),
+                ],
+                None,
+            ),
+            move |_ctx, _args| {
+                host_called_cb.store(true, Ordering::SeqCst);
+                Ok(None)
+            },
+        )
+        .unwrap();
+
+    let mut store2 = Store::new(&engine, ());
+    let inst2 = linker2.instantiate(&mut store2, &comp2).unwrap();
+    let low_err = inst2.call(&mut store2, "tr", &[]).unwrap_err();
+    assert_eq!(
+        component_error_kind(&low_err),
+        Some(ComponentErrorKind::LimitExceeded)
+    );
+    assert!(
+        !host_called.load(Ordering::SeqCst),
+        "host callee must not run when arg lifting fails"
+    );
+    let Some(ComponentVal::U32(saved_id)) = inst2.call(&mut store2, "gt", &[]).unwrap() else {
+        panic!("expected saved handle id");
+    };
+    {
+        let table = inst2.resources().lock().unwrap();
+        assert!(
+            table.contains(saved_id),
+            "guest's own<R> handle must be restored when lowered call fails during arg lifting"
+        );
+        assert_eq!(table.live_count(), 1);
+    }
+    inst2.call(&mut store2, "dr", &[]).unwrap();
+    assert_eq!(inst2.resources().lock().unwrap().live_count(), 0);
+}
+
+/// Finding 3: Invalid `post-return`, `cabi_realloc`, and lifted core function signatures must be
+/// rejected at instantiation time BEFORE any component function is called.
+#[test]
+fn canonical_function_signatures_validated_at_instantiation() {
+    let engine = Engine::new(&Config::new()).unwrap();
+    let linker = NativeComponentLinker::<()>::new(&engine);
+
+    // 3A: Invalid `post-return` signature (`(i32) -> (i32)` instead of `(i32) -> ()`).
+    {
+        let mut cm = CoreMod::new();
+        cm.memory(1);
+        cm.export_memory("memory");
+        let t_f = cm.ty(&[], &[CORE_I32]);
+        let f_main = cm.func(t_f, &[], vec![0x41, 0, 0x0b]);
+        let t_bad_pr = cm.ty(&[CORE_I32], &[CORE_I32]); // MUST be -> ()
+        let f_bad_pr = cm.func(t_bad_pr, &[], vec![0x20, 0, 0x0b]);
+        cm.export_func("f", f_main);
+        cm.export_func("bad_pr", f_bad_pr);
+
+        let mut cb = CompBuilder::new();
+        let m0 = cb.core_module(&cm.finish());
+        let ci0 = cb.instantiate_core(m0, &[]);
+        let mem0 = cb.alias_core_memory(ci0, "memory");
+        let cf_f = cb.alias_core_func(ci0, "f");
+        let cf_pr = cb.alias_core_func(ci0, "bad_pr");
+        let ty_f = cb.func_type(&[], Some(ValTypeEnc::Prim(COMP_U32)));
+        let fn_f = cb.canon_lift(
+            cf_f,
+            &[CanonOptEnc::Memory(mem0), CanonOptEnc::PostReturn(cf_pr)],
+            ty_f,
+        );
+        cb.export_func("f", fn_f);
+
+        let comp = NativeComponent::from_binary(&engine, &cb.finish()).unwrap();
+        let mut store = Store::new(&engine, ());
+        let err = linker.instantiate(&mut store, &comp).unwrap_err();
+        assert_eq!(
+            component_error_kind(&err),
+            Some(ComponentErrorKind::Validation),
+            "invalid post-return signature must fail at instantiation: {err:?}"
+        );
+    }
+
+    // 3B: Invalid `cabi_realloc` signature (`(i32, i32) -> (i32)`) on `canon lift`.
+    {
+        let mut cm = CoreMod::new();
+        cm.memory(1);
+        cm.export_memory("memory");
+        let t_bad_realloc = cm.ty(&[CORE_I32, CORE_I32], &[CORE_I32]);
+        let f_bad_realloc = cm.func(t_bad_realloc, &[], vec![0x41, 0, 0x0b]);
+        let t_f = cm.ty(&[CORE_I32, CORE_I32], &[]);
+        let f_main = cm.func(t_f, &[], vec![0x0b]);
+        cm.export_func("bad_realloc", f_bad_realloc);
+        cm.export_func("f", f_main);
+
+        let mut cb = CompBuilder::new();
+        let m0 = cb.core_module(&cm.finish());
+        let ci0 = cb.instantiate_core(m0, &[]);
+        let mem0 = cb.alias_core_memory(ci0, "memory");
+        let cf_realloc = cb.alias_core_func(ci0, "bad_realloc");
+        let cf_f = cb.alias_core_func(ci0, "f");
+        let ty_f = cb.func_type(&[("s", ValTypeEnc::Prim(COMP_STRING))], None);
+        let fn_f = cb.canon_lift(
+            cf_f,
+            &[
+                CanonOptEnc::Utf8,
+                CanonOptEnc::Memory(mem0),
+                CanonOptEnc::Realloc(cf_realloc),
+            ],
+            ty_f,
+        );
+        cb.export_func("f", fn_f);
+
+        let comp = NativeComponent::from_binary(&engine, &cb.finish()).unwrap();
+        let mut store = Store::new(&engine, ());
+        let err = linker.instantiate(&mut store, &comp).unwrap_err();
+        assert_eq!(
+            component_error_kind(&err),
+            Some(ComponentErrorKind::Validation),
+            "invalid cabi_realloc signature on canon lift must fail at instantiation: {err:?}"
+        );
+    }
+
+    // 3C: Invalid `cabi_realloc` signature on `canon lower`.
+    {
+        let mut cm = CoreMod::new();
+        cm.memory(1);
+        cm.export_memory("memory");
+        let t_bad_realloc = cm.ty(&[CORE_I32, CORE_I32, CORE_I32, CORE_I32], &[]); // missing i32 result!
+        let f_bad_realloc = cm.func(t_bad_realloc, &[], vec![0x0b]);
+        cm.export_func("bad_realloc", f_bad_realloc);
+
+        let mut cb = CompBuilder::new();
+        let ty_imp = cb.func_type(&[], Some(ValTypeEnc::Prim(COMP_STRING)));
+        let fn_imp = cb.import_func("get-str", ty_imp);
+        let m0 = cb.core_module(&cm.finish());
+        let ci0 = cb.instantiate_core(m0, &[]);
+        let mem0 = cb.alias_core_memory(ci0, "memory");
+        let cf_realloc = cb.alias_core_func(ci0, "bad_realloc");
+        let _cf_low = cb.canon_lower(
+            fn_imp,
+            &[
+                CanonOptEnc::Utf8,
+                CanonOptEnc::Memory(mem0),
+                CanonOptEnc::Realloc(cf_realloc),
+            ],
+        );
+
+        let comp = NativeComponent::from_binary(&engine, &cb.finish()).unwrap();
+        let mut l2 = NativeComponentLinker::<()>::new(&engine);
+        l2.func(
+            "get-str",
+            ComponentFuncType::new(vec![], Some(ValType::String)),
+            |_ctx, _args| Ok(Some(ComponentVal::String("hi".into()))),
+        )
+        .unwrap();
+        let mut store = Store::new(&engine, ());
+        let err = l2.instantiate(&mut store, &comp).unwrap_err();
+        assert_eq!(
+            component_error_kind(&err),
+            Some(ComponentErrorKind::Validation),
+            "invalid cabi_realloc signature on canon lower must fail at instantiation: {err:?}"
+        );
+    }
+
+    // 3D: Mismatched lifted core target signature (`(i64) -> (i32)` lifted as `(u32) -> u32`).
+    {
+        let mut cm = CoreMod::new();
+        let t_wrong = cm.ty(&[CORE_I64], &[CORE_I32]);
+        let f_wrong = cm.func(t_wrong, &[], vec![0x41, 0, 0x0b]);
+        cm.export_func("wrong", f_wrong);
+
+        let mut cb = CompBuilder::new();
+        let m0 = cb.core_module(&cm.finish());
+        let ci0 = cb.instantiate_core(m0, &[]);
+        let cf_wrong = cb.alias_core_func(ci0, "wrong");
+        let ty_u32 = cb.func_type(
+            &[("x", ValTypeEnc::Prim(COMP_U32))],
+            Some(ValTypeEnc::Prim(COMP_U32)),
+        );
+        let fn_wrong = cb.canon_lift(cf_wrong, &[], ty_u32);
+        cb.export_func("wrong", fn_wrong);
+
+        let comp = NativeComponent::from_binary(&engine, &cb.finish()).unwrap();
+        let mut store = Store::new(&engine, ());
+        let err = linker.instantiate(&mut store, &comp).unwrap_err();
+        assert_eq!(
+            component_error_kind(&err),
+            Some(ComponentErrorKind::Validation),
+            "mismatched lifted core target signature must fail at instantiation: {err:?}"
+        );
+    }
+}
+
+/// Finding 4: An imported instance declaring an `(eq ...)` type export must fail instantiation
+/// when the host instance omits that type export (or provides a non-equal type).
+#[test]
+fn imported_instance_must_provide_required_equality_bound_type_exports() {
+    let mut cb = CompBuilder::new();
+    // Instance type:
+    //   decl 0: local type 0 = record { x: u32 }
+    //   decl 1: export "point" (type (eq 0))
+    let mut decl_t0 = vec![0x01, 0x72, 0x01]; // InstanceTypeDecl::Type, Record(1 field)
+    push_str(&mut decl_t0, "x");
+    decl_t0.push(COMP_U32);
+    let mut decl_exp = vec![0x04, 0x00]; // InstanceTypeDecl::Export, plain kebab name
+    push_str(&mut decl_exp, "point");
+    decl_exp.extend_from_slice(&[0x03, 0x00]); // ExternDesc::Type(TypeBound::Eq(0))
+    push_leb_u32(&mut decl_exp, 0);
+
+    let inst_ty = cb.instance_type(&[decl_t0, decl_exp]);
+    let _imp = cb.import_interface("demo:types/iface@0.1.0", inst_ty);
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp = NativeComponent::from_binary(&engine, &cb.finish()).unwrap();
+
+    // 1. Empty host instance omits "point" -> MUST fail instantiation with Link error!
+    {
+        let mut linker = NativeComponentLinker::<()>::new(&engine);
+        let _ = linker.instance("demo:types/iface@0.1.0");
+        let mut store = Store::new(&engine, ());
+        let err = linker.instantiate(&mut store, &comp).unwrap_err();
+        assert_eq!(component_error_kind(&err), Some(ComponentErrorKind::Link));
+    }
+
+    // 2. Host instance exports wrong type under "point" -> MUST fail instantiation with Link error!
+    {
+        let mut linker = NativeComponentLinker::<()>::new(&engine);
+        linker
+            .instance("demo:types/iface@0.1.0")
+            .ty("point", ComponentType::Val(ValType::U64));
+        let mut store = Store::new(&engine, ());
+        let err = linker.instantiate(&mut store, &comp).unwrap_err();
+        assert_eq!(component_error_kind(&err), Some(ComponentErrorKind::Link));
+    }
+
+    // 3. Host instance exports exact matching record type -> SUCCEEDS!
+    {
+        let mut linker = NativeComponentLinker::<()>::new(&engine);
+        linker.instance("demo:types/iface@0.1.0").ty(
+            "point",
+            ComponentType::Val(ValType::Record(vec![("x".into(), ValType::U32)])),
+        );
+        let mut store = Store::new(&engine, ());
+        assert!(linker.instantiate(&mut store, &comp).is_ok());
+    }
+}
+
+/// Finding 5: Component-specific `max_list_elements` and `max_string_bytes` set on
+/// `NativeComponent::from_binary_with_limits` must be intersected (not overwritten) when
+/// instantiating with a default `NativeComponentLinker`.
+#[test]
+fn component_specific_list_and_string_limits_preserved_at_instantiation() {
+    let mut cm = CoreMod::new();
+    cm.memory(1);
+    cm.export_memory("m");
+    let r_idx = cm.add_bump_realloc(1024);
+    cm.export_func("r", r_idx);
+    let t_two = cm.ty(&[CORE_I32, CORE_I32], &[CORE_I32]);
+    let f_len = cm.func(t_two, &[], vec![0x20, 1, 0x0b]);
+    cm.export_func("l", f_len);
+
+    let mut cb = CompBuilder::new();
+    let m0 = cb.core_module(&cm.finish());
+    let ci0 = cb.instantiate_core(m0, &[]);
+    let mem0 = cb.alias_core_memory(ci0, "m");
+    let realloc0 = cb.alias_core_func(ci0, "r");
+    let cf_len = cb.alias_core_func(ci0, "l");
+
+    let list_u32 = cb.list_type(ValTypeEnc::Prim(COMP_U32));
+    let ty_list = cb.func_type(
+        &[("xs", ValTypeEnc::Idx(list_u32))],
+        Some(ValTypeEnc::Prim(COMP_U32)),
+    );
+    let ty_str = cb.func_type(
+        &[("s", ValTypeEnc::Prim(COMP_STRING))],
+        Some(ValTypeEnc::Prim(COMP_U32)),
+    );
+    let opts = [
+        CanonOptEnc::Utf8,
+        CanonOptEnc::Memory(mem0),
+        CanonOptEnc::Realloc(realloc0),
+    ];
+    let fn_list = cb.canon_lift(cf_len, &opts, ty_list);
+    let fn_str = cb.canon_lift(cf_len, &opts, ty_str);
+    cb.export_func("ll", fn_list);
+    cb.export_func("sl", fn_str);
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let strict_limits = ComponentLimits {
+        max_list_elements: 1,
+        max_string_bytes: 4,
+        ..ComponentLimits::default()
+    };
+    let comp =
+        NativeComponent::from_binary_with_limits(&engine, &cb.finish(), strict_limits).unwrap();
+    // Default linker has default generous caps (1_000_000 / 16 MiB); component caps must win!
+    let default_linker = NativeComponentLinker::<()>::new(&engine);
+    let mut store = Store::new(&engine, ());
+    let inst = default_linker.instantiate(&mut store, &comp).unwrap();
+
+    // Within limits: 1-element list and 4-byte string succeed.
+    assert_eq!(
+        inst.call(
+            &mut store,
+            "ll",
+            &[ComponentVal::List(vec![ComponentVal::U32(9)])],
+        )
+        .unwrap(),
+        Some(ComponentVal::U32(1))
+    );
+    assert_eq!(
+        inst.call(&mut store, "sl", &[ComponentVal::String("abcd".into())])
+            .unwrap(),
+        Some(ComponentVal::U32(4))
+    );
+
+    // Exceeding component limits: 2-element list and 5-byte string must fail with LimitExceeded!
+    let list_err = inst
+        .call(
+            &mut store,
+            "ll",
+            &[ComponentVal::List(vec![
+                ComponentVal::U32(1),
+                ComponentVal::U32(2),
+            ])],
+        )
+        .unwrap_err();
+    assert_eq!(
+        component_error_kind(&list_err),
+        Some(ComponentErrorKind::LimitExceeded)
+    );
+
+    let str_err = inst
+        .call(&mut store, "sl", &[ComponentVal::String("abcde".into())])
+        .unwrap_err();
+    assert_eq!(
+        component_error_kind(&str_err),
+        Some(ComponentErrorKind::LimitExceeded)
+    );
+}
+
+/// Finding 6: Compact Latin-1 strings under `latin1+utf16` encoding must require alignment 2 on
+/// BOTH lift (odd pointer traps) and lower (`cabi_realloc` receives `align == 2`).
+#[test]
+fn latin1_utf16_compact_strings_enforce_alignment_2() {
+    let engine = Engine::new(&Config::new()).unwrap();
+
+    // Part A: Lift traps on odd pointer for compact Latin-1 string under `latin1+utf16`.
+    {
+        let mut store = Store::new(&engine, ());
+        let mem = Memory::new(&mut store, MemoryType::new(1, Some(1))).unwrap();
+        // Write "abc" at odd address 101 and at even address 102.
+        mem.write(&mut store, 101, b"abc").unwrap();
+        mem.write(&mut store, 102, b"abc").unwrap();
+        // Write string descriptor (ptr=101, len=3) at 0 and (ptr=102, len=3) at 16.
+        mem.write(&mut store, 0, &101u32.to_le_bytes()).unwrap();
+        mem.write(&mut store, 4, &3u32.to_le_bytes()).unwrap();
+        mem.write(&mut store, 16, &102u32.to_le_bytes()).unwrap();
+        mem.write(&mut store, 20, &3u32.to_le_bytes()).unwrap();
+
+        let opts = NativeCanonOptions {
+            encoding: StringEncoding::Latin1Utf16,
+            memory: Some(mem),
+            ..NativeCanonOptions::default()
+        };
+        let table = Arc::new(Mutex::new(ResourceTable::default()));
+        let mut scope = CallBorrowScope::new();
+
+        let odd_err =
+            load_from_memory(&store, &opts, &table, &mut scope, 0, &ValType::String).unwrap_err();
+        assert_eq!(
+            component_error_kind(&odd_err),
+            Some(ComponentErrorKind::CanonicalAbi),
+            "odd pointer in latin1+utf16 lift must trap"
+        );
+        let ok = load_from_memory(&store, &opts, &table, &mut scope, 16, &ValType::String).unwrap();
+        assert_eq!(ok, ComponentVal::String("abc".into()));
+    }
+
+    // Part B: Lower passes `align == 2` to `cabi_realloc` for compact Latin-1 string.
+    {
+        let mut cm = CoreMod::new();
+        cm.memory(1);
+        cm.export_memory("memory");
+        let g_last_align = cm.global_i32_mut(0);
+        // Custom cabi_realloc(old_ptr, old_size, align, new_size) -> stores `align` into global
+        // and returns aligned pointer 256.
+        let t_realloc = cm.ty(&[CORE_I32, CORE_I32, CORE_I32, CORE_I32], &[CORE_I32]);
+        let mut r_body = vec![0x20, 2, 0x24];
+        push_leb_u32(&mut r_body, g_last_align);
+        r_body.push(0x41);
+        push_leb_i32(&mut r_body, 256);
+        r_body.push(0x0b);
+        let f_realloc = cm.func(t_realloc, &[], r_body);
+        cm.export_func("cabi_realloc", f_realloc);
+
+        let t_take = cm.ty(&[CORE_I32, CORE_I32], &[CORE_I32]);
+        let mut take_body = vec![0x23];
+        push_leb_u32(&mut take_body, g_last_align);
+        take_body.push(0x0b);
+        let f_take = cm.func(t_take, &[], take_body);
+        cm.export_func("take", f_take);
+
+        let mut cb = CompBuilder::new();
+        let m0 = cb.core_module(&cm.finish());
+        let ci0 = cb.instantiate_core(m0, &[]);
+        let mem0 = cb.alias_core_memory(ci0, "memory");
+        let realloc0 = cb.alias_core_func(ci0, "cabi_realloc");
+        let cf_take = cb.alias_core_func(ci0, "take");
+        let ty_take = cb.func_type(
+            &[("s", ValTypeEnc::Prim(COMP_STRING))],
+            Some(ValTypeEnc::Prim(COMP_U32)),
+        );
+        let fn_take = cb.canon_lift(
+            cf_take,
+            &[
+                CanonOptEnc::Latin1Utf16,
+                CanonOptEnc::Memory(mem0),
+                CanonOptEnc::Realloc(realloc0),
+            ],
+            ty_take,
+        );
+        cb.export_func("take", fn_take);
+
+        let comp = NativeComponent::from_binary(&engine, &cb.finish()).unwrap();
+        let linker = NativeComponentLinker::<()>::new(&engine);
+        let mut store = Store::new(&engine, ());
+        let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+        let align_seen = inst
+            .call(
+                &mut store,
+                "take",
+                &[ComponentVal::String("caf\u{e9}".into())],
+            )
+            .unwrap();
+        assert_eq!(
+            align_seen,
+            Some(ComponentVal::U32(2)),
+            "compact Latin-1 lower under latin1+utf16 must pass align=2 to cabi_realloc"
+        );
+    }
+}
+
+/// Finding 7: Guest-lowered `open-at` must SUCCEED when filling the exact last `ResourceTable`
+/// slot (capacity-neutral `transfer_own`), AND if writing the lowered return area traps OOB, the
+/// newly opened descriptor and its host OS FD must be dropped cleanly with zero leak.
+#[test]
+fn wasi_p2_open_at_succeeds_at_exact_handle_limit_and_does_not_leak_fd_on_retptr_trap() {
+    let dir = temp_dir("open_at_cap_and_leak");
+    fs::write(dir.join("a.txt"), b"hello-cap").unwrap();
+
+    // Build a component whose guest core module calls lowered `get-directories` and lowered
+    // `open-at` directly, taking `retptr: u32` as a parameter so we can test both valid and OOB
+    // return pointers!
+    let mut m_mem = CoreMod::new();
+    m_mem.memory(1);
+    m_mem.export_memory("memory");
+    m_mem.add_bump_realloc(1024);
+    m_mem.data(64, b"a.txt");
+
+    let mut m_app = CoreMod::new();
+    let t_get_dirs = m_app.ty(&[CORE_I32], &[]);
+    let t_open_at = m_app.ty(
+        &[
+            CORE_I32, CORE_I32, CORE_I32, CORE_I32, CORE_I32, CORE_I32, CORE_I32,
+        ],
+        &[],
+    );
+    let t_drop = m_app.ty(&[CORE_I32], &[]);
+    let t_init = m_app.ty(&[], &[CORE_I32]);
+    let t_open_to = m_app.ty(&[CORE_I32, CORE_I32], &[]);
+    let t_drop_fn = m_app.ty(&[CORE_I32], &[]);
+
+    let imp_get_dirs = m_app.import_func("wasi", "get_dirs", t_get_dirs);
+    let imp_open_at = m_app.import_func("wasi", "open_at", t_open_at);
+    let imp_drop = m_app.import_func("wasi", "drop_desc", t_drop);
+    let t_mem_ptr = m_app.ty(&[CORE_I32], &[CORE_I32]);
+    let imp_mem_ptr = m_app.import_func("mem", "read_u32", t_mem_ptr);
+
+    // init_preopen() -> preopen handle id: calls get_dirs(retptr=256), reads list ptr at [256],
+    // reads first tuple's descriptor handle at [list_ptr].
+    let mut init_body = vec![0x41];
+    push_leb_i32(&mut init_body, 256);
+    init_body.push(0x10);
+    push_leb_u32(&mut init_body, imp_get_dirs);
+    init_body.push(0x41);
+    push_leb_i32(&mut init_body, 256);
+    init_body.push(0x10);
+    push_leb_u32(&mut init_body, imp_mem_ptr);
+    init_body.push(0x10);
+    push_leb_u32(&mut init_body, imp_mem_ptr);
+    init_body.push(0x0b);
+    let f_init = m_app.func(t_init, &[], init_body);
+
+    // open_into(dir_h, retptr): calls open_at(dir_h, 0, ptr=64, len=5, oflags=0, dflags=1, retptr)
+    let mut open_body = vec![0x20, 0, 0x41, 0, 0x41];
+    push_leb_i32(&mut open_body, 64);
+    open_body.extend_from_slice(&[0x41, 5, 0x41, 0, 0x41, 1, 0x20, 1, 0x10]);
+    push_leb_u32(&mut open_body, imp_open_at);
+    open_body.push(0x0b);
+    let f_open_into = m_app.func(t_open_to, &[], open_body);
+
+    // drop_h(h): calls drop_desc(h)
+    let mut drop_body = vec![0x20, 0, 0x10];
+    push_leb_u32(&mut drop_body, imp_drop);
+    drop_body.push(0x0b);
+    let f_drop_h = m_app.func(t_drop_fn, &[], drop_body);
+
+    // read_u32 helper in m_mem so m_app can read linear memory at arbitrary address
+    let t_ru32 = m_mem.ty(&[CORE_I32], &[CORE_I32]);
+    let f_ru32 = m_mem.func(t_ru32, &[], vec![0x20, 0, 0x28, 0x02, 0x00, 0x0b]);
+    m_mem.export_func("read_u32", f_ru32);
+
+    m_app.export_func("init_preopen", f_init);
+    m_app.export_func("open_into", f_open_into);
+    m_app.export_func("drop_h", f_drop_h);
+
+    let mut cb = CompBuilder::new();
+    let empty_ty = cb.empty_instance_type();
+    let mut exp_desc_decl = vec![0x04, 0x00];
+    push_str(&mut exp_desc_decl, "descriptor");
+    exp_desc_decl.extend_from_slice(&[0x03, 0x01]);
+    let preopens_ty = cb.instance_type(&[exp_desc_decl]);
+
+    let inst_pre = cb.import_interface(WASI_FILESYSTEM_PREOPENS, preopens_ty);
+    let inst_fs = cb.import_interface(WASI_FILESYSTEM_TYPES, empty_ty);
+    let desc_ty = cb.alias_instance_type(inst_pre, "descriptor");
+    let fn_get_dirs = cb.alias_instance_func(inst_pre, "get-directories");
+    let fn_open_at = cb.alias_instance_func(inst_fs, "[method]descriptor.open-at");
+
+    let m0 = cb.core_module(&m_mem.finish());
+    let ci0 = cb.instantiate_core(m0, &[]);
+    let mem0 = cb.alias_core_memory(ci0, "memory");
+    let realloc0 = cb.alias_core_func(ci0, "cabi_realloc");
+    let cf_ru32 = cb.alias_core_func(ci0, "read_u32");
+
+    let cf_get_dirs = cb.canon_lower(
+        fn_get_dirs,
+        &[
+            CanonOptEnc::Utf8,
+            CanonOptEnc::Memory(mem0),
+            CanonOptEnc::Realloc(realloc0),
+        ],
+    );
+    let cf_open_at = cb.canon_lower(
+        fn_open_at,
+        &[
+            CanonOptEnc::Utf8,
+            CanonOptEnc::Memory(mem0),
+            CanonOptEnc::Realloc(realloc0),
+        ],
+    );
+    let cf_drop_desc = cb.canon_resource_drop(desc_ty);
+
+    let ci_wasi = cb.core_instance_from_exports(&[
+        ("get_dirs", 0x00, cf_get_dirs),
+        ("open_at", 0x00, cf_open_at),
+        ("drop_desc", 0x00, cf_drop_desc),
+    ]);
+    let ci_mem_fns = cb.core_instance_from_exports(&[("read_u32", 0x00, cf_ru32)]);
+    let m1 = cb.core_module(&m_app.finish());
+    let ci1 = cb.instantiate_core(m1, &[("wasi", ci_wasi), ("mem", ci_mem_fns)]);
+
+    let cf_init = cb.alias_core_func(ci1, "init_preopen");
+    let cf_open_into = cb.alias_core_func(ci1, "open_into");
+    let cf_drop_h = cb.alias_core_func(ci1, "drop_h");
+
+    let ty_init = cb.func_type(&[], Some(ValTypeEnc::Prim(COMP_U32)));
+    let ty_open_into = cb.func_type(
+        &[
+            ("dir", ValTypeEnc::Prim(COMP_U32)),
+            ("retptr", ValTypeEnc::Prim(COMP_U32)),
+        ],
+        None,
+    );
+    let ty_drop_h = cb.func_type(&[("h", ValTypeEnc::Prim(COMP_U32))], None);
+    let ty_read_u32 = cb.func_type(
+        &[("addr", ValTypeEnc::Prim(COMP_U32))],
+        Some(ValTypeEnc::Prim(COMP_U32)),
+    );
+
+    let fn_init = cb.canon_lift(cf_init, &[], ty_init);
+    let fn_open_into = cb.canon_lift(cf_open_into, &[], ty_open_into);
+    let fn_drop_h = cb.canon_lift(cf_drop_h, &[], ty_drop_h);
+    let fn_read_u32 = cb.canon_lift(cf_ru32, &[], ty_read_u32);
+    cb.export_func("init-preopen", fn_init);
+    cb.export_func("open-into", fn_open_into);
+    cb.export_func("drop-h", fn_drop_h);
+    cb.export_func("read-u32", fn_read_u32);
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let limits = ComponentLimits {
+        max_resource_handles: 2, // 1 preopen + 1 opened file = exact threshold!
+        ..ComponentLimits::default()
+    };
+    let comp = NativeComponent::from_binary_with_limits(&engine, &cb.finish(), limits).unwrap();
+    let mut linker = NativeComponentLinker::<WasiHostCtx>::new(&engine).with_limits(limits);
+    add_wasi_p2_to_linker(&mut linker, |ctx| ctx).unwrap();
+
+    let mut b = WasiHostCtxBuilder::new();
+    b.preopened_dir(&dir, "/dir", DirPerms::READ, FilePerms::READ)
+        .unwrap();
+    let mut store = Store::new(&engine, b.build());
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+    // Slot 1/2: acquire preopen descriptor.
+    let Some(ComponentVal::U32(dir_h)) = inst.call(&mut store, "init-preopen", &[]).unwrap() else {
+        panic!("expected preopen handle id");
+    };
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 1);
+
+    // Part A: Slot 2/2 via lowered `open-at` with valid retptr=512 MUST SUCCEED (capacity-neutral transfer_own)!
+    inst.call(
+        &mut store,
+        "open-into",
+        &[ComponentVal::U32(dir_h), ComponentVal::U32(512)],
+    )
+    .unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 2);
+    // Read Result discriminant (0 = Ok) at 512 and opened file handle at 516.
+    assert_eq!(
+        inst.call(&mut store, "read-u32", &[ComponentVal::U32(512)])
+            .unwrap(),
+        Some(ComponentVal::U32(0))
+    );
+    let Some(ComponentVal::U32(file_h)) = inst
+        .call(&mut store, "read-u32", &[ComponentVal::U32(516)])
+        .unwrap()
+    else {
+        panic!("expected opened file handle");
+    };
+    inst.call(&mut store, "drop-h", &[ComponentVal::U32(file_h)])
+        .unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 1);
+
+    // Part B: Lowered `open-at` with OOB retptr traps cleanly AND drops the newly returned
+    // descriptor (running its store-aware `fd_close` destructor -> zero handle or OS FD leak)!
+    #[cfg(target_os = "linux")]
+    let fds_before = fs::read_dir("/proc/self/fd").unwrap().count();
+
+    for _ in 0..32 {
+        let err = inst
+            .call(
+                &mut store,
+                "open-into",
+                &[ComponentVal::U32(dir_h), ComponentVal::U32(0xFFFF_FF00)],
+            )
+            .unwrap_err();
+        assert_eq!(
+            component_error_kind(&err),
+            Some(ComponentErrorKind::CanonicalAbi)
+        );
+        assert_eq!(
+            inst.resources().lock().unwrap().live_count(),
+            1,
+            "failed return-area lowering must drop newly created descriptor handle"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let fds_after = fs::read_dir("/proc/self/fd").unwrap().count();
+        assert!(
+            fds_after <= fds_before + 2,
+            "OOB return-area traps leaked OS FDs: before={fds_before}, after={fds_after}"
+        );
+    }
+
+    // Subsequent valid open-at still succeeds!
+    inst.call(
+        &mut store,
+        "open-into",
+        &[ComponentVal::U32(dir_h), ComponentVal::U32(512)],
+    )
+    .unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Finding 8: Derived streams (`read-via-stream`, `write-via-stream`, `append-via-stream`,
+/// `read-directory`) retain a reference count on the underlying WASI P1 FD so dropping the parent
+/// `descriptor` resource keeps the derived stream functional and closes the FD cleanly when the
+/// stream drops.
+#[test]
+fn wasi_p2_derived_streams_survive_parent_descriptor_drop_and_close_fd_cleanly() {
+    let dir = temp_dir("derived_streams_refcount");
+    fs::write(dir.join("hello.txt"), b"Hello, refcounted stream!").unwrap();
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("one.txt"), b"1").unwrap();
+    fs::write(sub.join("two.txt"), b"2").unwrap();
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp = NativeComponent::from_binary(&engine, &build_wasi_p2_reexport_component()).unwrap();
+    let mut linker = NativeComponentLinker::<WasiHostCtx>::new(&engine);
+    add_wasi_p2_to_linker(&mut linker, |ctx| ctx).unwrap();
+
+    let mut b = WasiHostCtxBuilder::new();
+    b.preopened_dir(&dir, "/work", DirPerms::all(), FilePerms::all())
+        .unwrap();
+    let mut store = Store::new(&engine, b.build());
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+    let Some(ComponentVal::List(preopens)) = inst
+        .call_interface(&mut store, WASI_FILESYSTEM_PREOPENS, "get-directories", &[])
+        .unwrap()
+    else {
+        panic!("expected preopens");
+    };
+    let ComponentVal::Tuple(pair) = &preopens[0] else {
+        panic!("expected tuple");
+    };
+    let ComponentVal::Own(preopen_h) = pair[0] else {
+        panic!("expected descriptor");
+    };
+
+    // A. `read-via-stream`: drop parent descriptor BEFORE reading stream!
+    let Some(ComponentVal::Result(Ok(Some(fh_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("hello.txt".into()),
+                ComponentVal::flags_u32(0),
+                ComponentVal::flags_u32(1), // read
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("open-at hello.txt failed");
+    };
+    let ComponentVal::Own(file_h) = *fh_box else {
+        panic!("expected own<descriptor>");
+    };
+    let Some(ComponentVal::Result(Ok(Some(in_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.read-via-stream",
+            &[ComponentVal::Own(file_h), ComponentVal::U64(0)],
+        )
+        .unwrap()
+    else {
+        panic!("read-via-stream failed");
+    };
+    let ComponentVal::Own(in_h) = *in_box else {
+        panic!("expected own<input-stream>");
+    };
+
+    // Drop parent descriptor now!
+    inst.drop_resource(&mut store, file_h).unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 2); // preopen + input-stream
+
+    let Some(ComponentVal::Result(Ok(Some(data)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]input-stream.blocking-read",
+            &[ComponentVal::Own(in_h), ComponentVal::U64(64)],
+        )
+        .unwrap()
+    else {
+        panic!("reading derived input-stream after parent descriptor drop failed");
+    };
+    assert_eq!(data.as_bytes().unwrap(), b"Hello, refcounted stream!");
+    inst.drop_resource(&mut store, in_h).unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 1);
+
+    // B. `write-via-stream` and `append-via-stream`: drop parent descriptor BEFORE writing!
+    let Some(ComponentVal::Result(Ok(Some(wh_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("out.txt".into()),
+                ComponentVal::flags_u32(1 | 8), // create | truncate
+                ComponentVal::flags_u32(1 | 2), // read | write
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("open-at out.txt failed");
+    };
+    let ComponentVal::Own(out_file_h) = *wh_box else {
+        panic!("expected own<descriptor>");
+    };
+    let Some(ComponentVal::Result(Ok(Some(ws_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.write-via-stream",
+            &[ComponentVal::Own(out_file_h), ComponentVal::U64(0)],
+        )
+        .unwrap()
+    else {
+        panic!("write-via-stream failed");
+    };
+    let ComponentVal::Own(ws_h) = *ws_box else {
+        panic!("expected own<output-stream>");
+    };
+    let Some(ComponentVal::Result(Ok(Some(as_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.append-via-stream",
+            &[ComponentVal::Own(out_file_h)],
+        )
+        .unwrap()
+    else {
+        panic!("append-via-stream failed");
+    };
+    let ComponentVal::Own(as_h) = *as_box else {
+        panic!("expected own<output-stream>");
+    };
+
+    // Drop parent descriptor while BOTH derived output streams are still active!
+    inst.drop_resource(&mut store, out_file_h).unwrap();
+    assert!(matches!(
+        inst.call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]output-stream.blocking-write-and-flush",
+            &[ComponentVal::Own(ws_h), ComponentVal::bytes(b"first-")],
+        )
+        .unwrap(),
+        Some(ComponentVal::Result(Ok(_)))
+    ));
+    inst.drop_resource(&mut store, ws_h).unwrap();
+
+    // Append stream must STILL work after both parent descriptor and write stream dropped!
+    assert!(matches!(
+        inst.call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]output-stream.blocking-write-and-flush",
+            &[ComponentVal::Own(as_h), ComponentVal::bytes(b"second")],
+        )
+        .unwrap(),
+        Some(ComponentVal::Result(Ok(_)))
+    ));
+    inst.drop_resource(&mut store, as_h).unwrap();
+    assert_eq!(fs::read(dir.join("out.txt")).unwrap(), b"first-second");
+
+    // C. `read-directory`: drop opened subdir descriptor BEFORE iterating directory entries!
+    let Some(ComponentVal::Result(Ok(Some(sub_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("sub".into()),
+                ComponentVal::flags_u32(2), // directory
+                ComponentVal::flags_u32(1), // read
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("open-at sub failed");
+    };
+    let ComponentVal::Own(sub_h) = *sub_box else {
+        panic!("expected own<descriptor>");
+    };
+    let Some(ComponentVal::Result(Ok(Some(ds_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.read-directory",
+            &[ComponentVal::Own(sub_h)],
+        )
+        .unwrap()
+    else {
+        panic!("read-directory failed");
+    };
+    let ComponentVal::Own(ds_h) = *ds_box else {
+        panic!("expected own<directory-entry-stream>");
+    };
+
+    // Drop subdir descriptor before iterating!
+    inst.drop_resource(&mut store, sub_h).unwrap();
+    let mut names = BTreeSet::new();
+    loop {
+        let Some(ComponentVal::Result(Ok(Some(opt_box)))) = inst
+            .call_interface(
+                &mut store,
+                WASI_FILESYSTEM_TYPES,
+                "[method]directory-entry-stream.read-directory-entry",
+                &[ComponentVal::Own(ds_h)],
+            )
+            .unwrap()
+        else {
+            panic!("read-directory-entry failed after parent descriptor drop");
+        };
+        match *opt_box {
+            ComponentVal::Option(None) => break,
+            ComponentVal::Option(Some(rec_box)) => {
+                let ComponentVal::Record(fields) = *rec_box else {
+                    panic!("expected directory-entry record");
+                };
+                let ComponentVal::String(name) = &fields[1].1 else {
+                    panic!("expected name");
+                };
+                names.insert(name.clone());
+            }
+            other => panic!("unexpected value: {other:?}"),
+        }
+    }
+    assert_eq!(
+        names,
+        BTreeSet::from(["one.txt".to_owned(), "two.txt".to_owned()])
+    );
+    inst.drop_resource(&mut store, ds_h).unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Finding 9: Nonblocking `input-stream.read(1)` on an open empty inherited stdin pipe must return
+/// immediately with 0 bytes (`Ok([])`) without hanging the host thread.
+#[test]
+fn wasi_p2_nonblocking_stdin_read_returns_immediately_on_empty_pipe() {
+    // Build a WASI P2 command component that calls `get-stdin()`, invokes NONBLOCKING
+    // `input-stream.read(1)`, writes "OK0\n" to stdout if it returned `Ok([])`, and exits 0.
+    let mut m_mem = CoreMod::new();
+    m_mem.memory(1);
+    m_mem.export_memory("memory");
+    m_mem.add_bump_realloc(1024);
+    m_mem.data(64, b"OK0\n");
+    m_mem.data(80, b"BAD\n");
+    let t_ru8 = m_mem.ty(&[CORE_I32], &[CORE_I32]);
+    let f_ru8 = m_mem.func(t_ru8, &[], vec![0x20, 0, 0x2d, 0x00, 0x00, 0x0b]);
+    let t_ru32 = m_mem.ty(&[CORE_I32], &[CORE_I32]);
+    let f_ru32 = m_mem.func(t_ru32, &[], vec![0x20, 0, 0x28, 0x02, 0x00, 0x0b]);
+    m_mem.export_func("read_u8", f_ru8);
+    m_mem.export_func("read_u32", f_ru32);
+
+    let mut m_app = CoreMod::new();
+    let t_get = m_app.ty(&[], &[CORE_I32]);
+    let t_read = m_app.ty(&[CORE_I32, CORE_I64, CORE_I32], &[]);
+    let t_write = m_app.ty(&[CORE_I32, CORE_I32, CORE_I32, CORE_I32], &[]);
+    let t_drop = m_app.ty(&[CORE_I32], &[]);
+    let t_ru = m_app.ty(&[CORE_I32], &[CORE_I32]);
+
+    let imp_get_in = m_app.import_func("wasi", "get_stdin", t_get);
+    let imp_read = m_app.import_func("wasi", "read", t_read);
+    let imp_drop_in = m_app.import_func("wasi", "drop_in", t_drop);
+    let imp_get_out = m_app.import_func("wasi", "get_stdout", t_get);
+    let imp_write = m_app.import_func("wasi", "write", t_write);
+    let imp_drop_out = m_app.import_func("wasi", "drop_out", t_drop);
+    let imp_ru8 = m_app.import_func("mem", "read_u8", t_ru);
+    let imp_ru32 = m_app.import_func("mem", "read_u32", t_ru);
+
+    // run() -> i32:
+    //   local 0 = in_h = get_stdin()
+    //   read(in_h, 1, retptr=256)
+    //   result<list<u8>, stream-error> layout at 256:
+    //     [256] = disc (u8): 0 == Ok
+    //     [260] = ptr (u32)
+    //     [264] = len (u32): 0 == empty
+    //   if disc == 0 && len == 0 -> write("OK0\n") else write("BAD\n")
+    let mut body = Vec::new();
+    body.push(0x10);
+    push_leb_u32(&mut body, imp_get_in);
+    body.extend_from_slice(&[0x22, 0]); // local.tee 0
+    body.extend_from_slice(&[0x42, 1]); // i64.const 1
+    body.push(0x41);
+    push_leb_i32(&mut body, 256);
+    body.push(0x10);
+    push_leb_u32(&mut body, imp_read);
+    body.extend_from_slice(&[0x20, 0, 0x10]);
+    push_leb_u32(&mut body, imp_drop_in);
+
+    // local 1 = out_h = get_stdout()
+    body.push(0x10);
+    push_leb_u32(&mut body, imp_get_out);
+    body.extend_from_slice(&[0x21, 1]);
+
+    // Check disc == 0 && len == 0
+    body.push(0x41);
+    push_leb_i32(&mut body, 256);
+    body.push(0x10);
+    push_leb_u32(&mut body, imp_ru8);
+    body.push(0x45); // i32.eqz (disc == 0)
+    body.push(0x41);
+    push_leb_i32(&mut body, 264);
+    body.push(0x10);
+    push_leb_u32(&mut body, imp_ru32);
+    body.push(0x45); // i32.eqz (len == 0)
+    body.push(0x71); // i32.and
+    body.extend_from_slice(&[0x04, 0x40]); // if
+    body.extend_from_slice(&[0x20, 1, 0x41]);
+    push_leb_i32(&mut body, 64);
+    body.extend_from_slice(&[0x41, 4, 0x41]);
+    push_leb_i32(&mut body, 512);
+    body.push(0x10);
+    push_leb_u32(&mut body, imp_write);
+    body.push(0x05); // else
+    body.extend_from_slice(&[0x20, 1, 0x41]);
+    push_leb_i32(&mut body, 80);
+    body.extend_from_slice(&[0x41, 4, 0x41]);
+    push_leb_i32(&mut body, 512);
+    body.push(0x10);
+    push_leb_u32(&mut body, imp_write);
+    body.push(0x0b); // end if
+
+    body.extend_from_slice(&[0x20, 1, 0x10]);
+    push_leb_u32(&mut body, imp_drop_out);
+    body.extend_from_slice(&[0x41, 0, 0x0b]); // return Ok(())
+    let f_run = m_app.func(t_get, &[(2, CORE_I32)], body);
+    m_app.export_func("run", f_run);
+
+    let mut cb = CompBuilder::new();
+    let empty_ty = cb.empty_instance_type();
+    let mut exp_in = vec![0x04, 0x00];
+    push_str(&mut exp_in, "input-stream");
+    exp_in.extend_from_slice(&[0x03, 0x01]);
+    let stdin_ty = cb.instance_type(&[exp_in]);
+    let mut exp_out = vec![0x04, 0x00];
+    push_str(&mut exp_out, "output-stream");
+    exp_out.extend_from_slice(&[0x03, 0x01]);
+    let stdout_ty = cb.instance_type(&[exp_out]);
+
+    let inst_stdin = cb.import_interface(WASI_CLI_STDIN, stdin_ty);
+    let inst_stdout = cb.import_interface(WASI_CLI_STDOUT, stdout_ty);
+    let inst_streams = cb.import_interface(WASI_IO_STREAMS, empty_ty);
+
+    let in_res_ty = cb.alias_instance_type(inst_stdin, "input-stream");
+    let out_res_ty = cb.alias_instance_type(inst_stdout, "output-stream");
+    let fn_get_in = cb.alias_instance_func(inst_stdin, "get-stdin");
+    let fn_get_out = cb.alias_instance_func(inst_stdout, "get-stdout");
+    let fn_read = cb.alias_instance_func(inst_streams, "[method]input-stream.read");
+    let fn_write = cb.alias_instance_func(
+        inst_streams,
+        "[method]output-stream.blocking-write-and-flush",
+    );
+
+    let m0 = cb.core_module(&m_mem.finish());
+    let ci0 = cb.instantiate_core(m0, &[]);
+    let mem0 = cb.alias_core_memory(ci0, "memory");
+    let realloc0 = cb.alias_core_func(ci0, "cabi_realloc");
+    let cf_ru8 = cb.alias_core_func(ci0, "read_u8");
+    let cf_ru32 = cb.alias_core_func(ci0, "read_u32");
+
+    let cf_get_in = cb.canon_lower(fn_get_in, &[]);
+    let cf_get_out = cb.canon_lower(fn_get_out, &[]);
+    let cf_read = cb.canon_lower(
+        fn_read,
+        &[
+            CanonOptEnc::Utf8,
+            CanonOptEnc::Memory(mem0),
+            CanonOptEnc::Realloc(realloc0),
+        ],
+    );
+    let cf_write = cb.canon_lower(
+        fn_write,
+        &[
+            CanonOptEnc::Utf8,
+            CanonOptEnc::Memory(mem0),
+            CanonOptEnc::Realloc(realloc0),
+        ],
+    );
+    let cf_drop_in = cb.canon_resource_drop(in_res_ty);
+    let cf_drop_out = cb.canon_resource_drop(out_res_ty);
+
+    let ci_wasi = cb.core_instance_from_exports(&[
+        ("get_stdin", 0x00, cf_get_in),
+        ("read", 0x00, cf_read),
+        ("drop_in", 0x00, cf_drop_in),
+        ("get_stdout", 0x00, cf_get_out),
+        ("write", 0x00, cf_write),
+        ("drop_out", 0x00, cf_drop_out),
+    ]);
+    let ci_mem =
+        cb.core_instance_from_exports(&[("read_u8", 0x00, cf_ru8), ("read_u32", 0x00, cf_ru32)]);
+    let m1 = cb.core_module(&m_app.finish());
+    let ci1 = cb.instantiate_core(m1, &[("wasi", ci_wasi), ("mem", ci_mem)]);
+    let cf_run = cb.alias_core_func(ci1, "run");
+
+    let ty_res_unit = cb.result_type(None, None);
+    let ty_run = cb.func_type(&[], Some(ValTypeEnc::Idx(ty_res_unit)));
+    let fn_run = cb.canon_lift(cf_run, &[], ty_run);
+    let run_iface = cb.instance_from_exports(&[("run", 0x01, fn_run)]);
+    cb.export_interface(WASI_CLI_RUN, run_iface);
+
+    let work = temp_dir("nonblocking_pipe");
+    let comp_path = work.join("nonblocking_stdin.wasm");
+    fs::write(&comp_path, cb.finish()).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_wtime-run");
+    let mut child = Command::new(bin)
+        .arg(&comp_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Keep stdin write-end OPEN and EMPTY! If `input-stream.read(1)` blocked, `wtime-run` would hang.
+    let _open_empty_stdin = child.stdin.take().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("nonblocking input-stream.read(1) hung on open empty stdin pipe!");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    std::io::Read::read_to_end(child.stdout.as_mut().unwrap(), &mut stdout_buf).unwrap();
+    std::io::Read::read_to_end(child.stderr.as_mut().unwrap(), &mut stderr_buf).unwrap();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&stderr_buf)
+    );
+    assert_eq!(String::from_utf8_lossy(&stdout_buf), "OK0\n");
+
+    drop(_open_empty_stdin);
+    let _ = fs::remove_dir_all(&work);
+}
+
+/// Finding 10: `output-stream.write` and `write-zeroes` enforce the `check-write` permit (trapping
+/// on excess, NEVER silently truncating `65_537 -> 65_536` and returning `Ok`), and
+/// `blocking-write-zeroes-and-flush` writes all requested bytes across chunks without truncating.
+#[test]
+fn wasi_p2_output_stream_enforces_write_permit_and_never_truncates_write_zeroes() {
+    let dir = temp_dir("write_permit");
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp = NativeComponent::from_binary(&engine, &build_wasi_p2_reexport_component()).unwrap();
+    let mut linker = NativeComponentLinker::<WasiHostCtx>::new(&engine);
+    add_wasi_p2_to_linker(&mut linker, |ctx| ctx).unwrap();
+
+    let mut b = WasiHostCtxBuilder::new();
+    b.preopened_dir(&dir, "/work", DirPerms::all(), FilePerms::all())
+        .unwrap();
+    let mut store = Store::new(&engine, b.build());
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+    // Test on stdout output-stream
+    let Some(ComponentVal::Own(out_h)) = inst
+        .call_interface(&mut store, WASI_CLI_STDOUT, "get-stdout", &[])
+        .unwrap()
+    else {
+        panic!("expected stdout handle");
+    };
+
+    // 1. Calling `write` before `check-write` (permit == 0) MUST trap!
+    let err_no_permit = inst
+        .call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]output-stream.write",
+            &[ComponentVal::Own(out_h), ComponentVal::bytes(b"hello")],
+        )
+        .unwrap_err();
+    assert_eq!(
+        component_error_kind(&err_no_permit),
+        Some(ComponentErrorKind::CanonicalAbi)
+    );
+
+    // 2. Call `check-write` -> get permit N (<= 65_536). Calling `write-zeroes(65_537)` MUST NOT
+    //    silently clamp to 65_536 and return Ok!
+    let Some(ComponentVal::Result(Ok(Some(permit_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]output-stream.check-write",
+            &[ComponentVal::Own(out_h)],
+        )
+        .unwrap()
+    else {
+        panic!("check-write failed");
+    };
+    let ComponentVal::U64(permit) = *permit_box else {
+        panic!("expected u64 permit");
+    };
+    assert!(permit > 0 && permit <= 65_536);
+
+    let err_zeroes = inst
+        .call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]output-stream.write-zeroes",
+            &[ComponentVal::Own(out_h), ComponentVal::U64(65_537)],
+        )
+        .unwrap_err();
+    assert_eq!(
+        component_error_kind(&err_zeroes),
+        Some(ComponentErrorKind::CanonicalAbi),
+        "write-zeroes(65_537) must trap when exceeding check-write permit, never silently truncate"
+    );
+
+    // 3. Writing within permit succeeds and consumes permit!
+    assert!(matches!(
+        inst.call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]output-stream.write",
+            &[ComponentVal::Own(out_h), ComponentVal::bytes(b"permit-ok")],
+        )
+        .unwrap(),
+        Some(ComponentVal::Result(Ok(_)))
+    ));
+    assert_eq!(store.data().stdout_string(), "permit-ok");
+    inst.drop_resource(&mut store, out_h).unwrap();
+
+    // 4. `blocking-write-zeroes-and-flush(70_000)` on a file stream writes ALL 70,000 bytes (not 65,536!)
+    //    and `blocking-write-zeroes-and-flush(u64::MAX)` is cleanly rejected with LimitExceeded.
+    let Some(ComponentVal::List(preopens)) = inst
+        .call_interface(&mut store, WASI_FILESYSTEM_PREOPENS, "get-directories", &[])
+        .unwrap()
+    else {
+        panic!("expected preopens");
+    };
+    let ComponentVal::Tuple(pair) = &preopens[0] else {
+        panic!("expected tuple");
+    };
+    let ComponentVal::Own(preopen_h) = pair[0] else {
+        panic!("expected descriptor");
+    };
+    let Some(ComponentVal::Result(Ok(Some(fh_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("zeroes.bin".into()),
+                ComponentVal::flags_u32(1 | 8),
+                ComponentVal::flags_u32(1 | 2),
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("open-at failed");
+    };
+    let ComponentVal::Own(file_h) = *fh_box else {
+        panic!("expected file descriptor");
+    };
+    let Some(ComponentVal::Result(Ok(Some(ws_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.write-via-stream",
+            &[ComponentVal::Own(file_h), ComponentVal::U64(0)],
+        )
+        .unwrap()
+    else {
+        panic!("write-via-stream failed");
+    };
+    let ComponentVal::Own(ws_h) = *ws_box else {
+        panic!("expected output-stream");
+    };
+
+    assert!(matches!(
+        inst.call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]output-stream.blocking-write-zeroes-and-flush",
+            &[ComponentVal::Own(ws_h), ComponentVal::U64(70_000)],
+        )
+        .unwrap(),
+        Some(ComponentVal::Result(Ok(_)))
+    ));
+    let huge_err = inst
+        .call_interface(
+            &mut store,
+            WASI_IO_STREAMS,
+            "[method]output-stream.blocking-write-zeroes-and-flush",
+            &[ComponentVal::Own(ws_h), ComponentVal::U64(u64::MAX)],
+        )
+        .unwrap_err();
+    assert_eq!(
+        component_error_kind(&huge_err),
+        Some(ComponentErrorKind::LimitExceeded)
+    );
+
+    inst.drop_resource(&mut store, ws_h).unwrap();
+    inst.drop_resource(&mut store, file_h).unwrap();
+    let written = fs::read(dir.join("zeroes.bin")).unwrap();
+    assert_eq!(written.len(), 70_000);
+    assert!(written.iter().all(|&b| b == 0));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Findings 11 & 14: `wasi:filesystem/types@0.2.0` exposes `link-at`, `set-times-at`, and `advise`
+/// (with `advice` enum), and translates `requested-write-sync` (bit 4) <-> P1 `RSYNC`.
+#[test]
+fn wasi_p2_filesystem_link_at_set_times_at_advise_and_requested_write_sync() {
+    let dir = temp_dir("fs_methods_and_rsync");
+    fs::write(dir.join("orig.txt"), b"hardlink-data").unwrap();
+
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp = NativeComponent::from_binary(&engine, &build_wasi_p2_reexport_component()).unwrap();
+    let mut linker = NativeComponentLinker::<WasiHostCtx>::new(&engine);
+    add_wasi_p2_to_linker(&mut linker, |ctx| ctx).unwrap();
+
+    let mut b = WasiHostCtxBuilder::new();
+    b.preopened_dir(&dir, "/work", DirPerms::all(), FilePerms::all())
+        .unwrap();
+    let mut store = Store::new(&engine, b.build());
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+    let Some(ComponentVal::List(preopens)) = inst
+        .call_interface(&mut store, WASI_FILESYSTEM_PREOPENS, "get-directories", &[])
+        .unwrap()
+    else {
+        panic!("expected preopens");
+    };
+    let ComponentVal::Tuple(pair) = &preopens[0] else {
+        panic!("expected tuple");
+    };
+    let ComponentVal::Own(preopen_h) = pair[0] else {
+        panic!("expected descriptor");
+    };
+
+    // 1. `link-at`: create hard link `orig.txt` -> `linked.txt` and verify confinement.
+    assert!(matches!(
+        inst.call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.link-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("orig.txt".into()),
+                ComponentVal::Own(preopen_h),
+                ComponentVal::String("linked.txt".into()),
+            ],
+        )
+        .unwrap(),
+        Some(ComponentVal::Result(Ok(_)))
+    ));
+    assert_eq!(fs::read(dir.join("linked.txt")).unwrap(), b"hardlink-data");
+
+    // Escaping link-at target is rejected with not-permitted!
+    let Some(ComponentVal::Result(Err(Some(esc_err)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.link-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("orig.txt".into()),
+                ComponentVal::Own(preopen_h),
+                ComponentVal::String("../escape_link.txt".into()),
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("escaping link-at must fail");
+    };
+    assert_eq!(*esc_err, ComponentVal::enum_val(31, "not-permitted"));
+
+    // 2. `set-times-at`: update access & modification timestamps on `linked.txt` and verify via `stat-at`.
+    let target_sec = 1_700_000_123u64;
+    let ts_val = ComponentVal::variant(
+        2,
+        "timestamp",
+        Some(ComponentVal::Record(vec![
+            ("seconds".into(), ComponentVal::U64(target_sec)),
+            ("nanoseconds".into(), ComponentVal::U32(0)),
+        ])),
+    );
+    assert!(matches!(
+        inst.call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.set-times-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("linked.txt".into()),
+                ts_val.clone(),
+                ts_val,
+            ],
+        )
+        .unwrap(),
+        Some(ComponentVal::Result(Ok(_)))
+    ));
+    let Some(ComponentVal::Result(Ok(Some(stat_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.stat-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("linked.txt".into()),
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("stat-at failed");
+    };
+    let ComponentVal::Record(stat_fields) = *stat_box else {
+        panic!("expected descriptor-stat record");
+    };
+    assert_eq!(stat_fields[1].1, ComponentVal::U64(2)); // link-count == 2
+    let ComponentVal::Option(Some(mtim_box)) = &stat_fields[4].1 else {
+        panic!("expected mtim");
+    };
+    let ComponentVal::Record(mtim_fields) = mtim_box.as_ref() else {
+        panic!("expected datetime record");
+    };
+    assert_eq!(mtim_fields[0].1, ComponentVal::U64(target_sec));
+
+    // 3. `advise`: open `orig.txt` and invoke advise with `sequential` (1) and `will-need` (3).
+    let Some(ComponentVal::Result(Ok(Some(fh_box)))) = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("orig.txt".into()),
+                ComponentVal::flags_u32(0),
+                ComponentVal::flags_u32(1), // read
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("open-at orig.txt failed");
+    };
+    let ComponentVal::Own(file_h) = *fh_box else {
+        panic!("expected own<descriptor>");
+    };
+    assert!(matches!(
+        inst.call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.advise",
+            &[
+                ComponentVal::Own(file_h),
+                ComponentVal::U64(0),
+                ComponentVal::U64(13),
+                ComponentVal::enum_val(1, "sequential"),
+            ],
+        )
+        .unwrap(),
+        Some(ComponentVal::Result(Ok(_)))
+    ));
+    inst.drop_resource(&mut store, file_h).unwrap();
+
+    // 4. Finding 14: `requested-write-sync` (bit 4) round-trips on Linux and returns `unsupported`
+    //    on OSes without `O_RSYNC`.
+    let rsync_res = inst
+        .call_interface(
+            &mut store,
+            WASI_FILESYSTEM_TYPES,
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Own(preopen_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("orig.txt".into()),
+                ComponentVal::flags_u32(0),
+                ComponentVal::flags_u32((1 << 0) | (1 << 1) | (1 << 4)), // read | write | requested-write-sync
+            ],
+        )
+        .unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let Some(ComponentVal::Result(Ok(Some(rh_box)))) = rsync_res else {
+            panic!(
+                "expected open-at with requested-write-sync to succeed on Linux, got {rsync_res:?}"
+            );
+        };
+        let ComponentVal::Own(rh) = *rh_box else {
+            panic!("expected own<descriptor>");
+        };
+        let Some(ComponentVal::Result(Ok(Some(flags_box)))) = inst
+            .call_interface(
+                &mut store,
+                WASI_FILESYSTEM_TYPES,
+                "[method]descriptor.get-flags",
+                &[ComponentVal::Own(rh)],
+            )
+            .unwrap()
+        else {
+            panic!("get-flags failed");
+        };
+        let ComponentVal::Flags(words) = *flags_box else {
+            panic!("expected flags");
+        };
+        assert_ne!(
+            words[0] & (1 << 4),
+            0,
+            "get-flags must preserve requested-write-sync (bit 4)"
+        );
+        inst.drop_resource(&mut store, rh).unwrap();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let Some(ComponentVal::Result(Err(Some(err_box)))) = rsync_res else {
+            panic!("expected unsupported on non-Linux, got {rsync_res:?}");
+        };
+        assert_eq!(*err_box, ComponentVal::enum_val(27, "unsupported"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
 }

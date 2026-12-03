@@ -13,11 +13,12 @@
 //! - Enforces [`ComponentLimits`] (`max_string_bytes`, `max_list_elements`) and canonical alignment.
 //! - Auto-releases call-scoped borrows via [`ActiveCallScope`] / [`CallBorrowScope`] outside locks.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use wtime_aot_host::{
-    AsContext, AsContextMut, Engine, Func, FuncType as AotFuncType, Memory, Result, StoreContext,
-    StoreContextMut, Val, ValType as AotValType,
+    AsContext, AsContextMut, Engine, Error, Func, FuncType as AotFuncType, Memory, Result,
+    StoreContext, StoreContextMut, Val, ValType as AotValType,
 };
 use wtime_component::{
     ActiveCallScope, CallBorrowScope, ComponentError, ComponentFuncType, ComponentLimits,
@@ -32,7 +33,7 @@ pub use wtime_component::canon::{
     variant_payload_offset,
 };
 
-use crate::resource::component_err;
+use crate::resource::{NativeResources, collect_owned_handles, component_err};
 
 const LATIN1_UTF16_FLAG: u32 = 1 << 31;
 const CANON_F32_NAN: u32 = 0x7fc0_0000;
@@ -51,6 +52,12 @@ pub struct NativeCanonOptions {
     pub post_return: Option<Func>,
     /// Safety limits enforced on string/list allocations.
     pub limits: ComponentLimits,
+    /// Destination component instance ID for `borrow<R>` lowering (`None` falls back to
+    /// [`ResourceTable::is_locally_defined`] when used outside a component instance).
+    pub target_instance_id: Option<u64>,
+    /// Shared registry mapping locally defined guest [`ResourceTypeId`]s to their defining
+    /// component instance IDs.
+    pub resource_owners: Option<Arc<Mutex<BTreeMap<ResourceTypeId, u64>>>>,
 }
 
 impl Default for NativeCanonOptions {
@@ -61,6 +68,162 @@ impl Default for NativeCanonOptions {
             realloc: None,
             post_return: None,
             limits: ComponentLimits::default(),
+            target_instance_id: None,
+            resource_owners: None,
+        }
+    }
+}
+
+/// Checks whether two [`wtime_aot_host::FuncType`]s have identical core parameter and result lists.
+pub(crate) fn aot_func_type_matches(actual: &AotFuncType, expected: &AotFuncType) -> bool {
+    let actual_params: Vec<_> = actual.params().collect();
+    let expected_params: Vec<_> = expected.params().collect();
+    let actual_results: Vec<_> = actual.results().collect();
+    let expected_results: Vec<_> = expected.results().collect();
+    actual_params == expected_params && actual_results == expected_results
+}
+
+/// Validates that a `canon lift` core target function matches the Canonical ABI flattened signature.
+pub(crate) fn validate_lifted_core_func(
+    engine: &Engine,
+    store: impl AsContext,
+    func: Func,
+    func_ty: &ComponentFuncType,
+) -> Result<()> {
+    let expected = core_func_type_to_aot(engine, &core_func_type_for_lift(func_ty))?;
+    let actual = func.ty(store);
+    if !aot_func_type_matches(&actual, &expected) {
+        return Err(component_err(ComponentError::validation(format!(
+            "canon lift core function signature mismatch: expected {:?} -> {:?}, got {:?} -> {:?}",
+            expected.params().collect::<Vec<_>>(),
+            expected.results().collect::<Vec<_>>(),
+            actual.params().collect::<Vec<_>>(),
+            actual.results().collect::<Vec<_>>(),
+        ))));
+    }
+    Ok(())
+}
+
+/// Validates that a canonical `realloc` function has exact signature `(i32, i32, i32, i32) -> (i32)`.
+pub(crate) fn validate_realloc_func(
+    engine: &Engine,
+    store: impl AsContext,
+    func: Func,
+) -> Result<()> {
+    let expected = core_func_type_to_aot(
+        engine,
+        &CoreFuncType::new(
+            vec![
+                CoreValType::I32,
+                CoreValType::I32,
+                CoreValType::I32,
+                CoreValType::I32,
+            ],
+            vec![CoreValType::I32],
+        ),
+    )?;
+    let actual = func.ty(store);
+    if !aot_func_type_matches(&actual, &expected) {
+        return Err(component_err(ComponentError::validation(format!(
+            "canonical realloc function must have signature (i32, i32, i32, i32) -> (i32), got {:?} -> {:?}",
+            actual.params().collect::<Vec<_>>(),
+            actual.results().collect::<Vec<_>>(),
+        ))));
+    }
+    Ok(())
+}
+
+/// Validates that a `post-return` function has exact signature `(flat_results...) -> ()`.
+pub(crate) fn validate_post_return_func(
+    engine: &Engine,
+    store: impl AsContext,
+    func: Func,
+    func_ty: &ComponentFuncType,
+) -> Result<()> {
+    let expected = core_func_type_to_aot(engine, &core_func_type_for_post_return(func_ty))?;
+    let actual = func.ty(store);
+    if !aot_func_type_matches(&actual, &expected) {
+        return Err(component_err(ComponentError::validation(format!(
+            "canonical post-return function signature mismatch: expected {:?} -> {:?}, got {:?} -> {:?}",
+            expected.params().collect::<Vec<_>>(),
+            expected.results().collect::<Vec<_>>(),
+            actual.params().collect::<Vec<_>>(),
+            actual.results().collect::<Vec<_>>(),
+        ))));
+    }
+    Ok(())
+}
+
+/// Validates that a guest resource destructor function has exact signature `(i32) -> ()`.
+pub(crate) fn validate_resource_dtor_func(
+    engine: &Engine,
+    store: impl AsContext,
+    func: Func,
+) -> Result<()> {
+    let expected =
+        core_func_type_to_aot(engine, &CoreFuncType::new(vec![CoreValType::I32], vec![]))?;
+    let actual = func.ty(store);
+    if !aot_func_type_matches(&actual, &expected) {
+        return Err(component_err(ComponentError::validation(format!(
+            "resource destructor must have signature (i32) -> (), got {:?} -> {:?}",
+            actual.params().collect::<Vec<_>>(),
+            actual.results().collect::<Vec<_>>(),
+        ))));
+    }
+    Ok(())
+}
+
+/// Records `own<R>` handle transfers `(type_id, old_id -> new_id)` performed during argument or
+/// result marshalling so any failure before handoff can roll them back atomically.
+#[derive(Default)]
+pub(crate) struct OwnTransferJournal {
+    transfers: Vec<(ResourceTypeId, u32, u32)>,
+}
+
+impl OwnTransferJournal {
+    fn record(&mut self, type_id: ResourceTypeId, old_id: u32, new_id: u32) {
+        self.transfers.push((type_id, old_id, new_id));
+    }
+
+    pub(crate) fn rollback(&mut self, resources: &Arc<Mutex<ResourceTable>>) {
+        if self.transfers.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = resources.lock() {
+            for (type_id, old_id, new_id) in self.transfers.drain(..).rev() {
+                let _ = guard.rollback_transfer_own(type_id, old_id, new_id);
+            }
+        } else {
+            self.transfers.clear();
+        }
+    }
+}
+
+fn release_borrow_scope(resources: &Arc<Mutex<ResourceTable>>, scope: &mut CallBorrowScope) {
+    if scope.is_empty() {
+        return;
+    }
+    let pending = if let Ok(mut guard) = resources.lock() {
+        scope.release_all(&mut guard)
+    } else {
+        Vec::new()
+    };
+    for dtor in pending {
+        let _ = dtor.invoke_host_or_into_guest();
+    }
+}
+
+fn drop_owned_handles_table_only(resources: &Arc<Mutex<ResourceTable>>, val: &ComponentVal) {
+    let mut owned = Vec::new();
+    collect_owned_handles(val, &mut owned);
+    for h in owned {
+        let pending = if let Ok(mut guard) = resources.lock() {
+            guard.drop_handle(h.type_id, h.table_id).ok().flatten()
+        } else {
+            None
+        };
+        if let Some(dtor) = pending {
+            let _ = dtor.invoke_host_or_into_guest();
         }
     }
 }
@@ -116,6 +279,10 @@ fn call_core_func(mut store: impl AsContextMut, func: Func, args: &[Val]) -> Res
 /// Invokes a lifted guest core function (`canon lift`), lowering `args`, calling the native AOT
 /// core export, lifting the result, invoking any `post-return`, and auto-releasing call-scoped
 /// borrows.
+///
+/// If argument lowering fails before the callee executes, all `own<R>` ownership transfers and
+/// borrows performed for earlier arguments are rolled back atomically so the caller's handles
+/// remain intact.
 pub fn invoke_lifted(
     mut store: impl AsContextMut,
     core_func: Func,
@@ -125,15 +292,55 @@ pub fn invoke_lifted(
     args: &[ComponentVal],
 ) -> Result<Option<ComponentVal>> {
     let mut ctx = store.as_context_mut();
+    invoke_lifted_core(&mut ctx, core_func, func_ty, opts, resources, None, args)
+        .map_err(|(err, _)| err)
+}
+
+/// Internal entry point for [`crate::instance::NativeComponentFunc::Lifted`] that runs store-aware
+/// destructors on failed post-return cleanup and reports whether an error occurred before invoking
+/// the guest core function (`pre_call_failed == true`).
+pub(crate) fn invoke_lifted_with_native_resources<T>(
+    mut store: impl AsContextMut<Data = T>,
+    core_func: Func,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &NativeResources<T>,
+    args: &[ComponentVal],
+) -> std::result::Result<Option<ComponentVal>, (Error, bool)> {
+    let mut ctx = store.as_context_mut();
+    invoke_lifted_core(
+        &mut ctx,
+        core_func,
+        func_ty,
+        opts,
+        resources.table(),
+        Some(resources),
+        args,
+    )
+}
+
+fn invoke_lifted_core<T>(
+    ctx: &mut StoreContextMut<'_, T>,
+    core_func: Func,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    native_resources: Option<&NativeResources<T>>,
+    args: &[ComponentVal],
+) -> std::result::Result<Option<ComponentVal>, (Error, bool)> {
     if args.len() != func_ty.params.len() {
-        return Err(component_err(ComponentError::canon(format!(
-            "argument count mismatch: expected {}, got {}",
-            func_ty.params.len(),
-            args.len()
-        ))));
+        return Err((
+            component_err(ComponentError::canon(format!(
+                "argument count mismatch: expected {}, got {}",
+                func_ty.params.len(),
+                args.len()
+            ))),
+            true,
+        ));
     }
 
     let mut borrow_guard = ActiveCallScope::new(Arc::clone(resources));
+    let mut arg_transfers = OwnTransferJournal::default();
 
     let flat_param_types: Vec<CoreValType> = func_ty
         .params
@@ -141,98 +348,137 @@ pub fn invoke_lifted(
         .flat_map(|(_, t)| flat_types(t))
         .collect();
 
-    let core_args = if flat_param_types.len() > MAX_FLAT_PARAMS {
+    let core_args_res: Result<Vec<Val>> = if flat_param_types.len() > MAX_FLAT_PARAMS {
         let param_tys: Vec<ValType> = func_ty.params.iter().map(|(_, t)| t.clone()).collect();
         let tuple_ty = ValType::Tuple(param_tys);
         let tuple_val = ComponentVal::Tuple(args.to_vec());
-        let size = byte_size(&tuple_ty).map_err(component_err)?;
-        let align = alignment(&tuple_ty);
-        let ptr = alloc_guest(&mut ctx, opts, align, size)?;
-        store_to_memory_inner(
-            &mut ctx,
-            opts,
-            resources,
-            borrow_guard.scope_mut(),
-            ptr,
-            &tuple_ty,
-            &tuple_val,
-        )?;
-        vec![Val::I32(ptr as i32)]
-    } else {
-        let mut out = Vec::with_capacity(flat_param_types.len());
-        for ((_, ty), val) in func_ty.params.iter().zip(args.iter()) {
-            lower_flat_inner(
-                &mut ctx,
+        (|| -> Result<Vec<Val>> {
+            let size = byte_size(&tuple_ty).map_err(component_err)?;
+            let align = alignment(&tuple_ty);
+            let ptr = alloc_guest(&mut *ctx, opts, align, size)?;
+            store_to_memory_inner(
+                ctx,
                 opts,
                 resources,
                 borrow_guard.scope_mut(),
+                &mut arg_transfers,
+                ptr,
+                &tuple_ty,
+                &tuple_val,
+            )?;
+            Ok(vec![Val::I32(ptr as i32)])
+        })()
+    } else {
+        let mut out = Vec::with_capacity(flat_param_types.len());
+        let mut res = Ok(());
+        for ((_, ty), val) in func_ty.params.iter().zip(args.iter()) {
+            if let Err(err) = lower_flat_inner(
+                ctx,
+                opts,
+                resources,
+                borrow_guard.scope_mut(),
+                &mut arg_transfers,
                 ty,
                 val,
                 &mut out,
-            )?;
+            ) {
+                res = Err(err);
+                break;
+            }
         }
-        out
+        res.map(|()| out)
     };
 
-    let raw_results = call_core_func(&mut ctx, core_func, &core_args)?;
+    let core_args = match core_args_res {
+        Ok(a) => a,
+        Err(err) => {
+            borrow_guard.release();
+            arg_transfers.rollback(resources);
+            return Err((err, true));
+        }
+    };
+
+    let raw_results = call_core_func(&mut *ctx, core_func, &core_args).map_err(|e| (e, false))?;
 
     let lifted = if let Some(res_ty) = &func_ty.result {
         let flat_res_types = flat_types(res_ty);
         let mut result_borrow_scope = CallBorrowScope::new();
-        let val = if flat_res_types.len() > MAX_FLAT_RESULTS {
+        let mut res_transfers = OwnTransferJournal::default();
+        let val_res = if flat_res_types.len() > MAX_FLAT_RESULTS {
             if raw_results.len() != 1 {
-                return Err(component_err(ComponentError::canon(format!(
+                Err(component_err(ComponentError::canon(format!(
                     "expected 1 core return pointer, got {}",
                     raw_results.len()
-                ))));
+                ))))
+            } else {
+                expect_i32(raw_results[0]).and_then(|raw| {
+                    load_from_memory_inner(
+                        ctx.as_context(),
+                        opts,
+                        resources,
+                        &mut result_borrow_scope,
+                        &mut res_transfers,
+                        raw as u32,
+                        res_ty,
+                    )
+                })
             }
-            let retptr = expect_i32(raw_results[0])? as u32;
-            load_from_memory_inner(
-                ctx.as_context(),
-                opts,
-                resources,
-                &mut result_borrow_scope,
-                retptr,
-                res_ty,
-            )?
         } else {
             let mut cursor = FlatCursor::new(&raw_results);
-            let v = lift_flat_inner(
+            lift_flat_inner(
                 ctx.as_context(),
                 opts,
                 resources,
                 &mut result_borrow_scope,
+                &mut res_transfers,
                 res_ty,
                 &mut cursor,
-            )?;
-            cursor.ensure_empty()?;
-            v
+            )
+            .and_then(|v| {
+                cursor.ensure_empty()?;
+                Ok(v)
+            })
         };
-        let pending_dtors = if let Ok(mut guard) = resources.lock() {
-            result_borrow_scope.release_all(&mut guard)
-        } else {
-            Vec::new()
-        };
-        for dtor in pending_dtors {
-            let _ = dtor.invoke_host_or_into_guest();
+        release_borrow_scope(resources, &mut result_borrow_scope);
+        match val_res {
+            Ok(val) => Some(val),
+            Err(err) => {
+                res_transfers.rollback(resources);
+                return Err((err, false));
+            }
         }
-        Some(val)
     } else {
         if !raw_results.is_empty() {
-            return Err(component_err(ComponentError::canon(format!(
-                "expected 0 core return values for void component function, got {}",
-                raw_results.len()
-            ))));
+            return Err((
+                component_err(ComponentError::canon(format!(
+                    "expected 0 core return values for void component function, got {}",
+                    raw_results.len()
+                ))),
+                false,
+            ));
         }
         None
     };
 
     if let Some(post_return) = opts.post_return {
-        let pr_results = call_core_func(&mut ctx, post_return, &raw_results)?;
-        if !pr_results.is_empty() {
-            return Err(component_err(ComponentError::canon(
-                "post-return function must return 0 values",
-            )));
+        let pr_res = call_core_func(&mut *ctx, post_return, &raw_results).and_then(|pr_results| {
+            if !pr_results.is_empty() {
+                Err(component_err(ComponentError::canon(
+                    "post-return function must return 0 values",
+                )))
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(err) = pr_res {
+            if let Some(val) = lifted.as_ref() {
+                if let Some(nr) = native_resources {
+                    nr.drop_owned_handles_in_val(&mut *ctx, val);
+                } else {
+                    drop_owned_handles_table_only(resources, val);
+                }
+            }
+            return Err((err, false));
         }
     }
 
@@ -242,6 +488,9 @@ pub fn invoke_lifted(
 
 /// Lifts core arguments for a `canon lower` call from a guest into a component or host function,
 /// returning `(lifted_args, optional_retptr)`.
+///
+/// If lifting any argument fails, every `own<R>` transfer and borrow created for earlier arguments
+/// is rolled back atomically before returning `Err`.
 pub fn lift_lowered_args(
     store: impl AsContext,
     func_ty: &ComponentFuncType,
@@ -250,6 +499,22 @@ pub fn lift_lowered_args(
     borrow_scope: &mut CallBorrowScope,
     core_args: &[Val],
 ) -> Result<(Vec<ComponentVal>, Option<u32>)> {
+    let (args, retptr, _journal) =
+        lift_lowered_args_journaled(store, func_ty, opts, resources, borrow_scope, core_args)?;
+    Ok((args, retptr))
+}
+
+/// Internal variant of [`lift_lowered_args`] also returning the [`OwnTransferJournal`] so a
+/// `canon lower` trampoline forwarding to a nested component can roll back ownership transfers if
+/// the nested callee fails before entering its core function.
+pub(crate) fn lift_lowered_args_journaled(
+    store: impl AsContext,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    core_args: &[Val],
+) -> Result<(Vec<ComponentVal>, Option<u32>, OwnTransferJournal)> {
     let ctx = store.as_context();
     let flat_param_types: Vec<CoreValType> = func_ty
         .params
@@ -259,42 +524,66 @@ pub fn lift_lowered_args(
     let flat_res_types = func_ty.result.as_ref().map_or_else(Vec::new, flat_types);
     let spilled_result = flat_res_types.len() > MAX_FLAT_RESULTS;
 
-    let mut cursor = FlatCursor::new(core_args);
-    let args = if flat_param_types.len() > MAX_FLAT_PARAMS {
-        let ptr = expect_i32(cursor.next_val()?)? as u32;
-        let param_tys: Vec<ValType> = func_ty.params.iter().map(|(_, t)| t.clone()).collect();
-        let tuple_ty = ValType::Tuple(param_tys);
-        let ComponentVal::Tuple(elems) =
-            load_from_memory_inner(ctx, opts, resources, borrow_scope, ptr, &tuple_ty)?
-        else {
-            unreachable!()
-        };
-        elems
-    } else {
-        let mut out = Vec::with_capacity(func_ty.params.len());
-        for (_, ty) in &func_ty.params {
-            out.push(lift_flat_inner(
+    let mut transfers = OwnTransferJournal::default();
+    let lifted = (|| -> Result<(Vec<ComponentVal>, Option<u32>)> {
+        let mut cursor = FlatCursor::new(core_args);
+        let args = if flat_param_types.len() > MAX_FLAT_PARAMS {
+            let ptr = expect_i32(cursor.next_val()?)? as u32;
+            let param_tys: Vec<ValType> = func_ty.params.iter().map(|(_, t)| t.clone()).collect();
+            let tuple_ty = ValType::Tuple(param_tys);
+            let ComponentVal::Tuple(elems) = load_from_memory_inner(
                 ctx,
                 opts,
                 resources,
                 borrow_scope,
-                ty,
-                &mut cursor,
-            )?);
-        }
-        out
-    };
+                &mut transfers,
+                ptr,
+                &tuple_ty,
+            )?
+            else {
+                unreachable!()
+            };
+            elems
+        } else {
+            let mut out = Vec::with_capacity(func_ty.params.len());
+            for (_, ty) in &func_ty.params {
+                out.push(lift_flat_inner(
+                    ctx,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    &mut transfers,
+                    ty,
+                    &mut cursor,
+                )?);
+            }
+            out
+        };
 
-    let retptr = if spilled_result {
-        Some(expect_i32(cursor.next_val()?)? as u32)
-    } else {
-        None
-    };
-    cursor.ensure_empty()?;
-    Ok((args, retptr))
+        let retptr = if spilled_result {
+            Some(expect_i32(cursor.next_val()?)? as u32)
+        } else {
+            None
+        };
+        cursor.ensure_empty()?;
+        Ok((args, retptr))
+    })();
+
+    match lifted {
+        Ok((args, retptr)) => Ok((args, retptr, transfers)),
+        Err(err) => {
+            release_borrow_scope(resources, borrow_scope);
+            transfers.rollback(resources);
+            Err(err)
+        }
+    }
 }
 
 /// Lowers the result of a `canon lower` call back into guest core return values or `retptr`.
+///
+/// If lowering fails (for example, writing the return area traps out-of-bounds or `cabi_realloc`
+/// traps), any partial `own<R>` transfers are rolled back and any returned `ComponentVal::Own`
+/// handles are dropped cleanly so host resources are not leaked.
 pub fn lower_lowered_result(
     mut store: impl AsContextMut,
     func_ty: &ComponentFuncType,
@@ -304,8 +593,44 @@ pub fn lower_lowered_result(
     result: Option<ComponentVal>,
 ) -> Result<Vec<Val>> {
     let mut ctx = store.as_context_mut();
+    lower_lowered_result_core(&mut ctx, func_ty, opts, resources, None, retptr, result)
+}
+
+/// Internal variant of [`lower_lowered_result`] with full [`NativeResources`] access so store-aware
+/// host destructors (e.g. WASI `fd_close`) and guest destructors run if lowering the return value
+/// fails.
+pub(crate) fn lower_lowered_result_with_native_resources<T>(
+    mut store: impl AsContextMut<Data = T>,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &NativeResources<T>,
+    retptr: Option<u32>,
+    result: Option<ComponentVal>,
+) -> Result<Vec<Val>> {
+    let mut ctx = store.as_context_mut();
+    lower_lowered_result_core(
+        &mut ctx,
+        func_ty,
+        opts,
+        resources.table(),
+        Some(resources),
+        retptr,
+        result,
+    )
+}
+
+fn lower_lowered_result_core<T>(
+    ctx: &mut StoreContextMut<'_, T>,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    native_resources: Option<&NativeResources<T>>,
+    retptr: Option<u32>,
+    result: Option<ComponentVal>,
+) -> Result<Vec<Val>> {
     let mut temp_scope = CallBorrowScope::new();
-    let out = match (&func_ty.result, result) {
+    let mut transfers = OwnTransferJournal::default();
+    let out = match (&func_ty.result, result.as_ref()) {
         (None, None) => Ok(Vec::new()),
         (None, Some(_)) => Err(component_err(ComponentError::canon(
             "void component function returned a value",
@@ -316,37 +641,42 @@ pub fn lower_lowered_result(
         (Some(res_ty), Some(val)) => {
             if let Some(ptr) = retptr {
                 store_to_memory_inner(
-                    &mut ctx,
+                    ctx,
                     opts,
                     resources,
                     &mut temp_scope,
+                    &mut transfers,
                     ptr,
                     res_ty,
-                    &val,
-                )?;
-                Ok(Vec::new())
+                    val,
+                )
+                .map(|()| Vec::new())
             } else {
                 let mut core_out = Vec::new();
                 lower_flat_inner(
-                    &mut ctx,
+                    ctx,
                     opts,
                     resources,
                     &mut temp_scope,
+                    &mut transfers,
                     res_ty,
-                    &val,
+                    val,
                     &mut core_out,
-                )?;
-                Ok(core_out)
+                )
+                .map(|()| core_out)
             }
         }
     };
-    let pending_dtors = if let Ok(mut guard) = resources.lock() {
-        temp_scope.release_all(&mut guard)
-    } else {
-        Vec::new()
-    };
-    for dtor in pending_dtors {
-        let _ = dtor.invoke_host_or_into_guest();
+    release_borrow_scope(resources, &mut temp_scope);
+    if out.is_err() {
+        transfers.rollback(resources);
+        if let Some(val) = result.as_ref() {
+            if let Some(nr) = native_resources {
+                nr.drop_owned_handles_in_val(&mut *ctx, val);
+            } else {
+                drop_owned_handles_table_only(resources, val);
+            }
+        }
     }
     out
 }
@@ -397,14 +727,20 @@ pub fn lift_flat(
     ty: &ValType,
     cursor: &mut FlatCursor<'_>,
 ) -> Result<ComponentVal> {
-    lift_flat_inner(
+    let mut transfers = OwnTransferJournal::default();
+    let res = lift_flat_inner(
         store.as_context(),
         opts,
         resources,
         borrow_scope,
+        &mut transfers,
         ty,
         cursor,
-    )
+    );
+    if res.is_err() {
+        transfers.rollback(resources);
+    }
+    res
 }
 
 fn lift_flat_inner<T>(
@@ -412,6 +748,7 @@ fn lift_flat_inner<T>(
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
     ty: &ValType,
     cursor: &mut FlatCursor<'_>,
 ) -> Result<ComponentVal> {
@@ -449,13 +786,23 @@ fn lift_flat_inner<T>(
         ValType::List(elem_ty) => {
             let ptr = expect_i32(cursor.next_val()?)? as u32;
             let len = expect_i32(cursor.next_val()?)? as u32;
-            let items = load_list(ctx, opts, resources, borrow_scope, ptr, len, elem_ty)?;
+            let items = load_list(
+                ctx,
+                opts,
+                resources,
+                borrow_scope,
+                transfers,
+                ptr,
+                len,
+                elem_ty,
+            )?;
             Ok(ComponentVal::List(items))
         }
         ValType::Record(fields) => {
             let mut out = Vec::with_capacity(fields.len());
             for (name, fty) in fields {
-                let v = lift_flat_inner(ctx, opts, resources, borrow_scope, fty, cursor)?;
+                let v =
+                    lift_flat_inner(ctx, opts, resources, borrow_scope, transfers, fty, cursor)?;
                 out.push((name.clone(), v));
             }
             Ok(ComponentVal::Record(out))
@@ -468,6 +815,7 @@ fn lift_flat_inner<T>(
                     opts,
                     resources,
                     borrow_scope,
+                    transfers,
                     ety,
                     cursor,
                 )?);
@@ -520,6 +868,7 @@ fn lift_flat_inner<T>(
                 opts,
                 resources,
                 borrow_scope,
+                transfers,
                 case.ty.as_ref(),
                 &joined,
                 &raw,
@@ -545,6 +894,7 @@ fn lift_flat_inner<T>(
                         opts,
                         resources,
                         borrow_scope,
+                        transfers,
                         Some(inner.as_ref()),
                         &joined,
                         &raw,
@@ -570,6 +920,7 @@ fn lift_flat_inner<T>(
                         opts,
                         resources,
                         borrow_scope,
+                        transfers,
                         ok.as_deref(),
                         &joined,
                         &raw,
@@ -582,6 +933,7 @@ fn lift_flat_inner<T>(
                         opts,
                         resources,
                         borrow_scope,
+                        transfers,
                         err.as_deref(),
                         &joined,
                         &raw,
@@ -602,6 +954,7 @@ fn lift_flat_inner<T>(
                 })?
                 .transfer_own(*type_id, raw_handle)
                 .map_err(component_err)?;
+            transfers.record(*type_id, raw_handle, handle.table_id);
             Ok(ComponentVal::Own(handle))
         }
         ValType::Borrow(type_id) => {
@@ -619,11 +972,13 @@ fn lift_flat_inner<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lift_variant_flat_payload<T>(
     ctx: StoreContext<'_, T>,
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
     payload_ty: Option<&ValType>,
     joined: &[CoreValType],
     raw: &[Val],
@@ -637,7 +992,7 @@ fn lift_variant_flat_payload<T>(
         coerced.push(coerce_flat_from_joined(raw[i], joined[i], dst_ty)?);
     }
     let mut sub = FlatCursor::new(&coerced);
-    let v = lift_flat_inner(ctx, opts, resources, borrow_scope, ty, &mut sub)?;
+    let v = lift_flat_inner(ctx, opts, resources, borrow_scope, transfers, ty, &mut sub)?;
     sub.ensure_empty()?;
     Ok(Some(v))
 }
@@ -653,14 +1008,30 @@ pub fn lower_flat(
     out: &mut Vec<Val>,
 ) -> Result<()> {
     let mut ctx = store.as_context_mut();
-    lower_flat_inner(&mut ctx, opts, resources, borrow_scope, ty, val, out)
+    let mut transfers = OwnTransferJournal::default();
+    let res = lower_flat_inner(
+        &mut ctx,
+        opts,
+        resources,
+        borrow_scope,
+        &mut transfers,
+        ty,
+        val,
+        out,
+    );
+    if res.is_err() {
+        transfers.rollback(resources);
+    }
+    res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_flat_inner<T>(
     store: &mut StoreContextMut<'_, T>,
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
     ty: &ValType,
     val: &ComponentVal,
     out: &mut Vec<Val>,
@@ -684,7 +1055,15 @@ fn lower_flat_inner<T>(
             out.push(Val::I32(len as i32));
         }
         (ValType::List(elem_ty), ComponentVal::List(items)) => {
-            let (ptr, len) = store_list(store, opts, resources, borrow_scope, elem_ty, items)?;
+            let (ptr, len) = store_list(
+                store,
+                opts,
+                resources,
+                borrow_scope,
+                transfers,
+                elem_ty,
+                items,
+            )?;
             out.push(Val::I32(ptr as i32));
             out.push(Val::I32(len as i32));
         }
@@ -700,7 +1079,16 @@ fn lower_flat_inner<T>(
                         "record field name mismatch: expected '{expected_name}', got '{got_name}'"
                     ))));
                 }
-                lower_flat_inner(store, opts, resources, borrow_scope, fty, fval, out)?;
+                lower_flat_inner(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    transfers,
+                    fty,
+                    fval,
+                    out,
+                )?;
             }
         }
         (ValType::Tuple(elems), ComponentVal::Tuple(vals)) => {
@@ -710,7 +1098,16 @@ fn lower_flat_inner<T>(
                 )));
             }
             for (ety, eval) in elems.iter().zip(vals.iter()) {
-                lower_flat_inner(store, opts, resources, borrow_scope, ety, eval, out)?;
+                lower_flat_inner(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    transfers,
+                    ety,
+                    eval,
+                    out,
+                )?;
             }
         }
         (ValType::Flags(labels), ComponentVal::Flags(words)) => {
@@ -754,6 +1151,7 @@ fn lower_flat_inner<T>(
                 opts,
                 resources,
                 borrow_scope,
+                transfers,
                 case.ty.as_ref(),
                 payload.as_deref(),
                 &joined,
@@ -776,6 +1174,7 @@ fn lower_flat_inner<T>(
                         opts,
                         resources,
                         borrow_scope,
+                        transfers,
                         Some(inner.as_ref()),
                         Some(v.as_ref()),
                         &joined,
@@ -794,6 +1193,7 @@ fn lower_flat_inner<T>(
                         opts,
                         resources,
                         borrow_scope,
+                        transfers,
                         ok.as_deref(),
                         v.as_deref(),
                         &joined,
@@ -807,6 +1207,7 @@ fn lower_flat_inner<T>(
                         opts,
                         resources,
                         borrow_scope,
+                        transfers,
                         err.as_deref(),
                         v.as_deref(),
                         &joined,
@@ -828,6 +1229,7 @@ fn lower_flat_inner<T>(
                 })?
                 .transfer_own(*type_id, h.table_id)
                 .map_err(component_err)?;
+            transfers.record(*type_id, h.table_id, transferred.table_id);
             out.push(Val::I32(transferred.table_id as i32));
         }
         (ValType::Borrow(type_id), ComponentVal::Borrow(h) | ComponentVal::Own(h)) => {
@@ -836,7 +1238,8 @@ fn lower_flat_inner<T>(
                     "borrow<R> value resource type mismatch",
                 )));
             }
-            let core_val = lower_borrow_handle(resources, borrow_scope, *type_id, h.table_id)?;
+            let core_val =
+                lower_borrow_handle(opts, resources, borrow_scope, *type_id, h.table_id)?;
             out.push(Val::I32(core_val as i32));
         }
         _ => {
@@ -854,6 +1257,7 @@ fn lower_variant_flat_payload<T>(
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
     payload_ty: Option<&ValType>,
     payload_val: Option<&ComponentVal>,
     joined: &[CoreValType],
@@ -863,7 +1267,16 @@ fn lower_variant_flat_payload<T>(
     let src_types = match (payload_ty, payload_val) {
         (None, None) => Vec::new(),
         (Some(ty), Some(val)) => {
-            lower_flat_inner(store, opts, resources, borrow_scope, ty, val, &mut lowered)?;
+            lower_flat_inner(
+                store,
+                opts,
+                resources,
+                borrow_scope,
+                transfers,
+                ty,
+                val,
+                &mut lowered,
+            )?;
             flat_types(ty)
         }
         _ => {
@@ -883,15 +1296,26 @@ fn lower_variant_flat_payload<T>(
 }
 
 fn lower_borrow_handle(
+    opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
     type_id: ResourceTypeId,
     source_handle: u32,
 ) -> Result<u32> {
+    let owner_match = match (opts.target_instance_id, &opts.resource_owners) {
+        (Some(target_id), Some(owners)) => {
+            let owners_guard = owners.lock().map_err(|_| {
+                component_err(ComponentError::resource("resource owner map poisoned"))
+            })?;
+            Some(owners_guard.get(&type_id).copied() == Some(target_id))
+        }
+        _ => None,
+    };
     let mut guard = resources
         .lock()
         .map_err(|_| component_err(ComponentError::resource("resource table lock poisoned")))?;
-    if guard.is_locally_defined(type_id) {
+    let pass_raw_rep = owner_match.unwrap_or_else(|| guard.is_locally_defined(type_id));
+    if pass_raw_rep {
         let (owner_id, borrowed) = guard.lend(type_id, source_handle).map_err(component_err)?;
         borrow_scope.record_direct_lend(owner_id);
         Ok(borrowed.rep)
@@ -917,7 +1341,20 @@ pub fn load_from_memory(
     ptr: u32,
     ty: &ValType,
 ) -> Result<ComponentVal> {
-    load_from_memory_inner(store.as_context(), opts, resources, borrow_scope, ptr, ty)
+    let mut transfers = OwnTransferJournal::default();
+    let res = load_from_memory_inner(
+        store.as_context(),
+        opts,
+        resources,
+        borrow_scope,
+        &mut transfers,
+        ptr,
+        ty,
+    );
+    if res.is_err() {
+        transfers.rollback(resources);
+    }
+    res
 }
 
 fn load_from_memory_inner<T>(
@@ -925,6 +1362,7 @@ fn load_from_memory_inner<T>(
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
     ptr: u32,
     ty: &ValType,
 ) -> Result<ComponentVal> {
@@ -973,6 +1411,7 @@ fn load_from_memory_inner<T>(
                 opts,
                 resources,
                 borrow_scope,
+                transfers,
                 data_ptr,
                 data_len,
                 elem_ty,
@@ -985,7 +1424,15 @@ fn load_from_memory_inner<T>(
             let mut out = Vec::with_capacity(fields.len());
             for ((name, fty), off) in fields.iter().zip(offsets) {
                 let field_ptr = checked_ptr_add(ptr, off)?;
-                let v = load_from_memory_inner(ctx, opts, resources, borrow_scope, field_ptr, fty)?;
+                let v = load_from_memory_inner(
+                    ctx,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    transfers,
+                    field_ptr,
+                    fty,
+                )?;
                 out.push((name.clone(), v));
             }
             Ok(ComponentVal::Record(out))
@@ -1000,6 +1447,7 @@ fn load_from_memory_inner<T>(
                     opts,
                     resources,
                     borrow_scope,
+                    transfers,
                     elem_ptr,
                     ety,
                 )?);
@@ -1041,6 +1489,7 @@ fn load_from_memory_inner<T>(
                     opts,
                     resources,
                     borrow_scope,
+                    transfers,
                     checked_ptr_add(ptr, payload_off)?,
                     pty,
                 )?)),
@@ -1063,6 +1512,7 @@ fn load_from_memory_inner<T>(
                         opts,
                         resources,
                         borrow_scope,
+                        transfers,
                         checked_ptr_add(ptr, payload_off)?,
                         inner,
                     )?;
@@ -1086,6 +1536,7 @@ fn load_from_memory_inner<T>(
                             opts,
                             resources,
                             borrow_scope,
+                            transfers,
                             checked_ptr_add(ptr, payload_off)?,
                             ty,
                         )?)),
@@ -1100,6 +1551,7 @@ fn load_from_memory_inner<T>(
                             opts,
                             resources,
                             borrow_scope,
+                            transfers,
                             checked_ptr_add(ptr, payload_off)?,
                             ty,
                         )?)),
@@ -1120,6 +1572,7 @@ fn load_from_memory_inner<T>(
                 })?
                 .transfer_own(*type_id, raw_handle)
                 .map_err(component_err)?;
+            transfers.record(*type_id, raw_handle, handle.table_id);
             Ok(ComponentVal::Own(handle))
         }
         ValType::Borrow(type_id) => {
@@ -1148,14 +1601,30 @@ pub fn store_to_memory(
     val: &ComponentVal,
 ) -> Result<()> {
     let mut ctx = store.as_context_mut();
-    store_to_memory_inner(&mut ctx, opts, resources, borrow_scope, ptr, ty, val)
+    let mut transfers = OwnTransferJournal::default();
+    let res = store_to_memory_inner(
+        &mut ctx,
+        opts,
+        resources,
+        borrow_scope,
+        &mut transfers,
+        ptr,
+        ty,
+        val,
+    );
+    if res.is_err() {
+        transfers.rollback(resources);
+    }
+    res
 }
 
+#[allow(clippy::too_many_arguments)]
 fn store_to_memory_inner<T>(
     store: &mut StoreContextMut<'_, T>,
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
     ptr: u32,
     ty: &ValType,
     val: &ComponentVal,
@@ -1209,8 +1678,15 @@ fn store_to_memory_inner<T>(
             )
         }
         (ValType::List(elem_ty), ComponentVal::List(items)) => {
-            let (data_ptr, data_len) =
-                store_list(store, opts, resources, borrow_scope, elem_ty, items)?;
+            let (data_ptr, data_len) = store_list(
+                store,
+                opts,
+                resources,
+                borrow_scope,
+                transfers,
+                elem_ty,
+                items,
+            )?;
             write_bytes(&mut *store, mem, ptr, &data_ptr.to_le_bytes())?;
             write_bytes(
                 &mut *store,
@@ -1236,7 +1712,16 @@ fn store_to_memory_inner<T>(
                     ))));
                 }
                 let field_ptr = checked_ptr_add(ptr, off)?;
-                store_to_memory_inner(store, opts, resources, borrow_scope, field_ptr, fty, fval)?;
+                store_to_memory_inner(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    transfers,
+                    field_ptr,
+                    fty,
+                    fval,
+                )?;
             }
             Ok(())
         }
@@ -1249,7 +1734,16 @@ fn store_to_memory_inner<T>(
             let (offsets, _, _) = elem_offsets(elems.iter()).map_err(component_err)?;
             for ((ety, eval), off) in elems.iter().zip(vals.iter()).zip(offsets) {
                 let elem_ptr = checked_ptr_add(ptr, off)?;
-                store_to_memory_inner(store, opts, resources, borrow_scope, elem_ptr, ety, eval)?;
+                store_to_memory_inner(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    transfers,
+                    elem_ptr,
+                    ety,
+                    eval,
+                )?;
             }
             Ok(())
         }
@@ -1288,6 +1782,7 @@ fn store_to_memory_inner<T>(
                     opts,
                     resources,
                     borrow_scope,
+                    transfers,
                     checked_ptr_add(ptr, payload_off)?,
                     pty,
                     pval,
@@ -1308,6 +1803,7 @@ fn store_to_memory_inner<T>(
                     opts,
                     resources,
                     borrow_scope,
+                    transfers,
                     checked_ptr_add(ptr, payload_off)?,
                     inner,
                     v,
@@ -1327,6 +1823,7 @@ fn store_to_memory_inner<T>(
                             opts,
                             resources,
                             borrow_scope,
+                            transfers,
                             checked_ptr_add(ptr, payload_off)?,
                             pty,
                             pval,
@@ -1345,6 +1842,7 @@ fn store_to_memory_inner<T>(
                             opts,
                             resources,
                             borrow_scope,
+                            transfers,
                             checked_ptr_add(ptr, payload_off)?,
                             pty,
                             pval,
@@ -1369,6 +1867,7 @@ fn store_to_memory_inner<T>(
                 })?
                 .transfer_own(*type_id, h.table_id)
                 .map_err(component_err)?;
+            transfers.record(*type_id, h.table_id, transferred.table_id);
             write_bytes(&mut *store, mem, ptr, &transferred.table_id.to_le_bytes())
         }
         (ValType::Borrow(type_id), ComponentVal::Borrow(h) | ComponentVal::Own(h)) => {
@@ -1377,7 +1876,8 @@ fn store_to_memory_inner<T>(
                     "borrow<R> value resource type mismatch",
                 )));
             }
-            let core_val = lower_borrow_handle(resources, borrow_scope, *type_id, h.table_id)?;
+            let core_val =
+                lower_borrow_handle(opts, resources, borrow_scope, *type_id, h.table_id)?;
             write_bytes(&mut *store, mem, ptr, &core_val.to_le_bytes())
         }
         _ => Err(component_err(ComponentError::canon(format!(
@@ -1428,7 +1928,7 @@ fn load_string(
                         opts.limits.max_string_bytes
                     ))));
                 }
-                check_aligned_range(ctx, mem, ptr, 1, len)?;
+                check_aligned_range(ctx, mem, ptr, 2, len)?;
                 let raw = read_bytes(ctx, mem, ptr, byte_len)?;
                 Ok(raw.into_iter().map(char::from).collect())
             }
@@ -1516,7 +2016,7 @@ fn store_string(
                 if len == 0 {
                     return Ok((0, 0));
                 }
-                let ptr = alloc_guest(&mut store, opts, 1, len)?;
+                let ptr = alloc_guest(&mut store, opts, 2, len)?;
                 write_bytes(&mut store, mem, ptr, &bytes)?;
                 Ok((ptr, len))
             } else {
@@ -1566,11 +2066,13 @@ fn store_utf16_string(
     Ok((ptr, tagged_len))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_list<T>(
     ctx: StoreContext<'_, T>,
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
     ptr: u32,
     len: u32,
     elem_ty: &ValType,
@@ -1603,6 +2105,7 @@ fn load_list<T>(
             opts,
             resources,
             borrow_scope,
+            transfers,
             elem_ptr,
             elem_ty,
         )?);
@@ -1610,11 +2113,13 @@ fn load_list<T>(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn store_list<T>(
     store: &mut StoreContextMut<'_, T>,
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
     elem_ty: &ValType,
     items: &[ComponentVal],
 ) -> Result<(u32, u32)> {
@@ -1661,6 +2166,7 @@ fn store_list<T>(
             opts,
             resources,
             borrow_scope,
+            transfers,
             elem_ptr,
             elem_ty,
             item,

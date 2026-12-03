@@ -58,10 +58,12 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
 
 use wtime_aot_host::{AsContextMut, Error, Instance, Linker, Memory, Result as HostResult};
 
 pub use clock::{DeterministicClock, WasiClock};
+pub use os_fs::DirReadEntry;
 pub use random::RandomSource;
 pub use stdio::{DEFAULT_MAX_PIPE_BYTES, MemoryPipe, StdinStream, StdoutStream};
 pub use types::{
@@ -69,9 +71,9 @@ pub use types::{
     lookupflags, oflags, poll, rights, whence,
 };
 
-use os_fs::OsDir;
+use os_fs::{OsDir, OsDirCursor};
 use random::RandomEngine;
-use state::{PreopenSpec, WasiState, WasiStateInit};
+use state::{FdEntry, PreopenSpec, WasiState, WasiStateInit};
 
 /// Structured exit status returned when a WASI guest terminates via `proc_exit`.
 ///
@@ -361,12 +363,60 @@ impl WasiHostCtxBuilder {
     }
 }
 
+/// Incremental, bounded OS directory stream cursor opened from a directory FD on [`WasiHostCtx`].
+///
+/// Retains an independent OS directory stream (`fdopendir` on Unix) and reads at most one bounded
+/// batch per [`Self::read_batch`] call without rescanning or materializing the full directory.
+pub struct DirReadCursor {
+    inner: Mutex<OsDirCursor>,
+}
+
+impl fmt::Debug for DirReadCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DirReadCursor").finish_non_exhaustive()
+    }
+}
+
+impl DirReadCursor {
+    /// Reads the next bounded batch of entries (at most `max_entries` entries and stopping once
+    /// accumulated entry metadata reaches `max_bytes`), skipping `"."` and `".."`.
+    ///
+    /// Returns `(entries, eof)` where `eof == true` indicates the directory stream has reached its
+    /// end and its underlying OS directory stream has been closed.
+    pub fn read_batch(
+        &self,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<(Vec<DirReadEntry>, bool), Errno> {
+        let mut guard = self.inner.lock().map_err(|_| Errno::Io)?;
+        guard.read_batch(max_entries, max_bytes)
+    }
+}
+
 /// WASI Preview 1 host state stored inside a [`wtime_aot_host::Store`].
 pub struct WasiHostCtx {
     pub(crate) state: WasiState,
 }
 
 impl WasiHostCtx {
+    /// Opens an incremental [`DirReadCursor`] for directory descriptor `fd`, enforcing
+    /// [`rights::FD_READDIR`] capability checks.
+    pub fn open_dir_cursor(&self, fd: u32) -> Result<DirReadCursor, Errno> {
+        let entry = self.state.fds.get(&fd).ok_or(Errno::Badf)?;
+        match entry {
+            FdEntry::Dir(d) => {
+                if (d.rights_base & rights::FD_READDIR) == 0 {
+                    return Err(Errno::NotCapable);
+                }
+                let inner = d.os_dir.open_cursor()?;
+                Ok(DirReadCursor {
+                    inner: Mutex::new(inner),
+                })
+            }
+            _ => Err(Errno::NotDir),
+        }
+    }
+
     /// Explicitly configures a fallback linear [`Memory`] used when the calling Wasm instance does
     /// not export `"memory"` directly.
     pub fn set_memory(&mut self, memory: Memory) {

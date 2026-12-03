@@ -6,11 +6,12 @@
 //! [`wtime_aot_host::Store`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wtime_aot_host::{
-    AsContextMut, Engine, Extern, Func, Global, Linker as CoreLinker, Memory, Module, Result,
-    StoreContextMut, Table, Val,
+    AsContext, AsContextMut, Engine, Error, Extern, Func, Global, Linker as CoreLinker, Memory,
+    Module, Result, StoreContext, StoreContextMut, Table, Val,
 };
 use wtime_component::{
     ActiveCallScope, Alias, CanonFunc, Component, ComponentError, ComponentFuncType,
@@ -23,13 +24,21 @@ use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
 use crate::canon::{
     NativeCanonOptions, core_func_type_for_lower, core_func_type_to_aot, ensure_memory32,
-    invoke_lifted, lift_lowered_args, lower_lowered_result,
+    invoke_lifted_with_native_resources, lift_lowered_args_journaled,
+    lower_lowered_result_with_native_resources, validate_lifted_core_func,
+    validate_post_return_func, validate_realloc_func, validate_resource_dtor_func,
 };
 use crate::linker::{
     NativeComponentLinker, NativeHostCallContext, NativeHostFunc, NativeHostInstance,
-    func_types_compatible,
+    func_types_compatible, val_types_compatible,
 };
 use crate::resource::{NativeResourceDestructor, NativeResources, component_err};
+
+static NEXT_COMPONENT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_component_instance_id() -> u64 {
+    NEXT_COMPONENT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Pre-compiled representation of a component tree (decoded AST + natively compiled core modules).
 #[derive(Clone)]
@@ -180,21 +189,31 @@ impl<T> NativeComponentFunc<T> {
     /// Invokes this component function with `args` inside `store`.
     pub fn call(
         &self,
-        mut store: impl AsContextMut<Data = T>,
+        store: impl AsContextMut<Data = T>,
         resources: &NativeResources<T>,
         args: &[ComponentVal],
     ) -> Result<Option<ComponentVal>> {
+        self.call_checked(store, resources, args)
+            .map_err(|(err, _)| err)
+    }
+
+    pub(crate) fn call_checked(
+        &self,
+        mut store: impl AsContextMut<Data = T>,
+        resources: &NativeResources<T>,
+        args: &[ComponentVal],
+    ) -> std::result::Result<Option<ComponentVal>, (Error, bool)> {
         match self {
             Self::Host(h) => {
                 let mut ctx = NativeHostCallContext::new(store.as_context_mut(), resources.table());
-                (h.callback)(&mut ctx, args)
+                (h.callback)(&mut ctx, args).map_err(|err| (err, false))
             }
             Self::Lifted {
                 core_func,
                 ty,
                 opts,
                 resources: res,
-            } => invoke_lifted(store, *core_func, ty, opts, res.table(), args),
+            } => invoke_lifted_with_native_resources(store, *core_func, ty, opts, res, args),
         }
     }
 }
@@ -499,10 +518,13 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
         )));
     }
 
+    let comp_limits = component.limits();
     let mut limits = linker.limits;
     limits.max_resource_handles = limits
         .max_resource_handles
-        .min(component.limits().max_resource_handles);
+        .min(comp_limits.max_resource_handles);
+    limits.max_list_elements = limits.max_list_elements.min(comp_limits.max_list_elements);
+    limits.max_string_bytes = limits.max_string_bytes.min(comp_limits.max_string_bytes);
 
     let resources = NativeResources::new(limits.max_resource_handles);
     for hr in linker.collect_all_resources() {
@@ -608,6 +630,7 @@ fn eval_component<T: 'static>(
     outer: &mut Vec<EvalScope<T>>,
     limits: ComponentLimits,
 ) -> Result<NativeComponentInstanceBag<T>> {
+    let instance_id = fresh_component_instance_id();
     let mut scope = EvalScope::<T>::default();
     let mut component_exports = BTreeMap::new();
     let mut next_core_mod = 0usize;
@@ -790,13 +813,27 @@ fn eval_component<T: 'static>(
             }
             DecodedSection::Types(raw_types) => {
                 for raw in raw_types {
-                    let resolved = resolve_raw_type(raw, &scope, resources)?;
+                    let resolved = resolve_raw_type(
+                        raw,
+                        &scope,
+                        resources,
+                        Some(instance_id),
+                        Some((linker.engine(), store.as_context())),
+                    )?;
                     scope.types.push(resolved);
                 }
             }
             DecodedSection::Canonicals(canons) => {
                 for canon in canons {
-                    eval_canon(linker.engine(), canon, &mut scope, store, resources, limits)?;
+                    eval_canon(
+                        linker.engine(),
+                        instance_id,
+                        canon,
+                        &mut scope,
+                        store,
+                        resources,
+                        limits,
+                    )?;
                 }
             }
             DecodedSection::Start(start) => {
@@ -1053,9 +1090,17 @@ fn apply_import<T>(
             Ok(())
         }
         (ExternDesc::Type(TypeBound::Eq(idx)), ImportBinding::Resource(id)) => {
-            if let Some(ResolvedType::Resource(expected_id)) = scope.types.get(idx as usize)
-                && expected_id != id
-            {
+            let expected = scope.types.get(idx as usize).ok_or_else(|| {
+                component_err(ComponentError::link(format!(
+                    "type import '{name}' eq index {idx} out of bounds"
+                )))
+            })?;
+            let ResolvedType::Resource(expected_id) = expected else {
+                return Err(component_err(ComponentError::link(format!(
+                    "type import '{name}' kind mismatch: expected non-resource type, got resource"
+                ))));
+            };
+            if expected_id != id {
                 return Err(component_err(ComponentError::link(format!(
                     "resource type import '{name}' nominal mismatch"
                 ))));
@@ -1063,7 +1108,17 @@ fn apply_import<T>(
             scope.types.push(ResolvedType::Resource(*id));
             Ok(())
         }
-        (ExternDesc::Type(TypeBound::Eq(_)), ImportBinding::Type(rt)) => {
+        (ExternDesc::Type(TypeBound::Eq(idx)), ImportBinding::Type(rt)) => {
+            let expected = scope.types.get(idx as usize).ok_or_else(|| {
+                component_err(ComponentError::link(format!(
+                    "type import '{name}' eq index {idx} out of bounds"
+                )))
+            })?;
+            if !resolved_types_equal(rt, expected) {
+                return Err(component_err(ComponentError::link(format!(
+                    "type import '{name}' equality mismatch"
+                ))));
+            }
             scope.types.push(rt.clone());
             Ok(())
         }
@@ -1102,7 +1157,7 @@ fn validate_imported_instance<T>(
             InstanceTypeDecl::Type(raw) => {
                 let dummy =
                     NativeResources::<T>::new(ComponentLimits::default().max_resource_handles);
-                let rt = resolve_raw_type(raw, &local, &dummy)?;
+                let rt = resolve_raw_type(raw, &local, &dummy, None, None)?;
                 local.types.push(rt);
             }
             InstanceTypeDecl::Alias(alias) => match alias {
@@ -1180,15 +1235,31 @@ fn validate_imported_instance<T>(
                                     "instance '{instance_name}' type index {idx} out of bounds"
                                 )))
                             })?;
-                        if let ResolvedType::Resource(expected_id) = expected
-                            && let Some(actual_id) = bag.get_resource_type(exp_name)
-                            && actual_id != expected_id
-                        {
+                        let actual_exp = bag.get(exp_name).ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing type export '{exp_name}'"
+                            )))
+                        })?;
+                        let actual = match actual_exp {
+                            NativeComponentExport::ResourceType(id) => ResolvedType::Resource(*id),
+                            NativeComponentExport::Type(ct) => component_type_to_resolved(ct)
+                                .ok_or_else(|| {
+                                    component_err(ComponentError::link(format!(
+                                        "imported instance '{instance_name}' export '{exp_name}' has unsupported type"
+                                    )))
+                                })?,
+                            _ => {
+                                return Err(component_err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' export '{exp_name}' is not a type"
+                                ))));
+                            }
+                        };
+                        if !resolved_types_equal(&actual, &expected) {
                             return Err(component_err(ComponentError::link(format!(
-                                "imported instance '{instance_name}' resource '{exp_name}' nominal mismatch"
+                                "imported instance '{instance_name}' type export '{exp_name}' equality mismatch"
                             ))));
                         }
-                        local.types.push(expected);
+                        local.types.push(actual);
                     }
                     ExternDesc::Func(ft_idx) => {
                         let actual_fn = bag.get_func(exp_name).ok_or_else(|| {
@@ -1427,10 +1498,23 @@ fn resolve_raw_func_type<T>(rf: &RawFuncType, scope: &EvalScope<T>) -> Result<Co
     Ok(ComponentFuncType::new(params, result))
 }
 
+fn resolved_types_equal(actual: &ResolvedType, expected: &ResolvedType) -> bool {
+    match (actual, expected) {
+        (ResolvedType::Val(a), ResolvedType::Val(b)) => val_types_compatible(a, b),
+        (ResolvedType::Func(a), ResolvedType::Func(b)) => func_types_compatible(a, b),
+        (ResolvedType::Resource(a), ResolvedType::Resource(b)) => a == b,
+        (ResolvedType::Instance(a), ResolvedType::Instance(b)) => a == b,
+        (ResolvedType::Component, ResolvedType::Component) => true,
+        _ => false,
+    }
+}
+
 fn resolve_raw_type<T>(
     raw: &RawComponentType,
     scope: &EvalScope<T>,
     resources: &NativeResources<T>,
+    defining_instance_id: Option<u64>,
+    store_check: Option<(&Engine, StoreContext<'_, T>)>,
 ) -> Result<ResolvedType> {
     match raw {
         RawComponentType::Defined(def) => {
@@ -1504,11 +1588,14 @@ fn resolve_raw_type<T>(
                                 "resource destructor func index {fidx} out of bounds"
                             )))
                         })?;
+                    if let Some((engine, store_ctx)) = store_check {
+                        validate_resource_dtor_func(engine, store_ctx, f)?;
+                    }
                     NativeResourceDestructor::Guest(f)
                 }
                 None => NativeResourceDestructor::None,
             };
-            resources.register_type(id, None, true, destructor)?;
+            resources.register_type_with_owner(id, None, true, defining_instance_id, destructor)?;
             Ok(ResolvedType::Resource(id))
         }
         RawComponentType::Instance(decls) => Ok(ResolvedType::Instance(decls.clone())),
@@ -1527,6 +1614,7 @@ fn expect_resource_type<T>(scope: &EvalScope<T>, idx: u32) -> Result<ResourceTyp
 
 fn eval_canon<T: 'static>(
     engine: &Engine,
+    instance_id: u64,
     canon: &CanonFunc,
     scope: &mut EvalScope<T>,
     store: &mut StoreContextMut<'_, T>,
@@ -1563,12 +1651,21 @@ fn eval_canon<T: 'static>(
                 }
                 None => None,
             };
-            let runtime_opts = NativeCanonOptions {
-                encoding: validated.encoding,
-                memory,
-                realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
-                post_return: validated.post_return.map(|f| scope.core_funcs[f as usize]),
-                limits,
+            let realloc = match validated.realloc {
+                Some(f) => {
+                    let rf = scope.core_funcs[f as usize];
+                    validate_realloc_func(engine, &*store, rf)?;
+                    Some(rf)
+                }
+                None => None,
+            };
+            let post_return = match validated.post_return {
+                Some(f) => {
+                    let pr = scope.core_funcs[f as usize];
+                    validate_post_return_func(engine, &*store, pr, &ty)?;
+                    Some(pr)
+                }
+                None => None,
             };
             let cf = scope
                 .core_funcs
@@ -1579,6 +1676,16 @@ fn eval_canon<T: 'static>(
                         "canon lift core func {core_func} out of bounds"
                     )))
                 })?;
+            validate_lifted_core_func(engine, &*store, cf, &ty)?;
+            let runtime_opts = NativeCanonOptions {
+                encoding: validated.encoding,
+                memory,
+                realloc,
+                post_return,
+                limits,
+                target_instance_id: Some(instance_id),
+                resource_owners: Some(Arc::clone(resources.defining_instances())),
+            };
             let func = NativeComponentFunc::Lifted {
                 core_func: cf,
                 ty,
@@ -1614,12 +1721,22 @@ fn eval_canon<T: 'static>(
                 }
                 None => None,
             };
+            let realloc = match validated.realloc {
+                Some(f) => {
+                    let rf = scope.core_funcs[f as usize];
+                    validate_realloc_func(engine, &*store, rf)?;
+                    Some(rf)
+                }
+                None => None,
+            };
             let runtime_opts = NativeCanonOptions {
                 encoding: validated.encoding,
                 memory,
-                realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
+                realloc,
                 post_return: None,
                 limits,
+                target_instance_id: Some(instance_id),
+                resource_owners: Some(Arc::clone(resources.defining_instances())),
             };
             let core_sig = core_func_type_to_aot(engine, &core_func_type_for_lower(&func_ty))?;
             let res_handle = resources.clone();
@@ -1628,7 +1745,7 @@ fn eval_canon<T: 'static>(
                 core_sig,
                 move |mut caller, core_args, core_results| {
                     let mut borrow_guard = ActiveCallScope::new(Arc::clone(res_handle.table()));
-                    let (lifted_args, retptr) = lift_lowered_args(
+                    let (lifted_args, retptr, mut lift_transfers) = lift_lowered_args_journaled(
                         &caller,
                         &func_ty,
                         &runtime_opts,
@@ -1636,13 +1753,22 @@ fn eval_canon<T: 'static>(
                         borrow_guard.scope_mut(),
                         core_args,
                     )?;
-                    let result = target.call(&mut caller, &res_handle, &lifted_args)?;
+                    let result = match target.call_checked(&mut caller, &res_handle, &lifted_args) {
+                        Ok(val) => val,
+                        Err((err, pre_call_failed)) => {
+                            borrow_guard.release();
+                            if pre_call_failed {
+                                lift_transfers.rollback(res_handle.table());
+                            }
+                            return Err(err);
+                        }
+                    };
                     borrow_guard.release();
-                    let lowered = lower_lowered_result(
+                    let lowered = lower_lowered_result_with_native_resources(
                         &mut caller,
                         &func_ty,
                         &runtime_opts,
-                        res_handle.table(),
+                        &res_handle,
                         retptr,
                         result,
                     )?;

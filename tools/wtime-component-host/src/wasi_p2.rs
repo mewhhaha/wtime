@@ -22,6 +22,7 @@
 //! [`wtime_aot_host::Store`].
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use wtime_aot_host::{
@@ -33,8 +34,9 @@ use wtime_component::{
     ResourceTypeId, ValType, VariantCase, WasiP2Types, fresh_resource_type_id,
 };
 use wtime_wasi_host::{
-    ClockId, DirPerms, Errno, FilePerms, FileType, WASI_SNAPSHOT_PREVIEW1, WasiExit, WasiHostCtx,
-    add_to_linker as add_wasi_p1_to_linker, fdflags, fstflags, lookupflags, poll, rights,
+    ClockId, DirPerms, DirReadCursor, DirReadEntry, Errno, FilePerms, WASI_SNAPSHOT_PREVIEW1,
+    WasiExit, WasiHostCtx, add_to_linker as add_wasi_p1_to_linker, fdflags, fstflags, lookupflags,
+    poll, rights,
 };
 
 use crate::instance::NativeComponentInstance;
@@ -71,9 +73,9 @@ pub const WASI_FILESYSTEM_TYPES: &str = "wasi:filesystem/types@0.2.0";
 pub const WASI_FILESYSTEM_PREOPENS: &str = "wasi:filesystem/preopens@0.2.0";
 
 const IO_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_BLOCKING_WRITE_ZEROES: u64 = 16 * 1024 * 1024;
 const DIR_READDIR_CHUNK_BYTES: usize = 4 * 1024;
-const DIR_READDIR_MAX_CHUNK_BYTES: usize = IO_CHUNK_BYTES;
-const MAX_EMPTY_DIR_REFILLS: usize = 8;
+const DIR_READDIR_MAX_ENTRIES: usize = 64;
 const MAX_RANDOM_BYTES: usize = 16 * 1024 * 1024;
 const MAX_POLL_SUBSCRIPTIONS: usize = 4096;
 const INITIAL_SCRATCH_PAGES: u32 = 4; // 256 KiB initial bridge scratch
@@ -83,57 +85,201 @@ const MAX_SCRATCH_BYTES: usize = (MAX_SCRATCH_PAGES as usize) * 65_536;
 type GetWasiCtx<T> = Arc<dyn Fn(&mut T) -> &mut WasiHostCtx + Send + Sync>;
 
 // -----------------------------------------------------------------------------
-// Host Resource Payloads
+// Host Resource Payloads & Refcounted WASI File Descriptors
 // -----------------------------------------------------------------------------
+
+/// Reference-counted open WASI Preview 1 file descriptor shared across a `descriptor` and any
+/// derived `input-stream`, `output-stream`, `directory-entry-stream`, or `pollable` handles.
+///
+/// The underlying P1 `fd_close` executes **only** when the final live WASI Preview 2 resource
+/// referencing a non-preopen descriptor drops.
+struct SharedFd {
+    fd: u32,
+    is_preopen: bool,
+    fd_close_fn: Func,
+    scratch_mem: Memory,
+    refs: AtomicUsize,
+}
+
+impl SharedFd {
+    fn new(fd: u32, is_preopen: bool, fd_close_fn: Func, scratch_mem: Memory) -> Arc<Self> {
+        Arc::new(Self {
+            fd,
+            is_preopen,
+            fd_close_fn,
+            scratch_mem,
+            refs: AtomicUsize::new(1),
+        })
+    }
+
+    fn retain(&self) {
+        self.refs.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn release<T>(&self, store: &mut StoreContextMut<'_, T>, get_ctx: &GetWasiCtx<T>) {
+        let prev = self.refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 && !self.is_preopen {
+            (get_ctx)(store.data_mut()).set_memory(self.scratch_mem);
+            let mut res = [Val::I32(0)];
+            let _ = self
+                .fd_close_fn
+                .call(&mut *store, &[Val::I32(self.fd as i32)], &mut res);
+        }
+    }
+}
 
 struct WasiErrorResource {
     message: String,
     errno: Option<Errno>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum WasiPollable {
     Immediate,
-    MonotonicDeadline { when_ns: u64 },
-    FdRead { fd: u32 },
-    FdWrite { fd: u32 },
+    MonotonicDeadline {
+        when_ns: u64,
+    },
+    FdRead {
+        fd: u32,
+        shared: Option<Arc<SharedFd>>,
+    },
+    FdWrite {
+        fd: u32,
+        shared: Option<Arc<SharedFd>>,
+    },
 }
 
 enum WasiInputStream {
-    Stdin { fd: u32, closed: bool },
-    File { fd: u32, offset: u64, closed: bool },
+    Stdin {
+        fd: u32,
+        closed: bool,
+    },
+    File {
+        shared: Arc<SharedFd>,
+        offset: u64,
+        closed: bool,
+    },
 }
 
 enum WasiOutputStream {
-    Stdio { fd: u32, closed: bool },
-    FilePositional { fd: u32, offset: u64, closed: bool },
-    FileAppend { fd: u32, closed: bool },
+    Stdio {
+        fd: u32,
+        closed: bool,
+        write_permit: u64,
+    },
+    FilePositional {
+        shared: Arc<SharedFd>,
+        offset: u64,
+        closed: bool,
+        write_permit: u64,
+    },
+    FileAppend {
+        shared: Arc<SharedFd>,
+        closed: bool,
+        write_permit: u64,
+    },
+}
+
+impl WasiOutputStream {
+    fn fd(&self) -> u32 {
+        match self {
+            Self::Stdio { fd, .. } => *fd,
+            Self::FilePositional { shared, .. } | Self::FileAppend { shared, .. } => shared.fd,
+        }
+    }
+
+    fn closed(&self) -> bool {
+        match self {
+            Self::Stdio { closed, .. }
+            | Self::FilePositional { closed, .. }
+            | Self::FileAppend { closed, .. } => *closed,
+        }
+    }
+
+    fn set_closed(&mut self) {
+        match self {
+            Self::Stdio {
+                closed,
+                write_permit,
+                ..
+            }
+            | Self::FilePositional {
+                closed,
+                write_permit,
+                ..
+            }
+            | Self::FileAppend {
+                closed,
+                write_permit,
+                ..
+            } => {
+                *closed = true;
+                *write_permit = 0;
+            }
+        }
+    }
+
+    fn write_permit(&self) -> u64 {
+        match self {
+            Self::Stdio { write_permit, .. }
+            | Self::FilePositional { write_permit, .. }
+            | Self::FileAppend { write_permit, .. } => *write_permit,
+        }
+    }
+
+    fn set_write_permit(&mut self, permit: u64) {
+        match self {
+            Self::Stdio { write_permit, .. }
+            | Self::FilePositional { write_permit, .. }
+            | Self::FileAppend { write_permit, .. } => *write_permit = permit,
+        }
+    }
 }
 
 struct WasiDescriptor {
-    fd: u32,
-    is_preopen: bool,
-    fd_close_fn: Func,
-    scratch_mem: Memory,
+    shared: Arc<SharedFd>,
 }
 
 struct WasiDirEntryStream {
-    dir_fd: u32,
-    cookie: u64,
-    buffer: VecDeque<(String, FileType)>,
-    eof: bool,
-}
-
-struct DirReadChunk {
-    entries: VecDeque<(String, FileType)>,
-    next_cookie: u64,
+    shared: Arc<SharedFd>,
+    cursor: Arc<DirReadCursor>,
+    buffer: VecDeque<DirReadEntry>,
     eof: bool,
 }
 
 enum DirReadStep {
-    Entry((String, FileType)),
+    Entry(DirReadEntry),
     Eof,
-    Refill { dir_fd: u32, cookie: u64 },
+    Refill(Arc<DirReadCursor>),
+}
+
+enum FdPollInfo {
+    NotReady,
+    Ready {
+        nbytes: u64,
+        hangup: bool,
+        error: Errno,
+    },
+}
+
+struct WasiP2Dtors<T> {
+    poll: NativeResourceDestructor<T>,
+    input_stream: NativeResourceDestructor<T>,
+    output_stream: NativeResourceDestructor<T>,
+    descriptor: NativeResourceDestructor<T>,
+    dir_stream: NativeResourceDestructor<T>,
+}
+
+impl<T> Clone for WasiP2Dtors<T> {
+    fn clone(&self) -> Self {
+        Self {
+            poll: self.poll.clone(),
+            input_stream: self.input_stream.clone(),
+            output_stream: self.output_stream.clone(),
+            descriptor: self.descriptor.clone(),
+            dir_stream: self.dir_stream.clone(),
+        }
+    }
 }
 
 /// RAII cleanup guard ensuring a newly opened WASI file descriptor is closed immediately if
@@ -188,6 +334,7 @@ struct BridgeHandles {
     clock_time_get: Func,
     random_get: Func,
     proc_exit: Func,
+    fd_advise: Func,
     fd_close: Func,
     fd_datasync: Func,
     fd_fdstat_get: Func,
@@ -200,11 +347,12 @@ struct BridgeHandles {
     fd_prestat_dir_name: Func,
     fd_pwrite: Func,
     fd_read: Func,
-    fd_readdir: Func,
     fd_sync: Func,
     fd_write: Func,
     path_create_directory: Func,
     path_filestat_get: Func,
+    path_filestat_set_times: Func,
+    path_link: Func,
     path_open: Func,
     path_readlink: Func,
     path_remove_directory: Func,
@@ -296,6 +444,7 @@ impl BridgeHandles {
             clock_time_get: get_fn(store, "clock_time_get")?,
             random_get: get_fn(store, "random_get")?,
             proc_exit: get_fn(store, "proc_exit")?,
+            fd_advise: get_fn(store, "fd_advise")?,
             fd_close: get_fn(store, "fd_close")?,
             fd_datasync: get_fn(store, "fd_datasync")?,
             fd_fdstat_get: get_fn(store, "fd_fdstat_get")?,
@@ -308,11 +457,12 @@ impl BridgeHandles {
             fd_prestat_dir_name: get_fn(store, "fd_prestat_dir_name")?,
             fd_pwrite: get_fn(store, "fd_pwrite")?,
             fd_read: get_fn(store, "fd_read")?,
-            fd_readdir: get_fn(store, "fd_readdir")?,
             fd_sync: get_fn(store, "fd_sync")?,
             fd_write: get_fn(store, "fd_write")?,
             path_create_directory: get_fn(store, "path_create_directory")?,
             path_filestat_get: get_fn(store, "path_filestat_get")?,
+            path_filestat_set_times: get_fn(store, "path_filestat_set_times")?,
+            path_link: get_fn(store, "path_link")?,
             path_open: get_fn(store, "path_open")?,
             path_readlink: get_fn(store, "path_readlink")?,
             path_remove_directory: get_fn(store, "path_remove_directory")?,
@@ -645,7 +795,7 @@ impl BridgeHandles {
             let nwritten = self.read_u32(store, 8) as usize;
             total += nwritten;
             if nwritten == 0 {
-                break;
+                return Err(Errno::Io);
             }
             data = &data[nwritten..];
         }
@@ -706,11 +856,33 @@ impl BridgeHandles {
             total += nwritten;
             offset = offset.saturating_add(nwritten as u64);
             if nwritten == 0 {
-                break;
+                return Err(Errno::Io);
             }
             data = &data[nwritten..];
         }
         Ok(total)
+    }
+
+    fn fd_advise<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &GetWasiCtx<T>,
+        fd: u32,
+        offset: u64,
+        len: u64,
+        advice: u32,
+    ) -> std::result::Result<(), Errno> {
+        self.call_errno(
+            store,
+            get_ctx,
+            self.fd_advise,
+            &[
+                Val::I32(fd as i32),
+                Val::I64(offset as i64),
+                Val::I64(len as i64),
+                Val::I32(advice as i32),
+            ],
+        )
     }
 
     fn fd_close<T>(
@@ -1082,6 +1254,68 @@ impl BridgeHandles {
         String::from_utf8(raw).map_err(|_| Errno::Ilseq)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn path_filestat_set_times<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &GetWasiCtx<T>,
+        dir_fd: u32,
+        flags: u32,
+        path: &str,
+        atim: u64,
+        mtim: u64,
+        fst_flags: u16,
+    ) -> std::result::Result<(), Errno> {
+        let (p_ptr, p_len) = self.write_path(store, 16, path)?;
+        self.call_errno(
+            store,
+            get_ctx,
+            self.path_filestat_set_times,
+            &[
+                Val::I32(dir_fd as i32),
+                Val::I32(flags as i32),
+                Val::I32(p_ptr as i32),
+                Val::I32(p_len as i32),
+                Val::I64(atim as i64),
+                Val::I64(mtim as i64),
+                Val::I32(i32::from(fst_flags)),
+            ],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn path_link<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &GetWasiCtx<T>,
+        old_fd: u32,
+        old_flags: u32,
+        old_path: &str,
+        new_fd: u32,
+        new_path: &str,
+    ) -> std::result::Result<(), Errno> {
+        let (op, ol) = self.write_path(store, 16, old_path)?;
+        let next_off = op
+            .checked_add(ol)
+            .and_then(|v| v.checked_add(16))
+            .ok_or(Errno::NameTooLong)?;
+        let (np, nl) = self.write_path(store, next_off, new_path)?;
+        self.call_errno(
+            store,
+            get_ctx,
+            self.path_link,
+            &[
+                Val::I32(old_fd as i32),
+                Val::I32(old_flags as i32),
+                Val::I32(op as i32),
+                Val::I32(ol as i32),
+                Val::I32(new_fd as i32),
+                Val::I32(np as i32),
+                Val::I32(nl as i32),
+            ],
+        )
+    }
+
     fn path_symlink<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
@@ -1110,92 +1344,15 @@ impl BridgeHandles {
         )
     }
 
-    /// Streams directory entries in bounded 4 KiB cookie-paginated chunks (growing up to 64 KiB
-    /// only when a single very long entry cannot fit in 4 KiB).
-    fn fd_readdir_chunk<T>(
-        &self,
-        store: &mut StoreContextMut<'_, T>,
-        get_ctx: &GetWasiCtx<T>,
-        dir_fd: u32,
-        cookie: u64,
-    ) -> std::result::Result<DirReadChunk, Errno> {
-        let buf_ptr = 16u32;
-        let mut buf_len = DIR_READDIR_CHUNK_BYTES as u32;
-        loop {
-            self.ensure_scratch(store, (buf_ptr as usize) + (buf_len as usize))?;
-            self.call_errno(
-                store,
-                get_ctx,
-                self.fd_readdir,
-                &[
-                    Val::I32(dir_fd as i32),
-                    Val::I32(buf_ptr as i32),
-                    Val::I32(buf_len as i32),
-                    Val::I64(cookie as i64),
-                    Val::I32(0),
-                ],
-            )?;
-            let used = self.read_u32(store, 0) as usize;
-            if used == 0 {
-                return Ok(DirReadChunk {
-                    entries: VecDeque::new(),
-                    next_cookie: cookie,
-                    eof: true,
-                });
-            }
-            if used > buf_len as usize {
-                return Err(Errno::Io);
-            }
-            let raw = self.read_bytes(store, buf_ptr, used)?;
-            let mut entries = VecDeque::new();
-            let mut next_cookie = cookie;
-            let mut parsed_any = false;
-            let mut pos = 0usize;
-            while pos + 24 <= raw.len() {
-                let d_next = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
-                let d_namlen =
-                    u32::from_le_bytes(raw[pos + 16..pos + 20].try_into().unwrap()) as usize;
-                let d_type = filetype_from_u8(raw[pos + 20]);
-                pos += 24;
-                if d_namlen > raw.len() - pos {
-                    break;
-                }
-                let name = String::from_utf8_lossy(&raw[pos..pos + d_namlen]).into_owned();
-                pos += d_namlen;
-                next_cookie = d_next;
-                parsed_any = true;
-                if name != "." && name != ".." {
-                    entries.push_back((name, d_type));
-                }
-            }
-            let eof = used < buf_len as usize;
-            if !parsed_any {
-                if !eof && (buf_len as usize) < DIR_READDIR_MAX_CHUNK_BYTES {
-                    buf_len = DIR_READDIR_MAX_CHUNK_BYTES as u32;
-                    continue;
-                }
-                return Err(Errno::Overflow);
-            }
-            if !eof && next_cookie <= cookie {
-                return Err(Errno::Io);
-            }
-            return Ok(DirReadChunk {
-                entries,
-                next_cookie,
-                eof,
-            });
-        }
-    }
-
-    /// Non-blocking readiness check for a file descriptor using `poll_oneoff` paired with a
-    /// zero-timeout clock subscription so real Unix `poll(2)`/`FIONREAD` never blocks.
-    fn poll_fd_ready<T>(
+    /// Non-blocking readiness and byte-budget query for a file descriptor using `poll_oneoff`
+    /// paired with a zero-timeout clock subscription so real Unix `poll(2)`/`FIONREAD` never blocks.
+    fn poll_fd_info<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
         get_ctx: &GetWasiCtx<T>,
         fd: u32,
         write: bool,
-    ) -> bool {
+    ) -> FdPollInfo {
         let mut subs = [0u8; 96];
         // Sub 0 (userdata = 1): FD readiness
         subs[0..8].copy_from_slice(&1u64.to_le_bytes());
@@ -1211,40 +1368,73 @@ impl BridgeHandles {
         subs[64..68].copy_from_slice(&(ClockId::Monotonic as u32).to_le_bytes());
 
         if self.write_bytes(store, 0, &subs).is_err() {
-            return true;
+            return FdPollInfo::Ready {
+                nbytes: 0,
+                hangup: false,
+                error: Errno::Io,
+            };
         }
-        if self
-            .call_errno(
-                store,
-                get_ctx,
-                self.poll_oneoff,
-                &[Val::I32(0), Val::I32(128), Val::I32(2), Val::I32(256)],
-            )
-            .is_err()
-        {
-            return true;
+        if let Err(err) = self.call_errno(
+            store,
+            get_ctx,
+            self.poll_oneoff,
+            &[Val::I32(0), Val::I32(128), Val::I32(2), Val::I32(256)],
+        ) {
+            return FdPollInfo::Ready {
+                nbytes: 0,
+                hangup: false,
+                error: err,
+            };
         }
         let nevents = (self.read_u32(store, 256) as usize).min(2);
         let Ok(raw) = self.read_bytes(store, 128, nevents * 32) else {
-            return true;
+            return FdPollInfo::Ready {
+                nbytes: 0,
+                hangup: false,
+                error: Errno::Io,
+            };
         };
         for i in 0..nevents {
-            let ud = u64::from_le_bytes(raw[i * 32..i * 32 + 8].try_into().unwrap());
+            let base = i * 32;
+            let ud = u64::from_le_bytes(raw[base..base + 8].try_into().unwrap());
             if ud == 1 {
-                return true;
+                let error = errno_from_raw(u16::from_le_bytes(
+                    raw[base + 8..base + 10].try_into().unwrap(),
+                ));
+                let nbytes = u64::from_le_bytes(raw[base + 16..base + 24].try_into().unwrap());
+                let flags = u16::from_le_bytes(raw[base + 24..base + 26].try_into().unwrap());
+                let hangup = (flags & poll::EVENTRWFLAGS_FD_READWRITE_HANGUP) != 0;
+                return FdPollInfo::Ready {
+                    nbytes,
+                    hangup,
+                    error,
+                };
             }
         }
-        false
+        FdPollInfo::NotReady
+    }
+
+    fn poll_fd_ready<T>(
+        &self,
+        store: &mut StoreContextMut<'_, T>,
+        get_ctx: &GetWasiCtx<T>,
+        fd: u32,
+        write: bool,
+    ) -> bool {
+        !matches!(
+            self.poll_fd_info(store, get_ctx, fd, write),
+            FdPollInfo::NotReady
+        )
     }
 
     fn poll_block_single<T>(
         &self,
         store: &mut StoreContextMut<'_, T>,
         get_ctx: &GetWasiCtx<T>,
-        pollable: WasiPollable,
+        pollable: &WasiPollable,
     ) -> std::result::Result<(), Errno> {
         let mut sub = [0u8; 48];
-        match pollable {
+        match *pollable {
             WasiPollable::Immediate => return Ok(()),
             WasiPollable::MonotonicDeadline { when_ns } => {
                 sub[8] = poll::EVENTTYPE_CLOCK;
@@ -1252,11 +1442,11 @@ impl BridgeHandles {
                 sub[24..32].copy_from_slice(&when_ns.to_le_bytes());
                 sub[40..42].copy_from_slice(&poll::SUBCLOCKFLAGS_ABSTIME.to_le_bytes());
             }
-            WasiPollable::FdRead { fd } => {
+            WasiPollable::FdRead { fd, .. } => {
                 sub[8] = poll::EVENTTYPE_FD_READ;
                 sub[16..20].copy_from_slice(&fd.to_le_bytes());
             }
-            WasiPollable::FdWrite { fd } => {
+            WasiPollable::FdWrite { fd, .. } => {
                 sub[8] = poll::EVENTTYPE_FD_WRITE;
                 sub[16..20].copy_from_slice(&fd.to_le_bytes());
             }
@@ -1297,10 +1487,10 @@ impl BridgeHandles {
             })?;
 
         let mut subs_buf = vec![0u8; in_bytes];
-        for (idx, &spec) in specs.iter().enumerate() {
+        for (idx, spec) in specs.iter().enumerate() {
             let s = &mut subs_buf[idx * 48..(idx + 1) * 48];
             s[0..8].copy_from_slice(&(idx as u64).to_le_bytes());
-            match spec {
+            match *spec {
                 WasiPollable::Immediate => {
                     s[8] = poll::EVENTTYPE_CLOCK;
                     s[16..20].copy_from_slice(&(ClockId::Monotonic as u32).to_le_bytes());
@@ -1311,11 +1501,11 @@ impl BridgeHandles {
                     s[24..32].copy_from_slice(&when_ns.to_le_bytes());
                     s[40..42].copy_from_slice(&poll::SUBCLOCKFLAGS_ABSTIME.to_le_bytes());
                 }
-                WasiPollable::FdRead { fd } => {
+                WasiPollable::FdRead { fd, .. } => {
                     s[8] = poll::EVENTTYPE_FD_READ;
                     s[16..20].copy_from_slice(&fd.to_le_bytes());
                 }
-                WasiPollable::FdWrite { fd } => {
+                WasiPollable::FdWrite { fd, .. } => {
                     s[8] = poll::EVENTTYPE_FD_WRITE;
                     s[16..20].copy_from_slice(&fd.to_le_bytes());
                 }
@@ -1500,6 +1690,17 @@ fn metadata_hash_value_type() -> ValType {
     ])
 }
 
+fn advice_enum() -> ValType {
+    ValType::Enum(vec![
+        "normal".into(),
+        "sequential".into(),
+        "random".into(),
+        "will-need".into(),
+        "dont-need".into(),
+        "no-reuse".into(),
+    ])
+}
+
 fn new_timestamp_type() -> ValType {
     ValType::Variant(vec![
         VariantCase {
@@ -1544,15 +1745,109 @@ pub fn add_wasi_p2_to_linker<T: 'static>(
         directory_entry_stream: fresh_resource_type_id(),
     };
 
+    let dtors = make_wasi_p2_dtors(&factory.get_ctx);
+
     register_io_error(linker, types)?;
-    register_io_poll(linker, &factory, types)?;
-    register_io_streams(linker, &factory, types)?;
-    register_clocks(linker, &factory, types)?;
+    register_io_poll(linker, &factory, types, &dtors)?;
+    register_io_streams(linker, &factory, types, &dtors)?;
+    register_clocks(linker, &factory, types, &dtors)?;
     register_random(linker, &factory)?;
-    register_cli(linker, &factory, types)?;
-    register_filesystem(linker, &factory, types)?;
+    register_cli(linker, &factory, types, &dtors)?;
+    register_filesystem(linker, &factory, types, &dtors)?;
 
     Ok(types)
+}
+
+fn make_wasi_p2_dtors<T: 'static>(get_ctx: &GetWasiCtx<T>) -> WasiP2Dtors<T> {
+    let poll = {
+        let get_ctx = Arc::clone(get_ctx);
+        NativeResourceDestructor::host_with_store(move |store, _rep, payload| {
+            if let Some(p) = payload
+                && let Ok(pollable) = p.downcast::<WasiPollable>()
+            {
+                match *pollable {
+                    WasiPollable::FdRead {
+                        shared: Some(shared),
+                        ..
+                    }
+                    | WasiPollable::FdWrite {
+                        shared: Some(shared),
+                        ..
+                    } => {
+                        shared.release(store, &get_ctx);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let input_stream = {
+        let get_ctx = Arc::clone(get_ctx);
+        NativeResourceDestructor::host_with_store(move |store, _rep, payload| {
+            if let Some(p) = payload
+                && let Ok(stream) = p.downcast::<WasiInputStream>()
+                && let WasiInputStream::File { shared, .. } = *stream
+            {
+                shared.release(store, &get_ctx);
+            }
+            Ok(())
+        })
+    };
+
+    let output_stream = {
+        let get_ctx = Arc::clone(get_ctx);
+        NativeResourceDestructor::host_with_store(move |store, _rep, payload| {
+            if let Some(p) = payload
+                && let Ok(stream) = p.downcast::<WasiOutputStream>()
+            {
+                match *stream {
+                    WasiOutputStream::FilePositional { shared, .. }
+                    | WasiOutputStream::FileAppend { shared, .. } => {
+                        shared.release(store, &get_ctx);
+                    }
+                    WasiOutputStream::Stdio { .. } => {}
+                }
+            }
+            Ok(())
+        })
+    };
+
+    let descriptor = {
+        let get_ctx = Arc::clone(get_ctx);
+        NativeResourceDestructor::host_with_store(move |store, _rep, payload| {
+            if let Some(p) = payload
+                && let Ok(desc) = p.downcast::<WasiDescriptor>()
+            {
+                desc.shared.release(store, &get_ctx);
+            }
+            Ok(())
+        })
+    };
+
+    let dir_stream = {
+        let get_ctx = Arc::clone(get_ctx);
+        NativeResourceDestructor::host_with_store(move |store, _rep, payload| {
+            if let Some(p) = payload
+                && let Ok(stream) = p.downcast::<WasiDirEntryStream>()
+            {
+                let shared = Arc::clone(&stream.shared);
+                // Drop `DirReadCursor` before releasing the parent FD reference.
+                drop(stream);
+                shared.release(store, &get_ctx);
+            }
+            Ok(())
+        })
+    };
+
+    WasiP2Dtors {
+        poll,
+        input_stream,
+        output_stream,
+        descriptor,
+        dir_stream,
+    }
 }
 
 /// Invokes a WASI Preview 2 command component's `wasi:cli/run@0.2.0` `run` export and returns its
@@ -1617,9 +1912,10 @@ fn register_io_poll<T: 'static>(
     linker: &mut NativeComponentLinker<T>,
     factory: &Arc<BridgeFactory<T>>,
     types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
 ) -> Result<()> {
     let inst = linker.instance(WASI_IO_POLL);
-    inst.resource("pollable", types.pollable, NativeResourceDestructor::None)?;
+    inst.resource("pollable", types.pollable, dtors.poll.clone())?;
     let poll_ty = types.pollable;
 
     {
@@ -1634,7 +1930,7 @@ fn register_io_poll<T: 'static>(
                 let h = expect_handle(args.first())?;
                 let spec = ctx.with_resources(|res| {
                     let p = res.get_payload::<WasiPollable>(poll_ty, h.table_id)?;
-                    Ok(*p)
+                    Ok(p.clone())
                 })?;
                 let (mut store, resources) = ctx.split();
                 let handles = fac.handles_for(&mut store, resources)?;
@@ -1645,10 +1941,10 @@ fn register_io_poll<T: 'static>(
                             handles.clock_time(&mut store, &fac.get_ctx, ClockId::Monotonic)?;
                         now >= when_ns
                     }
-                    WasiPollable::FdRead { fd } => {
+                    WasiPollable::FdRead { fd, .. } => {
                         handles.poll_fd_ready(&mut store, &fac.get_ctx, fd, false)
                     }
-                    WasiPollable::FdWrite { fd } => {
+                    WasiPollable::FdWrite { fd, .. } => {
                         handles.poll_fd_ready(&mut store, &fac.get_ctx, fd, true)
                     }
                 };
@@ -1666,11 +1962,11 @@ fn register_io_poll<T: 'static>(
                 let h = expect_handle(args.first())?;
                 let spec = ctx.with_resources(|res| {
                     let p = res.get_payload::<WasiPollable>(poll_ty, h.table_id)?;
-                    Ok(*p)
+                    Ok(p.clone())
                 })?;
                 let (mut store, resources) = ctx.split();
                 let handles = fac.handles_for(&mut store, resources)?;
-                let _ = handles.poll_block_single(&mut store, &fac.get_ctx, spec);
+                let _ = handles.poll_block_single(&mut store, &fac.get_ctx, &spec);
                 Ok(None)
             },
         )?;
@@ -1700,7 +1996,7 @@ fn register_io_poll<T: 'static>(
                     let h = expect_handle(Some(item))?;
                     let spec = ctx.with_resources(|res| {
                         let p = res.get_payload::<WasiPollable>(poll_ty, h.table_id)?;
-                        Ok(*p)
+                        Ok(p.clone())
                     })?;
                     specs.push(spec);
                 }
@@ -1721,19 +2017,20 @@ fn register_io_streams<T: 'static>(
     linker: &mut NativeComponentLinker<T>,
     factory: &Arc<BridgeFactory<T>>,
     types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
 ) -> Result<()> {
     let inst = linker.instance(WASI_IO_STREAMS);
     inst.resource("error", types.error, NativeResourceDestructor::None)?;
-    inst.resource("pollable", types.pollable, NativeResourceDestructor::None)?;
+    inst.resource("pollable", types.pollable, dtors.poll.clone())?;
     inst.resource(
         "input-stream",
         types.input_stream,
-        NativeResourceDestructor::None,
+        dtors.input_stream.clone(),
     )?;
     inst.resource(
         "output-stream",
         types.output_stream,
-        NativeResourceDestructor::None,
+        dtors.output_stream.clone(),
     )?;
     inst.ty(
         "stream-error",
@@ -1746,9 +2043,9 @@ fn register_io_streams<T: 'static>(
     let out_ty = types.output_stream;
     let s_err = stream_error_type(err_ty);
 
-    for method in [
-        "[method]input-stream.read",
-        "[method]input-stream.blocking-read",
+    for (method, blocking) in [
+        ("[method]input-stream.read", false),
+        ("[method]input-stream.blocking-read", true),
     ] {
         let fac = Arc::clone(factory);
         inst.func(
@@ -1766,15 +2063,15 @@ fn register_io_streams<T: 'static>(
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
                 let len = expect_u64(args.get(1))?;
-                let val = input_stream_read(ctx, &fac, in_ty, err_ty, h, len)?;
+                let val = input_stream_read(ctx, &fac, in_ty, err_ty, h, len, blocking)?;
                 Ok(Some(val))
             },
         )?;
     }
 
-    for method in [
-        "[method]input-stream.skip",
-        "[method]input-stream.blocking-skip",
+    for (method, blocking) in [
+        ("[method]input-stream.skip", false),
+        ("[method]input-stream.blocking-skip", true),
     ] {
         let fac = Arc::clone(factory);
         inst.func(
@@ -1789,7 +2086,8 @@ fn register_io_streams<T: 'static>(
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
                 let len = expect_u64(args.get(1))?;
-                let val = match input_stream_read_bytes(ctx, &fac, in_ty, err_ty, h, len)? {
+                let val = match input_stream_read_bytes(ctx, &fac, in_ty, err_ty, h, len, blocking)?
+                {
                     Ok(bytes) => ComponentVal::ok(Some(ComponentVal::U64(bytes.len() as u64))),
                     Err(se) => ComponentVal::err(Some(se)),
                 };
@@ -1807,47 +2105,103 @@ fn register_io_streams<T: 'static>(
         move |ctx, args| {
             let h = expect_handle(args.first())?;
             let pollable = ctx.with_resources(|res| {
-                let stream = res.get_payload::<WasiInputStream>(in_ty, h.table_id)?;
-                let p = match stream {
-                    WasiInputStream::Stdin { fd, .. } | WasiInputStream::File { fd, .. } => {
-                        WasiPollable::FdRead { fd: *fd }
+                let (fd, shared) = {
+                    let stream = res.get_payload::<WasiInputStream>(in_ty, h.table_id)?;
+                    match stream {
+                        WasiInputStream::Stdin { fd, .. } => (*fd, None),
+                        WasiInputStream::File { shared, .. } => {
+                            (shared.fd, Some(Arc::clone(shared)))
+                        }
                     }
                 };
-                res.new_host_own(poll_ty, p)
+                let handle = res.new_host_own(
+                    poll_ty,
+                    WasiPollable::FdRead {
+                        fd,
+                        shared: shared.clone(),
+                    },
+                )?;
+                if let Some(s) = shared {
+                    s.retain();
+                }
+                Ok(handle)
             })?;
             Ok(Some(ComponentVal::Own(pollable)))
         },
     )?;
 
-    inst.func(
-        "[method]output-stream.check-write",
-        ComponentFuncType::new(
-            vec![("self".into(), ValType::Borrow(out_ty))],
-            Some(ValType::result(Some(ValType::U64), Some(s_err.clone()))),
-        ),
-        move |ctx, args| {
-            let h = expect_handle(args.first())?;
-            let closed = ctx.with_resources(|res| {
-                let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
-                Ok(match s {
-                    WasiOutputStream::Stdio { closed, .. }
-                    | WasiOutputStream::FilePositional { closed, .. }
-                    | WasiOutputStream::FileAppend { closed, .. } => *closed,
-                })
-            })?;
-            if closed {
-                Ok(Some(ComponentVal::err(Some(stream_closed_val()))))
-            } else {
-                Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(
-                    IO_CHUNK_BYTES as u64,
-                )))))
-            }
-        },
-    )?;
+    {
+        let fac = Arc::clone(factory);
+        inst.func(
+            "[method]output-stream.check-write",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(out_ty))],
+                Some(ValType::result(Some(ValType::U64), Some(s_err.clone()))),
+            ),
+            move |ctx, args| {
+                let h = expect_handle(args.first())?;
+                let (fd, closed) = ctx.with_resources(|res| {
+                    let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
+                    Ok((s.fd(), s.closed()))
+                })?;
+                if closed {
+                    return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
+                }
+                let info = {
+                    let (mut store, resources) = ctx.split();
+                    let handles = fac.handles_for(&mut store, resources)?;
+                    handles.poll_fd_info(&mut store, &fac.get_ctx, fd, true)
+                };
+                match info {
+                    FdPollInfo::NotReady => {
+                        let _ = ctx.with_resources(|res| {
+                            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
+                            s.set_write_permit(0);
+                            Ok(())
+                        });
+                        Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0)))))
+                    }
+                    FdPollInfo::Ready {
+                        hangup: true,
+                        error: Errno::Success,
+                        ..
+                    }
+                    | FdPollInfo::Ready {
+                        error: Errno::Pipe, ..
+                    } => {
+                        let _ = ctx.with_resources(|res| {
+                            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
+                            s.set_closed();
+                            Ok(())
+                        });
+                        Ok(Some(ComponentVal::err(Some(stream_closed_val()))))
+                    }
+                    FdPollInfo::Ready { error, .. } if error != Errno::Success => {
+                        let _ = ctx.with_resources(|res| {
+                            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
+                            s.set_write_permit(0);
+                            Ok(())
+                        });
+                        let se = make_stream_failed(ctx, err_ty, error)?;
+                        Ok(Some(ComponentVal::err(Some(se))))
+                    }
+                    FdPollInfo::Ready { nbytes, .. } => {
+                        let permit = nbytes.min(IO_CHUNK_BYTES as u64);
+                        ctx.with_resources(|res| {
+                            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
+                            s.set_write_permit(permit);
+                            Ok(())
+                        })?;
+                        Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(permit)))))
+                    }
+                }
+            },
+        )?;
+    }
 
-    for method in [
-        "[method]output-stream.write",
-        "[method]output-stream.blocking-write-and-flush",
+    for (method, blocking) in [
+        ("[method]output-stream.write", false),
+        ("[method]output-stream.blocking-write-and-flush", true),
     ] {
         let fac = Arc::clone(factory);
         inst.func(
@@ -1868,7 +2222,7 @@ fn register_io_streams<T: 'static>(
                     })?
                     .as_bytes()
                     .map_err(component_err)?;
-                let res = output_stream_write(ctx, &fac, out_ty, err_ty, h, &bytes)?;
+                let res = output_stream_write(ctx, &fac, out_ty, err_ty, h, &bytes, blocking)?;
                 Ok(Some(res))
             },
         )?;
@@ -1888,11 +2242,7 @@ fn register_io_streams<T: 'static>(
                 let h = expect_handle(args.first())?;
                 let closed = ctx.with_resources(|res| {
                     let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
-                    Ok(match s {
-                        WasiOutputStream::Stdio { closed, .. }
-                        | WasiOutputStream::FilePositional { closed, .. }
-                        | WasiOutputStream::FileAppend { closed, .. } => *closed,
-                    })
+                    Ok(s.closed())
                 })?;
                 if closed {
                     Ok(Some(ComponentVal::err(Some(stream_closed_val()))))
@@ -1903,9 +2253,12 @@ fn register_io_streams<T: 'static>(
         )?;
     }
 
-    for method in [
-        "[method]output-stream.write-zeroes",
-        "[method]output-stream.blocking-write-zeroes-and-flush",
+    for (method, blocking) in [
+        ("[method]output-stream.write-zeroes", false),
+        (
+            "[method]output-stream.blocking-write-zeroes-and-flush",
+            true,
+        ),
     ] {
         let fac = Arc::clone(factory);
         inst.func(
@@ -1919,17 +2272,16 @@ fn register_io_streams<T: 'static>(
             ),
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
-                let len = (expect_u64(args.get(1))? as usize).min(IO_CHUNK_BYTES);
-                let zeroes = vec![0u8; len];
-                let res = output_stream_write(ctx, &fac, out_ty, err_ty, h, &zeroes)?;
+                let len = expect_u64(args.get(1))?;
+                let res = output_stream_write_zeroes(ctx, &fac, out_ty, err_ty, h, len, blocking)?;
                 Ok(Some(res))
             },
         )?;
     }
 
-    for method in [
-        "[method]output-stream.splice",
-        "[method]output-stream.blocking-splice",
+    for (method, blocking) in [
+        ("[method]output-stream.splice", false),
+        ("[method]output-stream.blocking-splice", true),
     ] {
         let fac = Arc::clone(factory);
         inst.func(
@@ -1946,9 +2298,63 @@ fn register_io_streams<T: 'static>(
                 let dst_h = expect_handle(args.first())?;
                 let src_h = expect_handle(args.get(1))?;
                 let len = expect_u64(args.get(2))?;
-                match input_stream_read_bytes(ctx, &fac, in_ty, err_ty, src_h, len)? {
+
+                let (dst_fd, dst_closed) = ctx.with_resources(|res| {
+                    let s = res.get_payload::<WasiOutputStream>(out_ty, dst_h.table_id)?;
+                    Ok((s.fd(), s.closed()))
+                })?;
+                if dst_closed {
+                    return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
+                }
+
+                let mut splice_len = len;
+                if !blocking && splice_len > 0 {
+                    let dst_poll = {
+                        let (mut store, resources) = ctx.split();
+                        let handles = fac.handles_for(&mut store, resources)?;
+                        handles.poll_fd_info(&mut store, &fac.get_ctx, dst_fd, true)
+                    };
+                    match dst_poll {
+                        FdPollInfo::NotReady => {
+                            return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0)))));
+                        }
+                        FdPollInfo::Ready {
+                            hangup: true,
+                            error: Errno::Success,
+                            ..
+                        }
+                        | FdPollInfo::Ready {
+                            error: Errno::Pipe, ..
+                        } => {
+                            let _ = ctx.with_resources(|res| {
+                                let s = res
+                                    .get_payload_mut::<WasiOutputStream>(out_ty, dst_h.table_id)?;
+                                s.set_closed();
+                                Ok(())
+                            });
+                            return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
+                        }
+                        FdPollInfo::Ready { error, .. } if error != Errno::Success => {
+                            let se = make_stream_failed(ctx, err_ty, error)?;
+                            return Ok(Some(ComponentVal::err(Some(se))));
+                        }
+                        FdPollInfo::Ready { nbytes, .. } => {
+                            if nbytes == 0 {
+                                return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0)))));
+                            }
+                            splice_len = splice_len.min(nbytes);
+                        }
+                    }
+                }
+
+                match input_stream_read_bytes(
+                    ctx, &fac, in_ty, err_ty, src_h, splice_len, blocking,
+                )? {
                     Ok(bytes) => {
                         let count = bytes.len() as u64;
+                        if count == 0 {
+                            return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0)))));
+                        }
                         match output_stream_write_raw(ctx, &fac, out_ty, err_ty, dst_h, &bytes)? {
                             Ok(()) => Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(count))))),
                             Err(se) => Ok(Some(ComponentVal::err(Some(se)))),
@@ -1969,13 +2375,27 @@ fn register_io_streams<T: 'static>(
         move |ctx, args| {
             let h = expect_handle(args.first())?;
             let pollable = ctx.with_resources(|res| {
-                let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
-                let fd = match s {
-                    WasiOutputStream::Stdio { fd, .. }
-                    | WasiOutputStream::FilePositional { fd, .. }
-                    | WasiOutputStream::FileAppend { fd, .. } => *fd,
+                let (fd, shared) = {
+                    let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
+                    match s {
+                        WasiOutputStream::Stdio { fd, .. } => (*fd, None),
+                        WasiOutputStream::FilePositional { shared, .. }
+                        | WasiOutputStream::FileAppend { shared, .. } => {
+                            (shared.fd, Some(Arc::clone(shared)))
+                        }
+                    }
                 };
-                res.new_host_own(poll_ty, WasiPollable::FdWrite { fd })
+                let handle = res.new_host_own(
+                    poll_ty,
+                    WasiPollable::FdWrite {
+                        fd,
+                        shared: shared.clone(),
+                    },
+                )?;
+                if let Some(s) = shared {
+                    s.retain();
+                }
+                Ok(handle)
             })?;
             Ok(Some(ComponentVal::Own(pollable)))
         },
@@ -1991,8 +2411,9 @@ fn input_stream_read<T: 'static>(
     err_ty: ResourceTypeId,
     handle: ResourceHandle,
     len: u64,
+    blocking: bool,
 ) -> Result<ComponentVal> {
-    match input_stream_read_bytes(ctx, factory, in_ty, err_ty, handle, len)? {
+    match input_stream_read_bytes(ctx, factory, in_ty, err_ty, handle, len, blocking)? {
         Ok(bytes) => Ok(ComponentVal::ok(Some(ComponentVal::bytes(&bytes)))),
         Err(se) => Ok(ComponentVal::err(Some(se))),
     }
@@ -2005,18 +2426,62 @@ fn input_stream_read_bytes<T: 'static>(
     err_ty: ResourceTypeId,
     handle: ResourceHandle,
     len: u64,
+    blocking: bool,
 ) -> Result<std::result::Result<Vec<u8>, ComponentVal>> {
     let info = ctx.with_resources(|res| {
         let stream = res.get_payload::<WasiInputStream>(in_ty, handle.table_id)?;
         Ok(match stream {
             WasiInputStream::Stdin { fd, closed } => (false, *fd, 0u64, *closed),
-            WasiInputStream::File { fd, offset, closed } => (true, *fd, *offset, *closed),
+            WasiInputStream::File {
+                shared,
+                offset,
+                closed,
+            } => (true, shared.fd, *offset, *closed),
         })
     })?;
     if info.3 {
         return Ok(Err(stream_closed_val()));
     }
-    let want = (len as usize).min(IO_CHUNK_BYTES);
+    let mut want = len.min(IO_CHUNK_BYTES as u64) as usize;
+    if want == 0 {
+        return Ok(Ok(Vec::new()));
+    }
+
+    if !info.0 && !blocking {
+        let poll_info = {
+            let (mut store, resources) = ctx.split();
+            let handles = factory.handles_for(&mut store, resources)?;
+            handles.poll_fd_info(&mut store, &factory.get_ctx, info.1, false)
+        };
+        match poll_info {
+            FdPollInfo::NotReady => {
+                return Ok(Ok(Vec::new()));
+            }
+            FdPollInfo::Ready {
+                nbytes: 0,
+                hangup: true,
+                error: Errno::Success,
+            } => {
+                let _ = ctx.with_resources(|res| {
+                    let s = res.get_payload_mut::<WasiInputStream>(in_ty, handle.table_id)?;
+                    match s {
+                        WasiInputStream::Stdin { closed, .. }
+                        | WasiInputStream::File { closed, .. } => *closed = true,
+                    }
+                    Ok(())
+                });
+                return Ok(Err(stream_closed_val()));
+            }
+            FdPollInfo::Ready { error, .. } if error != Errno::Success => {
+                return Ok(Err(make_stream_failed(ctx, err_ty, error)?));
+            }
+            FdPollInfo::Ready { nbytes, .. } if nbytes > 0 => {
+                want = want.min(nbytes.min(IO_CHUNK_BYTES as u64) as usize);
+            }
+            FdPollInfo::Ready { .. } => {}
+        }
+    }
+
     let read_result = {
         let (mut store, resources) = ctx.split();
         let handles = factory.handles_for(&mut store, resources)?;
@@ -2052,6 +2517,7 @@ fn input_stream_read_bytes<T: 'static>(
             }
             Ok(Ok(bytes))
         }
+        Err(Errno::Again) if !blocking => Ok(Ok(Vec::new())),
         Err(errno) => Ok(Err(make_stream_failed(ctx, err_ty, errno)?)),
     }
 }
@@ -2063,11 +2529,86 @@ fn output_stream_write<T: 'static>(
     err_ty: ResourceTypeId,
     handle: ResourceHandle,
     bytes: &[u8],
+    blocking: bool,
 ) -> Result<ComponentVal> {
+    let req_len = bytes.len() as u64;
+    if !blocking {
+        ctx.with_resources(|res| {
+            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+            let permit = s.write_permit();
+            if req_len > permit {
+                return Err(ComponentError::canon(format!(
+                    "output-stream.write length {req_len} exceeds check-write permit {permit}"
+                )));
+            }
+            s.set_write_permit(permit - req_len);
+            Ok(())
+        })?;
+    } else {
+        let _ = ctx.with_resources(|res| {
+            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+            s.set_write_permit(0);
+            Ok(())
+        });
+    }
     match output_stream_write_raw(ctx, factory, out_ty, err_ty, handle, bytes)? {
         Ok(()) => Ok(ComponentVal::ok(None)),
         Err(se) => Ok(ComponentVal::err(Some(se))),
     }
+}
+
+fn output_stream_write_zeroes<T: 'static>(
+    ctx: &mut NativeHostCallContext<'_, T>,
+    factory: &BridgeFactory<T>,
+    out_ty: ResourceTypeId,
+    err_ty: ResourceTypeId,
+    handle: ResourceHandle,
+    len: u64,
+    blocking: bool,
+) -> Result<ComponentVal> {
+    if !blocking {
+        ctx.with_resources(|res| {
+            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+            let permit = s.write_permit();
+            if len > permit {
+                return Err(ComponentError::canon(format!(
+                    "output-stream.write-zeroes length {len} exceeds check-write permit {permit}"
+                )));
+            }
+            s.set_write_permit(permit - len);
+            Ok(())
+        })?;
+    } else {
+        if len > MAX_BLOCKING_WRITE_ZEROES {
+            return Err(component_err(ComponentError::limit(format!(
+                "output-stream.blocking-write-zeroes-and-flush length {len} exceeds cap {MAX_BLOCKING_WRITE_ZEROES}"
+            ))));
+        }
+        let _ = ctx.with_resources(|res| {
+            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+            s.set_write_permit(0);
+            Ok(())
+        });
+    }
+
+    if len == 0 {
+        return match output_stream_write_raw(ctx, factory, out_ty, err_ty, handle, &[])? {
+            Ok(()) => Ok(ComponentVal::ok(None)),
+            Err(se) => Ok(ComponentVal::err(Some(se))),
+        };
+    }
+
+    let chunk_size = len.min(IO_CHUNK_BYTES as u64) as usize;
+    let zero_buf = vec![0u8; chunk_size];
+    let mut rem = len;
+    while rem > 0 {
+        let step = rem.min(chunk_size as u64) as usize;
+        match output_stream_write_raw(ctx, factory, out_ty, err_ty, handle, &zero_buf[..step])? {
+            Ok(()) => rem -= step as u64,
+            Err(se) => return Ok(ComponentVal::err(Some(se))),
+        }
+    }
+    Ok(ComponentVal::ok(None))
 }
 
 fn output_stream_write_raw<T: 'static>(
@@ -2081,13 +2622,21 @@ fn output_stream_write_raw<T: 'static>(
     let info = ctx.with_resources(|res| {
         let s = res.get_payload::<WasiOutputStream>(out_ty, handle.table_id)?;
         Ok(match s {
-            WasiOutputStream::Stdio { fd, closed } => (0u8, *fd, 0u64, *closed),
-            WasiOutputStream::FilePositional { fd, offset, closed } => (1, *fd, *offset, *closed),
-            WasiOutputStream::FileAppend { fd, closed } => (2, *fd, 0, *closed),
+            WasiOutputStream::Stdio { fd, closed, .. } => (0u8, *fd, 0u64, *closed),
+            WasiOutputStream::FilePositional {
+                shared,
+                offset,
+                closed,
+                ..
+            } => (1, shared.fd, *offset, *closed),
+            WasiOutputStream::FileAppend { shared, closed, .. } => (2, shared.fd, 0, *closed),
         })
     })?;
     if info.3 {
         return Ok(Err(stream_closed_val()));
+    }
+    if bytes.is_empty() {
+        return Ok(Ok(()));
     }
     let write_res = {
         let (mut store, resources) = ctx.split();
@@ -2112,7 +2661,22 @@ fn output_stream_write_raw<T: 'static>(
             }
             Ok(Ok(()))
         }
-        Err(errno) => Ok(Err(make_stream_failed(ctx, err_ty, errno)?)),
+        Err(Errno::Pipe) => {
+            let _ = ctx.with_resources(|res| {
+                let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                s.set_closed();
+                Ok(())
+            });
+            Ok(Err(stream_closed_val()))
+        }
+        Err(errno) => {
+            let _ = ctx.with_resources(|res| {
+                let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                s.set_write_permit(0);
+                Ok(())
+            });
+            Ok(Err(make_stream_failed(ctx, err_ty, errno)?))
+        }
     }
 }
 
@@ -2145,6 +2709,7 @@ fn register_clocks<T: 'static>(
     linker: &mut NativeComponentLinker<T>,
     factory: &Arc<BridgeFactory<T>>,
     types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
 ) -> Result<()> {
     // wasi:clocks/wall-clock@0.2.0
     {
@@ -2181,7 +2746,7 @@ fn register_clocks<T: 'static>(
     // wasi:clocks/monotonic-clock@0.2.0
     {
         let mono = linker.instance(WASI_CLOCKS_MONOTONIC);
-        mono.resource("pollable", types.pollable, NativeResourceDestructor::None)?;
+        mono.resource("pollable", types.pollable, dtors.poll.clone())?;
         mono.ty("instant", ComponentType::Val(ValType::U64));
         mono.ty("duration", ComponentType::Val(ValType::U64));
         let poll_ty = types.pollable;
@@ -2304,6 +2869,7 @@ fn register_cli<T: 'static>(
     linker: &mut NativeComponentLinker<T>,
     factory: &Arc<BridgeFactory<T>>,
     types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
 ) -> Result<()> {
     // wasi:cli/environment@0.2.0
     {
@@ -2388,7 +2954,7 @@ fn register_cli<T: 'static>(
         stdin.resource(
             "input-stream",
             types.input_stream,
-            NativeResourceDestructor::None,
+            dtors.input_stream.clone(),
         )?;
         let in_ty = types.input_stream;
         stdin.func(
@@ -2415,7 +2981,7 @@ fn register_cli<T: 'static>(
         stdout.resource(
             "output-stream",
             types.output_stream,
-            NativeResourceDestructor::None,
+            dtors.output_stream.clone(),
         )?;
         let out_ty = types.output_stream;
         stdout.func(
@@ -2428,6 +2994,7 @@ fn register_cli<T: 'static>(
                         WasiOutputStream::Stdio {
                             fd: 1,
                             closed: false,
+                            write_permit: 0,
                         },
                     )
                 })?;
@@ -2442,7 +3009,7 @@ fn register_cli<T: 'static>(
         stderr.resource(
             "output-stream",
             types.output_stream,
-            NativeResourceDestructor::None,
+            dtors.output_stream.clone(),
         )?;
         let out_ty = types.output_stream;
         stderr.func(
@@ -2455,6 +3022,7 @@ fn register_cli<T: 'static>(
                         WasiOutputStream::Stdio {
                             fd: 2,
                             closed: false,
+                            write_permit: 0,
                         },
                     )
                 })?;
@@ -2470,6 +3038,7 @@ fn register_filesystem<T: 'static>(
     linker: &mut NativeComponentLinker<T>,
     factory: &Arc<BridgeFactory<T>>,
     types: WasiP2Types,
+    dtors: &WasiP2Dtors<T>,
 ) -> Result<()> {
     let desc_ty = types.descriptor;
     let dir_stream_ty = types.directory_entry_stream;
@@ -2478,36 +3047,19 @@ fn register_filesystem<T: 'static>(
     let err_ty = types.error;
     let err_code_ty = error_code_enum();
 
-    // Deferred store-aware destructor closing non-preopen WASI file descriptors outside locks.
-    let desc_dtor = {
-        let get_ctx = Arc::clone(&factory.get_ctx);
-        NativeResourceDestructor::host_with_store(move |store, _rep, payload| {
-            if let Some(p) = payload
-                && let Ok(desc) = p.downcast::<WasiDescriptor>()
-                && !desc.is_preopen
-            {
-                (get_ctx)(store.data_mut()).set_memory(desc.scratch_mem);
-                let mut res = [Val::I32(0)];
-                let _ = desc
-                    .fd_close_fn
-                    .call(&mut *store, &[Val::I32(desc.fd as i32)], &mut res);
-            }
-            Ok(())
-        })
-    };
-
     // wasi:filesystem/types@0.2.0
     {
         let fs_types = linker.instance(WASI_FILESYSTEM_TYPES);
-        fs_types.resource("descriptor", desc_ty, desc_dtor.clone())?;
+        fs_types.resource("descriptor", desc_ty, dtors.descriptor.clone())?;
         fs_types.resource(
             "directory-entry-stream",
             dir_stream_ty,
-            NativeResourceDestructor::None,
+            dtors.dir_stream.clone(),
         )?;
-        fs_types.resource("input-stream", in_ty, NativeResourceDestructor::None)?;
-        fs_types.resource("output-stream", out_ty, NativeResourceDestructor::None)?;
+        fs_types.resource("input-stream", in_ty, dtors.input_stream.clone())?;
+        fs_types.resource("output-stream", out_ty, dtors.output_stream.clone())?;
         fs_types.resource("error", err_ty, NativeResourceDestructor::None)?;
+        fs_types.ty("datetime", ComponentType::Val(datetime_type()));
         fs_types.ty("filesize", ComponentType::Val(ValType::U64));
         fs_types.ty(
             "descriptor-type",
@@ -2532,9 +3084,10 @@ fn register_filesystem<T: 'static>(
             "metadata-hash-value",
             ComponentType::Val(metadata_hash_value_type()),
         );
+        fs_types.ty("advice", ComponentType::Val(advice_enum()));
         fs_types.ty("new-timestamp", ComponentType::Val(new_timestamp_type()));
 
-        // read-via-stream
+        // read-via-stream (retains SharedFd so dropping parent descriptor keeps fd live)
         fs_types.func(
             "[method]descriptor.read-via-stream",
             ComponentFuncType::new(
@@ -2550,22 +3103,27 @@ fn register_filesystem<T: 'static>(
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
                 let offset = expect_u64(args.get(1))?;
-                let fd = get_descriptor_fd(ctx, desc_ty, h)?;
                 let stream_h = ctx.with_resources(|res| {
-                    res.new_host_own(
+                    let shared = Arc::clone(
+                        &res.get_payload::<WasiDescriptor>(desc_ty, h.table_id)?
+                            .shared,
+                    );
+                    let handle = res.new_host_own(
                         in_ty,
                         WasiInputStream::File {
-                            fd,
+                            shared: Arc::clone(&shared),
                             offset,
                             closed: false,
                         },
-                    )
+                    )?;
+                    shared.retain();
+                    Ok(handle)
                 })?;
                 Ok(Some(ComponentVal::ok(Some(ComponentVal::Own(stream_h)))))
             },
         )?;
 
-        // write-via-stream
+        // write-via-stream (retains SharedFd so dropping parent descriptor keeps fd live)
         fs_types.func(
             "[method]descriptor.write-via-stream",
             ComponentFuncType::new(
@@ -2581,22 +3139,28 @@ fn register_filesystem<T: 'static>(
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
                 let offset = expect_u64(args.get(1))?;
-                let fd = get_descriptor_fd(ctx, desc_ty, h)?;
                 let stream_h = ctx.with_resources(|res| {
-                    res.new_host_own(
+                    let shared = Arc::clone(
+                        &res.get_payload::<WasiDescriptor>(desc_ty, h.table_id)?
+                            .shared,
+                    );
+                    let handle = res.new_host_own(
                         out_ty,
                         WasiOutputStream::FilePositional {
-                            fd,
+                            shared: Arc::clone(&shared),
                             offset,
                             closed: false,
+                            write_permit: 0,
                         },
-                    )
+                    )?;
+                    shared.retain();
+                    Ok(handle)
                 })?;
                 Ok(Some(ComponentVal::ok(Some(ComponentVal::Own(stream_h)))))
             },
         )?;
 
-        // append-via-stream
+        // append-via-stream (retains SharedFd so dropping parent descriptor keeps fd live)
         fs_types.func(
             "[method]descriptor.append-via-stream",
             ComponentFuncType::new(
@@ -2608,13 +3172,55 @@ fn register_filesystem<T: 'static>(
             ),
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
-                let fd = get_descriptor_fd(ctx, desc_ty, h)?;
                 let stream_h = ctx.with_resources(|res| {
-                    res.new_host_own(out_ty, WasiOutputStream::FileAppend { fd, closed: false })
+                    let shared = Arc::clone(
+                        &res.get_payload::<WasiDescriptor>(desc_ty, h.table_id)?
+                            .shared,
+                    );
+                    let handle = res.new_host_own(
+                        out_ty,
+                        WasiOutputStream::FileAppend {
+                            shared: Arc::clone(&shared),
+                            closed: false,
+                            write_permit: 0,
+                        },
+                    )?;
+                    shared.retain();
+                    Ok(handle)
                 })?;
                 Ok(Some(ComponentVal::ok(Some(ComponentVal::Own(stream_h)))))
             },
         )?;
+
+        // advise
+        {
+            let fac = Arc::clone(factory);
+            fs_types.func(
+                "[method]descriptor.advise",
+                ComponentFuncType::new(
+                    vec![
+                        ("self".into(), ValType::Borrow(desc_ty)),
+                        ("offset".into(), ValType::U64),
+                        ("length".into(), ValType::U64),
+                        ("advice".into(), advice_enum()),
+                    ],
+                    Some(ValType::result(None, Some(err_code_ty.clone()))),
+                ),
+                move |ctx, args| {
+                    let h = expect_handle(args.first())?;
+                    let offset = expect_u64(args.get(1))?;
+                    let length = expect_u64(args.get(2))?;
+                    let advice = expect_enum_discriminant(args.get(3))?;
+                    let fd = get_descriptor_fd(ctx, desc_ty, h)?;
+                    let (mut store, resources) = ctx.split();
+                    let handles = fac.handles_for(&mut store, resources)?;
+                    match handles.fd_advise(&mut store, &fac.get_ctx, fd, offset, length, advice) {
+                        Ok(()) => Ok(Some(ComponentVal::ok(None))),
+                        Err(e) => Ok(Some(ComponentVal::err(Some(errno_to_error_code(e))))),
+                    }
+                },
+            )?;
+        }
 
         // get-flags
         {
@@ -2647,6 +3253,9 @@ fn register_filesystem<T: 'static>(
                             }
                             if (st.flags & fdflags::DSYNC) != 0 {
                                 bits |= 1 << 3;
+                            }
+                            if (st.flags & fdflags::RSYNC) != 0 {
+                                bits |= 1 << 4;
                             }
                             if (st.rights_base & rights::PATH_CREATE_FILE) != 0 {
                                 bits |= 1 << 5; // mutate-directory
@@ -2822,7 +3431,7 @@ fn register_filesystem<T: 'static>(
             )?;
         }
 
-        // read-directory (bounded 4 KiB cookie-paginated chunks)
+        // read-directory (incremental bounded OS DirReadCursor; retains SharedFd)
         {
             let fac = Arc::clone(factory);
             fs_types.func(
@@ -2836,24 +3445,23 @@ fn register_filesystem<T: 'static>(
                 ),
                 move |ctx, args| {
                     let h = expect_handle(args.first())?;
-                    let fd = get_descriptor_fd(ctx, desc_ty, h)?;
-                    let first_chunk = {
-                        let (mut store, resources) = ctx.split();
-                        let handles = fac.handles_for(&mut store, resources)?;
-                        handles.fd_readdir_chunk(&mut store, &fac.get_ctx, fd, 0)
-                    };
-                    match first_chunk {
-                        Ok(chunk) => {
+                    let shared = get_descriptor_shared(ctx, desc_ty, h)?;
+                    let cursor_res = (fac.get_ctx)(ctx.data_mut()).open_dir_cursor(shared.fd);
+                    match cursor_res {
+                        Ok(cursor) => {
+                            let cursor = Arc::new(cursor);
                             let stream_h = ctx.with_resources(|res| {
-                                res.new_host_own(
+                                let handle = res.new_host_own(
                                     dir_stream_ty,
                                     WasiDirEntryStream {
-                                        dir_fd: fd,
-                                        cookie: chunk.next_cookie,
-                                        buffer: chunk.entries,
-                                        eof: chunk.eof,
+                                        shared: Arc::clone(&shared),
+                                        cursor: Arc::clone(&cursor),
+                                        buffer: VecDeque::new(),
+                                        eof: false,
                                     },
-                                )
+                                )?;
+                                shared.retain();
+                                Ok(handle)
                             })?;
                             Ok(Some(ComponentVal::ok(Some(ComponentVal::Own(stream_h)))))
                         }
@@ -2992,6 +3600,100 @@ fn register_filesystem<T: 'static>(
             )?;
         }
 
+        // set-times-at
+        {
+            let fac = Arc::clone(factory);
+            fs_types.func(
+                "[method]descriptor.set-times-at",
+                ComponentFuncType::new(
+                    vec![
+                        ("self".into(), ValType::Borrow(desc_ty)),
+                        ("path-flags".into(), path_flags_type()),
+                        ("path".into(), ValType::String),
+                        ("data-access-timestamp".into(), new_timestamp_type()),
+                        ("data-modification-timestamp".into(), new_timestamp_type()),
+                    ],
+                    Some(ValType::result(None, Some(err_code_ty.clone()))),
+                ),
+                move |ctx, args| {
+                    let h = expect_handle(args.first())?;
+                    let pflags = expect_flags(args.get(1))?;
+                    let path = expect_string(args.get(2))?;
+                    let (atim, aflag) =
+                        decode_new_timestamp(args.get(3), fstflags::ATIM, fstflags::ATIM_NOW)?;
+                    let (mtim, mflag) =
+                        decode_new_timestamp(args.get(4), fstflags::MTIM, fstflags::MTIM_NOW)?;
+                    let fd = get_descriptor_fd(ctx, desc_ty, h)?;
+                    let dirflags = if (pflags & 1) != 0 {
+                        lookupflags::SYMLINK_FOLLOW
+                    } else {
+                        0
+                    };
+                    let (mut store, resources) = ctx.split();
+                    let handles = fac.handles_for(&mut store, resources)?;
+                    match handles.path_filestat_set_times(
+                        &mut store,
+                        &fac.get_ctx,
+                        fd,
+                        dirflags,
+                        path,
+                        atim,
+                        mtim,
+                        aflag | mflag,
+                    ) {
+                        Ok(()) => Ok(Some(ComponentVal::ok(None))),
+                        Err(e) => Ok(Some(ComponentVal::err(Some(errno_to_error_code(e))))),
+                    }
+                },
+            )?;
+        }
+
+        // link-at
+        {
+            let fac = Arc::clone(factory);
+            fs_types.func(
+                "[method]descriptor.link-at",
+                ComponentFuncType::new(
+                    vec![
+                        ("self".into(), ValType::Borrow(desc_ty)),
+                        ("old-path-flags".into(), path_flags_type()),
+                        ("old-path".into(), ValType::String),
+                        ("new-descriptor".into(), ValType::Borrow(desc_ty)),
+                        ("new-path".into(), ValType::String),
+                    ],
+                    Some(ValType::result(None, Some(err_code_ty.clone()))),
+                ),
+                move |ctx, args| {
+                    let old_h = expect_handle(args.first())?;
+                    let old_pflags = expect_flags(args.get(1))?;
+                    let old_path = expect_string(args.get(2))?;
+                    let new_h = expect_handle(args.get(3))?;
+                    let new_path = expect_string(args.get(4))?;
+                    let old_fd = get_descriptor_fd(ctx, desc_ty, old_h)?;
+                    let new_fd = get_descriptor_fd(ctx, desc_ty, new_h)?;
+                    let old_flags = if (old_pflags & 1) != 0 {
+                        lookupflags::SYMLINK_FOLLOW
+                    } else {
+                        0
+                    };
+                    let (mut store, resources) = ctx.split();
+                    let handles = fac.handles_for(&mut store, resources)?;
+                    match handles.path_link(
+                        &mut store,
+                        &fac.get_ctx,
+                        old_fd,
+                        old_flags,
+                        old_path,
+                        new_fd,
+                        new_path,
+                    ) {
+                        Ok(()) => Ok(Some(ComponentVal::ok(None))),
+                        Err(e) => Ok(Some(ComponentVal::err(Some(errno_to_error_code(e))))),
+                    }
+                },
+            )?;
+        }
+
         // open-at (OS handle-relative openat2/RESOLVE_BENEATH sandbox + RAII OwnedFdGuard)
         {
             let fac = Arc::clone(factory);
@@ -3046,6 +3748,9 @@ fn register_filesystem<T: 'static>(
                     if (dflags & (1 << 3)) != 0 {
                         p1_fdflags |= u32::from(fdflags::DSYNC);
                     }
+                    if (dflags & (1 << 4)) != 0 {
+                        p1_fdflags |= u32::from(fdflags::RSYNC);
+                    }
 
                     let (mut store, resources) = ctx.split();
                     let handles = fac.handles_for(&mut store, resources)?;
@@ -3074,10 +3779,12 @@ fn register_filesystem<T: 'static>(
                                     .new_host_own(
                                         desc_ty,
                                         WasiDescriptor {
-                                            fd: new_fd,
-                                            is_preopen: false,
-                                            fd_close_fn: handles.fd_close,
-                                            scratch_mem: handles.mem,
+                                            shared: SharedFd::new(
+                                                new_fd,
+                                                false,
+                                                handles.fd_close,
+                                                handles.mem,
+                                            ),
                                         },
                                     )
                                     .map_err(component_err)?
@@ -3341,95 +4048,68 @@ fn register_filesystem<T: 'static>(
             )?;
         }
 
-        // directory-entry-stream.read-directory-entry (incremental cookie pagination)
-        {
-            let fac = Arc::clone(factory);
-            fs_types.func(
-                "[method]directory-entry-stream.read-directory-entry",
-                ComponentFuncType::new(
-                    vec![("self".into(), ValType::Borrow(dir_stream_ty))],
-                    Some(ValType::result(
-                        Some(ValType::option(directory_entry_type())),
-                        Some(err_code_ty.clone()),
-                    )),
-                ),
-                move |ctx, args| {
-                    let h = expect_handle(args.first())?;
-                    let mut empty_refills = 0usize;
-                    loop {
-                        let step = ctx.with_resources(|res| {
-                            let stream = res
-                                .get_payload_mut::<WasiDirEntryStream>(dir_stream_ty, h.table_id)?;
-                            if let Some(item) = stream.buffer.pop_front() {
-                                return Ok(DirReadStep::Entry(item));
-                            }
-                            if stream.eof {
-                                return Ok(DirReadStep::Eof);
-                            }
-                            Ok(DirReadStep::Refill {
-                                dir_fd: stream.dir_fd,
-                                cookie: stream.cookie,
-                            })
-                        })?;
+        // directory-entry-stream.read-directory-entry (incremental bounded OS cursor refills)
+        fs_types.func(
+            "[method]directory-entry-stream.read-directory-entry",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(dir_stream_ty))],
+                Some(ValType::result(
+                    Some(ValType::option(directory_entry_type())),
+                    Some(err_code_ty.clone()),
+                )),
+            ),
+            move |ctx, args| {
+                let h = expect_handle(args.first())?;
+                loop {
+                    let step = ctx.with_resources(|res| {
+                        let stream =
+                            res.get_payload_mut::<WasiDirEntryStream>(dir_stream_ty, h.table_id)?;
+                        if let Some(item) = stream.buffer.pop_front() {
+                            return Ok(DirReadStep::Entry(item));
+                        }
+                        if stream.eof {
+                            return Ok(DirReadStep::Eof);
+                        }
+                        Ok(DirReadStep::Refill(Arc::clone(&stream.cursor)))
+                    })?;
 
-                        match step {
-                            DirReadStep::Entry((name, ft)) => {
-                                let val = ComponentVal::some(ComponentVal::Record(vec![
-                                    ("type".into(), p1_filetype_to_p2(ft as u8)),
-                                    ("name".into(), ComponentVal::String(name)),
-                                ]));
-                                return Ok(Some(ComponentVal::ok(Some(val))));
-                            }
-                            DirReadStep::Eof => {
-                                return Ok(Some(ComponentVal::ok(Some(ComponentVal::none()))));
-                            }
-                            DirReadStep::Refill { dir_fd, cookie } => {
-                                let chunk = {
-                                    let (mut store, resources) = ctx.split();
-                                    let handles = fac.handles_for(&mut store, resources)?;
-                                    handles.fd_readdir_chunk(
-                                        &mut store,
-                                        &fac.get_ctx,
-                                        dir_fd,
-                                        cookie,
-                                    )
-                                };
-                                match chunk {
-                                    Ok(page) => {
-                                        let was_empty = page.entries.is_empty();
-                                        let eof = page.eof;
-                                        ctx.with_resources(|res| {
-                                            let stream = res
-                                                .get_payload_mut::<WasiDirEntryStream>(
-                                                    dir_stream_ty,
-                                                    h.table_id,
-                                                )?;
-                                            stream.buffer = page.entries;
-                                            stream.cookie = page.next_cookie;
-                                            stream.eof = page.eof;
-                                            Ok(())
-                                        })?;
-                                        if was_empty && !eof {
-                                            empty_refills += 1;
-                                            if empty_refills >= MAX_EMPTY_DIR_REFILLS {
-                                                return Ok(Some(ComponentVal::err(Some(
-                                                    errno_to_error_code(Errno::Io),
-                                                ))));
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        return Ok(Some(ComponentVal::err(Some(
-                                            errno_to_error_code(e),
-                                        ))));
-                                    }
+                    match step {
+                        DirReadStep::Entry(entry) => {
+                            let val = ComponentVal::some(ComponentVal::Record(vec![
+                                ("type".into(), p1_filetype_to_p2(entry.filetype as u8)),
+                                ("name".into(), ComponentVal::String(entry.name)),
+                            ]));
+                            return Ok(Some(ComponentVal::ok(Some(val))));
+                        }
+                        DirReadStep::Eof => {
+                            return Ok(Some(ComponentVal::ok(Some(ComponentVal::none()))));
+                        }
+                        DirReadStep::Refill(cursor) => {
+                            match cursor
+                                .read_batch(DIR_READDIR_MAX_ENTRIES, DIR_READDIR_CHUNK_BYTES)
+                            {
+                                Ok((entries, eof)) => {
+                                    ctx.with_resources(|res| {
+                                        let stream = res.get_payload_mut::<WasiDirEntryStream>(
+                                            dir_stream_ty,
+                                            h.table_id,
+                                        )?;
+                                        stream.buffer.extend(entries);
+                                        stream.eof = eof;
+                                        Ok(())
+                                    })?;
+                                }
+                                Err(e) => {
+                                    return Ok(Some(ComponentVal::err(Some(errno_to_error_code(
+                                        e,
+                                    )))));
                                 }
                             }
                         }
                     }
-                },
-            )?;
-        }
+                }
+            },
+        )?;
 
         // filesystem-error-code
         fs_types.func(
@@ -3455,7 +4135,7 @@ fn register_filesystem<T: 'static>(
     // wasi:filesystem/preopens@0.2.0
     {
         let preopens = linker.instance(WASI_FILESYSTEM_PREOPENS);
-        preopens.resource("descriptor", desc_ty, desc_dtor)?;
+        preopens.resource("descriptor", desc_ty, dtors.descriptor.clone())?;
         let fac = Arc::clone(factory);
         preopens.func(
             "get-directories",
@@ -3480,10 +4160,7 @@ fn register_filesystem<T: 'static>(
                         match res.new_host_own(
                             desc_ty,
                             WasiDescriptor {
-                                fd,
-                                is_preopen: true,
-                                fd_close_fn: handles.fd_close,
-                                scratch_mem: handles.mem,
+                                shared: SharedFd::new(fd, true, handles.fd_close, handles.mem),
                             },
                         ) {
                             Ok(handle) => created.push((handle, guest_path)),
@@ -3531,8 +4208,28 @@ fn get_descriptor_fd<T>(
 ) -> Result<u32> {
     ctx.with_resources(|res| {
         let d = res.get_payload::<WasiDescriptor>(desc_ty, handle.table_id)?;
-        Ok(d.fd)
+        Ok(d.shared.fd)
     })
+}
+
+fn get_descriptor_shared<T>(
+    ctx: &NativeHostCallContext<'_, T>,
+    desc_ty: ResourceTypeId,
+    handle: ResourceHandle,
+) -> Result<Arc<SharedFd>> {
+    ctx.with_resources(|res| {
+        let d = res.get_payload::<WasiDescriptor>(desc_ty, handle.table_id)?;
+        Ok(Arc::clone(&d.shared))
+    })
+}
+
+fn expect_enum_discriminant(val: Option<&ComponentVal>) -> Result<u32> {
+    match val {
+        Some(ComponentVal::Enum { discriminant, .. }) => Ok(*discriminant),
+        _ => Err(component_err(ComponentError::canon(
+            "expected enum argument",
+        ))),
+    }
 }
 
 fn expect_handle(val: Option<&ComponentVal>) -> Result<ResourceHandle> {
@@ -3631,19 +4328,6 @@ fn p1_filetype_to_p2(ft: u8) -> ComponentVal {
         5 | 6 => ComponentVal::enum_val(7, "socket"),
         7 => ComponentVal::enum_val(5, "symbolic-link"),
         _ => ComponentVal::enum_val(0, "unknown"),
-    }
-}
-
-fn filetype_from_u8(v: u8) -> FileType {
-    match v {
-        1 => FileType::BlockDevice,
-        2 => FileType::CharacterDevice,
-        3 => FileType::Directory,
-        4 => FileType::RegularFile,
-        5 => FileType::SocketDgram,
-        6 => FileType::SocketStream,
-        7 => FileType::SymbolicLink,
-        _ => FileType::Unknown,
     }
 }
 
@@ -3794,7 +4478,7 @@ fn errno_from_raw(raw: u16) -> Errno {
 
 #[cfg(test)]
 mod tests {
-    use super::{BridgeHandles, DIR_READDIR_CHUNK_BYTES, GetWasiCtx};
+    use super::{BridgeHandles, DIR_READDIR_CHUNK_BYTES, DIR_READDIR_MAX_ENTRIES, GetWasiCtx};
     use std::fs;
     use std::sync::Arc;
     use wtime_aot_host::{AsContextMut, Config, Engine, Linker as CoreLinker, Store};
@@ -3804,7 +4488,7 @@ mod tests {
     };
 
     #[test]
-    fn readdir_streams_in_bounded_4kib_chunks() {
+    fn readdir_streams_incrementally_in_bounded_batches() {
         let base = std::env::temp_dir().join(format!(
             "wtime_comp_host_readdir_chunk_{}",
             std::process::id()
@@ -3840,38 +4524,32 @@ mod tests {
         assert_eq!(preopens.len(), 1);
         let dir_fd = preopens[0].0;
 
-        let mut cookie = 0u64;
+        let cursor = ctx_mut.data().open_dir_cursor(dir_fd).unwrap();
         let mut collected = Vec::new();
         let mut chunks = 0usize;
-        let max_expected_per_chunk = DIR_READDIR_CHUNK_BYTES / (24 + 40);
         loop {
-            let chunk = handles
-                .fd_readdir_chunk(&mut ctx_mut, &get_ctx, dir_fd, cookie)
+            let (batch, eof) = cursor
+                .read_batch(DIR_READDIR_MAX_ENTRIES, DIR_READDIR_CHUNK_BYTES)
                 .unwrap();
             chunks += 1;
             assert!(
-                chunk.entries.len() <= max_expected_per_chunk,
-                "single readdir chunk buffered {} entries, exceeding bounded page cap {}",
-                chunk.entries.len(),
-                max_expected_per_chunk
+                batch.len() <= DIR_READDIR_MAX_ENTRIES,
+                "single incremental batch buffered {} entries, exceeding cap {}",
+                batch.len(),
+                DIR_READDIR_MAX_ENTRIES
             );
-            for (name, ft) in chunk.entries {
-                assert_eq!(ft, FileType::RegularFile);
-                collected.push(name);
+            for entry in batch {
+                assert_eq!(entry.filetype, FileType::RegularFile);
+                collected.push(entry.name);
             }
-            if chunk.eof {
+            if eof {
                 break;
             }
-            assert!(
-                chunk.next_cookie > cookie,
-                "cookie must advance across paginated chunks"
-            );
-            cookie = chunk.next_cookie;
         }
 
         assert!(
             chunks >= 4,
-            "expected multi-chunk pagination across {total_entries} entries, got {chunks} chunk(s)"
+            "expected multi-batch incremental streaming across {total_entries} entries, got {chunks} batch(es)"
         );
         collected.sort();
         assert_eq!(collected, expected);

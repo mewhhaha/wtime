@@ -1,6 +1,8 @@
 //! Standard I/O stream abstractions (in-memory pipes, null streams, and inherited host stdio).
 
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(not(unix))]
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::types::Errno;
@@ -141,7 +143,16 @@ impl StdinStream {
         match self {
             Self::Null => Ok(0),
             Self::Pipe(pipe) => Ok(pipe.read_bytes(dst)),
-            Self::Inherit => io::stdin().read(dst).map_err(io_err_to_errno),
+            Self::Inherit => {
+                #[cfg(unix)]
+                {
+                    unix_read_fd(libc::STDIN_FILENO, dst)
+                }
+                #[cfg(not(unix))]
+                {
+                    io::stdin().read(dst).map_err(io_err_to_errno)
+                }
+            }
         }
     }
 }
@@ -179,18 +190,70 @@ impl StdoutStream {
             Self::Null => Ok(src.len()),
             Self::Pipe(pipe) => pipe.write_bytes(src),
             Self::InheritStdout => {
-                let mut out = io::stdout().lock();
-                let n = out.write(src).map_err(io_err_to_errno)?;
-                let _ = out.flush();
-                Ok(n)
+                #[cfg(unix)]
+                {
+                    unix_write_fd(libc::STDOUT_FILENO, src)
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut out = io::stdout().lock();
+                    let n = out.write(src).map_err(io_err_to_errno)?;
+                    let _ = out.flush();
+                    Ok(n)
+                }
             }
             Self::InheritStderr => {
-                let mut err = io::stderr().lock();
-                let n = err.write(src).map_err(io_err_to_errno)?;
-                let _ = err.flush();
-                Ok(n)
+                #[cfg(unix)]
+                {
+                    unix_write_fd(libc::STDERR_FILENO, src)
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut err = io::stderr().lock();
+                    let n = err.write(src).map_err(io_err_to_errno)?;
+                    let _ = err.flush();
+                    Ok(n)
+                }
             }
         }
+    }
+}
+
+#[cfg(unix)]
+fn unix_read_fd(raw_fd: libc::c_int, dst: &mut [u8]) -> Result<usize, Errno> {
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        // SAFETY: `dst` is valid writable memory for `dst.len()` bytes.
+        let n = unsafe { libc::read(raw_fd, dst.as_mut_ptr().cast(), dst.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(io_err_to_errno(err));
+    }
+}
+
+#[cfg(unix)]
+fn unix_write_fd(raw_fd: libc::c_int, src: &[u8]) -> Result<usize, Errno> {
+    if src.is_empty() {
+        return Ok(0);
+    }
+    loop {
+        // SAFETY: `src` is valid readable memory for `src.len()` bytes.
+        let n = unsafe { libc::write(raw_fd, src.as_ptr().cast(), src.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(io_err_to_errno(err));
     }
 }
 

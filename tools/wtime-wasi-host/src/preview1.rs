@@ -2305,11 +2305,16 @@ fn poll_unix_fds_raw(
             });
         } else {
             let hup = (rev & libc::POLLHUP) != 0;
+            let write_budget = if crate::os_fs::is_pipe_or_socket(item.raw_fd) {
+                4096u64
+            } else {
+                IO_CHUNK_BYTES as u64
+            };
             out.push(PollEvent {
                 userdata: item.userdata,
                 error: Errno::Success,
                 event_type: poll::EVENTTYPE_FD_WRITE,
-                nbytes: IO_CHUNK_BYTES as u64,
+                nbytes: write_budget,
                 flags: if hup {
                     poll::EVENTRWFLAGS_FD_READWRITE_HANGUP
                 } else {
