@@ -86,12 +86,13 @@ fn sample_c_backend_wasm() -> Vec<u8> {
     // f14: byte_pair_signs (t1: address -> consecutive i8x16.bitmask words)
     wasm.extend(section(
         3,
-        &[15, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 0, 1, 1],
+        &[17, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 1, 0, 1, 1, 1, 0],
     ));
     // Table 0: funcref min=8 max=8
     wasm.extend(section(4, &[1, 0x70, 0x01, 8, 8]));
     // Memory 0: one initial page with two more pages reserved for growth.
-    wasm.extend(section(5, &[1, 0x01, 1, 3]));
+    // Memory 1 is the read-only, empty host binding used by the trap regression.
+    wasm.extend(section(5, &[2, 0x01, 1, 3, 0x01, 0, 1]));
     // Global 0: mut i32 = 0
     wasm.extend(section(6, &[1, 0x7f, 1, 0x41, 0, 0x0b]));
     // Exports (including tricky control+hex and trigraph names to verify C99 octal escaping)
@@ -108,13 +109,17 @@ fn sample_c_backend_wasm() -> Vec<u8> {
         ("big_frame", 12),
         ("byte_signs", 13),
         ("byte_pair_signs", 14),
+        ("global_before_view_load", 15),
+        ("read_global", 16),
     ];
-    let mut exp = vec![exports.len() as u8];
+    let mut exp = vec![exports.len() as u8 + 1];
     for (name, idx) in exports {
         push_str(&mut exp, name);
         exp.push(0x00);
         leb_u32(&mut exp, idx);
     }
+    push_str(&mut exp, "squid:host_ro");
+    exp.extend_from_slice(&[0x02, 1]);
     wasm.extend(section(7, &exp));
     // Elements: table 0 at offset 1 -> [f5, f6, f7, f8, f9]
     wasm.extend(section(9, &[1, 0x00, 0x41, 1, 0x0b, 5, 5, 6, 7, 8, 9]));
@@ -266,6 +271,13 @@ fn sample_c_backend_wasm() -> Vec<u8> {
         0x72, 0x0b, // bitwise or, end
     ];
 
+    let f15 = vec![
+        0, // No extra locals.
+        0x23, 0, 0x41, 42, 0x6a, 0x24, 0, // global[0] += 42
+        0x20, 0, 0xfd, 0, 0x44, 1, 0, // v128.load memory=1
+        0xfd, 0x64, 0x0b, // i8x16.bitmask, end
+    ];
+    let f16 = vec![0, 0x23, 0, 0x0b]; // Return global[0].
     let bodies = [
         f0,
         f1,
@@ -282,6 +294,8 @@ fn sample_c_backend_wasm() -> Vec<u8> {
         f12,
         f13,
         f14,
+        f15,
+        f16,
     ];
     let mut code = vec![bodies.len() as u8];
     for b in &bodies {
@@ -596,6 +610,13 @@ int main(int argc, char **argv) {
 #if defined(__linux__)
     uintptr_t base = (uintptr_t)mp;
 #endif
+    // An unbound host read traps after the global write. The next call sees the write.
+    if (call_i32(cdylib_call, h, "global_before_view_load", 0, &res, &tr) != 1 || tr != 2 ||
+        call_i32(cdylib_call, h, "read_global", 0, &res, &tr) != 0 || res != 42) {
+        fprintf(stderr, "global before a view load trap was lost: res=%llu tr=%u\n",
+                (unsigned long long)res, tr);
+        return 24;
+    }
     cdylib_drop(h);
 #if defined(__linux__)
     if (argc > 2) {

@@ -202,9 +202,18 @@ impl CEmitter {
         Ok(name)
     }
 
-    pub(super) fn trap_oob_goto(&mut self) -> &'static str {
+    pub(super) fn trap_oob_goto(&mut self) -> String {
         self.used_oob = true;
-        "goto wt_oob;"
+        let mut code = String::new();
+        for &global in &self.globals_set {
+            if self.dirty_globals.contains(global) {
+                write!(code, "ctx->g{global} = gv{global}; ").unwrap();
+            }
+        }
+        if code.is_empty() {
+            return "goto wt_oob;".into();
+        }
+        format!("{{ {code}goto wt_oob; }}")
     }
 
     pub(super) fn trap_table_oob_goto(&mut self) -> &'static str {

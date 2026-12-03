@@ -330,7 +330,7 @@ pub(super) fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instr
     let go = e.trap_oob_goto();
     let is64 = memory == 0 && module.memory64;
     if !is64 && offset > u32::MAX as u64 {
-        e.line(go);
+        e.line(&go);
         e.set_unreachable();
         return Ok(());
     }
@@ -454,17 +454,17 @@ pub(super) fn emit_c_load(module: &Module, e: &mut CEmitter, ml: &str, i: &Instr
     if memory == 0 {
         if module.memory64 {
             e.line(&format!(
-                "WT_L64({bytes}ULL, {uty}, mb, {ml}, (uint64_t)({a}), {offset}ULL, {raw_var});"
+                "WT_L64({bytes}ULL, {uty}, mb, {ml}, (uint64_t)({a}), {offset}ULL, {raw_var}, {go});"
             ));
         } else {
             e.line(&format!(
-                "WT_L({bytes}ULL, {uty}, mb, {ml}, (uint32_t)({a}), {offset}u, {raw_var});"
+                "WT_L({bytes}ULL, {uty}, mb, {ml}, (uint32_t)({a}), {offset}u, {raw_var}, {go});"
             ));
         }
     } else {
         let (base, len) = memory_operands(module, memory, ml);
         e.line(&format!(
-            "WT_L_VIEW({bytes}ULL, {uty}, {base}, {len}, (uint32_t)({a}), {offset}u, {raw_var});"
+            "WT_L_VIEW({bytes}ULL, {uty}, {base}, {len}, (uint32_t)({a}), {offset}u, {raw_var}, {go});"
         ));
     }
     e.push(res_ty, &conv.replace("{}", raw_var))
@@ -486,7 +486,7 @@ pub(super) fn emit_c_store(
     let (a, _) = e.pop()?;
     let go = e.trap_oob_goto();
     if (memory != 0 || !module.memory64) && offset > u32::MAX as u64 {
-        e.line(go);
+        e.line(&go);
         e.set_unreachable();
         return Ok(());
     }
@@ -502,15 +502,15 @@ pub(super) fn emit_c_store(
     if memory != 0 {
         let (base, len) = memory_operands(module, memory, ml);
         e.line(&format!(
-            "WT_S_VIEW({bytes}ULL, {uty}, {base}, {len}, (uint32_t)({a}), {offset}u, {val_expr});"
+            "WT_S_VIEW({bytes}ULL, {uty}, {base}, {len}, (uint32_t)({a}), {offset}u, {val_expr}, {go});"
         ));
     } else if module.memory64 {
         e.line(&format!(
-            "WT_S64({bytes}ULL, {uty}, mb, {ml}, (uint64_t)({a}), {offset}ULL, {val_expr});"
+            "WT_S64({bytes}ULL, {uty}, mb, {ml}, (uint64_t)({a}), {offset}ULL, {val_expr}, {go});"
         ));
     } else {
         e.line(&format!(
-            "WT_S({bytes}ULL, {uty}, mb, {ml}, (uint32_t)({a}), {offset}u, {val_expr});"
+            "WT_S({bytes}ULL, {uty}, mb, {ml}, (uint32_t)({a}), {offset}u, {val_expr}, {go});"
         ));
     }
     Ok(())
