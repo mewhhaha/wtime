@@ -3042,3 +3042,185 @@ pub fn devirtualize_hot_indirect_calls(
     }
     Ok(devirt_count)
 }
+
+/// Statically devirtualizes `Op::CallIndirect` sites targeting immutable private funcref tables
+/// where strictly one slot holds a defined function matching the call signature.
+///
+/// Emits a guarded direct call (`idx == slot_idx -> Call(target_func)` on the fast arm, exact
+/// `CallIndirect` trap/fallback on the slow arm) BEFORE call-graph collection and inlining so
+/// `inline_small_helpers` can inline the direct callee while preserving exact Wasm OOB/null/
+/// signature-mismatch trap semantics on all other indices.
+pub fn devirtualize_static_single_target_indirect_calls_in_func(
+    ir: &mut IrFunc,
+    module: &X64Module,
+) -> Res<usize> {
+    if !module
+        .ci_sigs
+        .iter()
+        .any(|ci| ci.static_single_target.is_some())
+    {
+        return Ok(0);
+    }
+    let mut devirt_count: usize = 0;
+    let orig_blocks = ir.blocks.len();
+    for orig_bi in 0..orig_blocks {
+        let mut cur_bi = orig_bi;
+        let mut ii = 0usize;
+        loop {
+            if ii >= ir.blocks[cur_bi].insts.len() {
+                break;
+            }
+            let Op::CallIndirect {
+                ci_id,
+                idx,
+                args,
+                rets,
+            } = ir.blocks[cur_bi].insts[ii].op
+            else {
+                ii += 1;
+                continue;
+            };
+            let Some(ci) = module.ci_sigs.get(ci_id as usize) else {
+                ii += 1;
+                continue;
+            };
+            if ci.is_call_ref {
+                ii += 1;
+                continue;
+            }
+            let Some((slot_idx, expected_func)) = ci.static_single_target else {
+                ii += 1;
+                continue;
+            };
+            let need_vals = (rets.len as usize).saturating_mul(2).saturating_add(4);
+            let need_pool = (rets.len as usize)
+                .saturating_add(args.len as usize)
+                .saturating_mul(2)
+                .saturating_add(4);
+            if ir.blocks.len() + 3 > MAX_BLOCKS_PER_FN
+                || ir.val_tys.len().saturating_add(need_vals) > MAX_IR_VALS_PER_FN
+                || ir.val_pool.len().saturating_add(need_pool) > MAX_VAL_POOL_PER_FN
+            {
+                ii += 1;
+                continue;
+            }
+
+            let orig_rets: Vec<Val> = ir.pool_slice(rets).to_vec();
+            let mut fast_rets = Vec::with_capacity(orig_rets.len());
+            let mut slow_rets = Vec::with_capacity(orig_rets.len());
+            for &rv in &orig_rets {
+                let ty = ir.val_tys[rv.0 as usize];
+                let rk = ir.val_ref_kind(rv);
+                let fr = ir.push_val(ty);
+                let sr = ir.push_val(ty);
+                if ir.uses_gc {
+                    ir.val_ref_kinds[fr.0 as usize] = rk;
+                    ir.val_ref_kinds[sr.0 as usize] = rk;
+                }
+                fast_rets.push(fr);
+                slow_rets.push(sr);
+            }
+            let fast_rets_r = ir.push_pool(&fast_rets)?;
+            let slow_rets_r = ir.push_pool(&slow_rets)?;
+            let args_copy: Vec<Val> = ir.pool_slice(args).to_vec();
+            let fast_args_r = ir.push_pool(&args_copy)?;
+            let slow_args_r = ir.push_pool(&args_copy)?;
+
+            let tail_insts = ir.blocks[cur_bi].insts.split_off(ii + 1);
+            ir.blocks[cur_bi].insts.pop(); // remove original Op::CallIndirect
+            let orig_term = std::mem::replace(&mut ir.blocks[cur_bi].term, Term::Unreachable);
+
+            let cond_v = if ci.table_is64 {
+                let cv = ir.push_val(Ty::I64);
+                ir.blocks[cur_bi].insts.push(Inst {
+                    res: Some(cv),
+                    op: Op::ConstI64(i64::from(slot_idx)),
+                });
+                let c = ir.push_val(Ty::I32);
+                ir.blocks[cur_bi].insts.push(Inst {
+                    res: Some(c),
+                    op: Op::I64Cmp(CmpOp::Eq, idx, cv),
+                });
+                c
+            } else {
+                let c = ir.push_val(Ty::I32);
+                ir.blocks[cur_bi].insts.push(Inst {
+                    res: Some(c),
+                    op: Op::I32CmpImm(CmpOp::Eq, idx, slot_idx as i32),
+                });
+                c
+            };
+
+            let fast_bb_id = BlockId(ir.blocks.len() as u32);
+            let slow_bb_id = BlockId((ir.blocks.len() + 1) as u32);
+            let merge_bb_id = BlockId((ir.blocks.len() + 2) as u32);
+
+            ir.blocks[cur_bi].term = Term::BranchIf {
+                cond: cond_v,
+                then_bb: fast_bb_id,
+                then_args: ValRange::EMPTY,
+                else_bb: slow_bb_id,
+                else_args: ValRange::EMPTY,
+            };
+            ir.blocks.push(Block {
+                params: Vec::new(),
+                insts: vec![Inst {
+                    res: None,
+                    op: Op::Call {
+                        func: expected_func,
+                        args: fast_args_r,
+                        rets: fast_rets_r,
+                    },
+                }],
+                term: Term::Jump {
+                    target: merge_bb_id,
+                    args: fast_rets_r,
+                },
+                is_loop_header: false,
+                preds: 1,
+            });
+            ir.blocks.push(Block {
+                params: Vec::new(),
+                insts: vec![Inst {
+                    res: None,
+                    op: Op::CallIndirect {
+                        ci_id,
+                        idx,
+                        args: slow_args_r,
+                        rets: slow_rets_r,
+                    },
+                }],
+                term: Term::Jump {
+                    target: merge_bb_id,
+                    args: slow_rets_r,
+                },
+                is_loop_header: false,
+                preds: 1,
+            });
+            ir.blocks.push(Block {
+                params: orig_rets,
+                insts: tail_insts,
+                term: orig_term,
+                is_loop_header: false,
+                preds: 2,
+            });
+
+            devirt_count += 1;
+            cur_bi = merge_bb_id.0 as usize;
+            ii = 0;
+        }
+    }
+    Ok(devirt_count)
+}
+
+/// Module-wide wrapper over [`devirtualize_static_single_target_indirect_calls_in_func`].
+pub fn devirtualize_static_single_target_indirect_calls(
+    irs: &mut [IrFunc],
+    module: &X64Module,
+) -> Res<usize> {
+    let mut total = 0usize;
+    for ir in irs.iter_mut() {
+        total += devirtualize_static_single_target_indirect_calls_in_func(ir, module)?;
+    }
+    Ok(total)
+}

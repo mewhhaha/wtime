@@ -134,6 +134,11 @@ pub(super) fn try_compile_defs_incremental(
                 )
                 .and_then(|mut ir| {
                     opt::prune_early_block_params(&mut ir, Some(budget))?;
+                    if opts.opt && opts.pgo_gen_path.is_none() && opts.pgo_use.is_none() {
+                        let _ = opt::devirtualize_static_single_target_indirect_calls_in_func(
+                            &mut ir, module,
+                        )?;
+                    }
                     Ok(ir)
                 });
                 loc_ssa = loc_ssa.saturating_add(ts.elapsed().as_nanos() as u64);

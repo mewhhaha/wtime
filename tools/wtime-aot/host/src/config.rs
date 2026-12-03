@@ -479,6 +479,8 @@ pub struct Config {
     pub(crate) profiler_perf_map: bool,
     pub(crate) cache: Option<Cache>,
     pub(crate) consume_fuel: bool,
+    pub(crate) epoch_interruption: bool,
+    pub(crate) spectre_mitigations: bool,
 }
 
 impl Default for Config {
@@ -523,11 +525,28 @@ impl Config {
             profiler_perf_map: false,
             cache: None,
             consume_fuel: false,
+            epoch_interruption: false,
+            spectre_mitigations: false,
         }
+    }
+
+    /// Sets the native AOT optimization level (`OptLevel::None`, `OptLevel::Speed`, or
+    /// `OptLevel::SpeedAndSize`). Native alias for [`Self::cranelift_opt_level`].
+    pub fn opt_level(&mut self, level: OptLevel) -> &mut Self {
+        self.opt_level = level;
+        self
     }
 
     pub fn cranelift_opt_level(&mut self, level: OptLevel) -> &mut Self {
         self.opt_level = level;
+        self
+    }
+
+    /// Enables opt-in Spectre v1 hardening (explicit bounds-index clamping and hardware
+    /// speculation barriers on linear memory, tables, `call_indirect`, `br_table`, GC arrays,
+    /// and bulk memory/table helpers) for compiled `StoreCdylib` modules. Default is `false`.
+    pub fn spectre_mitigations(&mut self, enable: bool) -> &mut Self {
+        self.spectre_mitigations = enable;
         self
     }
 
@@ -689,7 +708,11 @@ impl Config {
         self
     }
 
-    pub fn epoch_interruption(&mut self, _enable: bool) -> &mut Self {
+    /// Enables Engine-wide epoch interruption (`Engine::increment_epoch` +
+    /// `Store::set_epoch_deadline`). Reuses the native loop interrupt poll word with zero extra
+    /// instructions inside guest loops.
+    pub fn epoch_interruption(&mut self, enable: bool) -> &mut Self {
+        self.epoch_interruption = enable;
         self
     }
 
@@ -853,6 +876,12 @@ impl EnginePool {
     }
 }
 
+pub(crate) struct EpochStoreEntry {
+    pub(crate) store_id: u64,
+    pub(crate) interrupt: crate::signal::InterruptHandle,
+    pub(crate) deadline: Option<u64>,
+}
+
 pub(crate) struct EngineInner {
     pub(crate) id: u64,
     pub(crate) config: Config,
@@ -866,6 +895,10 @@ pub(crate) struct EngineInner {
     pub(crate) code_ranges_version: AtomicU64,
     /// Cross-Store pooling state (`None` for OnDemand).
     pub(crate) pool: Option<Arc<EnginePool>>,
+    /// Monotonic Engine epoch counter incremented via `Engine::increment_epoch`.
+    pub(crate) epoch: AtomicU64,
+    /// Active Stores registered for epoch interruption (removed automatically on `Store::drop`).
+    pub(crate) epoch_stores: Mutex<Vec<EpochStoreEntry>>,
     /// Cached compiled `.so` modules keyed by blake/fnv/sha hash when needed.
     pub(crate) _extra: Mutex<HashMap<u64, ()>>,
 }
@@ -962,6 +995,8 @@ impl Engine {
                 code_ranges_snapshot: RwLock::new(Arc::from([])),
                 code_ranges_version: AtomicU64::new(0),
                 pool,
+                epoch: AtomicU64::new(0),
+                epoch_stores: Mutex::new(Vec::new()),
                 _extra: Mutex::new(HashMap::new()),
             }),
         })
@@ -989,11 +1024,106 @@ impl Engine {
         self.inner.config.shared_memory
     }
 
+    pub fn get_opt_level(&self) -> Option<OptLevel> {
+        self.get_cranelift_opt_level()
+    }
+
     pub fn get_cranelift_opt_level(&self) -> Option<OptLevel> {
         self.inner
             .config
             .compiler_enabled
             .then_some(self.inner.config.opt_level)
+    }
+
+    pub fn get_spectre_mitigations(&self) -> bool {
+        self.inner.config.spectre_mitigations
+    }
+
+    pub fn get_epoch_interruption(&self) -> bool {
+        self.inner.config.epoch_interruption
+    }
+
+    /// Advances this `Engine`'s atomic epoch counter by 1 and immediately signals every active
+    /// `Store` whose epoch deadline has been reached or passed via its polled interrupt word.
+    pub fn increment_epoch(&self) {
+        let stores = self
+            .inner
+            .epoch_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur = self.inner.epoch.load(Ordering::Acquire);
+        let new_epoch = cur.saturating_add(1);
+        self.inner.epoch.store(new_epoch, Ordering::Release);
+        for entry in stores.iter() {
+            if entry.deadline.is_some_and(|d| d <= new_epoch) {
+                entry.interrupt.trigger_epoch_interrupt();
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.inner.epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_epoch_store(
+        &self,
+        store_id: u64,
+        interrupt: crate::signal::InterruptHandle,
+    ) -> EpochStoreGuard {
+        let mut stores = self
+            .inner
+            .epoch_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        stores.push(EpochStoreEntry {
+            store_id,
+            interrupt,
+            deadline: None,
+        });
+        EpochStoreGuard {
+            engine: Arc::clone(&self.inner),
+            store_id,
+        }
+    }
+
+    pub(crate) fn update_epoch_deadline(
+        &self,
+        store_id: u64,
+        interrupt: &crate::signal::InterruptHandle,
+        ticks_beyond_current: u64,
+    ) -> u64 {
+        let mut stores = self
+            .inner
+            .epoch_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur = self.inner.epoch.load(Ordering::Acquire);
+        let deadline = cur.saturating_add(ticks_beyond_current);
+        if let Some(entry) = stores.iter_mut().find(|e| e.store_id == store_id) {
+            entry.deadline = Some(deadline);
+        } else {
+            stores.push(EpochStoreEntry {
+                store_id,
+                interrupt: interrupt.clone(),
+                deadline: Some(deadline),
+            });
+        }
+        if deadline <= cur {
+            interrupt.trigger_epoch_interrupt();
+        } else {
+            interrupt.clear_epoch_interrupt();
+        }
+        deadline
+    }
+
+    #[doc(hidden)]
+    pub fn registered_epoch_store_count(&self) -> usize {
+        self.inner
+            .epoch_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     pub fn get_cranelift_regalloc_algorithm(&self) -> Option<RegallocAlgorithm> {
@@ -1111,6 +1241,9 @@ impl Engine {
             b"validated-feature-policy-v1".hash(&mut h);
         }
         c.consume_fuel.hash(&mut h);
+        if c.spectre_mitigations {
+            b"spectre-mitigations-v1".hash(&mut h);
+        }
         match &c.module_version {
             ModuleVersionStrategy::WasmtimeVersion => {
                 0u8.hash(&mut h);
@@ -1296,5 +1429,23 @@ impl PoolMemoryPermit {
 impl Drop for PoolMemoryPermit {
     fn drop(&mut self) {
         self.pool.active_memories.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) struct EpochStoreGuard {
+    engine: Arc<EngineInner>,
+    store_id: u64,
+}
+
+impl Drop for EpochStoreGuard {
+    fn drop(&mut self) {
+        let mut stores = self
+            .engine
+            .epoch_stores
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = stores.iter().position(|e| e.store_id == self.store_id) {
+            stores.swap_remove(pos);
+        }
     }
 }

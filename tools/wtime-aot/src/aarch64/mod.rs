@@ -664,6 +664,11 @@ fn try_compile_a64_incremental(
             .map_err(X64CompileError::AdmissionRejected)?;
             opt::prune_early_block_params(&mut ir, Some(budget))
                 .map_err(X64CompileError::Failed)?;
+            if opts.optimize && opts.pgo_gen_path.is_none() && opts.pgo_use.is_none() {
+                let _ =
+                    opt::devirtualize_static_single_target_indirect_calls_in_func(&mut ir, module)
+                        .map_err(X64CompileError::Failed)?;
+            }
             let Some((ic, inl, callees)) =
                 opt::try_collect_pre_inline_summary(&ir, n_imports, n_defs)
             else {
@@ -797,6 +802,12 @@ fn try_compile_a64_incremental(
                 .map_err(X64CompileError::AdmissionRejected)?;
                 opt::prune_early_block_params(&mut ir, Some(budget))
                     .map_err(X64CompileError::Failed)?;
+                if opts.optimize && opts.pgo_gen_path.is_none() && opts.pgo_use.is_none() {
+                    let _ = opt::devirtualize_static_single_target_indirect_calls_in_func(
+                        &mut ir, module,
+                    )
+                    .map_err(X64CompileError::Failed)?;
+                }
                 lowered_irs[bi] = Some(ir);
             }
         }
@@ -906,6 +917,11 @@ fn try_compile_a64_incremental(
             .map_err(X64CompileError::AdmissionRejected)?;
             opt::prune_early_block_params(&mut ir, Some(budget))
                 .map_err(X64CompileError::Failed)?;
+            if opts.optimize && opts.pgo_gen_path.is_none() && opts.pgo_use.is_none() {
+                let _ =
+                    opt::devirtualize_static_single_target_indirect_calls_in_func(&mut ir, module)
+                        .map_err(X64CompileError::Failed)?;
+            }
             lowered_irs[bi] = Some(ir);
         }
         if let Some(ref flags) = ctx_switch_flags {
@@ -1888,6 +1904,12 @@ fn compile_wasm_to_aarch64_detailed(
                 if opts.optimize {
                     opt::prune_early_block_params(&mut ir, Some(&budget))
                         .map_err(X64CompileError::Failed)?;
+                    if layout.pgo_gen.is_none() && opts.pgo_use.is_none() {
+                        let _ = opt::devirtualize_static_single_target_indirect_calls_in_func(
+                            &mut ir, &module,
+                        )
+                        .map_err(X64CompileError::Failed)?;
+                    }
                 }
                 out.push(ir);
             }
@@ -1926,6 +1948,13 @@ fn compile_wasm_to_aarch64_detailed(
                             if opts.optimize {
                                 opt::prune_early_block_params(&mut ir, Some(&budget))
                                     .map_err(X64CompileError::Failed)?;
+                                if layout.pgo_gen.is_none() && opts.pgo_use.is_none() {
+                                    let _ =
+                                        opt::devirtualize_static_single_target_indirect_calls_in_func(
+                                            &mut ir, &module,
+                                        )
+                                        .map_err(X64CompileError::Failed)?;
+                                }
                             }
                             Ok(ir)
                         });

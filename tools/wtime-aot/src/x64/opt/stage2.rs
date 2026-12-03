@@ -571,6 +571,9 @@ pub fn optimize_func_stage2_with_size(
             cfg.prune(ir, budget)?;
         }
         let _ = schedule_loop_fp_chains(ir, cfg.analysis(ir, budget)?);
+        if ir.uses_gc {
+            ir.recompute_val_ref_kinds(module);
+        }
         let _ = split_live_ranges_for_regalloc(ir, cfg.analysis(ir, budget)?, budget)?;
         Ok(())
     })();

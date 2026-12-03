@@ -33,7 +33,7 @@ use super::opt::{FnElideInputRef, FnOwnEffectsRef, ModuleEffects};
 use super::{CtxLayout, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 42;
+const FORMAT_VERSION: u32 = 43;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 2;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -417,6 +417,7 @@ pub(super) fn compute_x64_shell_salt(salt: [u8; 32], opts: &super::X64CompileOpt
         u8::from(optimize_for_size),
         u8::from(shared_restore),
         u8::from(opts.guard_pages),
+        u8::from(opts.spectre_mitigations),
     ]);
     hash_u64(&mut h, opts.gc_initial_heap_bytes);
     hash_u64(&mut h, opts.gc_max_heap_bytes);
@@ -736,6 +737,14 @@ pub fn compute_abi_hash(
         hash_u32(&mut h, ci_lay.span);
         hash_u32(&mut h, ci_lay.rodata_off);
         hash_i32(&mut h, ci_lay.dyn_table_desc_off);
+        match ci_sig.static_single_target {
+            None => h.update(&[0]),
+            Some((slot, fi)) => {
+                h.update(&[1]);
+                hash_u32(&mut h, slot);
+                hash_u32(&mut h, fi);
+            }
+        }
         hash_u32(&mut h, ci_lay.canon_sig);
         hash_u32(&mut h, ci_sig.targets.len() as u32);
         for &(slot, fi) in &ci_sig.targets {

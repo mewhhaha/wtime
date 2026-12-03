@@ -334,6 +334,7 @@ pub struct StoreInner {
     pub(crate) pending_exn_ptr: Option<u64>,
     pub(crate) pending_trap_backtrace: Option<WasmBacktrace>,
     pub(crate) fuel: Option<u64>,
+    pub(crate) epoch_deadline: Option<u64>,
     pub(crate) active_entry_instance: Option<usize>,
     pub(crate) active_caller: ActiveCaller,
     pub(crate) last_caller_code_range: (usize, usize, usize, usize),
@@ -348,6 +349,7 @@ pub struct StoreInner {
     pub(crate) code_ranges_snapshot: Arc<[RegisteredCodeRange]>,
     pub(crate) synced_code_ranges_version: u64,
     pub(crate) _pool_guard: Option<PoolStoreGuard>,
+    pub(crate) _epoch_guard: Option<crate::config::EpochStoreGuard>,
 }
 
 // SAFETY: `StoreInner` is owned exclusively by `Store<T>` (moved across threads only when `T: Send`).
@@ -421,10 +423,15 @@ impl StoreInner {
             _pad: 0,
         };
 
+        let id = NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed);
+        let epoch_guard = cfg
+            .epoch_interruption
+            .then(|| engine.register_epoch_store(id, interrupt.clone()));
+
         Ok(Box::new(Self {
             state,
             tail_arg_buf: Vec::new(),
-            id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+            id,
             engine: engine.clone(),
             user_data_ptr,
             interrupt,
@@ -450,6 +457,7 @@ impl StoreInner {
             pending_exn_ptr: None,
             pending_trap_backtrace: None,
             fuel: if cfg.consume_fuel { Some(0) } else { None },
+            epoch_deadline: None,
             active_entry_instance: None,
             active_caller: ActiveCaller::None,
             last_caller_code_range: (0, 0, 0, 0),
@@ -464,7 +472,30 @@ impl StoreInner {
             code_ranges_snapshot,
             synced_code_ranges_version,
             _pool_guard: None,
+            _epoch_guard: epoch_guard,
         }))
+    }
+
+    pub(crate) fn check_entry_epoch(&self) -> Result<()> {
+        if !self.engine.config().epoch_interruption {
+            return Ok(());
+        }
+        if let Some(deadline) = self.epoch_deadline
+            && self.engine.current_epoch() >= deadline
+        {
+            return Err(crate::error::Trap::Interrupt.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_epoch_deadline(&mut self, ticks_beyond_current: u64) {
+        if !self.engine.config().epoch_interruption {
+            return;
+        }
+        let deadline =
+            self.engine
+                .update_epoch_deadline(self.id, &self.interrupt, ticks_beyond_current);
+        self.epoch_deadline = Some(deadline);
     }
 
     pub(crate) fn consume_entry_fuel(&mut self) -> Result<()> {
@@ -1495,6 +1526,15 @@ impl<T> Store<T> {
             .fuel
             .ok_or_else(|| Error::msg("fuel consumption is not configured on this Store"))
     }
+
+    /// Sets this Store's epoch deadline to `ticks_beyond_current` ticks past the Engine's
+    /// current epoch. When `Config::epoch_interruption(true)` is enabled and
+    /// `Engine::increment_epoch()` reaches or passes this deadline, active native loops trap
+    /// with `Trap::Interrupt` and subsequent guest entries are rejected until a higher deadline
+    /// is configured.
+    pub fn set_epoch_deadline(&mut self, ticks_beyond_current: u64) {
+        self.inner.set_epoch_deadline(ticks_beyond_current);
+    }
 }
 
 pub struct StoreContext<'a, T> {
@@ -1553,6 +1593,12 @@ impl<'a, T> StoreContextMut<'a, T> {
     pub fn throw<R>(&mut self, exn: Rooted<ExnRef>) -> Result<R> {
         let ptr = exn.read_abi_word(self.inner)?;
         Err(Error::new(ThrownExnSignal { exn_ptr: ptr }))
+    }
+
+    /// Sets this Store's epoch deadline to `ticks_beyond_current` ticks past the Engine's
+    /// current epoch.
+    pub fn set_epoch_deadline(&mut self, ticks_beyond_current: u64) {
+        self.inner.set_epoch_deadline(ticks_beyond_current);
     }
 
     pub(crate) fn split_data_and_inner_mut(&mut self) -> (&mut T, &mut StoreInner) {

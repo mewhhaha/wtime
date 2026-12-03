@@ -135,8 +135,10 @@ pub use cfg::{
 pub use gvn::Stage2Scratch;
 pub use inline::{
     InlineMode, InlineTrack, PreInlineSummary, collect_pre_inline_callees,
-    devirtualize_hot_indirect_calls, inline_small_helpers, inline_small_helpers_subset,
-    inline_small_helpers_subset_parallel, inline_small_helpers_subset_parallel_with_pre,
+    devirtualize_hot_indirect_calls, devirtualize_static_single_target_indirect_calls,
+    devirtualize_static_single_target_indirect_calls_in_func, inline_small_helpers,
+    inline_small_helpers_subset, inline_small_helpers_subset_parallel,
+    inline_small_helpers_subset_parallel_with_pre,
     inline_small_helpers_subset_parallel_with_pre_and_pgo, inline_small_helpers_with_pgo,
     inline_small_helpers_with_policy, instrument_pgo, is_inlinable_ir,
     try_collect_pre_inline_callees, try_collect_pre_inline_summary,

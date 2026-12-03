@@ -1304,3 +1304,513 @@ fn stage6_graph_bfs_ir_and_narrowing_check() {
         "graph_bfs::run must narrow the equality-filtered inner scan loop"
     );
 }
+
+#[test]
+fn licm_hoists_provably_readonly_safe_loads_and_preserves_oob_traps() {
+    use crate::x64::opt;
+
+    // Pack `(n: u32, addr: u32)` into a single `i64` arg (lo32 = n, hi32 = addr) so the native
+    // oracle driver (`wtime_aot_call_export`) can invoke every export directly.
+    //   locals: 0=packed(i64), 1=n(i32), 2=addr(i32), 3=i(i32), 4=sum(i32)
+    let unpack_n_addr: &[u8] = &[
+        0x20, 0, 0xa7, 0x21, 1, // n = i32.wrap_i64(packed)
+        0x20, 0, 0x42, 32, 0x88, 0xa7, 0x21, 2, // addr = i32.wrap_i64(packed >>u 32)
+    ];
+
+    // f0(packed): read-only loop loading const addr 0 (within 1-page min_bytes) AND
+    //             dyn addr AFTER dominating load(addr) before the loop -> BOTH hoist!
+    let mut b0 = unpack_n_addr.to_vec();
+    b0.extend_from_slice(&[
+        0x20, 2, 0x28, 2, 0, 0x21, 4, // sum = i32.load(addr)  (dominating bounds check!)
+        0x02, 0x40, 0x03, 0x40, 0x20, 3, 0x20, 1, 0x4f, 0x0d, 1, // if i >=u n break
+        0x20, 4, 0x41, 0, 0x28, 2, 0, 0x6a, // + i32.load(0)
+        0x20, 2, 0x28, 2, 0, 0x6a, // + i32.load(addr)
+        0x21, 4, 0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b, 0x20, 4,
+    ]);
+
+    // f1(packed): read-only loop loading dyn `addr` with NO dominating check -> MUST NOT hoist
+    //             (so `f1(0, 0x20000)` returns 0 without trapping!).
+    let mut b1 = unpack_n_addr.to_vec();
+    b1.extend_from_slice(&[
+        0x02, 0x40, 0x03, 0x40, 0x20, 3, 0x20, 1, 0x4f, 0x0d, 1, // if i >=u n break
+        0x20, 4, 0x20, 2, 0x28, 2, 0, 0x6a, 0x21, 4, // sum += i32.load(addr)
+        0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b, 0x20, 4,
+    ]);
+
+    // f2(packed): loop that STORES to addr 0 each iteration and loads addr 0 -> MUST NOT hoist!
+    let mut b2 = unpack_n_addr.to_vec();
+    b2.extend_from_slice(&[
+        0x41, 0, 0x41, 1, 0x36, 2, 0, // mem[0] = 1
+        0x02, 0x40, 0x03, 0x40, 0x20, 3, 0x20, 1, 0x4f, 0x0d, 1, // if i >=u n break
+        0x20, 4, 0x41, 0, 0x28, 2, 0, 0x6a, 0x21, 4, // sum += mem[0]
+        0x41, 0, 0x41, 0, 0x28, 2, 0, 0x41, 1, 0x6a, 0x36, 2, 0, // mem[0] += 1
+        0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b, 0x20, 4,
+    ]);
+
+    // f3(packed): low-pressure loop with 18 distinct pure loop-invariant ops -> verifies raised cap (>12).
+    let mut b3 = unpack_n_addr.to_vec();
+    b3.extend_from_slice(&[0x02, 0x40, 0x03, 0x40, 0x20, 3, 0x20, 1, 0x4f, 0x0d, 1]);
+    // sum += sum_k=1..18 ((x ^ k) * (k | 1))  (18 pure non-const invariant ops!)
+    b3.extend_from_slice(&[0x20, 4]);
+    for k in 1u8..=18 {
+        b3.extend_from_slice(&[0x20, 2, 0x41, k, 0x73, 0x41, k | 1, 0x6c, 0x6a]);
+    }
+    b3.extend_from_slice(&[
+        0x21, 4, 0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c, 0, 0x0b, 0x0b, 0x20, 4,
+    ]);
+
+    // f4(packed): loop storing to mem 0 while reading from `host_ro` extra mem 1 after a dominating
+    //             load from mem 1 -> `LoadMem(1)` MUST hoist out of the loop!
+    let mut b4 = unpack_n_addr.to_vec();
+    b4.extend_from_slice(&[
+        // sum = i32.load mem=1 (addr)  (dominating check on extra mem 1!)
+        0x20, 2, 0x28, 0x42, 1, 0, 0x21, 4, 0x02, 0x40, 0x03, 0x40, 0x20, 3, 0x20, 1, 0x4f, 0x0d, 1,
+        // mem0[0] = i  (writes mem 0, does NOT alias host_ro mem 1!)
+        0x41, 0, 0x20, 3, 0x36, 2, 0, // sum += i32.load mem=1 (addr)
+        0x20, 4, 0x20, 2, 0x28, 0x42, 1, 0, 0x6a, 0x21, 4, 0x20, 3, 0x41, 1, 0x6a, 0x21, 3, 0x0c,
+        0, 0x0b, 0x0b, 0x20, 4,
+    ]);
+
+    // Two memories: mem 0 (min=1, max=4), mem 1 (min=0, max=1, exported as "squid:host_ro").
+    let mem_sec = &[2, 0x01, 1, 4, 0x01, 0, 1];
+    let data_sec = &[1, 0x00, 0x41, 0, 0x0b, 8, 7, 0, 0, 0, 11, 0, 0, 0]; // mem0[0]=7, mem0[4]=11
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7e], &[0x7f])]),
+        func_sec(&[0, 0, 0, 0, 0]),
+        section(5, mem_sec),
+        export_sec(&[
+            ("ro_hoist", 0, 0),
+            ("zero_trip_oob", 0, 1),
+            ("store_alias", 0, 2),
+            ("many_hoist", 0, 3),
+            ("host_ro_hoist", 0, 4),
+            ("squid:host_ro", 2, 1),
+        ]),
+        code_sec(&[
+            enc_body(&[(4, 0x7f)], &b0),
+            enc_body(&[(4, 0x7f)], &b1),
+            enc_body(&[(4, 0x7f)], &b2),
+            enc_body(&[(4, 0x7f)], &b3),
+            enc_body(&[(4, 0x7f)], &b4),
+        ]),
+        section(11, data_sec),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    assert!(module.extra_memories[0].host_ro);
+    let mut irs: Vec<IrFunc> = (0..5)
+        .map(|bi| lower_wasm_to_ir(val.decoded(), &module, bi).unwrap())
+        .collect();
+    let effects = opt::compute_module_effects(&irs, &module, None).unwrap();
+    for ir in &mut irs {
+        opt::optimize_func_stage2(ir, &module, &effects, None).unwrap();
+        verify_ir(ir, &module).unwrap();
+    }
+
+    let loop_body_blocks = |ir: &IrFunc| -> std::collections::HashSet<u32> {
+        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); ir.blocks.len()];
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            bb.term.for_each_succ(&ir.br_tables, |s| {
+                preds[s.0 as usize].push(bi as u32);
+            });
+        }
+        let mut in_loop = std::collections::HashSet::new();
+        for (hi, hb) in ir.blocks.iter().enumerate() {
+            if !hb.is_loop_header {
+                continue;
+            }
+            let h = hi as u32;
+            // Collect blocks on any cycle through `h`: reachable from `h` AND able to reach `h`.
+            let mut fwd = std::collections::HashSet::new();
+            let mut stk = vec![h];
+            while let Some(u) = stk.pop() {
+                if fwd.insert(u) {
+                    ir.blocks[u as usize]
+                        .term
+                        .for_each_succ(&ir.br_tables, |s| stk.push(s.0));
+                }
+            }
+            let mut bwd = std::collections::HashSet::new();
+            for &p in &preds[hi] {
+                if fwd.contains(&p) {
+                    stk.push(p);
+                }
+            }
+            while let Some(u) = stk.pop() {
+                if bwd.insert(u) && u != h {
+                    for &p in &preds[u as usize] {
+                        if fwd.contains(&p) {
+                            stk.push(p);
+                        }
+                    }
+                }
+            }
+            if !bwd.is_empty() {
+                in_loop.insert(h);
+                in_loop.extend(bwd);
+            }
+        }
+        in_loop
+    };
+
+    let count_loads_in_loops = |ir: &IrFunc, extra_mem: Option<u32>| -> usize {
+        loop_body_blocks(ir)
+            .into_iter()
+            .flat_map(|bi| &ir.blocks[bi as usize].insts)
+            .filter(|i| match extra_mem {
+                None => matches!(i.op, Op::Load { .. }),
+                Some(m) => matches!(i.op, Op::LoadMem { mem, .. } if mem == m),
+            })
+            .count()
+    };
+
+    // f0: both Load(0) and Load(addr) hoisted out of the loop body (zero Loads left inside loop blocks!).
+    let f0_loop_loads = count_loads_in_loops(&irs[0], None);
+    assert_eq!(
+        f0_loop_loads, 0,
+        "f0 read-only safe loads must hoist out of loop"
+    );
+    assert!(
+        irs[0]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i.op, Op::Load { .. }))
+            .count()
+            >= 2,
+        "f0 preheader/entry should contain both hoisted loads"
+    );
+
+    // f1: unchecked dynamic Load(addr) with no dominating check MUST NOT hoist to bb0.
+    assert!(
+        !irs[1].blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, Op::Load { .. })),
+        "f1 unguarded dynamic load must NOT hoist into bb0"
+    );
+
+    // f2: store-aliased Load(0) MUST remain inside the loop (not hoisted into bb0).
+    assert!(
+        count_loads_in_loops(&irs[2], None) > 0,
+        "f2 store-aliased load must remain inside loop"
+    );
+
+    // f3: low-pressure loop hoists > 12 invariant instructions out of loop body into preheader!
+    let f3_non_loop_insts: usize = {
+        let loop_blocks = loop_body_blocks(&irs[3]);
+        irs[3]
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(bi, _)| !loop_blocks.contains(&(*bi as u32)))
+            .map(|(_, b)| b.insts.len())
+            .sum()
+    };
+    assert!(
+        f3_non_loop_insts > 14,
+        "f3 low-pressure loop should hoist >12 invariant ops (got {f3_non_loop_insts} non-loop insts)"
+    );
+
+    // f4: host_ro LoadMem(1) hoists out of loop despite stores to mem 0!
+    let f4_loop_loadmems = count_loads_in_loops(&irs[4], Some(1));
+    assert_eq!(
+        f4_loop_loadmems, 0,
+        "f4 host_ro LoadMem(1) must hoist out of loop despite stores to mem 0"
+    );
+
+    // Native oracle verification of f0, f1 (0-trip OOB must NOT trap!), and f2 (store aliasing).
+    let so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _a64 = crate::aarch64::compile_wasm_to_aarch64(
+        &wasm,
+        &crate::aarch64::A64CompileOptions::default(),
+    )
+    .unwrap();
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let pack = |n: u32, addr: u32| -> u64 { (u64::from(addr) << 32) | u64::from(n) };
+        let root = crate::build::create_fresh_test_root("wtime-aot-licm-loads");
+        let so_path = root.0.join("licm.so");
+        std::fs::write(&so_path, &so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // ro_hoist(5, 4): 11 + 5*(7 + 11) = 101 = 0x65
+        // zero_trip_oob(0, 0x20000): 0 trips -> MUST return 0 (no OOB trap!)
+        // zero_trip_oob(1, 0x20000): 1 trip -> MUST trap OOB!
+        // store_alias(5, 0): 1 + 2 + 3 + 4 + 5 = 15 = 0xf
+        let cmds = format!(
+            "call ro_hoist {:x}\ncall zero_trip_oob {:x}\ncall zero_trip_oob {:x}\ncall store_alias {:x}\n",
+            pack(5, 4),
+            pack(0, 0x20000),
+            pack(1, 0x20000),
+            pack(5, 0),
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(cmds.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "licm oracle failed: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "NEW_OK\nCALL 0 {:016x} 0 0\nCALL 0 {:016x} 0 0\nCALL 1 deadbeefcafebabe {oob} 0\nCALL 0 {:016x} 0 0\n",
+                101u64,
+                0u64,
+                15u64,
+                oob = crate::x64::TRAP_OOB,
+            )
+        );
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = so;
+}
+
+#[test]
+fn static_single_target_call_indirect_devirt_and_trap_parity() {
+    use crate::x64::opt;
+
+    // Types:
+    //   0: (i32) -> i32
+    //   1: (i64) -> i32  (packed lo32=x, hi32=idx; also occupies table slot 1 with mismatched sig!)
+    // Tables:
+    //   0: private immutable 4-slot funcref table: [null, f1 (type 1), f0 (type 0), null]
+    //   1: private mutable 2-slot funcref table (written by table.set in f3): [f0, null]
+    //   2: private immutable 2-slot funcref table with TWO type-0 funcs: [f0, f4]
+    // Functions:
+    //   f0 (type 0): x -> x * 7 + 3  (single matching target in table 0 at slot 2!)
+    //   f1 (type 1): packed -> i32.wrap_i64(packed)
+    //   f2 (type 1): packed -> call_indirect (table 0, type 0)(x, idx)
+    //   f3 (type 1): packed -> table.set 1 (0, null); call_indirect (table 1, type 0)(x, idx)
+    //   f4 (type 0): x -> x + 1
+    //   f5 (type 1): packed -> call_indirect (table 2, type 0)(x, idx)
+    let f0 = vec![0x20, 0, 0x41, 7, 0x6c, 0x41, 3, 0x6a];
+    let f1 = vec![0x20, 0, 0xa7];
+    let f2 = vec![
+        0x20, 0, 0xa7, // x
+        0x20, 0, 0x42, 32, 0x88, 0xa7, // idx
+        0x11, 0, 0,
+    ];
+    let f3 = vec![
+        0x41, 0, 0xd0, 0x70, 0x26, 1, 0x20, 0, 0xa7, 0x20, 0, 0x42, 32, 0x88, 0xa7, 0x11, 0, 1,
+    ];
+    let f4 = vec![0x20, 0, 0x41, 1, 0x6a];
+    let f5 = vec![0x20, 0, 0xa7, 0x20, 0, 0x42, 32, 0x88, 0xa7, 0x11, 0, 2];
+
+    let tables = &[
+        3, // 3 tables
+        0x70, 0x01, 4, 4, // table 0: funcref 4..4
+        0x70, 0x01, 2, 2, // table 1: funcref 2..2
+        0x70, 0x01, 2, 2, // table 2: funcref 2..2
+    ];
+    let elems = &[
+        3, // 3 active elem segments
+        // seg 0: table 0, offset 1 -> [f1, f0]  (so slot 0=null, 1=f1(type1), 2=f0(type0), 3=null)
+        0x02, 0, 0x41, 1, 0x0b, 0x00, 2, 1, 0, // seg 1: table 1, offset 0 -> [f0]
+        0x02, 1, 0x41, 0, 0x0b, 0x00, 1, 0, // seg 2: table 2, offset 0 -> [f0, f4]
+        0x02, 2, 0x41, 0, 0x0b, 0x00, 2, 0, 4,
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[0x7e], &[0x7f])]),
+        func_sec(&[0, 1, 1, 1, 0, 1]),
+        section(4, tables),
+        export_sec(&[
+            ("call_single", 0, 2),
+            ("call_mut", 0, 3),
+            ("call_multi", 0, 5),
+        ]),
+        section(9, elems),
+        code_sec(&[
+            enc_body(&[], &f0),
+            enc_body(&[], &f1),
+            enc_body(&[], &f2),
+            enc_body(&[], &f3),
+            enc_body(&[], &f4),
+            enc_body(&[], &f5),
+        ]),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    for target in [
+        crate::x64::module::X64Target::Cdylib,
+        crate::x64::module::X64Target::StoreCdylib,
+    ] {
+        let module =
+            crate::x64::module::admit_x64_module_for_target(val.decoded(), target, None).unwrap();
+        let ci_t0 = module.ci_sigs[*module.ci_index.get(&(0, 0)).unwrap()].static_single_target;
+        let ci_t1 = module.ci_sigs[*module.ci_index.get(&(1, 0)).unwrap()].static_single_target;
+        let ci_t2 = module.ci_sigs[*module.ci_index.get(&(2, 0)).unwrap()].static_single_target;
+        assert_eq!(
+            ci_t0,
+            Some((2, 0)),
+            "{target:?}: table 0 must detect unique target (slot 2, func 0)"
+        );
+        assert_eq!(
+            ci_t1, None,
+            "{target:?}: mutable table 1 (written by table.set) must NOT devirtualize"
+        );
+        assert_eq!(
+            ci_t2, None,
+            "{target:?}: multi-target table 2 must NOT devirtualize"
+        );
+
+        let mut irs: Vec<IrFunc> = (0..6)
+            .map(|bi| lower_wasm_to_ir(val.decoded(), &module, bi).unwrap())
+            .collect();
+        let devirted =
+            opt::devirtualize_static_single_target_indirect_calls(&mut irs, &module).unwrap();
+        assert_eq!(
+            devirted, 1,
+            "{target:?}: expected exactly 1 static devirt site"
+        );
+        opt::inline_small_helpers(&mut irs, &module, None).unwrap();
+        let effects = opt::compute_module_effects(&irs, &module, None).unwrap();
+        opt::optimize_func_stage2(&mut irs[2], &module, &effects, None).unwrap();
+        verify_ir(&irs[2], &module).unwrap();
+
+        // f0 (`x * 7 + 3`) must now be INLINED into f2's fast arm (zero direct `Op::Call` left!),
+        // while the guarded slow arm still retains `Op::CallIndirect` for exact trap semantics.
+        let has_direct_call = irs[2]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i.op, Op::Call { func: 0, .. }));
+        let has_inlined_mul = irs[2].blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i.op,
+                Op::I32BinImm(IntBinOp::Mul, _, 7)
+                    | Op::AddScaled { .. }
+                    | Op::I32BinImm(IntBinOp::Add, _, 3)
+            )
+        });
+        assert!(
+            !has_direct_call,
+            "{target:?}: devirtualized f0 must be inlined"
+        );
+        assert!(
+            has_inlined_mul,
+            "{target:?}: expected inlined f0 body inside f2"
+        );
+    }
+
+    // Verify 100% cold vs incremental ELF byte parity on both x64-inc and a64-inc!
+    let x64_cache = crate::build::create_fresh_test_root("wtime-aot-devirt-x64-inc");
+    let x64_cold = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            opt: true,
+            verify: true,
+            jobs: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let x64_inc_opts = X64CompileOptions {
+        opt: true,
+        verify: true,
+        jobs: 1,
+        inc_cache_dir: Some(x64_cache.0.clone()),
+        cache_key_salt: Some([0x77; 32]),
+        ..Default::default()
+    };
+    assert_eq!(
+        compile_wasm_to_x64_so(&wasm, &x64_inc_opts).unwrap(),
+        x64_cold
+    );
+    assert_eq!(
+        compile_wasm_to_x64_so(&wasm, &x64_inc_opts).unwrap(),
+        x64_cold
+    );
+
+    let a64_cache = crate::build::create_fresh_test_root("wtime-aot-devirt-a64-inc");
+    let a64_cold = crate::aarch64::compile_wasm_to_aarch64_so(
+        &wasm,
+        &crate::aarch64::A64CompileOptions {
+            optimize: true,
+            verify: true,
+            jobs: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let a64_inc_opts = crate::aarch64::A64CompileOptions {
+        optimize: true,
+        verify: true,
+        jobs: 1,
+        inc_cache_dir: Some(a64_cache.0.clone()),
+        gen_fingerprint: [0x77; 32],
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::aarch64::compile_wasm_to_aarch64_so(&wasm, &a64_inc_opts).unwrap(),
+        a64_cold
+    );
+    assert_eq!(
+        crate::aarch64::compile_wasm_to_aarch64_so(&wasm, &a64_inc_opts).unwrap(),
+        a64_cold
+    );
+
+    // Native x64 oracle verification: valid slot 2 returns exact `x * 7 + 3`, while null slot 0,
+    // wrong-signature slot 1, null slot 3, and OOB slot 99 ALL trap `TRAP_INDIRECT_CALL`!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let pack = |x: u32, idx: u32| -> u64 { (u64::from(idx) << 32) | u64::from(x) };
+        let root = crate::build::create_fresh_test_root("wtime-aot-devirt-oracle");
+        let so_path = root.0.join("devirt.so");
+        std::fs::write(&so_path, &x64_cold).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cmds = format!(
+            "call call_single {:x}\ncall call_single {:x}\ncall call_single {:x}\ncall call_single {:x}\ncall call_single {:x}\n",
+            pack(10, 2),
+            pack(10, 0),
+            pack(10, 1),
+            pack(10, 3),
+            pack(10, 99),
+        );
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(cmds.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "devirt oracle failed: {out:?}");
+        let trap_ci = crate::x64::TRAP_INDIRECT_CALL;
+        let trap_tbl = crate::x64::TRAP_TABLE_OOB;
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "NEW_OK\nCALL 0 {:016x} 0 0\nCALL 1 deadbeefcafebabe {trap_ci} 0\nCALL 1 deadbeefcafebabe {trap_ci} 0\nCALL 1 deadbeefcafebabe {trap_ci} 0\nCALL 1 deadbeefcafebabe {trap_tbl} 0\n",
+                73u64, // 10 * 7 + 3 = 73
+            )
+        );
+    }
+}

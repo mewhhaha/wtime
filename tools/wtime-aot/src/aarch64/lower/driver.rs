@@ -444,6 +444,9 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         l.asm
             .add_i32_checked(true, Reg::SP, Reg::SP, -l.frame_size, SGP3);
     }
+    // Standalone/Cdylib targets maintain a private guest stack scrubbed on teardown via
+    // `OFF_GUEST_STACK_LOW_WATER`; `StoreCdylib` executes directly on the host thread stack
+    // (while still applying full Spectre v1 bounds-index clamping and speculation barriers).
     if layout.spectre_mitigations && !layout.is_store {
         l.asm.mov_r(true, SGP1, Reg::SP);
         emit_load_off(

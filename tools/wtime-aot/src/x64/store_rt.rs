@@ -1402,15 +1402,16 @@ pub fn emit_store_helpers(
         helpers.push(emit_trunc_helper(op, ro)?);
     }
 
+    let spectre = layout.spectre_mitigations;
     // 16: HELPER_MEM_GROW
     debug_assert_eq!(helpers.len(), HELPER_MEM_GROW as usize);
     helpers.push(emit_store_mem_grow(module.memory64, has_avx512)?);
     // 17: HELPER_MEM_COPY
     debug_assert_eq!(helpers.len(), HELPER_MEM_COPY as usize);
-    helpers.push(emit_store_mem_copy(module.memory64)?);
+    helpers.push(emit_store_mem_copy(module.memory64, spectre)?);
     // 18: HELPER_MEM_FILL
     debug_assert_eq!(helpers.len(), HELPER_MEM_FILL as usize);
-    helpers.push(emit_store_mem_fill(module.memory64)?);
+    helpers.push(emit_store_mem_fill(module.memory64, spectre)?);
     // 19: HELPER_HOST_CALL (unused in StoreCdylib)
     helpers.push(emit_ud2_stub());
     // 20: HELPER_GROW_CORE (unused in StoreCdylib)
@@ -1431,10 +1432,10 @@ pub fn emit_store_helpers(
     helpers.push(emit_store_extra_mem_grow(has_avx512)?);
     // 25: HELPER_EXTRA_MEM_COPY
     debug_assert_eq!(helpers.len(), HELPER_EXTRA_MEM_COPY as usize);
-    helpers.push(emit_store_extra_mem_copy()?);
+    helpers.push(emit_store_extra_mem_copy(spectre)?);
     // 26: HELPER_EXTRA_MEM_FILL
     debug_assert_eq!(helpers.len(), HELPER_EXTRA_MEM_FILL as usize);
-    helpers.push(emit_store_extra_mem_fill()?);
+    helpers.push(emit_store_extra_mem_fill(spectre)?);
     // 27..=28: standalone FS/reserve (unused)
     helpers.push(emit_ud2_stub());
     helpers.push(emit_ud2_stub());
@@ -1453,11 +1454,11 @@ pub fn emit_store_helpers(
         helpers.push(emit_ud2_stub());
     }
     debug_assert_eq!(helpers.len(), HELPER_TABLE_COPY as usize);
-    helpers.push(emit_store_table_copy()?);
+    helpers.push(emit_store_table_copy(spectre)?);
     debug_assert_eq!(helpers.len(), HELPER_TABLE_GROW as usize);
     helpers.push(emit_store_table_grow(has_avx512)?);
     debug_assert_eq!(helpers.len(), HELPER_TABLE_FILL as usize);
-    helpers.push(emit_store_table_fill()?);
+    helpers.push(emit_store_table_fill(spectre)?);
 
     // 34..=39: GC helpers
     debug_assert_eq!(helpers.len(), HELPER_GC_COLLECT as usize);
@@ -1726,7 +1727,7 @@ fn emit_store_extra_mem_grow(has_avx512: bool) -> Result<Asm, String> {
 }
 
 /// `HELPER_MEM_COPY`: `Rdi = dst, Rsi = src, Rdx = len` on memory 0 -> `R11d = 0 | TRAP_OOB`.
-fn emit_store_mem_copy(memory64: bool) -> Result<Asm, String> {
+fn emit_store_mem_copy(memory64: bool, spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(160);
     let lbl_oob = a.new_label();
     let lbl_bwd = a.new_label();
@@ -1752,6 +1753,9 @@ fn emit_store_mem_copy(memory64: bool) -> Result<Asm, String> {
     a.jcc(Cond::B, lbl_oob);
     a.cmp_rr(true, Gp::Rax, Gp::R13);
     a.jcc(Cond::A, lbl_oob);
+    if spectre {
+        a.lfence();
+    }
     a.test_rr(true, Gp::Rdx, Gp::Rdx);
     a.jcc(Cond::E, lbl_done);
     a.add_rr(true, Gp::Rdi, Gp::R14);
@@ -1778,7 +1782,7 @@ fn emit_store_mem_copy(memory64: bool) -> Result<Asm, String> {
 }
 
 /// `HELPER_MEM_FILL`: `Rdi = dst, Rsi = val, Rdx = len` on memory 0 -> `R11d = 0 | TRAP_OOB`.
-fn emit_store_mem_fill(memory64: bool) -> Result<Asm, String> {
+fn emit_store_mem_fill(memory64: bool, spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(128);
     let lbl_oob = a.new_label();
     let lbl_done = a.new_label();
@@ -1797,6 +1801,9 @@ fn emit_store_mem_fill(memory64: bool) -> Result<Asm, String> {
     a.jcc(Cond::B, lbl_oob);
     a.cmp_rr(true, Gp::Rax, Gp::R13);
     a.jcc(Cond::A, lbl_oob);
+    if spectre {
+        a.lfence();
+    }
     a.test_rr(true, Gp::Rdx, Gp::Rdx);
     a.jcc(Cond::E, lbl_done);
     a.add_rr(true, Gp::Rdi, Gp::R14);
@@ -1814,7 +1821,7 @@ fn emit_store_mem_fill(memory64: bool) -> Result<Asm, String> {
 }
 
 /// `HELPER_EXTRA_MEM_COPY`: `Rdi = dst, Rsi = src, Rdx = len, Rcx = dst_mem, R8 = src_mem`.
-fn emit_store_extra_mem_copy() -> Result<Asm, String> {
+fn emit_store_extra_mem_copy(spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(200);
     let lbl_oob = a.new_label();
     let lbl_bwd = a.new_label();
@@ -1834,6 +1841,9 @@ fn emit_store_extra_mem_copy() -> Result<Asm, String> {
     a.jcc(Cond::B, lbl_oob);
     a.cmp_rm(true, Gp::Rax, Mem::base_disp(Gp::R10, 8));
     a.jcc(Cond::A, lbl_oob);
+    if spectre {
+        a.lfence();
+    }
     a.test_rr(true, Gp::Rdx, Gp::Rdx);
     a.jcc(Cond::E, lbl_done);
     a.add_rm(true, Gp::Rdi, Mem::base_disp(Gp::R9, 0));
@@ -1860,7 +1870,7 @@ fn emit_store_extra_mem_copy() -> Result<Asm, String> {
 }
 
 /// `HELPER_EXTRA_MEM_FILL`: `Rdi = dst, Rsi = val, Rdx = len, Rcx = mem_idx`.
-fn emit_store_extra_mem_fill() -> Result<Asm, String> {
+fn emit_store_extra_mem_fill(spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(144);
     let lbl_oob = a.new_label();
     let lbl_done = a.new_label();
@@ -1872,6 +1882,9 @@ fn emit_store_extra_mem_fill() -> Result<Asm, String> {
     a.jcc(Cond::B, lbl_oob);
     a.cmp_rm(true, Gp::Rax, Mem::base_disp(Gp::R9, 8));
     a.jcc(Cond::A, lbl_oob);
+    if spectre {
+        a.lfence();
+    }
     a.test_rr(true, Gp::Rdx, Gp::Rdx);
     a.jcc(Cond::E, lbl_done);
     a.add_rm(true, Gp::Rdi, Mem::base_disp(Gp::R9, 0));
@@ -1927,6 +1940,9 @@ fn emit_store_mem_init(
     a.jcc(Cond::B, lbl_oob);
     a.cmp_rr(true, Gp::Rax, Gp::R10);
     a.jcc(Cond::A, lbl_oob);
+    if layout.spectre_mitigations {
+        a.lfence();
+    }
     a.test_rr(true, Gp::Rdx, Gp::Rdx);
     a.jcc(Cond::E, lbl_done);
     a.add_rm(true, Gp::Rdi, Mem::base_disp(Gp::R9, 0));
@@ -1976,7 +1992,7 @@ fn emit_store_table_grow(has_avx512: bool) -> Result<Asm, String> {
 }
 
 /// `HELPER_TABLE_FILL`: `Rdi = dst, Rsi = val, Rdx = len, Rcx = tbl_idx` -> `R11d = 0 | TRAP_TABLE_OOB`.
-fn emit_store_table_fill() -> Result<Asm, String> {
+fn emit_store_table_fill(spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(144);
     let lbl_oob = a.new_label();
     let lbl_lp = a.new_label();
@@ -1994,6 +2010,9 @@ fn emit_store_table_fill() -> Result<Asm, String> {
     a.jcc(Cond::B, lbl_oob);
     a.cmp_rr(true, Gp::Rax, Gp::R10);
     a.jcc(Cond::A, lbl_oob);
+    if spectre {
+        a.lfence();
+    }
     a.test_rr(true, Gp::Rdx, Gp::Rdx);
     a.jcc(Cond::E, lbl_done);
     a.mov_rm(true, Gp::R8, Mem::base_disp(Gp::R9, 0));
@@ -2014,7 +2033,7 @@ fn emit_store_table_fill() -> Result<Asm, String> {
 }
 
 /// `HELPER_TABLE_COPY`: `Rdi = dst, Rsi = src, Rdx = len, Rcx = dst_tbl, R8 = src_tbl`.
-fn emit_store_table_copy() -> Result<Asm, String> {
+fn emit_store_table_copy(spectre: bool) -> Result<Asm, String> {
     let mut a = Asm::with_capacity(200);
     let lbl_oob = a.new_label();
     let lbl_bwd = a.new_label();
@@ -2040,6 +2059,9 @@ fn emit_store_table_copy() -> Result<Asm, String> {
     a.jcc(Cond::B, lbl_oob);
     a.cmp_rr(true, Gp::Rcx, Gp::Rax);
     a.jcc(Cond::A, lbl_oob);
+    if spectre {
+        a.lfence();
+    }
     a.test_rr(true, Gp::Rdx, Gp::Rdx);
     a.jcc(Cond::E, lbl_done);
     a.shl_imm(true, Gp::Rdi, 3);
@@ -2131,6 +2153,9 @@ fn emit_store_table_init(
     a.jcc(Cond::B, lbl_oob);
     a.cmp_rr(true, Gp::Rax, Gp::R10);
     a.jcc(Cond::A, lbl_oob);
+    if layout.spectre_mitigations {
+        a.lfence();
+    }
     a.test_rr(true, Gp::Rdx, Gp::Rdx);
     a.jcc(Cond::E, lbl_done);
 

@@ -337,17 +337,30 @@ pub fn emit_a64_store_helpers(
     tables: &RuntimeTables,
     outline_bump: bool,
 ) -> Result<Vec<(u32, A64Asm)>, String> {
+    let spectre = layout.spectre_mitigations;
     let mut out = Vec::with_capacity(24);
     out.push((HELPER_MEM_GROW, emit_a64_store_mem_grow(module.memory64)?));
-    out.push((HELPER_MEM_COPY, emit_a64_store_mem_copy(module.memory64)?));
-    out.push((HELPER_MEM_FILL, emit_a64_store_mem_fill(module.memory64)?));
+    out.push((
+        HELPER_MEM_COPY,
+        emit_a64_store_mem_copy(module.memory64, spectre)?,
+    ));
+    out.push((
+        HELPER_MEM_FILL,
+        emit_a64_store_mem_fill(module.memory64, spectre)?,
+    ));
     out.push((
         HELPER_INITIALIZE,
         emit_a64_store_init_instance(module, layout, tables)?,
     ));
     out.push((HELPER_EXTRA_MEM_GROW, emit_a64_store_extra_mem_grow()?));
-    out.push((HELPER_EXTRA_MEM_COPY, emit_a64_store_extra_mem_copy()?));
-    out.push((HELPER_EXTRA_MEM_FILL, emit_a64_store_extra_mem_fill()?));
+    out.push((
+        HELPER_EXTRA_MEM_COPY,
+        emit_a64_store_extra_mem_copy(spectre)?,
+    ));
+    out.push((
+        HELPER_EXTRA_MEM_FILL,
+        emit_a64_store_extra_mem_fill(spectre)?,
+    ));
     if module.uses_bulk_data {
         out.push((HELPER_MEM_INIT, emit_a64_store_mem_init(layout, tables)?));
     }
@@ -357,9 +370,9 @@ pub fn emit_a64_store_helpers(
             emit_a64_store_table_init(layout, tables)?,
         ));
     }
-    out.push((HELPER_TABLE_COPY, emit_a64_store_table_copy()?));
+    out.push((HELPER_TABLE_COPY, emit_a64_store_table_copy(spectre)?));
     out.push((HELPER_TABLE_GROW, emit_a64_store_table_grow()?));
-    out.push((HELPER_TABLE_FILL, emit_a64_store_table_fill()?));
+    out.push((HELPER_TABLE_FILL, emit_a64_store_table_fill(spectre)?));
 
     if module.uses_gc {
         if outline_bump {
@@ -680,7 +693,7 @@ fn emit_a64_memmove_x0_x1_x2(a: &mut A64Asm, lbl_done: Label) {
 }
 
 /// `HELPER_MEM_COPY`: `X0 = dst, X1 = src, X2 = len` on memory 0 -> `W16 = 0 | TRAP_OOB`.
-fn emit_a64_store_mem_copy(memory64: bool) -> Result<A64Asm, String> {
+fn emit_a64_store_mem_copy(memory64: bool, spectre: bool) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_oob = a.new_label();
     let lbl_done = a.new_label();
@@ -699,6 +712,10 @@ fn emit_a64_store_mem_copy(memory64: bool) -> Result<A64Asm, String> {
     a.b_cond(Cond::Hs, lbl_oob);
     a.cmp_r(true, Reg::X3, MEM_LEN_REG);
     a.b_cond(Cond::Hi, lbl_oob);
+    if spectre {
+        a.dsb_nsh();
+        a.isb();
+    }
     a.cbz(true, Reg::X2, lbl_done);
     a.add_r(true, Reg::X0, MEM_BASE_REG, Reg::X0);
     a.add_r(true, Reg::X1, MEM_BASE_REG, Reg::X1);
@@ -714,7 +731,7 @@ fn emit_a64_store_mem_copy(memory64: bool) -> Result<A64Asm, String> {
 }
 
 /// `HELPER_MEM_FILL`: `X0 = dst, W1 = val, X2 = len` on memory 0 -> `W16 = 0 | TRAP_OOB`.
-fn emit_a64_store_mem_fill(memory64: bool) -> Result<A64Asm, String> {
+fn emit_a64_store_mem_fill(memory64: bool, spectre: bool) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_oob = a.new_label();
     let lbl_lp = a.new_label();
@@ -729,6 +746,10 @@ fn emit_a64_store_mem_fill(memory64: bool) -> Result<A64Asm, String> {
     a.b_cond(Cond::Hs, lbl_oob);
     a.cmp_r(true, Reg::X3, MEM_LEN_REG);
     a.b_cond(Cond::Hi, lbl_oob);
+    if spectre {
+        a.dsb_nsh();
+        a.isb();
+    }
     a.cbz(true, Reg::X2, lbl_done);
     a.add_r(true, Reg::X0, MEM_BASE_REG, Reg::X0);
     a.bind(lbl_lp);
@@ -747,7 +768,7 @@ fn emit_a64_store_mem_fill(memory64: bool) -> Result<A64Asm, String> {
 }
 
 /// `HELPER_EXTRA_MEM_COPY`: `X0 = dst, X1 = src, X2 = len, W3 = dst_mem_idx, W4 = src_mem_idx`.
-fn emit_a64_store_extra_mem_copy() -> Result<A64Asm, String> {
+fn emit_a64_store_extra_mem_copy(spectre: bool) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_oob = a.new_label();
     let lbl_done = a.new_label();
@@ -766,6 +787,10 @@ fn emit_a64_store_extra_mem_copy() -> Result<A64Asm, String> {
     a.b_cond(Cond::Hs, lbl_oob);
     a.cmp_r(true, Reg::X5, Reg::X12);
     a.b_cond(Cond::Hi, lbl_oob);
+    if spectre {
+        a.dsb_nsh();
+        a.isb();
+    }
     a.cbz(true, Reg::X2, lbl_done);
     a.ldr_uimm(true, Reg::X12, Reg::X10, 0);
     a.add_r(true, Reg::X0, Reg::X12, Reg::X0);
@@ -783,7 +808,7 @@ fn emit_a64_store_extra_mem_copy() -> Result<A64Asm, String> {
 }
 
 /// `HELPER_EXTRA_MEM_FILL`: `X0 = dst, W1 = val, X2 = len, W3 = mem_idx`.
-fn emit_a64_store_extra_mem_fill() -> Result<A64Asm, String> {
+fn emit_a64_store_extra_mem_fill(spectre: bool) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_oob = a.new_label();
     let lbl_lp = a.new_label();
@@ -796,6 +821,10 @@ fn emit_a64_store_extra_mem_fill() -> Result<A64Asm, String> {
     a.b_cond(Cond::Hs, lbl_oob);
     a.cmp_r(true, Reg::X5, Reg::X11);
     a.b_cond(Cond::Hi, lbl_oob);
+    if spectre {
+        a.dsb_nsh();
+        a.isb();
+    }
     a.cbz(true, Reg::X2, lbl_done);
     a.ldr_uimm(true, Reg::X11, Reg::X10, 0);
     a.add_r(true, Reg::X0, Reg::X11, Reg::X0);
@@ -854,6 +883,10 @@ fn emit_a64_store_mem_init(layout: &CtxLayout, tables: &RuntimeTables) -> Result
     a.b_cond(Cond::Hs, lbl_oob);
     a.cmp_r(true, Reg::X5, Reg::X11);
     a.b_cond(Cond::Hi, lbl_oob);
+    if layout.spectre_mitigations {
+        a.dsb_nsh();
+        a.isb();
+    }
     a.cbz(true, Reg::X2, lbl_done);
     // dst_ptr = mem_desc->base + dst; src_ptr = seg_base + src
     a.ldr_uimm(true, Reg::X11, Reg::X10, 0);
@@ -899,7 +932,7 @@ fn emit_a64_store_table_grow() -> Result<A64Asm, String> {
 }
 
 /// `HELPER_TABLE_FILL`: `X0 = dst, X1 = val, X2 = len, W3 = tbl_idx` -> `W16 = 0 | TRAP_TABLE_OOB`.
-fn emit_a64_store_table_fill() -> Result<A64Asm, String> {
+fn emit_a64_store_table_fill(spectre: bool) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_oob = a.new_label();
     let lbl_lp = a.new_label();
@@ -912,6 +945,10 @@ fn emit_a64_store_table_fill() -> Result<A64Asm, String> {
     a.b_cond(Cond::Hs, lbl_oob);
     a.cmp_r(true, Reg::X5, Reg::X11);
     a.b_cond(Cond::Hi, lbl_oob);
+    if spectre {
+        a.dsb_nsh();
+        a.isb();
+    }
     a.cbz(true, Reg::X2, lbl_done);
     a.ldr_uimm(true, Reg::X11, Reg::X10, 0);
     a.add_r_lsl(true, Reg::X0, Reg::X11, Reg::X0, 3);
@@ -931,7 +968,7 @@ fn emit_a64_store_table_fill() -> Result<A64Asm, String> {
 }
 
 /// `HELPER_TABLE_COPY`: `X0 = dst, X1 = src, X2 = len, W3 = dst_tbl, W4 = src_tbl` -> `W16`.
-fn emit_a64_store_table_copy() -> Result<A64Asm, String> {
+fn emit_a64_store_table_copy(spectre: bool) -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_oob = a.new_label();
     let lbl_bwd = a.new_label();
@@ -953,6 +990,10 @@ fn emit_a64_store_table_copy() -> Result<A64Asm, String> {
     a.b_cond(Cond::Hs, lbl_oob);
     a.cmp_r(true, Reg::X5, Reg::X12);
     a.b_cond(Cond::Hi, lbl_oob);
+    if spectre {
+        a.dsb_nsh();
+        a.isb();
+    }
     a.cbz(true, Reg::X2, lbl_done);
     a.ldr_uimm(true, Reg::X12, Reg::X10, 0);
     a.add_r_lsl(true, Reg::X0, Reg::X12, Reg::X0, 3);
@@ -1044,6 +1085,10 @@ fn emit_a64_store_table_init(layout: &CtxLayout, tables: &RuntimeTables) -> Resu
     a.b_cond(Cond::Hs, lbl_oob);
     a.cmp_r(true, Reg::X5, Reg::X11);
     a.b_cond(Cond::Hi, lbl_oob);
+    if layout.spectre_mitigations {
+        a.dsb_nsh();
+        a.isb();
+    }
     a.cbz(true, Reg::X2, lbl_done);
 
     // Dst pointer = tbl_desc->ptr + dst * 8

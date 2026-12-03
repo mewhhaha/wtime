@@ -688,6 +688,11 @@ pub(super) fn compile_wasm_to_x64_so_inner(
                             &mut cfg_sc,
                             &mut prune_sc,
                         )?;
+                        if layout.pgo_gen.is_none() && opts.pgo_use.is_none() {
+                            let _ = opt::devirtualize_static_single_target_indirect_calls_in_func(
+                                &mut ir, &module,
+                            )?;
+                        }
                     }
                     let pre = if opts.opt {
                         opt::try_collect_pre_inline_summary(&ir, n_imports, n_defs)

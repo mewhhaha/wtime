@@ -153,11 +153,11 @@ impl<'a> Lower<'a> {
 
     #[inline]
     pub(super) fn frame_caller_ret_off(&self) -> u32 {
-        (self.alloc.frame_size as u32) + (self.alloc.used_callee_gp.len() as u32) * 8
+        (self.frame_size as u32) + (self.used_callee_gp.len() as u32) * 8
     }
 
     #[inline]
-    const fn callee_gp_bit(g: Gp) -> Option<u8> {
+    pub(super) const fn callee_gp_bit(g: Gp) -> Option<u8> {
         match g {
             Gp::Rbx => Some(1 << 0),
             Gp::Rbp => Some(1 << 1),
@@ -169,12 +169,24 @@ impl<'a> Lower<'a> {
     }
 
     #[inline]
+    pub(super) const fn callee_gp_rank(g: Gp) -> u8 {
+        match g {
+            Gp::Rbx => 0,
+            Gp::Rbp => 1,
+            Gp::R12 => 2,
+            Gp::R13 => 3,
+            Gp::R14 => 4,
+            _ => u8::MAX,
+        }
+    }
+
+    #[inline]
     pub(super) fn pushed_callee_mask(&self) -> u8 {
         if !self.layout.is_store {
             return 0;
         }
         let mut mask = 0u8;
-        for &g in &self.alloc.used_callee_gp {
+        for &g in &self.used_callee_gp {
             if let Some(bit) = Self::callee_gp_bit(g) {
                 mask |= bit;
             }

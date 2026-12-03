@@ -2205,6 +2205,7 @@ impl<'a> LowerA64<'a> {
                 src_checked,
             } => {
                 let spectre_clamped = self.layout.spectre_mitigations
+                    && !(self.layout.is_store && self.module.memory_shared)
                     && len > 0
                     && self.layout.mem_min_bytes >= u64::from(len);
                 if spectre_clamped {
@@ -2327,6 +2328,7 @@ impl<'a> LowerA64<'a> {
                 checked,
             } => {
                 let spectre_clamped = self.layout.spectre_mitigations
+                    && !(self.layout.is_store && self.module.memory_shared)
                     && len > 0
                     && self.layout.mem_min_bytes >= u64::from(len);
                 if spectre_clamped {

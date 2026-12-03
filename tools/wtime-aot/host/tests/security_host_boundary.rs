@@ -2,8 +2,9 @@
 use std::process::Command;
 
 use wtime_aot_host::{
-    Config, Enabled, Engine, Instance, InstanceAllocationStrategy, MemoryType, Module,
-    NativeOutlinePlan, PoolingAllocationConfig, SharedMemory, Store, StoreContextRestore, Trap,
+    Config, Enabled, Engine, Instance, InstanceAllocationStrategy, Linker, MemoryType, Module,
+    NativeOutlinePlan, OptLevel, PoolingAllocationConfig, SharedMemory, Store, StoreContextRestore,
+    Trap,
 };
 
 fn wasm(wat: &str) -> Vec<u8> {
@@ -598,13 +599,15 @@ fn wasm_backtrace_captures_signal_traps_host_errors_and_cooperative_traps() {
     assert_eq!(bt.frames()[0].func_name(), Some("coop_trap"));
 
     // 4. Non-GC module (no SafepointsV3 table) still captures nested frames on host error.
+    // Export the table so static single-target `call_indirect` devirtualization does not
+    // inline `mid_plain` into `outer_plain` and collapse the 2-frame stack being tested.
     let plain_module = Module::new(
         &engine,
         wasm(
             r#"(module
                 (type $fn0 (func (result i32)))
                 (import "env" "fail" (func $fail (result i32)))
-                (table 1 funcref)
+                (table (export "t") 1 funcref)
                 (elem (i32.const 0) $mid_plain)
                 (func $mid_plain (export "mid_plain") (type $fn0)
                     (i32.add (i32.const 1) (call $fail)))
@@ -663,4 +666,232 @@ fn profiler_perf_map_emits_valid_symbol_entries() {
     let text_end = text_start + text.len();
     assert!(addr >= text_start && addr + size <= text_end);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn store_spectre_mitigations_executes_traps_and_rejects_cross_mode_artifacts() {
+    let mut cfg_default = Config::new();
+    cfg_default.opt_level(OptLevel::Speed);
+    let engine_default = Engine::new(&cfg_default).unwrap();
+    assert!(!engine_default.get_spectre_mitigations());
+    assert_eq!(engine_default.get_opt_level(), Some(OptLevel::Speed));
+
+    let mut cfg_spectre = Config::new();
+    cfg_spectre
+        .opt_level(OptLevel::Speed)
+        .spectre_mitigations(true);
+    let engine_spectre = Engine::new(&cfg_spectre).unwrap();
+    assert!(engine_spectre.get_spectre_mitigations());
+    assert_ne!(
+        engine_default.precompile_compatibility_hash(),
+        engine_spectre.precompile_compatibility_hash(),
+        "spectre_mitigations must change precompile_compatibility_hash"
+    );
+
+    let bytes = wasm(
+        r#"(module
+            (type $fn (func (param i32) (result i32)))
+            (type $arr (array (mut i32)))
+            (memory 1 2)
+            (data (i32.const 0) "\0a\00\00\00\14\00\00\00\1e\00\00\00")
+            (table 2 funcref)
+            (elem (i32.const 0) $add10)
+            (func $add10 (type $fn) (i32.add (local.get 0) (i32.const 10)))
+            (func (export "mem_load") (param i32) (result i32)
+                (i32.load (local.get 0)))
+            (func (export "mem_bulk") (param i32 i32 i32)
+                (memory.fill (local.get 0) (local.get 1) (local.get 2)))
+            (func (export "ci") (param i32 i32) (result i32)
+                (call_indirect (type $fn) (local.get 0) (local.get 1)))
+            (func (export "switch") (param i32) (result i32)
+                (block $b2
+                    (block $b1
+                        (block $b0
+                            (br_table $b0 $b1 $b2 (local.get 0)))
+                        (return (i32.const 100)))
+                    (return (i32.const 200)))
+                (i32.const 300))
+            (func (export "gc_arr") (param i32) (result i32)
+                (local $a (ref $arr))
+                (local.set $a (array.new_fixed $arr 3 (i32.const 11) (i32.const 22) (i32.const 33)))
+                (array.get $arr (local.get $a) (local.get 0))))"#,
+    );
+
+    // Cross-mode deserialization MUST fail closed in both directions!
+    let pre_default = engine_default.precompile_module(&bytes).unwrap();
+    let pre_spectre = engine_spectre.precompile_module(&bytes).unwrap();
+    assert!(unsafe { Module::deserialize(&engine_spectre, &pre_default) }.is_err());
+    assert!(unsafe { Module::deserialize(&engine_default, &pre_spectre) }.is_err());
+
+    // Execute both default and Spectre-hardened modules and assert identical results & traps!
+    for engine in [&engine_default, &engine_spectre] {
+        let pre = if engine.get_spectre_mitigations() {
+            &pre_spectre
+        } else {
+            &pre_default
+        };
+        let module = unsafe { Module::deserialize(engine, pre) }.unwrap();
+        let mut store = Store::new(engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+
+        let mem_load = inst
+            .get_typed_func::<i32, i32>(&mut store, "mem_load")
+            .unwrap();
+        let mem_bulk = inst
+            .get_typed_func::<(i32, i32, i32), ()>(&mut store, "mem_bulk")
+            .unwrap();
+        let ci = inst
+            .get_typed_func::<(i32, i32), i32>(&mut store, "ci")
+            .unwrap();
+        let switch = inst
+            .get_typed_func::<i32, i32>(&mut store, "switch")
+            .unwrap();
+        let gc_arr = inst
+            .get_typed_func::<i32, i32>(&mut store, "gc_arr")
+            .unwrap();
+
+        assert_eq!(mem_load.call(&mut store, 0).unwrap(), 10);
+        assert_eq!(mem_load.call(&mut store, 4).unwrap(), 20);
+        assert_eq!(mem_load.call(&mut store, 8).unwrap(), 30);
+        assert_eq!(
+            mem_load
+                .call(&mut store, 65_536)
+                .unwrap_err()
+                .downcast_ref::<Trap>(),
+            Some(&Trap::MemoryOutOfBounds)
+        );
+
+        mem_bulk.call(&mut store, (16, 0x2a, 4)).unwrap();
+        assert_eq!(mem_load.call(&mut store, 16).unwrap(), 0x2a2a_2a2a);
+        assert_eq!(
+            mem_bulk
+                .call(&mut store, (65_536, 1, 1))
+                .unwrap_err()
+                .downcast_ref::<Trap>(),
+            Some(&Trap::MemoryOutOfBounds)
+        );
+
+        assert_eq!(ci.call(&mut store, (5, 0)).unwrap(), 15);
+        assert_eq!(
+            ci.call(&mut store, (5, 1))
+                .unwrap_err()
+                .downcast_ref::<Trap>(),
+            Some(&Trap::BadSignature)
+        );
+        assert_eq!(
+            ci.call(&mut store, (5, 9))
+                .unwrap_err()
+                .downcast_ref::<Trap>(),
+            Some(&Trap::TableOutOfBounds)
+        );
+
+        assert_eq!(switch.call(&mut store, 0).unwrap(), 100);
+        assert_eq!(switch.call(&mut store, 1).unwrap(), 200);
+        assert_eq!(switch.call(&mut store, 99).unwrap(), 300);
+
+        assert_eq!(gc_arr.call(&mut store, 1).unwrap(), 22);
+        assert_eq!(
+            gc_arr
+                .call(&mut store, 3)
+                .unwrap_err()
+                .downcast_ref::<Trap>(),
+            Some(&Trap::MemoryOutOfBounds)
+        );
+    }
+}
+
+#[test]
+fn epoch_interruption_preempts_live_native_loop_and_blocks_until_raised() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let mut cfg = Config::new();
+    cfg.epoch_interruption(true);
+    let engine = Engine::new(&cfg).unwrap();
+    assert!(engine.get_epoch_interruption());
+    assert_eq!(engine.registered_epoch_store_count(), 0);
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"(module
+                (import "env" "on_enter" (func $on_enter))
+                (func (export "spin")
+                    (call $on_enter)
+                    (loop $l (br $l)))
+                (func (export "add1") (param i32) (result i32)
+                    (i32.add (local.get 0) (i32.const 1))))"#,
+        ),
+    )
+    .unwrap();
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_cb = Arc::clone(&entered);
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap("env", "on_enter", move || {
+            entered_cb.store(true, Ordering::Release);
+        })
+        .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    assert_eq!(engine.registered_epoch_store_count(), 1);
+    store.set_epoch_deadline(2);
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let spin = inst.get_typed_func::<(), ()>(&mut store, "spin").unwrap();
+    let add1 = inst.get_typed_func::<i32, i32>(&mut store, "add1").unwrap();
+
+    // Still under deadline (epoch 0 < deadline 2): regular call succeeds.
+    assert_eq!(add1.call(&mut store, 41).unwrap(), 42);
+
+    // Spawn a thread incrementing the Engine epoch twice once the guest enters the infinite loop.
+    let ticker_engine = engine.clone();
+    let ticker_entered = Arc::clone(&entered);
+    let ticker = std::thread::spawn(move || {
+        let start = Instant::now();
+        while !ticker_entered.load(Ordering::Acquire) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "timed out waiting for guest to enter infinite loop"
+            );
+            std::thread::yield_now();
+        }
+        // Tick 1: epoch 0 -> 1 (< deadline 2; guest still running).
+        ticker_engine.increment_epoch();
+        std::thread::sleep(Duration::from_millis(5));
+        // Tick 2: epoch 1 -> 2 (== deadline 2; immediately sets Store's polled interrupt word!).
+        ticker_engine.increment_epoch();
+    });
+
+    let err = spin.call(&mut store, ()).unwrap_err();
+    ticker.join().unwrap();
+    assert_eq!(
+        err.downcast_ref::<Trap>(),
+        Some(&Trap::Interrupt),
+        "live infinite native loop must be interrupted by Engine::increment_epoch(), got: {err:?}"
+    );
+
+    // Subsequent guest entry MUST be rejected until the deadline is raised!
+    assert_eq!(
+        add1.call(&mut store, 1).unwrap_err().downcast_ref::<Trap>(),
+        Some(&Trap::Interrupt)
+    );
+
+    // Zero ticks beyond current epoch also immediately blocks entry.
+    store.set_epoch_deadline(0);
+    assert_eq!(
+        add1.call(&mut store, 1).unwrap_err().downcast_ref::<Trap>(),
+        Some(&Trap::Interrupt)
+    );
+
+    // Raising the deadline clears epoch interruption and resumes normal execution!
+    store.set_epoch_deadline(3);
+    assert_eq!(add1.call(&mut store, 99).unwrap(), 100);
+
+    // Dropping the Store cleanly unregisters it from the Engine.
+    drop(store);
+    assert_eq!(engine.registered_epoch_store_count(), 0);
 }

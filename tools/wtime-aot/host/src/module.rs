@@ -1208,6 +1208,7 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
         isa,
         opt: cfg.opt_level != OptLevel::None,
         optimize_for_size: cfg.opt_level == OptLevel::SpeedAndSize,
+        spectre_mitigations: cfg.spectre_mitigations,
         verify: false,
         jobs: if cfg.parallel_compilation { 0 } else { 1 },
         inc_cache_dir,
@@ -1238,6 +1239,7 @@ fn aarch64_store_options(engine: &Engine, policy: crate::StoreContextRestore) ->
         store_context_restore: policy,
         optimize: cfg.opt_level != OptLevel::None,
         optimize_for_size: cfg.opt_level == OptLevel::SpeedAndSize,
+        spectre_mitigations: cfg.spectre_mitigations,
         verify: false,
         jobs: if cfg.parallel_compilation { 0 } else { 1 },
         inc_cache_dir,
@@ -1551,7 +1553,18 @@ fn host_elf_machine() -> Option<u16> {
 }
 
 fn parse_store_elf_headers(bytes: &[u8], so_len: usize) -> Result<ParsedElfSo> {
-    let parsed = decode_store_elf_layout(bytes, so_len)
+    let machine = host_elf_machine()
+        .ok_or_else(|| Error::msg("unsupported host architecture for StoreCdylib ELF"))?;
+    parse_store_elf_headers_for(bytes, so_len, machine, host_page_size())
+}
+
+fn parse_store_elf_headers_for(
+    bytes: &[u8],
+    so_len: usize,
+    expected_machine: u16,
+    page_size: usize,
+) -> Result<ParsedElfSo> {
+    let parsed = decode_store_elf_layout_for(bytes, so_len, expected_machine, page_size)
         .ok_or_else(|| Error::msg("invalid StoreCdylib ELF layout"))?;
     if parsed.loads.iter().any(|seg| seg.flags & 3 == 3) {
         return Err(Error::msg("writable executable StoreCdylib segment"));
@@ -1562,10 +1575,18 @@ fn parse_store_elf_headers(bytes: &[u8], so_len: usize) -> Result<ParsedElfSo> {
     Ok(parsed)
 }
 
-fn decode_store_elf_layout(header_and_phdrs: &[u8], so_len: usize) -> Option<ParsedElfSo> {
+fn decode_store_elf_layout_for(
+    header_and_phdrs: &[u8],
+    so_len: usize,
+    expected_machine: u16,
+    page_size: usize,
+) -> Option<ParsedElfSo> {
     const PT_LOAD: u32 = 1;
     const PT_DYNAMIC: u32 = 2;
 
+    if page_size == 0 || !page_size.is_power_of_two() {
+        return None;
+    }
     if header_and_phdrs.len() < 64 || &header_and_phdrs[0..4] != b"\x7fELF" {
         return None;
     }
@@ -1573,7 +1594,7 @@ fn decode_store_elf_layout(header_and_phdrs: &[u8], so_len: usize) -> Option<Par
         return None;
     }
     if read_u16_le(header_and_phdrs, 16)? != 3 // ET_DYN
-        || read_u16_le(header_and_phdrs, 18)? != host_elf_machine()?
+        || read_u16_le(header_and_phdrs, 18)? != expected_machine
         || read_u16_le(header_and_phdrs, 54)? != 56
     {
         return None;
@@ -1588,7 +1609,6 @@ fn decode_store_elf_layout(header_and_phdrs: &[u8], so_len: usize) -> Option<Par
         return None;
     }
 
-    let page_size = host_page_size();
     let mut loads = Vec::with_capacity(e_phnum);
     let mut dyn_seg = None;
     let mut max_end = 0usize;
@@ -1923,12 +1943,8 @@ fn load_so_mmap_file(
     })
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn populate_jit_segments(
-    region: &mut MmapRegion,
-    parsed: &ParsedElfSo,
-    so_bytes: &[u8],
-) -> Result<()> {
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
+fn validate_jit_writable_segments(parsed: &ParsedElfSo) -> Result<()> {
     // StoreCdylib uses Ctx/Store for mutable runtime state. Its sole writable
     // PT_LOAD contains the six immutable .dynamic entries, with no GuardState.
     // Reject a new writable layout until it has a separate writable mapping.
@@ -1941,6 +1957,16 @@ fn populate_jit_segments(
             ));
         }
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn populate_jit_segments(
+    region: &mut MmapRegion,
+    parsed: &ParsedElfSo,
+    so_bytes: &[u8],
+) -> Result<()> {
+    validate_jit_writable_segments(parsed)?;
     let segments: Vec<_> = parsed
         .loads
         .iter()
@@ -2294,6 +2320,110 @@ mod tests {
                 .to_string()
                 .contains("must be readable")
         );
+    }
+
+    #[test]
+    fn aarch64_compact_store_elf_layout_across_page_sizes() {
+        const EM_AARCH64: u16 = 183;
+        let opts = wtime_aot::aarch64::A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            jobs: 1,
+            ..wtime_aot::aarch64::A64CompileOptions::default()
+        };
+
+        // Case 1: small module where seg0 ends well below 4 KiB (so seg1 has offset=0x1000,
+        // vaddr=0x11000: page_off=0x1000 is non-zero mod 16 KiB and 64 KiB).
+        let small_wasm = wat::parse_str(
+            r#"(module
+                (func (export "add") (param i32 i32) (result i32)
+                    local.get 0
+                    local.get 1
+                    i32.add)
+            )"#,
+        )
+        .expect("parse small wat");
+
+        // Case 2: module with > 64 KiB passive data in .rodata so seg0 spans past 0x10000
+        // and exercises non-zero offset_floor across 4 KiB, 16 KiB, and 64 KiB pages.
+        let big_payload = "A".repeat(70 * 1024);
+        let big_wasm = wat::parse_str(format!(
+            r#"(module
+                (memory 2)
+                (data "{big_payload}")
+                (func (export "ping") (result i32) i32.const 42)
+            )"#
+        ))
+        .expect("parse big wat");
+
+        for (label, wasm) in [("small", small_wasm), ("large-rodata", big_wasm)] {
+            let so = wtime_aot::aarch64::compile_wasm_to_aarch64_so(&wasm, &opts)
+                .unwrap_or_else(|e| panic!("compile {label} aarch64 StoreCdylib failed: {e}"));
+
+            for page_size in [4096usize, 16384, 65536] {
+                let parsed = parse_store_elf_headers_for(&so, so.len(), EM_AARCH64, page_size)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "{label} AArch64 compact ELF failed validation for page_size={page_size}: {e}"
+                        )
+                    });
+                assert_eq!(
+                    parsed.loads.len(),
+                    3,
+                    "{label}: expected 3 PT_LOAD segments"
+                );
+                assert!(parsed.dyn_seg.is_some(), "{label}: expected PT_DYNAMIC");
+                validate_jit_writable_segments(&parsed).unwrap_or_else(|e| {
+                    panic!(
+                        "{label} Apple Silicon JIT segment check failed for page_size={page_size}: {e}"
+                    )
+                });
+
+                // Compact ELF property: seg1 file offset is 4 KiB-aligned while vaddr separates by 64 KiB.
+                assert_eq!(parsed.loads[1].offset % 0x1000, 0);
+                assert_eq!(
+                    (parsed.loads[1].vaddr - parsed.loads[1].offset) % 0x10000,
+                    0
+                );
+
+                // Verify mmap file + anonymous + JIT segment mapping math for this page size.
+                let mut prev_page_end = 0usize;
+                let mut image = vec![0u8; parsed.map_len];
+                for seg in &parsed.loads {
+                    assert_eq!(seg.vaddr % page_size, seg.offset % page_size);
+                    let vaddr_floor = seg.vaddr & !(page_size - 1);
+                    let delta = seg.vaddr - vaddr_floor;
+                    let offset_floor = seg.offset.checked_sub(delta).expect("offset_floor");
+                    assert_eq!(offset_floor % page_size, 0);
+                    let seg_map_len = align_up(delta + seg.filesz, page_size).expect("seg_map_len");
+                    assert!(vaddr_floor >= prev_page_end, "segments overlap page range");
+                    assert!(vaddr_floor + seg_map_len <= parsed.map_len);
+                    assert!(seg.offset + seg.filesz <= so.len());
+                    image[seg.vaddr..seg.vaddr + seg.filesz]
+                        .copy_from_slice(&so[seg.offset..seg.offset + seg.filesz]);
+                    prev_page_end = vaddr_floor + seg_map_len;
+                }
+
+                // Verify `resolve_mapped_get_desc` resolves `wt_store_get_desc` into RX `.text`
+                // on the mapped image without executing the AArch64 code on non-AArch64 hosts.
+                let resolved = unsafe { resolve_mapped_get_desc(image.as_ptr(), &parsed) }
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{label}: failed to resolve wt_store_get_desc for page_size={page_size}"
+                        )
+                    });
+                let sym_vaddr = (resolved as usize) - (image.as_ptr() as usize);
+                let text_seg = &parsed.loads[1];
+                assert!(
+                    sym_vaddr >= text_seg.vaddr && sym_vaddr < text_seg.vaddr + text_seg.filesz,
+                    "{label}: wt_store_get_desc vaddr {sym_vaddr:#x} outside .text"
+                );
+                assert_eq!(
+                    sym_vaddr % 4,
+                    0,
+                    "{label}: AArch64 entry must be 4-byte aligned"
+                );
+            }
+        }
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

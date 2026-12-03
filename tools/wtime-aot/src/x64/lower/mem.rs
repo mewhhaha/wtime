@@ -46,7 +46,7 @@ impl<'a> Lower<'a> {
         offset: u64,
         access_bytes: u64,
     ) -> (Gp, u64) {
-        if !self.layout.spectre_mitigations {
+        if !self.layout.spectre_mitigations || (self.layout.is_store && self.module.memory_shared) {
             self.emit_bounds_check(addr, offset.saturating_add(access_bytes));
             return (addr, offset);
         }
@@ -1550,6 +1550,7 @@ impl<'a> Lower<'a> {
                 // Fast branchless SLH path for inline 4..=64-byte copies under `--spectre-mitigations`
                 // (avoids 2 `lfence` stalls per copy when `mem_min_bytes >= len`).
                 let spectre_clamped = self.layout.spectre_mitigations
+                    && !(self.layout.is_store && self.module.memory_shared)
                     && len >= 4
                     && (len <= 32 || (self.isa.has_avx2 && len <= 64))
                     && self.layout.mem_min_bytes >= u64::from(len);
@@ -1864,6 +1865,7 @@ impl<'a> Lower<'a> {
             } => {
                 // Mandatory bounds check FIRST unless proven by BCE (even when len == 0!).
                 let spectre_clamped = self.layout.spectre_mitigations
+                    && !(self.layout.is_store && self.module.memory_shared)
                     && len > 0
                     && self.layout.mem_min_bytes >= u64::from(len);
                 if spectre_clamped {

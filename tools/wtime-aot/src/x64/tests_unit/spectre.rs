@@ -588,3 +588,104 @@ fn x64_vidx_shell_hash_isolates_spectre_and_size_modes_and_stack_scrub_survives_
         );
     }
 }
+
+#[test]
+fn store_cdylib_spectre_mitigations_emit_barriers_and_inc_parity() {
+    let wasm = spectre_mitigations_wasm();
+    let has_lfence = |bytes: &[u8]| bytes.windows(3).any(|w| w == [0x0f, 0xae, 0xe8]);
+    let has_a64_barrier = |bytes: &[u8]| {
+        const DSB_NSH: [u8; 4] = 0xd503_379fu32.to_le_bytes();
+        const ISB: [u8; 4] = 0xd503_3fdfu32.to_le_bytes();
+        bytes
+            .windows(8)
+            .any(|w| w[0..4] == DSB_NSH && w[4..8] == ISB)
+    };
+
+    let x64_cache = crate::build::create_fresh_test_root("wtime-aot-store-spectre-x64-inc");
+    let a64_cache = crate::build::create_fresh_test_root("wtime-aot-store-spectre-a64-inc");
+    let mut x64_imgs = Vec::new();
+    let mut a64_imgs = Vec::new();
+
+    for spectre in [false, true] {
+        let x64_cold = compile_wasm_to_x64_so(
+            &wasm,
+            &X64CompileOptions {
+                target: crate::x64::module::X64Target::StoreCdylib,
+                opt: true,
+                verify: true,
+                spectre_mitigations: spectre,
+                jobs: 1,
+                ..Default::default()
+            },
+        )
+        .expect("x64 StoreCdylib compile");
+        assert_eq!(
+            has_lfence(&x64_cold),
+            spectre,
+            "x64 StoreCdylib lfence presence mismatch for spectre={spectre}"
+        );
+        let x64_inc_opts = X64CompileOptions {
+            target: crate::x64::module::X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            spectre_mitigations: spectre,
+            jobs: 1,
+            inc_cache_dir: Some(x64_cache.0.clone()),
+            cache_key_salt: Some([0x55; 32]),
+            ..Default::default()
+        };
+        assert_eq!(
+            compile_wasm_to_x64_so(&wasm, &x64_inc_opts).unwrap(),
+            x64_cold,
+            "x64 StoreCdylib cold vs warm inc parity (spectre={spectre})"
+        );
+        assert_eq!(
+            compile_wasm_to_x64_so(&wasm, &x64_inc_opts).unwrap(),
+            x64_cold,
+            "x64 StoreCdylib cold vs hit inc parity (spectre={spectre})"
+        );
+        x64_imgs.push(x64_cold);
+
+        let a64_cold = crate::aarch64::compile_wasm_to_aarch64_so(
+            &wasm,
+            &crate::aarch64::A64CompileOptions {
+                target: crate::x64::module::X64Target::StoreCdylib,
+                optimize: true,
+                verify: true,
+                spectre_mitigations: spectre,
+                jobs: 1,
+                ..Default::default()
+            },
+        )
+        .expect("aarch64 StoreCdylib compile");
+        assert_eq!(
+            has_a64_barrier(&a64_cold),
+            spectre,
+            "aarch64 StoreCdylib dsb+isb presence mismatch for spectre={spectre}"
+        );
+        let a64_inc_opts = crate::aarch64::A64CompileOptions {
+            target: crate::x64::module::X64Target::StoreCdylib,
+            optimize: true,
+            verify: true,
+            spectre_mitigations: spectre,
+            jobs: 1,
+            inc_cache_dir: Some(a64_cache.0.clone()),
+            gen_fingerprint: [0x55; 32],
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::aarch64::compile_wasm_to_aarch64_so(&wasm, &a64_inc_opts).unwrap(),
+            a64_cold,
+            "aarch64 StoreCdylib cold vs warm inc parity (spectre={spectre})"
+        );
+        assert_eq!(
+            crate::aarch64::compile_wasm_to_aarch64_so(&wasm, &a64_inc_opts).unwrap(),
+            a64_cold,
+            "aarch64 StoreCdylib cold vs hit inc parity (spectre={spectre})"
+        );
+        a64_imgs.push(a64_cold);
+    }
+
+    assert_ne!(x64_imgs[0], x64_imgs[1]);
+    assert_ne!(a64_imgs[0], a64_imgs[1]);
+}

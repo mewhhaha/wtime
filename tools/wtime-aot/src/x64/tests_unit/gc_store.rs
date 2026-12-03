@@ -1063,3 +1063,203 @@ fn x64_dominated_gc_guards_and_dynamic_array_scratch() {
         assert_eq!(dominated_guards, 1);
     }
 }
+
+#[test]
+fn x64_store_callee_saved_loop_interrupt_hoisting_and_gc_safepoints() {
+    use crate::x64::module::{X64Target, admit_x64_module_for_target};
+    use crate::x64::regalloc::{AllocConfig, allocate_with_config};
+    use crate::x64::verify::verify_alloc_with_config;
+
+    // Types:
+    //   0: struct $node (field i64)
+    //   1: func (i32) -> i32  (recursive barrier f0)
+    //   2: func (i32) -> i64  (f1: loop with GC alloc + call, free callee-saved GP!)
+    //   3: func (i32) -> i64  (f2: loop with GC alloc + call + 8 live values occupying all callee-saved GPs!)
+    let mut ty_sec = vec![3u8];
+    ty_sec.extend_from_slice(&[0x5f, 1, 0x7e, 0]); // struct { i64 }
+    ty_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
+    ty_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7e]);
+
+    let f0_body = vec![
+        0x20, 0, 0x41, 0, 0x4c, 0x04, 0x7f, 0x41, 0, 0x05, 0x20, 0, 0x20, 0, 0x41, 1, 0x6b, 0x10,
+        0, 0x6a, 0x0b,
+    ];
+
+    // f1(n: i32) -> i64:
+    //   locals: 0=n(i32), 1=i(i32), 2=acc(i64), 3=obj(ref null 0)
+    //   for i in 0..n {
+    //     obj = struct.new 0 (acc + i64.extend_i32_u(f0(i & 3)))
+    //     acc = struct.get 0 0 obj
+    //   }
+    //   return acc
+    let f1_body = vec![
+        0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, 0, 0x4e, 0x0d, 1, // if i >=s n break
+        0x20, 2, 0x20, 1, 0x41, 3, 0x71, 0x10, 0, 0xad, 0x7c, // acc + f0(i & 3)
+        0xfb, 0x00, 0, 0x22, 3, // obj = struct.new 0 (...)
+        0xfb, 0x02, 0, 0, 0x21, 2, // acc = obj.f0
+        0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b, // i += 1; br 0
+        0x20, 2,
+    ];
+
+    // f2(n: i32) -> i64: 6 live GC refs + scalars across call in loop, occupying all callee-saved GPs.
+    let mut f2_body = Vec::new();
+    for k in 0u8..6 {
+        f2_body.extend_from_slice(&[0x20, 0, 0xad, 0x42, k + 1, 0x7c, 0xfb, 0x00, 0, 0x21, 3 + k]);
+    }
+    f2_body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40, 0x20, 1, 0x20, 0, 0x4e, 0x0d, 1]);
+    f2_body.extend_from_slice(&[0x20, 2, 0x20, 1, 0x41, 3, 0x71, 0x10, 0, 0xad, 0x7c]);
+    for k in 0u8..6 {
+        f2_body.extend_from_slice(&[0x20, 3 + k, 0xfb, 0x02, 0, 0, 0x7c]);
+    }
+    f2_body.extend_from_slice(&[
+        0x21, 2, 0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b,
+    ]);
+    f2_body.extend_from_slice(&[0x20, 2]);
+    for k in 0u8..6 {
+        f2_body.extend_from_slice(&[0x20, 3 + k, 0xfb, 0x02, 0, 0, 0x85]);
+    }
+
+    let enc_gc_body = |groups: &[(u32, &[u8])], body: &[u8]| -> Vec<u8> {
+        let mut payload = Vec::new();
+        leb_u32(&mut payload, groups.len() as u32);
+        for &(cnt, ty_bytes) in groups {
+            leb_u32(&mut payload, cnt);
+            payload.extend_from_slice(ty_bytes);
+        }
+        payload.extend_from_slice(body);
+        payload.push(0x0b);
+        let mut out = Vec::new();
+        leb_u32(&mut out, payload.len() as u32);
+        out.extend_from_slice(&payload);
+        out
+    };
+
+    let mut code = vec![3u8];
+    code.extend_from_slice(&enc_body(&[], &f0_body));
+    code.extend_from_slice(&enc_gc_body(
+        &[(1, &[0x7f]), (1, &[0x7e]), (1, &[0x63, 0])],
+        &f1_body,
+    ));
+    code.extend_from_slice(&enc_gc_body(
+        &[(1, &[0x7f]), (1, &[0x7e]), (6, &[0x63, 0])],
+        &f2_body,
+    ));
+
+    let wasm = wasm_module(&[
+        section(1, &ty_sec),
+        func_sec(&[1, 2, 2]),
+        export_sec(&[("hoist", 0, 1), ("fallback", 0, 2)]),
+        section(10, &code),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None).unwrap();
+    let layout = CtxLayout::compute(&module, Vec::new()).unwrap();
+    let mut irs: Vec<IrFunc> = (0..3)
+        .map(|bi| lower_wasm_to_ir(val.decoded(), &module, bi).unwrap())
+        .collect();
+    let effects = crate::x64::opt::compute_module_effects(&irs, &module, None).unwrap();
+    for ir in &mut irs {
+        crate::x64::opt::optimize_func_stage2(ir, &module, &effects, None).unwrap();
+        verify_ir(ir, &module).unwrap();
+    }
+    crate::x64::opt::mark_context_switching_functions(
+        &mut irs,
+        module.imports.len(),
+        &CompileBudget::new(None),
+    )
+    .unwrap();
+
+    let base_cfg = AllocConfig {
+        coalesce_joins: true,
+        allow_r12: true,
+        allow_r13: false,
+        allow_r14: true,
+        has_bmi2: true,
+        allow_xmm16_31: false,
+        is_store: true,
+        n_imports: 0,
+        host_ro_mem_mask: 0,
+    };
+
+    // f1: must hoist `[R15 + OFF_STORE_INTERRUPT_WORD]` into a free callee-saved GP (`Rbx`..`R14`)
+    // that is NOT used by `alloc`, included in `pushed_callee_mask`, and strictly CLEAR in every
+    // safepoint's `live_callee_mask`.
+    let cfg1 = base_cfg.for_function(&irs[1]);
+    let alloc1 = allocate_with_config(&irs[1], cfg1, None).unwrap();
+    verify_alloc_with_config(&irs[1], &alloc1, cfg1).unwrap();
+    assert!(!alloc1.safepoints.is_empty(), "f1 must have GC safepoints");
+    let alloc1_pushed_mask: u8 = alloc1
+        .used_callee_gp
+        .iter()
+        .filter_map(|&g| match g {
+            Gp::Rbx => Some(1u8 << 0),
+            Gp::Rbp => Some(1u8 << 1),
+            Gp::R12 => Some(1u8 << 2),
+            Gp::R13 => Some(1u8 << 3),
+            Gp::R14 => Some(1u8 << 4),
+            _ => None,
+        })
+        .fold(0u8, |a, b| a | b);
+    let asm1 = crate::x64::lower::lower_ir_to_x64_with_outline(
+        &irs[1],
+        &alloc1,
+        &module,
+        &layout,
+        &crate::x64::RodataConsts::default(),
+        TargetIsa::default(),
+        None,
+        None,
+        None,
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(!asm1.safepoints.is_empty());
+    let emitted_pushed_mask = asm1.safepoints[0].pushed_callee_mask;
+    let hoisted_bit = emitted_pushed_mask & !alloc1_pushed_mask;
+    assert_eq!(
+        hoisted_bit.count_ones(),
+        1,
+        "expected exactly 1 extra hoisted callee-saved GP in pushed_callee_mask (alloc={alloc1_pushed_mask:#b}, emitted={emitted_pushed_mask:#b})"
+    );
+    for sp in &asm1.safepoints {
+        assert_eq!(sp.pushed_callee_mask, emitted_pushed_mask);
+        assert_eq!(
+            sp.live_callee_mask & hoisted_bit,
+            0,
+            "hoisted interrupt pointer GP must NEVER appear in live_callee_mask"
+        );
+        assert_eq!(
+            sp.frame_caller_ret_off % 16,
+            8,
+            "frame_caller_ret_off ({}) must preserve 16-byte stack alignment before calls",
+            sp.frame_caller_ret_off
+        );
+    }
+
+    // f2: when all callee-saved GPs are occupied by live GC refs/scalars, lowering falls back cleanly.
+    let cfg2 = base_cfg.for_function(&irs[2]);
+    let alloc2 = allocate_with_config(&irs[2], cfg2, None).unwrap();
+    verify_alloc_with_config(&irs[2], &alloc2, cfg2).unwrap();
+    let asm2 = crate::x64::lower::lower_ir_to_x64_with_outline(
+        &irs[2],
+        &alloc2,
+        &module,
+        &layout,
+        &crate::x64::RodataConsts::default(),
+        TargetIsa::default(),
+        None,
+        None,
+        None,
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    for sp in &asm2.safepoints {
+        assert_eq!(sp.frame_caller_ret_off % 16, 8);
+    }
+}

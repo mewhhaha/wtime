@@ -472,6 +472,11 @@ pub struct X64CiSig {
     pub span: u32,
     /// Sorted `(table_slot, func_index)` entries whose function signature equals `module_types[type_idx]`.
     pub targets: Vec<(u32, u32)>,
+    /// `Some((slot_idx, func_idx))` when this `call_indirect` targets a private immutable
+    /// funcref table (non-imported, non-exported, never written by `table.set`/`fill`/`copy`/
+    /// `init`/`grow`, static active element initializers only) where strictly one slot holds
+    /// a defined function matching `canon_sig`.
+    pub static_single_target: Option<(u32, u32)>,
 }
 
 /// Metadata for a dynamically mutable/growable table stored via a 24-byte `Ctx` descriptor
@@ -3604,22 +3609,64 @@ fn admit_x64_module_for_target_inner(
         ));
     }
 
+    // Also track private immutable funcref tables in `StoreCdylib` (which keeps runtime
+    // `dyn_tables` descriptors) purely to detect provably static single-target `call_indirect`
+    // sites on non-imported, non-exported, never-mutated tables.
+    let mut store_static_funcref_tables: BTreeMap<u32, Vec<Option<u32>>> = BTreeMap::new();
+    let mut static_table_disqualified: HashSet<u32> = HashSet::new();
+    if is_store {
+        for (ti, rt) in raw_tables.iter().enumerate() {
+            let t = ti as u32;
+            if rt.is_funcref
+                && ti >= imported_tables.len()
+                && !exported_tables.iter().any(|&(_, et)| et == t)
+                && !dyn_table_touched.contains(&t)
+                && !rt.has_runtime_init
+                && rt.min_len <= MAX_DYN_TABLE_SLOTS
+            {
+                let init_opt = if rt.init_val == 0 {
+                    None
+                } else {
+                    Some((rt.init_val - 1) as u32)
+                };
+                store_static_funcref_tables.insert(t, vec![init_opt; rt.min_len as usize]);
+            }
+        }
+    }
+
     // Apply active element segments targeting static funcref tables at compile time
     // (dynamic table active element segments are applied at runtime in `wt_initialize`).
     let mut active_elem_checks = Vec::new();
     for seg in &elem_segs {
-        if let Some((tbl, base_u64)) = seg.active_target
-            && let Some(slots) = funcref_tables.get_mut(&tbl)
-        {
-            let elem_len =
-                u32::try_from(seg.entries.len()).map_err(|_| "active element segment too large")?;
-            active_elem_checks.push((slots.len() as u32, base_u64, elem_len));
-            if let Ok(base) = usize::try_from(base_u64)
-                && let Some(end) = base.checked_add(seg.entries.len())
-                && end <= slots.len()
-            {
-                for (dst, &enc) in slots[base..end].iter_mut().zip(&seg.entries) {
-                    *dst = if enc == 0 { None } else { Some(enc - 1) };
+        if let Some((tbl, base_u64)) = seg.active_target {
+            if let Some(slots) = funcref_tables.get_mut(&tbl) {
+                let elem_len = u32::try_from(seg.entries.len())
+                    .map_err(|_| "active element segment too large")?;
+                active_elem_checks.push((slots.len() as u32, base_u64, elem_len));
+                if seg.gc_entries.is_some() {
+                    static_table_disqualified.insert(tbl);
+                } else if let Ok(base) = usize::try_from(base_u64)
+                    && let Some(end) = base.checked_add(seg.entries.len())
+                    && end <= slots.len()
+                {
+                    for (dst, &enc) in slots[base..end].iter_mut().zip(&seg.entries) {
+                        *dst = if enc == 0 { None } else { Some(enc - 1) };
+                    }
+                } else {
+                    static_table_disqualified.insert(tbl);
+                }
+            } else if let Some(slots) = store_static_funcref_tables.get_mut(&tbl) {
+                if seg.gc_entries.is_some() {
+                    static_table_disqualified.insert(tbl);
+                } else if let Ok(base) = usize::try_from(base_u64)
+                    && let Some(end) = base.checked_add(seg.entries.len())
+                    && end <= slots.len()
+                {
+                    for (dst, &enc) in slots[base..end].iter_mut().zip(&seg.entries) {
+                        *dst = if enc == 0 { None } else { Some(enc - 1) };
+                    }
+                } else {
+                    static_table_disqualified.insert(tbl);
                 }
             }
         }
@@ -3629,6 +3676,7 @@ fn admit_x64_module_for_target_inner(
     // (also propagating to every ancestor supertype when function subtyping is present!).
     let mut funcref_table_lens: BTreeMap<u32, u32> = BTreeMap::new();
     let mut funcref_by_sig: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
+    let mut store_static_by_sig: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
     let mut slot_steps: usize = 0;
     for (tbl, slots) in funcref_tables {
         funcref_table_lens.insert(tbl, slots.len() as u32);
@@ -3658,7 +3706,38 @@ fn admit_x64_module_for_target_inner(
             }
         }
     }
+    for (tbl, slots) in store_static_funcref_tables {
+        if static_table_disqualified.contains(&tbl) {
+            continue;
+        }
+        for (slot, entry) in slots.into_iter().enumerate() {
+            slot_steps += 1;
+            if let Some(b) = budget
+                && (slot_steps & 4095) == 0
+            {
+                b.check_deadline()?;
+            }
+            if let Some(f) = entry
+                && let Some(&csig) = func_canon_sig.get(f as usize)
+            {
+                if has_func_subtyping {
+                    for &anc_sig in &gc_canon_types[csig as usize].supertypes_all {
+                        store_static_by_sig
+                            .entry((tbl, anc_sig))
+                            .or_default()
+                            .push((slot as u32, f));
+                    }
+                } else {
+                    store_static_by_sig
+                        .entry((tbl, csig))
+                        .or_default()
+                        .push((slot as u32, f));
+                }
+            }
+        }
+    }
 
+    let n_imports_u32 = imports.len() as u32;
     let mut ci_canon: HashMap<(u32, u32), usize> = HashMap::new();
     let mut ci_index: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut ci_sigs: Vec<X64CiSig> = Vec::new();
@@ -3688,12 +3767,20 @@ fn admit_x64_module_for_target_inner(
                 min_slot: 0,
                 span: 0,
                 targets: Vec::new(),
+                static_single_target: None,
             });
             ci_canon.insert((u32::MAX, csig), id);
             id
         } else if dyn_tables.get(&tbl).is_some_and(|m| m.is_funcref) {
             uses_dyn_ci = true;
             let t64 = table_is64.get(tbl as usize).copied().unwrap_or(false);
+            let static_single_target =
+                store_static_by_sig
+                    .remove(&(tbl, csig))
+                    .and_then(|ts| match ts.as_slice() {
+                        &[(slot, fi)] if fi >= n_imports_u32 => Some((slot, fi)),
+                        _ => None,
+                    });
             let id = ci_sigs.len();
             ci_sigs.push(X64CiSig {
                 table: tbl,
@@ -3706,6 +3793,7 @@ fn admit_x64_module_for_target_inner(
                 min_slot: 0,
                 span: 0,
                 targets: Vec::new(),
+                static_single_target,
             });
             ci_canon.insert((tbl, csig), id);
             id
@@ -3715,6 +3803,17 @@ fn admit_x64_module_for_target_inner(
                 .ok_or_else(|| format!("x64: call_indirect on unsupported table {tbl}"))?;
             let t64 = table_is64.get(tbl as usize).copied().unwrap_or(false);
             let targets = funcref_by_sig.remove(&(tbl, csig)).unwrap_or_default();
+            let static_single_target = if !static_table_disqualified.contains(&tbl)
+                && (tbl as usize) >= imported_tables.len()
+                && !exported_tables.iter().any(|&(_, et)| et == tbl)
+            {
+                match targets.as_slice() {
+                    &[(slot, fi)] if fi >= n_imports_u32 => Some((slot, fi)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             let (min_slot, span) =
                 if let (Some(&(first, _)), Some(&(last, _))) = (targets.first(), targets.last()) {
                     (first, last - first + 1)
@@ -3740,6 +3839,7 @@ fn admit_x64_module_for_target_inner(
                 min_slot,
                 span,
                 targets,
+                static_single_target,
             });
             ci_canon.insert((tbl, csig), id);
             id

@@ -64,6 +64,11 @@ enum LiveFlags {
 struct Lower<'a> {
     ir: &'a IrFunc,
     alloc: &'a AllocResult,
+    /// Effective callee-saved GP list pushed in the prologue (canonical ascending order:
+    /// `Rbx, Rbp, R12, R13, R14`), including any hoisted `StoreCdylib` interrupt-pointer GP.
+    used_callee_gp: Vec<Gp>,
+    /// Effective `sub rsp, frame_size` stack frame size (keeps `rsp` 16-byte aligned).
+    frame_size: i32,
     module: &'a X64Module,
     layout: &'a CtxLayout,
     ro: &'a RodataConsts,

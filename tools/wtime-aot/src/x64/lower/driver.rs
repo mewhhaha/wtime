@@ -131,9 +131,74 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         });
     let bb_labels: Vec<Label> = (0..ir.blocks.len()).map(|_| asm.new_label()).collect();
 
+    let mut used_callee_gp = alloc.used_callee_gp.clone();
+    let mut frame_size = alloc.frame_size;
+    let mut hoisted_callee_int_reg: Option<Gp> = None;
+    let has_polled_loop_hdr = layout.is_store
+        && ir
+            .blocks
+            .iter()
+            .enumerate()
+            .any(|(bi, bb)| bb.is_loop_header && !is_small_bounded_leaf_loop(ir, bi as u32));
+    let has_clobbering_call_or_helper = has_polled_loop_hdr && fn_has_clobbering_call_or_helper(ir);
+    if has_polled_loop_hdr && ir.needs_stack_check {
+        // Prefer the zero-push caller-saved fast path (`R9`/`R8`) when the function has no
+        // clobbering calls/helpers/safepoints and a free `R9`/`R8` is available (not used by
+        // `alloc.locs` or incoming ABI arguments). Otherwise hoist `[R15 + OFF_STORE_INTERRUPT_WORD]`
+        // into an unused callee-saved GP (kept strictly clear in every safepoint's `live_callee_mask`).
+        let caller_fast_path_available = alloc.safepoints.is_empty()
+            && !has_clobbering_call_or_helper
+            && pick_hoisted_caller_interrupt_ptr_reg(ir, alloc, None).is_some_and(|cand| {
+                let gp_params = ir
+                    .params
+                    .iter()
+                    .filter(|&&pv| ir.val_tys[pv.0 as usize].is_gp())
+                    .count();
+                let abi_idx = CALL_GP_ARGS.iter().position(|&r| r == cand);
+                abi_idx.is_none_or(|idx| idx >= gp_params)
+            });
+        if !caller_fast_path_available
+            && let Some(cand) = pick_hoisted_callee_interrupt_ptr_reg(ir, module, layout, alloc)
+        {
+            let mut next_gp = used_callee_gp.clone();
+            next_gp.push(cand);
+            next_gp.sort_unstable_by_key(|&g| Lower::callee_gp_rank(g));
+            let new_pushes_bytes = i32::try_from((1 + next_gp.len()) * 8)
+                .map_err(|_| "x64: hoisted interrupt callee-save overflow")?;
+            let next_frame_size = if alloc.frame_size == 0
+                && alloc.safepoints.is_empty()
+                && !has_clobbering_call_or_helper
+            {
+                0
+            } else {
+                let min_total = new_pushes_bytes
+                    .checked_add(alloc.frame_size)
+                    .ok_or("x64: hoisted interrupt frame overflow")?;
+                let aligned_total = min_total
+                    .checked_add(15)
+                    .ok_or("x64: hoisted interrupt frame overflow")?
+                    & !15;
+                aligned_total - new_pushes_bytes
+            };
+            if next_frame_size <= crate::x64::module::MAX_FRAME_BYTES {
+                debug_assert!(
+                    alloc
+                        .safepoints
+                        .iter()
+                        .all(|sp| { !sp.gc_regs.contains(&cand) && !sp.ext_regs.contains(&cand) })
+                );
+                used_callee_gp = next_gp;
+                frame_size = next_frame_size;
+                hoisted_callee_int_reg = Some(cand);
+            }
+        }
+    }
+
     let mut l = Lower {
         ir,
         alloc,
+        used_callee_gp,
+        frame_size,
         module,
         layout,
         ro,
@@ -218,7 +283,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     let early_stack_trap = if ir.needs_stack_check {
         let lbl = l.asm.new_label();
         let push_bytes =
-            i32::try_from(alloc.used_callee_gp.len() * 8).map_err(|_| "callee save overflow")?;
+            i32::try_from(l.used_callee_gp.len() * 8).map_err(|_| "callee save overflow")?;
         let max_cold_gc_spill: i32 = if ir.uses_gc {
             let base = alloc
                 .safepoints
@@ -231,7 +296,7 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         } else {
             0
         };
-        let total_push_and_frame = alloc
+        let total_push_and_frame = l
             .frame_size
             .checked_add(push_bytes)
             .and_then(|v| v.checked_add(max_cold_gc_spill))
@@ -250,11 +315,11 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     };
 
     // ---- Prologue ----
-    for &g in &alloc.used_callee_gp {
+    for &g in &l.used_callee_gp {
         l.asm.push(g);
     }
-    if alloc.frame_size > 0 {
-        l.asm.sub_ri(true, Gp::Rsp, alloc.frame_size);
+    if l.frame_size > 0 {
+        l.asm.sub_ri(true, Gp::Rsp, l.frame_size);
     }
     // The guest cannot mutate this memory and bind/unbind reject active calls.
     if let Some(mem) = alloc.cached_host_ro {
@@ -300,6 +365,9 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         l.asm
             .mov_mr(true, Mem::base_disp(Gp::Rsp, ptr_slot), SCRATCH_GP1);
     }
+    // Standalone/Cdylib targets maintain a private guest stack scrubbed on teardown via
+    // `OFF_GUEST_STACK_LOW_WATER`; `StoreCdylib` executes directly on the host thread stack
+    // (while still applying full Spectre v1 bounds-index clamping and speculation barriers).
     if layout.spectre_mitigations && !layout.is_store {
         l.asm.mov_rm(
             true,
@@ -317,9 +385,9 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
 
     // Move incoming Wasm parameters using the unified typed ABI layout shared with `regalloc`.
     if !ir.params.is_empty() {
-        let incoming_stack_base = alloc
+        let incoming_stack_base = l
             .frame_size
-            .checked_add((alloc.used_callee_gp.len() as i32 + 1) * 8)
+            .checked_add((l.used_callee_gp.len() as i32 + 1) * 8)
             .ok_or("x64: incoming stack base overflow")?;
         let param_tys: Vec<Ty> = ir
             .params
@@ -451,12 +519,17 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
         Vec::new()
     };
 
-    let hoisted_int_reg = pick_hoisted_interrupt_ptr_reg(
-        ir,
-        layout,
-        alloc,
-        l.entry_call_args.as_ref().map(|(_, r)| r),
-    );
+    let hoisted_int_reg = hoisted_callee_int_reg.or_else(|| {
+        if has_polled_loop_hdr && alloc.safepoints.is_empty() && !has_clobbering_call_or_helper {
+            pick_hoisted_caller_interrupt_ptr_reg(
+                ir,
+                alloc,
+                l.entry_call_args.as_ref().map(|(_, r)| r),
+            )
+        } else {
+            None
+        }
+    });
     if let Some(reg) = hoisted_int_reg {
         l.asm.mov_rm(
             true,
@@ -1363,26 +1436,10 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     Ok(l.asm)
 }
 
-/// Picks an unused caller-saved GP register (`R9` or `R8`) to hold `[R15 + OFF_STORE_INTERRUPT_WORD]`
-/// across all loop headers in a call/helper/safepoint-free `StoreCdylib` function, reducing each
-/// loop cancellation poll from two dependent memory loads to a single `cmp dword ptr [reg], 0`.
-fn pick_hoisted_interrupt_ptr_reg(
-    ir: &IrFunc,
-    layout: &CtxLayout,
-    alloc: &AllocResult,
-    retained_entry_args: Option<&[Option<Val>; CALL_GP_ARGS.len()]>,
-) -> Option<Gp> {
-    if !layout.is_store
-        || !alloc.safepoints.is_empty()
-        || !ir
-            .blocks
-            .iter()
-            .enumerate()
-            .any(|(bi, bb)| bb.is_loop_header && !is_small_bounded_leaf_loop(ir, bi as u32))
-    {
-        return None;
-    }
-    let has_clobbering_call_or_helper = ir.blocks.iter().any(|bb| {
+/// Returns `true` iff `ir` contains any call, helper, or macro-op that may clobber caller-saved
+/// GP registers (`R8`/`R9`).
+fn fn_has_clobbering_call_or_helper(ir: &IrFunc) -> bool {
+    ir.blocks.iter().any(|bb| {
         matches!(
             bb.term,
             Term::CallCatch { .. } | Term::CallIndirectCatch { .. }
@@ -1431,10 +1488,17 @@ fn pick_hoisted_interrupt_ptr_reg(
                     | Op::PgoRecordCi { .. }
             )
         })
-    });
-    if has_clobbering_call_or_helper {
-        return None;
-    }
+    })
+}
+
+/// Picks an unused caller-saved GP register (`R9` or `R8`) to hold `[R15 + OFF_STORE_INTERRUPT_WORD]`
+/// across all loop headers in a call/helper/safepoint-free `StoreCdylib` function, reducing each
+/// loop cancellation poll from two dependent memory loads to a single `cmp dword ptr [reg], 0`.
+fn pick_hoisted_caller_interrupt_ptr_reg(
+    _ir: &IrFunc,
+    alloc: &AllocResult,
+    retained_entry_args: Option<&[Option<Val>; CALL_GP_ARGS.len()]>,
+) -> Option<Gp> {
     let mut used_mask = 0u16;
     for loc in &alloc.locs {
         match *loc {
@@ -1453,6 +1517,74 @@ fn pick_hoisted_interrupt_ptr_reg(
     [Gp::R9, Gp::R8]
         .into_iter()
         .find(|&cand| (used_mask & (1 << cand.id())) == 0)
+}
+
+/// Picks an unused callee-saved GP register (`Rbx`, `Rbp`, `R14`, `R13`, `R12`) to hold
+/// `[R15 + OFF_STORE_INTERRUPT_WORD]` across all loop headers in a `StoreCdylib` function that
+/// contains calls, helpers, or GC safepoints (or where `R8`/`R9` are occupied).
+///
+/// The chosen register is pushed/popped in canonical order (`Rbx < Rbp < R12 < R13 < R14`),
+/// included in `pushed_callee_mask` (so callers' live GC roots in that register are relocated
+/// accurately during stack walks), and kept strictly CLEAR in every safepoint's `live_callee_mask`
+/// (so the GC stack walker never treats the interrupt pointer as a GC reference).
+fn pick_hoisted_callee_interrupt_ptr_reg(
+    ir: &IrFunc,
+    module: &X64Module,
+    layout: &CtxLayout,
+    alloc: &AllocResult,
+) -> Option<Gp> {
+    let mut used_mask = 0u16;
+    for &g in &alloc.used_callee_gp {
+        used_mask |= 1 << g.id();
+    }
+    if alloc.cached_host_ro.is_some() {
+        used_mask |= (1 << crate::x64::regalloc::HOST_RO_BASE.id())
+            | (1 << crate::x64::regalloc::HOST_RO_LEN.id());
+    }
+    for loc in &alloc.locs {
+        match *loc {
+            Loc::Gp(g) => used_mask |= 1 << g.id(),
+            Loc::RematAddr { base_reg, .. } => used_mask |= 1 << base_reg.id(),
+            _ => {}
+        }
+    }
+    let n_imports = module.imports.len();
+    let may_clobber_mem_regs = ir.blocks.iter().any(|bb| {
+        let term_clob = match bb.term {
+            Term::ReturnCall { func, .. } | Term::CallCatch { func, .. } => {
+                (func as usize) < n_imports || ir.callee_may_clobber_mem_regs(func)
+            }
+            Term::ReturnCallIndirect { .. } | Term::CallIndirectCatch { .. } => true,
+            _ => false,
+        };
+        term_clob
+            || bb.insts.iter().any(|inst| match inst.op {
+                Op::Call { func, .. } => {
+                    (func as usize) < n_imports || ir.callee_may_clobber_mem_regs(func)
+                }
+                Op::CallIndirect { .. } | Op::MemGrow(_) | Op::MemGrowIdx { .. } => true,
+                _ => false,
+            })
+    });
+    let allow_r12 = layout.pinned_global.is_none();
+    let allow_r13 = layout.pinned_global_2.is_none()
+        && (module.memory.is_none() || layout.fixed_mem_bytes.is_some())
+        && !may_clobber_mem_regs
+        && alloc.cached_host_ro.is_none();
+    let allow_r14 =
+        module.memory.is_none() && !may_clobber_mem_regs && alloc.cached_host_ro.is_none();
+    [Gp::Rbx, Gp::Rbp, Gp::R14, Gp::R13, Gp::R12]
+        .into_iter()
+        .find(|&cand| {
+            let safe = match cand {
+                Gp::Rbx | Gp::Rbp => true,
+                Gp::R12 => allow_r12,
+                Gp::R13 => allow_r13,
+                Gp::R14 => allow_r14,
+                _ => false,
+            };
+            safe && (used_mask & (1 << cand.id())) == 0
+        })
 }
 
 /// Returns `true` iff loop header `bid` is a provably terminating, call/atomic-free 1-block or

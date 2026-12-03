@@ -667,6 +667,7 @@ fn invoke_store_func_raw(
         return res;
     }
 
+    inner.check_entry_epoch()?;
     inner.consume_entry_fuel()?;
 
     let tramp: WtStoreExportTrampFn = match cached_tramp {
@@ -1487,6 +1488,7 @@ impl Instance {
         });
 
         // 10. Sync type descriptors & stack floors, then run `init_instance_fn(ctx_ptr)` inside `ActiveWasmFrame`!
+        inner.check_entry_epoch()?;
         inner.consume_entry_fuel()?;
         inner.sync_type_descs();
         inner.stamp_stack_floors();

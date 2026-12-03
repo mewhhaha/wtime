@@ -15,6 +15,8 @@ use crate::x64::module::{
 // ============================================================================
 
 const LICM_MAX_HOIST_PER_LOOP: usize = 12;
+const LICM_MAX_HOIST_PER_LOOP_LOW_PRESSURE: usize = 24;
+const LICM_LOW_PRESSURE_HDR_PARAMS: usize = 6;
 fn is_pure_licm_op(op: &Op) -> bool {
     match *op {
         // Hoist non-imm32 64-bit integer constants (e.g. loop-expanded magic divisors `0xcccccccd`,
@@ -127,8 +129,10 @@ pub(super) fn run_licm_with_guarded_preheader(
         return Ok(false);
     }
 
-    // Map every Val -> defining block.
+    // Map every Val -> defining block and constant u64 address (for static-bounds load hoisting).
     let mut def_block = vec![u32::MAX; ir.val_tys.len()];
+    let mut const_i32_vals: HashMap<Val, u64> = fx_map();
+    let mut const_i64_vals: HashMap<Val, u64> = fx_map();
     for (bi, bb) in ir.blocks.iter().enumerate() {
         for &p in &bb.params {
             def_block[p.0 as usize] = bi as u32;
@@ -136,6 +140,15 @@ pub(super) fn run_licm_with_guarded_preheader(
         for inst in &bb.insts {
             if let Some(r) = inst.res {
                 def_block[r.0 as usize] = bi as u32;
+                match inst.op {
+                    Op::ConstI32(c) => {
+                        const_i32_vals.insert(r, u64::from(c as u32));
+                    }
+                    Op::ConstI64(c) => {
+                        const_i64_vals.insert(r, c as u64);
+                    }
+                    _ => {}
+                }
             }
             match inst.op {
                 Op::Call { rets, .. } | Op::CallIndirect { rets, .. } => {
@@ -149,9 +162,13 @@ pub(super) fn run_licm_with_guarded_preheader(
     }
 
     let any_mem_can_grow = module.fixed32.is_none() || !module.extra_memories.is_empty();
+    let mem0_min_bytes = module
+        .memory
+        .map_or(0u64, |(min_p, _)| min_p.saturating_mul(65_536));
     let mut guarded_candidates = Vec::new();
     let mut loop_written_globals = vec![0u64; effects.global_words];
     let mut known_nonnull_at_pre = fx_set();
+    let mut checked_end_at_pre: HashMap<(u32, Val), u64> = fx_map();
     for (li, lp) in loops.iter().filter(|lp| lp.header != 0).enumerate() {
         let (hdr, body, body_set) = (lp.header, &lp.body, &lp.members);
         if let Some(bg) = budget
@@ -179,19 +196,70 @@ pub(super) fn run_licm_with_guarded_preheader(
             continue;
         }
 
-        // Compute loop-body effect summary.
+        // Compute loop-body effect summary (globals, memory growth, and per-memory writes/aliases).
         let mut loop_grows_mem = false;
         let mut loop_writes_all_globals = false;
+        let mut loop_writes_mem0 = false;
+        let mut loop_writes_extra_mask = 0u64;
+        let mut loop_writes_all_mems = false;
         loop_written_globals.fill(0);
         let mut has_gc_hoist_candidate = false;
+        let mut has_load_hoist_candidate = false;
         for &b in body {
             for inst in &ir.blocks[b as usize].insts {
                 match inst.op {
                     Op::ArrayLen(_) | Op::StructGet { .. } => has_gc_hoist_candidate = true,
-                    Op::MemGrow(_) | Op::MemGrowIdx { .. } => {
+                    Op::Load { .. } | Op::LoadMem { .. } => has_load_hoist_candidate = true,
+                    Op::Store { .. }
+                    | Op::StoreScaled { .. }
+                    | Op::MemCopy { .. }
+                    | Op::MemFill { .. }
+                    | Op::MemCopyConst { .. }
+                    | Op::MemFillConst { .. }
+                    | Op::MemByteBlur3Div { .. }
+                    | Op::F64AxpyLoop { .. }
+                    | Op::VecElemLoop { .. }
+                    | Op::SimdOuterLoop { .. } => {
+                        loop_writes_mem0 = true;
+                    }
+                    Op::MemGrow(_) => {
+                        loop_writes_mem0 = true;
                         if any_mem_can_grow {
                             loop_grows_mem = true;
                         }
+                    }
+                    Op::MemGrowIdx { mem, .. } => {
+                        if mem == 0 {
+                            loop_writes_mem0 = true;
+                        } else if mem <= 64 {
+                            loop_writes_extra_mask |= 1u64 << (mem - 1);
+                        } else {
+                            loop_writes_all_mems = true;
+                        }
+                        if any_mem_can_grow {
+                            loop_grows_mem = true;
+                        }
+                    }
+                    Op::StoreMem { mem, .. }
+                    | Op::MemFillIdx { mem, .. }
+                    | Op::MemInit { mem, .. }
+                    | Op::MemCopyIdx { dst_mem: mem, .. } => {
+                        if mem == 0 {
+                            loop_writes_mem0 = true;
+                        } else if mem <= 64 {
+                            loop_writes_extra_mask |= 1u64 << (mem - 1);
+                        } else {
+                            loop_writes_all_mems = true;
+                        }
+                    }
+                    Op::AtomicFence
+                    | Op::AtomicLoad { .. }
+                    | Op::AtomicStore { .. }
+                    | Op::AtomicRmw { .. }
+                    | Op::AtomicCmpxchg { .. }
+                    | Op::AtomicWait { .. }
+                    | Op::AtomicNotify { .. } => {
+                        loop_writes_all_mems = true;
                     }
                     Op::GlobalSet(g, _) => {
                         let gi = g as usize;
@@ -204,9 +272,13 @@ pub(super) fn run_licm_with_guarded_preheader(
                             loop_grows_mem = true;
                         }
                         loop_writes_all_globals = true;
+                        loop_writes_all_mems = true;
                     }
                     Op::Call { func, .. } => {
                         let f = func as usize;
+                        if effects.writes_mem[f] || effects.grows_mem[f] {
+                            loop_writes_all_mems = true;
+                        }
                         if effects.grows_mem[f] {
                             loop_grows_mem = true;
                         }
@@ -230,9 +302,13 @@ pub(super) fn run_licm_with_guarded_preheader(
                         loop_grows_mem = true;
                     }
                     loop_writes_all_globals = true;
+                    loop_writes_all_mems = true;
                 }
                 Term::CallCatch { func, .. } => {
                     let f = func as usize;
+                    if effects.writes_mem[f] || effects.grows_mem[f] {
+                        loop_writes_all_mems = true;
+                    }
                     if effects.grows_mem[f] {
                         loop_grows_mem = true;
                     }
@@ -252,45 +328,107 @@ pub(super) fn run_licm_with_guarded_preheader(
         }
 
         // Collect values provably non-null on entry to `pre` (for hoisting `ArrayLen` and
-        // immutable non-traced `StructGet` out of GC loops without introducing null traps).
+        // immutable non-traced `StructGet` out of GC loops) and `(mem, addr) -> max_checked_end`
+        // proofs dominating `pre` (for hoisting provably read-only `Load`/`LoadMem` without ever
+        // introducing a new OOB trap on a zero-trip or unreached path).
         known_nonnull_at_pre.clear();
-        if ir.uses_gc && has_gc_hoist_candidate {
+        checked_end_at_pre.clear();
+        let collect_nonnull = ir.uses_gc && has_gc_hoist_candidate;
+        if collect_nonnull || has_load_hoist_candidate {
             let mut cur = pre;
             loop {
                 for ins in &ir.blocks[cur as usize].insts {
-                    if let Some(r) = ins.res {
+                    if collect_nonnull {
+                        if let Some(r) = ins.res {
+                            match ins.op {
+                                Op::StructNew { .. }
+                                | Op::StructNewDefault(_)
+                                | Op::ArrayNew { .. }
+                                | Op::ArrayNewDefault { .. }
+                                | Op::ArrayNewFixed { .. }
+                                | Op::ArrayNewData { .. }
+                                | Op::ArrayNewElem { .. }
+                                | Op::RefI31(_)
+                                | Op::GcConstI31(_)
+                                | Op::RefCast {
+                                    nullable: false, ..
+                                } => {
+                                    known_nonnull_at_pre.insert(r);
+                                }
+                                _ => {}
+                            }
+                        }
                         match ins.op {
-                            Op::StructNew { .. }
-                            | Op::StructNewDefault(_)
-                            | Op::ArrayNew { .. }
-                            | Op::ArrayNewDefault { .. }
-                            | Op::ArrayNewFixed { .. }
-                            | Op::ArrayNewData { .. }
-                            | Op::ArrayNewElem { .. }
-                            | Op::RefI31(_)
-                            | Op::GcConstI31(_)
+                            Op::StructGet { obj, .. }
+                            | Op::StructSet { obj, .. }
+                            | Op::ArrayGet { arr: obj, .. }
+                            | Op::ArraySet { arr: obj, .. }
+                            | Op::ArrayLen(obj)
                             | Op::RefCast {
-                                nullable: false, ..
+                                val: obj,
+                                nullable: false,
+                                ..
                             } => {
-                                known_nonnull_at_pre.insert(r);
+                                known_nonnull_at_pre.insert(obj);
                             }
                             _ => {}
                         }
                     }
-                    match ins.op {
-                        Op::StructGet { obj, .. }
-                        | Op::StructSet { obj, .. }
-                        | Op::ArrayGet { arr: obj, .. }
-                        | Op::ArraySet { arr: obj, .. }
-                        | Op::ArrayLen(obj)
-                        | Op::RefCast {
-                            val: obj,
-                            nullable: false,
-                            ..
-                        } => {
-                            known_nonnull_at_pre.insert(obj);
+                    if has_load_hoist_candidate {
+                        let mut record_bound = |mem: u32, addr: Val, end_off: u64| {
+                            checked_end_at_pre
+                                .entry((mem, addr))
+                                .and_modify(|e| *e = (*e).max(end_off))
+                                .or_insert(end_off);
+                        };
+                        match ins.op {
+                            Op::BoundsCheck { addr, end_off, .. } => {
+                                record_bound(0, addr, end_off);
+                            }
+                            Op::Load {
+                                kind,
+                                addr,
+                                offset,
+                                checked: false,
+                            } => {
+                                if let Some(end) = offset.checked_add(kind.bytes()) {
+                                    record_bound(0, addr, end);
+                                }
+                            }
+                            Op::Store {
+                                kind,
+                                addr,
+                                offset,
+                                checked: false,
+                                ..
+                            } => {
+                                if let Some(end) = offset.checked_add(kind.bytes()) {
+                                    record_bound(0, addr, end);
+                                }
+                            }
+                            Op::LoadMem {
+                                mem,
+                                kind,
+                                addr,
+                                offset,
+                            } => {
+                                if let Some(end) = offset.checked_add(kind.bytes()) {
+                                    record_bound(mem, addr, end);
+                                }
+                            }
+                            Op::StoreMem {
+                                mem,
+                                kind,
+                                addr,
+                                offset,
+                                ..
+                            } => {
+                                if let Some(end) = offset.checked_add(kind.bytes()) {
+                                    record_bound(mem, addr, end);
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 let p = dom.idom[cur as usize];
@@ -301,16 +439,51 @@ pub(super) fn run_licm_with_guarded_preheader(
             }
         }
 
-        // Iteratively hoist loop-invariant non-trapping instructions to `pre` (capped to protect reg pressure).
+        let load_safe_at_pre = |mem: u32, addr: Val, offset: u64, width: u64| -> bool {
+            let Some(req_end) = offset.checked_add(width) else {
+                return false;
+            };
+            if checked_end_at_pre
+                .get(&(mem, addr))
+                .is_some_and(|&checked_end| checked_end >= req_end)
+            {
+                return true;
+            }
+            let (is64, min_bytes) = if mem == 0 {
+                (module.memory64, mem0_min_bytes)
+            } else if let Some(em) = module.extra_memories.get((mem - 1) as usize) {
+                (em.memory64, em.min_pages.saturating_mul(65_536))
+            } else {
+                return false;
+            };
+            let const_base = if is64 {
+                const_i64_vals.get(&addr).copied()
+            } else {
+                const_i32_vals.get(&addr).copied()
+            };
+            const_base.is_some_and(|base| {
+                base.checked_add(req_end)
+                    .is_some_and(|total| total <= min_bytes)
+            })
+        };
+
+        // Iteratively hoist loop-invariant non-trapping instructions to `pre`
+        // (pressure-adaptive cap: up to 24 when header register pressure is low, else 12).
+        let max_hoist = if ir.blocks[hdr as usize].params.len() <= LICM_LOW_PRESSURE_HDR_PARAMS {
+            LICM_MAX_HOIST_PER_LOOP_LOW_PRESSURE
+        } else {
+            LICM_MAX_HOIST_PER_LOOP
+        };
+        let hdr_has_params = !ir.blocks[hdr as usize].params.is_empty();
+        let mut hoisted_pre_const_i32: HashMap<i32, Val> = fx_map();
+        let mut hoisted_pre_const_i64: HashMap<i64, Val> = fx_map();
         let mut hoisted_count = 0usize;
         let mut progress = true;
-        while progress && hoisted_count < LICM_MAX_HOIST_PER_LOOP {
+        while progress && hoisted_count < max_hoist {
             progress = false;
             for &b in body {
                 let mut i = 0;
-                while i < ir.blocks[b as usize].insts.len()
-                    && hoisted_count < LICM_MAX_HOIST_PER_LOOP
-                {
+                while i < ir.blocks[b as usize].insts.len() && hoisted_count < max_hoist {
                     let inst = ir.blocks[b as usize].insts[i];
                     let can_hoist = match inst.op {
                         Op::GlobalGet(g) => {
@@ -323,6 +496,42 @@ pub(super) fn run_licm_with_guarded_preheader(
                                 && !written
                         }
                         Op::MemSize => !loop_grows_mem,
+                        Op::Load {
+                            kind, addr, offset, ..
+                        } => {
+                            // Never hoist loads out of stateless memory-polling spin loops
+                            // (`hdr.params.is_empty()`, e.g. signal-handler stop-word waits).
+                            hdr_has_params
+                                && !module.memory_shared
+                                && !loop_writes_all_mems
+                                && !loop_writes_mem0
+                                && load_safe_at_pre(0, addr, offset, kind.bytes())
+                        }
+                        Op::LoadMem {
+                            mem,
+                            kind,
+                            addr,
+                            offset,
+                        } => {
+                            let is_host_ro = mem != 0
+                                && module
+                                    .extra_memories
+                                    .get((mem - 1) as usize)
+                                    .is_some_and(|em| em.host_ro);
+                            let unmodified = is_host_ro
+                                || (hdr_has_params
+                                    && !loop_writes_all_mems
+                                    && if mem == 0 {
+                                        !loop_writes_mem0
+                                    } else if mem <= 64 {
+                                        (loop_writes_extra_mask & (1u64 << (mem - 1))) == 0
+                                    } else {
+                                        false
+                                    });
+                            !module.mem_is_shared(mem)
+                                && unmodified
+                                && load_safe_at_pre(mem, addr, offset, kind.bytes())
+                        }
                         Op::ArrayLen(arr) => known_nonnull_at_pre.contains(&arr),
                         Op::StructGet { ty, field, obj, .. } => {
                             known_nonnull_at_pre.contains(&obj)
@@ -353,6 +562,58 @@ pub(super) fn run_licm_with_guarded_preheader(
                             progress = true;
                             continue;
                         }
+                        // A read-only `Load`/`LoadMem` at a constant address (`ConstI32`/`ConstI64`
+                        // materialized inside the loop) can still hoist safely by cloning the
+                        // address constant into `pre` (cached per value).
+                        if matches!(inst.op, Op::Load { .. } | Op::LoadMem { .. })
+                            && ir.val_tys.len() < MAX_IR_VALS_PER_FN
+                        {
+                            let old_addr = match inst.op {
+                                Op::Load { addr, .. } | Op::LoadMem { addr, .. } => addr,
+                                _ => unreachable!(),
+                            };
+                            let new_addr = match ir.val_tys[old_addr.0 as usize] {
+                                Ty::I32 => const_i32_vals.get(&old_addr).copied().map(|c| {
+                                    let imm = c as u32 as i32;
+                                    *hoisted_pre_const_i32.entry(imm).or_insert_with(|| {
+                                        let cv = ir.push_val(Ty::I32);
+                                        def_block.push(pre);
+                                        ir.blocks[pre as usize].insts.push(Inst {
+                                            res: Some(cv),
+                                            op: Op::ConstI32(imm),
+                                        });
+                                        cv
+                                    })
+                                }),
+                                Ty::I64 => const_i64_vals.get(&old_addr).copied().map(|c| {
+                                    let imm = c as i64;
+                                    *hoisted_pre_const_i64.entry(imm).or_insert_with(|| {
+                                        let cv = ir.push_val(Ty::I64);
+                                        def_block.push(pre);
+                                        ir.blocks[pre as usize].insts.push(Inst {
+                                            res: Some(cv),
+                                            op: Op::ConstI64(imm),
+                                        });
+                                        cv
+                                    })
+                                }),
+                                _ => None,
+                            };
+                            if let Some(new_addr) = new_addr {
+                                let mut removed = ir.blocks[b as usize].insts.remove(i);
+                                match &mut removed.op {
+                                    Op::Load { addr, .. } | Op::LoadMem { addr, .. } => {
+                                        *addr = new_addr;
+                                    }
+                                    _ => unreachable!(),
+                                }
+                                ir.blocks[pre as usize].insts.push(removed);
+                                def_block[res.0 as usize] = pre;
+                                hoisted_count += 1;
+                                progress = true;
+                                continue;
+                            }
+                        }
                     }
                     i += 1;
                 }
@@ -360,6 +621,12 @@ pub(super) fn run_licm_with_guarded_preheader(
         }
         if allow_guarded_preheader {
             guarded_candidates.push((hdr, pre, body, body_set));
+        }
+        for (&imm, &cv) in &hoisted_pre_const_i32 {
+            const_i32_vals.insert(cv, u64::from(imm as u32));
+        }
+        for (&imm, &cv) in &hoisted_pre_const_i64 {
+            const_i64_vals.insert(cv, imm as u64);
         }
     }
 
@@ -1452,16 +1719,24 @@ pub(super) fn schedule_loop_fp_chains(ir: &mut IrFunc, dom: &CfgDom) -> bool {
     changed
 }
 
-/// Late pre-regalloc SSA live-range splitting around call-free natural loops.
+/// Late pre-regalloc SSA live-range splitting around call-free, GC-bump-allocating,
+/// GP-helper-only, and cold-call-bearing natural loops.
 ///
-/// When a non-constant value `v` defined outside a call-free natural loop `L` also crosses a
-/// call/helper clobber outside `L` (either before `L`'s unique preheader `ph` or after `L`),
-/// linear-scan regalloc would otherwise forbid `v` from using caller-saved registers inside `L`
-/// and force spills inside the inner loop when callee-saved registers are full. Inserting
-/// `v_loop = Op::Copy(v)` at the end of `ph` and rewriting `L`'s uses to `v_loop` lets `v_loop`
-/// live in a fast caller-saved register throughout `L` while coalescing to 0 bytes whenever `v`
-/// already fits in a callee-saved register. The same copy can serve the loop's exit paths up to
-/// the next call, including that call's arguments.
+/// 1. **Call-free / inline-GC-bump-alloc loops**: inline bump allocations (`StructNew`,
+///    `StructNewDefault`, `ArrayNewFixed`, `AnyConvertExtern`) preserve all caller-saved
+///    GP and FP/XMM registers on their fast path (spilling live roots only in the cold
+///    out-of-line GC stub) and do not create call safepoints. Splitting outside-clobbered
+///    loop-entering values via `v_loop = Op::Copy(v)` in the preheader lets them live in
+///    fast caller-saved registers throughout the loop.
+/// 2. **GP-helper-only loops** (`ArrayNew*`, bulk memory/table/array helpers, no full calls):
+///    helpers preserve all FP/XMM registers and do not create call safepoints, so FP/SIMD
+///    values and traced GC references crossing an outside full call can still be split at
+///    the preheader.
+/// 3. **Call-bearing loops with a call-free hot cycle** (cold/infrequent error or slow-path
+///    calls on conditional branches inside the loop): splits hot loop-entering values into
+///    loop-header/join block parameters initialized once in the preheader and reloaded from
+///    the original home ONLY on cold-to-hot re-entry edges, keeping the hot cycle completely
+///    free of caller-clobber spills and call-safepoint spills.
 pub(super) fn split_live_ranges_for_regalloc(
     ir: &mut IrFunc,
     dom: &CfgDom,
@@ -1475,12 +1750,18 @@ pub(super) fn split_live_ranges_for_regalloc(
         bg.check_deadline()?;
     }
 
-    let op_clobbers_caller = |op: &Op| -> bool {
+    // Full calls clobber BOTH caller-saved GP and caller-saved FP/XMM registers and establish
+    // `gc_call_safepoint_pos` (which forces traced GC refs to stack/callee-saved slots).
+    let op_is_full_call =
+        |op: &Op| -> bool { matches!(op, Op::Call { .. } | Op::CallIndirect { .. }) };
+    // Runtime helpers (bulk memory/table/array ops, dynamic array GC allocs, atomics) clobber
+    // caller-saved GP registers ONLY (zero FP/XMM clobbers, zero `gc_call_safepoint_pos`).
+    // Inline GC bump allocations (`StructNew`, `StructNewDefault`, `ArrayNewFixed`,
+    // `AnyConvertExtern`) emit ZERO clobbers and ZERO call safepoints.
+    let op_is_gp_helper = |op: &Op| -> bool {
         matches!(
             op,
-            Op::Call { .. }
-                | Op::CallIndirect { .. }
-                | Op::MemGrow(_)
+            Op::MemGrow(_)
                 | Op::MemGrowIdx { .. }
                 | Op::MemCopy { .. }
                 | Op::MemCopyIdx { .. }
@@ -1491,14 +1772,19 @@ pub(super) fn split_live_ranges_for_regalloc(
                 | Op::TableCopy { .. }
                 | Op::TableGrow { .. }
                 | Op::TableFill { .. }
+                | Op::ArrayNew { .. }
+                | Op::ArrayNewDefault { .. }
+                | Op::ArrayNewData { .. }
+                | Op::ArrayNewElem { .. }
                 | Op::ArrayFill { .. }
                 | Op::ArrayCopy { .. }
                 | Op::ArrayInitData { .. }
                 | Op::ArrayInitElem { .. }
                 | Op::AtomicWait { .. }
                 | Op::AtomicNotify { .. }
-        ) || op.is_gc_alloc()
+        )
     };
+    let op_clobbers_gp = |op: &Op| -> bool { op_is_full_call(op) || op_is_gp_helper(op) };
     let term_clobbers_caller = |term: &Term| -> bool {
         matches!(
             term,
@@ -1509,29 +1795,42 @@ pub(super) fn split_live_ranges_for_regalloc(
         )
     };
 
-    // 1. Identify blocks with call/helper clobbers (fast exit if function is call-free).
-    let mut blk_has_call = vec![false; n_blocks];
-    let mut last_call_slot = vec![0usize; n_blocks];
-    let mut call_blocks: Vec<u32> = Vec::new();
+    // 1. Identify blocks with full-call vs GP-helper clobbers (fast exit if function has none).
+    let mut blk_has_full_call = vec![false; n_blocks];
+    let mut last_full_call_slot = vec![0usize; n_blocks];
+    let mut full_call_blocks: Vec<u32> = Vec::new();
+    let mut blk_has_gp_clob = vec![false; n_blocks];
+    let mut last_gp_clob_slot = vec![0usize; n_blocks];
+    let mut gp_clob_blocks: Vec<u32> = Vec::new();
     for &b in &dom.rpo {
         let bi = b as usize;
         let bb = &ir.blocks[bi];
-        let mut last = 0usize;
+        let mut last_full = 0usize;
+        let mut last_gp = 0usize;
         for (ii, inst) in bb.insts.iter().enumerate() {
-            if op_clobbers_caller(&inst.op) {
-                last = ii + 1;
+            if op_is_full_call(&inst.op) {
+                last_full = ii + 1;
+                last_gp = ii + 1;
+            } else if op_is_gp_helper(&inst.op) {
+                last_gp = ii + 1;
             }
         }
         if term_clobbers_caller(&bb.term) {
-            last = usize::MAX;
+            last_full = usize::MAX;
+            last_gp = usize::MAX;
         }
-        if last != 0 {
-            blk_has_call[bi] = true;
-            last_call_slot[bi] = last;
-            call_blocks.push(b);
+        if last_full != 0 {
+            blk_has_full_call[bi] = true;
+            last_full_call_slot[bi] = last_full;
+            full_call_blocks.push(b);
+        }
+        if last_gp != 0 {
+            blk_has_gp_clob[bi] = true;
+            last_gp_clob_slot[bi] = last_gp;
+            gp_clob_blocks.push(b);
         }
     }
-    if call_blocks.is_empty() {
+    if gp_clob_blocks.is_empty() {
         return Ok(false);
     }
 
@@ -1564,6 +1863,10 @@ pub(super) fn split_live_ranges_for_regalloc(
                         | Op::ConstF32(_)
                         | Op::ConstF64(_)
                         | Op::ConstV128(_)
+                        | Op::GcNull
+                        | Op::ExternNull
+                        | Op::GcConstI31(_)
+                        | Op::ExternConstI31(_)
                 );
             }
             match inst.op {
@@ -1583,9 +1886,182 @@ pub(super) fn split_live_ranges_for_regalloc(
         });
     }
 
-    // 3. Visit loop headers in RPO (outermost call-free loops first).
+    let track_ref_kinds = ir.uses_gc && ir.val_ref_kinds.len() == ir.val_tys.len();
+    let alloc_split_val = |ir: &mut IrFunc,
+                           orig: Val,
+                           blk: u32,
+                           slot: usize,
+                           def_blk: &mut Vec<u32>,
+                           def_slot: &mut Vec<usize>,
+                           is_const: &mut Vec<bool>,
+                           total_uses: &mut Vec<u32>,
+                           body_use_cnt: &mut Vec<u32>|
+     -> Val {
+        let ty = ir.val_tys[orig.0 as usize];
+        let nv = Val(ir.val_tys.len() as u32);
+        ir.val_tys.push(ty);
+        if track_ref_kinds {
+            let rk = ir.val_ref_kinds[orig.0 as usize];
+            ir.val_ref_kinds.push(rk);
+        }
+        def_blk.push(blk);
+        def_slot.push(slot);
+        is_const.push(false);
+        total_uses.push(0);
+        body_use_cnt.push(0);
+        nv
+    };
+
+    let remap_val = |v: &mut Val, map: &HashMap<Val, Val>| {
+        if let Some(&nv) = map.get(v) {
+            *v = nv;
+        }
+    };
+    let clone_remapped_range =
+        |pool: &mut Vec<Val>, r: ValRange, map: &HashMap<Val, Val>| -> ValRange {
+            let s = r.start as usize;
+            let e = s + r.len as usize;
+            if !pool[s..e].iter().any(|v| map.contains_key(v)) {
+                return r;
+            }
+            if pool.len().saturating_add(r.len as usize) > MAX_VAL_POOL_PER_FN {
+                return r;
+            }
+            let new_start = pool.len() as u32;
+            pool.reserve(r.len as usize);
+            for idx in s..e {
+                let v = pool[idx];
+                pool.push(map.get(&v).copied().unwrap_or(v));
+            }
+            ValRange {
+                start: new_start,
+                len: r.len,
+            }
+        };
+    let append_to_range = |pool: &mut Vec<Val>, r: ValRange, extra: &[Val]| -> ValRange {
+        let s = r.start as usize;
+        let e = s + r.len as usize;
+        let new_start = pool.len() as u32;
+        let new_len = r.len as usize + extra.len();
+        pool.reserve(new_len);
+        for idx in s..e {
+            let v = pool[idx];
+            pool.push(v);
+        }
+        pool.extend_from_slice(extra);
+        ValRange {
+            start: new_start,
+            len: new_len as u32,
+        }
+    };
+    let remap_block_slice =
+        |ir: &mut IrFunc, b: u32, stop: Option<usize>, split_map: &HashMap<Val, Val>| {
+            let bb = &mut ir.blocks[b as usize];
+            let end = stop.unwrap_or(bb.insts.len());
+            for inst in &mut bb.insts[..end] {
+                remap_op_uses_map(&mut inst.op, split_map);
+                match &mut inst.op {
+                    Op::Call { args, .. }
+                    | Op::CallIndirect { args, .. }
+                    | Op::ExnAlloc { args, .. }
+                    | Op::SlpWideChain { args, .. }
+                    | Op::SimdOuterLoop { args, .. }
+                    | Op::StructNew { fields: args, .. }
+                    | Op::ArrayNewFixed { elems: args, .. } => {
+                        *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(at) = stop {
+                // Arguments are read before a normal call clobbers the registers.
+                // Results and the rest of the block use the original homes.
+                match &mut bb.insts[at].op {
+                    Op::Call { args, .. } => {
+                        *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
+                    }
+                    Op::CallIndirect { idx, args, .. } => {
+                        remap_val(idx, split_map);
+                        *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            match &mut bb.term {
+                Term::Jump { args, .. } => {
+                    *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
+                }
+                Term::BranchIf {
+                    cond,
+                    then_args,
+                    else_args,
+                    ..
+                } => {
+                    remap_val(cond, split_map);
+                    *then_args = clone_remapped_range(&mut ir.val_pool, *then_args, split_map);
+                    *else_args = clone_remapped_range(&mut ir.val_pool, *else_args, split_map);
+                }
+                Term::CmpBranch {
+                    kind,
+                    a,
+                    b,
+                    then_args,
+                    else_args,
+                    ..
+                } => {
+                    remap_val(a, split_map);
+                    if !matches!(kind, CmpBranchKind::I32Imm(..) | CmpBranchKind::I64Imm(..)) {
+                        remap_val(b, split_map);
+                    } else {
+                        *b = *a;
+                    }
+                    *then_args = clone_remapped_range(&mut ir.val_pool, *then_args, split_map);
+                    *else_args = clone_remapped_range(&mut ir.val_pool, *else_args, split_map);
+                }
+                Term::BrTable { idx, table_idx } => {
+                    remap_val(idx, split_map);
+                    let bt = &mut ir.br_tables[*table_idx as usize];
+                    let mut range_map: Vec<(ValRange, ValRange)> = Vec::new();
+                    for &mut (_, ref mut uargs) in &mut bt.unique_edges {
+                        let old = *uargs;
+                        let new = clone_remapped_range(&mut ir.val_pool, old, split_map);
+                        if new != old {
+                            *uargs = new;
+                            range_map.push((old, new));
+                        }
+                    }
+                    if !range_map.is_empty() {
+                        for &mut (_, ref mut targs) in &mut bt.targets {
+                            if let Some(&(_, nr)) = range_map.iter().find(|&&(o, _)| o == *targs) {
+                                *targs = nr;
+                            }
+                        }
+                        if let Some(&(_, nr)) = range_map.iter().find(|&&(o, _)| o == bt.default.1)
+                        {
+                            bt.default.1 = nr;
+                        }
+                    }
+                }
+                Term::Return { vals } => {
+                    *vals = clone_remapped_range(&mut ir.val_pool, *vals, split_map);
+                }
+                // Catch-edge arguments are used after the call clobber.
+                Term::ReturnCall { .. }
+                | Term::ReturnCallIndirect { .. }
+                | Term::CallCatch { .. }
+                | Term::CallIndirectCatch { .. }
+                | Term::ThrowActive
+                | Term::Unreachable => {}
+            }
+        };
+
+    // 3. Visit loop headers in RPO (outermost loops first).
     let mut in_body = vec![false; n_blocks];
+    let mut in_hot = vec![false; n_blocks];
+    let mut is_phi = vec![false; n_blocks];
     let mut body_blocks: Vec<u32> = Vec::new();
+    let mut hot_blocks: Vec<u32> = Vec::new();
     let mut exit_blocks: Vec<(u32, Option<usize>)> = Vec::new();
     let mut reaches_ph = vec![false; n_blocks];
     let mut body_use_cnt = vec![0u32; n_init_vals];
@@ -1593,6 +2069,8 @@ pub(super) fn split_live_ranges_for_regalloc(
     let mut changed = false;
     let mut total_splits = 0usize;
     const MAX_SPLITS_PER_LOOP: usize = 16;
+    const MAX_COLD_SPLITS_PER_LOOP: usize = 8;
+    const MAX_COLD_PHI_BLOCKS: usize = 4;
     const MAX_SPLITS_PER_FN: usize = 128;
     const MAX_EXIT_BLOCKS_PER_LOOP: usize = 16;
     const MAX_EXIT_EDGES_PER_LOOP: usize = 256;
@@ -1628,7 +2106,7 @@ pub(super) fn split_live_ranges_for_regalloc(
         in_body[h as usize] = true;
         body_blocks.push(h);
         let mut wl = Vec::new();
-        for l in latches {
+        for &l in &latches {
             if !in_body[l as usize] {
                 in_body[l as usize] = true;
                 body_blocks.push(l);
@@ -1643,21 +2121,6 @@ pub(super) fn split_live_ranges_for_regalloc(
                     wl.push(p);
                 }
             }
-        }
-
-        // Require the entire natural loop body to be free of call/helper clobbers.
-        let mut loop_has_call = false;
-        for &b in &body_blocks {
-            if blk_has_call[b as usize] {
-                loop_has_call = true;
-                break;
-            }
-        }
-        if loop_has_call {
-            for &b in &body_blocks {
-                in_body[b as usize] = false;
-            }
-            continue;
         }
 
         // Require a unique non-loop preheader `ph` dominating `h` and safe for appending copies.
@@ -1694,30 +2157,17 @@ pub(super) fn split_live_ranges_for_regalloc(
             continue;
         }
 
-        // Count uses inside `body_blocks`.
-        body_used_vals.clear();
+        let mut loop_has_full_call = false;
+        let mut loop_has_gp_clob = false;
         for &b in &body_blocks {
-            let bb = &ir.blocks[b as usize];
-            for inst in &bb.insts {
-                inst.op.for_each_use(&ir.val_pool, |v| {
-                    let vi = v.0 as usize;
-                    if vi < body_use_cnt.len() {
-                        if body_use_cnt[vi] == 0 {
-                            body_used_vals.push(v);
-                        }
-                        body_use_cnt[vi] = body_use_cnt[vi].saturating_add(1);
-                    }
-                });
+            if blk_has_full_call[b as usize] {
+                loop_has_full_call = true;
+                loop_has_gp_clob = true;
+                break;
             }
-            bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
-                let vi = v.0 as usize;
-                if vi < body_use_cnt.len() {
-                    if body_use_cnt[vi] == 0 {
-                        body_used_vals.push(v);
-                    }
-                    body_use_cnt[vi] = body_use_cnt[vi].saturating_add(1);
-                }
-            });
+            if blk_has_gp_clob[b as usize] {
+                loop_has_gp_clob = true;
+            }
         }
 
         // Mark all blocks that can reach `ph` (used to detect calls between `def_blk[v]` and `ph`).
@@ -1734,281 +2184,647 @@ pub(super) fn split_live_ranges_for_regalloc(
                 }
             }
         }
-        let call_before_ph_blocks: Vec<u32> = call_blocks
+        let full_call_before_ph: Vec<u32> = full_call_blocks
             .iter()
             .copied()
             .filter(|&c| reaches_ph[c as usize])
             .collect();
-        let outside_call_blocks: Vec<u32> = call_blocks
+        let gp_clob_before_ph: Vec<u32> = gp_clob_blocks
+            .iter()
+            .copied()
+            .filter(|&c| reaches_ph[c as usize])
+            .collect();
+        let outside_full_calls: Vec<u32> = full_call_blocks
+            .iter()
+            .copied()
+            .filter(|&c| !in_body[c as usize])
+            .collect();
+        let outside_gp_clobs: Vec<u32> = gp_clob_blocks
             .iter()
             .copied()
             .filter(|&c| !in_body[c as usize])
             .collect();
 
-        // Filter candidates defined outside `body` that cross a call outside `body`.
-        let mut candidates: Vec<(u32, u32)> = Vec::new();
-        for &v in &body_used_vals {
-            let vi = v.0 as usize;
-            if is_const[vi] {
-                continue;
-            }
-            let db = def_blk[vi];
-            if db == u32::MAX || in_body[db as usize] || !dom.dominates(db, ph) {
-                continue;
-            }
-            let crosses_call_before_ph = (blk_has_call[db as usize]
-                && last_call_slot[db as usize] > def_slot[vi])
-                || call_before_ph_blocks
-                    .iter()
-                    .any(|&c| c != db && dom.dominates(db, c));
-            let used_outside = total_uses[vi] > body_use_cnt[vi];
-            let crosses_call_outside = used_outside
-                && outside_call_blocks
-                    .iter()
-                    .any(|&c| c != db && dom.dominates(db, c));
-            if crosses_call_before_ph || crosses_call_outside {
-                candidates.push((u32::MAX - body_use_cnt[vi], v.0));
-            }
-        }
-        // Reset per-loop scratch flags early.
-        for &b in &reach_list {
-            reaches_ph[b as usize] = false;
-        }
-        for &v in &body_used_vals {
-            body_use_cnt[v.0 as usize] = 0;
-        }
-
-        if candidates.is_empty() {
-            for &b in &body_blocks {
-                in_body[b as usize] = false;
-            }
-            continue;
-        }
-
-        // Split the hottest values first (descending in-loop use count, deterministic tiebreak).
-        crate::x64::sort::sort_u32_pairs(&mut candidates);
-        let cap = MAX_SPLITS_PER_LOOP.min(MAX_SPLITS_PER_FN - total_splits);
-        candidates.truncate(cap);
-
-        let mut split_map: HashMap<Val, Val> = HashMap::default();
-        for &(_, v_raw) in &candidates {
-            let v = Val(v_raw);
-            if ir.val_tys.len() >= MAX_IR_VALS_PER_FN {
-                break;
-            }
-            let ty = ir.val_tys[v.0 as usize];
-            let nv = Val(ir.val_tys.len() as u32);
-            ir.val_tys.push(ty);
-            ir.blocks[ph as usize].insts.push(Inst {
-                res: Some(nv),
-                op: Op::Copy(v),
-            });
-            let slot = ir.blocks[ph as usize].insts.len();
-            def_blk.push(ph);
-            def_slot.push(slot);
-            is_const.push(false);
-            total_uses.push(0);
-            body_use_cnt.push(0);
-            split_map.insert(v, nv);
-            total_splits += 1;
-            changed = true;
-        }
-
-        if !split_map.is_empty() {
-            // Extend the copies along exits whose predecessors all still have
-            // the copies live. A join reachable through a call or an outside
-            // edge must keep using the original values.
-            exit_blocks.clear();
-            let mut frontier = body_blocks.clone();
-            let mut next = 0;
-            let mut edges_left = MAX_EXIT_EDGES_PER_LOOP;
-            'walk: while next < frontier.len() && exit_blocks.len() < MAX_EXIT_BLOCKS_PER_LOOP {
-                let predecessor = frontier[next];
-                next += 1;
-                for &exit in dom.succs(predecessor) {
-                    if edges_left == 0 {
-                        break 'walk;
+        // ---- Case 3: Call-bearing / helper-bearing loop with a call-free hot cycle ----
+        // If `h` itself has no call/helper clobbers and a call-free cycle `h -> ... -> latch -> h`
+        // exists inside `body_blocks`, split hot loop-entering values into SSA block parameters
+        // across the hot subgraph, reloading from the original home ONLY on cold-to-hot edges.
+        let mut did_cold_call_split = false;
+        if loop_has_gp_clob
+            && !blk_has_gp_clob[h as usize]
+            && dom.rpo.len() == n_blocks
+            && matches!(
+                ir.blocks[ph as usize].term,
+                Term::Jump { .. } | Term::BranchIf { .. } | Term::CmpBranch { .. }
+            )
+        {
+            hot_blocks.clear();
+            in_hot[h as usize] = true;
+            hot_blocks.push(h);
+            let mut hwl = vec![h];
+            while let Some(u) = hwl.pop() {
+                for &s in dom.succs(u) {
+                    if in_body[s as usize] && !blk_has_gp_clob[s as usize] && !in_hot[s as usize] {
+                        in_hot[s as usize] = true;
+                        hot_blocks.push(s);
+                        hwl.push(s);
                     }
-                    edges_left -= 1;
-                    let b = exit as usize;
-                    if in_body[b]
-                        || ir.blocks[b].is_loop_header
-                        || !dom.dominates(h, exit)
-                        || dom.preds(exit).iter().any(|&p| !in_body[p as usize])
-                        || exit_blocks.iter().any(|&(seen, _)| seen == exit)
+                }
+            }
+            let has_hot_cycle =
+                latches.iter().any(|&l| in_hot[l as usize]) && hot_blocks.len() < body_blocks.len();
+            if has_hot_cycle {
+                // Sort `hot_blocks` in RPO order so the SSA reaching-def fixpoint converges fast.
+                hot_blocks.sort_unstable_by_key(|&b| dom.rpo_pos[b as usize]);
+
+                // Minimal SSA phi placement over `hot_blocks`:
+                // `h` is always a phi (entry from `ph` + backedges), and any hot block with a
+                // predecessor in `cold_set = body_blocks \ hot_blocks` is a phi.
+                let mut phi_blocks: Vec<u32> = Vec::new();
+                is_phi[h as usize] = true;
+                phi_blocks.push(h);
+                for &b in &hot_blocks {
+                    if b != h
+                        && dom
+                            .preds(b)
+                            .iter()
+                            .any(|&p| in_body[p as usize] && !in_hot[p as usize])
                     {
-                        continue;
-                    }
-                    let stop = ir.blocks[b]
-                        .insts
-                        .iter()
-                        .position(|inst| op_clobbers_caller(&inst.op));
-                    exit_blocks.push((exit, stop));
-                    if stop.is_none() && !term_clobbers_caller(&ir.blocks[b].term) {
-                        in_body[b] = true;
-                        frontier.push(exit);
-                    }
-                    if exit_blocks.len() == MAX_EXIT_BLOCKS_PER_LOOP {
-                        break;
+                        is_phi[b as usize] = true;
+                        phi_blocks.push(b);
                     }
                 }
-            }
-            // Extending a hot loop's ranges can increase register pressure.
-            // Do it only if a split value reaches a call as an argument.
-            let feeds_call = exit_blocks.iter().any(|&(b, stop)| {
-                stop.is_some_and(|at| match ir.blocks[b as usize].insts[at].op {
-                    Op::Call { args, .. } | Op::CallIndirect { args, .. } => ir
-                        .pool_slice(args)
-                        .iter()
-                        .any(|arg| split_map.contains_key(arg)),
-                    _ => false,
-                })
-            });
-            if !feeds_call {
-                for (b, _) in exit_blocks.drain(..) {
-                    in_body[b as usize] = false;
+                let mut reach = vec![u32::MAX; n_blocks];
+                for &jb in &phi_blocks {
+                    reach[jb as usize] = jb;
                 }
-            }
-
-            // Clone any modified `ValRange` slice so shared
-            // pool slices outside the loop can never be mutated.
-            let remap_val = |v: &mut Val, map: &HashMap<Val, Val>| {
-                if let Some(&nv) = map.get(v) {
-                    *v = nv;
-                }
-            };
-            let clone_remapped_range =
-                |pool: &mut Vec<Val>, r: ValRange, map: &HashMap<Val, Val>| -> ValRange {
-                    let s = r.start as usize;
-                    let e = s + r.len as usize;
-                    if !pool[s..e].iter().any(|v| map.contains_key(v)) {
-                        return r;
-                    }
-                    if pool.len().saturating_add(r.len as usize) > MAX_VAL_POOL_PER_FN {
-                        return r;
-                    }
-                    let new_start = pool.len() as u32;
-                    pool.reserve(r.len as usize);
-                    for idx in s..e {
-                        let v = pool[idx];
-                        pool.push(map.get(&v).copied().unwrap_or(v));
-                    }
-                    ValRange {
-                        start: new_start,
-                        len: r.len,
-                    }
-                };
-            for (b, stop) in body_blocks
-                .iter()
-                .map(|&b| (b, None))
-                .chain(exit_blocks.iter().copied())
-            {
-                let bb = &mut ir.blocks[b as usize];
-                let end = stop.unwrap_or(bb.insts.len());
-                for inst in &mut bb.insts[..end] {
-                    remap_op_uses_map(&mut inst.op, &split_map);
-                    match &mut inst.op {
-                        Op::Call { args, .. }
-                        | Op::CallIndirect { args, .. }
-                        | Op::ExnAlloc { args, .. }
-                        | Op::SlpWideChain { args, .. }
-                        | Op::SimdOuterLoop { args, .. }
-                        | Op::StructNew { fields: args, .. }
-                        | Op::ArrayNewFixed { elems: args, .. } => {
-                            *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
+                let mut fix_changed = true;
+                let mut fix_ok = true;
+                while fix_changed && phi_blocks.len() <= MAX_COLD_PHI_BLOCKS {
+                    fix_changed = false;
+                    for &b in &hot_blocks {
+                        if is_phi[b as usize] {
+                            continue;
                         }
-                        _ => {}
-                    }
-                }
-                if let Some(at) = stop {
-                    // Arguments are read before a normal call clobbers the
-                    // registers. Results and the rest of the block use homes.
-                    match &mut bb.insts[at].op {
-                        Op::Call { args, .. } => {
-                            *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
-                        }
-                        Op::CallIndirect { idx, args, .. } => {
-                            remap_val(idx, &split_map);
-                            *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-                match &mut bb.term {
-                    Term::Jump { args, .. } => {
-                        *args = clone_remapped_range(&mut ir.val_pool, *args, &split_map);
-                    }
-                    Term::BranchIf {
-                        cond,
-                        then_args,
-                        else_args,
-                        ..
-                    } => {
-                        remap_val(cond, &split_map);
-                        *then_args = clone_remapped_range(&mut ir.val_pool, *then_args, &split_map);
-                        *else_args = clone_remapped_range(&mut ir.val_pool, *else_args, &split_map);
-                    }
-                    Term::CmpBranch {
-                        kind,
-                        a,
-                        b,
-                        then_args,
-                        else_args,
-                        ..
-                    } => {
-                        remap_val(a, &split_map);
-                        if !matches!(kind, CmpBranchKind::I32Imm(..) | CmpBranchKind::I64Imm(..)) {
-                            remap_val(b, &split_map);
-                        } else {
-                            *b = *a;
-                        }
-                        *then_args = clone_remapped_range(&mut ir.val_pool, *then_args, &split_map);
-                        *else_args = clone_remapped_range(&mut ir.val_pool, *else_args, &split_map);
-                    }
-                    Term::BrTable { idx, table_idx } => {
-                        remap_val(idx, &split_map);
-                        let bt = &mut ir.br_tables[*table_idx as usize];
-                        let mut range_map: Vec<(ValRange, ValRange)> = Vec::new();
-                        for &mut (_, ref mut uargs) in &mut bt.unique_edges {
-                            let old = *uargs;
-                            let new = clone_remapped_range(&mut ir.val_pool, old, &split_map);
-                            if new != old {
-                                *uargs = new;
-                                range_map.push((old, new));
+                        let mut uniq = u32::MAX;
+                        let mut conflict = false;
+                        for &p in dom.preds(b) {
+                            if !in_hot[p as usize] {
+                                fix_ok = false;
+                                break;
+                            }
+                            let rp = reach[p as usize];
+                            if rp == u32::MAX {
+                                continue;
+                            }
+                            if uniq == u32::MAX {
+                                uniq = rp;
+                            } else if uniq != rp {
+                                conflict = true;
+                                break;
                             }
                         }
-                        if !range_map.is_empty() {
-                            for &mut (_, ref mut targs) in &mut bt.targets {
-                                if let Some(&(_, nr)) =
-                                    range_map.iter().find(|&&(o, _)| o == *targs)
-                                {
-                                    *targs = nr;
+                        if !fix_ok {
+                            break;
+                        }
+                        if conflict {
+                            is_phi[b as usize] = true;
+                            phi_blocks.push(b);
+                            reach[b as usize] = b;
+                            fix_changed = true;
+                            if phi_blocks.len() > MAX_COLD_PHI_BLOCKS {
+                                break;
+                            }
+                        } else if uniq != u32::MAX && reach[b as usize] != uniq {
+                            reach[b as usize] = uniq;
+                            fix_changed = true;
+                        }
+                    }
+                }
+                let all_hot_resolved = fix_ok
+                    && phi_blocks.len() <= MAX_COLD_PHI_BLOCKS
+                    && hot_blocks.iter().all(|&b| reach[b as usize] != u32::MAX);
+
+                // Collect unique predecessors of all `phi_blocks` and verify simple terminators.
+                let mut cold_exit_blks: Vec<u32> = Vec::new();
+                let mut phi_pred_blks: Vec<u32> = Vec::new();
+                let mut edges_ok = all_hot_resolved;
+                if edges_ok {
+                    for &jb in &phi_blocks {
+                        for &p in dom.preds(jb) {
+                            if jb != h && !in_body[p as usize] {
+                                edges_ok = false;
+                                break;
+                            }
+                            if !matches!(
+                                ir.blocks[p as usize].term,
+                                Term::Jump { .. } | Term::BranchIf { .. } | Term::CmpBranch { .. }
+                            ) {
+                                edges_ok = false;
+                                break;
+                            }
+                            if !phi_pred_blks.contains(&p) {
+                                phi_pred_blks.push(p);
+                            }
+                            if in_body[p as usize]
+                                && !in_hot[p as usize]
+                                && !cold_exit_blks.contains(&p)
+                            {
+                                cold_exit_blks.push(p);
+                            }
+                        }
+                        if !edges_ok {
+                            break;
+                        }
+                    }
+                }
+
+                if edges_ok && !cold_exit_blks.is_empty() {
+                    // Count uses inside `hot_blocks` and GP pressure across the loop.
+                    body_used_vals.clear();
+                    for &b in &hot_blocks {
+                        let bb = &ir.blocks[b as usize];
+                        for inst in &bb.insts {
+                            inst.op.for_each_use(&ir.val_pool, |v| {
+                                let vi = v.0 as usize;
+                                if vi < body_use_cnt.len() {
+                                    if body_use_cnt[vi] == 0 {
+                                        body_used_vals.push(v);
+                                    }
+                                    body_use_cnt[vi] = body_use_cnt[vi].saturating_add(1);
+                                }
+                            });
+                        }
+                        bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
+                            let vi = v.0 as usize;
+                            if vi < body_use_cnt.len() {
+                                if body_use_cnt[vi] == 0 {
+                                    body_used_vals.push(v);
+                                }
+                                body_use_cnt[vi] = body_use_cnt[vi].saturating_add(1);
+                            }
+                        });
+                    }
+                    let hdr_gp_params = ir.blocks[h as usize]
+                        .params
+                        .iter()
+                        .filter(|&&p| ir.val_tys[p.0 as usize].is_gp())
+                        .count();
+                    let outside_gp_used = body_used_vals
+                        .iter()
+                        .filter(|&&v| {
+                            let vi = v.0 as usize;
+                            !is_const[vi]
+                                && ir.val_tys[vi].is_gp()
+                                && def_blk[vi] != u32::MAX
+                                && !in_body[def_blk[vi] as usize]
+                                && dom.dominates(def_blk[vi], ph)
+                        })
+                        .count();
+                    let gp_pressure_across_cold = hdr_gp_params + outside_gp_used;
+
+                    let mut candidates: Vec<(u32, u32)> = Vec::new();
+                    for &v in &body_used_vals {
+                        let vi = v.0 as usize;
+                        if is_const[vi] {
+                            continue;
+                        }
+                        let db = def_blk[vi];
+                        if db == u32::MAX || in_body[db as usize] || !dom.dominates(db, ph) {
+                            continue;
+                        }
+                        let ty = ir.val_tys[vi];
+                        let is_fp = ty.is_fp();
+                        let is_traced = ir.uses_gc && ir.val_ref_kind(v).is_traced();
+                        if is_fp && !loop_has_full_call {
+                            // GP helpers in `cold_set` do not clobber FP/XMM; handle via
+                            // lightweight preheader split below if `v` crosses an outside call.
+                            continue;
+                        }
+                        let crosses_outside = if is_fp {
+                            (blk_has_full_call[db as usize]
+                                && last_full_call_slot[db as usize] > def_slot[vi])
+                                || full_call_before_ph
+                                    .iter()
+                                    .any(|&c| c != db && dom.dominates(db, c))
+                                || (total_uses[vi] > body_use_cnt[vi]
+                                    && outside_full_calls
+                                        .iter()
+                                        .any(|&c| c != db && dom.dominates(db, c)))
+                        } else {
+                            (blk_has_gp_clob[db as usize]
+                                && last_gp_clob_slot[db as usize] > def_slot[vi])
+                                || gp_clob_before_ph
+                                    .iter()
+                                    .any(|&c| c != db && dom.dominates(db, c))
+                                || (total_uses[vi] > body_use_cnt[vi]
+                                    && outside_gp_clobs
+                                        .iter()
+                                        .any(|&c| c != db && dom.dominates(db, c)))
+                        };
+                        let priority_tier = if is_fp || (is_traced && loop_has_full_call) {
+                            0u32
+                        } else if gp_pressure_across_cold >= 4
+                            || (body_use_cnt[vi] >= 2 && crosses_outside)
+                        {
+                            1u32
+                        } else {
+                            continue;
+                        };
+                        let key = (priority_tier << 24)
+                            | (0x00ff_ffffu32.saturating_sub(body_use_cnt[vi].min(0x00ff_ffff)));
+                        candidates.push((key, v.0));
+                    }
+                    for &v in &body_used_vals {
+                        body_use_cnt[v.0 as usize] = 0;
+                    }
+
+                    if !candidates.is_empty() {
+                        crate::x64::sort::sort_u32_pairs(&mut candidates);
+                        let rem = MAX_SPLITS_PER_FN.saturating_sub(total_splits);
+                        let cap = MAX_COLD_SPLITS_PER_LOOP.min(rem);
+                        candidates.truncate(cap);
+
+                        let n_cand = candidates.len();
+                        let new_vals_needed =
+                            n_cand * (1 + phi_blocks.len() + cold_exit_blks.len());
+                        let mut pool_needed = 0usize;
+                        for &p in &phi_pred_blks {
+                            match ir.blocks[p as usize].term {
+                                Term::Jump { target, args } if is_phi[target.0 as usize] => {
+                                    pool_needed += args.len as usize + n_cand;
+                                }
+                                Term::BranchIf {
+                                    then_bb,
+                                    then_args,
+                                    else_bb,
+                                    else_args,
+                                    ..
+                                }
+                                | Term::CmpBranch {
+                                    then_bb,
+                                    then_args,
+                                    else_bb,
+                                    else_args,
+                                    ..
+                                } => {
+                                    if is_phi[then_bb.0 as usize] {
+                                        pool_needed += then_args.len as usize + n_cand;
+                                    }
+                                    if is_phi[else_bb.0 as usize] {
+                                        pool_needed += else_args.len as usize + n_cand;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if ir.val_tys.len().saturating_add(new_vals_needed) <= MAX_IR_VALS_PER_FN
+                            && ir.val_pool.len().saturating_add(pool_needed) <= MAX_VAL_POOL_PER_FN
+                        {
+                            let cand_vals: Vec<Val> =
+                                candidates.iter().map(|&(_, vr)| Val(vr)).collect();
+
+                            // 1. Preheader copies `v_init = Copy(v)`.
+                            let mut init_vals = Vec::with_capacity(n_cand);
+                            for &v in &cand_vals {
+                                let slot = ir.blocks[ph as usize].insts.len() + 1;
+                                let nv = alloc_split_val(
+                                    ir,
+                                    v,
+                                    ph,
+                                    slot,
+                                    &mut def_blk,
+                                    &mut def_slot,
+                                    &mut is_const,
+                                    &mut total_uses,
+                                    &mut body_use_cnt,
+                                );
+                                ir.blocks[ph as usize].insts.push(Inst {
+                                    res: Some(nv),
+                                    op: Op::Copy(v),
+                                });
+                                init_vals.push(nv);
+                            }
+
+                            // 2. Block parameters on each `j in phi_blocks`.
+                            let mut phi_idx_by_blk = vec![usize::MAX; n_blocks];
+                            let mut phi_params: Vec<Vec<Val>> =
+                                Vec::with_capacity(phi_blocks.len());
+                            let mut phi_maps: Vec<HashMap<Val, Val>> =
+                                Vec::with_capacity(phi_blocks.len());
+                            for (pi, &jb) in phi_blocks.iter().enumerate() {
+                                phi_idx_by_blk[jb as usize] = pi;
+                                let mut pvs = Vec::with_capacity(n_cand);
+                                let mut map: HashMap<Val, Val> = HashMap::default();
+                                for &v in &cand_vals {
+                                    let pv = alloc_split_val(
+                                        ir,
+                                        v,
+                                        jb,
+                                        0,
+                                        &mut def_blk,
+                                        &mut def_slot,
+                                        &mut is_const,
+                                        &mut total_uses,
+                                        &mut body_use_cnt,
+                                    );
+                                    ir.blocks[jb as usize].params.push(pv);
+                                    pvs.push(pv);
+                                    map.insert(v, pv);
+                                }
+                                phi_params.push(pvs);
+                                phi_maps.push(map);
+                            }
+
+                            // 3. Cold-path reloads `v_reload = Copy(v)` at end of each `c in cold_exit_blks`.
+                            let mut cold_idx_by_blk = vec![usize::MAX; n_blocks];
+                            let mut cold_reloads: Vec<Vec<Val>> =
+                                Vec::with_capacity(cold_exit_blks.len());
+                            for (ci, &cb) in cold_exit_blks.iter().enumerate() {
+                                cold_idx_by_blk[cb as usize] = ci;
+                                let mut rvs = Vec::with_capacity(n_cand);
+                                for &v in &cand_vals {
+                                    let slot = ir.blocks[cb as usize].insts.len() + 1;
+                                    let rv = alloc_split_val(
+                                        ir,
+                                        v,
+                                        cb,
+                                        slot,
+                                        &mut def_blk,
+                                        &mut def_slot,
+                                        &mut is_const,
+                                        &mut total_uses,
+                                        &mut body_use_cnt,
+                                    );
+                                    ir.blocks[cb as usize].insts.push(Inst {
+                                        res: Some(rv),
+                                        op: Op::Copy(v),
+                                    });
+                                    rvs.push(rv);
+                                }
+                                cold_reloads.push(rvs);
+                            }
+
+                            // 4. Rewrite all uses of `cand_vals` inside `hot_blocks`.
+                            for &b in &hot_blocks {
+                                let pi = phi_idx_by_blk[reach[b as usize] as usize];
+                                remap_block_slice(ir, b, None, &phi_maps[pi]);
+                            }
+
+                            // 5. Append edge arguments on every predecessor edge into `phi_blocks`.
+                            for &p in &phi_pred_blks {
+                                let extra: &[Val] = if p == ph {
+                                    &init_vals
+                                } else if in_hot[p as usize] {
+                                    let pi = phi_idx_by_blk[reach[p as usize] as usize];
+                                    &phi_params[pi]
+                                } else {
+                                    let ci = cold_idx_by_blk[p as usize];
+                                    &cold_reloads[ci]
+                                };
+                                match &mut ir.blocks[p as usize].term {
+                                    Term::Jump { target, args } => {
+                                        if is_phi[target.0 as usize] {
+                                            *args = append_to_range(&mut ir.val_pool, *args, extra);
+                                        }
+                                    }
+                                    Term::BranchIf {
+                                        then_bb,
+                                        then_args,
+                                        else_bb,
+                                        else_args,
+                                        ..
+                                    }
+                                    | Term::CmpBranch {
+                                        then_bb,
+                                        then_args,
+                                        else_bb,
+                                        else_args,
+                                        ..
+                                    } => {
+                                        if is_phi[then_bb.0 as usize] {
+                                            *then_args = append_to_range(
+                                                &mut ir.val_pool,
+                                                *then_args,
+                                                extra,
+                                            );
+                                        }
+                                        if is_phi[else_bb.0 as usize] {
+                                            *else_args = append_to_range(
+                                                &mut ir.val_pool,
+                                                *else_args,
+                                                extra,
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            if let Some(&(_, nr)) =
-                                range_map.iter().find(|&&(o, _)| o == bt.default.1)
-                            {
-                                bt.default.1 = nr;
+
+                            total_splits += n_cand;
+                            changed = true;
+                            did_cold_call_split = true;
+                        }
+                    }
+                }
+
+                for &jb in &phi_blocks {
+                    is_phi[jb as usize] = false;
+                }
+            }
+            for &b in &hot_blocks {
+                in_hot[b as usize] = false;
+            }
+        }
+
+        // ---- Case 1 & 2: Preheader split for call-free / inline-GC-bump-alloc loops,
+        // and FP/traced-GC-ref preheader split for GP-helper-only loops (no full calls). ----
+        if !did_cold_call_split && !loop_has_full_call {
+            let gp_helper_only = loop_has_gp_clob;
+            // Count uses inside `body_blocks`.
+            body_used_vals.clear();
+            for &b in &body_blocks {
+                let bb = &ir.blocks[b as usize];
+                for inst in &bb.insts {
+                    inst.op.for_each_use(&ir.val_pool, |v| {
+                        let vi = v.0 as usize;
+                        if vi < body_use_cnt.len() {
+                            if body_use_cnt[vi] == 0 {
+                                body_used_vals.push(v);
+                            }
+                            body_use_cnt[vi] = body_use_cnt[vi].saturating_add(1);
+                        }
+                    });
+                }
+                bb.term.for_each_use(&ir.val_pool, &ir.br_tables, |v| {
+                    let vi = v.0 as usize;
+                    if vi < body_use_cnt.len() {
+                        if body_use_cnt[vi] == 0 {
+                            body_used_vals.push(v);
+                        }
+                        body_use_cnt[vi] = body_use_cnt[vi].saturating_add(1);
+                    }
+                });
+            }
+
+            // Filter candidates defined outside `body` that cross an outside clobber.
+            let mut candidates: Vec<(u32, u32)> = Vec::new();
+            for &v in &body_used_vals {
+                let vi = v.0 as usize;
+                if is_const[vi] {
+                    continue;
+                }
+                let db = def_blk[vi];
+                if db == u32::MAX || in_body[db as usize] || !dom.dominates(db, ph) {
+                    continue;
+                }
+                let ty = ir.val_tys[vi];
+                let is_fp = ty.is_fp();
+                let is_traced = ir.uses_gc && ir.val_ref_kind(v).is_traced();
+                if gp_helper_only && !is_fp && !is_traced {
+                    // GP helpers inside the loop still clobber caller-saved GP regs for scalars.
+                    continue;
+                }
+                let use_full_only = is_fp || gp_helper_only;
+                let crosses_before_ph = if use_full_only {
+                    (blk_has_full_call[db as usize]
+                        && last_full_call_slot[db as usize] > def_slot[vi])
+                        || full_call_before_ph
+                            .iter()
+                            .any(|&c| c != db && dom.dominates(db, c))
+                } else {
+                    (blk_has_gp_clob[db as usize] && last_gp_clob_slot[db as usize] > def_slot[vi])
+                        || gp_clob_before_ph
+                            .iter()
+                            .any(|&c| c != db && dom.dominates(db, c))
+                };
+                let used_outside = total_uses[vi] > body_use_cnt[vi];
+                let crosses_outside = used_outside
+                    && if use_full_only {
+                        outside_full_calls
+                            .iter()
+                            .any(|&c| c != db && dom.dominates(db, c))
+                    } else {
+                        outside_gp_clobs
+                            .iter()
+                            .any(|&c| c != db && dom.dominates(db, c))
+                    };
+                if crosses_before_ph || crosses_outside {
+                    candidates.push((u32::MAX - body_use_cnt[vi], v.0));
+                }
+            }
+            for &v in &body_used_vals {
+                body_use_cnt[v.0 as usize] = 0;
+            }
+
+            if !candidates.is_empty() {
+                crate::x64::sort::sort_u32_pairs(&mut candidates);
+                let cap = MAX_SPLITS_PER_LOOP.min(MAX_SPLITS_PER_FN - total_splits);
+                candidates.truncate(cap);
+
+                let mut split_map: HashMap<Val, Val> = HashMap::default();
+                for &(_, v_raw) in &candidates {
+                    let v = Val(v_raw);
+                    if ir.val_tys.len() >= MAX_IR_VALS_PER_FN {
+                        break;
+                    }
+                    let slot = ir.blocks[ph as usize].insts.len() + 1;
+                    let nv = alloc_split_val(
+                        ir,
+                        v,
+                        ph,
+                        slot,
+                        &mut def_blk,
+                        &mut def_slot,
+                        &mut is_const,
+                        &mut total_uses,
+                        &mut body_use_cnt,
+                    );
+                    ir.blocks[ph as usize].insts.push(Inst {
+                        res: Some(nv),
+                        op: Op::Copy(v),
+                    });
+                    split_map.insert(v, nv);
+                    total_splits += 1;
+                    changed = true;
+                }
+
+                if !split_map.is_empty() {
+                    exit_blocks.clear();
+                    if !gp_helper_only {
+                        // Extend the copies along exits whose predecessors all still have
+                        // the copies live. A join reachable through a call or an outside
+                        // edge must keep using the original values.
+                        let mut frontier = body_blocks.clone();
+                        let mut next = 0;
+                        let mut edges_left = MAX_EXIT_EDGES_PER_LOOP;
+                        'walk: while next < frontier.len()
+                            && exit_blocks.len() < MAX_EXIT_BLOCKS_PER_LOOP
+                        {
+                            let predecessor = frontier[next];
+                            next += 1;
+                            for &exit in dom.succs(predecessor) {
+                                if edges_left == 0 {
+                                    break 'walk;
+                                }
+                                edges_left -= 1;
+                                let b = exit as usize;
+                                if in_body[b]
+                                    || ir.blocks[b].is_loop_header
+                                    || !dom.dominates(h, exit)
+                                    || dom.preds(exit).iter().any(|&p| !in_body[p as usize])
+                                    || exit_blocks.iter().any(|&(seen, _)| seen == exit)
+                                {
+                                    continue;
+                                }
+                                let stop = ir.blocks[b]
+                                    .insts
+                                    .iter()
+                                    .position(|inst| op_clobbers_gp(&inst.op));
+                                exit_blocks.push((exit, stop));
+                                if stop.is_none() && !term_clobbers_caller(&ir.blocks[b].term) {
+                                    in_body[b] = true;
+                                    frontier.push(exit);
+                                }
+                                if exit_blocks.len() == MAX_EXIT_BLOCKS_PER_LOOP {
+                                    break;
+                                }
+                            }
+                        }
+                        // Extending a hot loop's ranges can increase register pressure.
+                        // Do it only if a split value reaches a call as an argument.
+                        let feeds_call = exit_blocks.iter().any(|&(b, stop)| {
+                            stop.is_some_and(|at| match ir.blocks[b as usize].insts[at].op {
+                                Op::Call { args, .. } | Op::CallIndirect { args, .. } => ir
+                                    .pool_slice(args)
+                                    .iter()
+                                    .any(|arg| split_map.contains_key(arg)),
+                                _ => false,
+                            })
+                        });
+                        if !feeds_call {
+                            for (b, _) in exit_blocks.drain(..) {
+                                in_body[b as usize] = false;
                             }
                         }
                     }
-                    Term::Return { vals } => {
-                        *vals = clone_remapped_range(&mut ir.val_pool, *vals, &split_map);
+
+                    for (b, stop) in body_blocks
+                        .iter()
+                        .map(|&b| (b, None))
+                        .chain(exit_blocks.iter().copied())
+                    {
+                        remap_block_slice(ir, b, stop, &split_map);
                     }
-                    // Catch-edge arguments are used after the call clobber.
-                    Term::ReturnCall { .. }
-                    | Term::ReturnCallIndirect { .. }
-                    | Term::CallCatch { .. }
-                    | Term::CallIndirectCatch { .. }
-                    | Term::ThrowActive
-                    | Term::Unreachable => {}
+                    for (b, _) in exit_blocks.drain(..) {
+                        in_body[b as usize] = false;
+                    }
                 }
             }
         }
 
-        for (b, _) in exit_blocks.drain(..) {
-            in_body[b as usize] = false;
+        for &b in &reach_list {
+            reaches_ph[b as usize] = false;
         }
         for &b in &body_blocks {
             in_body[b as usize] = false;

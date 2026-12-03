@@ -337,6 +337,8 @@ fn free_interrupt_slot(idx: usize) {
 pub(crate) struct InterruptState {
     mu: Mutex<Vec<InterruptRegion>>,
     interrupt_code: AtomicU32,
+    manual_interrupted: AtomicBool,
+    epoch_interrupted: AtomicBool,
     /// `true` whenever `interrupt()` has `PROT_NONE`'d one or more regions and they have not yet
     /// been restored via `cancel()` or `restore_all_rw()`. Lets `restore_all_rw()` skip locking
     /// and `mprotect` completely on the hot GC path when no interrupt has fired.
@@ -372,6 +374,8 @@ impl InterruptHandle {
             state: Arc::new(InterruptState {
                 mu: Mutex::new(Vec::new()),
                 interrupt_code: AtomicU32::new(0),
+                manual_interrupted: AtomicBool::new(false),
+                epoch_interrupted: AtomicBool::new(false),
                 any_protected: AtomicBool::new(false),
             }),
         }
@@ -417,6 +421,7 @@ impl InterruptHandle {
     /// private linear memories. Safe to call repeatedly from any thread.
     pub fn interrupt(&self) {
         let regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.state.manual_interrupted.store(true, Ordering::Relaxed);
         self.state
             .interrupt_code
             .store(TRAP_INTERRUPT_CODE, Ordering::Release);
@@ -436,10 +441,18 @@ impl InterruptHandle {
         }
     }
 
-    /// Withdraws any pending interrupt and restores RW access to all protected Store regions.
+    /// Withdraws any pending manual interrupt and restores RW access to all protected Store regions.
     pub fn cancel(&self) {
         let regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.state.interrupt_code.store(0, Ordering::Release);
+        self.state
+            .manual_interrupted
+            .store(false, Ordering::Relaxed);
+        let code = if self.state.epoch_interrupted.load(Ordering::Relaxed) {
+            TRAP_INTERRUPT_CODE
+        } else {
+            0
+        };
+        self.state.interrupt_code.store(code, Ordering::Release);
         if !self.state.any_protected.load(Ordering::Acquire) {
             return;
         }
@@ -460,6 +473,27 @@ impl InterruptHandle {
             }
         }
         self.state.any_protected.store(false, Ordering::Release);
+    }
+
+    /// Arms epoch-driven interruption on the Store's polled interrupt word without syscalls.
+    pub(crate) fn trigger_epoch_interrupt(&self) {
+        let _guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.state.epoch_interrupted.store(true, Ordering::Relaxed);
+        self.state
+            .interrupt_code
+            .store(TRAP_INTERRUPT_CODE, Ordering::Release);
+    }
+
+    /// Clears epoch-driven interruption while preserving any independent manual `interrupt()`.
+    pub(crate) fn clear_epoch_interrupt(&self) {
+        let _guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.state.epoch_interrupted.store(false, Ordering::Relaxed);
+        let code = if self.state.manual_interrupted.load(Ordering::Relaxed) {
+            TRAP_INTERRUPT_CODE
+        } else {
+            0
+        };
+        self.state.interrupt_code.store(code, Ordering::Release);
     }
 
     /// Restores RW permissions on all regions after trapping or before host GC/memory operations.

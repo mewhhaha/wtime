@@ -1065,3 +1065,386 @@ fn x64_spill_coloring_reuses_precise_gc_roots() {
         compile_wasm_to_x64_so(&wasm, &X64CompileOptions { jobs: 2, ..opts }).unwrap()
     );
 }
+
+#[test]
+fn x64_live_range_split_around_gc_bump_alloc_loop() {
+    use crate::x64::regalloc::{AllocConfig, Loc, allocate_with_config};
+    use crate::x64::verify::verify_alloc_with_config;
+
+    // Types:
+    //   0: struct $node (field (mut i64)) (field (ref null 0))
+    //   1: func (i32) -> i32  (recursive barrier f0, never inlined)
+    //   2: func (i64) -> i64  (run(n): allocates struct.new inside loop with outside calls!)
+    let mut ty_sec = vec![3u8];
+    // type 0: struct { mut i64, imm (ref null 0) }
+    ty_sec.extend_from_slice(&[0x5f, 2, 0x7e, 1, 0x63, 0, 0]);
+    // type 1: (i32) -> i32
+    ty_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
+    // type 2: (i64) -> i64
+    ty_sec.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7e]);
+
+    // f0(k): recursive sum 1..=k (never inlined, creates call safepoint barrier).
+    let f0_body = vec![
+        0x20, 0, 0x41, 0, 0x4c, // k <= 0
+        0x04, 0x7f, 0x41, 0,    // if -> 0
+        0x05, // else -> k + f0(k - 1)
+        0x20, 0, 0x20, 0, 0x41, 1, 0x6b, 0x10, 0, 0x6a, 0x0b,
+    ];
+
+    // f1(n: i64) -> i64:
+    //   locals: 0=n, 1..=6=s1..s6 (i64), 7=i (i64), 8=acc (i64), 9=anchor (ref null 0), 10=cur (ref null 0)
+    //   anchor = struct.new 0 (n ^ 0x11, ref.null 0)
+    //   s1..s6 = n ^ k
+    //   acc = i64.extend_i32_u(f0(3))   // pre-loop call safepoint!
+    //   for i in 0..n {
+    //     cur = struct.new 0 (acc ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ struct.get 0 0 anchor ^ i, cur)
+    //     acc = struct.get 0 0 cur
+    //   }
+    //   acc += i64.extend_i32_u(f0(4))  // post-loop call safepoint!
+    //   return acc ^ struct.get 0 0 anchor ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6
+    let mut f1_body = Vec::new();
+    // anchor = struct.new 0 (n ^ 17, ref.null 0)
+    f1_body.extend_from_slice(&[0x20, 0, 0x42, 17, 0x85, 0xd0, 0, 0xfb, 0x00, 0, 0x21, 9]);
+    for k in 1u8..=6 {
+        f1_body.extend_from_slice(&[0x20, 0, 0x42, k, 0x85, 0x21, k]);
+    }
+    // acc = i64.extend_i32_u(f0(3))
+    f1_body.extend_from_slice(&[0x41, 3, 0x10, 0, 0xad, 0x21, 8]);
+    // i = 0; cur = ref.null 0
+    f1_body.extend_from_slice(&[0x42, 0, 0x21, 7, 0xd0, 0, 0x21, 10]);
+    // loop
+    f1_body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    // if i >=u n break
+    f1_body.extend_from_slice(&[0x20, 7, 0x20, 0, 0x5a, 0x0d, 1]);
+    // field0 = acc ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ anchor.f0 ^ i
+    f1_body.extend_from_slice(&[0x20, 8]);
+    for k in 1u8..=6 {
+        f1_body.extend_from_slice(&[0x20, k, 0x85]);
+    }
+    f1_body.extend_from_slice(&[0x20, 9, 0xfb, 0x02, 0, 0, 0x85, 0x20, 7, 0x85]);
+    // cur = struct.new 0 (field0, cur)
+    f1_body.extend_from_slice(&[0x20, 10, 0xfb, 0x00, 0, 0x22, 10]);
+    // acc = cur.f0
+    f1_body.extend_from_slice(&[0xfb, 0x02, 0, 0, 0x21, 8]);
+    // i += 1; br 0
+    f1_body.extend_from_slice(&[0x20, 7, 0x42, 1, 0x7c, 0x21, 7, 0x0c, 0, 0x0b, 0x0b]);
+    // acc += i64.extend_i32_u(f0(4))
+    f1_body.extend_from_slice(&[0x20, 8, 0x41, 4, 0x10, 0, 0xad, 0x7c]);
+    // xor anchor.f0 and s1..s6 (keeping anchor + s1..s6 live across post-loop call!)
+    f1_body.extend_from_slice(&[0x20, 9, 0xfb, 0x02, 0, 0, 0x85]);
+    for k in 1u8..=6 {
+        f1_body.extend_from_slice(&[0x20, k, 0x85]);
+    }
+
+    let mut locals = Vec::new();
+    locals.push(2u8); // 2 local groups
+    locals.extend_from_slice(&[8, 0x7e]); // locals 1..=8: i64
+    locals.extend_from_slice(&[2, 0x63, 0]); // locals 9..=10: (ref null 0)
+    let mut f1_enc = Vec::new();
+    let mut f1_payload = locals;
+    f1_payload.extend_from_slice(&f1_body);
+    f1_payload.push(0x0b);
+    leb_u32(&mut f1_enc, f1_payload.len() as u32);
+    f1_enc.extend_from_slice(&f1_payload);
+
+    let mut code = vec![2u8];
+    code.extend_from_slice(&enc_body(&[], &f0_body));
+    code.extend_from_slice(&f1_enc);
+
+    let wasm = wasm_module(&[
+        section(1, &ty_sec),
+        func_sec(&[1, 2]),
+        export_sec(&[("run", 0, 1)]),
+        section(10, &code),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let ir0 = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, 0).unwrap();
+    let mut ir = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, 1).unwrap();
+    let effects =
+        crate::x64::opt::compute_module_effects(&[ir0, ir.clone()], &module, None).unwrap();
+    crate::x64::opt::optimize_func_stage2(&mut ir, &module, &effects, None).unwrap();
+    verify_ir(&ir, &module).unwrap();
+
+    // Preheader must contain split `Op::Copy` values for the GC-bump-allocating loop.
+    let copy_vals: Vec<crate::x64::ir::Val> = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|inst| matches!(inst.op, Op::Copy(_)))
+        .filter_map(|inst| inst.res)
+        .collect();
+    assert!(
+        copy_vals.len() >= 4,
+        "expected >= 4 preheader split copies for GC-bump-allocating loop, got {}",
+        copy_vals.len()
+    );
+    let cfg = AllocConfig {
+        allow_r12: true,
+        allow_r13: true,
+        allow_r14: true,
+        has_bmi2: true,
+        ..AllocConfig::default()
+    }
+    .for_function(&ir);
+    let alloc = allocate_with_config(&ir, cfg, None).unwrap();
+    verify_alloc_with_config(&ir, &alloc, cfg).unwrap();
+
+    // Every split loop copy used inside the GC-allocating loop should stay in a GP register
+    // (including the traced GC ref `anchor`, which would otherwise be forced to a stack spill
+    // by the outside `call f0` safepoints in standalone mode!).
+    let gp_split_copies = copy_vals
+        .iter()
+        .filter(|&&v| matches!(alloc.locs[v.0 as usize], Loc::Gp(_)))
+        .count();
+    assert!(
+        gp_split_copies >= 4,
+        "expected split loop copies in GC-bump loop to stay in GP registers, got {gp_split_copies}/{}",
+        copy_vals.len()
+    );
+
+    // Compile for both x64 and AArch64 with verification, and run natively on Linux x86_64
+    // with a tiny 4 KiB GC heap so Cheney GC runs repeatedly inside the loop!
+    let x64_opts = X64CompileOptions {
+        opt: true,
+        verify: true,
+        gc_initial_heap_bytes: 4096,
+        ..X64CompileOptions::default()
+    };
+    let so = compile_wasm_to_x64_so(&wasm, &x64_opts).unwrap();
+    let _a64 = crate::aarch64::compile_wasm_to_aarch64_so(
+        &wasm,
+        &crate::aarch64::A64CompileOptions {
+            target: crate::x64::module::X64Target::StoreCdylib,
+            ..crate::aarch64::A64CompileOptions::default()
+        },
+    )
+    .unwrap();
+
+    let expected = |n: u64| -> u64 {
+        let anchor_f0 = n ^ 17;
+        let xor_s = (1u64..=6).fold(0u64, |a, k| a ^ (n ^ k));
+        let mut acc = 6u64; // f0(3) = 6
+        for i in 0..n {
+            acc ^= xor_s ^ anchor_f0 ^ i;
+        }
+        acc.wrapping_add(10) ^ anchor_f0 ^ xor_s // f0(4) = 10
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let root = crate::build::create_fresh_test_root("wtime-aot-split-gc-bump");
+        let so_path = root.0.join("gc_split.so");
+        std::fs::write(&so_path, &so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // 300 iterations on a 4 KiB GC heap triggers multiple Cheney GC collections mid-loop!
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"call run 0\ncall run 12c\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "gc_split failed: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "NEW_OK\nCALL 0 {:016x} 0 0\nCALL 0 {:016x} 0 0\n",
+                expected(0),
+                expected(0x12c)
+            )
+        );
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (&so, expected(0));
+}
+
+#[test]
+fn x64_live_range_split_around_cold_call_in_loop() {
+    use crate::x64::regalloc::{AllocConfig, Loc, allocate_with_config};
+    use crate::x64::verify::verify_alloc_with_config;
+
+    // f0(k: i32) -> i32: recursive cold helper that traps if k < 0 (never inlined).
+    let f0_body = vec![
+        0x20, 0, 0x41, 0, 0x48, // k <s 0
+        0x04, 0x40, 0x00, 0x0b, // if { unreachable }
+        0x20, 0, 0x41, 0, 0x4c, // k <= 0
+        0x04, 0x7f, 0x41, 1,    // if -> 1
+        0x05, // else -> k + f0(k - 1)
+        0x20, 0, 0x20, 0, 0x41, 1, 0x6b, 0x10, 0, 0x6a, 0x0b,
+    ];
+
+    // f1(n: i32) -> i64:
+    //   Derive 3 non-constant loop-invariant f64 values (x, y, z) from n, then run a loop
+    //   0..n where hot iterations only do f64 arithmetic while rare iterations ((i & 31) == 31,
+    //   or negative n triggering trap in f0) invoke cold `call f0(...)`!
+    //   locals: 0=n(i32), 1=i(i32), 2=cold_sum(i32), 3=x(f64), 4=y(f64), 5=z(f64), 6=acc(f64)
+    let mut f1_body = Vec::new();
+    // if n <s 0 { drop(f0(n)) } -> tests trap propagation inside cold call!
+    f1_body.extend_from_slice(&[
+        0x20, 0, 0x41, 0, 0x48, 0x04, 0x40, 0x20, 0, 0x10, 0, 0x1a, 0x0b,
+    ]);
+    // x = f64.convert_i32_s(n) + 1.5; y = x * 0.5 + 2.25; z = y - 0.75; acc = 1.0
+    f1_body.extend_from_slice(&[0x20, 0, 0xb7]); // f64.convert_i32_s(n)
+    f1_body.push(0x44);
+    f1_body.extend_from_slice(&1.5f64.to_le_bytes());
+    f1_body.extend_from_slice(&[0xa0, 0x22, 3]); // x = ...
+    f1_body.push(0x44);
+    f1_body.extend_from_slice(&0.5f64.to_le_bytes());
+    f1_body.push(0xa2);
+    f1_body.push(0x44);
+    f1_body.extend_from_slice(&2.25f64.to_le_bytes());
+    f1_body.extend_from_slice(&[0xa0, 0x22, 4]); // y = ...
+    f1_body.push(0x44);
+    f1_body.extend_from_slice(&0.75f64.to_le_bytes());
+    f1_body.extend_from_slice(&[0xa1, 0x21, 5]); // z = ...
+    f1_body.push(0x44);
+    f1_body.extend_from_slice(&1.0f64.to_le_bytes());
+    f1_body.extend_from_slice(&[0x21, 6]); // acc = 1.0
+    // loop: i = 0..n
+    f1_body.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    f1_body.extend_from_slice(&[0x20, 1, 0x20, 0, 0x4e, 0x0d, 1]); // if i >=s n break
+    // if (i & 31) == 31 { cold_sum += f0(i & 7) } else { acc = (acc + x) * 0.25 + y - z }
+    f1_body.extend_from_slice(&[0x20, 1, 0x41, 31, 0x71, 0x41, 31, 0x46, 0x04, 0x40]);
+    f1_body.extend_from_slice(&[0x20, 2, 0x20, 1, 0x41, 7, 0x71, 0x10, 0, 0x6a, 0x21, 2]);
+    f1_body.push(0x05);
+    f1_body.extend_from_slice(&[0x20, 6, 0x20, 3, 0xa0]); // acc + x
+    f1_body.push(0x44);
+    f1_body.extend_from_slice(&0.25f64.to_le_bytes());
+    f1_body.extend_from_slice(&[0xa2, 0x20, 4, 0xa0, 0x20, 5, 0xa1, 0x21, 6]); // *0.25 + y - z
+    f1_body.push(0x0b);
+    // i += 1; br 0
+    f1_body.extend_from_slice(&[0x20, 1, 0x41, 1, 0x6a, 0x21, 1, 0x0c, 0, 0x0b, 0x0b]);
+    // return i64.reinterpret_f64(acc) ^ i64.extend_i32_u(cold_sum)
+    f1_body.extend_from_slice(&[0x20, 6, 0xbd, 0x20, 2, 0xad, 0x85]);
+
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[0x7f], &[0x7e])]),
+        func_sec(&[0, 1]),
+        export_sec(&[("run", 0, 1)]),
+        code_sec(&[
+            enc_body(&[], &f0_body),
+            enc_body(&[(2, 0x7f), (4, 0x7c)], &f1_body),
+        ]),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let ir0 = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, 0).unwrap();
+    let mut ir = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, 1).unwrap();
+    let effects =
+        crate::x64::opt::compute_module_effects(&[ir0, ir.clone()], &module, None).unwrap();
+    crate::x64::opt::optimize_func_stage2(&mut ir, &module, &effects, None).unwrap();
+    verify_ir(&ir, &module).unwrap();
+
+    let cfg = AllocConfig {
+        allow_r12: true,
+        allow_r13: true,
+        allow_r14: true,
+        has_bmi2: true,
+        ..AllocConfig::default()
+    }
+    .for_function(&ir);
+    let alloc = allocate_with_config(&ir, cfg, None).unwrap();
+    verify_alloc_with_config(&ir, &alloc, cfg).unwrap();
+
+    // The loop header must hold split F64 parameters in XMM registers (zero hot-loop FP spills
+    // even though the loop body contains a conditional `call f0` that clobbers all XMMs!).
+    let hdr = ir
+        .blocks
+        .iter()
+        .find(|b| b.is_loop_header)
+        .expect("loop header");
+    let hot_xmm_params = hdr
+        .params
+        .iter()
+        .filter(|&&p| {
+            ir.val_tys[p.0 as usize] == crate::x64::ir::Ty::F64
+                && matches!(alloc.locs[p.0 as usize], Loc::Xmm(_))
+        })
+        .count();
+    assert!(
+        hot_xmm_params >= 3,
+        "expected >= 3 split F64 loop-header params in XMM registers across cold-call loop, got {hot_xmm_params}"
+    );
+
+    let so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            opt: true,
+            verify: true,
+            ..X64CompileOptions::default()
+        },
+    )
+    .unwrap();
+    let _a64 = crate::aarch64::compile_wasm_to_aarch64_so(
+        &wasm,
+        &crate::aarch64::A64CompileOptions {
+            target: crate::x64::module::X64Target::StoreCdylib,
+            ..crate::aarch64::A64CompileOptions::default()
+        },
+    )
+    .unwrap();
+
+    let expected = |n: i32| -> u64 {
+        let x = f64::from(n) + 1.5;
+        let y = x * 0.5 + 2.25;
+        let z = y - 0.75;
+        let mut acc = 1.0f64;
+        let mut cold_sum = 0i32;
+        for i in 0..n {
+            if (i & 31) == 31 {
+                let k = i & 7;
+                cold_sum = cold_sum.wrapping_add(1 + k * (k + 1) / 2);
+            } else {
+                acc = (acc + x) * 0.25 + y - z;
+            }
+        }
+        acc.to_bits() ^ u64::from(cold_sum as u32)
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let root = crate::build::create_fresh_test_root("wtime-aot-split-cold-call");
+        let so_path = root.0.join("cold_split.so");
+        std::fs::write(&so_path, &so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Run n=10 (hot only), n=70 (takes cold call twice), and n=-1 (trap in f0!).
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"call run a\ncall run 46\ncall run ffffffff\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "cold_split failed: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!(
+                "NEW_OK\nCALL 0 {:016x} 0 0\nCALL 0 {:016x} 0 0\nCALL {trap} deadbeefcafebabe {trap} 0\n",
+                expected(10),
+                expected(70),
+                trap = crate::x64::TRAP_UNREACHABLE,
+            )
+        );
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (&so, expected(10));
+}

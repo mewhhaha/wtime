@@ -76,10 +76,10 @@ impl<'a> Lower<'a> {
                 Mem::base_disp(Gp::Rsp, self.alloc.saved_xmm_base + (i as i32) * 16),
             );
         }
-        if self.alloc.frame_size > 0 {
-            self.asm.add_ri(true, Gp::Rsp, self.alloc.frame_size);
+        if self.frame_size > 0 {
+            self.asm.add_ri(true, Gp::Rsp, self.frame_size);
         }
-        for &g in self.alloc.used_callee_gp.iter().rev() {
+        for &g in self.used_callee_gp.iter().rev() {
             self.asm.pop(g);
         }
     }
@@ -913,9 +913,8 @@ impl<'a> Lower<'a> {
             // frame + saved callee-saved GP regs + return address), tear down our frame, and jump!
             if !arg_vals.is_empty() {
                 let incoming_stack_base = self
-                    .alloc
                     .frame_size
-                    .checked_add((self.alloc.used_callee_gp.len() as i32 + 1) * 8)
+                    .checked_add((self.used_callee_gp.len() as i32 + 1) * 8)
                     .ok_or("x64: tail call incoming stack base overflow")?;
                 let mut moves = Vec::with_capacity(arg_vals.len());
                 for ((&av, &ty), slot) in arg_vals.iter().zip(&arg_tys).zip(arg_layout.slots) {
@@ -1823,8 +1822,8 @@ impl<'a> Lower<'a> {
                     emit_parallel_moves(&mut self.asm, &moves);
                 }
                 self.asm.xor_rr(false, SCRATCH_GP1, SCRATCH_GP1);
-                if self.alloc.frame_size == 0
-                    && self.alloc.used_callee_gp.is_empty()
+                if self.frame_size == 0
+                    && self.used_callee_gp.is_empty()
                     && self.alloc.used_callee_xmm.is_empty()
                 {
                     self.asm.ret();
