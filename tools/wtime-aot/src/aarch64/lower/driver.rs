@@ -906,8 +906,11 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
 
     // 3. Emit deferred cold edge-copy trampolines.
     let tramps = std::mem::take(&mut l.edge_tramps);
-    for (lbl, target_bb, args) in tramps {
+    for (lbl, target_bb, args, pgo_edge) in tramps {
         l.asm.bind(lbl);
+        if let Some(edge_id) = pgo_edge {
+            l.emit_pgo_edge_inc(edge_id)?;
+        }
         l.emit_edge_moves(target_bb, args);
         l.asm.b(l.bb_labels[target_bb as usize]);
     }

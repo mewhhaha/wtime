@@ -228,12 +228,16 @@ pub(super) fn verify_store_elf_and_desc(
     let host_tramp_tbl = vm.read_u64(desc_ptr + 80).unwrap();
     let export_tramp_tbl = vm.read_u64(desc_ptr + 88).unwrap();
 
-    let expected_abi = if (flags & 1) != 0 {
+    let expected_abi = (if (flags & 1) != 0 {
         crate::x64::store_rt::STORE_ABI_VERSION
             | crate::x64::store_rt::STORE_HEADER_TABLE_BIT
             | crate::x64::store_rt::STORE_CALLEE_SAFEPOINT_BIT
     } else {
         crate::x64::store_rt::STORE_ABI_VERSION
+    }) | if (flags & crate::x64::store_rt::STORE_FLAG_USES_CONTINUATIONS) != 0 {
+        crate::x64::store_rt::STORE_CONT_SUPPORT_BIT
+    } else {
+        0
     };
     assert_eq!(abi_version, expected_abi);
     assert_eq!(rodata_base, img.rodata_vaddr);

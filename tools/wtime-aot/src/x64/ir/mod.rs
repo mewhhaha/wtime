@@ -17,7 +17,7 @@ pub use lowering::{
     lower_wasm_to_ir, lower_wasm_to_ir_unopt, lower_wasm_to_ir_with_budget,
     lower_wasm_to_ir_with_budget_and_scratch,
 };
-pub use op::{AtomicRmwOp, AtomicWidth, Op};
+pub use op::{AtomicRmwOp, AtomicWidth, ContResumeKind, Op};
 pub use optimize::{
     OptIrScratch, optimize_ir, optimize_ir_with_budget, optimize_ir_with_budget_and_scratch,
 };

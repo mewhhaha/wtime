@@ -1678,13 +1678,17 @@ fn cli_pgo_gen_and_pgo_use_end_to_end_and_cache_keys() {
         "pgo-gen exec failed: {}",
         String::from_utf8_lossy(&run_gen.stderr)
     );
-    let prof_bytes = fs::read(&prof_path).expect("WTPGO1 profile must be written on clean exit");
-    assert_eq!(&prof_bytes[..8], b"WTPGO1\0\0");
+    let prof_bytes = fs::read(&prof_path).expect("WTPGO2 profile must be written on clean exit");
+    assert_eq!(&prof_bytes[..8], b"WTPGO2\0\0");
     assert_eq!(u32::from_le_bytes(prof_bytes[8..12].try_into().unwrap()), 3);
     assert_eq!(
         u32::from_le_bytes(prof_bytes[12..16].try_into().unwrap()),
         1
     );
+    let parsed_prof = wtime_aot::pgo::PgoProfile::from_bytes(&prof_bytes)
+        .expect("CLI --pgo-gen output must parse cleanly as WTPGO2");
+    assert_eq!(parsed_prof.n_defs, 3);
+    assert_eq!(parsed_prof.n_ci_sites, 1);
 
     let use_out = Command::new(bin)
         .arg("build")

@@ -331,6 +331,7 @@ pub(in crate::x64::opt) fn if_convert_two_ptr_merge_loops(ir: &mut IrFunc, dom: 
                         | Op::SlpWideChain { .. }
                         | Op::SimdOuterLoop { .. }
                 ) || ins.op.is_gc_op()
+                    || ins.op.is_cont_op()
             })
         {
             continue;

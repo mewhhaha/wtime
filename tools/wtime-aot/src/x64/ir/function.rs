@@ -457,6 +457,8 @@ pub struct IrFunc {
     pub val_pool: Vec<Val>,
     pub v128_consts: Vec<[u8; 16]>,
     pub br_tables: Vec<BrTableData>,
+    /// Flat handler table `(local_tag_idx, is_switch)` indexed by `Op::ContResume`.
+    pub cont_handlers: Vec<(u32, bool)>,
     pub wide_chains: Vec<WideChainDesc>,
     pub outer_simd_loops: Vec<OuterSimdLoopDesc>,
     pub needs_stack_check: bool,
@@ -507,6 +509,7 @@ impl IrFunc {
         let val_ref_kinds = try_copy(&self.val_ref_kinds)?;
         let val_pool = try_copy(&self.val_pool)?;
         let v128_consts = try_copy(&self.v128_consts)?;
+        let cont_handlers = try_copy(&self.cont_handlers)?;
 
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(self.blocks.len()).ok()?;
@@ -579,6 +582,7 @@ impl IrFunc {
             val_pool,
             v128_consts,
             br_tables,
+            cont_handlers,
             wide_chains,
             outer_simd_loops,
             needs_stack_check: self.needs_stack_check,
@@ -617,7 +621,7 @@ impl IrFunc {
                 match meta.ref_family {
                     GcRefFamily::Any => ValRefKind::GcRef,
                     GcRefFamily::Extern => ValRefKind::ExternRef,
-                    GcRefFamily::Func | GcRefFamily::Exn => ValRefKind::None,
+                    GcRefFamily::Func | GcRefFamily::Exn | GcRefFamily::Cont => ValRefKind::None,
                 }
             } else if module.mut_extern_tables.contains_key(&tbl) {
                 ValRefKind::ExternRef
@@ -708,6 +712,11 @@ impl IrFunc {
                             for (&rv, &vt) in self.pool_slice(rets).iter().zip(&fty.results) {
                                 rk[rv.0 as usize] = module.val_ref_kind(vt);
                             }
+                        }
+                    }
+                    Op::ContReadResult { ref_kind, .. } => {
+                        if let Some(r) = inst.res {
+                            rk[r.0 as usize] = ref_kind;
                         }
                     }
                     _ => {}

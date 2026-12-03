@@ -1060,6 +1060,12 @@ impl<'a> LowerA64<'a> {
             | Op::CiCheckTarget { .. }
             | Op::TagId(..)
             | Op::FuncRef(..) => self.emit_call_inst(res, op)?,
+            Op::ContNew { .. }
+            | Op::ContBind { .. }
+            | Op::ContSuspend { .. }
+            | Op::ContSwitch { .. }
+            | Op::ContResume { .. }
+            | Op::ContReadResult { .. } => self.emit_cont_inst(res, op)?,
             Op::GcNull
             | Op::ExternNull
             | Op::GcConstI31(..)

@@ -682,26 +682,7 @@ pub(super) fn emit_export_new(
 
     // ---- Step C3e: Native PGO counter buffer (`--pgo-gen` only) ----
     if let Some(ref pgo) = layout.pgo_gen {
-        a.xor_rr(false, Gp::Rdi, Gp::Rdi);
-        a.mov_ri64(Gp::Rsi, pgo.alloc_bytes as u64);
-        a.mov_ri32(Gp::Rdx, PROT_RW);
-        a.mov_ri32(Gp::R10, MAP_PRIVATE_ANON);
-        a.mov_ri64(Gp::R8, u64::MAX);
-        a.xor_rr(false, Gp::R9, Gp::R9);
-        a.mov_ri32(Gp::Rax, SYS_MMAP);
-        a.syscall();
-        a.cmp_ri(true, Gp::Rax, -4095);
-        a.jcc(Cond::Ae, lbl_fail_alloc_cleanup);
-        a.mov_mr(true, Mem::base_disp(Gp::R15, pgo.ctx_ptr_off), Gp::Rax);
-        // Write 32-byte WTPGO1 header into the start of the buffer.
-        a.mov_ri64(Gp::Rcx, crate::pgo::WTPGO1_MAGIC_U64);
-        a.mov_mr(true, Mem::base_disp(Gp::Rax, 0), Gp::Rcx);
-        a.mov_mi32(false, Mem::base_disp(Gp::Rax, 8), pgo.n_defs as i32);
-        a.mov_mi32(false, Mem::base_disp(Gp::Rax, 12), pgo.n_ci_sites as i32);
-        a.mov_ri64(Gp::Rcx, pgo.module_hash_lo);
-        a.mov_mr(true, Mem::base_disp(Gp::Rax, 16), Gp::Rcx);
-        a.xor_rr(false, Gp::Rcx, Gp::Rcx);
-        a.mov_mr(true, Mem::base_disp(Gp::Rax, 24), Gp::Rcx);
+        emit_x64_init_pgo_buffer(&mut a, Gp::R15, pgo, lbl_fail_alloc_cleanup);
     }
 
     // ---- Step C4: Thread-safe one-time chained SIGSEGV handler install (`--guard-pages` only) ----
@@ -1132,7 +1113,63 @@ fn emit_x64_cleanup_ctx(a: &mut Asm, ctx_reg: Gp, layout: &CtxLayout) {
     a.syscall();
 }
 
-/// Flushes the `WTPGO1` profile buffer to `pgo.path_ro_off` on clean exit (`--pgo-gen` only).
+/// Allocates and initializes the `mmap`'d `WTPGO2` counter buffer (`--pgo-gen` only),
+/// writing the 40-byte `WTPGO2` header and copying static `(func_bi, src_bb, dst_bb)` metadata
+/// into each 20-byte edge entry. Clobbers Rax, Rcx, Rdx, Rdi, Rsi, R8, R9, R10, R11.
+pub(crate) fn emit_x64_init_pgo_buffer(
+    a: &mut Asm,
+    ctx_reg: Gp,
+    pgo: &super::super::PgoGenLayout,
+    lbl_fail_alloc: super::super::asm::Label,
+) {
+    a.xor_rr(false, Gp::Rdi, Gp::Rdi);
+    a.mov_ri64(Gp::Rsi, pgo.alloc_bytes as u64);
+    a.mov_ri32(Gp::Rdx, PROT_RW);
+    a.mov_ri32(Gp::R10, MAP_PRIVATE_ANON);
+    a.mov_ri64(Gp::R8, u64::MAX);
+    a.xor_rr(false, Gp::R9, Gp::R9);
+    a.mov_ri32(Gp::Rax, SYS_MMAP);
+    a.syscall();
+    a.cmp_ri(true, Gp::Rax, -4095);
+    a.jcc(Cond::Ae, lbl_fail_alloc);
+    a.mov_mr(true, Mem::base_disp(ctx_reg, pgo.ctx_ptr_off), Gp::Rax);
+    // Write 40-byte WTPGO2 header:
+    //   +0: magic, +8: n_defs, +12: n_ci_sites, +16: module_hash_lo,
+    //   +24: n_edges, +28: flags_reserved (0), +32: reserved2 (0).
+    a.mov_ri64(Gp::Rcx, crate::pgo::WTPGO2_MAGIC_U64);
+    a.mov_mr(true, Mem::base_disp(Gp::Rax, 0), Gp::Rcx);
+    a.mov_mi32(false, Mem::base_disp(Gp::Rax, 8), pgo.n_defs as i32);
+    a.mov_mi32(false, Mem::base_disp(Gp::Rax, 12), pgo.n_ci_sites as i32);
+    a.mov_ri64(Gp::Rcx, pgo.module_hash_lo);
+    a.mov_mr(true, Mem::base_disp(Gp::Rax, 16), Gp::Rcx);
+    a.mov_mi32(false, Mem::base_disp(Gp::Rax, 24), pgo.n_edges as i32);
+    a.mov_mi32(false, Mem::base_disp(Gp::Rax, 28), 0);
+    a.xor_rr(false, Gp::Rcx, Gp::Rcx);
+    a.mov_mr(true, Mem::base_disp(Gp::Rax, 32), Gp::Rcx);
+    // Initialize static `(func_bi, src_bb, dst_bb)` headers for all 20-byte edge counters.
+    if pgo.n_edges > 0 {
+        let edge_base = (crate::pgo::WTPGO2_HEADER_BYTES as u64)
+            + u64::from(pgo.n_defs) * 8
+            + u64::from(pgo.n_ci_sites) * (crate::pgo::WTPGO2_CI_SITE_BYTES as u64);
+        a.mov_ri64(Gp::Rdi, edge_base);
+        a.add_rr(true, Gp::Rdi, Gp::Rax);
+        a.lea_rip(Gp::Rsi, RelocTarget::Rodata(pgo.edge_meta_ro_off));
+        a.mov_ri32(Gp::Rcx, pgo.n_edges);
+        let lbl_edge_init = a.new_label();
+        a.bind(lbl_edge_init);
+        a.mov_rm(true, Gp::Rdx, Mem::base_disp(Gp::Rsi, 0));
+        a.mov_mr(true, Mem::base_disp(Gp::Rdi, 0), Gp::Rdx);
+        a.mov_rm(false, Gp::Rdx, Mem::base_disp(Gp::Rsi, 8));
+        a.mov_mr(false, Mem::base_disp(Gp::Rdi, 8), Gp::Rdx);
+        a.add_ri(true, Gp::Rsi, 12);
+        a.add_ri(true, Gp::Rdi, crate::pgo::WTPGO2_EDGE_ENTRY_BYTES as i32);
+        a.sub_ri(false, Gp::Rcx, 1);
+        a.jcc(Cond::Ne, lbl_edge_init);
+    }
+}
+
+/// Normalizes `CiSiteV2` polymorphic slots (descending rank, exact `n_targets`, `top_hits`,
+/// `top_target`) and flushes the `WTPGO2` profile buffer to `pgo.path_ro_off` on clean exit.
 /// Clobbers Rax, Rcx, Rdx, Rdi, Rsi, R8, R9, R10, R11; preserves callee-saved `ctx_reg`.
 pub(crate) fn emit_x64_flush_pgo_profile(
     a: &mut Asm,
@@ -1143,6 +1180,60 @@ pub(crate) fn emit_x64_flush_pgo_profile(
     a.mov_rm(true, Gp::R8, Mem::base_disp(ctx_reg, pgo.ctx_ptr_off));
     a.test_rr(true, Gp::R8, Gp::R8);
     a.jcc(Cond::E, lbl_done);
+    // Normalize every 64-byte CiSiteV2 slot: sort 3 targets descending by hits, compact
+    // `n_targets` to nonzero slots, zero unused slots, and update `top_hits` / `top_target`.
+    if pgo.n_ci_sites > 0 {
+        let ci_base = (crate::pgo::WTPGO2_HEADER_BYTES as u64) + u64::from(pgo.n_defs) * 8;
+        a.mov_ri64(Gp::R9, ci_base);
+        a.add_rr(true, Gp::R9, Gp::R8);
+        a.mov_ri32(Gp::R10, pgo.n_ci_sites);
+        let lbl_ci_loop = a.new_label();
+        a.bind(lbl_ci_loop);
+        let emit_swap_if_less = |a: &mut Asm, i: i32, j: i32| {
+            let lbl_noswap = a.new_label();
+            let hi = 40 + i * 8;
+            let hj = 40 + j * 8;
+            let fi = 24 + i * 4;
+            let fj = 24 + j * 4;
+            a.mov_rm(true, Gp::Rax, Mem::base_disp(Gp::R9, hi));
+            a.mov_rm(true, Gp::Rcx, Mem::base_disp(Gp::R9, hj));
+            a.cmp_rr(true, Gp::Rax, Gp::Rcx);
+            a.jcc(Cond::Ae, lbl_noswap);
+            a.mov_mr(true, Mem::base_disp(Gp::R9, hi), Gp::Rcx);
+            a.mov_mr(true, Mem::base_disp(Gp::R9, hj), Gp::Rax);
+            a.mov_rm(false, Gp::Rdx, Mem::base_disp(Gp::R9, fi));
+            a.mov_rm(false, Gp::R11, Mem::base_disp(Gp::R9, fj));
+            a.mov_mr(false, Mem::base_disp(Gp::R9, fi), Gp::R11);
+            a.mov_mr(false, Mem::base_disp(Gp::R9, fj), Gp::Rdx);
+            a.bind(lbl_noswap);
+        };
+        emit_swap_if_less(a, 0, 1);
+        emit_swap_if_less(a, 1, 2);
+        emit_swap_if_less(a, 0, 1);
+        // Count nonzero sorted slots -> Edx, clearing func IDs of 0-hit slots.
+        a.xor_rr(false, Gp::Rdx, Gp::Rdx);
+        for k in 0..3i32 {
+            let lbl_zero = a.new_label();
+            let lbl_next = a.new_label();
+            a.mov_rm(true, Gp::Rax, Mem::base_disp(Gp::R9, 40 + k * 8));
+            a.test_rr(true, Gp::Rax, Gp::Rax);
+            a.jcc(Cond::E, lbl_zero);
+            a.add_ri(false, Gp::Rdx, 1);
+            a.jmp(lbl_next);
+            a.bind(lbl_zero);
+            a.mov_mi32(false, Mem::base_disp(Gp::R9, 24 + k * 4), 0);
+            a.bind(lbl_next);
+        }
+        a.mov_mr(false, Mem::base_disp(Gp::R9, 20), Gp::Rdx);
+        // Mirror top slot into top_hits (+8) and top_target (+16).
+        a.mov_rm(true, Gp::Rax, Mem::base_disp(Gp::R9, 40));
+        a.mov_mr(true, Mem::base_disp(Gp::R9, 8), Gp::Rax);
+        a.mov_rm(false, Gp::Rax, Mem::base_disp(Gp::R9, 24));
+        a.mov_mr(false, Mem::base_disp(Gp::R9, 16), Gp::Rax);
+        a.add_ri(true, Gp::R9, crate::pgo::WTPGO2_CI_SITE_BYTES as i32);
+        a.sub_ri(false, Gp::R10, 1);
+        a.jcc(Cond::Ne, lbl_ci_loop);
+    }
     // fd = openat(AT_FDCWD, path_ro, O_WRONLY|O_CREAT|O_TRUNC, 0o600)
     a.mov_ri64(Gp::Rdi, i64::from(AT_FDCWD_I32) as u64);
     a.lea_rip(Gp::Rsi, RelocTarget::Rodata(pgo.path_ro_off));

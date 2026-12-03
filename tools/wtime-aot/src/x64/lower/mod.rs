@@ -99,10 +99,10 @@ struct Lower<'a> {
     use_wide_mask_regs: bool,
     seed_wide_regs: u16,
     cur_inst: u32,
-    /// Deferred cold edge-copy trampolines `(trampoline_label, target_bb, args)` emitted after blocks.
-    edge_tramps: Vec<(Label, u32, ValRange)>,
-    /// Interns repeated `(target_bb, args.start, args.len)` edge trampolines (e.g. dense `br_table`).
-    edge_tramp_cache: HashMap<(u32, u32, u32), Label>,
+    /// Deferred cold edge-copy trampolines `(trampoline_label, target_bb, args, pgo_edge_id)` emitted after blocks.
+    edge_tramps: Vec<(Label, u32, ValRange, Option<u32>)>,
+    /// Interns repeated `(target_bb, args.start, args.len, pgo_edge_id)` edge trampolines (e.g. dense `br_table`).
+    edge_tramp_cache: HashMap<(u32, u32, u32, Option<u32>), Label>,
     /// Cold out-of-line 128-bit overlap fallback stubs for `Op::SlpWideChain` (`(slow_lbl, resume_lbl, desc_idx, args)`).
     wide_slow_tramps: Vec<(Label, Label, u32, ValRange)>,
     /// Cold out-of-line `HELPER_GC_COLLECT` slow-path stubs for inline GC bump allocation.

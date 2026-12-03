@@ -158,6 +158,16 @@ pub(super) fn run_dom_gvn_and_bce_with_scratch(
     }
     def_op.resize(n_vals, None);
 
+    if ir.uses_gc
+        && let Some(fty) = module.func_type(ir.func_index)
+    {
+        for (&pv, &vt) in ir.params.iter().zip(fty.params.iter()) {
+            if matches!(vt, wtime_types::ValType::Ref(rt) if !rt.nullable) {
+                non_zero[pv.0 as usize] = true;
+            }
+        }
+    }
+
     let mut st = GvnState {
         module,
         effects,

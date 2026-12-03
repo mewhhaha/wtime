@@ -364,6 +364,11 @@ pub fn mark_context_switching_functions(
                         all_callers[func as usize].push(fi);
                     }
                     Op::CallIndirect { .. }
+                    | Op::ContNew { .. }
+                    | Op::ContBind { .. }
+                    | Op::ContSuspend { .. }
+                    | Op::ContSwitch { .. }
+                    | Op::ContResume { .. }
                         if (flags[fi] & crate::x64::ir::CTX_FLAG_CLOBBERS_MEM_REGS) == 0 =>
                     {
                         flags[fi] |= crate::x64::ir::CTX_FLAG_CLOBBERS_MEM_REGS;
@@ -431,7 +436,7 @@ pub fn try_extract_ctx_switch_info(ir: &IrFunc, n_total: usize) -> Option<(u8, V
     let mut tail_callees: Vec<u32> = Vec::new();
     for bb in &ir.blocks {
         for inst in &bb.insts {
-            if matches!(inst.op, Op::CallIndirect { .. }) {
+            if matches!(inst.op, Op::CallIndirect { .. }) || inst.op.is_cont_call() {
                 local_flags |= 2;
             }
         }
@@ -655,7 +660,12 @@ pub fn try_compute_fn_own_effects(
                         writes_all_tables = true;
                     }
                 }
-                Op::CallIndirect { .. } => {
+                Op::CallIndirect { .. }
+                | Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. } => {
                     writes_mem = true;
                     grows_mem = any_mem_can_grow;
                     writes_all_globals = true;
@@ -1240,6 +1250,11 @@ fn op_may_trap_locally(op: &Op) -> bool {
         | Op::AtomicCmpxchg { .. }
         | Op::AtomicWait { .. }
         | Op::AtomicNotify { .. }
+        | Op::ContNew { .. }
+        | Op::ContBind { .. }
+        | Op::ContSuspend { .. }
+        | Op::ContSwitch { .. }
+        | Op::ContResume { .. }
         | Op::Trap(_) => true,
         _ => false,
     }
@@ -1335,7 +1350,12 @@ pub fn try_compute_fn_elide_input(
                         direct_def_callees.push((f - n_imports) as u32);
                     }
                 }
-                Op::CallIndirect { .. } => {
+                Op::CallIndirect { .. }
+                | Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. } => {
                     calls_import_or_indirect = true;
                 }
                 Op::Trunc(_, _)

@@ -287,6 +287,11 @@ pub struct A64AllocResult {
     pub saved_ret_ptr_off: Option<i32>,
     /// Frame slot (`[sp + off]`) saving caller's `X28` (`Ctx*`) across cross-module/indirect calls in `StoreCdylib`.
     pub store_saved_ctx_off: Option<i32>,
+    /// 16-byte aligned stack buffer offset (`[sp + cont_buf_off]`) for `HELPER_STORE_CONT_OP`
+    /// payload transfers (`0` when this function contains no stack-switching ops).
+    pub cont_buf_off: i32,
+    /// 16-byte aligned byte size of the continuation payload buffer (`0` when unused).
+    pub cont_buf_bytes: i32,
     pub frame_size: i32,
     pub has_calls: bool,
     /// Sorted by `(block_id, inst_idx)` precise GC safepoint root plans (empty when `!ir.uses_gc`).
@@ -857,6 +862,9 @@ pub fn allocate_with_config_pgo_and_scratch(
                 Op::Call { .. } | Op::CallIndirect { .. } => {
                     has_call_blk[bu] = true;
                 }
+                op if op.is_cont_call() => {
+                    has_call_blk[bu] = true;
+                }
                 Op::Store { checked, .. } => {
                     has_store_blk[bu] = true;
                     if !checked {
@@ -1073,6 +1081,7 @@ pub fn allocate_with_config_pgo_and_scratch(
     let gc_safepoint_blocks = &mut scratch.gc_safepoint_blocks;
     let mut max_out_args = 0i32;
     let mut max_ret_buf = 0i32;
+    let mut max_cont_buf_words = 0usize;
     let mut has_calls = false;
     let mut has_any_call_or_tail = false;
     let mut needs_store_saved_ctx = false;
@@ -1137,6 +1146,20 @@ pub fn allocate_with_config_pgo_and_scratch(
                         def_block[rv.0 as usize] = oi as u32;
                         last_use[rv.0 as usize] = last_use[rv.0 as usize].max(pos + 2);
                     }
+                }
+                op if op.is_cont_call() => {
+                    has_any_call_or_tail = true;
+                    has_calls = true;
+                    let words = crate::x64::regalloc::cont_op_buf_words(ir, &op);
+                    if words > max_cont_buf_words {
+                        max_cont_buf_words = words;
+                    }
+                    if ir.uses_gc {
+                        gc_safepoint_pos.push(pos);
+                        gc_call_safepoint_pos.push(pos);
+                        gc_safepoint_blocks[oi] = true;
+                    }
+                    clobbers.push((pos, MASK_GP_CALLER, MASK_FP_CALLER));
                 }
                 Op::MemGrow(_)
                 | Op::MemGrowIdx { .. }
@@ -2883,6 +2906,23 @@ pub fn allocate_with_config_pgo_and_scratch(
     } else {
         None
     };
+    let cont_buf_bytes = if max_cont_buf_words > 0 {
+        let raw = i32::try_from(max_cont_buf_words.saturating_mul(8))
+            .map_err(|_| "aarch64: continuation payload buffer overflow")?;
+        align_i32(raw, 16)?
+    } else {
+        0
+    };
+    let cont_buf_off = if cont_buf_bytes > 0 {
+        cur = align_i32(cur, 16)?;
+        let off = cur;
+        cur = cur
+            .checked_add(cont_buf_bytes)
+            .ok_or("aarch64: continuation buffer frame overflow")?;
+        off
+    } else {
+        0
+    };
 
     cur = align_i32(cur, 16)?;
     let saved_fp_base = cur;
@@ -3104,6 +3144,18 @@ pub fn allocate_with_config_pgo_and_scratch(
                             &mut safepoints,
                         )?;
                     }
+                    op if op.is_cont_call() => {
+                        snapshot_plan(
+                            bid,
+                            ii as u32,
+                            false,
+                            live_vals,
+                            live_stamp,
+                            stamp,
+                            &locs,
+                            &mut safepoints,
+                        )?;
+                    }
                     _ => {}
                 }
                 inst.op.for_each_use(&ir.val_pool, |v| {
@@ -3154,6 +3206,8 @@ pub fn allocate_with_config_pgo_and_scratch(
         ret_buf_off,
         saved_ret_ptr_off,
         store_saved_ctx_off,
+        cont_buf_off,
+        cont_buf_bytes,
         frame_size,
         has_calls,
         safepoints,

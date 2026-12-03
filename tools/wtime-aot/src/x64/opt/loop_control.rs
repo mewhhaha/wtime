@@ -701,6 +701,7 @@ pub(super) fn unroll_small_constant_loops(
                         | Op::PgoFuncEnter(_)
                         | Op::PgoRecordCi { .. }
                 ) || ins.op.is_gc_op()
+                    || ins.op.is_cont_op()
             }) {
                 ok_body = false;
                 break;
@@ -2738,6 +2739,12 @@ pub(super) fn unroll_counted_loops_4x(ir: &mut IrFunc, dom: &CfgDom) -> Res<Pass
                 | Op::AtomicCmpxchg { .. }
                 | Op::AtomicWait { .. }
                 | Op::AtomicNotify { .. }
+                | Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. }
+                | Op::ContReadResult { .. }
                 | Op::I32Bin(
                     IntBinOp::DivS
                     | IntBinOp::DivU

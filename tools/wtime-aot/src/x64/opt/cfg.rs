@@ -965,6 +965,21 @@ pub(super) fn rewrite_op_uses_with<F: Fn(&mut Val)>(op: &mut Op, pool: &mut [Val
             }
             r(idx);
         }
+        Op::ContNew { func_ref, .. } => r(func_ref),
+        Op::ContReadResult { .. } => {}
+        Op::ContBind { cont, args, .. }
+        | Op::ContSwitch { cont, args, .. }
+        | Op::ContResume { cont, args, .. } => {
+            r(cont);
+            for v in &mut pool[args.start as usize..args.start as usize + args.len as usize] {
+                r(v);
+            }
+        }
+        Op::ContSuspend { args, .. } => {
+            for v in &mut pool[args.start as usize..args.start as usize + args.len as usize] {
+                r(v);
+            }
+        }
     }
 }
 
@@ -1302,6 +1317,11 @@ pub(super) fn remap_op_uses_map(op: &mut Op, val_map: &HashMap<Val, Val>) {
                 false,
                 "version_checked_counted_loops excludes Call/CallIndirect/Exn"
             );
+        }
+        Op::ContNew { func_ref, .. } => r(func_ref),
+        Op::ContReadResult { .. } | Op::ContSuspend { .. } => {}
+        Op::ContBind { cont, .. } | Op::ContSwitch { cont, .. } | Op::ContResume { cont, .. } => {
+            r(cont);
         }
     }
 }
@@ -2238,7 +2258,11 @@ fn prune_block_params_impl(
                         Op::ExnAlloc { args, .. }
                         | Op::StructNew { fields: args, .. }
                         | Op::StructNewDesc { fields: args, .. }
-                        | Op::ArrayNewFixed { elems: args, .. } => {
+                        | Op::ArrayNewFixed { elems: args, .. }
+                        | Op::ContBind { args, .. }
+                        | Op::ContSuspend { args, .. }
+                        | Op::ContSwitch { args, .. }
+                        | Op::ContResume { args, .. } => {
                             *args = push_verbatim(&mut new_pool, *args);
                         }
                         _ => {}
@@ -3201,6 +3225,7 @@ mod tests {
             val_pool: Vec::new(),
             v128_consts: Vec::new(),
             br_tables: Vec::new(),
+            cont_handlers: Vec::new(),
             wide_chains: Vec::new(),
             outer_simd_loops: Vec::new(),
             needs_stack_check: false,

@@ -7,14 +7,17 @@ use super::{
 };
 use crate::aarch64::asm::{A64RelocTarget, Cond, Label, Reg};
 use crate::aarch64::regalloc::{A64AbiSlot, layout_args, layout_rets};
-use crate::x64::ir::{CmpBranchKind, Op, Term, Ty, Val, ValRange};
+use crate::x64::ir::{CmpBranchKind, ContResumeKind, Op, Term, Ty, Val, ValRange};
 use crate::x64::module::GC_DISPLAY_LEN;
+use crate::x64::regalloc::cont_op_buf_words;
 use crate::x64::{
-    HELPER_STORE_EXN_ALLOC, OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, OFF_RET_SPILL_PTR,
-    OFF_SCRATCH_TMP, OFF_STORE_CANON_MAP, OFF_STORE_FUNC_REFS, OFF_STORE_PTR,
-    OFF_STORE_TABLE_DESCS, OFF_STORE_TAG_IDS, STORE_OFF_EXN_ACTIVE, STORE_OFF_RET_SPILL_PTR,
-    STORE_OFF_TYPE_DESCS_PTR, TRAP_ALLOC_FAILED, TRAP_INDIRECT_CALL, TRAP_TABLE_OOB,
-    TRAP_UNREACHABLE,
+    HELPER_STORE_CONT_OP, HELPER_STORE_EXN_ALLOC, INTERNAL_EXN_SIGNAL, OFF_MEM_BASE,
+    OFF_MEM_RESERVE_BYTES, OFF_RET_SPILL_PTR, OFF_SCRATCH_TMP, OFF_STORE_CANON_MAP,
+    OFF_STORE_FUNC_REFS, OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, OFF_STORE_TAG_IDS,
+    STORE_CONT_OP_BIND, STORE_CONT_OP_NEW, STORE_CONT_OP_RESUME, STORE_CONT_OP_RESUME_THROW,
+    STORE_CONT_OP_RESUME_THROW_REF, STORE_CONT_OP_SUSPEND, STORE_CONT_OP_SWITCH,
+    STORE_OFF_EXN_ACTIVE, STORE_OFF_RET_SPILL_PTR, STORE_OFF_TYPE_DESCS_PTR, TRAP_ALLOC_FAILED,
+    TRAP_INDIRECT_CALL, TRAP_TABLE_OOB, TRAP_UNREACHABLE,
 };
 
 impl<'a> LowerA64<'a> {
@@ -356,16 +359,62 @@ impl<'a> LowerA64<'a> {
             .any(|(&p, &a)| self.loc(p) != self.loc(a))
     }
 
+    fn pgo_cond_edges_for_cur_bb(&self) -> (Option<u32>, Option<u32>) {
+        let Some(ref pgo) = self.layout.pgo_gen else {
+            return (None, None);
+        };
+        let bi = self.ir.func_index.saturating_sub(self.module.imports.len());
+        pgo.func_cond_edges
+            .get(bi)
+            .and_then(|v| v.get(self.cur_bb as usize))
+            .copied()
+            .unwrap_or((None, None))
+    }
+
+    pub(super) fn emit_pgo_edge_inc(&mut self, edge_id: u32) -> Result<(), String> {
+        if let Some(ref pgo) = self.layout.pgo_gen {
+            let off = (crate::pgo::WTPGO2_HEADER_BYTES as u64)
+                + u64::from(pgo.n_defs) * 8
+                + u64::from(pgo.n_ci_sites) * (crate::pgo::WTPGO2_CI_SITE_BYTES as u64)
+                + u64::from(edge_id) * (crate::pgo::WTPGO2_EDGE_ENTRY_BYTES as u64)
+                + 12;
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP1),
+                None,
+                CTX_REG,
+                pgo.ctx_ptr_off,
+                SGP3,
+            );
+            self.asm.mov_imm64(SGP3, off);
+            self.asm.add_r(true, SGP1, SGP1, SGP3);
+            self.asm.ldr_uimm(true, SGP2, SGP1, 0);
+            self.asm.add_imm(true, SGP2, SGP2, 1);
+            self.asm.str_uimm(true, SGP2, SGP1, 0);
+        }
+        Ok(())
+    }
+
     fn edge_target_label(&mut self, target_bb: u32, args: ValRange) -> Label {
-        if !self.edge_has_moves(target_bb, args) {
+        self.edge_target_label_with_pgo(target_bb, args, None)
+    }
+
+    fn edge_target_label_with_pgo(
+        &mut self,
+        target_bb: u32,
+        args: ValRange,
+        pgo_edge: Option<u32>,
+    ) -> Label {
+        if pgo_edge.is_none() && !self.edge_has_moves(target_bb, args) {
             self.bb_labels[target_bb as usize]
         } else {
-            let key = (target_bb, args.start, args.len);
+            let key = (target_bb, args.start, args.len, pgo_edge);
             if let Some(&lbl) = self.edge_tramp_cache.get(&key) {
                 return lbl;
             }
             let lbl = self.asm.label_in(Fragment::Cold);
-            self.edge_tramps.push((lbl, target_bb, args));
+            self.edge_tramps.push((lbl, target_bb, args, pgo_edge));
             self.edge_tramp_cache.insert(key, lbl);
             lbl
         }
@@ -1300,7 +1349,7 @@ impl<'a> LowerA64<'a> {
             }
             Op::PgoFuncEnter(def_idx) => {
                 if let Some(ref pgo) = self.layout.pgo_gen {
-                    let off = (crate::pgo::WTPGO1_HEADER_BYTES as i32)
+                    let off = (crate::pgo::WTPGO2_HEADER_BYTES as i32)
                         .checked_add((def_idx as i32) * 8)
                         .ok_or("aarch64: PgoFuncEnter offset overflow")?;
                     emit_load_off(
@@ -1370,13 +1419,13 @@ impl<'a> LowerA64<'a> {
                         self.asm.ldr_reg_scaled(false, Reg::X0, SGP1, SGP2, true);
                         self.asm.cbz(false, Reg::X0, lbl_done);
                     }
-                    // W0 = func_idx (0-based).
+                    // W0 = func_idx (0-based). Update 64-byte WTPGO2 3-slot inline polymorphic counter table.
                     self.asm.sub_imm(false, Reg::X0, Reg::X0, 1);
-                    let slot_off = (crate::pgo::WTPGO1_HEADER_BYTES as u64)
+                    let slot_off = (crate::pgo::WTPGO2_HEADER_BYTES as u64)
                         .checked_add(u64::from(pgo.n_defs) * 8)
                         .and_then(|v| {
                             v.checked_add(
-                                u64::from(site) * (crate::pgo::WTPGO1_CI_SITE_BYTES as u64),
+                                u64::from(site) * (crate::pgo::WTPGO2_CI_SITE_BYTES as u64),
                             )
                         })
                         .ok_or("aarch64: PgoRecordCi slot offset overflow")?;
@@ -1395,25 +1444,122 @@ impl<'a> LowerA64<'a> {
                     self.asm.ldr_uimm(true, SGP2, SGP1, 0);
                     self.asm.add_imm(true, SGP2, SGP2, 1);
                     self.asm.str_uimm(true, SGP2, SGP1, 0);
-                    // top_hits -> SGP2, top_target -> SGP3
-                    self.asm.ldr_uimm(true, SGP2, SGP1, 8);
-                    self.asm.ldr_uimm(false, SGP3, SGP1, 16);
-                    let lbl_miss = self.asm.new_label();
-                    let lbl_zero = self.asm.new_label();
+                    // n_targets -> W(SGP2)
+                    self.asm.ldr_uimm(false, SGP2, SGP1, 20);
+                    let lbl_chk_1 = self.asm.new_label();
+                    let lbl_chk_2 = self.asm.new_label();
+                    let lbl_ins_0 = self.asm.new_label();
+                    let lbl_ins_1 = self.asm.new_label();
+                    let lbl_ins_2 = self.asm.new_label();
+                    let lbl_evict = self.asm.new_label();
+                    let lbl_update_top = self.asm.new_label();
+                    // Slot 0
+                    self.asm.cbz(false, SGP2, lbl_ins_0);
+                    self.asm.ldr_uimm(false, SGP3, SGP1, 24);
                     self.asm.cmp_r(false, Reg::X0, SGP3);
-                    self.asm.b_cond(Cond::Ne, lbl_miss);
+                    self.asm.b_cond(Cond::Ne, lbl_chk_1);
+                    self.asm.ldr_uimm(true, SGP2, SGP1, 40);
                     self.asm.add_imm(true, SGP2, SGP2, 1);
-                    self.asm.str_uimm(true, SGP2, SGP1, 8);
-                    self.asm.b(lbl_done);
-                    self.asm.bind(lbl_miss);
-                    self.asm.cbz(true, SGP2, lbl_zero);
-                    self.asm.sub_imm(true, SGP2, SGP2, 1);
-                    self.asm.str_uimm(true, SGP2, SGP1, 8);
-                    self.asm.b(lbl_done);
-                    self.asm.bind(lbl_zero);
-                    self.asm.str_uimm(false, Reg::X0, SGP1, 16);
+                    self.asm.str_uimm(true, SGP2, SGP1, 40);
+                    self.asm.b(lbl_update_top);
+                    // Slot 1
+                    self.asm.bind(lbl_chk_1);
+                    self.asm.cmp_imm(false, SGP2, 1);
+                    self.asm.b_cond(Cond::Ls, lbl_ins_1);
+                    self.asm.ldr_uimm(false, SGP3, SGP1, 28);
+                    self.asm.cmp_r(false, Reg::X0, SGP3);
+                    self.asm.b_cond(Cond::Ne, lbl_chk_2);
+                    self.asm.ldr_uimm(true, SGP2, SGP1, 48);
+                    self.asm.add_imm(true, SGP2, SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 48);
+                    self.asm.b(lbl_update_top);
+                    // Slot 2
+                    self.asm.bind(lbl_chk_2);
+                    self.asm.cmp_imm(false, SGP2, 2);
+                    self.asm.b_cond(Cond::Ls, lbl_ins_2);
+                    self.asm.ldr_uimm(false, SGP3, SGP1, 32);
+                    self.asm.cmp_r(false, Reg::X0, SGP3);
+                    self.asm.b_cond(Cond::Ne, lbl_evict);
+                    self.asm.ldr_uimm(true, SGP2, SGP1, 56);
+                    self.asm.add_imm(true, SGP2, SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 56);
+                    self.asm.b(lbl_update_top);
+                    // Insert empty slots 0..=2
+                    self.asm.bind(lbl_ins_0);
+                    self.asm.mov_imm32(SGP3, 1);
+                    self.asm.str_uimm(false, SGP3, SGP1, 20);
+                    self.asm.str_uimm(false, Reg::X0, SGP1, 24);
                     self.asm.mov_imm64(SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 40);
+                    self.asm.b(lbl_update_top);
+                    self.asm.bind(lbl_ins_1);
+                    self.asm.mov_imm32(SGP3, 2);
+                    self.asm.str_uimm(false, SGP3, SGP1, 20);
+                    self.asm.str_uimm(false, Reg::X0, SGP1, 28);
+                    self.asm.mov_imm64(SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 48);
+                    self.asm.b(lbl_update_top);
+                    self.asm.bind(lbl_ins_2);
+                    self.asm.mov_imm32(SGP3, 3);
+                    self.asm.str_uimm(false, SGP3, SGP1, 20);
+                    self.asm.str_uimm(false, Reg::X0, SGP1, 32);
+                    self.asm.mov_imm64(SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 56);
+                    self.asm.b(lbl_update_top);
+                    // 4th+ distinct target: decrement min-hit slot or replace if 0
+                    self.asm.bind(lbl_evict);
+                    let lbl_try_1 = self.asm.new_label();
+                    let lbl_min_2 = self.asm.new_label();
+                    let lbl_rep_0 = self.asm.new_label();
+                    let lbl_rep_1 = self.asm.new_label();
+                    let lbl_rep_2 = self.asm.new_label();
+                    self.asm.ldr_uimm(true, SGP2, SGP1, 40);
+                    self.asm.ldr_uimm(true, SGP3, SGP1, 48);
+                    self.asm.cmp_r(true, SGP2, SGP3);
+                    self.asm.b_cond(Cond::Hi, lbl_try_1);
+                    self.asm.ldr_uimm(true, SGP3, SGP1, 56);
+                    self.asm.cmp_r(true, SGP2, SGP3);
+                    self.asm.b_cond(Cond::Hi, lbl_min_2);
+                    self.asm.cbz(true, SGP2, lbl_rep_0);
+                    self.asm.sub_imm(true, SGP2, SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 40);
+                    self.asm.b(lbl_done);
+                    self.asm.bind(lbl_rep_0);
+                    self.asm.str_uimm(false, Reg::X0, SGP1, 24);
+                    self.asm.mov_imm64(SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 40);
+                    self.asm.b(lbl_update_top);
+                    self.asm.bind(lbl_try_1);
+                    self.asm.ldr_uimm(true, SGP2, SGP1, 48);
+                    self.asm.ldr_uimm(true, SGP3, SGP1, 56);
+                    self.asm.cmp_r(true, SGP2, SGP3);
+                    self.asm.b_cond(Cond::Hi, lbl_min_2);
+                    self.asm.cbz(true, SGP2, lbl_rep_1);
+                    self.asm.sub_imm(true, SGP2, SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 48);
+                    self.asm.b(lbl_done);
+                    self.asm.bind(lbl_rep_1);
+                    self.asm.str_uimm(false, Reg::X0, SGP1, 28);
+                    self.asm.mov_imm64(SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 48);
+                    self.asm.b(lbl_update_top);
+                    self.asm.bind(lbl_min_2);
+                    self.asm.ldr_uimm(true, SGP2, SGP1, 56);
+                    self.asm.cbz(true, SGP2, lbl_rep_2);
+                    self.asm.sub_imm(true, SGP2, SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 56);
+                    self.asm.b(lbl_done);
+                    self.asm.bind(lbl_rep_2);
+                    self.asm.str_uimm(false, Reg::X0, SGP1, 32);
+                    self.asm.mov_imm64(SGP2, 1);
+                    self.asm.str_uimm(true, SGP2, SGP1, 56);
+                    // Update top_hits (+8) and top_target (+16)
+                    self.asm.bind(lbl_update_top);
+                    self.asm.ldr_uimm(true, SGP3, SGP1, 8);
+                    self.asm.cmp_r(true, SGP2, SGP3);
+                    self.asm.b_cond(Cond::Ls, lbl_done);
                     self.asm.str_uimm(true, SGP2, SGP1, 8);
+                    self.asm.str_uimm(false, Reg::X0, SGP1, 16);
                     self.asm.bind(lbl_done);
                 }
             }
@@ -1549,6 +1695,7 @@ impl<'a> LowerA64<'a> {
 
     pub(super) fn emit_term(&mut self, term: Term, next_bb: Option<u32>) -> Result<(), String> {
         let prev_flags = self.live_flags.take();
+        let (pgo_then_edge, pgo_else_edge) = self.pgo_cond_edges_for_cur_bb();
         match term {
             Term::Jump { target, args } => {
                 self.emit_edge_moves(target.0, args);
@@ -1565,12 +1712,20 @@ impl<'a> LowerA64<'a> {
             } => {
                 let cr = self.gp_read(cond, SGP1);
                 if next_bb == Some(then_bb.0) && then_bb != else_bb {
-                    let else_lbl = self.edge_target_label(else_bb.0, else_args);
+                    let else_lbl =
+                        self.edge_target_label_with_pgo(else_bb.0, else_args, pgo_else_edge);
                     self.asm.cbz(false, cr, else_lbl);
+                    if let Some(edge_id) = pgo_then_edge {
+                        self.emit_pgo_edge_inc(edge_id)?;
+                    }
                     self.emit_edge_moves(then_bb.0, then_args);
                 } else {
-                    let then_lbl = self.edge_target_label(then_bb.0, then_args);
+                    let then_lbl =
+                        self.edge_target_label_with_pgo(then_bb.0, then_args, pgo_then_edge);
                     self.asm.cbnz(false, cr, then_lbl);
+                    if let Some(edge_id) = pgo_else_edge {
+                        self.emit_pgo_edge_inc(edge_id)?;
+                    }
                     self.emit_edge_moves(else_bb.0, else_args);
                     if next_bb != Some(else_bb.0) {
                         self.asm.b(self.bb_labels[else_bb.0 as usize]);
@@ -1602,12 +1757,20 @@ impl<'a> LowerA64<'a> {
                     }
                 };
                 if next_bb == Some(then_bb.0) && then_bb != else_bb {
-                    let else_lbl = self.edge_target_label(else_bb.0, else_args);
+                    let else_lbl =
+                        self.edge_target_label_with_pgo(else_bb.0, else_args, pgo_else_edge);
                     self.asm.b_cond(cond.invert(), else_lbl);
+                    if let Some(edge_id) = pgo_then_edge {
+                        self.emit_pgo_edge_inc(edge_id)?;
+                    }
                     self.emit_edge_moves(then_bb.0, then_args);
                 } else {
-                    let then_lbl = self.edge_target_label(then_bb.0, then_args);
+                    let then_lbl =
+                        self.edge_target_label_with_pgo(then_bb.0, then_args, pgo_then_edge);
                     self.asm.b_cond(cond, then_lbl);
+                    if let Some(edge_id) = pgo_else_edge {
+                        self.emit_pgo_edge_inc(edge_id)?;
+                    }
                     self.emit_edge_moves(else_bb.0, else_args);
                     if next_bb != Some(else_bb.0) {
                         self.asm.b(self.bb_labels[else_bb.0 as usize]);
@@ -1734,6 +1897,390 @@ impl<'a> LowerA64<'a> {
                 let lbl = self.trap_label(TRAP_UNREACHABLE);
                 self.asm.b(lbl);
             }
+        }
+        Ok(())
+    }
+
+    fn emit_store_cont_val(&mut self, v: Val, word_off: i32) -> i32 {
+        let off = self.alloc.cont_buf_off + word_off * 8;
+        let ty = self.ty(v);
+        match ty {
+            Ty::I32 => {
+                let r = self.gp_read(v, SGP1);
+                self.asm.mov_r(false, SGP2, r);
+                emit_store_off(&mut self.asm, Ty::I64, Some(SGP2), None, Reg::SP, off, SGP3);
+                word_off + 1
+            }
+            Ty::I64 => {
+                let r = self.gp_read(v, SGP1);
+                emit_store_off(&mut self.asm, Ty::I64, Some(r), None, Reg::SP, off, SGP3);
+                word_off + 1
+            }
+            Ty::F32 => {
+                let vr = self.fp_read(v, SFP1);
+                self.asm.movz(true, SGP2, 0, 0);
+                emit_store_off(&mut self.asm, Ty::I64, Some(SGP2), None, Reg::SP, off, SGP3);
+                emit_store_off(&mut self.asm, Ty::F32, None, Some(vr), Reg::SP, off, SGP3);
+                word_off + 1
+            }
+            Ty::F64 => {
+                let vr = self.fp_read(v, SFP1);
+                emit_store_off(&mut self.asm, Ty::F64, None, Some(vr), Reg::SP, off, SGP3);
+                word_off + 1
+            }
+            Ty::V128 => {
+                let vr = self.fp_read(v, SFP1);
+                emit_store_off(&mut self.asm, Ty::V128, None, Some(vr), Reg::SP, off, SGP3);
+                word_off + 2
+            }
+        }
+    }
+
+    fn emit_cont_call_and_reload(
+        &mut self,
+        op_kind: u32,
+        payload_len_words: usize,
+    ) -> Result<(), String> {
+        self.clear_known_young();
+        self.asm.mov_imm32(Reg::X0, op_kind);
+        self.asm
+            .add_i32_checked(true, Reg::X2, Reg::SP, self.alloc.cont_buf_off, SGP3);
+        self.asm.mov_imm64(Reg::X3, payload_len_words as u64);
+        self.asm
+            .bl_reloc(A64RelocTarget::Helper(HELPER_STORE_CONT_OP));
+        self.record_gc_safepoint(self.cur_inst)?;
+        if self.module.memory.is_some() {
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(MEM_BASE_REG),
+                None,
+                CTX_REG,
+                OFF_MEM_BASE,
+                SGP3,
+            );
+            emit_load_off(
+                &mut self.asm,
+                Ty::I64,
+                Some(SGP2),
+                None,
+                CTX_REG,
+                OFF_MEM_RESERVE_BYTES,
+                SGP3,
+            );
+            self.asm.ldr_uimm(true, MEM_LEN_REG, SGP2, 8);
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_cont_inst(&mut self, res: Option<Val>, op: Op) -> Result<(), String> {
+        if let Op::ContReadResult { word_off, ty, .. } = op {
+            let r = res.unwrap();
+            let off = self.alloc.cont_buf_off + (word_off as i32) * 8;
+            if ty.is_fp() {
+                let d = self.fp_write_reg(r);
+                emit_load_off(&mut self.asm, ty, None, Some(d), Reg::SP, off, SGP3);
+                self.fp_commit(r, d);
+            } else {
+                let d = self.gp_write_reg(r);
+                emit_load_off(&mut self.asm, ty, Some(d), None, Reg::SP, off, SGP3);
+                self.gp_commit(r, d);
+            }
+            return Ok(());
+        }
+
+        let buf_words = cont_op_buf_words(self.ir, &op);
+        match op {
+            Op::ContNew { cont_ty, func_ref } => {
+                self.emit_store_cont_val(func_ref, 1);
+                self.asm.mov_imm64(Reg::X1, u64::from(cont_ty));
+                self.emit_cont_call_and_reload(STORE_CONT_OP_NEW, buf_words)?;
+                let prop = self.trap_prop_lbl();
+                self.asm.cbnz(false, SGP1, prop);
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(d),
+                    None,
+                    Reg::SP,
+                    self.alloc.cont_buf_off + 8,
+                    SGP3,
+                );
+                self.gp_commit(r, d);
+            }
+            Op::ContBind {
+                src_ty,
+                dst_ty,
+                cont,
+                args,
+            } => {
+                let mut w = self.emit_store_cont_val(cont, 1);
+                let arg_vals = self.ir.pool_slice(args).to_vec();
+                for v in arg_vals {
+                    w = self.emit_store_cont_val(v, w);
+                }
+                let type_word = u64::from(src_ty) | (u64::from(dst_ty) << 32);
+                self.asm.mov_imm64(Reg::X1, type_word);
+                self.emit_cont_call_and_reload(STORE_CONT_OP_BIND, buf_words)?;
+                let prop = self.trap_prop_lbl();
+                self.asm.cbnz(false, SGP1, prop);
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(d),
+                    None,
+                    Reg::SP,
+                    self.alloc.cont_buf_off + 8,
+                    SGP3,
+                );
+                self.gp_commit(r, d);
+            }
+            Op::ContSuspend {
+                tag,
+                args,
+                has_catch,
+                ..
+            } => {
+                let mut w = 1i32;
+                let arg_vals = self.ir.pool_slice(args).to_vec();
+                for v in arg_vals {
+                    w = self.emit_store_cont_val(v, w);
+                }
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    CTX_REG,
+                    OFF_STORE_TAG_IDS,
+                    SGP3,
+                );
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I32,
+                    Some(Reg::X1),
+                    None,
+                    SGP1,
+                    (tag as i32) * 4,
+                    SGP3,
+                );
+                self.emit_cont_call_and_reload(STORE_CONT_OP_SUSPEND, buf_words)?;
+                if has_catch {
+                    let lbl_ok = self.asm.new_label();
+                    let lbl_done = self.asm.new_label();
+                    let prop = self.trap_prop_lbl();
+                    self.asm.cbz(false, SGP1, lbl_ok);
+                    self.asm
+                        .cmp_imm(false, SGP1, u16::from(INTERNAL_EXN_SIGNAL));
+                    self.asm.b_cond(Cond::Ne, prop);
+                    self.asm.mov_imm32(Reg::X0, 1);
+                    self.asm.b(lbl_done);
+                    self.asm.bind(lbl_ok);
+                    self.asm.movz(false, Reg::X0, 0, 0);
+                    self.asm.bind(lbl_done);
+                    let r = res.unwrap();
+                    let d = self.gp_write_reg(r);
+                    if d != Reg::X0 {
+                        self.asm.mov_r(false, d, Reg::X0);
+                    }
+                    self.gp_commit(r, d);
+                } else {
+                    let prop = self.trap_prop_lbl();
+                    self.asm.cbnz(false, SGP1, prop);
+                }
+            }
+            Op::ContSwitch {
+                cont_ty,
+                tag,
+                cont,
+                args,
+                has_catch,
+                ..
+            } => {
+                let mut w = self.emit_store_cont_val(cont, 1);
+                let arg_vals = self.ir.pool_slice(args).to_vec();
+                for v in arg_vals {
+                    w = self.emit_store_cont_val(v, w);
+                }
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    CTX_REG,
+                    OFF_STORE_TAG_IDS,
+                    SGP3,
+                );
+                emit_load_off(
+                    &mut self.asm,
+                    Ty::I32,
+                    Some(Reg::X1),
+                    None,
+                    SGP1,
+                    (tag as i32) * 4,
+                    SGP3,
+                );
+                self.asm.lsl_imm(true, Reg::X1, Reg::X1, 32);
+                self.asm.mov_imm32(SGP2, cont_ty);
+                self.asm.orr_r(true, Reg::X1, Reg::X1, SGP2);
+                self.emit_cont_call_and_reload(STORE_CONT_OP_SWITCH, buf_words)?;
+                if has_catch {
+                    let lbl_ok = self.asm.new_label();
+                    let lbl_done = self.asm.new_label();
+                    let prop = self.trap_prop_lbl();
+                    self.asm.cbz(false, SGP1, lbl_ok);
+                    self.asm
+                        .cmp_imm(false, SGP1, u16::from(INTERNAL_EXN_SIGNAL));
+                    self.asm.b_cond(Cond::Ne, prop);
+                    self.asm.mov_imm32(Reg::X0, 1);
+                    self.asm.b(lbl_done);
+                    self.asm.bind(lbl_ok);
+                    self.asm.movz(false, Reg::X0, 0, 0);
+                    self.asm.bind(lbl_done);
+                    let r = res.unwrap();
+                    let d = self.gp_write_reg(r);
+                    if d != Reg::X0 {
+                        self.asm.mov_r(false, d, Reg::X0);
+                    }
+                    self.gp_commit(r, d);
+                } else {
+                    let prop = self.trap_prop_lbl();
+                    self.asm.cbnz(false, SGP1, prop);
+                }
+            }
+            Op::ContResume {
+                kind,
+                cont_ty,
+                cont,
+                args,
+                handlers_start,
+                handlers_len,
+                has_catch,
+                ..
+            } => {
+                // Layout: [1]=cont, [2]=n_handlers, [3..3+2*h]=(global_tag_id, is_switch), [3+2*h..]=args
+                self.emit_store_cont_val(cont, 1);
+                let base = self.alloc.cont_buf_off;
+                self.asm.mov_imm64(SGP1, u64::from(handlers_len));
+                emit_store_off(
+                    &mut self.asm,
+                    Ty::I64,
+                    Some(SGP1),
+                    None,
+                    Reg::SP,
+                    base + 16,
+                    SGP3,
+                );
+                let hs = handlers_start as usize;
+                let he = hs + handlers_len as usize;
+                let handlers = self.ir.cont_handlers[hs..he].to_vec();
+                if !handlers.is_empty() {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        OFF_STORE_TAG_IDS,
+                        SGP3,
+                    );
+                    for (hi, &(htag, is_switch)) in handlers.iter().enumerate() {
+                        let slot = base + (3 + 2 * (hi as i32)) * 8;
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I32,
+                            Some(SGP2),
+                            None,
+                            SGP1,
+                            (htag as i32) * 4,
+                            SGP3,
+                        );
+                        emit_store_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP2),
+                            None,
+                            Reg::SP,
+                            slot,
+                            SGP3,
+                        );
+                        self.asm.mov_imm64(SGP2, u64::from(is_switch));
+                        emit_store_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP2),
+                            None,
+                            Reg::SP,
+                            slot + 8,
+                            SGP3,
+                        );
+                    }
+                }
+                let mut w = 3 + 2 * (handlers_len as i32);
+                let arg_vals = self.ir.pool_slice(args).to_vec();
+                for v in arg_vals {
+                    w = self.emit_store_cont_val(v, w);
+                }
+                let op_kind = match kind {
+                    ContResumeKind::Resume => {
+                        self.asm.mov_imm64(Reg::X1, u64::from(cont_ty));
+                        STORE_CONT_OP_RESUME
+                    }
+                    ContResumeKind::ResumeThrow { exn_tag } => {
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I64,
+                            Some(SGP1),
+                            None,
+                            CTX_REG,
+                            OFF_STORE_TAG_IDS,
+                            SGP3,
+                        );
+                        emit_load_off(
+                            &mut self.asm,
+                            Ty::I32,
+                            Some(Reg::X1),
+                            None,
+                            SGP1,
+                            (exn_tag as i32) * 4,
+                            SGP3,
+                        );
+                        self.asm.lsl_imm(true, Reg::X1, Reg::X1, 32);
+                        self.asm.mov_imm32(SGP2, cont_ty);
+                        self.asm.orr_r(true, Reg::X1, Reg::X1, SGP2);
+                        STORE_CONT_OP_RESUME_THROW
+                    }
+                    ContResumeKind::ResumeThrowRef => {
+                        self.asm.mov_imm64(Reg::X1, u64::from(cont_ty));
+                        STORE_CONT_OP_RESUME_THROW_REF
+                    }
+                };
+                self.emit_cont_call_and_reload(op_kind, buf_words)?;
+                if has_catch {
+                    let lbl_done = self.asm.new_label();
+                    let prop = self.trap_prop_lbl();
+                    self.asm.cbz(false, SGP1, lbl_done);
+                    self.asm
+                        .cmp_imm(false, SGP1, u16::from(INTERNAL_EXN_SIGNAL));
+                    self.asm.b_cond(Cond::Ne, prop);
+                    self.asm.mov_imm32(Reg::X0, u32::from(handlers_len) + 1);
+                    self.asm.bind(lbl_done);
+                } else {
+                    let prop = self.trap_prop_lbl();
+                    self.asm.cbnz(false, SGP1, prop);
+                }
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                if d != Reg::X0 {
+                    self.asm.mov_r(false, d, Reg::X0);
+                }
+                self.gp_commit(r, d);
+            }
+            _ => unreachable!("non-cont op passed to emit_cont_inst"),
         }
         Ok(())
     }

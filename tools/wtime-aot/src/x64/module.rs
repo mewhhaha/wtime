@@ -32,7 +32,8 @@ pub enum X64Target {
 }
 
 /// Exact Wasm feature profile enforced right at the front door of `wtime_validate::validate`,
-/// disabling unsupported proposals (stack switching) before decoding/validation.
+/// enabling all core and proposal features supported by the AOT pipeline (with target-specific
+/// admission checks such as requiring `StoreCdylib` for stack-switching).
 pub const fn x64_validate_features() -> FeatureSet {
     FeatureSet {
         mutable_globals: true,
@@ -55,7 +56,8 @@ pub const fn x64_validate_features() -> FeatureSet {
         threads: true,
         branch_hinting: true,
         custom_page_sizes: true,
-        ..FeatureSet::mvp()
+        compact_imports: true,
+        stack_switching: true,
     }
 }
 
@@ -293,6 +295,8 @@ pub enum GcRefFamily {
     Func,
     /// `exn`, `noexn` (`0` = null, offset into exception slab).
     Exn,
+    /// `cont`, `nocont`, concrete continuation types (`0` = null, opaque Store fiber handle).
+    Cont,
 }
 
 impl GcRefFamily {
@@ -380,6 +384,8 @@ pub enum GcCompositeInfo {
         mutable: bool,
         elem_non_null: bool,
     },
+    /// Wasm stack-switching continuation type referencing canonical function type ID `0`.
+    Cont(u32),
 }
 
 /// Canonicalized Wasm GC type metadata indexed by `canon_id`.
@@ -403,7 +409,7 @@ impl GcCanonType {
         let kind = match self.composite {
             GcCompositeInfo::Struct { .. } => GC_HDR_KIND_STRUCT,
             GcCompositeInfo::Array { .. } => GC_HDR_KIND_ARRAY,
-            GcCompositeInfo::Func => 0,
+            GcCompositeInfo::Func | GcCompositeInfo::Cont(_) => 0,
         };
         (self.canon_id << 3) | kind
     }
@@ -711,12 +717,17 @@ pub struct X64Module {
     pub uses_gc: bool,
     /// `true` iff the module declares any shared memory or uses any atomic opcode (`0xfe00..=0xfe4e`).
     pub uses_threads: bool,
+    /// `true` iff the module uses Wasm `stack-switching` continuation types, heap types,
+    /// result-bearing suspension tags, or opcodes (`0xe0..=0xe6`). Admitted for `StoreCdylib` only.
+    pub uses_continuations: bool,
     /// Canonical type ID (`0..gc_canon_types.len()`) for every declared module type `0..module_types.len()`.
     pub type_canon: Vec<u32>,
     /// Canonical Wasm GC type descriptors (populated for all canonical types when `uses_gc`).
     pub gc_canon_types: Vec<GcCanonType>,
-    /// Kind byte for every declared module type (`0 = Func, 1 = Struct, 2 = Array`).
+    /// Kind byte for every declared module type (`0 = Func, 1 = Struct, 2 = Array, 3 = Cont`).
     pub type_kinds: Vec<u8>,
+    /// For each declared module type `ti`, `Some(func_type_idx)` when `ti` is `CompositeType::Cont`.
+    pub type_cont_func: Vec<Option<u32>>,
     /// Runtime-evaluated GC global initializers `(global_index, expr)` in declaration order.
     pub runtime_global_inits: Vec<(usize, GcConstExpr)>,
     /// Runtime-evaluated GC explicit table initializers `(table_index, expr)` in declaration order.
@@ -822,6 +833,13 @@ impl X64Module {
         self.module_types.get(ti as usize)
     }
 
+    /// Borrows the underlying `FuncType` for continuation type index `cont_ty`.
+    #[inline]
+    pub fn cont_func_type(&self, cont_ty: u32) -> Option<&FuncType> {
+        let fti = (*self.type_cont_func.get(cont_ty as usize)?)?;
+        self.module_types.get(fti as usize)
+    }
+
     /// Classifies a `HeapType` into its disjoint reference family.
     #[inline]
     pub fn heap_ref_family(&self, heap: HeapType) -> GcRefFamily {
@@ -829,6 +847,7 @@ impl X64Module {
             HeapType::Func | HeapType::NoFunc => GcRefFamily::Func,
             HeapType::Extern | HeapType::NoExtern => GcRefFamily::Extern,
             HeapType::Exn | HeapType::NoExn => GcRefFamily::Exn,
+            HeapType::Cont | HeapType::NoCont => GcRefFamily::Cont,
             HeapType::Any
             | HeapType::Eq
             | HeapType::I31
@@ -836,14 +855,11 @@ impl X64Module {
             | HeapType::Array
             | HeapType::None => GcRefFamily::Any,
             HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
-                if self.type_kinds.get(ti.0 as usize).copied().unwrap_or(0) == 0 {
-                    GcRefFamily::Func
-                } else {
-                    GcRefFamily::Any
+                match self.type_kinds.get(ti.0 as usize).copied().unwrap_or(0) {
+                    0 => GcRefFamily::Func,
+                    3 => GcRefFamily::Cont,
+                    _ => GcRefFamily::Any,
                 }
-            }
-            HeapType::Cont | HeapType::NoCont => {
-                unreachable!("x64: stack-switching cont types are rejected at admission")
             }
         }
     }
@@ -889,7 +905,9 @@ impl X64Module {
             ValType::Ref(rt) => match self.heap_ref_family(rt.heap) {
                 GcRefFamily::Any => super::ir::ValRefKind::GcRef,
                 GcRefFamily::Extern => super::ir::ValRefKind::ExternRef,
-                GcRefFamily::Func | GcRefFamily::Exn => super::ir::ValRefKind::None,
+                GcRefFamily::Func | GcRefFamily::Exn | GcRefFamily::Cont => {
+                    super::ir::ValRefKind::None
+                }
             },
             _ => super::ir::ValRefKind::None,
         }
@@ -1196,7 +1214,7 @@ fn is_gc_heap_type(ht: HeapType, type_kinds: &[u8]) -> bool {
         | HeapType::NoExtern
         | HeapType::NoExn => true,
         HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
-            type_kinds.get(ti.0 as usize).copied().unwrap_or(0) != 0
+            matches!(type_kinds.get(ti.0 as usize).copied().unwrap_or(0), 1 | 2)
         }
         _ => false,
     }
@@ -1206,11 +1224,27 @@ fn is_gc_val_type(vt: ValType, type_kinds: &[u8]) -> bool {
     matches!(vt, ValType::Ref(rt) if is_gc_heap_type(rt.heap, type_kinds))
 }
 
+fn is_cont_heap_type(ht: HeapType, type_kinds: &[u8]) -> bool {
+    match ht {
+        HeapType::Cont | HeapType::NoCont => true,
+        HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
+            type_kinds.get(ti.0 as usize).copied() == Some(3)
+        }
+        _ => false,
+    }
+}
+
+fn is_cont_val_type(vt: ValType, type_kinds: &[u8]) -> bool {
+    matches!(vt, ValType::Ref(rt) if is_cont_heap_type(rt.heap, type_kinds))
+}
+
 fn check_heap_type(ht: HeapType, n_types: usize) -> Res<()> {
     match ht {
         HeapType::Extern
         | HeapType::Func
         | HeapType::Exn
+        | HeapType::Cont
+        | HeapType::NoCont
         | HeapType::Any
         | HeapType::Eq
         | HeapType::I31
@@ -1232,6 +1266,7 @@ fn check_val_type(vt: ValType, n_types: usize) -> Res<()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_block_imm(
     imm: &Immediate,
     type_arity: &[usize],
@@ -1240,10 +1275,15 @@ fn check_block_imm(
     total_sig_arity: &mut usize,
     max_total_sig_arity: usize,
     uses_gc: &mut bool,
+    uses_continuations: &mut bool,
 ) -> Res<()> {
     let n_types = type_admitted.len();
     match imm {
         Immediate::Block(-64 | -1 | -2 | -3 | -4 | -5 | -16 | -17 | -23) => Ok(()),
+        Immediate::Block(-24 | -11) => {
+            *uses_continuations = true;
+            Ok(())
+        }
         Immediate::Block(-22..=-18 | -15..=-12) => {
             *uses_gc = true;
             Ok(())
@@ -1272,6 +1312,9 @@ fn check_block_imm(
             if is_gc_val_type(*vt, type_kinds) {
                 *uses_gc = true;
             }
+            if is_cont_val_type(*vt, type_kinds) {
+                *uses_continuations = true;
+            }
             Ok(())
         }
         other => Err(format!("x64: unsupported block type {other:?}")),
@@ -1284,12 +1327,14 @@ fn check_supported_opcode(
     imm: &Immediate,
     func_type_idx: &[u32],
     tag_type_idx: &[u32],
+    type_cont_func: &[Option<u32>],
     type_arity: &[usize],
     type_admitted: &[bool],
     type_kinds: &[u8],
     total_sig_arity: &mut usize,
     max_total_sig_arity: usize,
     uses_gc: &mut bool,
+    uses_continuations: &mut bool,
 ) -> Res<()> {
     let n_types = type_admitted.len();
     match op {
@@ -1337,6 +1382,7 @@ fn check_supported_opcode(
                     total_sig_arity,
                     max_total_sig_arity,
                     uses_gc,
+                    uses_continuations,
                 )?;
                 for c in &tt.catches {
                     if let Some(tag) = c.tag {
@@ -1400,6 +1446,7 @@ fn check_supported_opcode(
             total_sig_arity,
             max_total_sig_arity,
             uses_gc,
+            uses_continuations,
         ),
         0x11 | 0x13 => match imm {
             Immediate::Pair(ti, _) => {
@@ -1430,6 +1477,9 @@ fn check_supported_opcode(
                     if is_gc_val_type(vt, type_kinds) {
                         *uses_gc = true;
                     }
+                    if is_cont_val_type(vt, type_kinds) {
+                        *uses_continuations = true;
+                    }
                 }
                 Ok(())
             }
@@ -1445,10 +1495,135 @@ fn check_supported_opcode(
                 if is_gc_heap_type(*ht, type_kinds) {
                     *uses_gc = true;
                 }
+                if is_cont_heap_type(*ht, type_kinds) {
+                    *uses_continuations = true;
+                }
                 Ok(())
             }
             other => Err(format!("x64: unsupported ref.null heap type {other:?}")),
         },
+        // Wasm stack-switching (`0xe0..=0xe6`, StoreCdylib only)
+        0xe0 => {
+            *uses_continuations = true;
+            match imm {
+                Immediate::Index(ct) => {
+                    let Some(Some(fti)) = type_cont_func.get(*ct as usize).copied() else {
+                        return Err(format!("x64: cont.new type index {ct} is not a cont type"));
+                    };
+                    *total_sig_arity = total_sig_arity.saturating_add(type_arity[fti as usize]);
+                    if *total_sig_arity > max_total_sig_arity {
+                        return Err(format!(
+                            "x64: expanded signature arity exceeds cap {max_total_sig_arity}"
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err("x64: malformed cont.new immediate".into()),
+            }
+        }
+        0xe1 => {
+            *uses_continuations = true;
+            match imm {
+                Immediate::Pair(a, b) => {
+                    let Some(Some(fti_a)) = type_cont_func.get(*a as usize).copied() else {
+                        return Err(format!(
+                            "x64: cont.bind source type index {a} is not a cont type"
+                        ));
+                    };
+                    let Some(Some(fti_b)) = type_cont_func.get(*b as usize).copied() else {
+                        return Err(format!(
+                            "x64: cont.bind target type index {b} is not a cont type"
+                        ));
+                    };
+                    *total_sig_arity = total_sig_arity
+                        .saturating_add(type_arity[fti_a as usize])
+                        .saturating_add(type_arity[fti_b as usize]);
+                    if *total_sig_arity > max_total_sig_arity {
+                        return Err(format!(
+                            "x64: expanded signature arity exceeds cap {max_total_sig_arity}"
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err("x64: malformed cont.bind immediate".into()),
+            }
+        }
+        0xe2 => {
+            *uses_continuations = true;
+            match imm {
+                Immediate::Index(tag) => {
+                    let &fty = tag_type_idx
+                        .get(*tag as usize)
+                        .ok_or_else(|| format!("x64: suspend tag index {tag} out of range"))?;
+                    *total_sig_arity = total_sig_arity.saturating_add(type_arity[fty as usize]);
+                    if *total_sig_arity > max_total_sig_arity {
+                        return Err(format!(
+                            "x64: expanded signature arity exceeds cap {max_total_sig_arity}"
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err("x64: malformed suspend immediate".into()),
+            }
+        }
+        0xe3..=0xe5 => {
+            *uses_continuations = true;
+            match imm {
+                Immediate::Resume(r) => {
+                    let Some(Some(fti)) = type_cont_func.get(r.ty as usize).copied() else {
+                        return Err(format!(
+                            "x64: resume type index {} is not a cont type",
+                            r.ty
+                        ));
+                    };
+                    *total_sig_arity = total_sig_arity.saturating_add(type_arity[fti as usize]);
+                    if let Some(exn_tag) = r.tag {
+                        let &tfty = tag_type_idx.get(exn_tag as usize).ok_or_else(|| {
+                            format!("x64: resume_throw tag index {exn_tag} out of range")
+                        })?;
+                        *total_sig_arity =
+                            total_sig_arity.saturating_add(type_arity[tfty as usize]);
+                    }
+                    for &(htag, _) in &r.handlers {
+                        let &hfty = tag_type_idx.get(htag as usize).ok_or_else(|| {
+                            format!("x64: resume handler tag index {htag} out of range")
+                        })?;
+                        *total_sig_arity =
+                            total_sig_arity.saturating_add(type_arity[hfty as usize]);
+                    }
+                    if *total_sig_arity > max_total_sig_arity {
+                        return Err(format!(
+                            "x64: expanded signature arity exceeds cap {max_total_sig_arity}"
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err(format!("x64: malformed resume immediate for {op:#x}")),
+            }
+        }
+        0xe6 => {
+            *uses_continuations = true;
+            match imm {
+                Immediate::Pair(ct, tag) => {
+                    let Some(Some(fti)) = type_cont_func.get(*ct as usize).copied() else {
+                        return Err(format!("x64: switch type index {ct} is not a cont type"));
+                    };
+                    let &tfty = tag_type_idx
+                        .get(*tag as usize)
+                        .ok_or_else(|| format!("x64: switch tag index {tag} out of range"))?;
+                    *total_sig_arity = total_sig_arity
+                        .saturating_add(type_arity[fti as usize])
+                        .saturating_add(type_arity[tfty as usize]);
+                    if *total_sig_arity > max_total_sig_arity {
+                        return Err(format!(
+                            "x64: expanded signature arity exceeds cap {max_total_sig_arity}"
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err("x64: malformed switch immediate".into()),
+            }
+        }
         0x28..=0x3e | 0xfd00..=0xfd0b | 0xfd5c | 0xfd5d => match imm {
             Immediate::MemArg { .. } => Ok(()),
             _ => Err("x64: malformed memory load/store immediate".into()),
@@ -1497,7 +1672,12 @@ fn check_supported_opcode(
         0xfb14..=0xfb17 | 0xfb23 | 0xfb24 => {
             *uses_gc = true;
             match imm {
-                Immediate::Heap(ht) => check_heap_type(*ht, n_types),
+                Immediate::Heap(ht) => {
+                    if is_cont_heap_type(*ht, type_kinds) {
+                        *uses_continuations = true;
+                    }
+                    check_heap_type(*ht, n_types)
+                }
                 _ => Err(format!(
                     "x64: malformed GC ref.test/cast immediate for {op:#x}"
                 )),
@@ -1507,6 +1687,9 @@ fn check_supported_opcode(
             *uses_gc = true;
             match imm {
                 Immediate::Cast { from, to, .. } => {
+                    if is_cont_heap_type(*from, type_kinds) || is_cont_heap_type(*to, type_kinds) {
+                        *uses_continuations = true;
+                    }
                     check_heap_type(*from, n_types)?;
                     check_heap_type(*to, n_types)
                 }
@@ -1756,6 +1939,7 @@ pub struct BodyAdmitSummary {
     pub uses_bulk_elem: bool,
     pub uses_gc: bool,
     pub uses_threads: bool,
+    pub uses_continuations: bool,
     /// Bitmask of extra memories `1..=64` (bit `mem - 1`) mutated by any instruction in this body.
     pub written_extra_mems: u64,
     pub dyn_table_ops: Vec<u32>,
@@ -1815,8 +1999,8 @@ fn rewrite_subtype_indices(
             }
         }
         CompositeType::Array(at) => map_field(&mut at.field)?,
-        CompositeType::Cont(_) => {
-            return Err("x64: stack-switching continuation types are not supported".into());
+        CompositeType::Cont(ct) => {
+            ct.function = map_idx(ct.function)?;
         }
     }
     Ok(())
@@ -1840,17 +2024,18 @@ fn storage_to_gc_kind(st: StorageType, type_kinds: &[u8]) -> Res<GcStorageKind> 
                 | HeapType::Array
                 | HeapType::None => GcStorageKind::GcRef,
                 HeapType::Extern | HeapType::NoExtern => GcStorageKind::ExternRef,
-                HeapType::Func | HeapType::NoFunc | HeapType::Exn | HeapType::NoExn => {
-                    GcStorageKind::OtherRef
-                }
+                HeapType::Func
+                | HeapType::NoFunc
+                | HeapType::Exn
+                | HeapType::NoExn
+                | HeapType::Cont
+                | HeapType::NoCont => GcStorageKind::OtherRef,
                 HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
-                    if type_kinds.get(ti.0 as usize).copied().unwrap_or(0) == 0 {
-                        GcStorageKind::OtherRef
-                    } else {
-                        GcStorageKind::GcRef
+                    match type_kinds.get(ti.0 as usize).copied().unwrap_or(0) {
+                        0 | 3 => GcStorageKind::OtherRef,
+                        _ => GcStorageKind::GcRef,
                     }
                 }
-                _ => return Err(format!("x64: unsupported GC field heap type {:?}", rt.heap)),
             },
         },
     })
@@ -1861,6 +2046,7 @@ fn ref_family_from_heap(ht: HeapType, type_kinds: &[u8]) -> Res<GcRefFamily> {
         HeapType::Func | HeapType::NoFunc => GcRefFamily::Func,
         HeapType::Extern | HeapType::NoExtern => GcRefFamily::Extern,
         HeapType::Exn | HeapType::NoExn => GcRefFamily::Exn,
+        HeapType::Cont | HeapType::NoCont => GcRefFamily::Cont,
         HeapType::Any
         | HeapType::Eq
         | HeapType::I31
@@ -1868,13 +2054,12 @@ fn ref_family_from_heap(ht: HeapType, type_kinds: &[u8]) -> Res<GcRefFamily> {
         | HeapType::Array
         | HeapType::None => GcRefFamily::Any,
         HeapType::Defined(ti) | HeapType::ExactDefined(ti) => {
-            if type_kinds.get(ti.0 as usize).copied().unwrap_or(0) == 0 {
-                GcRefFamily::Func
-            } else {
-                GcRefFamily::Any
+            match type_kinds.get(ti.0 as usize).copied().unwrap_or(0) {
+                0 => GcRefFamily::Func,
+                3 => GcRefFamily::Cont,
+                _ => GcRefFamily::Any,
             }
         }
-        _ => return Err(format!("x64: unsupported heap type {ht:?}")),
     })
 }
 
@@ -1907,6 +2092,7 @@ struct PreVidxBody<'a> {
     uses_bulk_elem: bool,
     uses_gc: bool,
     uses_threads: bool,
+    uses_continuations: bool,
     written_extra_mems: u64,
     dyn_table_ops: &'a [u32],
     g_reads: &'a [(u32, u32)],
@@ -1929,6 +2115,7 @@ impl<'a> PreVidxRef<'a> {
                     uses_bulk_elem: b.uses_bulk_elem,
                     uses_gc: b.uses_gc,
                     uses_threads: b.uses_threads,
+                    uses_continuations: b.uses_continuations,
                     written_extra_mems: b.written_extra_mems,
                     dyn_table_ops: &b.dyn_table_ops,
                     g_reads: &b.g_reads,
@@ -1947,6 +2134,7 @@ impl<'a> PreVidxRef<'a> {
                     uses_bulk_elem: b.uses_bulk_elem,
                     uses_gc: b.uses_gc,
                     uses_threads: b.uses_threads,
+                    uses_continuations: b.uses_continuations,
                     written_extra_mems: b.written_extra_mems,
                     dyn_table_ops: vidx.dyn_table_ops_of(b),
                     g_reads: vidx.g_reads_of(b),
@@ -2044,7 +2232,9 @@ fn admit_x64_module_for_target_inner(
     } else {
         &decoded.type_groups
     };
+    let mut uses_continuations = false;
     let mut type_kinds: Vec<u8> = Vec::with_capacity(n_types);
+    let mut type_cont_func: Vec<Option<u32>> = Vec::with_capacity(n_types);
     for group in type_groups {
         if group.explicit {
             uses_gc = true;
@@ -2060,7 +2250,10 @@ fn admit_x64_module_for_target_inner(
                 uses_gc = true;
             }
             match &st.composite {
-                CompositeType::Func(_) => type_kinds.push(0),
+                CompositeType::Func(_) => {
+                    type_kinds.push(0);
+                    type_cont_func.push(None);
+                }
                 CompositeType::Struct(s) => {
                     if s.fields.len() > MAX_GC_STRUCT_FIELDS {
                         return Err(format!(
@@ -2070,13 +2263,17 @@ fn admit_x64_module_for_target_inner(
                     }
                     uses_gc = true;
                     type_kinds.push(1);
+                    type_cont_func.push(None);
                 }
                 CompositeType::Array(_) => {
                     uses_gc = true;
                     type_kinds.push(2);
+                    type_cont_func.push(None);
                 }
-                CompositeType::Cont(_) => {
-                    return Err("x64: stack-switching continuation types are not supported".into());
+                CompositeType::Cont(ct) => {
+                    uses_continuations = true;
+                    type_kinds.push(3);
+                    type_cont_func.push(Some(ct.function.0));
                 }
             }
         }
@@ -2315,7 +2512,12 @@ fn admit_x64_module_for_target_inner(
                             StorageType::Val(ValType::Ref(rt)) if !rt.nullable
                         ),
                     },
-                    CompositeType::Cont(_) => unreachable!(),
+                    CompositeType::Cont(_) => {
+                        let CompositeType::Cont(norm_ct) = &norm_st.composite else {
+                            unreachable!();
+                        };
+                        GcCompositeInfo::Cont(resolve_norm(norm_ct.function))
+                    }
                 };
                 gc_canon_types.push(GcCanonType {
                     canon_id: cid,
@@ -2364,6 +2566,9 @@ fn admit_x64_module_for_target_inner(
                         if is_gc_val_type(vt, &type_kinds) {
                             uses_gc = true;
                         }
+                        if is_cont_val_type(vt, &type_kinds) {
+                            uses_continuations = true;
+                        }
                         check_val_type(vt, n_types).is_ok()
                     });
                     (ar, ok)
@@ -2371,18 +2576,32 @@ fn admit_x64_module_for_target_inner(
                 CompositeType::Struct(s) => {
                     let ok = s.fields.iter().all(|f| match f.storage {
                         StorageType::I8 | StorageType::I16 => true,
-                        StorageType::Val(vt) => check_val_type(vt, n_types).is_ok(),
+                        StorageType::Val(vt) => {
+                            if is_cont_val_type(vt, &type_kinds) {
+                                uses_continuations = true;
+                            }
+                            check_val_type(vt, n_types).is_ok()
+                        }
                     });
                     (s.fields.len(), ok)
                 }
                 CompositeType::Array(a) => {
                     let ok = match a.field.storage {
                         StorageType::I8 | StorageType::I16 => true,
-                        StorageType::Val(vt) => check_val_type(vt, n_types).is_ok(),
+                        StorageType::Val(vt) => {
+                            if is_cont_val_type(vt, &type_kinds) {
+                                uses_continuations = true;
+                            }
+                            check_val_type(vt, n_types).is_ok()
+                        }
                     };
                     (1, ok)
                 }
-                CompositeType::Cont(_) => (0, false),
+                CompositeType::Cont(ct) => {
+                    let ok = (ct.function.0 as usize) < n_types
+                        && type_kinds.get(ct.function.0 as usize).copied() == Some(0);
+                    (1, ok)
+                }
             };
             let max_total_sig_arity = if is_store {
                 STORE_MAX_TOTAL_SIG_ARITY
@@ -2410,7 +2629,7 @@ fn admit_x64_module_for_target_inner(
             .get(fti)
             .ok_or_else(|| format!("x64: imported tag {ti} type index {fti} out of range"))?;
         if !fty.results.is_empty() {
-            return Err(format!("x64: imported tag {ti} must have empty results"));
+            uses_continuations = true;
         }
         if !type_admitted[fti] {
             return Err(format!(
@@ -2428,7 +2647,7 @@ fn admit_x64_module_for_target_inner(
             .get(fti)
             .ok_or_else(|| format!("x64: tag {ti} type index {fti} out of range"))?;
         if !fty.results.is_empty() {
-            return Err(format!("x64: tag {ti} must have empty results"));
+            uses_continuations = true;
         }
         if !type_admitted[fti] {
             return Err(format!(
@@ -2683,7 +2902,10 @@ fn admit_x64_module_for_target_inner(
                     fixed_inline_extern_eligible: false,
                 });
             }
-            GcRefFamily::Extern | GcRefFamily::Exn => {
+            GcRefFamily::Extern | GcRefFamily::Exn | GcRefFamily::Cont => {
+                if ref_family == GcRefFamily::Cont {
+                    uses_continuations = true;
+                }
                 let len = u32::try_from(tt.limits.min)
                     .ok()
                     .filter(|&n| n <= MAX_DYN_TABLE_SLOTS)
@@ -2767,6 +2989,9 @@ fn admit_x64_module_for_target_inner(
         if is_gc_val_type(gt.value, &type_kinds) {
             uses_gc = true;
         }
+        if is_cont_val_type(gt.value, &type_kinds) {
+            uses_continuations = true;
+        }
         globals.push((gt.value, gt.mutable));
         global_inits.push(X64ConstVal::RuntimeGc);
         imported_globals.push((g_mod.clone(), g_name.clone(), gt.value, gt.mutable));
@@ -2781,6 +3006,9 @@ fn admit_x64_module_for_target_inner(
         check_val_type(g.ty.value, n_types)?;
         if is_gc_val_type(g.ty.value, &type_kinds) {
             uses_gc = true;
+        }
+        if is_cont_val_type(g.ty.value, &type_kinds) {
+            uses_continuations = true;
         }
         let expr = eval_const_expr_gc(
             &g.init,
@@ -3133,6 +3361,7 @@ fn admit_x64_module_for_target_inner(
         uses_bulk_elem: bool,
         uses_gc: bool,
         uses_threads: bool,
+        uses_continuations: bool,
         written_extra_mems: u64,
         dyn_table_ops: Vec<u32>,
         global_reads: Vec<usize>,
@@ -3155,6 +3384,7 @@ fn admit_x64_module_for_target_inner(
         let mut chunk_uses_bulk_elem = false;
         let mut chunk_uses_gc = false;
         let mut chunk_uses_threads = false;
+        let mut chunk_uses_continuations = false;
         let mut chunk_written_extra_mems = 0u64;
         let mut chunk_dyn_seen: HashSet<u32> = HashSet::new();
         let mut chunk_dyn_tables: Vec<u32> = Vec::new();
@@ -3197,6 +3427,7 @@ fn admit_x64_module_for_target_inner(
                 chunk_uses_bulk_elem |= pre.uses_bulk_elem;
                 chunk_uses_gc |= pre.uses_gc;
                 chunk_uses_threads |= pre.uses_threads;
+                chunk_uses_continuations |= pre.uses_continuations;
                 chunk_written_extra_mems |= pre.written_extra_mems;
                 for &t in pre.dyn_table_ops {
                     if chunk_dyn_seen.insert(t) {
@@ -3241,6 +3472,7 @@ fn admit_x64_module_for_target_inner(
             let mut b_uses_bulk_elem = false;
             let mut b_uses_gc = false;
             let mut b_uses_threads = false;
+            let mut b_uses_continuations = false;
             let mut b_written_extra_mems = 0u64;
             let mut mark_extra_mem_write = |mem: u32| {
                 if mem >= 1 && (mem as usize) <= MAX_EXTRA_MEMORIES {
@@ -3268,6 +3500,9 @@ fn admit_x64_module_for_target_inner(
                 {
                     b_uses_exceptions = true;
                 }
+                if is_cont_val_type(vt, &type_kinds) {
+                    b_uses_continuations = true;
+                }
             }
             for (ii, insn) in body.instructions.iter().enumerate() {
                 if let Some(b) = budget
@@ -3293,17 +3528,19 @@ fn admit_x64_module_for_target_inner(
                     &insn.immediate,
                     &func_type_idx,
                     &tags,
+                    &type_cont_func,
                     &type_arity,
                     &type_admitted,
                     &type_kinds,
                     &mut sig_arity,
                     max_total_sig_arity,
                     &mut b_uses_gc,
+                    &mut b_uses_continuations,
                 )?;
                 if matches!(insn.opcode, 0xfe00..=0xfe03 | 0xfe10..=0xfe4e) {
                     b_uses_threads = true;
                 }
-                if matches!(insn.opcode, 0x08 | 0x0a | 0x1f)
+                if matches!(insn.opcode, 0x08 | 0x0a | 0x1f | 0xe4 | 0xe5)
                     || matches!(
                         insn.immediate,
                         Immediate::Heap(HeapType::Exn | HeapType::NoExn)
@@ -3319,6 +3556,9 @@ fn admit_x64_module_for_target_inner(
                         }
                         Immediate::TryTable(tt) => {
                             b_imm_elems = b_imm_elems.saturating_add(tt.catches.len());
+                        }
+                        Immediate::Resume(r) => {
+                            b_imm_elems = b_imm_elems.saturating_add(r.handlers.len());
                         }
                         _ => {}
                     }
@@ -3464,6 +3704,7 @@ fn admit_x64_module_for_target_inner(
             chunk_uses_bulk_elem |= b_uses_bulk_elem;
             chunk_uses_gc |= b_uses_gc;
             chunk_uses_threads |= b_uses_threads;
+            chunk_uses_continuations |= b_uses_continuations;
             chunk_written_extra_mems |= b_written_extra_mems;
             if collect_summaries {
                 let mut gr = Vec::with_capacity(touched_reads.len());
@@ -3488,6 +3729,7 @@ fn admit_x64_module_for_target_inner(
                     uses_bulk_elem: b_uses_bulk_elem,
                     uses_gc: b_uses_gc,
                     uses_threads: b_uses_threads,
+                    uses_continuations: b_uses_continuations,
                     written_extra_mems: b_written_extra_mems,
                     dyn_table_ops: b_dyn_tables,
                     sig_arity: sig_arity - b_sig_before,
@@ -3506,6 +3748,7 @@ fn admit_x64_module_for_target_inner(
             uses_bulk_elem: chunk_uses_bulk_elem,
             uses_gc: chunk_uses_gc,
             uses_threads: chunk_uses_threads,
+            uses_continuations: chunk_uses_continuations,
             written_extra_mems: chunk_written_extra_mems,
             dyn_table_ops: chunk_dyn_tables,
             global_reads: g_reads,
@@ -3601,6 +3844,7 @@ fn admit_x64_module_for_target_inner(
         uses_bulk_elem |= chunk.uses_bulk_elem;
         uses_gc |= chunk.uses_gc;
         uses_threads |= chunk.uses_threads;
+        uses_continuations |= chunk.uses_continuations;
         written_extra_mems |= chunk.written_extra_mems;
         for t in chunk.dyn_table_ops {
             dyn_table_touched.insert(t);
@@ -3631,6 +3875,10 @@ fn admit_x64_module_for_target_inner(
                 merged_ci_pairs.push(pair);
             }
         }
+    }
+
+    if uses_continuations && !is_store {
+        return Err("x64: stack-switching requires StoreCdylib host runtime".into());
     }
 
     for (mi, em) in extra_memories.iter().enumerate() {
@@ -4124,6 +4372,7 @@ fn admit_x64_module_for_target_inner(
             uses_bulk_elem,
             uses_gc,
             uses_threads,
+            uses_continuations,
             type_canon,
             gc_canon_types: if uses_gc || is_store {
                 gc_canon_types
@@ -4131,6 +4380,7 @@ fn admit_x64_module_for_target_inner(
                 Vec::new()
             },
             type_kinds,
+            type_cont_func,
             runtime_global_inits,
             runtime_table_inits,
             imported_globals,

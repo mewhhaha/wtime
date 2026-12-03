@@ -33,7 +33,7 @@ use super::opt::{FnElideInputRef, FnOwnEffectsRef, ModuleEffects};
 use super::{CtxLayout, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 47;
+const FORMAT_VERSION: u32 = 48;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 2;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -731,6 +731,10 @@ pub fn compute_abi_hash(
         }
         match &gt.composite {
             GcCompositeInfo::Func => h.update(&[0]),
+            GcCompositeInfo::Cont(func_cid) => {
+                h.update(&[3]);
+                hash_u32(&mut h, *func_cid);
+            }
             GcCompositeInfo::Struct {
                 fields,
                 has_descriptor,
@@ -823,6 +827,7 @@ pub fn compute_abi_hash(
         u8::from(module.uses_exceptions),
         u8::from(module.uses_gc),
         u8::from(module.uses_threads),
+        u8::from(module.uses_continuations),
     ]);
     hash_u32(&mut h, module.tags.len() as u32);
     for &t in &module.tags {
@@ -2789,7 +2794,7 @@ pub fn save_inc_cache(cache_dir: &Path, data: &IncCacheData) {
 // ============================================================================
 
 const VIDX_MAGIC: &[u8; 8] = b"WTX64VID";
-const VIDX_VERSION: u32 = 10;
+const VIDX_VERSION: u32 = 11;
 const MAX_VIDX_FILE_BYTES: usize = 32 << 20;
 
 /// Per-body cached validation and `x64` admission summary for incremental validation skip
@@ -2806,6 +2811,7 @@ pub struct ValBodyEntry {
     pub uses_bulk_elem: bool,
     pub uses_gc: bool,
     pub uses_threads: bool,
+    pub uses_continuations: bool,
     pub written_extra_mems: u64,
     pub dyn_table_ops: Vec<u32>,
     pub sig_arity: u32,
@@ -2817,6 +2823,7 @@ pub struct ValBodyEntry {
 
 /// Merkle-verified validation/admission/call-graph index keyed by `shell_hash`
 /// (shared public representation used by `--backend aarch64`).
+#[derive(Clone)]
 pub struct ValIndexData {
     pub shell_hash: [u8; 32],
     pub abi_hash: [u8; 32],
@@ -2838,6 +2845,7 @@ pub struct X64ValBodyEntry {
     pub uses_bulk_elem: bool,
     pub uses_gc: bool,
     pub uses_threads: bool,
+    pub uses_continuations: bool,
     pub written_extra_mems: u64,
     pub dyn_table_ops: (u32, u32),
     pub sig_arity: u32,
@@ -2914,6 +2922,7 @@ impl X64ValIndexData {
             uses_bulk_elem: admit.uses_bulk_elem,
             uses_gc: admit.uses_gc,
             uses_threads: admit.uses_threads,
+            uses_continuations: admit.uses_continuations,
             written_extra_mems: admit.written_extra_mems,
             dyn_table_ops: dyn_span,
             sig_arity: admit.sig_arity as u32,
@@ -3311,6 +3320,7 @@ pub fn load_val_index(
         let uses_bulk_elem = r.read_u8()? != 0;
         let uses_gc = r.read_u8()? != 0;
         let uses_threads = r.read_u8()? != 0;
+        let uses_continuations = r.read_u8()? != 0;
         let written_extra_mems = r.read_u64()?;
         let n_dyn = r.read_u32()? as usize;
         if n_dyn > 65_536 {
@@ -3344,6 +3354,7 @@ pub fn load_val_index(
             uses_bulk_elem,
             uses_gc,
             uses_threads,
+            uses_continuations,
             written_extra_mems,
             dyn_table_ops: dyn_span,
             sig_arity,
@@ -3417,6 +3428,7 @@ pub fn save_val_index(cache_dir: &Path, data: &X64ValIndexData) {
         out.push(u8::from(b.uses_bulk_elem));
         out.push(u8::from(b.uses_gc));
         out.push(u8::from(b.uses_threads));
+        out.push(u8::from(b.uses_continuations));
         out.extend_from_slice(&b.written_extra_mems.to_le_bytes());
         let dyn_ops = data.dyn_table_ops_of(b);
         out.extend_from_slice(&(dyn_ops.len() as u32).to_le_bytes());

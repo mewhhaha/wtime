@@ -280,6 +280,7 @@ struct SessionState {
 /// `.bin`/`.vidx` reload I/O and 100% byte-identical ELF parity against fresh cold builds.
 pub struct WtimeAotSession {
     state: RwLock<SessionState>,
+    a64: crate::aarch64::A64AotSession,
     last_reused_funcs: AtomicUsize,
 }
 
@@ -294,6 +295,7 @@ impl WtimeAotSession {
     pub fn new() -> Self {
         Self {
             state: RwLock::new(SessionState::default()),
+            a64: crate::aarch64::A64AotSession::new(),
             last_reused_funcs: AtomicUsize::new(0),
         }
     }
@@ -321,8 +323,23 @@ impl WtimeAotSession {
         Ok(img)
     }
 
+    /// Compiles Wasm module bytes into a self-contained Linux AArch64 ELF64 image
+    /// (`Cdylib`, `StoreCdylib`, or `StandaloneExec`), reusing warm in-memory `.vidx` and
+    /// `a64-inc` function snapshots whenever available and updating the session cache on
+    /// completion.
+    pub fn compile_aarch64(
+        &self,
+        wasm: &[u8],
+        opts: &crate::aarch64::A64CompileOptions,
+    ) -> Result<Vec<u8>, X64CompileError> {
+        let img = self.a64.compile_aarch64(wasm, opts)?;
+        self.last_reused_funcs
+            .store(self.a64.last_reused_funcs(), Ordering::Release);
+        Ok(img)
+    }
+
     /// Returns the number of defined functions reused from the resident cache on the most recent
-    /// `compile_x64` call.
+    /// `compile_x64` or `compile_aarch64` call.
     pub fn last_reused_funcs(&self) -> usize {
         self.last_reused_funcs.load(Ordering::Acquire)
     }
@@ -332,6 +349,7 @@ impl WtimeAotSession {
         let mut st = self.state.write().unwrap_or_else(|g| g.into_inner());
         st.vidx_entries.clear();
         st.inc_entries.clear();
+        self.a64.clear();
         self.last_reused_funcs.store(0, Ordering::Release);
     }
 

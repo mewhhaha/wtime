@@ -57,6 +57,8 @@ pub const WTPGO2_EDGE_ENTRY_BYTES: usize = 20;
 pub const MAX_POLY_TARGETS: usize = 3;
 /// Hard cap on edge counter entries in a `WTPGO2` profile.
 pub const MAX_PGO_EDGES: usize = 262_144;
+/// Bounded compile-time cap on live `--pgo-gen` edge counters emitted into a guest module.
+pub const MAX_PGO_GEN_EDGES: usize = 65_536;
 
 /// Hard cap on native PGO buffer / profile file size (16 MiB).
 pub const MAX_PGO_BYTES: usize = 16 << 20;
@@ -185,6 +187,36 @@ pub fn compute_pgo_v2_size(n_defs: u32, n_ci_sites: u32, n_edges: u32) -> Result
         ));
     }
     Ok(payload)
+}
+
+/// Computes the exact `WTPGO2` payload size and page-aligned `mmap` allocation size,
+/// enforcing `MAX_PGO_EDGES` and `MAX_PGO_BYTES`.
+pub fn compute_pgo_v2_buffer_sizes(
+    n_defs: u32,
+    n_ci_sites: u32,
+    n_edges: u32,
+) -> Result<(usize, usize), String> {
+    let payload = compute_pgo_v2_size(n_defs, n_ci_sites, n_edges)?;
+    let alloc = payload
+        .checked_add(4095)
+        .map(|v| v & !4095)
+        .ok_or("pgo: WTPGO2 profile alloc size overflow")?;
+    if alloc > MAX_PGO_BYTES {
+        return Err(format!(
+            "pgo: WTPGO2 profile buffer ({alloc} B) exceeds cap {MAX_PGO_BYTES} B"
+        ));
+    }
+    Ok((payload, alloc))
+}
+
+/// Returns the maximum number of edge counters that fit within both `MAX_PGO_GEN_EDGES` and
+/// `MAX_PGO_BYTES` (page-aligned) for a module with `n_defs` defined functions and `n_ci_sites`
+/// indirect call sites.
+pub fn max_pgo_gen_edges_for(n_defs: u32, n_ci_sites: u32) -> Result<usize, String> {
+    let base = compute_pgo_v2_size(n_defs, n_ci_sites, 0)?;
+    // Reserve full page-alignment headroom inside `MAX_PGO_BYTES`.
+    let budget = MAX_PGO_BYTES.saturating_sub(4095).saturating_sub(base);
+    Ok((budget / WTPGO2_EDGE_ENTRY_BYTES).min(MAX_PGO_GEN_EDGES))
 }
 
 /// Counts total `call_indirect` and `call_ref` instructions across all defined functions in
@@ -332,6 +364,18 @@ impl PgoProfile {
             ));
         }
         Self::parse(&bytes)
+    }
+
+    /// Alias for [`PgoProfile::load_file`]: reads and validates a `WTPGO1` or `WTPGO2` profile from disk.
+    #[inline]
+    pub fn from_file(path: &Path) -> Result<Self, String> {
+        Self::load_file(path)
+    }
+
+    /// Alias for [`PgoProfile::parse`]: parses and validates raw `WTPGO1` or `WTPGO2` bytes.
+    #[inline]
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::parse(bytes)
     }
 
     /// Parses and validates raw `WTPGO1` or `WTPGO2` bytes.

@@ -114,7 +114,12 @@ impl AllocConfig {
                                 (func as usize) < self.n_imports
                                     || ir.callee_may_clobber_mem_regs(func)
                             }
-                            Op::CallIndirect { .. } => true,
+                            Op::CallIndirect { .. }
+                            | Op::ContNew { .. }
+                            | Op::ContBind { .. }
+                            | Op::ContSuspend { .. }
+                            | Op::ContSwitch { .. }
+                            | Op::ContResume { .. } => true,
                             _ => false,
                         })
                 });
@@ -489,6 +494,40 @@ pub struct SafepointPlan {
     pub ext_regs: Vec<Gp>,
 }
 
+/// Computes the required `u64` word capacity of the fixed frame continuation payload buffer
+/// for a single `Op::Cont*` instruction (word 0 holds `caller_ret_rsp`, words `1..` hold in/out payload).
+pub fn cont_op_buf_words(ir: &IrFunc, op: &Op) -> usize {
+    let args_words = |args: super::ir::ValRange| -> usize {
+        ir.pool_slice(args)
+            .iter()
+            .map(|&v| {
+                if ir.val_tys[v.0 as usize] == Ty::V128 {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum()
+    };
+    match *op {
+        Op::ContNew { .. } => 2,
+        Op::ContBind { args, .. } => 2 + args_words(args),
+        Op::ContSuspend {
+            args, out_words, ..
+        } => 1 + args_words(args).max(out_words as usize),
+        Op::ContSwitch {
+            args, out_words, ..
+        } => 1 + (1 + args_words(args)).max(out_words as usize),
+        Op::ContResume {
+            args,
+            handlers_len,
+            max_out_words,
+            ..
+        } => 1 + (2 + 2 * (handlers_len as usize) + args_words(args)).max(max_out_words as usize),
+        _ => 0,
+    }
+}
+
 pub struct AllocResult {
     pub locs: Vec<Loc>,
     /// Block order emitted linearly (reachable blocks in RPO order).
@@ -513,6 +552,11 @@ pub struct AllocResult {
     pub saved_ret_ptr_off: Option<i32>,
     /// Frame slot (`[rsp + off]`) saving caller's `R15` (`Ctx*`) across cross-module/indirect calls in `StoreCdylib`.
     pub store_saved_r15_off: Option<i32>,
+    /// 16-byte aligned stack buffer offset (`[rsp + cont_buf_off]`) for `HELPER_STORE_CONT_OP`
+    /// payload transfers (`0` when this function contains no stack-switching ops).
+    pub cont_buf_off: i32,
+    /// 16-byte aligned byte size of the continuation payload buffer (`0` when unused).
+    pub cont_buf_bytes: i32,
     /// Per-block (`block_id`-indexed) bitmask of GP registers live-in at block entry (excluding `block.params`).
     pub block_live_in_gp: Vec<u16>,
     /// Per-block (`block_id`-indexed) bitmask of XMM registers live-in at block entry (excluding `block.params`).
@@ -1182,6 +1226,7 @@ pub fn allocate_with_config_pgo_and_scratch(
                         trap = true
                     }
                     Op::Call { .. } | Op::CallIndirect { .. } => call = true,
+                    op if op.is_cont_call() => call = true,
                     Op::Store { checked, .. } | Op::V128StoreLane { checked, .. } => {
                         store = true;
                         if !checked {
@@ -1484,6 +1529,7 @@ pub fn allocate_with_config_pgo_and_scratch(
     );
     let mut max_outgoing_arg_bytes = 0i32;
     let mut max_ret_buf_bytes = 0i32;
+    let mut max_cont_buf_words = 0usize;
     let mut needs_store_saved_r15 = false;
     let self_param_stack_bytes =
         layout_args_stack_bytes(ir.params.iter().map(|&pv| ir.val_tys[pv.0 as usize]))?;
@@ -1582,6 +1628,22 @@ pub fn allocate_with_config_pgo_and_scratch(
                     if ret_stack_bytes > max_ret_buf_bytes {
                         max_ret_buf_bytes = ret_stack_bytes;
                     }
+                }
+                op if op.is_cont_call() => {
+                    let words = cont_op_buf_words(ir, &op);
+                    if words > max_cont_buf_words {
+                        max_cont_buf_words = words;
+                    }
+                    if ir.uses_gc {
+                        gc_safepoint_pos.push(pos_use);
+                        gc_call_safepoint_pos.push(pos_use);
+                        gc_safepoint_blocks[oi] = true;
+                    }
+                    clobbers.push(Clobber {
+                        pos: pos_use,
+                        gp_mask: MASK_GP_CALLER,
+                        xmm_mask: MASK_XMM_CALLER,
+                    });
                 }
                 Op::MemCopy { .. }
                 | Op::MemCopyIdx { .. }
@@ -2918,11 +2980,24 @@ pub fn allocate_with_config_pgo_and_scratch(
                 }
                 match inst.op {
                     Op::Copy(a) => {
+                        join_edges.add(r.0, a.0, w);
                         add_peer(hint_peers, r.0, a.0);
                         add_peer(hint_peers, a.0, r.0);
                     }
                     Op::I32Bin(bop, a, b) | Op::I64Bin(bop, a, b) => {
                         add_peer(hint_peers, r.0, a.0);
+                        let tie_w = (w >> 1).max(1);
+                        if matches!(
+                            bop,
+                            IntBinOp::Add
+                                | IntBinOp::Sub
+                                | IntBinOp::Mul
+                                | IntBinOp::And
+                                | IntBinOp::Or
+                                | IntBinOp::Xor
+                        ) {
+                            join_edges.add_tie(r.0, a.0, tie_w);
+                        }
                         if matches!(
                             bop,
                             IntBinOp::Add
@@ -2932,13 +3007,26 @@ pub fn allocate_with_config_pgo_and_scratch(
                                 | IntBinOp::Xor
                         ) {
                             add_peer(hint_peers, r.0, b.0);
+                            join_edges.add_tie(r.0, b.0, tie_w);
                         }
                     }
-                    Op::I32BinImm(_, a, _)
-                    | Op::I64BinImm(_, a, _)
-                    | Op::I32WrapI64(a)
-                    | Op::I64ExtendI32U(a) => {
+                    Op::I32BinImm(bop, a, _) | Op::I64BinImm(bop, a, _) => {
                         add_peer(hint_peers, r.0, a.0);
+                        if matches!(
+                            bop,
+                            IntBinOp::Add
+                                | IntBinOp::Sub
+                                | IntBinOp::Mul
+                                | IntBinOp::And
+                                | IntBinOp::Or
+                                | IntBinOp::Xor
+                        ) {
+                            join_edges.add_tie(r.0, a.0, (w >> 1).max(1));
+                        }
+                    }
+                    Op::I32WrapI64(a) | Op::I64ExtendI32U(a) => {
+                        add_peer(hint_peers, r.0, a.0);
+                        join_edges.add_tie(r.0, a.0, (w >> 1).max(1));
                     }
                     Op::V128ExtractLane {
                         kind: super::ir::SimdLaneKind::F64x2 | super::ir::SimdLaneKind::F32x4,
@@ -2946,11 +3034,15 @@ pub fn allocate_with_config_pgo_and_scratch(
                         lane: 0,
                     } => {
                         add_peer(hint_peers, r.0, v.0);
+                        join_edges.add_tie(r.0, v.0, (w >> 1).max(1));
                     }
                     Op::F32Bin(bop, a, b) | Op::F64Bin(bop, a, b) => {
                         add_peer(hint_peers, r.0, a.0);
+                        let tie_w = (w >> 1).max(1);
+                        join_edges.add_tie(r.0, a.0, tie_w);
                         if matches!(bop, super::ir::FloatBinOp::Add | super::ir::FloatBinOp::Mul) {
                             add_peer(hint_peers, r.0, b.0);
+                            join_edges.add_tie(r.0, b.0, tie_w);
                         }
                     }
                     Op::Select { a, b, .. } => {
@@ -3905,9 +3997,18 @@ pub fn allocate_with_config_pgo_and_scratch(
     let max_pushes = (1 + gp_callee.len() as i64) * 8;
     let frame_cap = i64::from(MAX_FRAME_BYTES);
     let incoming_limit = 2 * frame_cap - i64::from(self_param_stack_bytes) - max_pushes;
-    // Up to two 16-byte alignment roundings, six XMM saves, and two pointer slots.
-    let max_frame_tail = 2 * 15 + 16 * XMM_CALLEE_SAVED.len() as i64 + 2 * 8;
+    // Up to three 16-byte alignment roundings, six XMM saves, two pointer slots, and continuation buffer.
+    let cont_buf_bytes = if max_cont_buf_words > 0 {
+        let raw = i32::try_from(max_cont_buf_words.saturating_mul(8))
+            .map_err(|_| "x64: continuation payload buffer overflow")?;
+        checked_align_i32(raw, 16)?
+    } else {
+        0
+    };
+    let max_frame_tail =
+        3 * 15 + 16 * XMM_CALLEE_SAVED.len() as i64 + 2 * 8 + i64::from(cont_buf_bytes);
     let spill_limit = frame_cap.min(incoming_limit) - i64::from(spill_base) - max_frame_tail;
+    let gp_callee_mask = gp_callee.iter().fold(0u16, |m, g| m | (1u16 << g.id()));
     coalesce::apply(
         join_edges,
         gp_intervals,
@@ -3915,7 +4016,11 @@ pub fn allocate_with_config_pgo_and_scratch(
         &segs_pool,
         &mut locs,
         &val_uses,
+        gp_alloc,
+        gp_callee_mask,
         hint_gp,
+        xmm_pool,
+        hint_xmm,
         spill_limit,
         &mut next_spill_off,
     );
@@ -4014,6 +4119,15 @@ pub fn allocate_with_config_pgo_and_scratch(
         Some(off)
     } else {
         None
+    };
+    let cont_buf_off = if cont_buf_bytes > 0 {
+        let base = checked_align_i32(raw_frame, 16)?;
+        raw_frame = base
+            .checked_add(cont_buf_bytes)
+            .ok_or("x64: stack frame size overflow")?;
+        base
+    } else {
+        0
     };
 
     // On function entry, `call` pushed an 8-byte return address so `rsp % 16 == 8`.
@@ -4296,6 +4410,19 @@ pub fn allocate_with_config_pgo_and_scratch(
                             &mut safepoints,
                         )?;
                     }
+                    op if op.is_cont_call() => {
+                        snapshot_plan(
+                            bid,
+                            ii as u32,
+                            false,
+                            cfg.is_store,
+                            live_vals,
+                            live_stamp,
+                            stamp,
+                            &locs,
+                            &mut safepoints,
+                        )?;
+                    }
                     _ => {}
                 }
                 inst.op.for_each_use(&ir.val_pool, |v| {
@@ -4356,6 +4483,8 @@ pub fn allocate_with_config_pgo_and_scratch(
         ret_buf_bytes,
         saved_ret_ptr_off,
         store_saved_r15_off,
+        cont_buf_off,
+        cont_buf_bytes,
         block_live_in_gp,
         block_live_in_xmm,
         safepoints,

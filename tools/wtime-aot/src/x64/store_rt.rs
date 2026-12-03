@@ -22,22 +22,31 @@ use super::{
     HELPER_EXTRA_MEM_FILL, HELPER_EXTRA_MEM_GROW, HELPER_GC_ARRAY_COPY, HELPER_GC_ARRAY_FILL,
     HELPER_GC_ARRAY_FILL_RAW, HELPER_GC_ARRAY_INIT_DATA, HELPER_GC_ARRAY_INIT_ELEM,
     HELPER_GC_COLLECT, HELPER_INITIALIZE, HELPER_MEM_COPY, HELPER_MEM_FILL, HELPER_MEM_GROW,
-    HELPER_MEM_INIT, HELPER_STORE_EXN_ALLOC, HELPER_STORE_FUEL_YIELD, HELPER_TABLE_COPY,
-    HELPER_TABLE_FILL, HELPER_TABLE_GROW, HELPER_TABLE_INIT, HELPER_TRUNC_BASE, NUM_HELPERS,
-    OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, OFF_STORE_ELEM_BUF_PTR, OFF_STORE_FUNC_REFS,
+    HELPER_MEM_INIT, HELPER_STORE_CONT_OP, HELPER_STORE_EXN_ALLOC, HELPER_STORE_FUEL_YIELD,
+    HELPER_TABLE_COPY, HELPER_TABLE_FILL, HELPER_TABLE_GROW, HELPER_TABLE_INIT, HELPER_TRUNC_BASE,
+    NUM_HELPERS, OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, OFF_STORE_ELEM_BUF_PTR, OFF_STORE_FUNC_REFS,
     OFF_STORE_MEM_DESCS, OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, RodataConsts,
-    STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN, STORE_OFF_EXN_ALLOC_FN,
-    STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, STORE_OFF_MEM_GROW_FN,
+    STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN, STORE_OFF_CONT_OP_FN,
+    STORE_OFF_EXN_ALLOC_FN, STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, STORE_OFF_MEM_GROW_FN,
     STORE_OFF_RET_SPILL_PTR, STORE_OFF_TABLE_GROW_FN, TRAP_ALLOC_FAILED, TRAP_OOB, TRAP_TABLE_OOB,
+    TRAP_UNREACHABLE,
 };
 
 /// Current `StoreCdylib` binary ABI version verified by `wtime-aot-host`.
 pub const STORE_ABI_VERSION: u32 = 3;
 
-pub use super::{STORE_OFF_FUEL, STORE_OFF_FUEL_YIELD_FN, TRAP_OUT_OF_FUEL};
+pub use super::{
+    STORE_CONT_OP_BIND, STORE_CONT_OP_NEW, STORE_CONT_OP_RESUME, STORE_CONT_OP_RESUME_THROW,
+    STORE_CONT_OP_RESUME_THROW_REF, STORE_CONT_OP_SUSPEND, STORE_CONT_OP_SWITCH,
+    STORE_OFF_CONT_OP_FN as STORE_CONT_OP_FN_OFFSET, STORE_OFF_FUEL, STORE_OFF_FUEL_YIELD_FN,
+    TRAP_OUT_OF_FUEL,
+};
 
 /// Descriptor flag for modules whose initializer honors the skip-start header field.
 pub const STORE_FLAG_SKIP_START: u32 = 1 << 3;
+
+/// Descriptor flag for modules using Wasm `stack-switching` continuations (`0xe0..=0xe6`).
+pub const STORE_FLAG_USES_CONTINUATIONS: u32 = 1 << 4;
 
 /// Required descriptor capability. Older hosts check the full ABI word for
 /// equality and reject the image before publishing its safepoint table.
@@ -51,6 +60,10 @@ pub const STORE_HEADER_TABLE_BIT: u32 = 1 << 30;
 /// in callee-saved GP registers across calls (`STORE_COMPACT_SAFEPOINTS_V2` / `V2` wide
 /// safepoint encodings and canonical `[Rbx, Rbp, R12, R13, R14]` saves in `HELPER_GC_COLLECT`).
 pub const STORE_CALLEE_SAFEPOINT_BIT: u32 = 1 << 29;
+
+/// Required descriptor capability for modules using Wasm `stack-switching` (`StoreState` must
+/// expose `cont_op_fn` at `STORE_OFF_CONT_OP_FN`). Set ONLY when `module.uses_continuations`.
+pub const STORE_CONT_SUPPORT_BIT: u32 = 1 << 28;
 
 /// Single exported ELF symbol for every `X64Target::StoreCdylib` `.so` image.
 pub const STORE_EXPORT_NAMES: [&str; 1] = ["wt_store_get_desc"];
@@ -115,6 +128,10 @@ pub struct StoreModuleMeta {
     pub uses_gc: bool,
     pub uses_exceptions: bool,
     pub uses_threads: bool,
+    /// `true` iff the module uses Wasm `stack-switching` continuations (`0xe0..=0xe6`,
+    /// `CompositeType::Cont`, or result-bearing suspension tags). Encoded in optional trailing
+    /// `CT01` section so non-continuation `WTST0001` blobs remain bit-identical.
+    pub uses_continuations: bool,
     pub ctx_total_bytes: u64,
     pub gc_elem_buf_bytes: u64,
     pub n_imports: u32,
@@ -749,6 +766,12 @@ pub fn encode_store_metadata(m: &StoreModuleMeta) -> Vec<u8> {
         e.u32(m.mem_page_size_log2.len() as u32);
         e.buf.extend_from_slice(&m.mem_page_size_log2);
     }
+    // Optional trailing stack-switching marker (`CT01`), emitted only when `uses_continuations`
+    // is true so non-continuation modules keep bit-identical legacy `WTST0001` metadata layout.
+    if m.uses_continuations {
+        e.buf.extend_from_slice(b"CT01");
+        e.u32(1);
+    }
     e.buf
 }
 
@@ -924,6 +947,7 @@ pub fn decode_store_metadata(bytes: &[u8]) -> Result<StoreModuleMeta, String> {
         uses_gc,
         uses_exceptions,
         uses_threads,
+        uses_continuations: false,
         ctx_total_bytes,
         gc_elem_buf_bytes,
         n_imports,
@@ -981,22 +1005,30 @@ pub fn decode_store_metadata(bytes: &[u8]) -> Result<StoreModuleMeta, String> {
             ordinals.push(ordinal);
         }
         meta.exports_by_name = ordinals;
-        if d.pos < bytes.len() {
+        let mut saw_ps01 = false;
+        let mut saw_ct01 = false;
+        while d.pos < bytes.len() {
             let tag = d.take(4)?;
-            if tag != b"PS01" {
+            if tag == b"PS01" && !saw_ps01 {
+                saw_ps01 = true;
+                let n_ps = d.u32()? as usize;
+                if n_ps != n_im + n_dm {
+                    return Err("store_meta: page_size_log2 count mismatch".into());
+                }
+                let ps_slice = d.take(n_ps)?;
+                if ps_slice.iter().any(|&ps| ps != 0 && ps != 16) {
+                    return Err("store_meta: unsupported memory page_size_log2".into());
+                }
+                meta.mem_page_size_log2 = ps_slice.to_vec();
+            } else if tag == b"CT01" && !saw_ct01 {
+                saw_ct01 = true;
+                let flag = d.u32()?;
+                if flag != 1 {
+                    return Err(format!("store_meta: invalid CT01 flag {flag}"));
+                }
+                meta.uses_continuations = true;
+            } else {
                 return Err("store_meta: invalid trailing metadata section".into());
-            }
-            let n_ps = d.u32()? as usize;
-            if n_ps != n_im + n_dm {
-                return Err("store_meta: page_size_log2 count mismatch".into());
-            }
-            let ps_slice = d.take(n_ps)?;
-            if ps_slice.iter().any(|&ps| ps != 0 && ps != 16) {
-                return Err("store_meta: unsupported memory page_size_log2".into());
-            }
-            meta.mem_page_size_log2 = ps_slice.to_vec();
-            if d.pos != bytes.len() {
-                return Err("store_meta: unexpected trailing bytes".into());
             }
         }
     }
@@ -1009,6 +1041,7 @@ fn ref_family_code(f: GcRefFamily) -> u8 {
         GcRefFamily::Extern => 1,
         GcRefFamily::Any => 2,
         GcRefFamily::Exn => 3,
+        GcRefFamily::Cont => 4,
     }
 }
 
@@ -1211,6 +1244,7 @@ pub fn build_store_rodata(
         uses_gc: module.uses_gc,
         uses_exceptions: module.uses_exceptions,
         uses_threads: module.uses_threads,
+        uses_continuations: module.uses_continuations,
         ctx_total_bytes: layout.total_bytes as u64,
         gc_elem_buf_bytes,
         n_imports: n_imp_funcs as u32,
@@ -1302,11 +1336,20 @@ pub fn emit_store_get_desc(
             STORE_FLAG_SKIP_START
         } else {
             0
+        }
+        | if module.uses_continuations {
+            STORE_FLAG_USES_CONTINUATIONS
+        } else {
+            0
         };
-    let desc_version = if module.uses_gc {
+    let desc_version = (if module.uses_gc {
         STORE_COMPACT_MAP_DESC | STORE_HEADER_TABLE_BIT | STORE_CALLEE_SAFEPOINT_BIT
     } else {
         STORE_ABI_VERSION
+    }) | if module.uses_continuations {
+        STORE_CONT_SUPPORT_BIT
+    } else {
+        0
     };
     a.mov_mi32(false, Mem::base_disp(Gp::Rdi, 0), desc_version as i32);
     a.mov_mi32(false, Mem::base_disp(Gp::Rdi, 4), flags as i32);
@@ -1577,8 +1620,104 @@ pub fn emit_store_helpers(
         helpers.push(emit_ud2_stub());
     }
 
+    // 44: HELPER_STORE_CONT_OP
+    debug_assert_eq!(helpers.len(), HELPER_STORE_CONT_OP as usize);
+    if module.uses_continuations {
+        helpers.push(emit_store_cont_op_stub()?);
+    } else {
+        helpers.push(emit_ud2_stub());
+    }
+
     debug_assert_eq!(helpers.len(), NUM_HELPERS);
     Ok(helpers)
+}
+
+/// Unified host-callback wrapper for `HELPER_STORE_CONT_OP` (Wasm `stack-switching`, `0xe0..=0xe6`):
+/// - Entry: `Edi = op_kind (0..=6)`, `Rsi = type_or_tag`, `Rdx = payload_buf_ptr (*mut u64)`,
+///   `Rcx = payload_len_words`, `R15 = Ctx*`, `[rsp]` = caller Wasm return PC (`rsp % 16 == 8`).
+/// - Saves canonical callee-saved GP registers `[Rbx, Rbp, R12, R13, R14]` at
+///   `[caller_ret_rsp - 8*(k+1)]` (matching `walk_stack_segment` for GC during suspend/resume),
+///   saves `R15` and Wasm callee-saved `Xmm8..Xmm13`, stores `caller_ret_rsp` into `payload_buf[0]`,
+///   and calls:
+///   `cont_op_fn(store_ptr [Rdi], ctx_ptr [Rsi], op_kind [Edx], type_or_tag [Rcx], payload_buf [R8], payload_len [R9]) -> u64 [Rax]`
+///   where `lo32 = trap_code` (returned in `R11d`) and `hi32 = status_or_handler_idx` (returned in `Rax`).
+/// - Traps with `TRAP_UNREACHABLE` (`Rax = 0, R11d = 1`) if `store_ptr == NULL` or `cont_op_fn == NULL`.
+fn emit_store_cont_op_stub() -> Result<Asm, String> {
+    let mut a = Asm::with_capacity(256);
+    let lbl_trap = a.new_label();
+
+    a.mov_rm(true, Gp::R10, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+    a.test_rr(true, Gp::R10, Gp::R10);
+    a.jcc(Cond::E, lbl_trap);
+    a.mov_rm(true, Gp::R11, Mem::base_disp(Gp::R10, STORE_OFF_CONT_OP_FN));
+    a.test_rr(true, Gp::R11, Gp::R11);
+    a.jcc(Cond::E, lbl_trap);
+
+    // Entry `rsp % 16 == 8`. Push canonical 5 callee-saved GPs FIRST (`[ret_rsp - 8..-40]`),
+    // then `R15` (48B total, `rsp % 16 == 8`), then reserve 104B (96B `Xmm8..Xmm13` + 8B align)
+    // => `rsp % 16 == 0`, `caller_ret_rsp = rsp + 152`.
+    let saved_gps = [Gp::Rbx, Gp::Rbp, Gp::R12, Gp::R13, Gp::R14, Gp::R15];
+    for &g in &saved_gps {
+        a.push(g);
+    }
+    a.sub_ri(true, Gp::Rsp, 104);
+    for (i, xmm) in [
+        Xmm::Xmm8,
+        Xmm::Xmm9,
+        Xmm::Xmm10,
+        Xmm::Xmm11,
+        Xmm::Xmm12,
+        Xmm::Xmm13,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        a.movdqu_mx(Mem::base_disp(Gp::Rsp, (i as i32) * 16), xmm);
+    }
+
+    // Store `caller_ret_rsp` into `payload_buf[0]`.
+    a.lea(true, Gp::R10, Mem::base_disp(Gp::Rsp, 152));
+    a.mov_mr(true, Mem::base(Gp::Rdx), Gp::R10);
+
+    // Marshal 6 SysV C ABI args: (store, ctx, op_kind, type_or_tag, payload_buf, payload_len).
+    a.mov_rr(true, Gp::R9, Gp::Rcx);
+    a.mov_rr(true, Gp::R8, Gp::Rdx);
+    a.mov_rr(true, Gp::Rcx, Gp::Rsi);
+    a.mov_rr(false, Gp::Rdx, Gp::Rdi);
+    a.mov_rr(true, Gp::Rsi, Gp::R15);
+    a.mov_rm(true, Gp::Rdi, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
+    a.mov_rm(true, Gp::Rax, Mem::base_disp(Gp::Rdi, STORE_OFF_CONT_OP_FN));
+    a.call_reg(Gp::Rax);
+
+    // Unpack packed u64 return: `R11d = lo32 (trap_code)`, `Rax = hi32 (status_or_handler_idx)`.
+    a.mov_rr(false, Gp::R11, Gp::Rax);
+    a.shr_imm(true, Gp::Rax, 32);
+
+    for (i, xmm) in [
+        Xmm::Xmm8,
+        Xmm::Xmm9,
+        Xmm::Xmm10,
+        Xmm::Xmm11,
+        Xmm::Xmm12,
+        Xmm::Xmm13,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        a.movdqu_xm(xmm, Mem::base_disp(Gp::Rsp, (i as i32) * 16));
+    }
+    a.add_ri(true, Gp::Rsp, 104);
+    for &g in saved_gps.iter().rev() {
+        a.pop(g);
+    }
+    a.ret();
+
+    a.bind(lbl_trap);
+    a.xor_rr(false, Gp::Rax, Gp::Rax);
+    a.mov_ri32(Gp::R11, u32::from(TRAP_UNREACHABLE));
+    a.ret();
+    a.finish_labels()?;
+    Ok(a)
 }
 
 /// Shared Store nursery fast path. On entry R10 is the allocation size. On success

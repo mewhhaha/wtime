@@ -28,13 +28,14 @@ use crate::x64::{
     HELPER_EXTRA_MEM_FILL, HELPER_EXTRA_MEM_GROW, HELPER_GC_ARRAY_COPY, HELPER_GC_ARRAY_FILL,
     HELPER_GC_ARRAY_FILL_RAW, HELPER_GC_ARRAY_INIT_DATA, HELPER_GC_ARRAY_INIT_ELEM,
     HELPER_GC_COLLECT, HELPER_INITIALIZE, HELPER_MEM_COPY, HELPER_MEM_FILL, HELPER_MEM_GROW,
-    HELPER_MEM_INIT, HELPER_STORE_EXN_ALLOC, HELPER_STORE_FUEL_YIELD, HELPER_TABLE_COPY,
-    HELPER_TABLE_FILL, HELPER_TABLE_GROW, HELPER_TABLE_INIT, OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES,
-    OFF_STORE_CANON_MAP, OFF_STORE_ELEM_BUF_PTR, OFF_STORE_FUNC_REFS, OFF_STORE_MEM_DESCS,
-    OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN,
-    STORE_OFF_EXN_ALLOC_FN, STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, STORE_OFF_MEM_GROW_FN,
+    HELPER_MEM_INIT, HELPER_STORE_CONT_OP, HELPER_STORE_EXN_ALLOC, HELPER_STORE_FUEL_YIELD,
+    HELPER_TABLE_COPY, HELPER_TABLE_FILL, HELPER_TABLE_GROW, HELPER_TABLE_INIT, OFF_MEM_BASE,
+    OFF_MEM_RESERVE_BYTES, OFF_STORE_CANON_MAP, OFF_STORE_ELEM_BUF_PTR, OFF_STORE_FUNC_REFS,
+    OFF_STORE_MEM_DESCS, OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, STORE_OFF_ATOMIC_NOTIFY_FN,
+    STORE_OFF_ATOMIC_WAIT_FN, STORE_OFF_CONT_OP_FN, STORE_OFF_EXN_ALLOC_FN,
+    STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, STORE_OFF_MEM_GROW_FN,
     STORE_OFF_RET_SPILL_PTR, STORE_OFF_TABLE_GROW_FN, TRAP_ALLOC_FAILED, TRAP_INDIRECT_CALL,
-    TRAP_OOB, TRAP_TABLE_OOB,
+    TRAP_OOB, TRAP_TABLE_OOB, TRAP_UNREACHABLE,
 };
 pub use crate::x64::{STORE_OFF_FUEL, STORE_OFF_FUEL_YIELD_FN, TRAP_OUT_OF_FUEL};
 
@@ -281,13 +282,22 @@ pub fn emit_a64_store_get_desc(
             crate::x64::store_rt::STORE_FLAG_SKIP_START
         } else {
             0
+        }
+        | if module.uses_continuations {
+            crate::x64::store_rt::STORE_FLAG_USES_CONTINUATIONS
+        } else {
+            0
         };
-    let desc_version = if module.uses_gc {
+    let desc_version = (if module.uses_gc {
         STORE_ABI_VERSION
             | crate::x64::store_rt::STORE_HEADER_TABLE_BIT
             | crate::x64::store_rt::STORE_CALLEE_SAFEPOINT_BIT
     } else {
         STORE_ABI_VERSION
+    }) | if module.uses_continuations {
+        crate::x64::store_rt::STORE_CONT_SUPPORT_BIT
+    } else {
+        0
     };
     a.mov_imm32(Reg::X1, desc_version);
     a.str_uimm(false, Reg::X1, Reg::X0, 0);
@@ -424,6 +434,10 @@ pub fn emit_a64_store_helpers(
 
     if layout.consume_fuel {
         out.push((HELPER_STORE_FUEL_YIELD, emit_a64_store_fuel_yield_stub()?));
+    }
+
+    if module.uses_continuations {
+        out.push((HELPER_STORE_CONT_OP, emit_a64_store_cont_op_stub()?));
     }
 
     Ok(out)
@@ -592,6 +606,64 @@ fn emit_a64_store_fuel_yield_stub() -> Result<A64Asm, String> {
 
     a.bind(lbl_trap_oof);
     a.mov_imm32(SGP1, TRAP_OUT_OF_FUEL);
+    a.ret();
+    a.finish()?;
+    Ok(a)
+}
+
+/// Unified host-callback wrapper for `HELPER_STORE_CONT_OP` (Wasm `stack-switching`, `0xe0..=0xe6`):
+/// - Entry: `W0 = op_kind (0..=6)`, `X1 = type_or_tag`, `X2 = payload_buf_ptr (*mut u64)`,
+///   `X3 = payload_len_words`, `X28 (CTX_REG) = Ctx*`, `LR = caller Wasm return PC`.
+/// - Saves `(FP, LR)` at `[SP_caller - 16]` (so `LR` sits at `[SP_caller - 8]`), saves canonical
+///   `X19..X23` GC root slots via `emit_root_registers` and Wasm callee-saved `Q8..Q15`, writes
+///   `caller_ret_rsp = SP_caller - 8` into `payload_buf[0]`, and invokes:
+///   `cont_op_fn(store [X0], ctx [X1], op_kind [W2], type_or_tag [X3], payload_buf [X4], payload_len [X5]) -> u64 [X0]`
+///   where `lo32 = trap_code` (returned in `W16/SGP1`) and `hi32 = status_or_handler_idx` (returned in `X0`).
+/// - Traps with `TRAP_UNREACHABLE` (`X0 = 0, W16 = 1`) if `store_ptr == NULL` or `cont_op_fn == NULL`.
+fn emit_a64_store_cont_op_stub() -> Result<A64Asm, String> {
+    let mut a = A64Asm::new();
+    let lbl_trap = a.new_label();
+
+    a.ldr_uimm(true, SGP1, CTX_REG, OFF_STORE_PTR as u32);
+    a.cbz(true, SGP1, lbl_trap);
+    a.ldr_uimm(true, SGP1, SGP1, STORE_OFF_CONT_OP_FN as u32);
+    a.cbz(true, SGP1, lbl_trap);
+
+    // Place (FP, LR) at [SP_caller - 16 .. SP_caller] so LR sits at [SP_caller - 8].
+    a.stp_x_pre(Reg::FP, Reg::LR, Reg::SP, -16);
+    a.mov_r(true, Reg::FP, Reg::SP);
+    // Reserve 192B: [0..128) = Q8..Q15, [152..192) = canonical X19..X23 root slots.
+    a.sub_imm(true, Reg::SP, Reg::SP, 192);
+    emit_save_callee_q8_15(&mut a, 0);
+    emit_root_registers(&mut a, 192, false);
+
+    // Store `caller_ret_rsp` (`SP + 192 + 8 == SP_caller - 8`, LR slot) into `payload_buf[0]`.
+    a.add_imm(true, Reg::X9, Reg::SP, 200);
+    a.str_uimm(true, Reg::X9, Reg::X2, 0);
+
+    // Marshal 6 AAPCS64 args: (store, ctx, op_kind, type_or_tag, payload_buf, payload_len).
+    a.mov_r(true, Reg::X5, Reg::X3);
+    a.mov_r(true, Reg::X4, Reg::X2);
+    a.mov_r(true, Reg::X3, Reg::X1);
+    a.mov_r(false, Reg::X2, Reg::X0);
+    a.mov_r(true, Reg::X1, CTX_REG);
+    a.ldr_uimm(true, Reg::X0, CTX_REG, OFF_STORE_PTR as u32);
+    a.ldr_uimm(true, Reg::X9, Reg::X0, STORE_OFF_CONT_OP_FN as u32);
+    a.blr(Reg::X9);
+
+    // Unpack packed u64 return: `W16 (SGP1) = lo32 (trap_code)`, `X0 = hi32 (status_or_handler_idx)`.
+    a.mov_r(false, SGP1, Reg::X0);
+    a.lsr_imm(true, Reg::X0, Reg::X0, 32);
+
+    emit_restore_callee_q8_15(&mut a, 0);
+    emit_root_registers(&mut a, 192, true);
+    a.add_imm(true, Reg::SP, Reg::SP, 192);
+    a.ldp_x_post(Reg::FP, Reg::LR, Reg::SP, 16);
+    a.ret();
+
+    a.bind(lbl_trap);
+    a.movz(true, Reg::X0, 0, 0);
+    a.mov_imm32(SGP1, u32::from(TRAP_UNREACHABLE));
     a.ret();
     a.finish()?;
     Ok(a)

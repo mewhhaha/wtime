@@ -26,7 +26,7 @@ mod admission;
 mod asm_abi;
 mod bounds_checks;
 mod cache_pgo;
-mod gc_store;
+pub(crate) mod gc_store;
 mod helpers;
 mod optimization;
 mod regalloc;

@@ -899,6 +899,7 @@ fn x64_midend_loop_list_scheduler_hoists_loads_and_preserves_trap_order() {
         val_pool: vec![Val(0), Val(2), Val(12), Val(11), Val(11)],
         v128_consts: Vec::new(),
         br_tables: Vec::new(),
+        cont_handlers: Vec::new(),
         wide_chains: Vec::new(),
         outer_simd_loops: Vec::new(),
         needs_stack_check: false,

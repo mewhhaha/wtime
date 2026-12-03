@@ -1048,11 +1048,16 @@ impl<'a> LowerA64<'a> {
             .as_ref()
             .ok_or("aarch64: GC type test without GcCtxLayout")?;
         match target {
-            GcHeapTarget::Any | GcHeapTarget::Extern | GcHeapTarget::Func | GcHeapTarget::Exn => {}
+            GcHeapTarget::Any
+            | GcHeapTarget::Extern
+            | GcHeapTarget::Func
+            | GcHeapTarget::Exn
+            | GcHeapTarget::Cont => {}
             GcHeapTarget::None
             | GcHeapTarget::NoFunc
             | GcHeapTarget::NoExtern
-            | GcHeapTarget::NoExn => {
+            | GcHeapTarget::NoExn
+            | GcHeapTarget::NoCont => {
                 self.asm.b(lbl_false);
             }
             GcHeapTarget::I31 => {
@@ -1146,7 +1151,7 @@ impl<'a> LowerA64<'a> {
                     let expected_kind = match gt.composite {
                         GcCompositeInfo::Struct { .. } => GC_HDR_KIND_STRUCT,
                         GcCompositeInfo::Array { .. } => GC_HDR_KIND_ARRAY,
-                        GcCompositeInfo::Func => unreachable!(),
+                        GcCompositeInfo::Func | GcCompositeInfo::Cont(_) => unreachable!(),
                     };
                     self.asm.tst_imm_low_bits(false, val_reg, 1);
                     self.asm.b_cond(Cond::Ne, lbl_false);
@@ -1193,6 +1198,39 @@ impl<'a> LowerA64<'a> {
                             lbl_false,
                         );
                     }
+                }
+            }
+            GcHeapTarget::ConcreteCont { canon_id, exact } => {
+                let gt = &self.module.gc_canon_types[canon_id as usize];
+                self.asm.ldr_uimm(false, SGP2, val_reg, 0);
+                if gt.is_final || exact {
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I64,
+                        Some(SGP1),
+                        None,
+                        CTX_REG,
+                        OFF_STORE_CANON_MAP,
+                        SGP3,
+                    );
+                    emit_load_off(
+                        &mut self.asm,
+                        Ty::I32,
+                        Some(SGP1),
+                        None,
+                        SGP1,
+                        (gt.canon_id as i32) * 4,
+                        SGP3,
+                    );
+                    self.asm.cmp_r(false, SGP2, SGP1);
+                    self.asm.b_cond(Cond::Ne, lbl_false);
+                } else {
+                    self.emit_gc_canon_subtype_check(
+                        gc.type_desc_ro_off,
+                        gt.canon_id,
+                        gt.depth,
+                        lbl_false,
+                    );
                 }
             }
         }

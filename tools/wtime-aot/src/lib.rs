@@ -14,6 +14,7 @@ pub mod pgo;
 pub mod sha256;
 pub mod x64;
 
+pub use aarch64::A64AotSession;
 pub use x64::WtimeAotSession;
 
 /// Runs the `wtime-aot` command-line interface.

@@ -163,7 +163,12 @@ pub(super) fn scan_fn_effects(
                         fn_writes_all_tables = true;
                     }
                 }
-                Op::CallIndirect { .. } => {
+                Op::CallIndirect { .. }
+                | Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. } => {
                     fn_writes_mem = true;
                     blk_writes_mem = true;
                     if !fixed_mem || !module.extra_memories.is_empty() {
@@ -755,14 +760,23 @@ pub(super) fn process_mem_gc_inst(
                 st.gc_exact_types[res.0 as usize] =
                     Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
                 st.mark_non_zero(res);
+                st.insert_expr(GvnKey::RefGetDesc(res, st.gc_alloc_epoch), desc_v);
                 st.def_op[res.0 as usize] = Some(inst.op);
             }
             out_insts.push(inst);
             return None;
         }
         Op::RefGetDesc { obj, .. } => {
-            st.mark_non_zero(*obj);
+            let obj_v = *obj;
+            st.mark_non_zero(obj_v);
             if let Some(res) = inst.res {
+                let key = GvnKey::RefGetDesc(obj_v, st.gc_alloc_epoch);
+                if let Some(&prev_v) = st.exprs.get(&key) {
+                    st.set_subst(res, prev_v);
+                    *ir_mutated = true;
+                    return None;
+                }
+                st.insert_expr(key, res);
                 st.mark_non_zero(res);
                 st.def_op[res.0 as usize] = Some(inst.op);
             }
@@ -803,11 +817,23 @@ pub(super) fn process_mem_gc_inst(
             out_insts.push(inst);
             return None;
         }
-        Op::ArrayNew { ty, .. }
-        | Op::ArrayNewDefault { ty, .. }
-        | Op::ArrayNewFixed { ty, .. }
-        | Op::ArrayNewData { ty, .. }
-        | Op::ArrayNewElem { ty, .. } => {
+        Op::ArrayNew { ty, len, .. }
+        | Op::ArrayNewDefault { ty, len }
+        | Op::ArrayNewData { ty, len, .. }
+        | Op::ArrayNewElem { ty, len, .. } => {
+            let len_v = *len;
+            st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
+            if let Some(res) = inst.res {
+                st.gc_exact_types[res.0 as usize] =
+                    Some(GcExactType::Concrete(st.module.type_canon[*ty as usize]));
+                st.mark_non_zero(res);
+                st.insert_expr(GvnKey::ArrayLen(res), len_v);
+                st.def_op[res.0 as usize] = Some(inst.op);
+            }
+            out_insts.push(inst);
+            return None;
+        }
+        Op::ArrayNewFixed { ty, .. } => {
             st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
             if let Some(res) = inst.res {
                 st.gc_exact_types[res.0 as usize] =
@@ -936,6 +962,9 @@ pub(super) fn process_mem_gc_inst(
                         *ir_mutated = true;
                         return None;
                     }
+                    if sf.non_null {
+                        st.mark_non_zero(res);
+                    }
                     st.insert_expr(key, res);
                 }
                 st.def_op[res.0 as usize] = Some(inst.op);
@@ -947,9 +976,49 @@ pub(super) fn process_mem_gc_inst(
             st.mark_non_zero(*arr);
         }
         Op::ArrayGet {
-            arr, idx, checked, ..
+            ty,
+            arr,
+            idx,
+            checked,
+            ..
+        } => {
+            let arr_v = *arr;
+            let idx_v = *idx;
+            if allow_bce && !*checked {
+                let proven_in_bounds = st
+                    .exprs
+                    .get(&GvnKey::ArrayLen(arr_v))
+                    .is_some_and(|&len_v| st.eval_rel_u(CmpOp::LtU, idx_v, len_v) == Some(true))
+                    || matches!(
+                        st.def_op[arr_v.0 as usize],
+                        Some(Op::ArrayNewFixed { elems, .. })
+                            if st.const32[idx_v.0 as usize]
+                                .is_some_and(|c| (c as u32) < elems.len)
+                                || st.non_wrap_bound[idx_v.0 as usize]
+                                    .is_some_and(|b| b < u64::from(elems.len))
+                    );
+                if proven_in_bounds {
+                    *checked = true;
+                    *ir_mutated = true;
+                }
+            }
+            st.mark_non_zero(arr_v);
+            if let Some(res) = inst.res {
+                if matches!(
+                    st.module.gc_type(*ty).composite,
+                    crate::x64::module::GcCompositeInfo::Array {
+                        elem_non_null: true,
+                        ..
+                    }
+                ) {
+                    st.mark_non_zero(res);
+                }
+                st.def_op[res.0 as usize] = Some(inst.op);
+            }
+            out_insts.push(inst);
+            return None;
         }
-        | Op::ArraySet {
+        Op::ArraySet {
             arr, idx, checked, ..
         } => {
             let arr_v = *arr;
@@ -1186,7 +1255,12 @@ pub(super) fn process_mem_gc_inst(
             out_insts.push(inst);
             return None;
         }
-        Op::CallIndirect { .. } => {
+        Op::CallIndirect { .. }
+        | Op::ContNew { .. }
+        | Op::ContBind { .. }
+        | Op::ContSuspend { .. }
+        | Op::ContSwitch { .. }
+        | Op::ContResume { .. } => {
             st.clear_mem_facts();
             if st.module.fixed32.is_none() || !st.module.extra_memories.is_empty() {
                 st.grow_epoch = st.grow_epoch.wrapping_add(1);
@@ -1197,6 +1271,13 @@ pub(super) fn process_mem_gc_inst(
                 st.gc_write_epoch = st.gc_write_epoch.wrapping_add(1);
                 st.gc_alloc_epoch = st.gc_alloc_epoch.wrapping_add(1);
             }
+            if let Some(res) = inst.res {
+                st.def_op[res.0 as usize] = Some(inst.op);
+            }
+            out_insts.push(inst);
+            return None;
+        }
+        Op::ContReadResult { .. } => {
             if let Some(res) = inst.res {
                 st.def_op[res.0 as usize] = Some(inst.op);
             }

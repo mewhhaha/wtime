@@ -76,9 +76,15 @@ pub enum GcHeapTarget {
     NoExtern,
     Exn,
     NoExn,
+    Cont,
+    NoCont,
     Concrete {
         canon_id: u32,
         is_func: bool,
+        exact: bool,
+    },
+    ConcreteCont {
+        canon_id: u32,
         exact: bool,
     },
 }
@@ -98,26 +104,35 @@ impl GcHeapTarget {
             HeapType::NoExtern => GcHeapTarget::NoExtern,
             HeapType::Exn => GcHeapTarget::Exn,
             HeapType::NoExn => GcHeapTarget::NoExn,
+            HeapType::Cont => GcHeapTarget::Cont,
+            HeapType::NoCont => GcHeapTarget::NoCont,
             HeapType::Defined(ti) => {
                 let canon_id = module.type_canon[ti.0 as usize];
-                let is_func = module.type_kinds[ti.0 as usize] == 0;
-                GcHeapTarget::Concrete {
-                    canon_id,
-                    is_func,
-                    exact: false,
+                match module.type_kinds[ti.0 as usize] {
+                    3 => GcHeapTarget::ConcreteCont {
+                        canon_id,
+                        exact: false,
+                    },
+                    k => GcHeapTarget::Concrete {
+                        canon_id,
+                        is_func: k == 0,
+                        exact: false,
+                    },
                 }
             }
             HeapType::ExactDefined(ti) => {
                 let canon_id = module.type_canon[ti.0 as usize];
-                let is_func = module.type_kinds[ti.0 as usize] == 0;
-                GcHeapTarget::Concrete {
-                    canon_id,
-                    is_func,
-                    exact: true,
+                match module.type_kinds[ti.0 as usize] {
+                    3 => GcHeapTarget::ConcreteCont {
+                        canon_id,
+                        exact: true,
+                    },
+                    k => GcHeapTarget::Concrete {
+                        canon_id,
+                        is_func: k == 0,
+                        exact: true,
+                    },
                 }
-            }
-            HeapType::Cont | HeapType::NoCont => {
-                unreachable!("cont heap types rejected at admission")
             }
         }
     }
@@ -137,7 +152,10 @@ impl GcHeapTarget {
             | GcHeapTarget::NoFunc
             | GcHeapTarget::Exn
             | GcHeapTarget::NoExn
-            | GcHeapTarget::Concrete { is_func: true, .. } => ValRefKind::None,
+            | GcHeapTarget::Cont
+            | GcHeapTarget::NoCont
+            | GcHeapTarget::Concrete { is_func: true, .. }
+            | GcHeapTarget::ConcreteCont { .. } => ValRefKind::None,
         }
     }
 }

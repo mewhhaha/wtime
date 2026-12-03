@@ -191,10 +191,16 @@ fn aarch64_store_cdylib_defined_order_places_code_data_and_safepoints() {
     });
 
     for (order, expected_text_order) in [(&[][..], [1, 2, 0]), (&[0, 2][..], [0, 2, 1])] {
-        let img: A64CompiledImage =
-            super::compile_wasm_to_aarch64_detailed(&wasm, &opts, order, &Default::default(), None)
-                .unwrap()
-                .into();
+        let img: A64CompiledImage = super::compile_wasm_to_aarch64_detailed(
+            &wasm,
+            &opts,
+            order,
+            &Default::default(),
+            None,
+            None,
+        )
+        .unwrap()
+        .into();
         let (elf, map) =
             super::compile_wasm_to_aarch64_so_with_startup_layout(&wasm, &opts, order, None)
                 .unwrap();
@@ -2717,4 +2723,435 @@ fn aarch64_store_cdylib_custom_descriptors_a64vm_oracle_and_inc_parity() {
             }
         }
     }
+}
+
+#[test]
+fn aarch64_compact_imports_and_stack_switching_store_emulated_and_inc_parity() {
+    use crate::x64::gc_rt::{GC_OFF_ALLOC_LIMIT, GC_OFF_ALLOC_PTR};
+    use crate::x64::store_rt::{STORE_CONT_SUPPORT_BIT, STORE_FLAG_USES_CONTINUATIONS};
+    use crate::x64::{
+        INTERNAL_EXN_SIGNAL, OFF_STORE_CANON_MAP, OFF_STORE_FUNC_REFS, OFF_STORE_PTR,
+        OFF_STORE_TAG_IDS, STORE_CONT_OP_BIND, STORE_CONT_OP_NEW, STORE_CONT_OP_RESUME,
+        STORE_CONT_OP_RESUME_THROW, STORE_CONT_OP_RESUME_THROW_REF, STORE_CONT_OP_SUSPEND,
+        STORE_CONT_OP_SWITCH, STORE_OFF_CONT_OP_FN, STORE_OFF_EXN_ACTIVE, STORE_STATE_BYTES,
+        TRAP_UNREACHABLE,
+    };
+
+    assert_eq!(STORE_OFF_CONT_OP_FN, STORE_STATE_BYTES as i32);
+
+    // 1. Compact import section (`0x7e` + `0x7f`) on AArch64 StoreCdylib.
+    let compact_wasm = crate::x64::tests_unit::gc_store::build_compact_import_store_fixture();
+    let compact_img = compile_wasm_to_aarch64_for_test(
+        &compact_wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("AArch64 compact-import StoreCdylib compile");
+    let (cmeta, cflags, _, _, _, _) =
+        verify_store_elf_and_desc("a64_compact_imports", &compact_img);
+    assert_eq!(cflags & STORE_FLAG_USES_CONTINUATIONS, 0);
+    assert!(!cmeta.uses_continuations);
+    assert_eq!(cmeta.n_imports, 3);
+    assert_eq!(
+        cmeta.import_order,
+        vec![(0, 0), (0, 1), (0, 2), (3, 0), (2, 0)]
+    );
+
+    // 2. Stack-switching fixture on AArch64: reject Cdylib/StandaloneExec, admit StoreCdylib.
+    let wasm_v1 = crate::x64::tests_unit::gc_store::build_stack_switching_fixture(7);
+    let wasm_v2 = crate::x64::tests_unit::gc_store::build_stack_switching_fixture(19);
+    for bad_target in [X64Target::Cdylib, X64Target::StandaloneExec] {
+        let err = compile_wasm_to_aarch64_for_test(
+            &wasm_v1,
+            &A64CompileOptions {
+                target: bad_target,
+                optimize: true,
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("AArch64 non-Store target must reject stack-switching");
+        assert!(
+            err.to_string()
+                .contains("stack-switching requires StoreCdylib host runtime"),
+            "unexpected AArch64 error for {bad_target:?}: {err}"
+        );
+    }
+
+    for optimize in [false, true] {
+        let img = compile_wasm_to_aarch64_for_test(
+            &wasm_v1,
+            &A64CompileOptions {
+                target: X64Target::StoreCdylib,
+                optimize,
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("AArch64 stack-switching compile (opt={optimize}) failed: {e}"));
+        let (meta, flags, code_start, code_end, sp_hdr, _) =
+            verify_store_elf_and_desc("a64_stack_switching", &img);
+        assert_ne!(flags & STORE_FLAG_USES_CONTINUATIONS, 0);
+        assert!(meta.uses_continuations);
+        assert!(meta.uses_gc);
+        assert!(meta.uses_exceptions);
+        assert!(meta.raw_type_groups.iter().any(|tg| {
+            tg.types
+                .iter()
+                .any(|st| matches!(st.composite, wtime_types::CompositeType::Cont(_)))
+        }));
+
+        // 3. Execute compiled AArch64 continuation instructions LIVE inside A64Vm with a mock
+        //    `StoreContOpFn` at `[store + STORE_OFF_CONT_OP_FN]`!
+        let mut vm = A64Vm::new(&img);
+        let (_, _, _, defs, _) = a64_def_ranges(&mut vm, &img, meta.n_defs as usize);
+        let (sp_maps, sp_slots) = decode_a64_safepoint_map(&vm, code_start, sp_hdr);
+        assert!(
+            !sp_maps.is_empty(),
+            "GC safepoints must be emitted for cont ops"
+        );
+
+        let ctx = vm.alloc_seg(meta.ctx_total_bytes.max(512) as usize);
+        // Allocate StoreState + 8 bytes for `cont_op_fn` at `STORE_OFF_CONT_OP_FN` (240..248)!
+        let state = vm.alloc_seg(STORE_STATE_BYTES + 16);
+        let canon = vm.alloc_seg((meta.n_local_canon as usize * 2 + 8) * 4);
+        let func_refs = vm.alloc_seg(64);
+        let tag_ids = vm.alloc_seg(32);
+        let nursery = vm.alloc_seg(4096);
+        let relocated_heap = vm.alloc_seg(4096);
+        let cont_hook = vm.alloc_seg(8);
+
+        // Populate global tag IDs: local 0 -> 100 ($yield), local 1 -> 200 ($boom), local 2 -> 300 ($sw).
+        vm.write_bytes(tag_ids, &100u32.to_le_bytes()).unwrap();
+        vm.write_bytes(tag_ids + 4, &200u32.to_le_bytes()).unwrap();
+        vm.write_bytes(tag_ids + 8, &300u32.to_le_bytes()).unwrap();
+        // Populate StoreFuncRef pointers for funcs 0..3.
+        for f in 0u64..3 {
+            vm.write_bytes(func_refs + f * 8, &(0x7000 + f).to_le_bytes())
+                .unwrap();
+        }
+        // Populate canonical header word table for struct type 9.
+        let c9 = meta.type_canon[9] as u64;
+        let hdr9 = ((c9 as u32) << 3) | 2;
+        vm.write_bytes(
+            canon + (meta.n_local_canon as u64 + c9) * 4,
+            &hdr9.to_le_bytes(),
+        )
+        .unwrap();
+        // Bind Ctx & StoreState fields (with `cont_op_fn` initially NULL to test null trap!).
+        for (addr, val) in [
+            (ctx + OFF_STORE_PTR as u64, state),
+            (ctx + OFF_STORE_CANON_MAP as u64, canon),
+            (ctx + OFF_STORE_FUNC_REFS as u64, func_refs),
+            (ctx + OFF_STORE_TAG_IDS as u64, tag_ids),
+            (state + GC_OFF_ALLOC_PTR as u64, nursery),
+            (state + GC_OFF_ALLOC_LIMIT as u64, nursery + 4096),
+            (state + STORE_OFF_CONT_OP_FN as u64, 0u64),
+        ] {
+            vm.write_bytes(addr, &val.to_le_bytes()).unwrap();
+        }
+
+        // 3a. With `cont_op_fn == NULL`, `drive_all(5)` MUST trap `TRAP_UNREACHABLE`!
+        vm.x[28] = ctx;
+        vm.x[16] = 0;
+        vm.x[0] = 5;
+        vm.run_until_ret(defs[3], 50_000).unwrap();
+        assert_eq!(vm.x[16] as u32, u32::from(TRAP_UNREACHABLE));
+
+        // 3b. Install mock `cont_op_fn` at `STORE_OFF_CONT_OP_FN` and run `drive_all(5)`,
+        //     `worker_suspend(42)` (both normal resume AND caught `$boom` exception!), and
+        //     `worker_switch(9, 0)`!
+        vm.write_bytes(
+            state + STORE_OFF_CONT_OP_FN as u64,
+            &cont_hook.to_le_bytes(),
+        )
+        .unwrap();
+
+        let mut observed_ops: Vec<u32> = Vec::new();
+        let mut relocated_once = false;
+        let run_with_hook = |vm: &mut A64Vm,
+                             entry: u64,
+                             a0: u64,
+                             a1: u64,
+                             suspend_throws_boom: bool,
+                             observed_ops: &mut Vec<u32>,
+                             relocated_once: &mut bool|
+         -> (u32, i32) {
+            vm.x[28] = ctx;
+            vm.x[16] = 0;
+            vm.x[0] = a0;
+            vm.x[1] = a1;
+            vm.x[30] = RET_SENTINEL;
+            vm.pc = entry;
+            for _ in 0..200_000 {
+                if vm.pc == RET_SENTINEL {
+                    return (vm.x[16] as u32, vm.x[0] as i32);
+                }
+                if vm.pc == cont_hook {
+                    let s_ptr = vm.x[0];
+                    let c_ptr = vm.x[1];
+                    let op_kind = vm.x[2] as u32;
+                    let type_or_tag = vm.x[3];
+                    let buf = vm.x[4];
+                    let len = vm.x[5];
+                    assert_eq!(s_ptr, state);
+                    assert_eq!(c_ptr, ctx);
+                    let caller_ret_rsp = vm.read_u64(buf).unwrap();
+                    let ret_pc = vm.read_u64(caller_ret_rsp).unwrap();
+                    assert!(
+                        ret_pc >= code_start && ret_pc < code_end,
+                        "caller_ret_rsp must point at guest return PC"
+                    );
+                    // Verify EVERY continuation call has an exact GC safepoint entry!
+                    let &(frame_off, first, packed) = sp_maps.get(&ret_pc).unwrap_or_else(|| {
+                        panic!("missing GC safepoint at cont_op_fn return PC {ret_pc:#x}")
+                    });
+                    // On the first `cont.bind` in `drive_all`, simulate a Cheney GC copy moving
+                    // the live GC struct (type 9) from `nursery` to `relocated_heap` and rewriting
+                    // its safepoint root slot/reg to prove GC-across-continuation relocation works!
+                    if op_kind == STORE_CONT_OP_BIND && !*relocated_once {
+                        let sp = caller_ret_rsp + 8;
+                        let count = packed & 0x3f_ffff;
+                        let live_callee = (packed >> 22) & 31;
+                        let mut root_addrs = Vec::new();
+                        for i in 0..count {
+                            root_addrs.push(
+                                sp + u64::from(
+                                    vm.read_u32(sp_slots + 4 * u64::from(first + i)).unwrap(),
+                                ),
+                            );
+                        }
+                        for reg_i in 0..5u64 {
+                            if (live_callee & (1 << reg_i)) != 0 {
+                                root_addrs.push(caller_ret_rsp - 16 - 8 * reg_i);
+                            }
+                        }
+                        assert!(
+                            !root_addrs.is_empty(),
+                            "live GC struct must appear in cont.bind safepoint root map"
+                        );
+                        let _ = frame_off;
+                        for ra in root_addrs {
+                            let old_ptr = vm.read_u64(ra).unwrap();
+                            if old_ptr >= nursery && old_ptr < nursery + 4096 {
+                                let bytes = vm.read_bytes(old_ptr, 16).unwrap().to_vec();
+                                vm.write_bytes(relocated_heap, &bytes).unwrap();
+                                // Poison old copy to ensure guest reads relocated copy!
+                                vm.write_bytes(old_ptr + 8, &(-999i32).to_le_bytes())
+                                    .unwrap();
+                                vm.write_bytes(ra, &relocated_heap.to_le_bytes()).unwrap();
+                                *relocated_once = true;
+                            }
+                        }
+                    }
+
+                    observed_ops.push(op_kind);
+                    let ret_u64: u64 = match op_kind {
+                        STORE_CONT_OP_NEW => {
+                            assert_eq!(len, 2);
+                            let fref = vm.read_u64(buf + 8).unwrap();
+                            let handle = 0xc000_0000 | (type_or_tag << 16) | (fref & 0xff);
+                            vm.write_bytes(buf + 8, &handle.to_le_bytes()).unwrap();
+                            0 // trap=0, status=0
+                        }
+                        STORE_CONT_OP_BIND => {
+                            assert_eq!(len, 3);
+                            let bound = 0xb000_0000 | (vm.read_u64(buf + 16).unwrap() & 0xffff);
+                            vm.write_bytes(buf + 8, &bound.to_le_bytes()).unwrap();
+                            0
+                        }
+                        STORE_CONT_OP_RESUME => {
+                            let n_handlers = vm.read_u64(buf + 16).unwrap();
+                            if n_handlers == 2 {
+                                // `resume 1 (on 0 label=0) (on 2 switch)`
+                                assert_eq!(vm.read_u64(buf + 24).unwrap(), 100); // global tag 0
+                                assert_eq!(vm.read_u64(buf + 32).unwrap(), 0); // is_switch = false
+                                assert_eq!(vm.read_u64(buf + 40).unwrap(), 300); // global tag 2
+                                assert_eq!(vm.read_u64(buf + 48).unwrap(), 1); // is_switch = true
+                                let arg_x = vm.read_u64(buf + 56).unwrap() as i32;
+                                // Trigger handler 0 (status = 1): output [1]=yielded_i32=arg_x*2, [2]=rem_cont
+                                vm.write_bytes(
+                                    buf + 8,
+                                    &(u64::from((arg_x * 2) as u32)).to_le_bytes(),
+                                )
+                                .unwrap();
+                                vm.write_bytes(buf + 16, &0xd000_0001u64.to_le_bytes())
+                                    .unwrap();
+                                1u64 << 32 // status=1, trap=0
+                            } else {
+                                // `resume 13` (0 handlers): receives i64 = yielded + 1, returns i32 = arg + 100
+                                assert_eq!(n_handlers, 0);
+                                let v = vm.read_u64(buf + 24).unwrap() as i64;
+                                let out = (v as i32) + 100;
+                                vm.write_bytes(buf + 8, &(u64::from(out as u32)).to_le_bytes())
+                                    .unwrap();
+                                0 // status=0, trap=0
+                            }
+                        }
+                        STORE_CONT_OP_RESUME_THROW => {
+                            // type_or_tag = cont_ty(1) | (global_exn_tag(200) << 32)
+                            assert_eq!(type_or_tag & 0xffff_ffff, 1);
+                            assert_eq!(type_or_tag >> 32, 200);
+                            let payload = vm.read_u64(buf + 24).unwrap() as i32;
+                            vm.write_bytes(
+                                buf + 8,
+                                &(u64::from((payload + 50) as u32)).to_le_bytes(),
+                            )
+                            .unwrap();
+                            0
+                        }
+                        STORE_CONT_OP_RESUME_THROW_REF => {
+                            assert_eq!(type_or_tag, 1);
+                            vm.write_bytes(buf + 8, &7u64.to_le_bytes()).unwrap();
+                            0
+                        }
+                        STORE_CONT_OP_SUSPEND => {
+                            assert_eq!(type_or_tag, 100); // global tag 0 ($yield)
+                            let arg = vm.read_u64(buf + 8).unwrap() as i32;
+                            if suspend_throws_boom {
+                                // Allocate mock exception object with global tag 200 ($boom) and payload 777!
+                                let exn = vm.alloc_seg(16);
+                                vm.write_bytes(exn, &200u32.to_le_bytes()).unwrap();
+                                vm.write_bytes(exn + 8, &777u64.to_le_bytes()).unwrap();
+                                vm.write_bytes(
+                                    state + STORE_OFF_EXN_ACTIVE as u64,
+                                    &exn.to_le_bytes(),
+                                )
+                                .unwrap();
+                                u64::from(INTERNAL_EXN_SIGNAL)
+                            } else {
+                                vm.write_bytes(buf + 8, &((arg as i64) * 3).to_le_bytes())
+                                    .unwrap();
+                                0
+                            }
+                        }
+                        STORE_CONT_OP_SWITCH => {
+                            assert_eq!(type_or_tag & 0xffff_ffff, 8);
+                            assert_eq!(type_or_tag >> 32, 300); // global tag 2 ($sw)
+                            let arg = vm.read_u64(buf + 16).unwrap() as i32;
+                            vm.write_bytes(
+                                buf + 8,
+                                &(u64::from((arg + 1000) as u32)).to_le_bytes(),
+                            )
+                            .unwrap();
+                            0
+                        }
+                        other => panic!("unexpected cont op_kind {other}"),
+                    };
+                    vm.x[0] = ret_u64;
+                    vm.pc = vm.x[30];
+                    continue;
+                }
+                vm.step().unwrap();
+            }
+            panic!("A64Vm timed out");
+        };
+
+        // drive_all(5):
+        //   struct field = 5 + 10 = 15 (relocated by Cheney GC during cont.bind!)
+        //   resume 1 triggers handler 0 -> yielded = 10, resume 13(11) -> 111, acc = 111 + 10 = 121
+        //   resume_throw -> 5 + 50 = 55 -> acc = 176
+        //   resume_throw_ref -> 7 -> acc = 183
+        //   + struct.get(15) = 198!
+        let (trap, res) = run_with_hook(
+            &mut vm,
+            defs[3],
+            5,
+            0,
+            false,
+            &mut observed_ops,
+            &mut relocated_once,
+        );
+        assert_eq!(trap, 0, "drive_all must not trap (opt={optimize})");
+        assert_eq!(res, 198, "drive_all exact result mismatch (opt={optimize})");
+        assert!(
+            relocated_once,
+            "GC relocation across cont.bind must have fired"
+        );
+
+        // worker_suspend(42) normal -> 42*3 + 7 = 133!
+        let (trap, res) = run_with_hook(
+            &mut vm,
+            defs[0],
+            42,
+            0,
+            false,
+            &mut observed_ops,
+            &mut relocated_once,
+        );
+        assert_eq!(trap, 0);
+        assert_eq!(res, 133);
+
+        // worker_suspend(42) with caught `$boom` exception -> 777!
+        let (trap, res) = run_with_hook(
+            &mut vm,
+            defs[0],
+            42,
+            0,
+            true,
+            &mut observed_ops,
+            &mut relocated_once,
+        );
+        assert_eq!(
+            trap, 0,
+            "try_table must catch exception thrown out of suspend"
+        );
+        assert_eq!(res, 777);
+
+        // worker_switch(9, 0) -> 9 + 1000 = 1009!
+        let (trap, res) = run_with_hook(
+            &mut vm,
+            defs[2],
+            9,
+            0,
+            false,
+            &mut observed_ops,
+            &mut relocated_once,
+        );
+        assert_eq!(trap, 0);
+        assert_eq!(res, 1009);
+
+        // Verify ALL 7 continuation op_kinds (`0..=6`) were exercised live!
+        for k in 0..=6u32 {
+            assert!(
+                observed_ops.contains(&k),
+                "expected cont op_kind {k} to execute (observed={observed_ops:?})"
+            );
+        }
+    }
+
+    // 4. Verify `a64-inc` cold vs 1-fn warm rebuild produces 100% byte-identical AArch64 ELF!
+    let tmp =
+        std::env::temp_dir().join(format!("wtime_a64_stack_switch_inc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let opts_inc = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: true,
+        verify: true,
+        inc_cache_dir: Some(tmp.clone()),
+        ..Default::default()
+    };
+    let _ = compile_wasm_to_aarch64_for_test(&wasm_v1, &opts_inc).expect("a64 warm seed");
+    let warm_v2 = compile_wasm_to_aarch64_for_test(&wasm_v2, &opts_inc).expect("a64 warm v2");
+    let cold_v2 = compile_wasm_to_aarch64_for_test(
+        &wasm_v2,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("a64 cold v2");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(
+        warm_v2.elf, cold_v2.elf,
+        "a64-inc 1-fn warm rebuild on stack-switching StoreCdylib must be byte-identical to cold"
+    );
+    let _ = STORE_CONT_SUPPORT_BIT;
 }

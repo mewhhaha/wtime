@@ -292,6 +292,7 @@ fn aarch64_regalloc_enforces_liveness_memory_cap_and_filters_cross_block() {
         val_pool,
         v128_consts: Vec::new(),
         br_tables: Vec::new(),
+        cont_handlers: Vec::new(),
         wide_chains: Vec::new(),
         outer_simd_loops: Vec::new(),
         needs_stack_check: false,
@@ -1939,4 +1940,421 @@ fn aarch64_256fn_compact_elf_and_opt_size_density() {
     verify_compact_elf_phdrs("256fn_exec", &exec.elf, 2);
     assert!(exec.elf.len() < 64 * 1024);
     verify_disasm_aarch64("256fn_exec", &exec.elf);
+}
+
+#[test]
+fn aarch64_aot_session_ram_incremental_and_wtime_session_parity() {
+    use crate::WtimeAotSession;
+    use crate::aarch64::{A64AotSession, compile_wasm_to_aarch64};
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_i32, section, type_sec, wasm_module,
+    };
+
+    const N_FUNCS: usize = 64;
+    let build_module = |edit_idx: usize, edit_const: i32| -> Vec<u8> {
+        let mut bodies = Vec::with_capacity(N_FUNCS);
+        for i in 0..N_FUNCS {
+            let c = if i == edit_idx {
+                edit_const
+            } else {
+                (i as i32) * 5 + 11
+            };
+            let mut b = vec![0x20, 0, 0x41];
+            leb_i32(&mut b, c);
+            b.extend_from_slice(&[0x6a, 0x41, 3, 0x6c]);
+            bodies.push(enc_body(&[], &b));
+        }
+        wasm_module(&[
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            func_sec(&vec![0u32; N_FUNCS]),
+            section(5, &[1, 0x01, 1, 1]),
+            export_sec(&[
+                ("f0", 0, 0),
+                ("edited", 0, edit_idx as u32),
+                ("last", 0, (N_FUNCS - 1) as u32),
+            ]),
+            code_sec(&bodies),
+        ])
+    };
+
+    let wasm_v1 = build_module(31, 31 * 5 + 11);
+    let wasm_v2 = build_module(31, 0x13579);
+
+    for target in [X64Target::Cdylib, X64Target::StoreCdylib] {
+        let opts = A64CompileOptions {
+            target,
+            optimize: true,
+            jobs: 2,
+            inc_cache_dir: None, // STRICTLY in-RAM: zero disk I/O!
+            ..Default::default()
+        };
+
+        // 1. Direct `A64AotSession` in-RAM cold -> 1-fn warm -> 0-fn repeat -> clear().
+        let a64_sess = A64AotSession::new();
+        let cold_v1 = a64_sess.compile_aarch64(&wasm_v1, &opts).unwrap();
+        assert_eq!(a64_sess.last_reused_funcs(), 0);
+        assert!(!cold_v1.is_empty());
+
+        let warm_v2_img = a64_sess.compile_aarch64_for_test(&wasm_v2, &opts).unwrap();
+        assert_eq!(
+            a64_sess.last_reused_funcs(),
+            N_FUNCS - 1,
+            "1-fn edit in A64AotSession ({target:?}) must reuse 63/64 functions in RAM"
+        );
+        assert_eq!(warm_v2_img.inc_reused_funcs, N_FUNCS - 1);
+
+        let fresh_cold_v2 = compile_wasm_to_aarch64(&wasm_v2, &opts).unwrap();
+        assert_eq!(
+            warm_v2_img.elf, fresh_cold_v2,
+            "A64AotSession ({target:?}) in-RAM 1-fn warm ELF must be 100% byte-identical to cold"
+        );
+
+        let repeat_v2 = a64_sess.compile_aarch64(&wasm_v2, &opts).unwrap();
+        assert_eq!(a64_sess.last_reused_funcs(), N_FUNCS);
+        assert_eq!(repeat_v2, fresh_cold_v2);
+
+        a64_sess.clear();
+        assert_eq!(a64_sess.last_reused_funcs(), 0);
+        let after_clear = a64_sess.compile_aarch64(&wasm_v2, &opts).unwrap();
+        assert_eq!(a64_sess.last_reused_funcs(), 0);
+        assert_eq!(after_clear, fresh_cold_v2);
+
+        if target == X64Target::Cdylib {
+            assert_aarch64_image_matches_oracle(
+                "a64_session_ram_v2",
+                &wasm_v2,
+                &[
+                    ("f0", Value::I32(7)),
+                    ("edited", Value::I32(10)),
+                    ("last", Value::I32(-4)),
+                ],
+                0,
+                &warm_v2_img,
+            );
+        }
+
+        // 2. Unified `WtimeAotSession::compile_aarch64` parity!
+        let unified = WtimeAotSession::new();
+        let u_v1 = unified.compile_aarch64(&wasm_v1, &opts).unwrap();
+        assert_eq!(unified.last_reused_funcs(), 0);
+        assert_eq!(u_v1, cold_v1);
+        let u_v2 = unified.compile_aarch64(&wasm_v2, &opts).unwrap();
+        assert_eq!(unified.last_reused_funcs(), N_FUNCS - 1);
+        assert_eq!(u_v2, fresh_cold_v2);
+        let u_v2_rep = unified.compile_aarch64(&wasm_v2, &opts).unwrap();
+        assert_eq!(unified.last_reused_funcs(), N_FUNCS);
+        assert_eq!(u_v2_rep, fresh_cold_v2);
+        unified.clear();
+        let u_after_clear = unified.compile_aarch64(&wasm_v2, &opts).unwrap();
+        assert_eq!(unified.last_reused_funcs(), 0);
+        assert_eq!(u_after_clear, fresh_cold_v2);
+    }
+}
+
+#[test]
+fn aarch64_cross_module_inline_validation_cache_isolation_and_vm_parity() {
+    use crate::aarch64::{A64AotSession, compile_wasm_to_aarch64};
+    use crate::x64::CrossModuleInline;
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_i32, section, type_sec, wasm_module,
+    };
+
+    // Callee module with pure leaf functions:
+    //  func 0: (i32) -> i32 : x + 1
+    //  func 1: (i32) -> i32 : (x * 7) ^ 0x55
+    //  func 2: (i32) -> i32 : i32::MIN / x  (signed division — preserves Wasm div-by-zero & overflow traps!)
+    //  func 3: (i32, i32) -> i32 : a / b    (multi-arg StoreCdylib pure leaf!)
+    let callee_pure = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[0x7f, 0x7f], &[0x7f])]),
+        func_sec(&[0, 0, 0, 1]),
+        code_sec(&[
+            enc_body(&[], &[0x20, 0, 0x41, 1, 0x6a]),
+            {
+                let mut b = vec![0x20, 0, 0x41, 7, 0x6c, 0x41];
+                leb_i32(&mut b, 0x55);
+                b.push(0x73);
+                enc_body(&[], &b)
+            },
+            {
+                let mut b = vec![0x41];
+                leb_i32(&mut b, i32::MIN);
+                b.extend_from_slice(&[0x20, 0, 0x6d]);
+                enc_body(&[], &b)
+            },
+            enc_body(&[], &[0x20, 0, 0x20, 1, 0x6d]),
+        ]),
+    ]);
+
+    // Impure callee (loads memory) — must be rejected cleanly by `prepare_cross_module_inlines`!
+    let callee_mem_load = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        section(5, &[1, 0x00, 1]),
+        code_sec(&[enc_body(&[], &[0x20, 0, 0x28, 2, 0])]),
+    ]);
+
+    // Cdylib caller module with 2 ABI-8-compatible `(i32) -> i32` imports:
+    //  import 0: env.inc   (i32) -> i32
+    //  import 1: env.sdiv  (i32) -> i32
+    //  def 0 (idx 2): call_inc(x) = inc(x) + 10
+    //  def 1 (idx 3): tail_inc(x) = return_call inc(x + 2)
+    //  def 2 (idx 4): call_div(x) = sdiv(x)
+    //  def 3 (idx 5): helper_edit(x) = x + c  (for 1-fn incremental edit test!)
+    let build_caller = |c: i32| -> Vec<u8> {
+        let mut imp = vec![2];
+        imp.extend_from_slice(&[3, b'e', b'n', b'v', 3, b'i', b'n', b'c', 0x00, 0]);
+        imp.extend_from_slice(&[3, b'e', b'n', b'v', 4, b's', b'd', b'i', b'v', 0x00, 0]);
+        let mut b3 = vec![0x20, 0, 0x41];
+        leb_i32(&mut b3, c);
+        b3.push(0x6a);
+        wasm_module(&[
+            type_sec(&[(&[0x7f], &[0x7f])]),
+            section(2, &imp),
+            func_sec(&[0, 0, 0, 0]),
+            export_sec(&[
+                ("call_inc", 0, 2),
+                ("tail_inc", 0, 3),
+                ("call_div", 0, 4),
+                ("helper_edit", 0, 5),
+            ]),
+            code_sec(&[
+                enc_body(&[], &[0x20, 0, 0x10, 0, 0x41, 10, 0x6a]),
+                enc_body(&[], &[0x20, 0, 0x41, 2, 0x6a, 0x12, 0]),
+                enc_body(&[], &[0x20, 0, 0x10, 1]),
+                enc_body(&[], &b3),
+            ]),
+        ])
+    };
+    let caller_v1 = build_caller(5);
+    let caller_v2 = build_caller(99);
+
+    // 1. Impure callee (memory load) and signature mismatch must be rejected cleanly on AArch64!
+    let bad_mem_err = compile_wasm_to_aarch64(
+        &caller_v1,
+        &A64CompileOptions {
+            target: X64Target::Cdylib,
+            cross_module_inlines: vec![CrossModuleInline::new(0, callee_mem_load, 0)],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        bad_mem_err.to_string().contains("pure")
+            || bad_mem_err.to_string().contains("cross-module"),
+        "expected pure-leaf rejection, got: {bad_mem_err}"
+    );
+    let bad_sig_err = compile_wasm_to_aarch64(
+        &caller_v1,
+        &A64CompileOptions {
+            target: X64Target::Cdylib,
+            cross_module_inlines: vec![CrossModuleInline::new(0, callee_pure.clone(), 3)],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        bad_sig_err.to_string().contains("signature")
+            || bad_sig_err.to_string().contains("mismatch"),
+        "expected signature mismatch rejection, got: {bad_sig_err}"
+    );
+
+    // 2. Cache isolation (`a64-inc`) + cold-vs-warm 1-fn edit byte-identical ELF parity + StoreCdylib!
+    let root = crate::build::create_fresh_test_root("wtime-aot-a64-cross-inline");
+    let cache_dir = root.0.join("a64-inc");
+    let specs_a = vec![
+        CrossModuleInline::new(0, callee_pure.clone(), 0),
+        CrossModuleInline::new(1, callee_pure.clone(), 2),
+    ];
+    let specs_b = vec![
+        CrossModuleInline::new(0, callee_pure.clone(), 1),
+        CrossModuleInline::new(1, callee_pure.clone(), 2),
+    ];
+    let base_elf = compile_wasm_to_aarch64(
+        &caller_v1,
+        &A64CompileOptions {
+            target: X64Target::Cdylib,
+            inc_cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let opts_a = A64CompileOptions {
+        target: X64Target::Cdylib,
+        inc_cache_dir: Some(cache_dir.clone()),
+        cross_module_inlines: specs_a.clone(),
+        ..Default::default()
+    };
+    let opts_b = A64CompileOptions {
+        target: X64Target::Cdylib,
+        inc_cache_dir: Some(cache_dir.clone()),
+        cross_module_inlines: specs_b,
+        ..Default::default()
+    };
+    let img_a_cold = compile_wasm_to_aarch64_for_test(&caller_v1, &opts_a).unwrap();
+    let img_a_warm = compile_wasm_to_aarch64_for_test(&caller_v1, &opts_a).unwrap();
+    let img_b_cold = compile_wasm_to_aarch64_for_test(&caller_v1, &opts_b).unwrap();
+    assert_ne!(
+        base_elf, img_a_cold.elf,
+        "cross_module_inlines must change emitted AArch64 ELF and isolate a64-inc key"
+    );
+    assert_ne!(
+        img_a_cold.elf, img_b_cold.elf,
+        "different cross_module_inlines target bodies must isolate a64-inc keys"
+    );
+    assert_eq!(
+        img_a_cold.elf, img_a_warm.elf,
+        "a64-inc cold vs warm build with cross_module_inlines must be byte-identical"
+    );
+    assert_eq!(img_a_warm.inc_reused_funcs, 4);
+
+    // 1-fn edit warm rebuild in `a64-inc` AND in-RAM `A64AotSession` must match fresh cold ELF!
+    let fresh_v2 = compile_wasm_to_aarch64(
+        &caller_v2,
+        &A64CompileOptions {
+            target: X64Target::Cdylib,
+            cross_module_inlines: specs_a.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let warm_v2 = compile_wasm_to_aarch64_for_test(&caller_v2, &opts_a).unwrap();
+    assert_eq!(warm_v2.inc_reused_funcs, 3);
+    assert_eq!(warm_v2.elf, fresh_v2);
+
+    let ram_sess = A64AotSession::new();
+    let ram_opts = A64CompileOptions {
+        target: X64Target::Cdylib,
+        cross_module_inlines: specs_a.clone(),
+        ..Default::default()
+    };
+    let _ = ram_sess.compile_aarch64(&caller_v1, &ram_opts).unwrap();
+    let ram_v2 = ram_sess.compile_aarch64(&caller_v2, &ram_opts).unwrap();
+    assert_eq!(ram_sess.last_reused_funcs(), 3);
+    assert_eq!(ram_v2, fresh_v2);
+
+    // Also verify StoreCdylib compiles & verifies cleanly with multi-arg `(i32, i32) -> i32` cross-module inline!
+    let mut store_imp = vec![1];
+    store_imp.extend_from_slice(&[
+        4, b'm', b'a', b't', b'h', 7, b'd', b'i', b'v', b'p', b'a', b'i', b'r', 0x00, 0,
+    ]);
+    let store_caller_wasm = wasm_module(&[
+        type_sec(&[(&[0x7f, 0x7f], &[0x7f])]),
+        section(2, &store_imp),
+        func_sec(&[0]),
+        export_sec(&[("call_pair", 0, 1)]),
+        code_sec(&[enc_body(&[], &[0x20, 0, 0x20, 1, 0x10, 0])]),
+    ]);
+    let store_elf = compile_wasm_to_aarch64(
+        &store_caller_wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            verify: true,
+            cross_module_inlines: vec![CrossModuleInline::new(0, callee_pure.clone(), 3)],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_disasm_aarch64("a64_cross_inline_store", &store_elf);
+    verify_disasm_aarch64("a64_cross_inline_cdylib", &img_a_cold.elf);
+
+    // 3. Live A64Vm execution with ZERO host callback (`host_cb = 0`):
+    //    Any un-inlined import call would trap with "host function trap" instead of succeeding!
+    let exp: std::collections::BTreeMap<String, u64> =
+        img_a_cold.export_vaddrs.iter().cloned().collect();
+    let mut vm = A64Vm::new(&img_a_cold);
+    let page = vm.alloc_seg(4096);
+    let res_buf = page;
+    let trap_buf = page + 16;
+    let name_buf = page + 128;
+
+    // Instantiate with NULL host callback (`wtime_aot_new(user=0, cb=0, mem_limit=0, trap_out)`).
+    vm.x[0] = 0;
+    vm.x[1] = 0;
+    vm.x[2] = 0;
+    vm.x[3] = trap_buf;
+    vm.run_until_ret(exp["wtime_aot_new"], 200_000).unwrap();
+    let inst = vm.x[0];
+    assert_ne!(inst, 0, "wtime_aot_new returned null");
+
+    let run_export = |vm: &mut A64Vm, name: &str, arg0: u64| -> (u32, u64, u8) {
+        vm.write_bytes(name_buf, name.as_bytes()).unwrap();
+        vm.write_bytes(res_buf, &0xdead_beefu64.to_le_bytes())
+            .unwrap();
+        vm.write_bytes(trap_buf, &0u64.to_le_bytes()).unwrap();
+        vm.x[0] = inst;
+        vm.x[1] = name_buf;
+        vm.x[2] = name.len() as u64;
+        vm.x[3] = arg0;
+        vm.x[4] = res_buf;
+        vm.x[5] = trap_buf;
+        vm.run_until_ret(exp["wtime_aot_call_export"], 200_000)
+            .unwrap();
+        let rc = vm.x[0] as u32;
+        let val = vm.read_u64(res_buf).unwrap();
+        let trap_code = vm.read_bytes(trap_buf, 1).unwrap()[0];
+        (rc, val, trap_code)
+    };
+
+    // call_inc(41) = (41 + 1) + 10 = 52 (ZERO host calls!)
+    let (rc, val, trap) = run_export(&mut vm, "call_inc", 41);
+    assert_eq!(
+        rc, 0,
+        "call_inc must not trap or invoke null host_cb (trap={trap})"
+    );
+    assert_eq!(val as i32, 52);
+
+    // tail_inc(97) = (97 + 2) + 1 = 100 (return_call inlined!)
+    let (rc, val, trap) = run_export(&mut vm, "tail_inc", 97);
+    assert_eq!(
+        rc, 0,
+        "tail_inc must not trap or invoke null host_cb (trap={trap})"
+    );
+    assert_eq!(val as i32, 100);
+
+    // call_div(2) = i32::MIN / 2 = -1073741824
+    let (rc, val, trap) = run_export(&mut vm, "call_div", 2);
+    assert_eq!(rc, 0, "call_div(2) failed (trap={trap})");
+    assert_eq!(val as i32, i32::MIN / 2);
+
+    // call_div(0) -> TRAP_DIV_ZERO (5), NOT TRAP_HOST (19)!
+    let (rc, _, trap) = run_export(&mut vm, "call_div", 0);
+    assert_eq!(rc, 1);
+    assert_eq!(trap, crate::x64::TRAP_DIV_ZERO);
+
+    // call_div(-1) -> i32::MIN / -1 -> TRAP_INT_OVERFLOW (6)!
+    let (rc, _, trap) = run_export(&mut vm, "call_div", (-1i32) as u32 as u64);
+    assert_eq!(rc, 1);
+    assert_eq!(trap, crate::x64::TRAP_INT_OVERFLOW);
+
+    vm.x[0] = inst;
+    vm.run_until_ret(exp["wtime_aot_drop"], 20_000).unwrap();
+
+    // Also verify specs_b executes the alternate pure leaf `(x * 7) ^ 0x55`:
+    // call_inc(10) = ((10 * 7) ^ 0x55) + 10 = (70 ^ 85) + 10 = 19 + 10 = 29!
+    let exp_b: std::collections::BTreeMap<String, u64> =
+        img_b_cold.export_vaddrs.iter().cloned().collect();
+    let mut vmb = A64Vm::new(&img_b_cold);
+    let page_b = vmb.alloc_seg(4096);
+    vmb.x[0] = 0;
+    vmb.x[1] = 0;
+    vmb.x[2] = 0;
+    vmb.x[3] = page_b + 16;
+    vmb.run_until_ret(exp_b["wtime_aot_new"], 200_000).unwrap();
+    let inst_b = vmb.x[0];
+    assert_ne!(inst_b, 0);
+    vmb.write_bytes(page_b + 128, b"call_inc").unwrap();
+    vmb.x[0] = inst_b;
+    vmb.x[1] = page_b + 128;
+    vmb.x[2] = 8;
+    vmb.x[3] = 10;
+    vmb.x[4] = page_b;
+    vmb.x[5] = page_b + 16;
+    vmb.run_until_ret(exp_b["wtime_aot_call_export"], 200_000)
+        .unwrap();
+    assert_eq!(vmb.x[0] as u32, 0);
+    assert_eq!(vmb.read_u64(page_b).unwrap() as i32, ((10 * 7) ^ 0x55) + 10);
+    vmb.x[0] = inst_b;
+    vmb.run_until_ret(exp_b["wtime_aot_drop"], 20_000).unwrap();
+
+    let _ = std::fs::remove_dir_all(&root.0);
 }

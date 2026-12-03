@@ -485,6 +485,7 @@ fn stage3_bmi2_encodings_zero_byte_jmp_and_live_range_holes() {
         ],
         v128_consts: Vec::new(),
         br_tables: Vec::new(),
+        cont_handlers: Vec::new(),
         blocks: vec![
             // bb0: Jump bb1(v1, v0)
             Block {

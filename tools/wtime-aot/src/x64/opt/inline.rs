@@ -205,7 +205,13 @@ pub fn try_collect_pre_inline_summary(
                 | Op::TagId(_)
                 | Op::ExnGetPayload { .. }
                 | Op::PgoFuncEnter(_)
-                | Op::PgoRecordCi { .. } => {
+                | Op::PgoRecordCi { .. }
+                | Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. }
+                | Op::ContReadResult { .. } => {
                     has_disallowed = true;
                 }
                 _ => {}
@@ -316,6 +322,12 @@ fn callee_has_inlinable_ops(ir: &IrFunc) -> bool {
                     | Op::ExnGetPayload { .. }
                     | Op::PgoFuncEnter(_)
                     | Op::PgoRecordCi { .. }
+                    | Op::ContNew { .. }
+                    | Op::ContBind { .. }
+                    | Op::ContSuspend { .. }
+                    | Op::ContSwitch { .. }
+                    | Op::ContResume { .. }
+                    | Op::ContReadResult { .. }
             )
         })
     })
@@ -1514,6 +1526,14 @@ fn clone_callee_into_caller(
                     idx: map_v(idx),
                     expected_func,
                 },
+                Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. }
+                | Op::ContReadResult { .. } => {
+                    unreachable!("continuation ops excluded from inline")
+                }
                 Op::Trap(code) => Op::Trap(code),
             };
             insts.push(Inst { res, op });
@@ -2774,6 +2794,7 @@ pub fn inline_small_helpers_with_policy(
                     val_pool: Vec::new(),
                     v128_consts: Vec::new(),
                     br_tables: Vec::new(),
+                    cont_handlers: Vec::new(),
                     wide_chains: Vec::new(),
                     outer_simd_loops: Vec::new(),
                     needs_stack_check: true,
@@ -2850,6 +2871,54 @@ pub fn instrument_pgo(irs: &mut [IrFunc], max_ci_sites: u32) -> Res<u32> {
         }
     }
     Ok(next_site)
+}
+
+/// Packed `WTPGO2` conditional-branch edge assignment:
+/// `(edges_meta, func_cond_edges)` where `edges_meta` holds `(func_bi, src_bb, dst_bb)` triples
+/// and `func_cond_edges[bi][src_bb]` holds `(then_edge_id, else_edge_id)`.
+pub type PgoV2EdgeAssignment = (Vec<(u32, u32, u32)>, Vec<Vec<(Option<u32>, Option<u32>)>>);
+
+/// Assigns bounded deterministic `WTPGO2` conditional-branch edge counter IDs across post-Stage-2
+/// IR functions (`0..irs.len()`), returning:
+/// - `edges_meta`: packed `(func_bi, src_bb, dst_bb)` list (`len <= max_edges`, unique triples),
+/// - `func_cond_edges`: per-function, per-block `(then_edge_id, else_edge_id)` lookup table.
+pub fn assign_pgo_v2_edges(irs: &[IrFunc], max_edges: usize) -> PgoV2EdgeAssignment {
+    let mut edges_meta: Vec<(u32, u32, u32)> = Vec::new();
+    let mut func_cond_edges: Vec<Vec<(Option<u32>, Option<u32>)>> = Vec::with_capacity(irs.len());
+    for (bi, ir) in irs.iter().enumerate() {
+        let mut blk_edges = vec![(None, None); ir.blocks.len()];
+        let func_bi = bi as u32;
+        for (src_bb, bb) in ir.blocks.iter().enumerate() {
+            let (then_bb, else_bb) = match bb.term {
+                Term::BranchIf {
+                    then_bb, else_bb, ..
+                }
+                | Term::CmpBranch {
+                    then_bb, else_bb, ..
+                } => (then_bb.0, else_bb.0),
+                _ => continue,
+            };
+            let then_id = if edges_meta.len() < max_edges {
+                let id = edges_meta.len() as u32;
+                edges_meta.push((func_bi, src_bb as u32, then_bb));
+                Some(id)
+            } else {
+                None
+            };
+            let else_id = if else_bb == then_bb {
+                then_id
+            } else if edges_meta.len() < max_edges {
+                let id = edges_meta.len() as u32;
+                edges_meta.push((func_bi, src_bb as u32, else_bb));
+                Some(id)
+            } else {
+                None
+            };
+            blk_edges[src_bb] = (then_id, else_id);
+        }
+        func_cond_edges.push(blk_edges);
+    }
+    (edges_meta, func_cond_edges)
 }
 
 /// Speculatively devirtualizes hot monomorphic (1-target) and polymorphic (2–3 target)

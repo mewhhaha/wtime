@@ -206,7 +206,9 @@ pub(super) fn run_licm_with_guarded_preheader(
         for &b in body {
             for inst in &ir.blocks[b as usize].insts {
                 match inst.op {
-                    Op::ArrayLen(_) | Op::StructGet { .. } => has_gc_hoist_candidate = true,
+                    Op::ArrayLen(_) | Op::StructGet { .. } | Op::RefGetDesc { .. } => {
+                        has_gc_hoist_candidate = true
+                    }
                     Op::Load { .. } | Op::LoadMem { .. } => has_load_hoist_candidate = true,
                     Op::Store { .. }
                     | Op::StoreScaled { .. }
@@ -265,7 +267,12 @@ pub(super) fn run_licm_with_guarded_preheader(
                             loop_written_globals[gi >> 6] |= 1u64 << (gi & 63);
                         }
                     }
-                    Op::CallIndirect { .. } => {
+                    Op::CallIndirect { .. }
+                    | Op::ContNew { .. }
+                    | Op::ContBind { .. }
+                    | Op::ContSuspend { .. }
+                    | Op::ContSwitch { .. }
+                    | Op::ContResume { .. } => {
                         if any_mem_can_grow {
                             loop_grows_mem = true;
                         }
@@ -325,22 +332,146 @@ pub(super) fn run_licm_with_guarded_preheader(
             }
         }
 
-        // Collect values provably non-null on entry to `pre` (for hoisting `ArrayLen` and
-        // immutable non-traced `StructGet` out of GC loops) and `(mem, addr) -> max_checked_end`
-        // proofs dominating `pre` (for hoisting provably read-only `Load`/`LoadMem` without ever
-        // introducing a new OOB trap on a zero-trip or unreached path).
+        // Collect values provably non-null on entry to `pre` (for hoisting `ArrayLen`,
+        // `RefGetDesc`, and immutable `StructGet` out of GC loops without ever introducing a
+        // null trap on a 0-trip loop) and `(mem, addr) -> max_checked_end` proofs dominating
+        // `pre` (for hoisting provably read-only `Load`/`LoadMem` without ever introducing a
+        // new OOB trap on a zero-trip or unreached path).
         known_nonnull_at_pre.clear();
         checked_end_at_pre.clear();
         let collect_nonnull = ir.uses_gc && has_gc_hoist_candidate;
         if collect_nonnull || has_load_hoist_candidate {
+            if collect_nonnull && let Some(fty) = module.func_type(ir.func_index) {
+                for (&pv, &vt) in ir.params.iter().zip(fty.params.iter()) {
+                    if matches!(vt, wtime_types::ValType::Ref(rt) if !rt.nullable) {
+                        known_nonnull_at_pre.insert(pv);
+                    }
+                }
+            }
+            let mut dom_chain = Vec::new();
             let mut cur = pre;
             loop {
-                for ins in &ir.blocks[cur as usize].insts {
+                dom_chain.push(cur);
+                let p = dom.idom[cur as usize];
+                if p == u32::MAX || p == cur {
+                    break;
+                }
+                cur = p;
+            }
+            dom_chain.reverse();
+            for (ci, &blk) in dom_chain.iter().enumerate() {
+                // Propagate dominating non-null branch predicates & single-predecessor edge params
+                // along the unique `prev -> blk` dominator edge.
+                if collect_nonnull
+                    && ci > 0
+                    && dom.preds(blk).len() == 1
+                    && dom.preds(blk)[0] == dom_chain[ci - 1]
+                {
+                    let prev = dom_chain[ci - 1];
+                    match ir.blocks[prev as usize].term {
+                        Term::CmpBranch {
+                            kind,
+                            a,
+                            then_bb,
+                            then_args,
+                            else_bb,
+                            else_args,
+                            ..
+                        } if then_bb.0 != else_bb.0 && (then_bb.0 == blk || else_bb.0 == blk) => {
+                            let taking_then = then_bb.0 == blk;
+                            match kind {
+                                CmpBranchKind::I64Imm(CmpOp::Ne, 0) if taking_then => {
+                                    known_nonnull_at_pre.insert(a);
+                                }
+                                CmpBranchKind::I64Imm(CmpOp::Eq, 0) if !taking_then => {
+                                    known_nonnull_at_pre.insert(a);
+                                }
+                                _ => {}
+                            }
+                            let edge_args = if taking_then { then_args } else { else_args };
+                            for (&bp, &ba) in ir.blocks[blk as usize]
+                                .params
+                                .iter()
+                                .zip(ir.pool_slice(edge_args))
+                            {
+                                if known_nonnull_at_pre.contains(&ba) {
+                                    known_nonnull_at_pre.insert(bp);
+                                }
+                            }
+                        }
+                        Term::BranchIf {
+                            cond,
+                            then_bb,
+                            then_args,
+                            else_bb,
+                            else_args,
+                        } if then_bb.0 != else_bb.0 && (then_bb.0 == blk || else_bb.0 == blk) => {
+                            let taking_then = then_bb.0 == blk;
+                            if let Some(def_inst) = ir.blocks[prev as usize]
+                                .insts
+                                .iter()
+                                .rev()
+                                .find(|ins| ins.res == Some(cond))
+                            {
+                                match def_inst.op {
+                                    Op::I64Eqz(a) if !taking_then => {
+                                        known_nonnull_at_pre.insert(a);
+                                    }
+                                    Op::I64CmpImm(CmpOp::Eq, a, 0) if !taking_then => {
+                                        known_nonnull_at_pre.insert(a);
+                                    }
+                                    Op::I64CmpImm(CmpOp::Ne, a, 0) if taking_then => {
+                                        known_nonnull_at_pre.insert(a);
+                                    }
+                                    Op::RefTest {
+                                        val,
+                                        nullable: false,
+                                        ..
+                                    }
+                                    | Op::RefTestDescEq {
+                                        val,
+                                        nullable: false,
+                                        ..
+                                    } if taking_then => {
+                                        known_nonnull_at_pre.insert(val);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let edge_args = if taking_then { then_args } else { else_args };
+                            for (&bp, &ba) in ir.blocks[blk as usize]
+                                .params
+                                .iter()
+                                .zip(ir.pool_slice(edge_args))
+                            {
+                                if known_nonnull_at_pre.contains(&ba) {
+                                    known_nonnull_at_pre.insert(bp);
+                                }
+                            }
+                        }
+                        Term::Jump { target, args } if target.0 == blk => {
+                            for (&bp, &ba) in ir.blocks[blk as usize]
+                                .params
+                                .iter()
+                                .zip(ir.pool_slice(args))
+                            {
+                                if known_nonnull_at_pre.contains(&ba) {
+                                    known_nonnull_at_pre.insert(bp);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for ins in &ir.blocks[blk as usize].insts {
                     if collect_nonnull {
                         if let Some(r) = ins.res {
                             match ins.op {
                                 Op::StructNew { .. }
                                 | Op::StructNewDefault(_)
+                                | Op::StructNewDesc { .. }
+                                | Op::StructNewDefaultDesc { .. }
+                                | Op::RefGetDesc { .. }
                                 | Op::ArrayNew { .. }
                                 | Op::ArrayNewDefault { .. }
                                 | Op::ArrayNewFixed { .. }
@@ -350,7 +481,34 @@ pub(super) fn run_licm_with_guarded_preheader(
                                 | Op::GcConstI31(_)
                                 | Op::RefCast {
                                     nullable: false, ..
+                                }
+                                | Op::RefCastDescEq {
+                                    nullable: false, ..
                                 } => {
+                                    known_nonnull_at_pre.insert(r);
+                                }
+                                Op::StructGet { ty, field, .. } => {
+                                    if let crate::x64::module::GcCompositeInfo::Struct {
+                                        ref fields,
+                                        ..
+                                    } = module.gc_type(ty).composite
+                                        && fields.get(field as usize).is_some_and(|sf| sf.non_null)
+                                    {
+                                        known_nonnull_at_pre.insert(r);
+                                    }
+                                }
+                                Op::ArrayGet { ty, .. } => {
+                                    if matches!(
+                                        module.gc_type(ty).composite,
+                                        crate::x64::module::GcCompositeInfo::Array {
+                                            elem_non_null: true,
+                                            ..
+                                        }
+                                    ) {
+                                        known_nonnull_at_pre.insert(r);
+                                    }
+                                }
+                                Op::Copy(a) if known_nonnull_at_pre.contains(&a) => {
                                     known_nonnull_at_pre.insert(r);
                                 }
                                 _ => {}
@@ -359,15 +517,39 @@ pub(super) fn run_licm_with_guarded_preheader(
                         match ins.op {
                             Op::StructGet { obj, .. }
                             | Op::StructSet { obj, .. }
+                            | Op::StructNewDesc { desc: obj, .. }
+                            | Op::StructNewDefaultDesc { desc: obj, .. }
+                            | Op::RefGetDesc { obj, .. }
+                            | Op::RefTestDescEq { desc: obj, .. }
                             | Op::ArrayGet { arr: obj, .. }
                             | Op::ArraySet { arr: obj, .. }
                             | Op::ArrayLen(obj)
+                            | Op::ArrayFill { arr: obj, .. }
+                            | Op::ArrayInitData { arr: obj, .. }
+                            | Op::ArrayInitElem { arr: obj, .. }
+                            | Op::I31GetS(obj)
+                            | Op::I31GetU(obj)
                             | Op::RefCast {
                                 val: obj,
                                 nullable: false,
                                 ..
                             } => {
                                 known_nonnull_at_pre.insert(obj);
+                            }
+                            Op::ArrayCopy { dst, src, .. } => {
+                                known_nonnull_at_pre.insert(dst);
+                                known_nonnull_at_pre.insert(src);
+                            }
+                            Op::RefCastDescEq {
+                                val,
+                                desc,
+                                nullable,
+                                ..
+                            } => {
+                                known_nonnull_at_pre.insert(desc);
+                                if !nullable {
+                                    known_nonnull_at_pre.insert(val);
+                                }
                             }
                             _ => {}
                         }
@@ -429,11 +611,6 @@ pub(super) fn run_licm_with_guarded_preheader(
                         }
                     }
                 }
-                let p = dom.idom[cur as usize];
-                if p == u32::MAX || p == cur {
-                    break;
-                }
-                cur = p;
             }
         }
 
@@ -534,15 +711,13 @@ pub(super) fn run_licm_with_guarded_preheader(
                                 && load_safe_at_pre(mem, addr, offset, kind.bytes())
                         }
                         Op::ArrayLen(arr) => known_nonnull_at_pre.contains(&arr),
+                        Op::RefGetDesc { obj, .. } => known_nonnull_at_pre.contains(&obj),
                         Op::StructGet { ty, field, obj, .. } => {
                             known_nonnull_at_pre.contains(&obj)
                                 && matches!(
                                     &module.gc_type(ty).composite,
                                     crate::x64::module::GcCompositeInfo::Struct { fields, .. }
-                                    if fields.get(field as usize).is_some_and(|sf| {
-                                        !sf.mutable
-                                            && !X64Module::storage_ref_kind(sf.storage).is_traced()
-                                    })
+                                    if fields.get(field as usize).is_some_and(|sf| !sf.mutable)
                                 )
                         }
                         ref op => is_pure_licm_op(op),
@@ -557,6 +732,26 @@ pub(super) fn run_licm_with_guarded_preheader(
                         });
                         if all_outside {
                             let removed = ir.blocks[b as usize].insts.remove(i);
+                            if collect_nonnull {
+                                match removed.op {
+                                    Op::RefGetDesc { .. } => {
+                                        known_nonnull_at_pre.insert(res);
+                                    }
+                                    Op::StructGet { ty, field, .. } => {
+                                        if let crate::x64::module::GcCompositeInfo::Struct {
+                                            ref fields,
+                                            ..
+                                        } = module.gc_type(ty).composite
+                                            && fields
+                                                .get(field as usize)
+                                                .is_some_and(|sf| sf.non_null)
+                                        {
+                                            known_nonnull_at_pre.insert(res);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                             ir.blocks[pre as usize].insts.push(removed);
                             def_block[res.0 as usize] = pre;
                             hoisted_count += 1;
@@ -2225,8 +2420,9 @@ pub(super) fn split_live_ranges_for_regalloc(
 
     // Full calls clobber BOTH caller-saved GP and caller-saved FP/XMM registers and establish
     // `gc_call_safepoint_pos` (which forces traced GC refs to stack/callee-saved slots).
-    let op_is_full_call =
-        |op: &Op| -> bool { matches!(op, Op::Call { .. } | Op::CallIndirect { .. }) };
+    let op_is_full_call = |op: &Op| -> bool {
+        matches!(op, Op::Call { .. } | Op::CallIndirect { .. }) || op.is_cont_call()
+    };
     // Runtime helpers (bulk memory/table/array ops, dynamic array GC allocs, atomics) clobber
     // caller-saved GP registers ONLY (zero FP/XMM clobbers, zero `gc_call_safepoint_pos`).
     // Inline GC bump allocations (`StructNew`, `StructNewDefault`, `ArrayNewFixed`,
@@ -2441,7 +2637,11 @@ pub(super) fn split_live_ranges_for_regalloc(
                     | Op::SimdOuterLoop { args, .. }
                     | Op::StructNew { fields: args, .. }
                     | Op::StructNewDesc { fields: args, .. }
-                    | Op::ArrayNewFixed { elems: args, .. } => {
+                    | Op::ArrayNewFixed { elems: args, .. }
+                    | Op::ContBind { args, .. }
+                    | Op::ContSuspend { args, .. }
+                    | Op::ContSwitch { args, .. }
+                    | Op::ContResume { args, .. } => {
                         *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
                     }
                     _ => {}
@@ -2451,11 +2651,20 @@ pub(super) fn split_live_ranges_for_regalloc(
                 // Arguments are read before a normal call clobbers the registers.
                 // Results and the rest of the block use the original homes.
                 match &mut bb.insts[at].op {
-                    Op::Call { args, .. } => {
+                    Op::Call { args, .. } | Op::ContSuspend { args, .. } => {
                         *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
                     }
                     Op::CallIndirect { idx, args, .. } => {
                         remap_val(idx, split_map);
+                        *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
+                    }
+                    Op::ContNew { func_ref, .. } => {
+                        remap_val(func_ref, split_map);
+                    }
+                    Op::ContBind { cont, args, .. }
+                    | Op::ContSwitch { cont, args, .. }
+                    | Op::ContResume { cont, args, .. } => {
+                        remap_val(cont, split_map);
                         *args = clone_remapped_range(&mut ir.val_pool, *args, split_map);
                     }
                     _ => {}
@@ -3576,6 +3785,11 @@ pub(super) fn forward_loop_carried_scaled_loads(
                 | Op::VecElemLoop { .. }
                 | Op::Call { .. }
                 | Op::CallIndirect { .. }
+                | Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. }
         )
     };
     let matching_store_kind = |lk: LoadKind, sk: StoreKind| -> bool {

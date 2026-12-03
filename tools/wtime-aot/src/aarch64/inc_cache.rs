@@ -39,7 +39,7 @@ use super::HELPER_STORE_COLLECT_COMMON;
 use super::asm::{A64Asm, A64Reloc, A64RelocKind, A64RelocTarget};
 
 const MAGIC: &[u8; 8] = b"WTA64INC";
-const FORMAT_VERSION: u32 = 30;
+const FORMAT_VERSION: u32 = 32;
 const DELTA_MAGIC: &[u8; 8] = b"WTA64DLT";
 const DELTA_VERSION: u32 = 1;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -50,7 +50,7 @@ const PARALLEL_INC_MIN_FUNCS: usize = 256;
 const MAX_CACHE_FILE_BYTES: usize = 128 << 20;
 
 const VIDX_MAGIC: &[u8; 8] = b"WTA64VID";
-const VIDX_VERSION: u32 = 1;
+const VIDX_VERSION: u32 = 2;
 const MAX_VIDX_FILE_BYTES: usize = 32 << 20;
 
 /// Fixed wire size per `CachedA64Fn` excluding `global_words * 8` and variable vectors.
@@ -91,6 +91,7 @@ impl CachedA64Fn {
     }
 }
 
+#[derive(Clone)]
 pub struct A64IncCacheData {
     pub abi_hash: [u8; 32],
     pub global_words: usize,
@@ -132,6 +133,22 @@ fn gc_storage_tag(s: GcStorageKind) -> u8 {
     s as u8
 }
 
+fn hash_cross_module_inlines(h: &mut Sha256, specs: &[crate::x64::CrossModuleInline]) {
+    hash_u32(h, specs.len() as u32);
+    if specs.is_empty() {
+        return;
+    }
+    let mut order: Vec<usize> = (0..specs.len()).collect();
+    order.sort_unstable_by_key(|&i| (specs[i].import_idx, specs[i].export_func_idx));
+    for i in order {
+        let cm = &specs[i];
+        hash_u32(h, cm.import_idx);
+        hash_u32(h, cm.export_func_idx);
+        hash_u64(h, cm.wasm_body_module_bytes.len() as u64);
+        h.update(&crate::sha256::digest(&cm.wasm_body_module_bytes));
+    }
+}
+
 /// Computes the AArch64-specific `.vidx` shell salt binding all options that affect validation,
 /// admission, optimization mode, or cache namespace isolation.
 pub fn compute_a64_shell_salt(opts: &super::A64CompileOptions) -> [u8; 32] {
@@ -156,6 +173,7 @@ pub fn compute_a64_shell_salt(opts: &super::A64CompileOptions) -> [u8; 32] {
     } else {
         h.update(&[0u8]);
     }
+    hash_cross_module_inlines(&mut h, &opts.cross_module_inlines);
     h.finish()
 }
 
@@ -186,6 +204,7 @@ pub fn compute_a64_abi_hash(
     } else {
         salt_h.update(&[0u8]);
     }
+    hash_cross_module_inlines(&mut salt_h, &opts.cross_module_inlines);
     hash_u32(&mut salt_h, layout.passive_data_table_off);
     hash_u32(&mut salt_h, module.data_seg_count as u32);
     hash_u32(&mut salt_h, module.elem_segs.len() as u32);
@@ -248,6 +267,10 @@ pub fn compute_a64_abi_hash(
         }
         match &gt.composite {
             GcCompositeInfo::Func => salt_h.update(&[0]),
+            GcCompositeInfo::Cont(func_cid) => {
+                salt_h.update(&[3]);
+                hash_u32(&mut salt_h, *func_cid);
+            }
             GcCompositeInfo::Struct {
                 fields,
                 has_descriptor,
@@ -1660,6 +1683,7 @@ pub fn load_a64_val_index(
         let uses_bulk_elem = r.u8()? != 0;
         let uses_gc = r.u8()? != 0;
         let uses_threads = r.u8()? != 0;
+        let uses_continuations = r.u8()? != 0;
         let written_extra_mems = r.u64()?;
         let n_dyn = r.u32()? as usize;
         if n_dyn > 65_536 {
@@ -1698,6 +1722,7 @@ pub fn load_a64_val_index(
             uses_bulk_elem,
             uses_gc,
             uses_threads,
+            uses_continuations,
             written_extra_mems,
             dyn_table_ops,
             sig_arity,
@@ -1765,6 +1790,7 @@ pub fn save_a64_val_index(cache_dir: &Path, data: &ValIndexData) {
         out.push(u8::from(b.uses_bulk_elem));
         out.push(u8::from(b.uses_gc));
         out.push(u8::from(b.uses_threads));
+        out.push(u8::from(b.uses_continuations));
         out.extend_from_slice(&b.written_extra_mems.to_le_bytes());
         out.extend_from_slice(&(b.dyn_table_ops.len() as u32).to_le_bytes());
         for &t in &b.dyn_table_ops {

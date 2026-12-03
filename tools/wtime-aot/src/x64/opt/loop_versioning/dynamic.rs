@@ -227,6 +227,7 @@ pub(in crate::x64::opt) fn version_dynamic_counted_loops(
                         | Op::PgoFuncEnter(_)
                         | Op::PgoRecordCi { .. }
                 ) || ins.op.is_gc_op()
+                    || ins.op.is_cont_op()
             }) {
                 body_clean = false;
                 break;

@@ -2639,7 +2639,8 @@ fn verify_inst_types(
         Op::RefTest { val, heap, .. } => {
             expect_res(ir, bi, res, Ty::I32, "RefTest")?;
             expect_ty(ir, bi, val, Ty::I64, "RefTest.val")?;
-            if let GcHeapTarget::Concrete { canon_id, .. } = heap
+            if let GcHeapTarget::Concrete { canon_id, .. }
+            | GcHeapTarget::ConcreteCont { canon_id, .. } = heap
                 && (canon_id as usize) >= module.gc_canon_types.len()
             {
                 return Err(format!(
@@ -2651,7 +2652,8 @@ fn verify_inst_types(
         Op::RefCast { val, heap, .. } => {
             expect_res(ir, bi, res, Ty::I64, "RefCast")?;
             expect_ty(ir, bi, val, Ty::I64, "RefCast.val")?;
-            if let GcHeapTarget::Concrete { canon_id, .. } = heap
+            if let GcHeapTarget::Concrete { canon_id, .. }
+            | GcHeapTarget::ConcreteCont { canon_id, .. } = heap
                 && (canon_id as usize) >= module.gc_canon_types.len()
             {
                 return Err(format!(
@@ -2666,7 +2668,8 @@ fn verify_inst_types(
             expect_res(ir, bi, res, Ty::I32, "RefTestDescEq")?;
             expect_ty(ir, bi, val, Ty::I64, "RefTestDescEq.val")?;
             expect_ty(ir, bi, desc, Ty::I64, "RefTestDescEq.desc")?;
-            if let GcHeapTarget::Concrete { canon_id, .. } = heap
+            if let GcHeapTarget::Concrete { canon_id, .. }
+            | GcHeapTarget::ConcreteCont { canon_id, .. } = heap
                 && (canon_id as usize) >= module.gc_canon_types.len()
             {
                 return Err(format!(
@@ -2681,7 +2684,8 @@ fn verify_inst_types(
             expect_res(ir, bi, res, Ty::I64, "RefCastDescEq")?;
             expect_ty(ir, bi, val, Ty::I64, "RefCastDescEq.val")?;
             expect_ty(ir, bi, desc, Ty::I64, "RefCastDescEq.desc")?;
-            if let GcHeapTarget::Concrete { canon_id, .. } = heap
+            if let GcHeapTarget::Concrete { canon_id, .. }
+            | GcHeapTarget::ConcreteCont { canon_id, .. } = heap
                 && (canon_id as usize) >= module.gc_canon_types.len()
             {
                 return Err(format!(
@@ -2797,6 +2801,224 @@ fn verify_inst_types(
             };
             expect_ty(ir, bi, addr, addr_ty, "AtomicNotify.addr")?;
             expect_ty(ir, bi, count, Ty::I32, "AtomicNotify.count")?;
+        }
+        Op::ContNew { cont_ty, func_ref } => {
+            expect_res(ir, bi, res, Ty::I64, "ContNew")?;
+            expect_ty(ir, bi, func_ref, Ty::I64, "ContNew.func_ref")?;
+            if module.cont_func_type(cont_ty).is_none() {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: ContNew type {cont_ty} is not a cont type",
+                    ir.func_index
+                ));
+            }
+        }
+        Op::ContBind {
+            src_ty,
+            dst_ty,
+            cont,
+            args,
+        } => {
+            expect_res(ir, bi, res, Ty::I64, "ContBind")?;
+            expect_ty(ir, bi, cont, Ty::I64, "ContBind.cont")?;
+            let ft_a = module.cont_func_type(src_ty).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: ContBind src_ty {src_ty} is not a cont type",
+                    ir.func_index
+                )
+            })?;
+            let ft_b = module.cont_func_type(dst_ty).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: ContBind dst_ty {dst_ty} is not a cont type",
+                    ir.func_index
+                )
+            })?;
+            let prefix = ft_a
+                .params
+                .len()
+                .checked_sub(ft_b.params.len())
+                .ok_or_else(|| {
+                    format!(
+                        "verify_ir fn {} bb{bi}: ContBind arity mismatch",
+                        ir.func_index
+                    )
+                })?;
+            let av = ir.pool_slice(args);
+            if av.len() != prefix {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: ContBind arg count {} != {prefix}",
+                    ir.func_index,
+                    av.len()
+                ));
+            }
+            for (&v, &vt) in av.iter().zip(&ft_a.params[..prefix]) {
+                expect_ty(ir, bi, v, Ty::from_val(vt), "ContBind.arg")?;
+            }
+        }
+        Op::ContSuspend {
+            tag,
+            args,
+            has_catch,
+            ..
+        } => {
+            if has_catch {
+                expect_res(ir, bi, res, Ty::I32, "ContSuspend")?;
+            } else {
+                expect_no_res(ir, bi, res, "ContSuspend")?;
+            }
+            let &fti = module.tags.get(tag as usize).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: ContSuspend tag {tag} out of range",
+                    ir.func_index
+                )
+            })?;
+            let fty = &module.module_types[fti as usize];
+            let av = ir.pool_slice(args);
+            if av.len() != fty.params.len() {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: ContSuspend arg count {} != {}",
+                    ir.func_index,
+                    av.len(),
+                    fty.params.len()
+                ));
+            }
+            for (&v, &vt) in av.iter().zip(&fty.params) {
+                expect_ty(ir, bi, v, Ty::from_val(vt), "ContSuspend.arg")?;
+            }
+        }
+        Op::ContSwitch {
+            cont_ty,
+            tag,
+            cont,
+            args,
+            has_catch,
+            ..
+        } => {
+            if has_catch {
+                expect_res(ir, bi, res, Ty::I32, "ContSwitch")?;
+            } else {
+                expect_no_res(ir, bi, res, "ContSwitch")?;
+            }
+            expect_ty(ir, bi, cont, Ty::I64, "ContSwitch.cont")?;
+            if (tag as usize) >= module.tags.len() {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: ContSwitch tag {tag} out of range",
+                    ir.func_index
+                ));
+            }
+            let ft = module.cont_func_type(cont_ty).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: ContSwitch type {cont_ty} is not a cont type",
+                    ir.func_index
+                )
+            })?;
+            let n_args = ft.params.len().checked_sub(1).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: ContSwitch target lacks peer parameter",
+                    ir.func_index
+                )
+            })?;
+            let av = ir.pool_slice(args);
+            if av.len() != n_args {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: ContSwitch arg count {} != {n_args}",
+                    ir.func_index,
+                    av.len()
+                ));
+            }
+            for (&v, &vt) in av.iter().zip(&ft.params[..n_args]) {
+                expect_ty(ir, bi, v, Ty::from_val(vt), "ContSwitch.arg")?;
+            }
+        }
+        Op::ContResume {
+            kind,
+            cont_ty,
+            cont,
+            args,
+            handlers_start,
+            handlers_len,
+            ..
+        } => {
+            expect_res(ir, bi, res, Ty::I32, "ContResume")?;
+            expect_ty(ir, bi, cont, Ty::I64, "ContResume.cont")?;
+            let ft = module.cont_func_type(cont_ty).ok_or_else(|| {
+                format!(
+                    "verify_ir fn {} bb{bi}: ContResume type {cont_ty} is not a cont type",
+                    ir.func_index
+                )
+            })?;
+            let end = (handlers_start as usize)
+                .checked_add(handlers_len as usize)
+                .ok_or("verify_ir: ContResume handler slice overflow")?;
+            if end > ir.cont_handlers.len() {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: ContResume handlers {handlers_start}..{end} out of range ({})",
+                    ir.func_index,
+                    ir.cont_handlers.len()
+                ));
+            }
+            for &(htag, _) in &ir.cont_handlers[handlers_start as usize..end] {
+                if (htag as usize) >= module.tags.len() {
+                    return Err(format!(
+                        "verify_ir fn {} bb{bi}: ContResume handler tag {htag} out of range",
+                        ir.func_index
+                    ));
+                }
+            }
+            let av = ir.pool_slice(args);
+            match kind {
+                super::ir::ContResumeKind::Resume => {
+                    if av.len() != ft.params.len() {
+                        return Err(format!(
+                            "verify_ir fn {} bb{bi}: ContResume arg count {} != {}",
+                            ir.func_index,
+                            av.len(),
+                            ft.params.len()
+                        ));
+                    }
+                    for (&v, &vt) in av.iter().zip(&ft.params) {
+                        expect_ty(ir, bi, v, Ty::from_val(vt), "ContResume.arg")?;
+                    }
+                }
+                super::ir::ContResumeKind::ResumeThrow { exn_tag } => {
+                    let &tfti = module.tags.get(exn_tag as usize).ok_or_else(|| {
+                        format!(
+                            "verify_ir fn {} bb{bi}: ContResume ResumeThrow tag {exn_tag} out of range",
+                            ir.func_index
+                        )
+                    })?;
+                    let tfty = &module.module_types[tfti as usize];
+                    if av.len() != tfty.params.len() {
+                        return Err(format!(
+                            "verify_ir fn {} bb{bi}: ContResume ResumeThrow arg count {} != {}",
+                            ir.func_index,
+                            av.len(),
+                            tfty.params.len()
+                        ));
+                    }
+                    for (&v, &vt) in av.iter().zip(&tfty.params) {
+                        expect_ty(ir, bi, v, Ty::from_val(vt), "ContResume.throw_arg")?;
+                    }
+                }
+                super::ir::ContResumeKind::ResumeThrowRef => {
+                    if av.len() != 1 {
+                        return Err(format!(
+                            "verify_ir fn {} bb{bi}: ContResume ResumeThrowRef arg count {} != 1",
+                            ir.func_index,
+                            av.len()
+                        ));
+                    }
+                    expect_ty(ir, bi, av[0], Ty::I64, "ContResume.exn_ref")?;
+                }
+            }
+        }
+        Op::ContReadResult { word_off, ty, .. } => {
+            expect_res(ir, bi, res, ty, "ContReadResult")?;
+            if word_off == 0 {
+                return Err(format!(
+                    "verify_ir fn {} bb{bi}: ContReadResult word_off 0 is reserved for ret_rsp",
+                    ir.func_index
+                ));
+            }
         }
         Op::Trap(_) => expect_no_res(ir, bi, res, "Trap")?,
     }
@@ -3099,7 +3321,12 @@ pub fn verify_alloc_with_config(
                 | Op::ArrayInitElem { .. }
                 | Op::AnyConvertExtern(_)
                 | Op::AtomicWait { .. }
-                | Op::AtomicNotify { .. } => {
+                | Op::AtomicNotify { .. }
+                | Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. } => {
                     has_any_clobber_or_call = true;
                 }
                 Op::ExnAlloc { .. } if cfg.is_store => {
@@ -4010,7 +4237,13 @@ pub fn verify_alloc_with_config(
             }
             // Now `tracker` holds the EXACT set of values live strictly ACROSS `inst`: check clobbers in O(1)!
             let (gp_clob, xmm_clob) = match inst.op {
-                Op::Call { .. } | Op::CallIndirect { .. } => (MASK_GP_CALLER, MASK_XMM_CALLER),
+                Op::Call { .. }
+                | Op::CallIndirect { .. }
+                | Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. } => (MASK_GP_CALLER, MASK_XMM_CALLER),
                 Op::MemCopy { .. }
                 | Op::MemCopyIdx { .. }
                 | Op::MemInit { .. }
@@ -4127,7 +4360,10 @@ pub fn verify_alloc_with_config(
                     ir.func_index, inst.op
                 ));
             }
-            if ir.uses_gc && matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }) {
+            if ir.uses_gc
+                && (matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. })
+                    || inst.op.is_cont_call())
+            {
                 expected_safepoint_count += 1;
                 tracker.check_gc_safepoint(
                     ir,

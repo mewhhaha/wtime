@@ -73,6 +73,7 @@ pub(super) enum GvnKey {
     ArrayLen(Val),
     ImmStructGet(u32, u32, crate::x64::ir::GcFieldLoadKind, Val),
     MutStructGet(u32, u32, crate::x64::ir::GcFieldLoadKind, Val, u64, u32),
+    RefGetDesc(Val, u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,6 +140,29 @@ fn gc_heap_implies(
         (GcHeapTarget::NoFunc, GcHeapTarget::Concrete { is_func: true, .. }) => true,
         (GcHeapTarget::NoExtern, GcHeapTarget::Extern) => true,
         (GcHeapTarget::NoExn, GcHeapTarget::Exn) => true,
+        (GcHeapTarget::NoCont, GcHeapTarget::Cont | GcHeapTarget::ConcreteCont { .. }) => true,
+        (GcHeapTarget::ConcreteCont { .. }, GcHeapTarget::Cont) => true,
+        (
+            GcHeapTarget::ConcreteCont {
+                canon_id: tc,
+                exact: te,
+            },
+            GcHeapTarget::ConcreteCont {
+                canon_id: uc,
+                exact: ue,
+            },
+        ) => {
+            if ue {
+                tc == uc
+                    && (te
+                        || module
+                            .gc_canon_types
+                            .get(tc as usize)
+                            .is_some_and(|gt| gt.is_final))
+            } else {
+                gc_canon_is_subtype_of(module, tc, uc)
+            }
+        }
         (
             GcHeapTarget::Eq | GcHeapTarget::I31 | GcHeapTarget::Struct | GcHeapTarget::Array,
             GcHeapTarget::Any | GcHeapTarget::Eq,
@@ -195,7 +219,8 @@ fn gc_heap_disjoint(
             GcHeapTarget::None
             | GcHeapTarget::NoFunc
             | GcHeapTarget::NoExtern
-            | GcHeapTarget::NoExn,
+            | GcHeapTarget::NoExn
+            | GcHeapTarget::NoCont,
             _,
         )
         | (
@@ -203,7 +228,8 @@ fn gc_heap_disjoint(
             GcHeapTarget::None
             | GcHeapTarget::NoFunc
             | GcHeapTarget::NoExtern
-            | GcHeapTarget::NoExn,
+            | GcHeapTarget::NoExn
+            | GcHeapTarget::NoCont,
         ) => true,
         (
             GcHeapTarget::I31,
@@ -735,7 +761,11 @@ impl<'a> GvnState<'a> {
         if known_nn
             && matches!(
                 req_heap,
-                GcHeapTarget::Any | GcHeapTarget::Func | GcHeapTarget::Extern | GcHeapTarget::Exn
+                GcHeapTarget::Any
+                    | GcHeapTarget::Func
+                    | GcHeapTarget::Extern
+                    | GcHeapTarget::Exn
+                    | GcHeapTarget::Cont
             )
         {
             return Some(true);
@@ -747,6 +777,7 @@ impl<'a> GvnState<'a> {
                     | GcHeapTarget::NoFunc
                     | GcHeapTarget::NoExtern
                     | GcHeapTarget::NoExn
+                    | GcHeapTarget::NoCont
             )
         {
             return Some(false);

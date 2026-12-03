@@ -42,6 +42,7 @@ impl Builder {
             val_pool: Vec::with_capacity(est_vals / 2),
             v128_consts: Vec::new(),
             br_tables: Vec::new(),
+            cont_handlers: Vec::new(),
             wide_chains: Vec::new(),
             outer_simd_loops: Vec::new(),
             needs_stack_check,

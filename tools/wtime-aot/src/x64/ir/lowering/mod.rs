@@ -7,15 +7,16 @@ mod simd;
 use builder::Builder;
 
 use super::{
-    BlockId, BrTableData, CmpBranchKind, CmpOp, GcHeapTarget, IrFunc, Op, OptIrScratch, Res, Term,
-    Ty, Val, ValRange, ValRefKind, optimize_ir_with_budget_and_scratch,
+    BlockId, BrTableData, CmpBranchKind, CmpOp, ContResumeKind, GcHeapTarget, IrFunc, Op,
+    OptIrScratch, Res, Term, Ty, Val, ValRange, ValRefKind, optimize_ir_with_budget_and_scratch,
 };
-use crate::x64::TRAP_INDIRECT_CALL;
 use crate::x64::module::{
     CompileBudget, GcRefFamily, MAX_BLOCKS_PER_FN, MAX_FRAME_SCAN_WRITES, MAX_IF_SNAPSHOT_ENTRIES,
     MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64ConstVal, X64Module,
 };
+use crate::x64::{TRAP_INDIRECT_CALL, TRAP_UNREACHABLE};
 use std::collections::HashMap;
+use wtime_types::{HeapType, ValType};
 use wtime_validate::{DecodedModule, Immediate, Instruction};
 
 /// Pre-scanned per-frame modified live locals so structured Wasm lowers cleanly in one pass.
@@ -206,9 +207,10 @@ fn block_type_tys(module: &X64Module, imm: &Immediate) -> Res<(Vec<Ty>, Vec<Ty>)
         Immediate::Block(-5) => (vec![], vec![Ty::V128]),
         Immediate::Block(-16)
         | Immediate::Block(-17)
+        | Immediate::Block(-24)
         | Immediate::Block(-23)
         | Immediate::Block(-22..=-18)
-        | Immediate::Block(-15..=-12) => (vec![], vec![Ty::I64]),
+        | Immediate::Block(-15..=-11) => (vec![], vec![Ty::I64]),
         Immediate::BlockType(t) => (vec![], vec![Ty::from_val(*t)]),
         Immediate::Block(i) if *i >= 0 => {
             let t = module
@@ -1361,7 +1363,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     match module.heap_ref_family(ht) {
                         GcRefFamily::Any => b.emit(Ty::I64, Op::GcNull),
                         GcRefFamily::Extern => b.emit(Ty::I64, Op::ExternNull),
-                        GcRefFamily::Func | GcRefFamily::Exn => b.const_i64(0),
+                        GcRefFamily::Func | GcRefFamily::Exn | GcRefFamily::Cont => b.const_i64(0),
                     }
                 } else {
                     b.const_i64(0)
@@ -1387,6 +1389,464 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let av = stack.pop().ok_or("ref.eq a")?;
                 let r = b.emit(Ty::I32, Op::RefEq(av, bv));
                 stack.push(r);
+            }
+            0xe0 => {
+                // cont.new $ct
+                let cont_ty = imm_idx()?;
+                let func_ref = stack.pop().ok_or("cont.new func_ref")?;
+                let r = b.emit(Ty::I64, Op::ContNew { cont_ty, func_ref });
+                stack.push(r);
+            }
+            0xe1 => {
+                // cont.bind $src_ty $dst_ty
+                let Immediate::Pair(src_ty, dst_ty) = insn.immediate else {
+                    return Err("cont.bind immediate".into());
+                };
+                let ft_a = module
+                    .cont_func_type(src_ty)
+                    .ok_or("cont.bind src cont type")?;
+                let ft_b = module
+                    .cont_func_type(dst_ty)
+                    .ok_or("cont.bind dst cont type")?;
+                let prefix = ft_a
+                    .params
+                    .len()
+                    .checked_sub(ft_b.params.len())
+                    .ok_or("cont.bind arity")?;
+                let cont = stack.pop().ok_or("cont.bind cont")?;
+                let at = stack
+                    .len()
+                    .checked_sub(prefix)
+                    .ok_or("cont.bind args underflow")?;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+                let r = b.emit(
+                    Ty::I64,
+                    Op::ContBind {
+                        src_ty,
+                        dst_ty,
+                        cont,
+                        args,
+                    },
+                );
+                stack.push(r);
+            }
+            0xe2 => {
+                // suspend $tag
+                let tag = imm_idx()?;
+                let fti = *module
+                    .tags
+                    .get(tag as usize)
+                    .ok_or("suspend tag out of range")?;
+                let tag_ty = module
+                    .module_types
+                    .get(fti as usize)
+                    .ok_or("suspend tag type")?;
+                let at = stack
+                    .len()
+                    .checked_sub(tag_ty.params.len())
+                    .ok_or("suspend args underflow")?;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+                let out_words = u16::try_from(
+                    tag_ty
+                        .results
+                        .iter()
+                        .map(|&vt| {
+                            if Ty::from_val(vt) == Ty::V128 {
+                                2u32
+                            } else {
+                                1u32
+                            }
+                        })
+                        .sum::<u32>(),
+                )
+                .map_err(|_| "x64: suspend result payload exceeds u16 word cap")?;
+                if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                    let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
+                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
+                    for &lx in &tf.carried_locals {
+                        cargs.push(locals[lx as usize]);
+                    }
+                    let catch_vr = b.ir.push_pool(&cargs)?;
+                    let status = b.emit(
+                        Ty::I32,
+                        Op::ContSuspend {
+                            tag,
+                            args,
+                            out_words,
+                            has_catch: true,
+                        },
+                    );
+                    let ok_bb = b.new_block(false)?;
+                    b.terminate(Term::BranchIf {
+                        cond: status,
+                        then_bb: catch_bb,
+                        then_args: catch_vr,
+                        else_bb: ok_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(catch_bb);
+                    b.add_pred(ok_bb);
+                    b.cur_bb = ok_bb;
+                } else {
+                    b.emit_void(Op::ContSuspend {
+                        tag,
+                        args,
+                        out_words,
+                        has_catch: false,
+                    });
+                }
+                if b.ir.val_tys.len().saturating_add(tag_ty.results.len()) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                let mut w = 1u32;
+                for &vt in &tag_ty.results {
+                    let ty = Ty::from_val(vt);
+                    let ref_kind = module.val_ref_kind(vt);
+                    let v = b.emit(
+                        ty,
+                        Op::ContReadResult {
+                            word_off: w,
+                            ty,
+                            ref_kind,
+                        },
+                    );
+                    stack.push(v);
+                    w += if ty == Ty::V128 { 2 } else { 1 };
+                }
+            }
+            0xe3..=0xe5 => {
+                // resume / resume_throw / resume_throw_ref
+                let Immediate::Resume(ref r) = insn.immediate else {
+                    return Err("resume immediate".into());
+                };
+                let cont_ty = r.ty;
+                let ft = module.cont_func_type(cont_ty).ok_or("resume cont type")?;
+                let cont = stack.pop().ok_or("resume cont")?;
+                let (kind, n_args) = match op {
+                    0xe3 => (ContResumeKind::Resume, ft.params.len()),
+                    0xe4 => {
+                        let exn_tag = r.tag.ok_or("resume_throw tag missing")?;
+                        let fti = *module
+                            .tags
+                            .get(exn_tag as usize)
+                            .ok_or("resume_throw tag out of range")?;
+                        let tfty = module
+                            .module_types
+                            .get(fti as usize)
+                            .ok_or("resume_throw tag type")?;
+                        (ContResumeKind::ResumeThrow { exn_tag }, tfty.params.len())
+                    }
+                    _ => (ContResumeKind::ResumeThrowRef, 1usize),
+                };
+                let at = stack
+                    .len()
+                    .checked_sub(n_args)
+                    .ok_or("resume args underflow")?;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+
+                let handlers_start = u32::try_from(b.ir.cont_handlers.len())
+                    .map_err(|_| "x64: continuation handler table overflow")?;
+                let handlers_len = u16::try_from(r.handlers.len())
+                    .map_err(|_| "x64: resume handler count exceeds u16 cap")?;
+                let words_of = |vts: &[ValType]| -> u32 {
+                    vts.iter()
+                        .map(|&vt| {
+                            if Ty::from_val(vt) == Ty::V128 {
+                                2u32
+                            } else {
+                                1u32
+                            }
+                        })
+                        .sum()
+                };
+                let mut max_out = words_of(&ft.results);
+                for &(htag, label) in &r.handlers {
+                    b.ir.cont_handlers.push((htag, label.is_none()));
+                    if label.is_some() {
+                        let hfti = *module
+                            .tags
+                            .get(htag as usize)
+                            .ok_or("resume handler tag out of range")?;
+                        let hfty = module
+                            .module_types
+                            .get(hfti as usize)
+                            .ok_or("resume handler tag type")?;
+                        max_out = max_out.max(words_of(&hfty.params).saturating_add(1));
+                    }
+                }
+                let max_out_words = u16::try_from(max_out)
+                    .map_err(|_| "x64: resume output payload exceeds u16 word cap")?;
+
+                let catch_edge =
+                    if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                        let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
+                        let mut cargs = Vec::with_capacity(tf.carried_locals.len());
+                        for &lx in &tf.carried_locals {
+                            cargs.push(locals[lx as usize]);
+                        }
+                        let catch_vr = b.ir.push_pool(&cargs)?;
+                        Some((catch_bb, catch_vr))
+                    } else {
+                        None
+                    };
+
+                let status = b.emit(
+                    Ty::I32,
+                    Op::ContResume {
+                        kind,
+                        cont_ty,
+                        cont,
+                        args,
+                        handlers_start,
+                        handlers_len,
+                        max_out_words,
+                        has_catch: catch_edge.is_some(),
+                    },
+                );
+
+                if r.handlers.is_empty() {
+                    if let Some((catch_bb, catch_vr)) = catch_edge {
+                        let ok_bb = b.new_block(false)?;
+                        b.terminate(Term::BranchIf {
+                            cond: status,
+                            then_bb: catch_bb,
+                            then_args: catch_vr,
+                            else_bb: ok_bb,
+                            else_args: ValRange::EMPTY,
+                        });
+                        b.add_pred(catch_bb);
+                        b.add_pred(ok_bb);
+                        b.cur_bb = ok_bb;
+                    }
+                } else {
+                    let resume_bb = b.cur_bb;
+                    let ok_bb = b.new_block(false)?;
+                    let unreach_bb = b.new_block(false)?;
+                    let mut targets = Vec::with_capacity(
+                        1 + r.handlers.len() + usize::from(catch_edge.is_some()),
+                    );
+                    let mut unique_edges = Vec::with_capacity(targets.capacity() + 1);
+                    targets.push((ok_bb, ValRange::EMPTY));
+                    unique_edges.push((ok_bb, ValRange::EMPTY));
+                    b.add_pred(ok_bb);
+
+                    for &(htag, label_opt) in &r.handlers {
+                        if let Some(label) = label_opt {
+                            let h_bb = b.new_block(false)?;
+                            targets.push((h_bb, ValRange::EMPTY));
+                            unique_edges.push((h_bb, ValRange::EMPTY));
+                            b.add_pred(h_bb);
+
+                            b.cur_bb = h_bb;
+                            let hfti = module.tags[htag as usize] as usize;
+                            let hparams = &module.module_types[hfti].params;
+                            if b.ir.val_tys.len().saturating_add(hparams.len() + 1)
+                                > MAX_IR_VALS_PER_FN
+                            {
+                                return Err(format!(
+                                    "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                                ));
+                            }
+                            let mut vals = Vec::with_capacity(hparams.len() + 1);
+                            let mut w = 1u32;
+                            for &vt in hparams {
+                                let ty = Ty::from_val(vt);
+                                let ref_kind = module.val_ref_kind(vt);
+                                vals.push(b.emit(
+                                    ty,
+                                    Op::ContReadResult {
+                                        word_off: w,
+                                        ty,
+                                        ref_kind,
+                                    },
+                                ));
+                                w += if ty == Ty::V128 { 2 } else { 1 };
+                            }
+                            // Trailing remaining continuation handle `(ref $cont_rem)`.
+                            vals.push(b.emit(
+                                Ty::I64,
+                                Op::ContReadResult {
+                                    word_off: w,
+                                    ty: Ty::I64,
+                                    ref_kind: ValRefKind::None,
+                                },
+                            ));
+                            let tfi = frames.len() - 1 - label as usize;
+                            let tf = &frames[tfi];
+                            if tf.kind == FrameKind::Function {
+                                let vr = b.ir.push_pool(&vals)?;
+                                b.terminate(Term::Return { vals: vr });
+                            } else {
+                                for &lx in &tf.carried_locals {
+                                    vals.push(locals[lx as usize]);
+                                }
+                                let vr = b.ir.push_pool(&vals)?;
+                                let tgt = tf.target_bb;
+                                b.terminate(Term::Jump {
+                                    target: tgt,
+                                    args: vr,
+                                });
+                                b.add_pred(tgt);
+                            }
+                        } else {
+                            targets.push((unreach_bb, ValRange::EMPTY));
+                        }
+                    }
+
+                    if let Some((catch_bb, catch_vr)) = catch_edge {
+                        targets.push((catch_bb, catch_vr));
+                        unique_edges.push((catch_bb, catch_vr));
+                        b.add_pred(catch_bb);
+                    }
+
+                    unique_edges.push((unreach_bb, ValRange::EMPTY));
+                    b.add_pred(unreach_bb);
+
+                    b.cur_bb = unreach_bb;
+                    b.emit_void(Op::Trap(TRAP_UNREACHABLE));
+                    b.terminate(Term::Unreachable);
+
+                    b.cur_bb = resume_bb;
+                    let tid = b.ir.br_tables.len() as u32;
+                    b.ir.br_tables.push(BrTableData {
+                        targets,
+                        default: (unreach_bb, ValRange::EMPTY),
+                        unique_edges,
+                    });
+                    b.terminate(Term::BrTable {
+                        idx: status,
+                        table_idx: tid,
+                    });
+                    b.cur_bb = ok_bb;
+                }
+
+                if b.ir.val_tys.len().saturating_add(ft.results.len()) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                let mut w = 1u32;
+                for &vt in &ft.results {
+                    let ty = Ty::from_val(vt);
+                    let ref_kind = module.val_ref_kind(vt);
+                    let v = b.emit(
+                        ty,
+                        Op::ContReadResult {
+                            word_off: w,
+                            ty,
+                            ref_kind,
+                        },
+                    );
+                    stack.push(v);
+                    w += if ty == Ty::V128 { 2 } else { 1 };
+                }
+            }
+            0xe6 => {
+                // switch $cont_ty $tag
+                let Immediate::Pair(cont_ty, tag) = insn.immediate else {
+                    return Err("switch immediate".into());
+                };
+                let ft = module.cont_func_type(cont_ty).ok_or("switch cont type")?;
+                let peer_ty = match ft.params.last() {
+                    Some(ValType::Ref(rt)) => match rt.heap {
+                        HeapType::Defined(t) | HeapType::ExactDefined(t) => t.0,
+                        _ => return Err("switch peer not cont".into()),
+                    },
+                    _ => return Err("switch peer missing".into()),
+                };
+                let peer_ft = module
+                    .cont_func_type(peer_ty)
+                    .ok_or("switch peer cont type")?;
+                let cont = stack.pop().ok_or("switch cont")?;
+                let n_args = ft
+                    .params
+                    .len()
+                    .checked_sub(1)
+                    .ok_or("switch param underflow")?;
+                let at = stack
+                    .len()
+                    .checked_sub(n_args)
+                    .ok_or("switch args underflow")?;
+                let args = b.ir.push_pool(&stack[at..])?;
+                stack.truncate(at);
+                let out_words = u16::try_from(
+                    peer_ft
+                        .params
+                        .iter()
+                        .map(|&vt| {
+                            if Ty::from_val(vt) == Ty::V128 {
+                                2u32
+                            } else {
+                                1u32
+                            }
+                        })
+                        .sum::<u32>(),
+                )
+                .map_err(|_| "x64: switch result payload exceeds u16 word cap")?;
+                if let Some(tf) = frames.iter().rev().find(|f| f.kind == FrameKind::TryTable) {
+                    let catch_bb = tf.try_state.as_ref().unwrap().catch_bb;
+                    let mut cargs = Vec::with_capacity(tf.carried_locals.len());
+                    for &lx in &tf.carried_locals {
+                        cargs.push(locals[lx as usize]);
+                    }
+                    let catch_vr = b.ir.push_pool(&cargs)?;
+                    let status = b.emit(
+                        Ty::I32,
+                        Op::ContSwitch {
+                            cont_ty,
+                            tag,
+                            cont,
+                            args,
+                            out_words,
+                            has_catch: true,
+                        },
+                    );
+                    let ok_bb = b.new_block(false)?;
+                    b.terminate(Term::BranchIf {
+                        cond: status,
+                        then_bb: catch_bb,
+                        then_args: catch_vr,
+                        else_bb: ok_bb,
+                        else_args: ValRange::EMPTY,
+                    });
+                    b.add_pred(catch_bb);
+                    b.add_pred(ok_bb);
+                    b.cur_bb = ok_bb;
+                } else {
+                    b.emit_void(Op::ContSwitch {
+                        cont_ty,
+                        tag,
+                        cont,
+                        args,
+                        out_words,
+                        has_catch: false,
+                    });
+                }
+                if b.ir.val_tys.len().saturating_add(peer_ft.params.len()) > MAX_IR_VALS_PER_FN {
+                    return Err(format!(
+                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                    ));
+                }
+                let mut w = 1u32;
+                for &vt in &peer_ft.params {
+                    let ty = Ty::from_val(vt);
+                    let ref_kind = module.val_ref_kind(vt);
+                    let v = b.emit(
+                        ty,
+                        Op::ContReadResult {
+                            word_off: w,
+                            ty,
+                            ref_kind,
+                        },
+                    );
+                    stack.push(v);
+                    w += if ty == Ty::V128 { 2 } else { 1 };
+                }
             }
             0xfb00..=0xfb17 | 0xfb1a..=0xfb1e | 0xfb20..=0xfb24 => {
                 gc::lower(&mut b, &mut stack, insn, module, imm_idx)?

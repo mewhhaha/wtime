@@ -25,7 +25,7 @@ mod tests_aarch64;
 use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use asm::{A64Asm, A64RelocTarget, patch_a64_relocs, patch_a64_relocs_in_slice};
@@ -126,6 +126,8 @@ pub struct A64CompileOptions {
     pub debug_info: bool,
     /// Opt-in native backedge fuel metering on `StoreCdylib` (default `false` — zero overhead when disabled).
     pub consume_fuel: bool,
+    /// Opt-in cross-module pure-leaf import inlining declarations (default empty).
+    pub cross_module_inlines: Vec<crate::x64::CrossModuleInline>,
 }
 
 impl Default for A64CompileOptions {
@@ -149,6 +151,7 @@ impl Default for A64CompileOptions {
             gc_max_heap_bytes: 0,
             debug_info: false,
             consume_fuel: false,
+            cross_module_inlines: Vec::new(),
         }
     }
 }
@@ -228,13 +231,144 @@ fn append_rodata(rodata: &mut Vec<u8>, align: usize, bytes: &[u8]) -> Result<u32
     Ok(off)
 }
 
+/// Maximum resident snapshots retained per cache table in [`A64AotSession`].
+const MAX_A64_SESSION_SNAPSHOTS: usize = 16;
+
+#[derive(Default)]
+struct A64SessionState {
+    /// Warm `.vidx` validation/admission snapshots keyed by `shell_hash` (MRU at back).
+    vidx_entries: Vec<([u8; 32], Arc<ValIndexData>)>,
+    /// Warm `A64IncCacheData` function snapshots keyed by `abi_hash` (MRU at back).
+    inc_entries: Vec<([u8; 32], Arc<A64IncCacheData>)>,
+}
+
+/// Thread-safe resident in-memory incremental AArch64 AOT compilation session
+/// (`#![forbid(unsafe_code)]`).
+///
+/// Holds warm `A64IncCacheData` and `.vidx` snapshots in RAM keyed by cache hash so embedding
+/// hosts can perform 1-function incremental AArch64 rebuilds completely in memory with zero disk
+/// `.bin`/`.vidx` reload I/O and 100% byte-identical ELF parity against fresh cold builds.
+pub struct A64AotSession {
+    state: RwLock<A64SessionState>,
+    last_reused_funcs: AtomicUsize,
+}
+
+impl Default for A64AotSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl A64AotSession {
+    /// Creates an empty resident AArch64 compilation session.
+    pub fn new() -> Self {
+        Self {
+            state: RwLock::new(A64SessionState::default()),
+            last_reused_funcs: AtomicUsize::new(0),
+        }
+    }
+
+    /// Compiles Wasm module bytes into a self-contained Linux AArch64 ELF64 image
+    /// (`Cdylib`, `StoreCdylib`, or `StandaloneExec`), reusing warm in-memory `.vidx` and
+    /// `a64-inc` function snapshots whenever available and updating the session cache on
+    /// completion.
+    pub fn compile_aarch64(
+        &self,
+        wasm: &[u8],
+        opts: &A64CompileOptions,
+    ) -> Result<Vec<u8>, X64CompileError> {
+        compile_wasm_to_aarch64_detailed(
+            wasm,
+            opts,
+            &[],
+            &NativeOutlinePlan::default(),
+            None,
+            Some(self),
+        )
+        .map(|d| d.elf)
+    }
+
+    #[cfg(test)]
+    pub fn compile_aarch64_for_test(
+        &self,
+        wasm: &[u8],
+        opts: &A64CompileOptions,
+    ) -> Result<A64CompiledImage, X64CompileError> {
+        compile_wasm_to_aarch64_detailed(
+            wasm,
+            opts,
+            &[],
+            &NativeOutlinePlan::default(),
+            None,
+            Some(self),
+        )
+        .map(Into::into)
+    }
+
+    /// Returns the number of defined functions reused from the resident cache on the most recent
+    /// `compile_aarch64` call.
+    pub fn last_reused_funcs(&self) -> usize {
+        self.last_reused_funcs.load(Ordering::Acquire)
+    }
+
+    /// Evicts all resident snapshots held by this session.
+    pub fn clear(&self) {
+        let mut st = self.state.write().unwrap_or_else(|g| g.into_inner());
+        st.vidx_entries.clear();
+        st.inc_entries.clear();
+        self.last_reused_funcs.store(0, Ordering::Release);
+    }
+
+    fn get_vidx(&self, shell_hash: &[u8; 32]) -> Option<Arc<ValIndexData>> {
+        let st = self.state.read().unwrap_or_else(|g| g.into_inner());
+        st.vidx_entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == shell_hash)
+            .map(|(_, v)| Arc::clone(v))
+    }
+
+    fn put_vidx(&self, shell_hash: [u8; 32], vidx: Arc<ValIndexData>) {
+        let mut st = self.state.write().unwrap_or_else(|g| g.into_inner());
+        if let Some(pos) = st.vidx_entries.iter().position(|(k, _)| *k == shell_hash) {
+            st.vidx_entries.remove(pos);
+        } else if st.vidx_entries.len() >= MAX_A64_SESSION_SNAPSHOTS {
+            st.vidx_entries.remove(0);
+        }
+        st.vidx_entries.push((shell_hash, vidx));
+    }
+
+    fn get_inc(&self, abi_hash: &[u8; 32]) -> Option<Arc<A64IncCacheData>> {
+        let st = self.state.read().unwrap_or_else(|g| g.into_inner());
+        st.inc_entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == abi_hash)
+            .map(|(_, v)| Arc::clone(v))
+    }
+
+    fn put_inc(&self, abi_hash: [u8; 32], data: Arc<A64IncCacheData>) {
+        let mut st = self.state.write().unwrap_or_else(|g| g.into_inner());
+        if let Some(pos) = st.inc_entries.iter().position(|(k, _)| *k == abi_hash) {
+            st.inc_entries.remove(pos);
+        } else if st.inc_entries.len() >= MAX_A64_SESSION_SNAPSHOTS {
+            st.inc_entries.remove(0);
+        }
+        st.inc_entries.push((abi_hash, data));
+    }
+
+    fn set_last_reused_funcs(&self, reused: usize) {
+        self.last_reused_funcs.store(reused, Ordering::Release);
+    }
+}
+
 /// Compiles a WebAssembly module directly to a Linux AArch64 ELF64 `.so` (`Cdylib` or
 /// `StoreCdylib`) or standalone static executable (`StandaloneExec`).
 pub fn compile_wasm_to_aarch64(
     wasm: &[u8],
     opts: &A64CompileOptions,
 ) -> Result<Vec<u8>, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, &[], &NativeOutlinePlan::default(), None)
+    compile_wasm_to_aarch64_detailed(wasm, opts, &[], &NativeOutlinePlan::default(), None, None)
         .map(|d| d.elf)
 }
 
@@ -270,7 +404,7 @@ pub fn compile_wasm_to_aarch64_so_with_layout_and_outline(
     defined_order: &[u32],
     outline: &NativeOutlinePlan,
 ) -> Result<Vec<u8>, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, outline, None).map(|d| d.elf)
+    compile_wasm_to_aarch64_detailed(wasm, opts, defined_order, outline, None, None).map(|d| d.elf)
 }
 
 /// Compiles an AArch64 Store image and captures exact ELF file ranges for startup profiling.
@@ -316,6 +450,7 @@ pub fn compile_wasm_to_aarch64_so_with_startup_layout_and_outline(
         defined_order,
         outline,
         Some((startup, &mut ranges)),
+        None,
     )?;
     Ok((output.elf, ranges))
 }
@@ -382,7 +517,7 @@ pub fn compile_wasm_to_aarch64_for_test(
     wasm: &[u8],
     opts: &A64CompileOptions,
 ) -> Result<A64CompiledImage, X64CompileError> {
-    compile_wasm_to_aarch64_detailed(wasm, opts, &[], &NativeOutlinePlan::default(), None)
+    compile_wasm_to_aarch64_detailed(wasm, opts, &[], &NativeOutlinePlan::default(), None, None)
         .map(Into::into)
 }
 
@@ -480,6 +615,7 @@ fn build_val_body_entry(raw_body_hash: [u8; 32], admit: BodyAdmitSummary) -> Val
         uses_bulk_elem: admit.uses_bulk_elem,
         uses_gc: admit.uses_gc,
         uses_threads: admit.uses_threads,
+        uses_continuations: admit.uses_continuations,
         written_extra_mems: admit.written_extra_mems,
         dyn_table_ops: admit.dyn_table_ops,
         sig_arity: admit.sig_arity as u32,
@@ -592,6 +728,7 @@ fn try_compile_a64_incremental(
     module: &X64Module,
     layout: &CtxLayout,
     opts: &A64CompileOptions,
+    cross_inlines: &std::collections::BTreeMap<u32, IrFunc>,
     n_workers: usize,
     abi_hash: [u8; 32],
     body_hashes: &[[u8; 32]],
@@ -691,6 +828,11 @@ fn try_compile_a64_incremental(
             {
                 let _ =
                     opt::devirtualize_static_single_target_indirect_calls_in_func(&mut ir, module)
+                        .map_err(X64CompileError::Failed)?;
+            }
+            if opts.optimize && opts.pgo_gen_path.is_none() && !cross_inlines.is_empty() {
+                let _ =
+                    opt::inline_cross_module_leaves_in_func(&mut ir, cross_inlines, Some(budget))
                         .map_err(X64CompileError::Failed)?;
             }
             let Some((ic, inl, callees)) =
@@ -835,6 +977,14 @@ fn try_compile_a64_incremental(
                     )
                     .map_err(X64CompileError::Failed)?;
                 }
+                if opts.optimize && opts.pgo_gen_path.is_none() && !cross_inlines.is_empty() {
+                    let _ = opt::inline_cross_module_leaves_in_func(
+                        &mut ir,
+                        cross_inlines,
+                        Some(budget),
+                    )
+                    .map_err(X64CompileError::Failed)?;
+                }
                 lowered_irs[bi] = Some(ir);
             }
         }
@@ -950,6 +1100,11 @@ fn try_compile_a64_incremental(
             {
                 let _ =
                     opt::devirtualize_static_single_target_indirect_calls_in_func(&mut ir, module)
+                        .map_err(X64CompileError::Failed)?;
+            }
+            if opts.optimize && opts.pgo_gen_path.is_none() && !cross_inlines.is_empty() {
+                let _ =
+                    opt::inline_cross_module_leaves_in_func(&mut ir, cross_inlines, Some(budget))
                         .map_err(X64CompileError::Failed)?;
             }
             lowered_irs[bi] = Some(ir);
@@ -1198,12 +1353,18 @@ fn compile_wasm_to_aarch64_detailed(
     defined_order: &[u32],
     outline: &NativeOutlinePlan,
     startup: Option<StartupBuild<'_>>,
+    session: Option<&A64AotSession>,
 ) -> Result<A64BuildOutput, X64CompileError> {
     if !outline.is_empty() && opts.target != X64Target::StoreCdylib {
         return Err(X64CompileError::Failed(
             "native outlines require StoreCdylib".into(),
         ));
     }
+    let session = if !outline.is_empty() || startup.is_some() {
+        None
+    } else {
+        session
+    };
     let uncached;
     let opts = if (!outline.is_empty() || startup.is_some()) && opts.inc_cache_dir.is_some() {
         uncached = A64CompileOptions {
@@ -1244,7 +1405,9 @@ fn compile_wasm_to_aarch64_detailed(
         None => None,
     };
 
-    let inc_enabled = opts.inc_cache_dir.is_some() && opts.optimize && opts.pgo_gen_path.is_none();
+    let inc_enabled = (opts.inc_cache_dir.is_some() || session.is_some())
+        && opts.optimize
+        && opts.pgo_gen_path.is_none();
     let mut vlimits = x64_validate_limits();
     vlimits.compile_threads = if wasm.len() >= 256 * 1024 {
         resolve_a64_jobs(opts.jobs).min(16)
@@ -1252,16 +1415,13 @@ fn compile_wasm_to_aarch64_detailed(
         1
     };
 
-    // Optional `.vidx` incremental validation fast path inside `a64-inc/`.
+    // Optional `.vidx` incremental validation fast path inside `A64AotSession` RAM or `a64-inc/`.
     let mut shell_hash_opt: Option<[u8; 32]> = None;
     let mut pre_body_hashes: Option<Vec<[u8; 32]>> = None;
     let mut pre_vidx: Option<ValIndexData> = None;
     let mut pre_admit_skip: Vec<bool> = Vec::new();
 
-    if inc_enabled
-        && active_pgo.is_none()
-        && let Some(cache_dir) = opts.inc_cache_dir.as_deref()
-    {
+    if inc_enabled && active_pgo.is_none() {
         let shell_salt = compute_a64_shell_salt(opts);
         if let Some((sh, spans)) = scan_wasm_shell_and_body_spans(
             wasm,
@@ -1275,19 +1435,35 @@ fn compile_wasm_to_aarch64_detailed(
         ) {
             shell_hash_opt = Some(sh);
             let n_hint = spans.len();
-            if n_hint > 0 && has_a64_val_index(cache_dir, &sh) {
-                let hashes = hash_spans_parallel(wasm, &spans, resolve_a64_jobs(opts.jobs));
-                if let Some(vidx) = load_a64_val_index(cache_dir, &sh, n_hint) {
-                    let changed = hashes
-                        .iter()
-                        .zip(&vidx.bodies)
-                        .filter(|(bh, vb)| *bh != &vb.raw_body_hash)
-                        .count();
-                    if changed <= n_hint / 2 {
-                        pre_vidx = Some(vidx);
+            if n_hint > 0 {
+                let ram_vidx = session.and_then(|s| s.get_vidx(&sh));
+                let have_disk_vidx = ram_vidx.is_none()
+                    && opts
+                        .inc_cache_dir
+                        .as_deref()
+                        .is_some_and(|cache_dir| has_a64_val_index(cache_dir, &sh));
+                if ram_vidx.is_some() || have_disk_vidx {
+                    let hashes = hash_spans_parallel(wasm, &spans, resolve_a64_jobs(opts.jobs));
+                    let loaded_vidx = ram_vidx
+                        .filter(|v| v.bodies.len() == n_hint)
+                        .map(|v| (*v).clone())
+                        .or_else(|| {
+                            opts.inc_cache_dir
+                                .as_deref()
+                                .and_then(|cache_dir| load_a64_val_index(cache_dir, &sh, n_hint))
+                        });
+                    if let Some(vidx) = loaded_vidx {
+                        let changed = hashes
+                            .iter()
+                            .zip(&vidx.bodies)
+                            .filter(|(bh, vb)| *bh != &vb.raw_body_hash)
+                            .count();
+                        if changed <= n_hint / 2 {
+                            pre_vidx = Some(vidx);
+                        }
                     }
+                    pre_body_hashes = Some(hashes);
                 }
-                pre_body_hashes = Some(hashes);
             }
         }
     }
@@ -1348,6 +1524,12 @@ fn compile_wasm_to_aarch64_detailed(
             "aarch64: Wasm Threads / shared memory is only supported for StoreCdylib target".into(),
         ));
     }
+    let cross_inlines = if !opts.cross_module_inlines.is_empty() {
+        opt::prepare_cross_module_inlines(&opts.cross_module_inlines, &module, Some(&budget))
+            .map_err(X64CompileError::Failed)?
+    } else {
+        std::collections::BTreeMap::new()
+    };
 
     // 1. Build shared `.rodata` tables (trap messages, call_indirect slots BEFORE data segments
     //    so edits to data segments do not shift `ci_tables` offsets).
@@ -1584,7 +1766,7 @@ fn compile_wasm_to_aarch64_detailed(
             X64CompileError::Failed("aarch64: defined function count exceeds u32".into())
         })?;
         let (payload_bytes, alloc_bytes) =
-            crate::pgo::compute_pgo_buffer_sizes(n_defs_u32, pgo_n_ci_sites)
+            crate::pgo::compute_pgo_v2_buffer_sizes(n_defs_u32, pgo_n_ci_sites, 0)
                 .map_err(X64CompileError::AdmissionRejected)?;
         layout = layout
             .with_pgo_gen(
@@ -1830,87 +2012,122 @@ fn compile_wasm_to_aarch64_detailed(
 
     if inc_enabled
         && n_defs > 0
-        && let Some(cache_dir) = opts.inc_cache_dir.as_deref()
         && let Some(ref bhs) = body_hashes_opt
-        && let Some(prev_cache) = load_a64_inc_cache_checked(
-            cache_dir,
-            &abi_hash,
-            n_defs,
-            n_total,
-            global_words,
-            rodata.len(),
-            Some(bhs.as_slice()),
-        )
     {
-        let prev_topo_cycle = pre_vidx.as_ref().and_then(|v| {
-            (v.topo_bottom_up.len() == n_defs && v.in_cycle.len() == n_defs)
-                .then_some((v.topo_bottom_up.as_slice(), v.in_cycle.as_slice()))
-        });
-        if let Some((asms, updated_cache, reused, topo_bu, in_cyc)) = try_compile_a64_incremental(
-            &mut validated,
-            &module,
-            &layout,
-            opts,
-            n_workers,
-            abi_hash,
-            bhs,
-            prev_cache,
-            prev_topo_cycle,
-            &budget,
-        )? {
-            inc_reused_funcs = reused;
-            fn_asms_opt = Some(asms);
-            let need_vidx_save =
-                updated_cache.is_some() || pre_vidx.as_ref().is_none_or(|v| v.abi_hash != abi_hash);
-            let vidx_opt = if need_vidx_save
-                && let Some(sh) = shell_hash_opt
-                && admit_summaries.len() == n_defs
+        let mut from_session = false;
+        let loaded_prev = session
+            .and_then(|s| s.get_inc(&abi_hash))
+            .filter(|c| {
+                c.abi_hash == abi_hash
+                    && c.global_words == global_words
+                    && !c.hit_inline_cap
+                    && c.funcs.len() == n_defs
+            })
+            .map(|c| {
+                from_session = true;
+                (*c).clone()
+            })
+            .or_else(|| {
+                opts.inc_cache_dir.as_deref().and_then(|cache_dir| {
+                    load_a64_inc_cache_checked(
+                        cache_dir,
+                        &abi_hash,
+                        n_defs,
+                        n_total,
+                        global_words,
+                        rodata.len(),
+                        Some(bhs.as_slice()),
+                    )
+                })
+            });
+        if let Some(prev_cache) = loaded_prev {
+            if !from_session && let Some(sess) = session {
+                sess.put_inc(abi_hash, Arc::new(prev_cache.clone()));
+            }
+            let prev_topo_cycle = pre_vidx.as_ref().and_then(|v| {
+                (v.topo_bottom_up.len() == n_defs && v.in_cycle.len() == n_defs)
+                    .then_some((v.topo_bottom_up.as_slice(), v.in_cycle.as_slice()))
+            });
+            if let Some((asms, updated_cache, reused, topo_bu, in_cyc)) =
+                try_compile_a64_incremental(
+                    &mut validated,
+                    &module,
+                    &layout,
+                    opts,
+                    &cross_inlines,
+                    n_workers,
+                    abi_hash,
+                    bhs,
+                    prev_cache,
+                    prev_topo_cycle,
+                    &budget,
+                )?
             {
-                let mut prev_bodies = pre_vidx.take().map(|v| v.bodies);
-                let mut v_bodies = Vec::with_capacity(n_defs);
-                for (bi, a) in admit_summaries.drain(..).enumerate() {
-                    if let Some(ref mut pbs) = prev_bodies
-                        && pre_admit_skip.get(bi).copied().unwrap_or(false)
-                        && pbs[bi].raw_body_hash == bhs[bi]
-                    {
-                        v_bodies.push(std::mem::replace(
-                            &mut pbs[bi],
-                            ValBodyEntry {
-                                raw_body_hash: [0u8; 32],
-                                total_locals: 0,
-                                insn_count: 0,
-                                imm_elems: 0,
-                                saw_data_count_op: false,
-                                uses_exceptions: false,
-                                uses_bulk_data: false,
-                                uses_bulk_elem: false,
-                                uses_gc: false,
-                                uses_threads: false,
-                                written_extra_mems: 0,
-                                dyn_table_ops: Vec::new(),
-                                sig_arity: 0,
-                                br_table_entries: 0,
-                                g_reads: Vec::new(),
-                                g_writes: Vec::new(),
-                                ci_pairs: Vec::new(),
-                            },
-                        ));
-                    } else {
-                        v_bodies.push(build_val_body_entry(bhs[bi], a));
+                inc_reused_funcs = reused;
+                fn_asms_opt = Some(asms);
+                let need_vidx_save = updated_cache.is_some()
+                    || pre_vidx.as_ref().is_none_or(|v| v.abi_hash != abi_hash);
+                let vidx_opt = if need_vidx_save
+                    && let Some(sh) = shell_hash_opt
+                    && admit_summaries.len() == n_defs
+                {
+                    let mut prev_bodies = pre_vidx.take().map(|v| v.bodies);
+                    let mut v_bodies = Vec::with_capacity(n_defs);
+                    for (bi, a) in admit_summaries.drain(..).enumerate() {
+                        if let Some(ref mut pbs) = prev_bodies
+                            && pre_admit_skip.get(bi).copied().unwrap_or(false)
+                            && pbs[bi].raw_body_hash == bhs[bi]
+                        {
+                            v_bodies.push(std::mem::replace(
+                                &mut pbs[bi],
+                                ValBodyEntry {
+                                    raw_body_hash: [0u8; 32],
+                                    total_locals: 0,
+                                    insn_count: 0,
+                                    imm_elems: 0,
+                                    saw_data_count_op: false,
+                                    uses_exceptions: false,
+                                    uses_bulk_data: false,
+                                    uses_bulk_elem: false,
+                                    uses_gc: false,
+                                    uses_threads: false,
+                                    uses_continuations: false,
+                                    written_extra_mems: 0,
+                                    dyn_table_ops: Vec::new(),
+                                    sig_arity: 0,
+                                    br_table_entries: 0,
+                                    g_reads: Vec::new(),
+                                    g_writes: Vec::new(),
+                                    ci_pairs: Vec::new(),
+                                },
+                            ));
+                        } else {
+                            v_bodies.push(build_val_body_entry(bhs[bi], a));
+                        }
+                    }
+                    Some(ValIndexData {
+                        shell_hash: sh,
+                        abi_hash,
+                        bodies: v_bodies,
+                        topo_bottom_up: topo_bu,
+                        in_cycle: in_cyc,
+                    })
+                } else {
+                    None
+                };
+                if let Some(sess) = session {
+                    if let Some(ref data) = updated_cache {
+                        sess.put_inc(abi_hash, Arc::new(data.clone()));
+                    }
+                    if let Some(ref vidx) = vidx_opt {
+                        sess.put_vidx(vidx.shell_hash, Arc::new(vidx.clone()));
                     }
                 }
-                Some(ValIndexData {
-                    shell_hash: sh,
-                    abi_hash,
-                    bodies: v_bodies,
-                    topo_bottom_up: topo_bu,
-                    in_cycle: in_cyc,
-                })
-            } else {
-                None
-            };
-            if updated_cache.is_some() || vidx_opt.is_some() {
-                pending_cache_save = Some((cache_dir.to_path_buf(), updated_cache, vidx_opt));
+                if let Some(cache_dir) = opts.inc_cache_dir.as_deref()
+                    && (updated_cache.is_some() || vidx_opt.is_some())
+                {
+                    pending_cache_save = Some((cache_dir.to_path_buf(), updated_cache, vidx_opt));
+                }
             }
         }
     }
@@ -1961,6 +2178,14 @@ fn compile_wasm_to_aarch64_detailed(
                         )
                         .map_err(X64CompileError::Failed)?;
                     }
+                    if layout.pgo_gen.is_none() && !cross_inlines.is_empty() {
+                        let _ = opt::inline_cross_module_leaves_in_func(
+                            &mut ir,
+                            &cross_inlines,
+                            Some(&budget),
+                        )
+                        .map_err(X64CompileError::Failed)?;
+                    }
                 }
                 out.push(ir);
             }
@@ -2005,6 +2230,14 @@ fn compile_wasm_to_aarch64_detailed(
                                             &mut ir, &module,
                                         )
                                         .map_err(X64CompileError::Failed)?;
+                                }
+                                if layout.pgo_gen.is_none() && !cross_inlines.is_empty() {
+                                    let _ = opt::inline_cross_module_leaves_in_func(
+                                        &mut ir,
+                                        &cross_inlines,
+                                        Some(&budget),
+                                    )
+                                    .map_err(X64CompileError::Failed)?;
                                 }
                             }
                             Ok(ir)
@@ -2057,8 +2290,15 @@ fn compile_wasm_to_aarch64_detailed(
         } else if let Some(prof) = active_pgo
             && opts.optimize
         {
-            let _ = opt::devirtualize_hot_indirect_calls(&mut irs, &module, prof)
+            let devirted = opt::devirtualize_hot_indirect_calls(&mut irs, &module, prof)
                 .map_err(X64CompileError::Failed)?;
+            if devirted > 0 && !cross_inlines.is_empty() {
+                for ir in &mut irs {
+                    let _ =
+                        opt::inline_cross_module_leaves_in_func(ir, &cross_inlines, Some(&budget))
+                            .map_err(X64CompileError::Failed)?;
+                }
+            }
         }
 
         let (effects, own_effs_save) = if opts.optimize && n_defs > 0 {
@@ -2252,6 +2492,49 @@ fn compile_wasm_to_aarch64_detailed(
             }
         }
 
+        // For `--pgo-gen` builds, run Stage 2 optimization first so `WTPGO2` edge counter IDs
+        // bind 1:1 to post-Stage-2 CFG block IDs before lowering and export/entry emission.
+        if let Some(ref pgo_init) = layout.pgo_gen {
+            let mut scratch = Stage2Scratch::default();
+            for (di, ir) in irs.iter_mut().enumerate() {
+                if let Some(ref eff) = effects {
+                    optimize_func_stage2_with_pgo(
+                        ir,
+                        &module,
+                        eff,
+                        opts.spectre_mitigations,
+                        opts.optimize_for_size,
+                        layout.consume_fuel,
+                        active_pgo,
+                        di as u32,
+                        Some(&budget),
+                        &mut scratch,
+                    )
+                    .map_err(X64CompileError::Failed)?;
+                }
+            }
+            let max_edges = crate::pgo::max_pgo_gen_edges_for(pgo_init.n_defs, pgo_init.n_ci_sites)
+                .map_err(X64CompileError::AdmissionRejected)?;
+            let (edges_meta, func_cond_edges) = opt::assign_pgo_v2_edges(&irs, max_edges);
+            let n_edges = u32::try_from(edges_meta.len()).map_err(|_| {
+                X64CompileError::Failed("aarch64: WTPGO2 edge count exceeds u32".into())
+            })?;
+            let edge_meta_ro_off = if !edges_meta.is_empty() {
+                let mut raw = Vec::with_capacity(edges_meta.len() * 12);
+                for &(fbi, sbb, dbb) in &edges_meta {
+                    raw.extend_from_slice(&fbi.to_le_bytes());
+                    raw.extend_from_slice(&sbb.to_le_bytes());
+                    raw.extend_from_slice(&dbb.to_le_bytes());
+                }
+                append_rodata(&mut rodata, 4, &raw).map_err(X64CompileError::Failed)?
+            } else {
+                0
+            };
+            layout
+                .finalize_pgo_v2_edges(n_edges, edge_meta_ro_off, func_cond_edges)
+                .map_err(X64CompileError::AdmissionRejected)?;
+        }
+
         let x26_fixed_mem = !layout.is_store && layout.fixed_mem_bytes.is_some();
         let alloc_cfg = A64AllocConfig {
             host_ro_mask: host_ro_mask(&layout, opts.optimize),
@@ -2320,7 +2603,9 @@ fn compile_wasm_to_aarch64_detailed(
             let mut scratch = Stage2Scratch::default();
             let mut ra_scratch = A64RegAllocScratch::default();
             for (di, mut ir) in irs.into_iter().enumerate() {
-                if let Some(ref eff) = effects {
+                if layout.pgo_gen.is_none()
+                    && let Some(ref eff) = effects
+                {
                     optimize_func_stage2_with_pgo(
                         &mut ir,
                         &module,
@@ -2392,7 +2677,9 @@ fn compile_wasm_to_aarch64_detailed(
                             break 'outer;
                         }
                         let res = (|| -> Result<A64Asm, X64CompileError> {
-                            if let Some(eff) = eff_ref {
+                            if layout.pgo_gen.is_none()
+                                && let Some(eff) = eff_ref
+                            {
                                 optimize_func_stage2_with_pgo(
                                     &mut ir,
                                     &module,
@@ -2456,11 +2743,10 @@ fn compile_wasm_to_aarch64_detailed(
             asm_slots.into_iter().map(Option::unwrap).collect()
         };
 
-        // Snapshot cold build into `a64-inc` + `.vidx` so the next 1-fn edit hits warm cache!
+        // Snapshot cold build into `A64AotSession` RAM and/or `a64-inc` + `.vidx` so the next 1-fn edit hits warm cache!
         if inc_enabled
             && tracking_ok
             && n_defs > 0
-            && let Some(cache_dir) = opts.inc_cache_dir.as_deref()
             && let (Some(bhs), Some(eff), Some(own_effs)) =
                 (body_hashes_opt.as_ref(), effects.as_ref(), own_effs_save)
             && pre_callees_save.len() == n_defs
@@ -2530,6 +2816,7 @@ fn compile_wasm_to_aarch64_detailed(
                                     uses_bulk_elem: false,
                                     uses_gc: false,
                                     uses_threads: false,
+                                    uses_continuations: false,
                                     written_extra_mems: 0,
                                     dyn_table_ops: Vec::new(),
                                     sig_arity: 0,
@@ -2553,7 +2840,15 @@ fn compile_wasm_to_aarch64_detailed(
                 } else {
                     None
                 };
-                pending_cache_save = Some((cache_dir.to_path_buf(), Some(data), vidx_opt));
+                if let Some(sess) = session {
+                    sess.put_inc(abi_hash, Arc::new(data.clone()));
+                    if let Some(ref vidx) = vidx_opt {
+                        sess.put_vidx(vidx.shell_hash, Arc::new(vidx.clone()));
+                    }
+                }
+                if let Some(cache_dir) = opts.inc_cache_dir.as_deref() {
+                    pending_cache_save = Some((cache_dir.to_path_buf(), Some(data), vidx_opt));
+                }
             }
         }
 
@@ -3553,6 +3848,10 @@ fn compile_wasm_to_aarch64_detailed(
     } else {
         emit_elf()?
     };
+
+    if let Some(sess) = session {
+        sess.set_last_reused_funcs(inc_reused_funcs);
+    }
 
     let _ = (
         x64_inc::try_vec_with_capacity::<u8>,

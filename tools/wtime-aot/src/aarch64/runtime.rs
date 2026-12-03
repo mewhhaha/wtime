@@ -52,7 +52,76 @@ fn emit_syscall(asm: &mut A64Asm, num: u64) {
     asm.svc(0);
 }
 
-/// Flushes the `WTPGO1` profile buffer to `pgo.path_ro_off` on clean exit (`--pgo-gen` only).
+/// Allocates and initializes the `mmap`'d `WTPGO2` counter buffer (`--pgo-gen` only),
+/// writing the 40-byte `WTPGO2` header and copying static `(func_bi, src_bb, dst_bb)` metadata
+/// into each 20-byte edge entry. Clobbers X0..X15.
+pub(crate) fn emit_a64_init_pgo_buffer(
+    a: &mut A64Asm,
+    ctx_reg: Reg,
+    pgo: &crate::x64::PgoGenLayout,
+    fail_alloc: super::asm::Label,
+) {
+    a.movz(true, Reg::X0, 0, 0);
+    a.mov_imm64(Reg::X1, pgo.alloc_bytes as u64);
+    a.mov_imm32(Reg::X2, 3);
+    a.mov_imm32(Reg::X3, 0x22);
+    a.mov_imm64(Reg::X4, u64::MAX);
+    a.movz(true, Reg::X5, 0, 0);
+    emit_syscall(a, SYS_MMAP);
+    a.mov_imm64(Reg::X4, (-4095i64) as u64);
+    a.cmp_r(true, Reg::X0, Reg::X4);
+    a.b_cond(Cond::Hs, fail_alloc);
+    emit_store_off(
+        a,
+        Ty::I64,
+        Some(Reg::X0),
+        None,
+        ctx_reg,
+        pgo.ctx_ptr_off,
+        SGP3,
+    );
+    a.mov_imm64(Reg::X4, crate::pgo::WTPGO2_MAGIC_U64);
+    a.str_uimm(true, Reg::X4, Reg::X0, 0);
+    a.mov_imm32(Reg::X4, pgo.n_defs);
+    a.str_uimm(false, Reg::X4, Reg::X0, 8);
+    a.mov_imm32(Reg::X4, pgo.n_ci_sites);
+    a.str_uimm(false, Reg::X4, Reg::X0, 12);
+    a.mov_imm64(Reg::X4, pgo.module_hash_lo);
+    a.str_uimm(true, Reg::X4, Reg::X0, 16);
+    a.mov_imm32(Reg::X4, pgo.n_edges);
+    a.str_uimm(false, Reg::X4, Reg::X0, 24);
+    a.str_uimm(false, Reg::XZR, Reg::X0, 28);
+    a.str_uimm(true, Reg::XZR, Reg::X0, 32);
+    if pgo.n_edges > 0 {
+        let edge_base = (crate::pgo::WTPGO2_HEADER_BYTES as u64)
+            + u64::from(pgo.n_defs) * 8
+            + u64::from(pgo.n_ci_sites) * (crate::pgo::WTPGO2_CI_SITE_BYTES as u64);
+        a.mov_imm64(Reg::X9, edge_base);
+        a.add_r(true, Reg::X9, Reg::X0, Reg::X9);
+        a.adr_reloc(Reg::X10, A64RelocTarget::Rodata(pgo.edge_meta_ro_off));
+        a.mov_imm32(Reg::X11, pgo.n_edges);
+        let lbl_edge_init = a.new_label();
+        a.bind(lbl_edge_init);
+        a.ldr_uimm(false, Reg::X12, Reg::X10, 0);
+        a.str_uimm(false, Reg::X12, Reg::X9, 0);
+        a.ldr_uimm(false, Reg::X12, Reg::X10, 4);
+        a.str_uimm(false, Reg::X12, Reg::X9, 4);
+        a.ldr_uimm(false, Reg::X12, Reg::X10, 8);
+        a.str_uimm(false, Reg::X12, Reg::X9, 8);
+        a.add_imm(true, Reg::X10, Reg::X10, 12);
+        a.add_imm(
+            true,
+            Reg::X9,
+            Reg::X9,
+            crate::pgo::WTPGO2_EDGE_ENTRY_BYTES as u16,
+        );
+        a.subs_imm(false, Reg::X11, Reg::X11, 1);
+        a.b_cond(Cond::Ne, lbl_edge_init);
+    }
+}
+
+/// Normalizes `CiSiteV2` polymorphic slots and flushes the `WTPGO2` profile buffer to
+/// `pgo.path_ro_off` on clean exit (`--pgo-gen` only).
 /// Clobbers X0..X15; preserves callee-saved `ctx_reg`.
 pub(crate) fn emit_a64_flush_pgo_profile(
     a: &mut A64Asm,
@@ -70,6 +139,60 @@ pub(crate) fn emit_a64_flush_pgo_profile(
         Reg::X15,
     );
     a.cbz(true, Reg::X9, lbl_done);
+    if pgo.n_ci_sites > 0 {
+        let ci_base = (crate::pgo::WTPGO2_HEADER_BYTES as u64) + u64::from(pgo.n_defs) * 8;
+        a.mov_imm64(Reg::X10, ci_base);
+        a.add_r(true, Reg::X10, Reg::X9, Reg::X10);
+        a.mov_imm32(Reg::X11, pgo.n_ci_sites);
+        let lbl_ci_loop = a.new_label();
+        a.bind(lbl_ci_loop);
+        let emit_swap_if_less = |a: &mut A64Asm, i: u32, j: u32| {
+            let lbl_noswap = a.new_label();
+            let hi = 40 + i * 8;
+            let hj = 40 + j * 8;
+            let fi = 24 + i * 4;
+            let fj = 24 + j * 4;
+            a.ldr_uimm(true, Reg::X12, Reg::X10, hi);
+            a.ldr_uimm(true, Reg::X13, Reg::X10, hj);
+            a.cmp_r(true, Reg::X12, Reg::X13);
+            a.b_cond(Cond::Hs, lbl_noswap);
+            a.str_uimm(true, Reg::X13, Reg::X10, hi);
+            a.str_uimm(true, Reg::X12, Reg::X10, hj);
+            a.ldr_uimm(false, Reg::X14, Reg::X10, fi);
+            a.ldr_uimm(false, Reg::X15, Reg::X10, fj);
+            a.str_uimm(false, Reg::X15, Reg::X10, fi);
+            a.str_uimm(false, Reg::X14, Reg::X10, fj);
+            a.bind(lbl_noswap);
+        };
+        emit_swap_if_less(a, 0, 1);
+        emit_swap_if_less(a, 1, 2);
+        emit_swap_if_less(a, 0, 1);
+        a.movz(false, Reg::X14, 0, 0);
+        for k in 0..3u32 {
+            let lbl_zero = a.new_label();
+            let lbl_next = a.new_label();
+            a.ldr_uimm(true, Reg::X12, Reg::X10, 40 + k * 8);
+            a.cbz(true, Reg::X12, lbl_zero);
+            a.add_imm(false, Reg::X14, Reg::X14, 1);
+            a.b(lbl_next);
+            a.bind(lbl_zero);
+            a.str_uimm(false, Reg::XZR, Reg::X10, 24 + k * 4);
+            a.bind(lbl_next);
+        }
+        a.str_uimm(false, Reg::X14, Reg::X10, 20);
+        a.ldr_uimm(true, Reg::X12, Reg::X10, 40);
+        a.str_uimm(true, Reg::X12, Reg::X10, 8);
+        a.ldr_uimm(false, Reg::X12, Reg::X10, 24);
+        a.str_uimm(false, Reg::X12, Reg::X10, 16);
+        a.add_imm(
+            true,
+            Reg::X10,
+            Reg::X10,
+            crate::pgo::WTPGO2_CI_SITE_BYTES as u16,
+        );
+        a.subs_imm(false, Reg::X11, Reg::X11, 1);
+        a.b_cond(Cond::Ne, lbl_ci_loop);
+    }
     // fd = openat(AT_FDCWD, path_ro, O_WRONLY|O_CREAT|O_TRUNC, 0o600)
     a.mov_imm64(Reg::X0, AT_FDCWD_U64);
     a.adr_reloc(Reg::X1, A64RelocTarget::Rodata(pgo.path_ro_off));
@@ -2904,34 +3027,7 @@ pub fn emit_a64_exports(
         }
         // Native PGO counter buffer (`--pgo-gen` only).
         if let Some(ref pgo) = layout.pgo_gen {
-            a.movz(true, Reg::X0, 0, 0);
-            a.mov_imm64(Reg::X1, pgo.alloc_bytes as u64);
-            a.mov_imm32(Reg::X2, 3);
-            a.mov_imm32(Reg::X3, 0x22);
-            a.mov_imm64(Reg::X4, u64::MAX);
-            a.movz(true, Reg::X5, 0, 0);
-            emit_syscall(&mut a, SYS_MMAP);
-            a.mov_imm64(Reg::X4, (-4095i64) as u64);
-            a.cmp_r(true, Reg::X0, Reg::X4);
-            a.b_cond(Cond::Hs, fail_alloc_cleanup);
-            emit_store_off(
-                &mut a,
-                Ty::I64,
-                Some(Reg::X0),
-                None,
-                CTX_REG,
-                pgo.ctx_ptr_off,
-                SGP3,
-            );
-            a.mov_imm64(Reg::X4, crate::pgo::WTPGO1_MAGIC_U64);
-            a.str_uimm(true, Reg::X4, Reg::X0, 0);
-            a.mov_imm32(Reg::X4, pgo.n_defs);
-            a.str_uimm(false, Reg::X4, Reg::X0, 8);
-            a.mov_imm32(Reg::X4, pgo.n_ci_sites);
-            a.str_uimm(false, Reg::X4, Reg::X0, 12);
-            a.mov_imm64(Reg::X4, pgo.module_hash_lo);
-            a.str_uimm(true, Reg::X4, Reg::X0, 16);
-            a.str_uimm(true, Reg::XZR, Reg::X0, 24);
+            emit_a64_init_pgo_buffer(&mut a, CTX_REG, pgo, fail_alloc_cleanup);
         }
 
         // Thread-safe one-time chained SIGSEGV handler install (`--guard-pages` only).

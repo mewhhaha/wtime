@@ -12,7 +12,7 @@ pub use helpers::{
     emit_helper_host_call, emit_helper_initialize, emit_helper_read_global, emit_import_trampoline,
     emit_trunc_helper,
 };
-pub(crate) use lifecycle::emit_x64_flush_pgo_profile;
+pub(crate) use lifecycle::{emit_x64_flush_pgo_profile, emit_x64_init_pgo_buffer};
 pub use memory_table::{
     emit_helper_grow_core, emit_helper_mem_copy, emit_helper_mem_fill, emit_helper_mem_grow,
 };
@@ -628,6 +628,12 @@ pub fn emit_all_helpers(
         helpers.push(stub);
     }
     debug_assert_eq!(helpers.len(), super::HELPER_STORE_FUEL_YIELD as usize);
+    {
+        let mut stub = Asm::with_capacity(4);
+        stub.ud2();
+        helpers.push(stub);
+    }
+    debug_assert_eq!(helpers.len(), super::HELPER_STORE_CONT_OP as usize);
     {
         let mut stub = Asm::with_capacity(4);
         stub.ud2();

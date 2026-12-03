@@ -586,6 +586,9 @@ pub(super) struct PreparedModule {
     pub(super) ro: RodataConsts,
     pub(super) pgo_n_ci_sites: u32,
     pub(super) first_outline_helper: u32,
+    /// Preserved only for `--pgo-gen` so `pipeline.rs` can re-emit `export_asms` after
+    /// post-Stage-2 `WTPGO2` edge counter assignment finalizes `layout.pgo_gen`.
+    pub(super) pgo_tables: Option<RuntimeTables>,
     pub(super) image: ImageSections,
 }
 
@@ -717,7 +720,7 @@ pub(super) fn prepare_module(
             X64CompileError::Failed("x64: defined function count exceeds u32".into())
         })?;
         let (payload_bytes, alloc_bytes) =
-            crate::pgo::compute_pgo_buffer_sizes(n_defs_u32, pgo_n_ci_sites)
+            crate::pgo::compute_pgo_v2_buffer_sizes(n_defs_u32, pgo_n_ci_sites, 0)
                 .map_err(X64CompileError::AdmissionRejected)?;
         layout = layout
             .with_pgo_gen(
@@ -857,11 +860,13 @@ pub(super) fn prepare_module(
         .charge_code(runtime_code_bytes)
         .map_err(X64CompileError::Failed)?;
     budget.check_deadline().map_err(X64CompileError::Failed)?;
+    let pgo_tables = layout.pgo_gen.is_some().then_some(tables);
     Ok(PreparedModule {
         layout,
         ro,
         pgo_n_ci_sites,
         first_outline_helper,
+        pgo_tables,
         image: ImageSections {
             rodata,
             data_order,

@@ -187,7 +187,7 @@ pub fn build_gc_rodata(
     let type_desc_ro_off = ro_align(rodata, 8)?;
     for (cid, gt) in module.gc_canon_types.iter().enumerate() {
         let (kind, elem_ref_kind, size_or_elem_sz) = match &gt.composite {
-            GcCompositeInfo::Func => (0u8, 0u8, 0u32),
+            GcCompositeInfo::Func | GcCompositeInfo::Cont(_) => (0u8, 0u8, 0u32),
             GcCompositeInfo::Struct { total_bytes, .. } => (1u8, 0u8, *total_bytes),
             GcCompositeInfo::Array { elem, .. } => (
                 2u8,

@@ -127,6 +127,20 @@ pub const STORE_OFF_FUEL_YIELD_FN: i32 = 224;
 /// backedges when `consume_fuel` is enabled on `StoreCdylib`.
 pub const STORE_OFF_FUEL: i32 = 232;
 pub const STORE_STATE_BYTES: usize = 240;
+/// Optional stack-switching continuation dispatch callback appended after `StoreState`
+/// (`Option<extern "C" fn(*mut StoreState, *mut u8, u32, u64, *mut u64, u64) -> u64>`).
+/// Returns `(status_or_handler_idx << 32) | trap_code`. Kept at `STORE_STATE_BYTES` so existing
+/// `StoreState` layouts remain ABI-compatible until host wiring enables `STORE_CONT_SUPPORT_BIT`.
+pub const STORE_OFF_CONT_OP_FN: i32 = STORE_STATE_BYTES as i32;
+
+/// Operation discriminants passed as `op_kind: u32` to `StoreContOpFn` (`HELPER_STORE_CONT_OP`).
+pub const STORE_CONT_OP_NEW: u32 = 0;
+pub const STORE_CONT_OP_BIND: u32 = 1;
+pub const STORE_CONT_OP_RESUME: u32 = 2;
+pub const STORE_CONT_OP_RESUME_THROW: u32 = 3;
+pub const STORE_CONT_OP_RESUME_THROW_REF: u32 = 4;
+pub const STORE_CONT_OP_SUSPEND: u32 = 5;
+pub const STORE_CONT_OP_SWITCH: u32 = 6;
 
 // ---- Canonical trap codes `1..=22` ----
 pub const TRAP_UNREACHABLE: u8 = 1;
@@ -189,7 +203,8 @@ pub const HELPER_ATOMIC_WAIT: u32 = 40;
 pub const HELPER_ATOMIC_NOTIFY: u32 = 41;
 pub const HELPER_STORE_EXN_ALLOC: u32 = 42;
 pub const HELPER_STORE_FUEL_YIELD: u32 = 43;
-pub(crate) const NUM_HELPERS: usize = 44;
+pub const HELPER_STORE_CONT_OP: u32 = 44;
+pub(crate) const NUM_HELPERS: usize = 45;
 pub(super) const HELPER_STORE_GC_TRY_BUMP: u32 = NUM_HELPERS as u32;
 
 /// Per-signature `call_indirect` (or typed `call_ref`) dispatch table metadata in `.rodata` (or dynamic `Ctx` table).
@@ -214,17 +229,22 @@ pub struct CiTableLayout {
 /// Optional native PGO counter buffer metadata embedded in `Ctx` (`--pgo-gen` builds only).
 #[derive(Clone, Debug)]
 pub struct PgoGenLayout {
-    /// Byte offset in `Ctx` holding the `u64` pointer to the `mmap`'d `WTPGO1` buffer.
+    /// Byte offset in `Ctx` holding the `u64` pointer to the `mmap`'d `WTPGO2` buffer.
     pub ctx_ptr_off: i32,
-    /// Exact serialized `WTPGO1` byte length (`32 + n_defs*8 + n_ci_sites*24`).
+    /// Exact serialized `WTPGO2` byte length (`40 + n_defs*8 + n_ci_sites*64 + n_edges*20`).
     pub payload_bytes: usize,
     /// Page-aligned `mmap` allocation size (`align_up(payload_bytes, 4096)`).
     pub alloc_bytes: usize,
     pub n_defs: u32,
     pub n_ci_sites: u32,
+    pub n_edges: u32,
     pub module_hash_lo: u64,
     /// `.rodata` offset of the NUL-terminated output profile file path.
     pub path_ro_off: u32,
+    /// `.rodata` offset of packed `[u32; 3 * n_edges]` `(func_bi, src_bb, dst_bb)` metadata table.
+    pub edge_meta_ro_off: u32,
+    /// Per-defined-function, per-block `(then_edge_id, else_edge_id)` lookup table for `Term::BranchIf`/`CmpBranch`.
+    pub func_cond_edges: Vec<Vec<(Option<u32>, Option<u32>)>>,
 }
 
 /// How an x86-64 Store function restores its instance registers after a potentially
@@ -353,11 +373,34 @@ impl CtxLayout {
             alloc_bytes,
             n_defs,
             n_ci_sites,
+            n_edges: 0,
             module_hash_lo,
             path_ro_off,
+            edge_meta_ro_off: 0,
+            func_cond_edges: Vec::new(),
         });
         self.total_bytes = next;
         Ok(self)
+    }
+
+    /// Finalizes `WTPGO2` edge counter metadata and buffer sizes after post-Stage-2 edge assignment.
+    pub(crate) fn finalize_pgo_v2_edges(
+        &mut self,
+        n_edges: u32,
+        edge_meta_ro_off: u32,
+        func_cond_edges: Vec<Vec<(Option<u32>, Option<u32>)>>,
+    ) -> Result<(), String> {
+        let Some(ref mut pgo) = self.pgo_gen else {
+            return Ok(());
+        };
+        let (payload_bytes, alloc_bytes) =
+            crate::pgo::compute_pgo_v2_buffer_sizes(pgo.n_defs, pgo.n_ci_sites, n_edges)?;
+        pgo.payload_bytes = payload_bytes;
+        pgo.alloc_bytes = alloc_bytes;
+        pgo.n_edges = n_edges;
+        pgo.edge_meta_ro_off = edge_meta_ro_off;
+        pgo.func_cond_edges = func_cond_edges;
+        Ok(())
     }
 
     /// Returns the `Ctx` byte offset of memory `mem`'s 32-byte descriptor (`0` for memory 0).

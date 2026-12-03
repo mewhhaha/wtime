@@ -1267,3 +1267,513 @@ fn x64_store_callee_saved_loop_interrupt_hoisting_and_gc_safepoints() {
         assert_eq!(sp.frame_caller_ret_off % 16, 8);
     }
 }
+
+/// Builds a compact-import-section Wasm fixture using BOTH `0x7e` (shared-kind) and
+/// `0x7f` (mixed-kind) compact import groups (5 imports total across 2 groups).
+pub(crate) fn build_compact_import_store_fixture() -> Vec<u8> {
+    // Type 0: (func (param i32) (result i32))
+    let ty_sec = section(1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
+    // Import section with 2 compact groups:
+    //   Group 1 (`0x7e` shared-kind): module "env", 2 funcs ("f0", "f1") of type 0
+    //   Group 2 (`0x7f` mixed-kind): module "host", func "f2" (type 0), global "g0" (i32 immut), mem "m0" (min 1)
+    let mut imp = Vec::new();
+    leb_u32(&mut imp, 2);
+    // Group 1: shared-kind (0x7e)
+    enc_str(&mut imp, "env");
+    enc_str(&mut imp, "");
+    imp.push(0x7e);
+    imp.extend_from_slice(&[0x00, 0x00]); // func type 0
+    leb_u32(&mut imp, 2);
+    enc_str(&mut imp, "f0");
+    enc_str(&mut imp, "f1");
+    // Group 2: mixed-kind (0x7f)
+    enc_str(&mut imp, "host");
+    enc_str(&mut imp, "");
+    imp.push(0x7f);
+    leb_u32(&mut imp, 3);
+    enc_str(&mut imp, "f2");
+    imp.extend_from_slice(&[0x00, 0x00]); // func type 0
+    enc_str(&mut imp, "g0");
+    imp.extend_from_slice(&[0x03, 0x7f, 0x00]); // global i32 immut
+    enc_str(&mut imp, "m0");
+    imp.extend_from_slice(&[0x02, 0x00, 0x01]); // memory min=1
+
+    // Defined func 3 (type 0): f0(x) + f1(x) + f2(x) + g0 + i32.load(0)
+    let fn_sec = func_sec(&[0]);
+    let exp_sec = export_sec(&[("run", 0, 3)]);
+    let body = enc_body(
+        &[],
+        &[
+            0x20, 0, 0x10, 0, // call f0
+            0x20, 0, 0x10, 1,    // call f1
+            0x6a, // i32.add
+            0x20, 0, 0x10, 2,    // call f2
+            0x6a, // i32.add
+            0x23, 0,    // global.get 0
+            0x6a, // i32.add
+            0x41, 0, 0x28, 2, 0,    // i32.load 0
+            0x6a, // i32.add
+        ],
+    );
+    wasm_module(&[ty_sec, section(2, &imp), fn_sec, exp_sec, code_sec(&[body])])
+}
+
+/// Builds a comprehensive Wasm `stack-switching` + GC + `try_table` fixture covering all 7 opcodes:
+/// `cont.new` (`0xe0`), `cont.bind` (`0xe1`), `suspend` (`0xe2`), `resume` (`0xe3`),
+/// `resume_throw` (`0xe4`), `resume_throw_ref` (`0xe5`), `switch` (`0xe6`), plus `CompositeType::Cont`,
+/// `HeapType::Cont`/`NoCont`, result-bearing suspension tags, and GC roots live across continuation ops.
+pub(crate) fn build_stack_switching_fixture(bump_const: i32) -> Vec<u8> {
+    // Types:
+    //   0: (func (param i32) (result i32))
+    //   1: (cont 0)
+    //   2: (func (param i32 i64) (result i32))
+    //   3: (cont 2)
+    //   4: (func (param i32) (result i64))                -- suspension tag 0 ($yield)
+    //   5: (func (param i32))                             -- exception tag 1 ($boom)
+    //   6: (func (result i32))                            -- switch tag 2 ($sw)
+    //   7: (func (param i32 (ref null 1)) (result i32))   -- switch peer func
+    //   8: (cont 7)
+    //   9: (struct (field (mut i32)))                     -- GC root live across cont ops
+    //  10: (func (param (ref null 1)) (result i32))       -- ref.test/cast cont helper
+    //  11: (func (result (ref null cont)))               -- HeapType::Cont / NoCont block & null
+    let mut ty = Vec::new();
+    leb_u32(&mut ty, 12);
+    ty.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 0
+    ty.extend_from_slice(&[0x5d, 0]); // 1: cont 0
+    ty.extend_from_slice(&[0x60, 2, 0x7f, 0x7e, 1, 0x7f]); // 2
+    ty.extend_from_slice(&[0x5d, 2]); // 3: cont 2
+    ty.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7e]); // 4: tag 0 (i32) -> i64
+    ty.extend_from_slice(&[0x60, 1, 0x7f, 0]); // 5: tag 1 (i32) -> ()
+    ty.extend_from_slice(&[0x60, 0, 1, 0x7f]); // 6: tag 2 () -> i32
+    ty.extend_from_slice(&[0x60, 2, 0x7f, 0x63, 1, 1, 0x7f]); // 7
+    ty.extend_from_slice(&[0x5d, 7]); // 8: cont 7
+    ty.extend_from_slice(&[0x5f, 1, 0x7f, 1]); // 9: struct (mut i32)
+    ty.extend_from_slice(&[0x60, 1, 0x63, 1, 1, 0x7f]); // 10
+    ty.extend_from_slice(&[0x60, 0, 1, 0x68]); // 11: () -> (ref null cont)
+    // Type 12: (func (result i32 (ref 1))) for resume on-handler block!
+    // Wait: let's add type 12 at index 12 (count = 13).
+    // Note: handler block receives (tag0.params..., (ref $cont_rem)) = (i32, (ref 1)) where
+    // $cont_rem takes tag0.results = (i64) -> (i32)! So add type 12 = (func (param i64) (result i32)),
+    // type 13 = (cont 12), and type 14 = (func (result i32 (ref 13)))!
+    ty.clear();
+    leb_u32(&mut ty, 15);
+    ty.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 0: (i32) -> i32
+    ty.extend_from_slice(&[0x5d, 0]); // 1: cont 0
+    ty.extend_from_slice(&[0x60, 2, 0x7f, 0x7e, 1, 0x7f]); // 2: (i32, i64) -> i32
+    ty.extend_from_slice(&[0x5d, 2]); // 3: cont 2
+    ty.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7e]); // 4: tag 0 ($yield): (i32) -> i64
+    ty.extend_from_slice(&[0x60, 1, 0x7f, 0]); // 5: tag 1 ($boom): (i32) -> ()
+    ty.extend_from_slice(&[0x60, 0, 1, 0x7f]); // 6: tag 2 ($sw): () -> i32
+    ty.extend_from_slice(&[0x60, 2, 0x7f, 0x63, 1, 1, 0x7f]); // 7: (i32, (ref null 1)) -> i32
+    ty.extend_from_slice(&[0x5d, 7]); // 8: cont 7
+    ty.extend_from_slice(&[0x5f, 1, 0x7f, 1]); // 9: struct (mut i32)
+    ty.extend_from_slice(&[0x60, 1, 0x63, 1, 1, 0x7f]); // 10: ((ref null 1)) -> i32
+    ty.extend_from_slice(&[0x60, 0, 1, 0x68]); // 11: () -> contref
+    ty.extend_from_slice(&[0x60, 1, 0x7e, 1, 0x7f]); // 12: (i64) -> i32 (resumed after $yield!)
+    ty.extend_from_slice(&[0x5d, 12]); // 13: cont 12
+    ty.extend_from_slice(&[0x60, 0, 2, 0x7f, 0x64, 13]); // 14: () -> (i32, (ref 13))
+
+    // Tag section (section 13): 3 tags (attribute=0 + func type idx)
+    let tag_sec = section(13, &[3, 0, 4, 0, 5, 0, 6]);
+    // Global 0: (mut (ref null 9)) = ref.null 9 (forces live GC struct in `drive_all` to escape so
+    // GVN cannot scalar-replace its mutable field across continuation safepoints under `-O`!).
+    let glob_sec = section(6, &[1, 0x63, 9, 1, 0xd0, 9, 0x0b]);
+    // Declarative elem section (section 9) declaring funcs 0, 1, 2 for `ref.func`.
+    let elem_sec = section(9, &[1, 3, 0x00, 3, 0, 1, 2]);
+    // Functions:
+    //   0 (type 0): worker_suspend(x) -> suspend $yield(x) inside try_table -> wrap + bump_const
+    //   1 (type 2): worker_pair(a, b) -> a + wrap(b)
+    //   2 (type 7): worker_switch(x, peer) -> switch $cont8 $sw
+    //   3 (type 0): drive_all(x) -> exercises GC struct + cont.new + cont.bind + resume (on + switch)
+    //                               + resume_throw + resume_throw_ref + live GC struct read!
+    //   4 (type 11): null_cont() -> ref.null nocont (tests HeapType::Cont & HeapType::NoCont!)
+    let fn_sec = func_sec(&[0, 2, 7, 0, 11]);
+    let exp_sec = export_sec(&[
+        ("worker_suspend", 0, 0),
+        ("worker_switch", 0, 2),
+        ("drive_all", 0, 3),
+        ("null_cont", 0, 4),
+    ]);
+
+    // f0 (type 0): try_table (catch 1 -> outer block) { suspend 0(x) -> i64.wrap -> + bump_const }
+    let mut b0 = vec![
+        0x02, 0x7f, // block (result i32) -> label 0 for catch 1 ($boom carries i32!)
+        0x1f, 0x7f, 1, 0x00, 1, 0, // try_table (result i32) (catch tag=1 label=0)
+        0x20, 0, // local.get 0
+        0xe2, 0,    // suspend 0 ($yield: i32 -> i64)
+        0xa7, // i32.wrap_i64
+        0x41, // i32.const bump_const
+    ];
+    let mut bc = bump_const;
+    loop {
+        let byte = (bc & 0x7f) as u8;
+        bc >>= 7;
+        let done = (bc == 0 && (byte & 0x40) == 0) || (bc == -1 && (byte & 0x40) != 0);
+        b0.push(if done { byte } else { byte | 0x80 });
+        if done {
+            break;
+        }
+    }
+    b0.extend_from_slice(&[
+        0x6a, // i32.add
+        0x0b, // end try_table
+        0x0b, // end block
+    ]);
+
+    // f1 (type 2): a + i32.wrap_i64(b)
+    let b1 = vec![0x20, 0, 0x20, 1, 0xa7, 0x6a];
+
+    // f2 (type 7): (param x: i32, peer: (ref null 1)) -> i32
+    // Creates a cont 8 from ref.func 2, passes x to `switch 8 2`, returns i32 received from peer!
+    let b2 = vec![
+        0x20, 0, // x: i32 (args[0])
+        0xd2, 2, // ref.func 2 (type 7)
+        0xe0, 8, // cont.new 8
+        0xe6, 8, 2, // switch cont_ty=8, tag=2 ($sw) -> pushes peer.params = (i32)
+    ];
+
+    // f3 (type 0): (param x: i32) -> (result i32)
+    // Locals:
+    //   local 1: (ref null 9)  (live GC struct!)
+    //   local 2: (ref null 13) (bound continuation from cont.bind 3 -> 13!)
+    //   local 3: (ref null 1)  (continuation for resume / resume_throw / resume_throw_ref)
+    //   local 4: i32           (accumulator)
+    //   local 5: exnref
+    let f3_locals = vec![
+        (1, 0x63), // wait — enc_body takes &[(u32, u8)] only for single-byte types; encode manually!
+    ];
+    let _ = f3_locals;
+    let mut b3_raw = Vec::new();
+    // 5 local declarations: (ref null 9), (ref null 13), (ref null 1), i32, exnref
+    leb_u32(&mut b3_raw, 5);
+    b3_raw.extend_from_slice(&[1, 0x63, 9]); // local 1: (ref null 9)
+    b3_raw.extend_from_slice(&[1, 0x63, 13]); // local 2: (ref null 13)
+    b3_raw.extend_from_slice(&[1, 0x63, 1]); // local 3: (ref null 1)
+    b3_raw.extend_from_slice(&[1, 0x7f]); // local 4: i32
+    b3_raw.extend_from_slice(&[1, 0x69]); // local 5: exnref
+    b3_raw.extend_from_slice(&[
+        // local 1 = struct.new 9 (x + 10); escape to global 0 so mutable field cannot be scalar-forwarded!
+        0x20, 0, 0x41, 10, 0x6a, 0xfb, 0, 9, 0x22, 1, 0x24, 0,
+        // local 2 = cont.bind 3 -> 13 (x, cont.new 3 (ref.func 1))
+        0x20, 0, // prefix arg: i32
+        0xd2, 1, // ref.func 1 (type 2: (i32, i64) -> i32)
+        0xe0, 3, // cont.new 3
+        0xe1, 3, 13, // cont.bind 3 -> 13 ((i64) -> i32)
+        0x21, 2, // local.set 2
+        // local 3 = cont.new 1 (ref.func 0)
+        0xd2, 0, 0xe0, 1, 0x21, 3,
+        // Test `resume 1 (on 0 label=0) (on 2 switch)` inside block (type 14: () -> (i32, (ref 13))):
+        0x02, 0x7f, // outer block (result i32) [label 1 from inner]
+        0x02, 14, // inner block (result i32 (ref 13)) [label 0]
+        0x20, 0, // arg: x
+        0x20, 3, // cont: local 3
+        0xe3, 1, 2, // resume cont_ty=1, 2 handlers:
+        0x00, 0, 0, //   on tag=0 ($yield) label=0
+        0x01, 2, //   on tag=2 ($sw) switch
+        0x0c, 1,    // normal completion -> br 1 with i32 result!
+        0x0b, // end inner block -> stack has (i32, (ref 13)) from $yield handler!
+        // Stack: [yielded_i32, rem_cont: (ref 13)]. Swap/consume by resuming rem_cont with i64!
+        0x21, 2, // local.set 2 = rem_cont (ref 13)
+        0x21, 4, // local.set 4 = yielded_i32
+        // Resume rem_cont with i64(yielded_i32 + 1) using `resume 13` (0 handlers):
+        0x20, 4, 0x41, 1, 0x6a, 0xac, // i64.extend_i32_s
+        0x20, 2, // rem_cont
+        0xe3, 13, 0, // resume cont_ty=13, 0 handlers -> i32
+        0x20, 4, 0x6a, // + yielded_i32
+        0x0b, // end outer block -> i32 on stack
+        0x21, 4, // local.set 4
+        // Exercise `resume_throw 1 1` (0 handlers):
+        0x20, 0, // $boom payload: i32
+        0x20, 3, // cont 1
+        0xe4, 1, 1, 0, // resume_throw cont_ty=1, tag=1 ($boom), 0 handlers -> i32
+        0x20, 4, 0x6a, 0x21, 4,
+        // Exercise `resume_throw_ref 1` with an exnref from `ref.null exn`:
+        0xd0, 0x69, // ref.null exn
+        0x20, 3, // cont 1
+        0xe5, 1, 0, // resume_throw_ref cont_ty=1, 0 handlers -> i32
+        0x20, 4, 0x6a, 0x21, 4,
+        // Read live GC struct field after all continuation ops (verifies GC safepoint survival!):
+        0x20, 1, 0xfb, 2, 9, 0, // struct.get 9 0
+        0x20, 4, 0x6a, // + acc
+        0x0b, // end func
+    ]);
+    let mut b3 = Vec::new();
+    leb_u32(&mut b3, b3_raw.len() as u32);
+    b3.extend_from_slice(&b3_raw);
+
+    // f4 (type 11): returns `(ref null cont)` via `block (result (ref null cont))` + `ref.null nocont`
+    let b4 = enc_body(&[], &[0x02, 0x68, 0xd0, 0x75, 0x0b]);
+
+    wasm_module(&[
+        section(1, &ty),
+        fn_sec,
+        tag_sec,
+        glob_sec,
+        exp_sec,
+        elem_sec,
+        code_sec(&[
+            enc_body(&[], &b0),
+            enc_body(&[], &b1),
+            enc_body(&[], &b2),
+            b3,
+            b4,
+        ]),
+    ])
+}
+
+#[test]
+fn x64_compact_import_section_store_and_cdylib() {
+    use crate::x64::module::{X64Target, admit_x64_module_for_target};
+    use crate::x64::store_rt::{
+        STORE_CONT_SUPPORT_BIT, STORE_FLAG_USES_CONTINUATIONS, STORE_META_MAGIC,
+        decode_store_metadata,
+    };
+
+    let wasm = build_compact_import_store_fixture();
+    let val = wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits())
+        .expect("compact-import-section module must validate");
+    let m = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None)
+        .expect("compact-import-section module must admit for StoreCdylib");
+    assert_eq!(m.imports.len(), 3);
+    assert_eq!(m.imported_globals.len(), 1);
+    assert_eq!(m.imported_mems.len(), 1);
+    assert_eq!(m.import_order, vec![(0, 0), (0, 1), (0, 2), (3, 0), (2, 0)]);
+    assert!(!m.uses_continuations);
+
+    let so = crate::x64::compile_wasm_to_x64_so(
+        &wasm,
+        &crate::x64::X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("compact-import-section StoreCdylib compile must succeed");
+    assert!(so.starts_with(b"\x7fELF"));
+    let layout = CtxLayout::compute(&m, Vec::new()).expect("ctx layout");
+    let mut ro = Vec::new();
+    let store_ro =
+        crate::x64::store_rt::build_store_rodata(&mut ro, &m, &layout, 1).expect("store rodata");
+    let meta_len = store_ro.meta_len as usize;
+    let pos = so
+        .windows(STORE_META_MAGIC.len())
+        .position(|w| w == STORE_META_MAGIC)
+        .expect("WTST0001 magic present");
+    let meta_slice = &so[pos..pos + meta_len];
+    assert_eq!(
+        meta_slice,
+        &ro[store_ro.meta_ro_off as usize..store_ro.meta_ro_off as usize + meta_len]
+    );
+    let meta = decode_store_metadata(meta_slice).expect("WTST0001 decode");
+    assert_eq!(meta.n_imports, 3);
+    assert_eq!(meta.imported_funcs.len(), 3);
+    assert_eq!(meta.imported_funcs[0].0, "env");
+    assert_eq!(meta.imported_funcs[0].1, "f0");
+    assert_eq!(meta.imported_funcs[1].1, "f1");
+    assert_eq!(meta.imported_funcs[2].0, "host");
+    assert_eq!(meta.imported_funcs[2].1, "f2");
+    assert_eq!(meta.imported_globals.len(), 1);
+    assert_eq!(meta.imported_mems.len(), 1);
+    assert_eq!(
+        meta.import_order,
+        vec![(0, 0), (0, 1), (0, 2), (3, 0), (2, 0)]
+    );
+    assert!(!meta.uses_continuations);
+    // Confirm CT01 marker was NOT emitted on non-continuation module.
+    assert!(
+        !meta_slice.windows(4).any(|w| w == b"CT01"),
+        "non-continuation WTST0001 metadata must stay bit-identical without CT01"
+    );
+
+    // Also verify plain function-only `0x7e` compact imports work end-to-end on `Cdylib`!
+    let mut imp_only = Vec::new();
+    leb_u32(&mut imp_only, 1);
+    enc_str(&mut imp_only, "env");
+    enc_str(&mut imp_only, "");
+    imp_only.push(0x7e);
+    imp_only.extend_from_slice(&[0x00, 0x00]); // func type 0
+    leb_u32(&mut imp_only, 2);
+    enc_str(&mut imp_only, "add1");
+    enc_str(&mut imp_only, "mul2");
+    let cdylib_wasm = wasm_module(&[
+        section(1, &[1, 0x60, 1, 0x7f, 1, 0x7f]),
+        section(2, &imp_only),
+        func_sec(&[0]),
+        export_sec(&[("f", 0, 2)]),
+        code_sec(&[enc_body(&[], &[0x20, 0, 0x10, 0, 0x10, 1])]),
+    ]);
+    let cdylib_so = crate::x64::compile_wasm_to_x64_so(
+        &cdylib_wasm,
+        &crate::x64::X64CompileOptions {
+            target: X64Target::Cdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("compact-import function-only Cdylib compile must succeed");
+    assert!(cdylib_so.starts_with(b"\x7fELF"));
+    let _ = (STORE_CONT_SUPPORT_BIT, STORE_FLAG_USES_CONTINUATIONS);
+}
+
+#[test]
+fn x64_stack_switching_store_ir_verifier_metadata_and_inc_parity() {
+    use crate::x64::module::{X64Target, admit_x64_module_for_target};
+    use crate::x64::store_rt::{
+        STORE_ABI_VERSION, STORE_CALLEE_SAFEPOINT_BIT, STORE_COMPACT_MAP_DESC,
+        STORE_CONT_SUPPORT_BIT, STORE_FLAG_USES_CONTINUATIONS, STORE_HEADER_TABLE_BIT,
+        STORE_META_MAGIC, decode_store_metadata,
+    };
+
+    let wasm_v1 = build_stack_switching_fixture(7);
+    let wasm_v2 = build_stack_switching_fixture(19);
+
+    // 1. Cdylib and StandaloneExec MUST cleanly reject stack-switching modules!
+    for bad_target in [X64Target::Cdylib, X64Target::StandaloneExec] {
+        let err = crate::x64::compile_wasm_to_x64_so(
+            &wasm_v1,
+            &crate::x64::X64CompileOptions {
+                target: bad_target,
+                opt: true,
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .expect_err("non-Store target must reject stack-switching");
+        assert!(
+            err.to_string()
+                .contains("stack-switching requires StoreCdylib host runtime"),
+            "unexpected rejection error for {bad_target:?}: {err}"
+        );
+    }
+
+    // 2. Validate + admit + compile StoreCdylib with BOTH opt=false and opt=true (full verify_ir + verify_alloc!).
+    let val = wtime_validate::validate(&wasm_v1, &x64_validate_features(), &x64_validate_limits())
+        .expect("stack-switching fixture must validate");
+    let m = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None)
+        .expect("stack-switching fixture must admit for StoreCdylib");
+    assert!(m.uses_continuations);
+    assert!(m.uses_gc);
+    assert!(m.uses_exceptions);
+    assert_eq!(m.type_cont_func[1], Some(0));
+    assert_eq!(m.type_cont_func[3], Some(2));
+    assert_eq!(m.type_cont_func[8], Some(7));
+    assert_eq!(m.type_cont_func[13], Some(12));
+
+    let layout = CtxLayout::compute(&m, Vec::new()).expect("ctx layout");
+    let mut ro = Vec::new();
+    let store_ro =
+        crate::x64::store_rt::build_store_rodata(&mut ro, &m, &layout, 5).expect("store rodata");
+    let meta_len = store_ro.meta_len as usize;
+
+    let mut so_opt = Vec::new();
+    for opt in [false, true] {
+        let so = crate::x64::compile_wasm_to_x64_so(
+            &wasm_v1,
+            &crate::x64::X64CompileOptions {
+                target: X64Target::StoreCdylib,
+                opt,
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("StoreCdylib stack-switching compile (opt={opt}) failed: {e}"));
+        assert!(so.starts_with(b"\x7fELF"));
+        let pos = so
+            .windows(STORE_META_MAGIC.len())
+            .position(|w| w == STORE_META_MAGIC)
+            .expect("WTST0001 magic present");
+        let meta = decode_store_metadata(&so[pos..pos + meta_len]).expect("WTST0001 roundtrip");
+        assert!(
+            meta.uses_continuations,
+            "meta.uses_continuations must roundtrip via CT01"
+        );
+        assert!(meta.uses_gc);
+        assert!(meta.uses_exceptions);
+        assert!(
+            meta.raw_type_groups.iter().any(|tg| {
+                tg.types
+                    .iter()
+                    .any(|st| matches!(st.composite, wtime_types::CompositeType::Cont(_)))
+            }),
+            "WTST0001 must preserve CompositeType::Cont"
+        );
+        // Verify `emit_store_get_desc` encoded the exact ABI word with `STORE_CONT_SUPPORT_BIT`
+        // and flags word with `STORE_FLAG_USES_CONTINUATIONS`!
+        let expected_desc_abi = STORE_COMPACT_MAP_DESC
+            | STORE_HEADER_TABLE_BIT
+            | STORE_CALLEE_SAFEPOINT_BIT
+            | STORE_CONT_SUPPORT_BIT;
+        let expected_flags = 1u32 | (1u32 << 1) | STORE_FLAG_USES_CONTINUATIONS;
+        assert!(
+            so.windows(4).any(|w| w == expected_desc_abi.to_le_bytes()),
+            "StoreModuleDesc::abi_version must set STORE_CONT_SUPPORT_BIT ({expected_desc_abi:#x})"
+        );
+        assert!(
+            so.windows(4).any(|w| w == expected_flags.to_le_bytes()),
+            "StoreModuleDesc::flags must set STORE_FLAG_USES_CONTINUATIONS ({expected_flags:#x})"
+        );
+        if opt {
+            so_opt = so;
+        }
+    }
+
+    // 3. Verify non-continuation GC StoreCdylib does NOT set STORE_CONT_SUPPORT_BIT!
+    let plain_gc = wasm_module(&[
+        section(1, &[2, 0x5f, 1, 0x7f, 0, 0x60, 1, 0x7f, 1, 0x7f]),
+        func_sec(&[1]),
+        export_sec(&[("f", 0, 0)]),
+        code_sec(&[enc_body(&[], &[0x20, 0, 0xfb, 0, 0, 0xfb, 2, 0, 0])]),
+    ]);
+    let plain_so = crate::x64::compile_wasm_to_x64_so(
+        &plain_gc,
+        &crate::x64::X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("plain GC StoreCdylib");
+    let plain_abi_with_cont = STORE_COMPACT_MAP_DESC
+        | STORE_HEADER_TABLE_BIT
+        | STORE_CALLEE_SAFEPOINT_BIT
+        | STORE_CONT_SUPPORT_BIT;
+    assert!(
+        !plain_so
+            .windows(4)
+            .any(|w| w == plain_abi_with_cont.to_le_bytes()),
+        "non-continuation StoreCdylib must NOT set STORE_CONT_SUPPORT_BIT"
+    );
+    let _ = (STORE_ABI_VERSION, so_opt);
+
+    // 4. Verify `x64-inc` cold vs 1-fn warm rebuild produces 100% byte-identical ELF!
+    let tmp =
+        std::env::temp_dir().join(format!("wtime_x64_stack_switch_inc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let opts_inc = crate::x64::X64CompileOptions {
+        target: X64Target::StoreCdylib,
+        opt: true,
+        verify: true,
+        inc_cache_dir: Some(tmp.clone()),
+        ..Default::default()
+    };
+    let _ = crate::x64::compile_wasm_to_x64_so(&wasm_v1, &opts_inc).expect("warm seed");
+    let warm_v2 = crate::x64::compile_wasm_to_x64_so(&wasm_v2, &opts_inc).expect("warm v2");
+    let cold_v2 = crate::x64::compile_wasm_to_x64_so(
+        &wasm_v2,
+        &crate::x64::X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("cold v2");
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(
+        warm_v2, cold_v2,
+        "x64-inc 1-fn warm rebuild on stack-switching StoreCdylib must be byte-identical to cold"
+    );
+}

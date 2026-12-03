@@ -3,15 +3,20 @@
 use super::moves::{MoveLoc, emit_fp_store, emit_parallel_moves};
 use super::{LiveFlags, Lower, SCRATCH_FP1, SCRATCH_FP2, SCRATCH_GP1, SCRATCH_GP2};
 use crate::x64::asm::{Cond, Gp, Label, Mem, RelocTarget, Xmm};
-use crate::x64::ir::{CmpBranchKind, CmpOp, Op, Term, Ty, Val, ValRange};
+use crate::x64::ir::{CmpBranchKind, CmpOp, ContResumeKind, Op, Term, Ty, Val, ValRange};
 use crate::x64::module::{CompileBudget, GC_DISPLAY_LEN, MAX_FN_LOCAL_RODATA_BYTES};
-use crate::x64::regalloc::{AbiSlot, CALL_GP_ARGS, Loc, RematConst, layout_args, layout_rets};
+use crate::x64::regalloc::{
+    AbiSlot, CALL_GP_ARGS, Loc, RematConst, cont_op_buf_words, layout_args, layout_rets,
+};
 use crate::x64::{
-    HELPER_STORE_EXN_ALLOC, OFF_MEM_BASE, OFF_MEM_RESERVE_BYTES, OFF_RET_SPILL_PTR,
-    OFF_SCRATCH_TMP, OFF_STORE_CANON_MAP, OFF_STORE_FUNC_REFS, OFF_STORE_PTR,
-    OFF_STORE_TABLE_DESCS, OFF_STORE_TAG_IDS, STORE_OFF_EXN_ACTIVE, STORE_OFF_RET_SPILL_PTR,
-    STORE_OFF_TYPE_DESCS_PTR, TRAP_ALLOC_FAILED, TRAP_DIV_ZERO, TRAP_INDIRECT_CALL,
-    TRAP_INT_OVERFLOW, TRAP_OOB, TRAP_TABLE_OOB, TRAP_UNALIGNED_ATOMIC, TRAP_UNREACHABLE,
+    HELPER_STORE_CONT_OP, HELPER_STORE_EXN_ALLOC, INTERNAL_EXN_SIGNAL, OFF_MEM_BASE,
+    OFF_MEM_RESERVE_BYTES, OFF_RET_SPILL_PTR, OFF_SCRATCH_TMP, OFF_STORE_CANON_MAP,
+    OFF_STORE_FUNC_REFS, OFF_STORE_PTR, OFF_STORE_TABLE_DESCS, OFF_STORE_TAG_IDS,
+    STORE_CONT_OP_BIND, STORE_CONT_OP_NEW, STORE_CONT_OP_RESUME, STORE_CONT_OP_RESUME_THROW,
+    STORE_CONT_OP_RESUME_THROW_REF, STORE_CONT_OP_SUSPEND, STORE_CONT_OP_SWITCH,
+    STORE_OFF_EXN_ACTIVE, STORE_OFF_RET_SPILL_PTR, STORE_OFF_TYPE_DESCS_PTR, TRAP_ALLOC_FAILED,
+    TRAP_DIV_ZERO, TRAP_INDIRECT_CALL, TRAP_INT_OVERFLOW, TRAP_OOB, TRAP_TABLE_OOB,
+    TRAP_UNALIGNED_ATOMIC, TRAP_UNREACHABLE,
 };
 
 impl<'a> Lower<'a> {
@@ -215,16 +220,58 @@ impl<'a> Lower<'a> {
         true
     }
 
+    pub(super) fn pgo_cond_edges_for_cur_bb(&self) -> (Option<u32>, Option<u32>) {
+        let Some(ref pgo) = self.layout.pgo_gen else {
+            return (None, None);
+        };
+        let bi = self.ir.func_index.saturating_sub(self.module.imports.len());
+        pgo.func_cond_edges
+            .get(bi)
+            .and_then(|v| v.get(self.cur_bb as usize))
+            .copied()
+            .unwrap_or((None, None))
+    }
+
+    /// Increments the 64-bit counter of `WTPGO2` edge `edge_id` (`+12` inside its 20-byte entry).
+    /// Clobbers `SCRATCH_GP1`, `SCRATCH_GP2`, and `RFLAGS`; preserves all allocated GP/XMM registers.
+    pub(super) fn emit_pgo_edge_inc(&mut self, edge_id: u32) -> Result<(), String> {
+        if let Some(ref pgo) = self.layout.pgo_gen {
+            let off = (crate::pgo::WTPGO2_HEADER_BYTES as i64)
+                + i64::from(pgo.n_defs) * 8
+                + i64::from(pgo.n_ci_sites) * (crate::pgo::WTPGO2_CI_SITE_BYTES as i64)
+                + i64::from(edge_id) * (crate::pgo::WTPGO2_EDGE_ENTRY_BYTES as i64)
+                + 12;
+            let off_i32 = i32::try_from(off).map_err(|_| "x64: PGO edge offset overflow")?;
+            self.asm
+                .mov_rm(true, SCRATCH_GP1, Mem::base_disp(Gp::R15, pgo.ctx_ptr_off));
+            self.asm
+                .mov_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, off_i32));
+            self.asm.add_ri(true, SCRATCH_GP2, 1);
+            self.asm
+                .mov_mr(true, Mem::base_disp(SCRATCH_GP1, off_i32), SCRATCH_GP2);
+        }
+        Ok(())
+    }
+
     pub(super) fn edge_target_label(&mut self, target_bb: u32, args: ValRange) -> Label {
-        if !self.edge_has_moves(target_bb, args) {
+        self.edge_target_label_with_pgo(target_bb, args, None)
+    }
+
+    pub(super) fn edge_target_label_with_pgo(
+        &mut self,
+        target_bb: u32,
+        args: ValRange,
+        pgo_edge: Option<u32>,
+    ) -> Label {
+        if pgo_edge.is_none() && !self.edge_has_moves(target_bb, args) {
             self.bb_labels[target_bb as usize]
         } else {
-            let key = (target_bb, args.start, args.len);
+            let key = (target_bb, args.start, args.len, pgo_edge);
             if let Some(&lbl) = self.edge_tramp_cache.get(&key) {
                 return lbl;
             }
             let lbl = self.asm.new_label();
-            self.edge_tramps.push((lbl, target_bb, args));
+            self.edge_tramps.push((lbl, target_bb, args, pgo_edge));
             self.edge_tramp_cache.insert(key, lbl);
             lbl
         }
@@ -1253,7 +1300,7 @@ impl<'a> Lower<'a> {
             }
             Op::PgoFuncEnter(def_idx) => {
                 if let Some(ref pgo) = self.layout.pgo_gen {
-                    let off = (crate::pgo::WTPGO1_HEADER_BYTES as i32)
+                    let off = (crate::pgo::WTPGO2_HEADER_BYTES as i32)
                         .checked_add((def_idx as i32) * 8)
                         .ok_or("x64: PgoFuncEnter offset overflow")?;
                     self.asm
@@ -1334,13 +1381,14 @@ impl<'a> Lower<'a> {
                             self.asm.jcc(Cond::E, lbl_done);
                         }
                     }
-                    // `Eax = func_idx` (0-based). Update Boyer-Moore 24-byte slot:
-                    //   +0: total_hits (u64), +8: top_hits (u64), +16: top_target (u32)
+                    // `Eax = func_idx` (0-based). Update 64-byte `WTPGO2` 3-slot inline polymorphic counter table:
+                    //   +0: total_hits (u64), +8: top_hits (u64), +16: top_target (u32), +20: n_targets (u32),
+                    //   +24..36: target_funcs[0..3] (u32), +36: pad (0), +40..64: target_hits[0..3] (u64).
                     self.asm.sub_ri(false, Gp::Rax, 1);
-                    let slot_off = (crate::pgo::WTPGO1_HEADER_BYTES as i32)
+                    let slot_off = (crate::pgo::WTPGO2_HEADER_BYTES as i32)
                         .checked_add((pgo.n_defs as i32) * 8)
                         .and_then(|v| {
-                            v.checked_add((site as i32) * (crate::pgo::WTPGO1_CI_SITE_BYTES as i32))
+                            v.checked_add((site as i32) * (crate::pgo::WTPGO2_CI_SITE_BYTES as i32))
                         })
                         .ok_or("x64: PgoRecordCi slot offset overflow")?;
                     self.asm
@@ -1352,32 +1400,149 @@ impl<'a> Lower<'a> {
                     self.asm.add_ri(true, SCRATCH_GP2, 1);
                     self.asm
                         .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 0), SCRATCH_GP2);
-                    // Load top_hits -> SCRATCH_GP2
+                    // Load n_targets (0..=3) -> SCRATCH_GP2 (32-bit)
                     self.asm
-                        .mov_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 8));
-                    let lbl_miss = self.asm.new_label();
-                    let lbl_zero = self.asm.new_label();
+                        .mov_rm(false, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 20));
+                    let lbl_chk_1 = self.asm.new_label();
+                    let lbl_chk_2 = self.asm.new_label();
+                    let lbl_ins_0 = self.asm.new_label();
+                    let lbl_ins_1 = self.asm.new_label();
+                    let lbl_ins_2 = self.asm.new_label();
+                    let lbl_evict = self.asm.new_label();
+                    let lbl_update_top = self.asm.new_label();
+                    // Slot 0 check
+                    self.asm.test_rr(false, SCRATCH_GP2, SCRATCH_GP2);
+                    self.asm.jcc(Cond::E, lbl_ins_0);
                     self.asm
-                        .cmp_rm(false, Gp::Rax, Mem::base_disp(SCRATCH_GP1, 16));
-                    self.asm.jcc(Cond::Ne, lbl_miss);
-                    // Hit: top_hits += 1
+                        .cmp_rm(false, Gp::Rax, Mem::base_disp(SCRATCH_GP1, 24));
+                    self.asm.jcc(Cond::Ne, lbl_chk_1);
+                    self.asm
+                        .mov_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 40));
                     self.asm.add_ri(true, SCRATCH_GP2, 1);
                     self.asm
-                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 8), SCRATCH_GP2);
-                    self.asm.jmp(lbl_done);
-                    self.asm.bind(lbl_miss);
+                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 40), SCRATCH_GP2);
+                    self.asm.jmp(lbl_update_top);
+                    // Slot 1 check
+                    self.asm.bind(lbl_chk_1);
+                    self.asm.cmp_ri(false, SCRATCH_GP2, 1);
+                    self.asm.jcc(Cond::Be, lbl_ins_1);
+                    self.asm
+                        .cmp_rm(false, Gp::Rax, Mem::base_disp(SCRATCH_GP1, 28));
+                    self.asm.jcc(Cond::Ne, lbl_chk_2);
+                    self.asm
+                        .mov_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 48));
+                    self.asm.add_ri(true, SCRATCH_GP2, 1);
+                    self.asm
+                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 48), SCRATCH_GP2);
+                    self.asm.jmp(lbl_update_top);
+                    // Slot 2 check
+                    self.asm.bind(lbl_chk_2);
+                    self.asm.cmp_ri(false, SCRATCH_GP2, 2);
+                    self.asm.jcc(Cond::Be, lbl_ins_2);
+                    self.asm
+                        .cmp_rm(false, Gp::Rax, Mem::base_disp(SCRATCH_GP1, 32));
+                    self.asm.jcc(Cond::Ne, lbl_evict);
+                    self.asm
+                        .mov_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 56));
+                    self.asm.add_ri(true, SCRATCH_GP2, 1);
+                    self.asm
+                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 56), SCRATCH_GP2);
+                    self.asm.jmp(lbl_update_top);
+                    // Insert into empty slot 0 / 1 / 2
+                    self.asm.bind(lbl_ins_0);
+                    self.asm.mov_mi32(false, Mem::base_disp(SCRATCH_GP1, 20), 1);
+                    self.asm
+                        .mov_mr(false, Mem::base_disp(SCRATCH_GP1, 24), Gp::Rax);
+                    self.asm.mov_mi32(true, Mem::base_disp(SCRATCH_GP1, 40), 1);
+                    self.asm.mov_ri32(SCRATCH_GP2, 1);
+                    self.asm.jmp(lbl_update_top);
+                    self.asm.bind(lbl_ins_1);
+                    self.asm.mov_mi32(false, Mem::base_disp(SCRATCH_GP1, 20), 2);
+                    self.asm
+                        .mov_mr(false, Mem::base_disp(SCRATCH_GP1, 28), Gp::Rax);
+                    self.asm.mov_mi32(true, Mem::base_disp(SCRATCH_GP1, 48), 1);
+                    self.asm.mov_ri32(SCRATCH_GP2, 1);
+                    self.asm.jmp(lbl_update_top);
+                    self.asm.bind(lbl_ins_2);
+                    self.asm.mov_mi32(false, Mem::base_disp(SCRATCH_GP1, 20), 3);
+                    self.asm
+                        .mov_mr(false, Mem::base_disp(SCRATCH_GP1, 32), Gp::Rax);
+                    self.asm.mov_mi32(true, Mem::base_disp(SCRATCH_GP1, 56), 1);
+                    self.asm.mov_ri32(SCRATCH_GP2, 1);
+                    self.asm.jmp(lbl_update_top);
+                    // 4th+ distinct target: decrement min-hit slot (or replace if 0) to keep top-3 accurate
+                    // and guarantee `target_hits[k] <= total_hits` with zero allocation.
+                    self.asm.bind(lbl_evict);
+                    let lbl_try_1 = self.asm.new_label();
+                    let lbl_min_2 = self.asm.new_label();
+                    let lbl_rep_0 = self.asm.new_label();
+                    let lbl_rep_1 = self.asm.new_label();
+                    let lbl_rep_2 = self.asm.new_label();
+                    self.asm
+                        .mov_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 40));
+                    self.asm
+                        .cmp_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 48));
+                    self.asm.jcc(Cond::A, lbl_try_1);
+                    self.asm
+                        .cmp_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 56));
+                    self.asm.jcc(Cond::A, lbl_min_2);
+                    // Slot 0 is minimum
                     self.asm.test_rr(true, SCRATCH_GP2, SCRATCH_GP2);
-                    self.asm.jcc(Cond::E, lbl_zero);
-                    // Decrement: top_hits -= 1
+                    self.asm.jcc(Cond::E, lbl_rep_0);
                     self.asm.sub_ri(true, SCRATCH_GP2, 1);
                     self.asm
-                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 8), SCRATCH_GP2);
+                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 40), SCRATCH_GP2);
                     self.asm.jmp(lbl_done);
-                    self.asm.bind(lbl_zero);
-                    // Replace candidate: top_target = func_idx, top_hits = 1
+                    self.asm.bind(lbl_rep_0);
+                    self.asm
+                        .mov_mr(false, Mem::base_disp(SCRATCH_GP1, 24), Gp::Rax);
+                    self.asm.mov_mi32(true, Mem::base_disp(SCRATCH_GP1, 40), 1);
+                    self.asm.mov_ri32(SCRATCH_GP2, 1);
+                    self.asm.jmp(lbl_update_top);
+                    // h1 < h0: compare h1 vs h2
+                    self.asm.bind(lbl_try_1);
+                    self.asm
+                        .mov_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 48));
+                    self.asm
+                        .cmp_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 56));
+                    self.asm.jcc(Cond::A, lbl_min_2);
+                    // Slot 1 is minimum
+                    self.asm.test_rr(true, SCRATCH_GP2, SCRATCH_GP2);
+                    self.asm.jcc(Cond::E, lbl_rep_1);
+                    self.asm.sub_ri(true, SCRATCH_GP2, 1);
+                    self.asm
+                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 48), SCRATCH_GP2);
+                    self.asm.jmp(lbl_done);
+                    self.asm.bind(lbl_rep_1);
+                    self.asm
+                        .mov_mr(false, Mem::base_disp(SCRATCH_GP1, 28), Gp::Rax);
+                    self.asm.mov_mi32(true, Mem::base_disp(SCRATCH_GP1, 48), 1);
+                    self.asm.mov_ri32(SCRATCH_GP2, 1);
+                    self.asm.jmp(lbl_update_top);
+                    // Slot 2 is minimum
+                    self.asm.bind(lbl_min_2);
+                    self.asm
+                        .mov_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 56));
+                    self.asm.test_rr(true, SCRATCH_GP2, SCRATCH_GP2);
+                    self.asm.jcc(Cond::E, lbl_rep_2);
+                    self.asm.sub_ri(true, SCRATCH_GP2, 1);
+                    self.asm
+                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 56), SCRATCH_GP2);
+                    self.asm.jmp(lbl_done);
+                    self.asm.bind(lbl_rep_2);
+                    self.asm
+                        .mov_mr(false, Mem::base_disp(SCRATCH_GP1, 32), Gp::Rax);
+                    self.asm.mov_mi32(true, Mem::base_disp(SCRATCH_GP1, 56), 1);
+                    self.asm.mov_ri32(SCRATCH_GP2, 1);
+                    // Update `top_hits` / `top_target` if `SCRATCH_GP2 > top_hits`
+                    self.asm.bind(lbl_update_top);
+                    self.asm
+                        .cmp_rm(true, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 8));
+                    self.asm.jcc(Cond::Be, lbl_done);
+                    self.asm
+                        .mov_mr(true, Mem::base_disp(SCRATCH_GP1, 8), SCRATCH_GP2);
                     self.asm
                         .mov_mr(false, Mem::base_disp(SCRATCH_GP1, 16), Gp::Rax);
-                    self.asm.mov_mi32(true, Mem::base_disp(SCRATCH_GP1, 8), 1);
                     self.asm.bind(lbl_done);
                 }
             }
@@ -1487,7 +1652,9 @@ impl<'a> Lower<'a> {
             self.asm.vinserti128_yyx(reg, reg, reg, 1);
         }
         let prev_flags = self.live_flags.take();
+        let (pgo_then_edge, pgo_else_edge) = self.pgo_cond_edges_for_cur_bb();
         // ref.as_non_null is represented as a comparison and a trap edge.
+        let mut folded_pgo_edge: Option<u32> = None;
         let term = match term {
             Term::CmpBranch {
                 kind: CmpBranchKind::I64Imm(op @ (CmpOp::Eq | CmpOp::Ne), 0),
@@ -1499,8 +1666,10 @@ impl<'a> Lower<'a> {
                 ..
             } if self.is_known_nonnull(a) => {
                 let (target, args) = if op == CmpOp::Ne {
+                    folded_pgo_edge = pgo_then_edge;
                     (then_bb, then_args)
                 } else {
+                    folded_pgo_edge = pgo_else_edge;
                     (else_bb, else_args)
                 };
                 Term::Jump { target, args }
@@ -1509,6 +1678,9 @@ impl<'a> Lower<'a> {
         };
         match term {
             Term::Jump { target, args } => {
+                if let Some(edge_id) = folded_pgo_edge {
+                    self.emit_pgo_edge_inc(edge_id)?;
+                }
                 self.emit_edge_moves(target.0, args);
                 if next_bb != Some(target.0) {
                     self.asm.jmp(self.bb_labels[target.0 as usize]);
@@ -1529,7 +1701,9 @@ impl<'a> Lower<'a> {
                 let loop_backedge_inline = next_bb != Some(then_bb.0)
                     && self.ir.blocks[then_bb.0 as usize].is_loop_header
                     && self.edge_has_moves(then_bb.0, then_args);
-                if loop_backedge_inline
+                if pgo_then_edge.is_none()
+                    && pgo_else_edge.is_none()
+                    && loop_backedge_inline
                     && self
                         .can_hoist_flag_preserving_moves(then_bb.0, then_args, else_bb.0, else_args)
                 {
@@ -1551,23 +1725,31 @@ impl<'a> Lower<'a> {
                         self.asm.jmp(self.bb_labels[else_bb.0 as usize]);
                     }
                 } else if next_bb == Some(then_bb.0) || loop_backedge_inline {
-                    let else_lbl = self.edge_target_label(else_bb.0, else_args);
+                    let else_lbl =
+                        self.edge_target_label_with_pgo(else_bb.0, else_args, pgo_else_edge);
                     if !reuse_zero {
                         let cr = self.gp_read(cond, SCRATCH_GP1);
                         self.asm.test_rr(false, cr, cr);
                     }
                     self.asm.jcc(Cond::E, else_lbl);
+                    if let Some(edge_id) = pgo_then_edge {
+                        self.emit_pgo_edge_inc(edge_id)?;
+                    }
                     self.emit_edge_moves(then_bb.0, then_args);
                     if next_bb != Some(then_bb.0) {
                         self.asm.jmp(self.bb_labels[then_bb.0 as usize]);
                     }
                 } else {
-                    let then_lbl = self.edge_target_label(then_bb.0, then_args);
+                    let then_lbl =
+                        self.edge_target_label_with_pgo(then_bb.0, then_args, pgo_then_edge);
                     if !reuse_zero {
                         let cr = self.gp_read(cond, SCRATCH_GP1);
                         self.asm.test_rr(false, cr, cr);
                     }
                     self.asm.jcc(Cond::Ne, then_lbl);
+                    if let Some(edge_id) = pgo_else_edge {
+                        self.emit_pgo_edge_inc(edge_id)?;
+                    }
                     self.emit_edge_moves(else_bb.0, else_args);
                     if next_bb != Some(else_bb.0) {
                         self.asm.jmp(self.bb_labels[else_bb.0 as usize]);
@@ -1607,7 +1789,9 @@ impl<'a> Lower<'a> {
                     && can_invert
                     && self.ir.blocks[then_bb.0 as usize].is_loop_header
                     && self.edge_has_moves(then_bb.0, then_args);
-                if loop_backedge_inline
+                if pgo_then_edge.is_none()
+                    && pgo_else_edge.is_none()
+                    && loop_backedge_inline
                     && is_int_cmp
                     && self
                         .can_hoist_flag_preserving_moves(then_bb.0, then_args, else_bb.0, else_args)
@@ -1636,7 +1820,8 @@ impl<'a> Lower<'a> {
                 let invert_to_else =
                     (next_bb == Some(then_bb.0) && can_invert) || loop_backedge_inline;
                 if invert_to_else {
-                    let else_lbl = self.edge_target_label(else_bb.0, else_args);
+                    let else_lbl =
+                        self.edge_target_label_with_pgo(else_bb.0, else_args, pgo_else_edge);
                     match kind {
                         CmpBranchKind::I32(_)
                         | CmpBranchKind::I32Imm(..)
@@ -1656,13 +1841,16 @@ impl<'a> Lower<'a> {
                             self.asm.jcc(fp_self_cond.unwrap().invert(), else_lbl);
                         }
                     }
+                    if let Some(edge_id) = pgo_then_edge {
+                        self.emit_pgo_edge_inc(edge_id)?;
+                    }
                     self.emit_edge_moves(then_bb.0, then_args);
                     if next_bb != Some(then_bb.0) {
                         self.asm.jmp(self.bb_labels[then_bb.0 as usize]);
                     }
                     return Ok(());
                 }
-                let then_lbl = self.edge_target_label(then_bb.0, then_args);
+                let then_lbl = self.edge_target_label_with_pgo(then_bb.0, then_args, pgo_then_edge);
                 match kind {
                     CmpBranchKind::I32(_)
                     | CmpBranchKind::I32Imm(..)
@@ -1729,6 +1917,9 @@ impl<'a> Lower<'a> {
                             _ => unreachable!(),
                         }
                     }
+                }
+                if let Some(edge_id) = pgo_else_edge {
+                    self.emit_pgo_edge_inc(edge_id)?;
                 }
                 self.emit_edge_moves(else_bb.0, else_args);
                 if next_bb != Some(else_bb.0) {
@@ -1927,6 +2118,323 @@ impl<'a> Lower<'a> {
                 let lbl = self.trap_unreach_lbl();
                 self.asm.jmp(lbl);
             }
+        }
+        Ok(())
+    }
+
+    fn emit_store_cont_val(&mut self, v: Val, word_off: i32) -> i32 {
+        let off = self.alloc.cont_buf_off + word_off * 8;
+        let mem = Mem::base_disp(Gp::Rsp, off);
+        let ty = self.ty(v);
+        match ty {
+            Ty::I32 => {
+                let r = self.gp_read(v, SCRATCH_GP1);
+                self.asm.mov_rr(false, SCRATCH_GP2, r);
+                self.asm.mov_mr(true, mem, SCRATCH_GP2);
+                word_off + 1
+            }
+            Ty::I64 => {
+                let r = self.gp_read(v, SCRATCH_GP1);
+                self.asm.mov_mr(true, mem, r);
+                word_off + 1
+            }
+            Ty::F32 => {
+                let x = self.fp_read(v, SCRATCH_FP1);
+                self.asm.xor_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                self.asm.mov_mr(true, mem, SCRATCH_GP1);
+                self.asm.movss_mx(mem, x);
+                word_off + 1
+            }
+            Ty::F64 => {
+                let x = self.fp_read(v, SCRATCH_FP1);
+                self.asm.movsd_mx(mem, x);
+                word_off + 1
+            }
+            Ty::V128 => {
+                let x = self.fp_read(v, SCRATCH_FP1);
+                self.asm.movdqu_mx(mem, x);
+                word_off + 2
+            }
+        }
+    }
+
+    fn emit_cont_call_and_reload(
+        &mut self,
+        op_kind: u32,
+        payload_len_words: usize,
+    ) -> Result<(), String> {
+        self.clear_known_young();
+        self.asm.mov_ri32(Gp::Rdi, op_kind);
+        self.asm.lea(
+            true,
+            Gp::Rdx,
+            Mem::base_disp(Gp::Rsp, self.alloc.cont_buf_off),
+        );
+        self.asm.mov_ri64(Gp::Rcx, payload_len_words as u64);
+        self.asm
+            .call_reloc(RelocTarget::Helper(HELPER_STORE_CONT_OP));
+        self.record_gc_safepoint(self.cur_inst)?;
+        self.spill_cache.clear();
+        if self.module.memory.is_some() {
+            self.asm
+                .mov_rm(true, Gp::R14, Mem::base_disp(Gp::R15, OFF_MEM_BASE));
+            self.asm.mov_rm(
+                true,
+                SCRATCH_GP2,
+                Mem::base_disp(Gp::R15, OFF_MEM_RESERVE_BYTES),
+            );
+            self.asm
+                .mov_rm(true, Gp::R13, Mem::base_disp(SCRATCH_GP2, 8));
+        }
+        Ok(())
+    }
+
+    pub(super) fn emit_cont_inst(&mut self, res: Option<Val>, op: Op) -> Result<(), String> {
+        if let Op::ContReadResult { word_off, ty, .. } = op {
+            let r = res.unwrap();
+            let off = self.alloc.cont_buf_off + (word_off as i32) * 8;
+            let mem = Mem::base_disp(Gp::Rsp, off);
+            if ty.is_fp() {
+                let d = self.fp_write_reg(r);
+                match ty {
+                    Ty::F32 => self.asm.movss_xm(d, mem),
+                    Ty::F64 => self.asm.movsd_xm(d, mem),
+                    Ty::V128 => self.asm.movdqu_xm(d, mem),
+                    _ => unreachable!(),
+                }
+                self.fp_commit(r, d);
+            } else {
+                let d = self.gp_write_reg(r);
+                self.asm.mov_rm(ty == Ty::I64, d, mem);
+                self.gp_commit(r, d);
+            }
+            return Ok(());
+        }
+
+        let buf_words = cont_op_buf_words(self.ir, &op);
+        match op {
+            Op::ContNew { cont_ty, func_ref } => {
+                self.emit_store_cont_val(func_ref, 1);
+                self.asm.mov_ri64(Gp::Rsi, u64::from(cont_ty));
+                self.emit_cont_call_and_reload(STORE_CONT_OP_NEW, buf_words)?;
+                let prop = self.trap_prop_lbl();
+                self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                self.asm.jcc(Cond::Ne, prop);
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                self.asm.mov_rm(
+                    true,
+                    d,
+                    Mem::base_disp(Gp::Rsp, self.alloc.cont_buf_off + 8),
+                );
+                self.gp_commit(r, d);
+            }
+            Op::ContBind {
+                src_ty,
+                dst_ty,
+                cont,
+                args,
+            } => {
+                let mut w = self.emit_store_cont_val(cont, 1);
+                let arg_vals = self.ir.pool_slice(args).to_vec();
+                for v in arg_vals {
+                    w = self.emit_store_cont_val(v, w);
+                }
+                let type_word = u64::from(src_ty) | (u64::from(dst_ty) << 32);
+                self.asm.mov_ri64(Gp::Rsi, type_word);
+                self.emit_cont_call_and_reload(STORE_CONT_OP_BIND, buf_words)?;
+                let prop = self.trap_prop_lbl();
+                self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                self.asm.jcc(Cond::Ne, prop);
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                self.asm.mov_rm(
+                    true,
+                    d,
+                    Mem::base_disp(Gp::Rsp, self.alloc.cont_buf_off + 8),
+                );
+                self.gp_commit(r, d);
+            }
+            Op::ContSuspend {
+                tag,
+                args,
+                has_catch,
+                ..
+            } => {
+                let mut w = 1i32;
+                let arg_vals = self.ir.pool_slice(args).to_vec();
+                for v in arg_vals {
+                    w = self.emit_store_cont_val(v, w);
+                }
+                self.asm
+                    .mov_rm(true, Gp::Rsi, Mem::base_disp(Gp::R15, OFF_STORE_TAG_IDS));
+                self.asm
+                    .mov_rm(false, Gp::Rsi, Mem::base_disp(Gp::Rsi, (tag as i32) * 4));
+                self.emit_cont_call_and_reload(STORE_CONT_OP_SUSPEND, buf_words)?;
+                if has_catch {
+                    let lbl_ok = self.asm.new_label();
+                    let lbl_done = self.asm.new_label();
+                    let prop = self.trap_prop_lbl();
+                    self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                    self.asm.jcc(Cond::E, lbl_ok);
+                    self.asm
+                        .cmp_ri(false, SCRATCH_GP1, i32::from(INTERNAL_EXN_SIGNAL));
+                    self.asm.jcc(Cond::Ne, prop);
+                    self.asm.mov_ri32(Gp::Rax, 1);
+                    self.asm.jmp(lbl_done);
+                    self.asm.bind(lbl_ok);
+                    self.asm.xor_rr(false, Gp::Rax, Gp::Rax);
+                    self.asm.bind(lbl_done);
+                    let r = res.unwrap();
+                    let d = self.gp_write_reg(r);
+                    if d != Gp::Rax {
+                        self.asm.mov_rr(false, d, Gp::Rax);
+                    }
+                    self.gp_commit(r, d);
+                } else {
+                    let prop = self.trap_prop_lbl();
+                    self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                    self.asm.jcc(Cond::Ne, prop);
+                }
+            }
+            Op::ContSwitch {
+                cont_ty,
+                tag,
+                cont,
+                args,
+                has_catch,
+                ..
+            } => {
+                let mut w = self.emit_store_cont_val(cont, 1);
+                let arg_vals = self.ir.pool_slice(args).to_vec();
+                for v in arg_vals {
+                    w = self.emit_store_cont_val(v, w);
+                }
+                self.asm
+                    .mov_rm(true, Gp::Rsi, Mem::base_disp(Gp::R15, OFF_STORE_TAG_IDS));
+                self.asm
+                    .mov_rm(false, Gp::Rsi, Mem::base_disp(Gp::Rsi, (tag as i32) * 4));
+                self.asm.shl_imm(true, Gp::Rsi, 32);
+                self.asm.mov_ri32(SCRATCH_GP2, cont_ty);
+                self.asm.or_rr(true, Gp::Rsi, SCRATCH_GP2);
+                self.emit_cont_call_and_reload(STORE_CONT_OP_SWITCH, buf_words)?;
+                if has_catch {
+                    let lbl_ok = self.asm.new_label();
+                    let lbl_done = self.asm.new_label();
+                    let prop = self.trap_prop_lbl();
+                    self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                    self.asm.jcc(Cond::E, lbl_ok);
+                    self.asm
+                        .cmp_ri(false, SCRATCH_GP1, i32::from(INTERNAL_EXN_SIGNAL));
+                    self.asm.jcc(Cond::Ne, prop);
+                    self.asm.mov_ri32(Gp::Rax, 1);
+                    self.asm.jmp(lbl_done);
+                    self.asm.bind(lbl_ok);
+                    self.asm.xor_rr(false, Gp::Rax, Gp::Rax);
+                    self.asm.bind(lbl_done);
+                    let r = res.unwrap();
+                    let d = self.gp_write_reg(r);
+                    if d != Gp::Rax {
+                        self.asm.mov_rr(false, d, Gp::Rax);
+                    }
+                    self.gp_commit(r, d);
+                } else {
+                    let prop = self.trap_prop_lbl();
+                    self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                    self.asm.jcc(Cond::Ne, prop);
+                }
+            }
+            Op::ContResume {
+                kind,
+                cont_ty,
+                cont,
+                args,
+                handlers_start,
+                handlers_len,
+                has_catch,
+                ..
+            } => {
+                // Layout: [1]=cont, [2]=n_handlers, [3..3+2*h]=(global_tag_id, is_switch), [3+2*h..]=args
+                self.emit_store_cont_val(cont, 1);
+                let base = self.alloc.cont_buf_off;
+                self.asm.mov_ri64(SCRATCH_GP1, u64::from(handlers_len));
+                self.asm
+                    .mov_mr(true, Mem::base_disp(Gp::Rsp, base + 16), SCRATCH_GP1);
+                let hs = handlers_start as usize;
+                let he = hs + handlers_len as usize;
+                let handlers = self.ir.cont_handlers[hs..he].to_vec();
+                if !handlers.is_empty() {
+                    self.asm.mov_rm(
+                        true,
+                        SCRATCH_GP1,
+                        Mem::base_disp(Gp::R15, OFF_STORE_TAG_IDS),
+                    );
+                    for (hi, &(htag, is_switch)) in handlers.iter().enumerate() {
+                        let slot = base + (3 + 2 * (hi as i32)) * 8;
+                        self.asm.mov_rm(
+                            false,
+                            SCRATCH_GP2,
+                            Mem::base_disp(SCRATCH_GP1, (htag as i32) * 4),
+                        );
+                        self.asm
+                            .mov_mr(true, Mem::base_disp(Gp::Rsp, slot), SCRATCH_GP2);
+                        self.asm.mov_ri64(SCRATCH_GP2, u64::from(is_switch));
+                        self.asm
+                            .mov_mr(true, Mem::base_disp(Gp::Rsp, slot + 8), SCRATCH_GP2);
+                    }
+                }
+                let mut w = 3 + 2 * (handlers_len as i32);
+                let arg_vals = self.ir.pool_slice(args).to_vec();
+                for v in arg_vals {
+                    w = self.emit_store_cont_val(v, w);
+                }
+                let op_kind = match kind {
+                    ContResumeKind::Resume => {
+                        self.asm.mov_ri64(Gp::Rsi, u64::from(cont_ty));
+                        STORE_CONT_OP_RESUME
+                    }
+                    ContResumeKind::ResumeThrow { exn_tag } => {
+                        self.asm
+                            .mov_rm(true, Gp::Rsi, Mem::base_disp(Gp::R15, OFF_STORE_TAG_IDS));
+                        self.asm.mov_rm(
+                            false,
+                            Gp::Rsi,
+                            Mem::base_disp(Gp::Rsi, (exn_tag as i32) * 4),
+                        );
+                        self.asm.shl_imm(true, Gp::Rsi, 32);
+                        self.asm.mov_ri32(SCRATCH_GP2, cont_ty);
+                        self.asm.or_rr(true, Gp::Rsi, SCRATCH_GP2);
+                        STORE_CONT_OP_RESUME_THROW
+                    }
+                    ContResumeKind::ResumeThrowRef => {
+                        self.asm.mov_ri64(Gp::Rsi, u64::from(cont_ty));
+                        STORE_CONT_OP_RESUME_THROW_REF
+                    }
+                };
+                self.emit_cont_call_and_reload(op_kind, buf_words)?;
+                if has_catch {
+                    let lbl_done = self.asm.new_label();
+                    let prop = self.trap_prop_lbl();
+                    self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                    self.asm.jcc(Cond::E, lbl_done);
+                    self.asm
+                        .cmp_ri(false, SCRATCH_GP1, i32::from(INTERNAL_EXN_SIGNAL));
+                    self.asm.jcc(Cond::Ne, prop);
+                    self.asm.mov_ri32(Gp::Rax, u32::from(handlers_len) + 1);
+                    self.asm.bind(lbl_done);
+                } else {
+                    let prop = self.trap_prop_lbl();
+                    self.asm.test_rr(false, SCRATCH_GP1, SCRATCH_GP1);
+                    self.asm.jcc(Cond::Ne, prop);
+                }
+                let r = res.unwrap();
+                let d = self.gp_write_reg(r);
+                if d != Gp::Rax {
+                    self.asm.mov_rr(false, d, Gp::Rax);
+                }
+                self.gp_commit(r, d);
+            }
+            _ => unreachable!("non-cont op passed to emit_cont_inst"),
         }
         Ok(())
     }

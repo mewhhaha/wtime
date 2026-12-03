@@ -324,11 +324,12 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     check_dl()?;
 
     let PreparedModule {
-        layout,
+        mut layout,
         ro,
         first_outline_helper,
         pgo_n_ci_sites,
-        image,
+        pgo_tables,
+        mut image,
     } = prepare_module(
         wasm,
         validated.decoded(),
@@ -1365,6 +1366,58 @@ pub(super) fn compile_wasm_to_x64_so_inner(
             None
         };
         check_dl()?;
+
+        // Finalize live `WTPGO2` conditional-branch edge counters right before lowering so
+        // recorded `(func_bi, src_bb, dst_bb)` triples match post-Stage-2 CFG block IDs 1:1.
+        if let Some(ref pgo_init) = layout.pgo_gen {
+            let max_edges = crate::pgo::max_pgo_gen_edges_for(pgo_init.n_defs, pgo_init.n_ci_sites)
+                .map_err(X64CompileError::AdmissionRejected)?;
+            let (edges_meta, func_cond_edges) = opt::assign_pgo_v2_edges(&irs, max_edges);
+            let n_edges = u32::try_from(edges_meta.len()).map_err(|_| {
+                X64CompileError::Failed("x64: WTPGO2 edge count exceeds u32".into())
+            })?;
+            let edge_meta_ro_off = if !edges_meta.is_empty() {
+                let pad = (4 - (image.rodata.len() & 3)) & 3;
+                let extra = pad + edges_meta.len() * 12;
+                budget
+                    .charge_rodata(extra)
+                    .map_err(X64CompileError::Failed)?;
+                image.rodata.resize(image.rodata.len() + pad, 0);
+                let off = u32::try_from(image.rodata.len()).map_err(|_| {
+                    X64CompileError::Failed("x64: .rodata offset exceeds u32".into())
+                })?;
+                for &(fbi, sbb, dbb) in &edges_meta {
+                    image.rodata.extend_from_slice(&fbi.to_le_bytes());
+                    image.rodata.extend_from_slice(&sbb.to_le_bytes());
+                    image.rodata.extend_from_slice(&dbb.to_le_bytes());
+                }
+                off
+            } else {
+                0
+            };
+            layout
+                .finalize_pgo_v2_edges(n_edges, edge_meta_ro_off, func_cond_edges)
+                .map_err(X64CompileError::AdmissionRejected)?;
+            if let Some(ref tables) = pgo_tables {
+                match opts.target {
+                    module::X64Target::Cdylib => {
+                        image.export_asms = crate::x64::runtime::emit_all_exports(
+                            &module, &layout, &ro, tables, opts.isa, opts.hooks,
+                        )
+                        .map_err(X64CompileError::Failed)?;
+                    }
+                    module::X64Target::StandaloneExec => {
+                        image.export_asms = vec![
+                            crate::x64::standalone_rt::emit_standalone_entry(
+                                &module, &layout, &ro, tables, opts.isa, opts.hooks,
+                            )
+                            .map_err(X64CompileError::Failed)?,
+                        ];
+                    }
+                    module::X64Target::StoreCdylib => {}
+                }
+            }
+        }
 
         // Phase 5e (parallel, LPT-ordered): x86-64 machine code lowering fused with L1-hot
         // incremental metadata hashing when capturing `IncCacheData`.

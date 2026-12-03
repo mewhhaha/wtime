@@ -889,7 +889,9 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
                     }
                 } else {
                     l.spill_cache.populate_scratch = [false, false];
-                    if l.seed_wide_regs == 0
+                    let has_pgo_edges = l.pgo_cond_edges_for_cur_bb() != (None, None);
+                    if !has_pgo_edges
+                        && l.seed_wide_regs == 0
                         && l.try_fuse_load_into_term(lv, lty, mem, bb.term, next_bb)
                     {
                         term_fused = true;
@@ -990,13 +992,16 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
 
     // ---- Edge-copy trampolines ----
     let tramps = std::mem::take(&mut l.edge_tramps);
-    for (ti, (lbl, target_bb, args)) in tramps.into_iter().enumerate() {
+    for (ti, (lbl, target_bb, args, pgo_edge)) in tramps.into_iter().enumerate() {
         if let Some(b) = budget
             && (ti & 63) == 0
         {
             b.check_deadline()?;
         }
         l.asm.bind(lbl);
+        if let Some(edge_id) = pgo_edge {
+            l.emit_pgo_edge_inc(edge_id)?;
+        }
         l.emit_edge_moves(target_bb, args);
         l.asm.jmp(l.bb_labels[target_bb as usize]);
         check_limits(&l.asm, &mut charged_code, &mut charged_rodata)?;
@@ -1687,6 +1692,11 @@ fn fn_has_clobbering_call_or_helper(ir: &IrFunc) -> bool {
                     | Op::AtomicNotify { .. }
                     | Op::PgoFuncEnter(_)
                     | Op::PgoRecordCi { .. }
+                    | Op::ContNew { .. }
+                    | Op::ContBind { .. }
+                    | Op::ContSuspend { .. }
+                    | Op::ContSwitch { .. }
+                    | Op::ContResume { .. }
             )
         })
     })

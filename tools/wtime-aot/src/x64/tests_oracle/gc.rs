@@ -1334,3 +1334,274 @@ fn oracle_x64_custom_descriptors_all_opcodes_gc_relocation_and_inc_parity() {
         "x64-inc cold vs warm StoreCdylib custom_descriptors ELF must be byte-identical"
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn x64_gc_licm_immutable_field_array_len_ref_get_desc_hoist_and_null_trap_soundness() {
+    use crate::x64::ir::{Op, lower_wasm_to_ir};
+    use crate::x64::module::{
+        X64Target, admit_x64_module_for_target, x64_validate_features, x64_validate_limits,
+    };
+    use crate::x64::opt::{compute_module_effects, optimize_func_stage2};
+    use crate::x64::regalloc::{AllocConfig, allocate_with_config};
+    use crate::x64::verify::{verify_alloc_with_config, verify_ir};
+
+    fn enc_gc_body(locals: &[(u32, &[u8])], instrs: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        leb_u32(&mut body, locals.len() as u32);
+        for &(cnt, vt) in locals {
+            leb_u32(&mut body, cnt);
+            body.extend_from_slice(vt);
+        }
+        body.extend_from_slice(instrs);
+        body.push(0x0b);
+        let mut out = Vec::new();
+        leb_u32(&mut out, body.len() as u32);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    // Type section (7 entries -> 8 types 0..=7):
+    // - type 0: (array (mut i32))
+    // - rec group {
+    //     type 1: (descriptor 2) (struct (field i32) (field (ref 0)))  [Box: imm scalar + imm non-null traced array]
+    //     type 2: (describes 1) (struct (field i32))                   [Desc: imm tag]
+    //   }
+    // - type 3: (struct (field i64) (field i64) (field i64) (field i64)) [32B GC churn object]
+    // - type 4: (func (param (ref 1) i32) (result i32))      [hoist_nonnull_inner]
+    // - type 5: (func (param (ref null 0) i32) (result i32)) [guard_hoist_inner & nullable_0trip_inner]
+    // - type 6: (func (param i32) (result i32))              [exported wrappers]
+    let mut tsec = Vec::new();
+    leb_u32(&mut tsec, 6);
+    tsec.extend_from_slice(&[
+        0x5e, 0x7f, 1, // type 0: (array (mut i32))
+        0x4e, 2, // rec 2
+        0x50, 0, 0x4d, 2, 0x5f, 2, 0x7f, 0, 0x64, 0,
+        0, // type 1: (descriptor 2) (struct (i32) ((ref 0)))
+        0x50, 0, 0x4c, 1, 0x5f, 1, 0x7f, 0, // type 2: (describes 1) (struct (i32))
+        0x5f, 4, 0x7e, 0, 0x7e, 0, 0x7e, 0, 0x7e, 0, // type 3: Tmp 32B
+        0x60, 2, 0x64, 1, 0x7f, 1, 0x7f, // type 4: ((ref 1), i32) -> i32
+        0x60, 2, 0x63, 0, 0x7f, 1, 0x7f, // type 5: ((ref null 0), i32) -> i32
+        0x60, 1, 0x7f, 1, 0x7f, // type 6: (i32) -> i32
+    ]);
+
+    // Global 0: mutable anyref sink so GC churn allocations cannot be scalar-replaced away.
+    let gsec = section(6, &[1, 0x6e, 1, 0xd0, 0x6e, 0x0b]);
+
+    // Func 0 (type 4): `hoist_nonnull_inner(b: (ref 1), n: i32) -> i32`
+    // Locals: 2=i (i32), 3=acc (i32), 4=arr ((ref null 0)), 5=len (i32)
+    // Loop `while i < n`:
+    //   1. struct.new 3 (churn) -> global.set 0  (triggers Cheney GC across hoisted traced refs!)
+    //   2. acc += struct.get 1 0 (b)             (imm scalar field -> HOISTED!)
+    //   3. acc += struct.get 2 0 (ref.get_desc 1 (b)) (imm desc + imm desc field -> BOTH HOISTED!)
+    //   4. arr = struct.get 1 1 (b)              (imm non-null traced ref -> HOISTED!)
+    //   5. len = array.len (arr)                 (chained on hoisted non-null arr -> HOISTED!)
+    //   6. acc += len + array.get 0 (arr, i % len)
+    let f0 = vec![
+        0x02, 0x40, // block $done
+        0x20, 1, 0x41, 0, 0x4c, 0x0d, 0, // if n <= 0 br $done
+        0x03, 0x40, // loop $L
+        // Churn GC allocation on every iteration
+        0x42, 1, 0x42, 2, 0x42, 3, 0x42, 4, 0xfb, 0x00, 3, 0x24, 0,
+        // acc += b.f0 + (ref.get_desc b).tag
+        0x20, 3, 0x20, 0, 0xfb, 0x02, 1, 0, 0x6a, 0x20, 0, 0xfb, 34, 1, 0xfb, 0x02, 2, 0, 0x6a,
+        // arr = b.f1; len = array.len(arr); acc += len + arr[i % len]
+        0x20, 0, 0xfb, 0x02, 1, 1, 0x22, 4, 0xfb, 0x0f, 0x22, 5, 0x6a, 0x20, 4, 0x20, 2, 0x20, 5,
+        0x70, 0xfb, 0x0b, 0, 0x6a, 0x21, 3, // i += 1; br_if $L (i < n)
+        0x20, 2, 0x41, 1, 0x6a, 0x22, 2, 0x20, 1, 0x48, 0x0d, 0, 0x0b, // end loop
+        0x0b, // end block
+        0x20, 3,
+    ];
+
+    // Func 1 (type 5): `guard_hoist_inner(a: (ref null 0), n: i32) -> i32`
+    // Checks `if (ref.is_null a) return -1;` BEFORE the loop so dominating null-check branch
+    // proves `a` non-null -> `array.len(a)` MUST hoist out of the loop!
+    let f1 = vec![
+        0x20, 0, 0xd1, 0x04, 0x40, 0x41, 0x7f, 0x0f, 0x0b, // if (ref.is_null a) return -1
+        0x02, 0x40, 0x20, 1, 0x41, 0, 0x4c, 0x0d, 0, 0x03, 0x40, 0x20, 3, 0x20, 0, 0xfb, 0x0f,
+        0x6a, 0x20, 2, 0x6a, 0x21, 3, 0x20, 2, 0x41, 1, 0x6a, 0x22, 2, 0x20, 1, 0x48, 0x0d, 0,
+        0x0b, 0x0b, 0x20, 3,
+    ];
+
+    // Func 2 (type 5): `nullable_0trip_inner(a: (ref null 0), n: i32) -> i32`
+    // NO null check before loop! `a` is nullable `(ref null 0)` -> `array.len(a)` MUST NOT hoist
+    // before the `n <= 0` guard, so `(null, 0)` returns 0 without trapping while `(null, 1)` traps!
+    let f2 = vec![
+        0x02, 0x40, 0x20, 1, 0x41, 0, 0x4c, 0x0d, 0, 0x03, 0x40, 0x20, 3, 0x20, 0, 0xfb, 0x0f,
+        0x6a, 0x21, 3, 0x20, 2, 0x41, 1, 0x6a, 0x22, 2, 0x20, 1, 0x48, 0x0d, 0, 0x0b, 0x0b, 0x20,
+        3,
+    ];
+
+    // Func 3 (type 6, export `run_hoist_churn`): allocates arr=[10,20,30,40], desc=(7), box=(100, arr, desc), calls f0(box, n)
+    let f3 = vec![
+        0x41, 0xe4, 0x00, // 100
+        0x41, 10, 0x41, 20, 0x41, 30, 0x41, 40, 0xfb, 0x08, 0, 4, // arr = [10,20,30,40]
+        0x41, 7, 0xfb, 0x00, 2, // desc = Desc(7) with exact type `(ref (exact 2))`
+        0xfb, 32, 1, // struct.new_desc 1 (100, arr, desc)
+        0x20, 0, 0x10, 0, // call hoist_nonnull_inner(box, n)
+    ];
+
+    // Func 4 (type 6, export `run_guard_hoist`): n < 0 passes null -> -1; else passes len-5 array!
+    let f4 = vec![
+        0x20, 0, 0x41, 0, 0x48, 0x04, 0x7f, // if n < 0
+        0xd0, 0, 0x41, 4, 0x10, 1, // call guard_hoist_inner(null, 4) -> -1
+        0x05, 0x41, 9, 0x41, 5, 0xfb, 0x06, 0, // array.new 0 (9, 5)
+        0x20, 0, 0x10, 1, // call guard_hoist_inner(arr, n)
+        0x0b,
+    ];
+
+    // Func 5 (type 6, export `run_nullable_0trip`):
+    // mode == 0 -> nullable_0trip_inner(null, 0) == 0 (NO TRAP!)
+    // mode == 1 -> nullable_0trip_inner(null, 1) -> TRAPS null deref!
+    // mode >= 2 -> nullable_0trip_inner(array.new(0, 5), mode) == 5 * mode
+    let f5 = vec![
+        0x20, 0, 0x45, 0x04, 0x7f, // if mode == 0
+        0xd0, 0, 0x41, 0, 0x10, 2, 0x05, 0x20, 0, 0x41, 1, 0x46, 0x04, 0x7f, // if mode == 1
+        0xd0, 0, 0x41, 1, 0x10, 2, 0x05, 0x41, 0, 0x41, 5, 0xfb, 0x06, 0, 0x20, 0, 0x10, 2, 0x0b,
+        0x0b,
+    ];
+
+    let wasm = wasm_module(&[
+        section(1, &tsec),
+        func_sec(&[4, 5, 5, 6, 6, 6]),
+        gsec,
+        export_sec(&[
+            ("run_hoist_churn", 0, 3),
+            ("run_guard_hoist", 0, 4),
+            ("run_nullable_0trip", 0, 5),
+        ]),
+        code_sec(&[
+            enc_gc_body(&[(2, &[0x7f]), (1, &[0x63, 0]), (1, &[0x7f])], &f0),
+            enc_gc_body(&[(2, &[0x7f])], &f1),
+            enc_gc_body(&[(2, &[0x7f])], &f2),
+            enc_gc_body(&[], &f3),
+            enc_gc_body(&[], &f4),
+            enc_gc_body(&[], &f5),
+        ]),
+    ]);
+
+    // 1. Inspect Stage 2 IR of funcs 0, 1, 2 directly and verify hoisting + 0-trip soundness + regalloc!
+    let val = wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits())
+        .expect("validate gc licm wasm");
+    let module = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None)
+        .expect("admit gc licm module");
+    let mut irs: Vec<_> = (0..6)
+        .map(|fi| lower_wasm_to_ir(val.decoded(), &module, fi).unwrap())
+        .collect();
+    let effects = compute_module_effects(&irs, &module, None).unwrap();
+    for ir in &mut irs {
+        optimize_func_stage2(ir, &module, &effects, None).unwrap();
+        verify_ir(ir, &module).unwrap();
+        let cfg = AllocConfig {
+            allow_r12: true,
+            allow_r13: true,
+            allow_r14: true,
+            is_store: true,
+            coalesce_joins: true,
+            ..AllocConfig::default()
+        }
+        .for_function(ir);
+        let alloc = allocate_with_config(ir, cfg, None).unwrap();
+        verify_alloc_with_config(ir, &alloc, cfg).unwrap();
+    }
+
+    let loop_blocks = |ir: &crate::x64::ir::IrFunc| -> std::collections::HashSet<u32> {
+        let dom = crate::x64::opt::CfgDom::compute_with_budget(ir, None).unwrap();
+        let mut out = std::collections::HashSet::new();
+        for (bi, bb) in ir.blocks.iter().enumerate() {
+            let b = bi as u32;
+            bb.term.for_each_succ(&ir.br_tables, |succ| {
+                if dom.dominates(succ.0, b) {
+                    let mut wl = vec![b];
+                    out.insert(succ.0);
+                    while let Some(u) = wl.pop() {
+                        if out.insert(u) && u != succ.0 {
+                            for &p in dom.preds(u) {
+                                wl.push(p);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        out
+    };
+
+    // Func 0 (`hoist_nonnull_inner`): StructGet (both scalar AND traced non-null array AND desc tag),
+    // RefGetDesc, and chained ArrayLen MUST ALL be hoisted out of the loop!
+    let f0_loop = loop_blocks(&irs[0]);
+    assert!(!f0_loop.is_empty(), "func 0 must retain its loop");
+    for &b in &f0_loop {
+        for ins in &irs[0].blocks[b as usize].insts {
+            assert!(
+                !matches!(
+                    ins.op,
+                    Op::ArrayLen(_) | Op::RefGetDesc { .. } | Op::StructGet { .. }
+                ),
+                "func 0 loop block bb{b} still contains hoistable GC op: {:?}",
+                ins.op
+            );
+        }
+    }
+
+    // Func 1 (`guard_hoist_inner`): dominating `ref.is_null` branch proves `a` non-null -> ArrayLen hoisted!
+    let f1_loop = loop_blocks(&irs[1]);
+    assert!(!f1_loop.is_empty(), "func 1 must retain its loop");
+    for &b in &f1_loop {
+        for ins in &irs[1].blocks[b as usize].insts {
+            assert!(
+                !matches!(ins.op, Op::ArrayLen(_)),
+                "func 1 loop block bb{b} failed to hoist ArrayLen past dominating null guard"
+            );
+        }
+    }
+
+    // Func 2 (`nullable_0trip_inner`): `a` is nullable and NOT null-checked before loop -> ArrayLen MUST STAY IN LOOP!
+    let f2_loop = loop_blocks(&irs[2]);
+    assert!(!f2_loop.is_empty(), "func 2 must retain its loop");
+    let f2_loop_array_len = f2_loop.iter().any(|&b| {
+        irs[2].blocks[b as usize]
+            .insts
+            .iter()
+            .any(|ins| matches!(ins.op, Op::ArrayLen(_)))
+    });
+    assert!(
+        f2_loop_array_len,
+        "func 2 MUST NOT hoist nullable ArrayLen out of a potentially 0-trip loop!"
+    );
+
+    // 2. Native x86-64 differential oracle against `wtime-runtime` under tiny 4 KiB Cheney GC heap!
+    //    `run_hoist_churn(250)` allocates >10 KiB of churn across 250 iterations, triggering repeated
+    //    Cheney GC collections while hoisted traced `arr` and `desc` remain live across safepoints!
+    let calls = vec![
+        c("run_hoist_churn", ArgSpec::I32(0)),
+        c("run_hoist_churn", ArgSpec::I32(1)),
+        c("run_hoist_churn", ArgSpec::I32(8)),
+        c("run_hoist_churn", ArgSpec::I32(250)),
+        c("run_guard_hoist", ArgSpec::I32(-1)),
+        c("run_guard_hoist", ArgSpec::I32(0)),
+        c("run_guard_hoist", ArgSpec::I32(10)),
+        c("run_nullable_0trip", ArgSpec::I32(0)), // null + 0 trips -> 0 (NO TRAP!)
+        c("run_nullable_0trip", ArgSpec::I32(1)), // null + 1 trip  -> TRAP!
+        c("run_nullable_0trip", ArgSpec::I32(4)), // valid array    -> 20
+    ];
+    assert_oracle_matrix_with_gc_heap("x64_gc_licm_4kib", &wasm, &calls, &[], &[], 4096, 0);
+
+    // 3. `x64-inc` cold-vs-warm byte-identical ELF parity on StoreCdylib!
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-gc-licm-inc");
+    let cache_dir = root.0.join("x64-inc");
+    let opts = X64CompileOptions {
+        target: X64Target::StoreCdylib,
+        opt: true,
+        verify: true,
+        inc_cache_dir: Some(cache_dir),
+        cache_key_salt: Some([0x4cu8; 32]),
+        ..Default::default()
+    };
+    let cold_so = compile_wasm_to_x64_so(&wasm, &opts).unwrap();
+    let warm_so = compile_wasm_to_x64_so(&wasm, &opts).unwrap();
+    assert_eq!(
+        cold_so, warm_so,
+        "x64-inc cold vs warm GC LICM ELF must be byte-identical"
+    );
+}

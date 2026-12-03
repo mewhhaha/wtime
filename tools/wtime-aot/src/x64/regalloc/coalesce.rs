@@ -1,8 +1,10 @@
-//! Color block arguments and parameters together after linear scan. These assignments are
-//! finalized before frame offsets, parallel moves, and precise GC maps are constructed.
+//! Color block arguments, parameters, `Op::Copy`, and 2-address ALU register-tie edges
+//! together after linear scan (for both GP and XMM registers, including pairwise common-register
+//! coalescing). All assignments are finalized before callee-saved masks, frame offsets, parallel
+//! moves, and precise GC root maps are constructed.
 use std::collections::BTreeMap;
 
-use super::{Gp, Interval, Loc, Ty};
+use super::{Gp, Interval, Loc, Ty, Xmm};
 
 // Coloring is optional. Oversized functions and expensive interference graphs keep their
 // original assignment. These bounds cover per-value scratch, edge vectors, live segment
@@ -11,17 +13,25 @@ const MAX_VALUES: usize = 131_072;
 const MAX_EDGES: usize = 262_144;
 const MAX_SEGMENTS: usize = 262_144;
 const MAX_WORK: usize = 16_000_000;
+const XMM_CALLEE_MASK: u32 = 0x3f00; // Xmm8..Xmm13
 
 pub(super) struct JoinEdges {
+    /// True copy & block-param join edges (used for GP/XMM register coalescing AND spill packing).
     edges: Vec<(u32, u32, u32)>,
+    /// Lower-priority 2-address ALU operand-to-result tie edges (GP/XMM register coalescing only).
+    tie_edges: Vec<(u32, u32, u32)>,
     active: bool,
+    ties_active: bool,
 }
 
 impl JoinEdges {
     pub(super) fn new(enabled: bool, values: usize) -> Self {
+        let ok = enabled && values <= MAX_VALUES;
         Self {
             edges: Vec::new(),
-            active: enabled && values <= MAX_VALUES,
+            tie_edges: Vec::new(),
+            active: ok,
+            ties_active: ok,
         }
     }
 
@@ -34,6 +44,18 @@ impl JoinEdges {
             self.active = false;
         } else {
             self.edges.push((parameter, argument, weight));
+        }
+    }
+
+    pub(super) fn add_tie(&mut self, dst: u32, src: u32, weight: u32) {
+        if !self.ties_active || dst == src {
+            return;
+        }
+        if self.tie_edges.len() == MAX_EDGES {
+            self.tie_edges.clear();
+            self.ties_active = false;
+        } else {
+            self.tie_edges.push((dst, src, weight));
         }
     }
 }
@@ -75,6 +97,40 @@ fn fits(occupied: &Occupied, iv: &Interval, pool: &[(u32, u32)], work: &mut Work
     }))
 }
 
+fn intervals_disjoint(
+    a: &Interval,
+    b: &Interval,
+    pool: &[(u32, u32)],
+    work: &mut Work,
+) -> Option<bool> {
+    let fa = [(a.start, a.end)];
+    let fb = [(b.start, b.end)];
+    let sa = segments(a, pool, &fa);
+    let sb = segments(b, pool, &fb);
+    work.take(sa.len() + sb.len())?;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < sa.len() && j < sb.len() {
+        let (as0, ae0) = sa[i];
+        let (bs0, be0) = sb[j];
+        if as0 == ae0 {
+            i += 1;
+            continue;
+        }
+        if bs0 == be0 {
+            j += 1;
+            continue;
+        }
+        if ae0 <= bs0 {
+            i += 1;
+        } else if be0 <= as0 {
+            j += 1;
+        } else {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 fn mark(occupied: &mut Occupied, iv: &Interval, pool: &[(u32, u32)], add: bool) -> Option<()> {
     for &(start, end) in segments(iv, pool, &[(iv.start, iv.end)]) {
         if start == end {
@@ -91,16 +147,40 @@ fn mark(occupied: &mut Occupied, iv: &Interval, pool: &[(u32, u32)], add: bool) 
     Some(())
 }
 
-fn recolor_registers(
+#[inline]
+fn gp_allowed_for(iv: &Interval, reg: Gp, gp_pool_mask: u16, gp_callee_mask: u16) -> bool {
+    let bit = 1u16 << reg.id();
+    (gp_pool_mask & bit) != 0
+        && (iv.clob_gp & bit) == 0
+        && !(iv.remat.is_some() && !iv.remat_hoisted && (gp_callee_mask & bit) != 0)
+}
+
+#[inline]
+fn xmm_allowed_for(iv: &Interval, reg: Xmm, xmm_pool_mask: u32) -> bool {
+    let bit = 1u32 << reg.id();
+    (xmm_pool_mask & bit) != 0
+        && (iv.clob_xmm & bit) == 0
+        && !(iv.remat.is_some() && (XMM_CALLEE_MASK & bit) != 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recolor_gp_registers(
     gps: &[Interval],
     pool: &[(u32, u32)],
-    edges: &[(u32, u32, u32)],
+    copy_edges: &[(u32, u32, u32)],
+    tie_edges: &[(u32, u32, u32)],
+    gp_pool: &[Gp],
+    gp_callee_mask: u16,
     abi: &[Option<Gp>],
     locs: &mut [Loc],
     work: &mut Work,
 ) -> Option<()> {
-    let mut incoming = vec![Vec::new(); locs.len()];
-    for &(p, a, weight) in edges {
+    if gps.is_empty() || gp_pool.is_empty() {
+        return Some(());
+    }
+    let gp_pool_mask = gp_pool.iter().fold(0u16, |m, g| m | (1u16 << g.id()));
+    let mut incoming: Vec<Vec<(u32, u32)>> = vec![Vec::new(); locs.len()];
+    for &(p, a, weight) in copy_edges.iter().chain(tie_edges.iter()) {
         incoming[p as usize].push((a, weight));
         incoming[a as usize].push((p, weight));
     }
@@ -111,64 +191,438 @@ fn recolor_registers(
             pinned[base_val.0 as usize] = true;
         }
     }
-    for iv in gps {
+    let mut val_to_iv = vec![u32::MAX; locs.len()];
+    for (idx, iv) in gps.iter().enumerate() {
+        val_to_iv[iv.val as usize] = idx as u32;
         if let Loc::Gp(g) = locs[iv.val as usize] {
             mark(&mut occupied[g.id() as usize], iv, pool, true)?;
         }
     }
-    for _ in 0..3 {
-        let mut changed = false;
-        for iv in gps {
-            let index = iv.val as usize;
-            let Loc::Gp(current) = locs[index] else {
-                continue;
-            };
-            if pinned[index] || incoming[index].is_empty() {
-                continue;
-            }
-            // Count all incident edge copies, including existing agreements, before moving
-            // a register. Physical operands of rematerialized addresses keep their binding.
-            let mut votes: Vec<(Loc, u64)> = Vec::new();
-            for &(other, weight) in &incoming[index] {
-                let other = locs[other as usize];
-                work.take(1 + votes.len())?;
-                if let Some((_, total)) = votes.iter_mut().find(|(l, _)| *l == other) {
-                    *total += u64::from(weight);
-                } else {
-                    votes.push((other, u64::from(weight)));
-                }
-            }
-            if let Some(hint) = abi[index]
-                && let Some((_, w)) = votes.iter_mut().find(|(l, _)| *l == Loc::Gp(hint))
-            {
-                *w += 2;
-            }
-            let current_votes = votes
-                .iter()
-                .find(|(l, _)| *l == Loc::Gp(current))
-                .map_or(0, |(_, w)| *w);
-            super::super::sort::sort_by_u64_u64_key(&mut votes, |&(_, w)| (u64::MAX - w, 0));
-            for (other, w) in votes {
-                if w <= current_votes {
-                    break;
-                }
-                let Loc::Gp(reg) = other else {
+
+    let run_single_pass = |max_iters: usize,
+                           occupied: &mut [Occupied; 16],
+                           locs: &mut [Loc],
+                           work: &mut Work|
+     -> Option<()> {
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for iv in gps {
+                let index = iv.val as usize;
+                let Loc::Gp(current) = locs[index] else {
                     continue;
                 };
-                if iv.clob_gp & (1 << reg.id()) != 0
-                    || !fits(&occupied[reg.id() as usize], iv, pool, work)?
-                {
+                if pinned[index] || incoming[index].is_empty() {
                     continue;
                 }
-                mark(&mut occupied[current.id() as usize], iv, pool, false)?;
-                mark(&mut occupied[reg.id() as usize], iv, pool, true)?;
-                locs[index] = Loc::Gp(reg);
-                changed = true;
+                // Count all incident edge copies, including existing agreements, before moving
+                // a register. Physical operands of rematerialized addresses keep their binding.
+                let mut votes: Vec<(Loc, u64)> = Vec::new();
+                for &(other, weight) in &incoming[index] {
+                    let other = locs[other as usize];
+                    work.take(1 + votes.len())?;
+                    if let Some((_, total)) = votes.iter_mut().find(|(l, _)| *l == other) {
+                        *total += u64::from(weight);
+                    } else {
+                        votes.push((other, u64::from(weight)));
+                    }
+                }
+                if let Some(hint) = abi[index]
+                    && let Some((_, w)) = votes.iter_mut().find(|(l, _)| *l == Loc::Gp(hint))
+                {
+                    *w += 2;
+                }
+                let current_votes = votes
+                    .iter()
+                    .find(|(l, _)| *l == Loc::Gp(current))
+                    .map_or(0, |(_, w)| *w);
+                super::super::sort::sort_by_u64_u64_key(&mut votes, |&(_, w)| (u64::MAX - w, 0));
+                for (other, w) in votes {
+                    if w <= current_votes {
+                        break;
+                    }
+                    let Loc::Gp(reg) = other else {
+                        continue;
+                    };
+                    if !gp_allowed_for(iv, reg, gp_pool_mask, gp_callee_mask)
+                        || !fits(&occupied[reg.id() as usize], iv, pool, work)?
+                    {
+                        continue;
+                    }
+                    mark(&mut occupied[current.id() as usize], iv, pool, false)?;
+                    mark(&mut occupied[reg.id() as usize], iv, pool, true)?;
+                    locs[index] = Loc::Gp(reg);
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
                 break;
             }
         }
-        if !changed {
-            break;
+        Some(())
+    };
+
+    run_single_pass(3, &mut occupied, locs, work)?;
+
+    // Pairwise common-register coalescing: when `u` (in `ru`) and `v` (in `rv`) are disjoint
+    // across a copy/phi/tie edge and neither fits directly in the other's register, move BOTH
+    // onto a 3rd allocatable GP register `cand` free across both lifetimes when net weighted
+    // edge agreements strictly improve without adding cold callee-saved pushes.
+    let mut pair_weights: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+    for &(a, b, w) in copy_edges.iter().chain(tie_edges.iter()) {
+        if a == b || pinned[a as usize] || pinned[b as usize] {
+            continue;
+        }
+        if matches!(locs[a as usize], Loc::Gp(_))
+            && matches!(locs[b as usize], Loc::Gp(_))
+            && locs[a as usize] != locs[b as usize]
+        {
+            *pair_weights.entry((a.min(b), a.max(b))).or_insert(0) += u64::from(w);
+        }
+    }
+    if !pair_weights.is_empty() {
+        let mut pairs: Vec<(u64, u64, u32)> = pair_weights
+            .into_iter()
+            .map(|((u, v), w)| (u64::MAX - w, u64::from(u), v))
+            .collect();
+        super::super::sort::sort_u64_u64_u32(&mut pairs);
+        let mut any_pair_changed = false;
+        for (inv_w, u64_val, v) in pairs {
+            let edge_w = u64::MAX - inv_w;
+            let u = u64_val as u32;
+            let (Loc::Gp(ru), Loc::Gp(rv)) = (locs[u as usize], locs[v as usize]) else {
+                continue;
+            };
+            if ru == rv || pinned[u as usize] || pinned[v as usize] {
+                continue;
+            }
+            let iu_idx = val_to_iv[u as usize];
+            let iv_idx = val_to_iv[v as usize];
+            if iu_idx == u32::MAX || iv_idx == u32::MAX {
+                continue;
+            }
+            let iv_u = &gps[iu_idx as usize];
+            let iv_v = &gps[iv_idx as usize];
+            if !intervals_disjoint(iv_u, iv_v, pool, work)? {
+                continue;
+            }
+            work.take(incoming[u as usize].len() + incoming[v as usize].len() + 1)?;
+            let mut cur_score = 0u64;
+            for &(nbr, w) in &incoming[u as usize] {
+                if nbr != v && locs[nbr as usize] == Loc::Gp(ru) {
+                    cur_score += u64::from(w);
+                }
+            }
+            for &(nbr, w) in &incoming[v as usize] {
+                if nbr != u && locs[nbr as usize] == Loc::Gp(rv) {
+                    cur_score += u64::from(w);
+                }
+            }
+            if abi[u as usize] == Some(ru) {
+                cur_score += 2;
+            }
+            if abi[v as usize] == Some(rv) {
+                cur_score += 2;
+            }
+
+            let mut best: Option<(Gp, u64, u8)> = None;
+            for &cand in gp_pool {
+                if !gp_allowed_for(iv_u, cand, gp_pool_mask, gp_callee_mask)
+                    || !gp_allowed_for(iv_v, cand, gp_pool_mask, gp_callee_mask)
+                {
+                    continue;
+                }
+                let is_callee = (gp_callee_mask & (1u16 << cand.id())) != 0;
+                let already_used = !occupied[cand.id() as usize].is_empty();
+                if is_callee && !already_used && edge_w < 16 {
+                    continue;
+                }
+                work.take(incoming[u as usize].len() + incoming[v as usize].len() + 1)?;
+                let mut new_score = edge_w;
+                for &(nbr, w) in &incoming[u as usize] {
+                    if nbr != v && locs[nbr as usize] == Loc::Gp(cand) {
+                        new_score += u64::from(w);
+                    }
+                }
+                for &(nbr, w) in &incoming[v as usize] {
+                    if nbr != u && locs[nbr as usize] == Loc::Gp(cand) {
+                        new_score += u64::from(w);
+                    }
+                }
+                if abi[u as usize] == Some(cand) {
+                    new_score += 2;
+                }
+                if abi[v as usize] == Some(cand) {
+                    new_score += 2;
+                }
+                if new_score <= cur_score {
+                    continue;
+                }
+                let gain = new_score - cur_score;
+                let pref = u8::from(!is_callee || already_used);
+                if let Some((_, best_gain, best_pref)) = best
+                    && (gain, pref) <= (best_gain, best_pref)
+                {
+                    continue;
+                }
+                let fits_both = if cand == ru {
+                    fits(&occupied[ru.id() as usize], iv_v, pool, work)?
+                } else if cand == rv {
+                    fits(&occupied[rv.id() as usize], iv_u, pool, work)?
+                } else {
+                    fits(&occupied[cand.id() as usize], iv_u, pool, work)?
+                        && fits(&occupied[cand.id() as usize], iv_v, pool, work)?
+                };
+                if fits_both {
+                    best = Some((cand, gain, pref));
+                }
+            }
+            if let Some((cand, _, _)) = best {
+                if cand != ru {
+                    mark(&mut occupied[ru.id() as usize], iv_u, pool, false)?;
+                    mark(&mut occupied[cand.id() as usize], iv_u, pool, true)?;
+                    locs[u as usize] = Loc::Gp(cand);
+                }
+                if cand != rv {
+                    mark(&mut occupied[rv.id() as usize], iv_v, pool, false)?;
+                    mark(&mut occupied[cand.id() as usize], iv_v, pool, true)?;
+                    locs[v as usize] = Loc::Gp(cand);
+                }
+                any_pair_changed = true;
+            }
+        }
+        if any_pair_changed {
+            run_single_pass(1, &mut occupied, locs, work)?;
+        }
+    }
+    Some(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recolor_xmm_registers(
+    fps: &[Interval],
+    pool: &[(u32, u32)],
+    copy_edges: &[(u32, u32, u32)],
+    tie_edges: &[(u32, u32, u32)],
+    xmm_pool: &[Xmm],
+    abi_xmm: &[Option<Xmm>],
+    locs: &mut [Loc],
+    work: &mut Work,
+) -> Option<()> {
+    if fps.is_empty() || xmm_pool.is_empty() {
+        return Some(());
+    }
+    let xmm_pool_mask = xmm_pool.iter().fold(0u32, |m, x| m | (1u32 << x.id()));
+    let mut incoming: Vec<Vec<(u32, u32)>> = vec![Vec::new(); locs.len()];
+    let mut any_xmm_edge = false;
+    for &(p, a, weight) in copy_edges.iter().chain(tie_edges.iter()) {
+        if matches!(locs[p as usize], Loc::Xmm(_)) || matches!(locs[a as usize], Loc::Xmm(_)) {
+            incoming[p as usize].push((a, weight));
+            incoming[a as usize].push((p, weight));
+            any_xmm_edge = true;
+        }
+    }
+    if !any_xmm_edge {
+        return Some(());
+    }
+    let mut occupied: [Occupied; 32] = std::array::from_fn(|_| Occupied::new());
+    let mut val_to_iv = vec![u32::MAX; locs.len()];
+    for (idx, iv) in fps.iter().enumerate() {
+        val_to_iv[iv.val as usize] = idx as u32;
+        if let Loc::Xmm(x) = locs[iv.val as usize] {
+            mark(&mut occupied[x.id() as usize], iv, pool, true)?;
+        }
+    }
+
+    let run_single_pass = |max_iters: usize,
+                           occupied: &mut [Occupied; 32],
+                           locs: &mut [Loc],
+                           work: &mut Work|
+     -> Option<()> {
+        for _ in 0..max_iters {
+            let mut changed = false;
+            for iv in fps {
+                let index = iv.val as usize;
+                let Loc::Xmm(current) = locs[index] else {
+                    continue;
+                };
+                if incoming[index].is_empty() {
+                    continue;
+                }
+                let mut votes: Vec<(Loc, u64)> = Vec::new();
+                for &(other, weight) in &incoming[index] {
+                    let other = locs[other as usize];
+                    work.take(1 + votes.len())?;
+                    if let Some((_, total)) = votes.iter_mut().find(|(l, _)| *l == other) {
+                        *total += u64::from(weight);
+                    } else {
+                        votes.push((other, u64::from(weight)));
+                    }
+                }
+                if let Some(hint) = abi_xmm[index]
+                    && let Some((_, w)) = votes.iter_mut().find(|(l, _)| *l == Loc::Xmm(hint))
+                {
+                    *w += 2;
+                }
+                let current_votes = votes
+                    .iter()
+                    .find(|(l, _)| *l == Loc::Xmm(current))
+                    .map_or(0, |(_, w)| *w);
+                super::super::sort::sort_by_u64_u64_key(&mut votes, |&(_, w)| (u64::MAX - w, 0));
+                for (other, w) in votes {
+                    if w <= current_votes {
+                        break;
+                    }
+                    let Loc::Xmm(reg) = other else {
+                        continue;
+                    };
+                    if !xmm_allowed_for(iv, reg, xmm_pool_mask)
+                        || !fits(&occupied[reg.id() as usize], iv, pool, work)?
+                    {
+                        continue;
+                    }
+                    mark(&mut occupied[current.id() as usize], iv, pool, false)?;
+                    mark(&mut occupied[reg.id() as usize], iv, pool, true)?;
+                    locs[index] = Loc::Xmm(reg);
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Some(())
+    };
+
+    run_single_pass(3, &mut occupied, locs, work)?;
+
+    // Pairwise common-register XMM coalescing (avoids loop-backedge `movsd`/`movaps`).
+    let mut pair_weights: BTreeMap<(u32, u32), u64> = BTreeMap::new();
+    for &(a, b, w) in copy_edges.iter().chain(tie_edges.iter()) {
+        if a == b {
+            continue;
+        }
+        if matches!(locs[a as usize], Loc::Xmm(_))
+            && matches!(locs[b as usize], Loc::Xmm(_))
+            && locs[a as usize] != locs[b as usize]
+        {
+            *pair_weights.entry((a.min(b), a.max(b))).or_insert(0) += u64::from(w);
+        }
+    }
+    if !pair_weights.is_empty() {
+        let mut pairs: Vec<(u64, u64, u32)> = pair_weights
+            .into_iter()
+            .map(|((u, v), w)| (u64::MAX - w, u64::from(u), v))
+            .collect();
+        super::super::sort::sort_u64_u64_u32(&mut pairs);
+        let mut any_pair_changed = false;
+        for (inv_w, u64_val, v) in pairs {
+            let edge_w = u64::MAX - inv_w;
+            let u = u64_val as u32;
+            let (Loc::Xmm(ru), Loc::Xmm(rv)) = (locs[u as usize], locs[v as usize]) else {
+                continue;
+            };
+            if ru == rv {
+                continue;
+            }
+            let iu_idx = val_to_iv[u as usize];
+            let iv_idx = val_to_iv[v as usize];
+            if iu_idx == u32::MAX || iv_idx == u32::MAX {
+                continue;
+            }
+            let iv_u = &fps[iu_idx as usize];
+            let iv_v = &fps[iv_idx as usize];
+            if !intervals_disjoint(iv_u, iv_v, pool, work)? {
+                continue;
+            }
+            work.take(incoming[u as usize].len() + incoming[v as usize].len() + 1)?;
+            let mut cur_score = 0u64;
+            for &(nbr, w) in &incoming[u as usize] {
+                if nbr != v && locs[nbr as usize] == Loc::Xmm(ru) {
+                    cur_score += u64::from(w);
+                }
+            }
+            for &(nbr, w) in &incoming[v as usize] {
+                if nbr != u && locs[nbr as usize] == Loc::Xmm(rv) {
+                    cur_score += u64::from(w);
+                }
+            }
+            if abi_xmm[u as usize] == Some(ru) {
+                cur_score += 2;
+            }
+            if abi_xmm[v as usize] == Some(rv) {
+                cur_score += 2;
+            }
+
+            let mut best: Option<(Xmm, u64, u8)> = None;
+            for &cand in xmm_pool {
+                if !xmm_allowed_for(iv_u, cand, xmm_pool_mask)
+                    || !xmm_allowed_for(iv_v, cand, xmm_pool_mask)
+                {
+                    continue;
+                }
+                let is_callee = (XMM_CALLEE_MASK & (1u32 << cand.id())) != 0;
+                let already_used = !occupied[cand.id() as usize].is_empty();
+                if is_callee && !already_used && edge_w < 64 {
+                    continue;
+                }
+                work.take(incoming[u as usize].len() + incoming[v as usize].len() + 1)?;
+                let mut new_score = edge_w;
+                for &(nbr, w) in &incoming[u as usize] {
+                    if nbr != v && locs[nbr as usize] == Loc::Xmm(cand) {
+                        new_score += u64::from(w);
+                    }
+                }
+                for &(nbr, w) in &incoming[v as usize] {
+                    if nbr != u && locs[nbr as usize] == Loc::Xmm(cand) {
+                        new_score += u64::from(w);
+                    }
+                }
+                if abi_xmm[u as usize] == Some(cand) {
+                    new_score += 2;
+                }
+                if abi_xmm[v as usize] == Some(cand) {
+                    new_score += 2;
+                }
+                if new_score <= cur_score {
+                    continue;
+                }
+                let gain = new_score - cur_score;
+                let pref = u8::from(!is_callee || already_used);
+                if let Some((_, best_gain, best_pref)) = best
+                    && (gain, pref) <= (best_gain, best_pref)
+                {
+                    continue;
+                }
+                let fits_both = if cand == ru {
+                    fits(&occupied[ru.id() as usize], iv_v, pool, work)?
+                } else if cand == rv {
+                    fits(&occupied[rv.id() as usize], iv_u, pool, work)?
+                } else {
+                    fits(&occupied[cand.id() as usize], iv_u, pool, work)?
+                        && fits(&occupied[cand.id() as usize], iv_v, pool, work)?
+                };
+                if fits_both {
+                    best = Some((cand, gain, pref));
+                }
+            }
+            if let Some((cand, _, _)) = best {
+                if cand != ru {
+                    mark(&mut occupied[ru.id() as usize], iv_u, pool, false)?;
+                    mark(&mut occupied[cand.id() as usize], iv_u, pool, true)?;
+                    locs[u as usize] = Loc::Xmm(cand);
+                }
+                if cand != rv {
+                    mark(&mut occupied[rv.id() as usize], iv_v, pool, false)?;
+                    mark(&mut occupied[cand.id() as usize], iv_v, pool, true)?;
+                    locs[v as usize] = Loc::Xmm(cand);
+                }
+                any_pair_changed = true;
+            }
+        }
+        if any_pair_changed {
+            run_single_pass(1, &mut occupied, locs, work)?;
         }
     }
     Some(())
@@ -308,12 +762,17 @@ pub(super) fn apply(
     pool: &[(u32, u32)],
     locs: &mut Vec<Loc>,
     uses: &[u32],
-    abi: &[Option<Gp>],
+    gp_pool: &[Gp],
+    gp_callee_mask: u16,
+    abi_gp: &[Option<Gp>],
+    xmm_pool: &[Xmm],
+    abi_xmm: &[Option<Xmm>],
     spill_limit: i64,
     frame: &mut i32,
 ) {
-    if !edges.active
-        || edges.edges.is_empty()
+    let has_copy = edges.active && !edges.edges.is_empty();
+    let has_tie = edges.ties_active && !edges.tie_edges.is_empty();
+    if (!has_copy && !has_tie)
         || gps
             .len()
             .saturating_add(fps.len())
@@ -322,19 +781,44 @@ pub(super) fn apply(
     {
         return;
     }
+    let copy_slice: &[(u32, u32, u32)] = if has_copy { &edges.edges } else { &[] };
+    let tie_slice: &[(u32, u32, u32)] = if has_tie { &edges.tie_edges } else { &[] };
     // Publish only a complete coloring. Frame size and location table always use the same
     // assignment, including when the bounded optional search runs out of work.
     let mut tentative = locs.clone();
     let mut work = Work(MAX_WORK);
-    if recolor_registers(gps, pool, &edges.edges, abi, &mut tentative, &mut work).is_some() {
-        if *frame == 0 {
+    if recolor_gp_registers(
+        gps,
+        pool,
+        copy_slice,
+        tie_slice,
+        gp_pool,
+        gp_callee_mask,
+        abi_gp,
+        &mut tentative,
+        &mut work,
+    )
+    .is_some()
+        && recolor_xmm_registers(
+            fps,
+            pool,
+            copy_slice,
+            tie_slice,
+            xmm_pool,
+            abi_xmm,
+            &mut tentative,
+            &mut work,
+        )
+        .is_some()
+    {
+        if *frame == 0 || copy_slice.is_empty() {
             *locs = tentative;
         } else if let Some(bytes) = pack_spills(
             gps,
             fps,
             pool,
             &mut tentative,
-            &edges.edges,
+            copy_slice,
             uses,
             *frame,
             &mut work,
@@ -390,11 +874,96 @@ mod tests {
             &[],
             &mut locs,
             &[1; 4],
+            &[Gp::Rax, Gp::Rcx, Gp::Rdx],
+            0,
+            &[None; 4],
+            &[],
             &[None; 4],
             i64::MAX,
             &mut frame,
         );
         assert_eq!(frame, 16);
         assert_eq!(locs, original);
+    }
+
+    #[test]
+    fn pairwise_common_register_coalesces_blocked_gp_and_xmm_pairs() {
+        // GP: v0 (Rax, [0, 4)) and v1 (Rcx, [4, 8)) are joined by a loop-weight edge.
+        // v2 (Rcx, [0, 3)) blocks v0 from taking Rcx; v3 (Rax, [5, 8)) blocks v1 from taking Rax.
+        // Single-sided recoloring cannot coalesce v0 & v1, but pairwise coalescing moves BOTH to Rdx!
+        let gp_ivs = [
+            interval(0, 0, 4),
+            interval(1, 4, 8),
+            interval(2, 0, 3),
+            interval(3, 5, 8),
+        ];
+        let mut locs = vec![
+            Loc::Gp(Gp::Rax),
+            Loc::Gp(Gp::Rcx),
+            Loc::Gp(Gp::Rcx),
+            Loc::Gp(Gp::Rax),
+        ];
+        let mut frame = 0;
+        let mut edges = JoinEdges::new(true, 4);
+        edges.add(0, 1, 64);
+        apply(
+            edges,
+            &gp_ivs,
+            &[],
+            &[],
+            &mut locs,
+            &[2; 4],
+            &[Gp::Rax, Gp::Rcx, Gp::Rdx],
+            0,
+            &[None; 4],
+            &[],
+            &[None; 4],
+            i64::MAX,
+            &mut frame,
+        );
+        assert_eq!(
+            locs[0], locs[1],
+            "pairwise coalescing must unify blocked disjoint GP endpoints onto shared Rdx"
+        );
+        assert_eq!(locs[0], Loc::Gp(Gp::Rdx));
+
+        // XMM: same blocked-pair scenario on f64 intervals -> unified onto Xmm2!
+        let mut fp_ivs = [
+            interval(0, 0, 4),
+            interval(1, 4, 8),
+            interval(2, 0, 3),
+            interval(3, 5, 8),
+        ];
+        for iv in &mut fp_ivs {
+            iv.ty = Ty::F64;
+        }
+        let mut fp_locs = vec![
+            Loc::Xmm(Xmm::Xmm0),
+            Loc::Xmm(Xmm::Xmm1),
+            Loc::Xmm(Xmm::Xmm1),
+            Loc::Xmm(Xmm::Xmm0),
+        ];
+        let mut fp_edges = JoinEdges::new(true, 4);
+        fp_edges.add(0, 1, 64);
+        apply(
+            fp_edges,
+            &[],
+            &fp_ivs,
+            &[],
+            &mut fp_locs,
+            &[2; 4],
+            &[],
+            0,
+            &[None; 4],
+            &[Xmm::Xmm0, Xmm::Xmm1, Xmm::Xmm2],
+            &[None; 4],
+            i64::MAX,
+            &mut frame,
+        );
+        assert_eq!(
+            fp_locs[0], fp_locs[1],
+            "pairwise coalescing must unify blocked disjoint XMM endpoints onto shared Xmm2"
+        );
+        assert_eq!(fp_locs[0], Loc::Xmm(Xmm::Xmm2));
     }
 }

@@ -2589,6 +2589,12 @@ impl<'a> Lower<'a> {
             | Op::PgoFuncEnter(..)
             | Op::PgoRecordCi { .. }
             | Op::CiCheckTarget { .. } => self.emit_call_inst(res, op)?,
+            Op::ContNew { .. }
+            | Op::ContBind { .. }
+            | Op::ContSuspend { .. }
+            | Op::ContSwitch { .. }
+            | Op::ContResume { .. }
+            | Op::ContReadResult { .. } => self.emit_cont_inst(res, op)?,
             Op::GcNull
             | Op::ExternNull
             | Op::GcConstI31(..)

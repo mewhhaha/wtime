@@ -1,7 +1,7 @@
 use super::{
     ByteMaskCombine, CmpBranchKind, CmpOp, FloatBinOp, FloatUnOp, GcFieldLoadKind, GcHeapTarget,
     IntBinOp, LoadKind, SimdLaneKind, SimdSplatKind, StoreKind, TruncOp, Ty, Val, ValRange,
-    VecElemKind, VecReduceKind,
+    ValRefKind, VecElemKind, VecReduceKind,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -708,7 +708,74 @@ pub enum Op {
         offset: u64,
     },
 
+    // ---- Wasm stack-switching (`0xe0..=0xe6`, StoreCdylib only) ----
+    /// `cont.new $cont_ty` (`0xe0`): allocates a suspended continuation handle (`I64`) from `func_ref`.
+    ContNew {
+        cont_ty: u32,
+        func_ref: Val,
+    },
+    /// `cont.bind $src_ty $dst_ty` (`0xe1`): binds prefix `args` onto `cont`, returning a new handle (`I64`).
+    ContBind {
+        src_ty: u32,
+        dst_ty: u32,
+        cont: Val,
+        args: ValRange,
+    },
+    /// `suspend $tag` (`0xe2`): suspends the active fiber with `tag` and `args`, writing `out_words`
+    /// resume payload words into the frame continuation buffer (`word_off >= 1`). When `has_catch`
+    /// is true, returns `I32` (`0` = resumed normally, `1` = uncaught exception caught by `try_table`).
+    ContSuspend {
+        tag: u32,
+        args: ValRange,
+        out_words: u16,
+        has_catch: bool,
+    },
+    /// `switch $cont_ty $tag` (`0xe6`): switches to `cont` under `tag` with `args`, writing `out_words`
+    /// peer payload words into the frame continuation buffer (`word_off >= 1`). When `has_catch`
+    /// is true, returns `I32` (`0` = resumed normally, `1` = uncaught exception caught by `try_table`).
+    ContSwitch {
+        cont_ty: u32,
+        tag: u32,
+        cont: Val,
+        args: ValRange,
+        out_words: u16,
+        has_catch: bool,
+    },
+    /// `resume` / `resume_throw` / `resume_throw_ref` (`0xe3..=0xe5`): resumes `cont` with `args`
+    /// and handlers `IrFunc::cont_handlers[handlers_start..handlers_start+handlers_len]`.
+    /// Returns `I32` status (`0` = normal completion, `1..=handlers_len` = `on $tag $label` match,
+    /// `handlers_len + 1` = caught exception when `has_catch == true`). Outputs sit in the frame
+    /// continuation buffer (`word_off >= 1`) and are read by immediately following `Op::ContReadResult`.
+    ContResume {
+        kind: ContResumeKind,
+        cont_ty: u32,
+        cont: Val,
+        args: ValRange,
+        handlers_start: u32,
+        handlers_len: u16,
+        max_out_words: u16,
+        has_catch: bool,
+    },
+    /// Reads one typed result value (`ty`, `ref_kind`) at `word_off` (`>= 1`) from the fixed frame
+    /// continuation transfer buffer immediately after `ContSuspend`/`ContSwitch`/`ContResume`.
+    ContReadResult {
+        word_off: u32,
+        ty: Ty,
+        ref_kind: ValRefKind,
+    },
+
     Trap(u8),
+}
+
+/// Dispatch variant for `Op::ContResume` (`0xe3..=0xe5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContResumeKind {
+    /// `resume` (`0xe3`): passes continuation function parameters.
+    Resume,
+    /// `resume_throw` (`0xe4`): throws local exception tag `exn_tag` inside the resumed continuation.
+    ResumeThrow { exn_tag: u32 },
+    /// `resume_throw_ref` (`0xe5`): throws an existing `exnref` value inside the resumed continuation.
+    ResumeThrowRef,
 }
 
 /// Access width in bytes for Wasm Threads atomic memory operations.
@@ -762,10 +829,31 @@ impl Op {
         )
     }
 
-    /// Returns `true` iff Cheney GC can execute during this instruction (calls or GC allocations).
+    /// Returns `true` iff this instruction invokes `HELPER_STORE_CONT_OP`.
+    #[inline]
+    pub const fn is_cont_call(&self) -> bool {
+        matches!(
+            *self,
+            Op::ContNew { .. }
+                | Op::ContBind { .. }
+                | Op::ContSuspend { .. }
+                | Op::ContSwitch { .. }
+                | Op::ContResume { .. }
+        )
+    }
+
+    /// Returns `true` iff this instruction is any stack-switching continuation IR op.
+    #[inline]
+    pub const fn is_cont_op(&self) -> bool {
+        self.is_cont_call() || matches!(*self, Op::ContReadResult { .. })
+    }
+
+    /// Returns `true` iff Cheney GC can execute during this instruction (calls, continuation ops, or GC allocations).
     #[inline]
     pub const fn is_gc_safepoint(&self) -> bool {
-        matches!(*self, Op::Call { .. } | Op::CallIndirect { .. }) || self.is_gc_alloc()
+        matches!(*self, Op::Call { .. } | Op::CallIndirect { .. })
+            || self.is_gc_alloc()
+            || self.is_cont_call()
     }
 
     /// Returns `true` iff this instruction is any Wasm GC opcode (`0xd3`, `0xfb00..=0xfb1e`, or GC null/i31 const).
@@ -902,6 +990,12 @@ impl Op {
             | Op::AtomicCmpxchg { .. }
             | Op::AtomicWait { .. }
             | Op::AtomicNotify { .. }
+            | Op::ContNew { .. }
+            | Op::ContBind { .. }
+            | Op::ContSuspend { .. }
+            | Op::ContSwitch { .. }
+            | Op::ContResume { .. }
+            | Op::ContReadResult { .. }
             | Op::Trap(_) => true,
             _ => false,
         }
@@ -930,6 +1024,7 @@ impl Op {
             | Op::TagId(_)
             | Op::FuncRef(_)
             | Op::PgoFuncEnter(_)
+            | Op::ContReadResult { .. }
             | Op::Trap(_) => {}
             Op::Copy(a)
             | Op::PgoRecordCi { idx: a, .. }
@@ -997,7 +1092,8 @@ impl Op {
             | Op::ArrayNewDefault { len: a, .. }
             | Op::ArrayLen(a)
             | Op::RefTest { val: a, .. }
-            | Op::RefCast { val: a, .. } => f(a),
+            | Op::RefCast { val: a, .. }
+            | Op::ContNew { func_ref: a, .. } => f(a),
             Op::I32Bin(_, a, b)
             | Op::I64Bin(_, a, b)
             | Op::AddScaled {
@@ -1251,6 +1347,19 @@ impl Op {
             Op::AtomicNotify { addr, count, .. } => {
                 f(addr);
                 f(count);
+            }
+            Op::ContBind { cont, args, .. }
+            | Op::ContSwitch { cont, args, .. }
+            | Op::ContResume { cont, args, .. } => {
+                f(cont);
+                for &v in &pool[args.start as usize..args.start as usize + args.len as usize] {
+                    f(v);
+                }
+            }
+            Op::ContSuspend { args, .. } => {
+                for &v in &pool[args.start as usize..args.start as usize + args.len as usize] {
+                    f(v);
+                }
             }
         }
     }

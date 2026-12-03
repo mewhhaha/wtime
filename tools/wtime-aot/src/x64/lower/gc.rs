@@ -556,13 +556,18 @@ impl<'a> Lower<'a> {
             .as_ref()
             .ok_or("x64: GC type test without GcCtxLayout")?;
         match target {
-            GcHeapTarget::Any | GcHeapTarget::Extern | GcHeapTarget::Func | GcHeapTarget::Exn => {
+            GcHeapTarget::Any
+            | GcHeapTarget::Extern
+            | GcHeapTarget::Func
+            | GcHeapTarget::Exn
+            | GcHeapTarget::Cont => {
                 // Non-null values in the same hierarchy always match the top type.
             }
             GcHeapTarget::None
             | GcHeapTarget::NoFunc
             | GcHeapTarget::NoExtern
-            | GcHeapTarget::NoExn => {
+            | GcHeapTarget::NoExn
+            | GcHeapTarget::NoCont => {
                 self.asm.jmp(lbl_false);
             }
             GcHeapTarget::I31 => {
@@ -659,7 +664,7 @@ impl<'a> Lower<'a> {
                     let expected_kind = match gt.composite {
                         GcCompositeInfo::Struct { .. } => GC_HDR_KIND_STRUCT,
                         GcCompositeInfo::Array { .. } => GC_HDR_KIND_ARRAY,
-                        GcCompositeInfo::Func => unreachable!(),
+                        GcCompositeInfo::Func | GcCompositeInfo::Cont(_) => unreachable!(),
                     };
                     self.asm.test_ri(false, val_reg, 1);
                     self.asm.jcc(Cond::Ne, lbl_false);
@@ -698,6 +703,32 @@ impl<'a> Lower<'a> {
                             lbl_false,
                         );
                     }
+                }
+            }
+            GcHeapTarget::ConcreteCont { canon_id, exact } => {
+                let gt = &self.module.gc_canon_types[canon_id as usize];
+                // Non-null Store continuation handle points to a host object whose `+0: u32` holds
+                // its Store-global `canon_type_id`.
+                self.asm.mov_rm(false, SCRATCH_GP2, Mem::base(val_reg));
+                if gt.is_final || exact {
+                    self.asm.mov_rm(
+                        true,
+                        SCRATCH_GP1,
+                        Mem::base_disp(Gp::R15, OFF_STORE_CANON_MAP),
+                    );
+                    self.asm.cmp_rm(
+                        false,
+                        SCRATCH_GP2,
+                        Mem::base_disp(SCRATCH_GP1, (gt.canon_id as i32) * 4),
+                    );
+                    self.asm.jcc(Cond::Ne, lbl_false);
+                } else {
+                    self.emit_gc_canon_subtype_check(
+                        gc.type_desc_ro_off,
+                        gt.canon_id,
+                        gt.depth,
+                        lbl_false,
+                    );
                 }
             }
         }

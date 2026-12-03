@@ -1450,3 +1450,425 @@ fn x64_live_range_split_around_cold_call_in_loop() {
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let _ = (&so, expected(10));
 }
+
+#[test]
+fn x64_copy_coalescing_reduces_moves_gp_fp_and_inc_parity() {
+    use crate::x64::ir::{Op, Term};
+    use crate::x64::lower::{TargetIsa, lower_ir_to_x64};
+    use crate::x64::regalloc::{AllocConfig, Loc, allocate_with_config};
+    use crate::x64::verify::verify_alloc_with_config;
+
+    // Helper func 0 (i32, i32) -> i32 (recursive base so never inlined, creates call clobber + ABI hints)
+    // `gp_step(a, b) = if a < 0 { gp_step(a + 1, b) } else { (a * 3) ^ (b + 7) }`
+    let gp_helper = vec![
+        0x20, 0, 0x41, 0, 0x48, 0x04, 0x7f, // if a < 0
+        0x20, 0, 0x41, 1, 0x6a, 0x20, 1, 0x10, 0, // gp_step(a + 1, b)
+        0x05, 0x20, 0, 0x41, 3, 0x6c, 0x20, 1, 0x41, 7, 0x6a, 0x73, 0x0b,
+    ];
+
+    // Helper func 1 (f64, f64) -> f64 (recursive base so never inlined, clobbers Xmm0..Xmm7!)
+    // `fp_step(a, b) = if a != a { fp_step(0.0, b) } else { (a + b) * 0.5 + 0.125 }`
+    let mut fp_helper = vec![0x20, 0, 0x20, 0, 0x62, 0x04, 0x7c]; // if a != a (NaN)
+    fp_helper.push(0x44);
+    fp_helper.extend_from_slice(&0.0f64.to_le_bytes());
+    fp_helper.extend_from_slice(&[0x20, 1, 0x10, 1, 0x05]);
+    fp_helper.extend_from_slice(&[0x20, 0, 0x20, 1, 0xa0, 0x44]);
+    fp_helper.extend_from_slice(&0.5f64.to_le_bytes());
+    fp_helper.extend_from_slice(&[0xa2, 0x44]);
+    fp_helper.extend_from_slice(&0.125f64.to_le_bytes());
+    fp_helper.extend_from_slice(&[0xa0, 0x0b]);
+
+    // Func 2: `gp_phi_loop(n: i32) -> i32`
+    // 6-way br_table inside a loop with multiple live accumulators and a non-inlined call in one arm.
+    // Exceeds linear scan's 4-slot `hint_peers` and creates call-clobber vs phi-arm register splits
+    // that post-linear-scan GP coalescing eliminates!
+    let gp_body = vec![
+        0x41, 17, 0x21, 1, // a = 17
+        0x41, 29, 0x21, 2, // b = 29
+        0x41, 43, 0x21, 3, // c = 43
+        0x41, 0, 0x21, 4, // i = 0
+        0x02, 0x40, // block $done
+        0x20, 0, 0x41, 0, 0x4c, 0x0d, 0, // if n <= 0 br $done
+        0x03, 0x40, // loop $L
+        0x02, 0x40, // $merge
+        0x02, 0x40, // $b5
+        0x02, 0x40, // $b4
+        0x02, 0x40, // $b3
+        0x02, 0x40, // $b2
+        0x02, 0x40, // $b1
+        0x02, 0x40, // $b0
+        0x20, 4, 0x41, 6, 0x70, // i %u 6
+        0x0e, 5, 0, 1, 2, 3, 4, 5,    // br_table 0..=5
+        0x0b, // $b0: call gp_step(b & 0x7fff, c) -> a; b = b + c; c = c ^ 5
+        0x20, 2, 0x41, 0xff, 0xff, 0x01, 0x71, 0x20, 3, 0x10, 0, 0x21, 1, 0x20, 2, 0x20, 3, 0x6a,
+        0x21, 2, 0x20, 3, 0x41, 5, 0x73, 0x21, 3, 0x0c, 5,
+        0x0b, // $b1: a = (a + b) ^ i; b = b + 3; c = c + a
+        0x20, 1, 0x20, 2, 0x6a, 0x20, 4, 0x73, 0x21, 1, 0x20, 2, 0x41, 3, 0x6a, 0x21, 2, 0x20, 3,
+        0x20, 1, 0x6a, 0x21, 3, 0x0c, 4, 0x0b, // $b2: a = (a - c) + 9; b = b ^ i; c = c - 1
+        0x20, 1, 0x20, 3, 0x6b, 0x41, 9, 0x6a, 0x21, 1, 0x20, 2, 0x20, 4, 0x73, 0x21, 2, 0x20, 3,
+        0x41, 1, 0x6b, 0x21, 3, 0x0c, 3, 0x0b, // $b3: a = a * 3 + 1; b = b - a; c = c ^ 11
+        0x20, 1, 0x41, 3, 0x6c, 0x41, 1, 0x6a, 0x21, 1, 0x20, 2, 0x20, 1, 0x6b, 0x21, 2, 0x20, 3,
+        0x41, 11, 0x73, 0x21, 3, 0x0c, 2, 0x0b, // $b4: a = a ^ c; b = b + 13; c = c + i
+        0x20, 1, 0x20, 3, 0x73, 0x21, 1, 0x20, 2, 0x41, 13, 0x6a, 0x21, 2, 0x20, 3, 0x20, 4, 0x6a,
+        0x21, 3, 0x0c, 1, 0x0b, // $b5: a = a + 7; b = b ^ c; c = c * 5 + 3
+        0x20, 1, 0x41, 7, 0x6a, 0x21, 1, 0x20, 2, 0x20, 3, 0x73, 0x21, 2, 0x20, 3, 0x41, 5, 0x6c,
+        0x41, 3, 0x6a, 0x21, 3, 0x0b, // $merge
+        0x20, 4, 0x41, 1, 0x6a, 0x22, 4, 0x20, 0, 0x48, 0x0d, 0, 0x0b, // end loop
+        0x0b, // end block
+        0x20, 1, 0x20, 2, 0x73, 0x20, 3, 0x6a,
+    ];
+
+    // Func 3: `fp_phi_loop(n: i32) -> i64`
+    // 6-way br_table inside an f64 loop with 3 live f64 accumulators AND a call to `fp_step` in arm 0
+    // (forcing callee-saved Xmm8..Xmm10 at the loop header while non-call arms land in caller-saved Xmm
+    // under linear scan — post-linear-scan XMM coalescing unifies them cleanly!).
+    let mut fp_body = Vec::new();
+    let push_f64 = |out: &mut Vec<u8>, v: f64| {
+        out.push(0x44);
+        out.extend_from_slice(&v.to_le_bytes());
+    };
+    push_f64(&mut fp_body, 1.25);
+    fp_body.extend_from_slice(&[0x21, 1]); // a = 1.25
+    push_f64(&mut fp_body, 2.5);
+    fp_body.extend_from_slice(&[0x21, 2]); // b = 2.5
+    push_f64(&mut fp_body, 0.75);
+    fp_body.extend_from_slice(&[0x21, 3]); // c = 0.75
+    fp_body.extend_from_slice(&[
+        0x41, 0, 0x21, 4, // i = 0
+        0x02, 0x40, // block $done
+        0x20, 0, 0x41, 0, 0x4c, 0x0d, 0, // if n <= 0 br $done
+        0x03, 0x40, // loop $L
+        0x02, 0x40, // $merge
+        0x02, 0x40, // $b5
+        0x02, 0x40, // $b4
+        0x02, 0x40, // $b3
+        0x02, 0x40, // $b2
+        0x02, 0x40, // $b1
+        0x02, 0x40, // $b0
+        0x20, 4, 0x41, 6, 0x70, // i %u 6
+        0x0e, 5, 0, 1, 2, 3, 4, 5,    // br_table 0..=5
+        0x0b, // $b0: a = fp_step(b, c); b = b + 0.5; c = c * 0.5
+        0x20, 2, 0x20, 3, 0x10, 1, 0x21, 1, 0x20, 2,
+    ]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[0xa0, 0x21, 2, 0x20, 3]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[
+        0xa2, 0x21, 3, 0x0c, 5, 0x0b, // $b1: a = (a + b) * 0.5; b = b - c; c = c + 0.25
+        0x20, 1, 0x20, 2, 0xa0,
+    ]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[0xa2, 0x21, 1, 0x20, 2, 0x20, 3, 0xa1, 0x21, 2, 0x20, 3]);
+    push_f64(&mut fp_body, 0.25);
+    fp_body.extend_from_slice(&[
+        0xa0, 0x21, 3, 0x0c, 4, 0x0b, // $b2: a = a - c; b = (b + a) * 0.5; c = c * 1.125
+        0x20, 1, 0x20, 3, 0xa1, 0x21, 1, 0x20, 2, 0x20, 1, 0xa0,
+    ]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[0xa2, 0x21, 2, 0x20, 3]);
+    push_f64(&mut fp_body, 1.125);
+    fp_body.extend_from_slice(&[
+        0xa2, 0x21, 3, 0x0c, 3,
+        0x0b, // $b3: a = (a + c) * 0.75; b = b + 0.5; c = (c + a) * 0.5
+        0x20, 1, 0x20, 3, 0xa0,
+    ]);
+    push_f64(&mut fp_body, 0.75);
+    fp_body.extend_from_slice(&[0xa2, 0x21, 1, 0x20, 2]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[0xa0, 0x21, 2, 0x20, 3, 0x20, 1, 0xa0]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[
+        0xa2, 0x21, 3, 0x0c, 2,
+        0x0b, // $b4: a = a * 0.5 + b; b = b * 0.5 + c; c = c * 0.5 + a
+        0x20, 1,
+    ]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[0xa2, 0x20, 2, 0xa0, 0x21, 1, 0x20, 2]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[0xa2, 0x20, 3, 0xa0, 0x21, 2, 0x20, 3]);
+    push_f64(&mut fp_body, 0.5);
+    fp_body.extend_from_slice(&[
+        0xa2, 0x20, 1, 0xa0, 0x21, 3, 0x0c, 1,
+        0x0b, // $b5: a = a + 0.125; b = b * 0.75; c = c - 0.125
+        0x20, 1,
+    ]);
+    push_f64(&mut fp_body, 0.125);
+    fp_body.extend_from_slice(&[0xa0, 0x21, 1, 0x20, 2]);
+    push_f64(&mut fp_body, 0.75);
+    fp_body.extend_from_slice(&[0xa2, 0x21, 2, 0x20, 3]);
+    push_f64(&mut fp_body, 0.125);
+    fp_body.extend_from_slice(&[
+        0xa1, 0x21, 3, 0x0b, // $merge
+        0x20, 4, 0x41, 1, 0x6a, 0x22, 4, 0x20, 0, 0x48, 0x0d, 0, 0x0b, // end loop
+        0x0b, // end block
+        0x20, 1, 0x20, 2, 0xa0, 0x20, 3, 0xa0, 0xbd,
+    ]);
+
+    let wasm = wasm_module(&[
+        type_sec(&[
+            (&[0x7f, 0x7f], &[0x7f]),
+            (&[0x7c, 0x7c], &[0x7c]),
+            (&[0x7f], &[0x7f]),
+            (&[0x7f], &[0x7e]),
+        ]),
+        func_sec(&[0, 1, 2, 3]),
+        export_sec(&[("gp_phi_loop", 0, 2), ("fp_phi_loop", 0, 3)]),
+        code_sec(&[
+            enc_body(&[], &gp_helper),
+            enc_body(&[], &fp_helper),
+            enc_body(&[(4, 0x7f)], &gp_body),
+            enc_body(&[(3, 0x7c), (1, 0x7f)], &fp_body),
+        ]),
+    ]);
+
+    let val =
+        wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits()).unwrap();
+    let module = admit_x64_module(val.decoded()).unwrap();
+    let layout = crate::x64::CtxLayout::compute(&module, Vec::new()).unwrap();
+    let ro = crate::x64::RodataConsts::default();
+
+    let is_reg = |loc: Loc| matches!(loc, Loc::Gp(_) | Loc::Xmm(_));
+    let count_reg_reg_moves = |ir: &IrFunc, alloc: &crate::x64::regalloc::AllocResult| -> usize {
+        let mut m = 0usize;
+        for bb in &ir.blocks {
+            for ins in &bb.insts {
+                if let (Some(r), Op::Copy(a)) = (ins.res, ins.op) {
+                    let lr = alloc.locs[r.0 as usize];
+                    let la = alloc.locs[a.0 as usize];
+                    if is_reg(lr) && is_reg(la) && lr != la {
+                        m += 1;
+                    }
+                }
+            }
+            let mut check = |target: u32, args: crate::x64::ir::ValRange| {
+                for (&p, &a) in ir.blocks[target as usize]
+                    .params
+                    .iter()
+                    .zip(ir.pool_slice(args))
+                {
+                    let lp = alloc.locs[p.0 as usize];
+                    let la = alloc.locs[a.0 as usize];
+                    if is_reg(lp) && is_reg(la) && lp != la {
+                        m += 1;
+                    }
+                }
+            };
+            match bb.term {
+                Term::Jump { target, args } => check(target.0, args),
+                Term::BranchIf {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                }
+                | Term::CmpBranch {
+                    then_bb,
+                    then_args,
+                    else_bb,
+                    else_args,
+                    ..
+                } => {
+                    check(then_bb.0, then_args);
+                    check(else_bb.0, else_args);
+                }
+                Term::BrTable { table_idx, .. } => {
+                    for &(t, a) in &ir.br_tables[table_idx as usize].unique_edges {
+                        check(t.0, a);
+                    }
+                }
+                _ => {}
+            }
+        }
+        m
+    };
+
+    let mut irs: Vec<_> = (0..4)
+        .map(|fi| lower_wasm_to_ir(val.decoded(), &module, fi).unwrap())
+        .collect();
+    let effects = crate::x64::opt::compute_module_effects(&irs, &module, None).unwrap();
+    for ir in &mut irs {
+        crate::x64::opt::optimize_func_stage2(ir, &module, &effects, None).unwrap();
+        verify_ir(ir, &module).unwrap();
+    }
+
+    let mut total_uncoal_moves = 0usize;
+    let mut total_coal_moves = 0usize;
+    let mut total_uncoal_bytes = 0usize;
+    let mut total_coal_bytes = 0usize;
+    for (fi, ir) in irs.iter().enumerate().skip(2) {
+        let base_cfg = AllocConfig {
+            allow_r12: true,
+            allow_r13: true,
+            allow_r14: true,
+            coalesce_joins: false,
+            ..AllocConfig::default()
+        }
+        .for_function(ir);
+        let coal_cfg = AllocConfig {
+            coalesce_joins: true,
+            ..base_cfg
+        };
+        let a_no = allocate_with_config(ir, base_cfg, None).unwrap();
+        let a_yes = allocate_with_config(ir, coal_cfg, None).unwrap();
+        verify_alloc_with_config(ir, &a_no, base_cfg).unwrap();
+        verify_alloc_with_config(ir, &a_yes, coal_cfg).unwrap();
+
+        let m_no = count_reg_reg_moves(ir, &a_no);
+        let m_yes = count_reg_reg_moves(ir, &a_yes);
+        let code_no = lower_ir_to_x64(ir, &a_no, &module, &layout, &ro, TargetIsa::default())
+            .unwrap()
+            .code
+            .len();
+        let code_yes = lower_ir_to_x64(ir, &a_yes, &module, &layout, &ro, TargetIsa::default())
+            .unwrap()
+            .code
+            .len();
+        assert!(
+            m_yes <= m_no,
+            "fn {fi}: coalescing must never increase reg-reg edge/copy moves ({m_yes} > {m_no})"
+        );
+        total_uncoal_moves += m_no;
+        total_coal_moves += m_yes;
+        total_uncoal_bytes += code_no;
+        total_coal_bytes += code_yes;
+    }
+    assert!(
+        total_coal_moves < total_uncoal_moves,
+        "copy/move coalescing must strictly reduce reg-reg edge moves (uncoal={total_uncoal_moves}, coal={total_coal_moves}, bytes {total_uncoal_bytes} -> {total_coal_bytes})"
+    );
+    assert!(
+        total_coal_bytes < total_uncoal_bytes,
+        "copy/move coalescing must reduce emitted machine code bytes ({total_uncoal_bytes} -> {total_coal_bytes})"
+    );
+
+    // 3. `x64-inc` cold-vs-warm byte-identical ELF parity!
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-coalesce-inc");
+    let cache_dir = root.0.join("x64-inc");
+    let opts = X64CompileOptions {
+        opt: true,
+        verify: true,
+        inc_cache_dir: Some(cache_dir),
+        cache_key_salt: Some([0x77u8; 32]),
+        ..Default::default()
+    };
+    let cold_so = compile_wasm_to_x64_so(&wasm, &opts).unwrap();
+    let warm_so = compile_wasm_to_x64_so(&wasm, &opts).unwrap();
+    assert_eq!(
+        cold_so, warm_so,
+        "x64-inc cold vs warm ELF with copy/move coalescing must be byte-identical"
+    );
+
+    // 4. Native x86-64 differential oracle parity!
+    let expected_gp = |n: i32| -> u64 {
+        let (mut a, mut b, mut c) = (17i32, 29i32, 43i32);
+        for i in 0..n {
+            match (i as u32) % 6 {
+                0 => {
+                    let arg0 = b & 0x7fff;
+                    a = arg0.wrapping_mul(3) ^ c.wrapping_add(7);
+                    b = b.wrapping_add(c);
+                    c ^= 5;
+                }
+                1 => {
+                    a = a.wrapping_add(b) ^ i;
+                    b = b.wrapping_add(3);
+                    c = c.wrapping_add(a);
+                }
+                2 => {
+                    a = a.wrapping_sub(c).wrapping_add(9);
+                    b ^= i;
+                    c = c.wrapping_sub(1);
+                }
+                3 => {
+                    a = a.wrapping_mul(3).wrapping_add(1);
+                    b = b.wrapping_sub(a);
+                    c ^= 11;
+                }
+                4 => {
+                    a ^= c;
+                    b = b.wrapping_add(13);
+                    c = c.wrapping_add(i);
+                }
+                _ => {
+                    a = a.wrapping_add(7);
+                    b ^= c;
+                    c = c.wrapping_mul(5).wrapping_add(3);
+                }
+            }
+        }
+        u64::from((a ^ b).wrapping_add(c) as u32)
+    };
+    let expected_fp = |n: i32| -> u64 {
+        let (mut a, mut b, mut c) = (1.25f64, 2.5f64, 0.75f64);
+        for i in 0..n {
+            match (i as u32) % 6 {
+                0 => {
+                    a = (b + c) * 0.5 + 0.125;
+                    b += 0.5;
+                    c *= 0.5;
+                }
+                1 => {
+                    a = (a + b) * 0.5;
+                    b -= c;
+                    c += 0.25;
+                }
+                2 => {
+                    a -= c;
+                    b = (b + a) * 0.5;
+                    c *= 1.125;
+                }
+                3 => {
+                    a = (a + c) * 0.75;
+                    b += 0.5;
+                    c = (c + a) * 0.5;
+                }
+                4 => {
+                    a = a * 0.5 + b;
+                    b = b * 0.5 + c;
+                    c = c * 0.5 + a;
+                }
+                _ => {
+                    a += 0.125;
+                    b *= 0.75;
+                    c -= 0.125;
+                }
+            }
+        }
+        (a + b + c).to_bits()
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let so_path = root.0.join("coalesce.so");
+        std::fs::write(&so_path, &cold_so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&so_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin_buf = String::new();
+        let mut expected_out = String::from("NEW_OK\n");
+        for n in [0i32, 1, 7, 50, 200] {
+            writeln!(stdin_buf, "call gp_phi_loop {:x}", n as u32).unwrap();
+            writeln!(expected_out, "CALL 0 {:016x} 0 0", expected_gp(n)).unwrap();
+            writeln!(stdin_buf, "call fp_phi_loop {:x}", n as u32).unwrap();
+            writeln!(expected_out, "CALL 0 {:016x} 0 0", expected_fp(n)).unwrap();
+        }
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_buf.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "coalesce driver failed: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_out);
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = (expected_gp(10), expected_fp(10));
+}

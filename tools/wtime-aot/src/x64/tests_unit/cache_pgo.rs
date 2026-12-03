@@ -758,6 +758,7 @@ fn stage3_council_round1_regressions() {
                     val_pool: vec![Val(0), Val(1)],
                     v128_consts: Vec::new(),
                     br_tables: Vec::new(),
+                    cont_handlers: Vec::new(),
                     needs_stack_check: false,
                     elided_callee_stack_bytes: 0,
                     memory64: false,
@@ -2380,6 +2381,338 @@ fn x64_cross_module_pure_leaf_inlining_validation_ir_cache_and_native_oracle() {
                 u64::from(exp_tail_9),
                 crate::x64::TRAP_DIV_ZERO,
                 crate::x64::TRAP_INT_OVERFLOW,
+            )
+        );
+    }
+}
+
+#[test]
+fn x64_live_wtpgo2_gen_polymorphic_ic_and_edge_layout() {
+    // Module exercising live `WTPGO2` `--pgo-gen` v2 end-to-end:
+    //   f0(x: i32) -> i32: hot polymorphic target A (`x * 3 + 5`)
+    //   f1(x: i32) -> i32: hot polymorphic target B (`x * 7 + 11`)
+    //   f2(x: i32) -> i32: cold fallback target C (`x * 13 + 17`)
+    //   f3(mode: i32) -> i32 (`run`):
+    //     - mode == 0 (training): loops 500x:
+    //         slot = if i < 300 { 0 } else { 1 }   // 60% f0, 40% f1 -> 2-target polymorphic IC!
+    //         acc = call_indirect(acc, slot)
+    //         if (i & 31) == 0 { cold_branch: acc ^= 0x5555 } else { hot_branch: acc += 1 }
+    //     - mode != 0 (direct probe): calls `call_indirect(42, mode - 1)` directly (tests cold f2 / traps!)
+    //   f4() -> () (bad signature in table slot 4)
+    // Table 0: len 5, slots [f0, f1, f2, null, f4]
+    let f0 = vec![0x20, 0, 0x41, 3, 0x6c, 0x41, 5, 0x6a];
+    let f1 = vec![0x20, 0, 0x41, 7, 0x6c, 0x41, 11, 0x6a];
+    let f2 = vec![0x20, 0, 0x41, 13, 0x6c, 0x41, 17, 0x6a];
+    // f3(mode: local 0; acc: local 1; i: local 2; slot: local 3)
+    let mut f3 = vec![
+        // if mode != 0 { return call_indirect(42, mode - 1); }
+        0x20, 0, 0x04, 0x40, // if mode != 0
+        0x41, 42, 0x20, 0, 0x41, 1, 0x6b, 0x11, 0, 0,
+        0x0f, // return call_indirect(42, mode - 1)
+        0x0b, // end if
+        0x41, 1, 0x21, 1, // acc = 1
+        0x41, 0, 0x21, 2, // i = 0
+        0x02, 0x40, 0x03, 0x40, // block, loop
+        0x20, 2, 0x41,
+    ];
+    leb_i32(&mut f3, 500);
+    f3.extend_from_slice(&[
+        0x4f, 0x0d, 1, // br_if 1 (i >=u 500)
+        // slot = if i <u 300 { 0 } else { 1 }
+        0x20, 2, 0x41,
+    ]);
+    leb_i32(&mut f3, 300);
+    f3.extend_from_slice(&[
+        0x49, 0x04, 0x7f, // if i <u 300 -> i32
+        0x41, 0, 0x05, 0x41, 1, 0x0b, // 0 else 1
+        0x21, 3, // local.set 3 (slot)
+        // acc = call_indirect(acc, slot)
+        0x20, 1, 0x20, 3, 0x11, 0, 0, 0x21, 1,
+        // skewed branch (non-if-convertible due to memory store on cold arm):
+        // if (i & 31) == 0 { cold (16x): acc = (acc ^ 99) + 19; mem[0] = acc } else { hot (484x): acc = acc + 1 }
+        0x20, 2, 0x41, 31, 0x71, 0x45, // (i & 31) == 0
+        0x04, 0x40, // if
+        0x20, 1, 0x41,
+    ]);
+    leb_i32(&mut f3, 99);
+    f3.extend_from_slice(&[
+        0x73, 0x41, 19, 0x6a, 0x22, 1, // cold arm: acc = (acc ^ 99) + 19; tee 1
+        0x41, 0, 0x20, 1, 0x36, 2, 0,    // mem[0] = acc
+        0x1a, // drop tee
+        0x05, // else
+        0x20, 1, 0x41, 1, 0x6a, 0x21, 1,    // hot arm
+        0x0b, // end if
+        0x20, 2, 0x41, 1, 0x6a, 0x21, 2, // i += 1
+        0x0c, 0, 0x0b, 0x0b, // br 0, end loop, end block
+        0x20, 1, // return acc
+    ]);
+    let f4 = Vec::new();
+    let tbl = vec![1, 0x70, 0x00, 5]; // funcref min=5
+    // active elem at 0: [0, 1, 2], active elem at 4: [4] (slot 3 is null!)
+    let elem = vec![
+        2, 0x00, 0x41, 0, 0x0b, 3, 0, 1, 2, 0x00, 0x41, 4, 0x0b, 1, 4,
+    ];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f]), (&[], &[])]),
+        func_sec(&[0, 0, 0, 0, 1]),
+        section(4, &tbl),
+        section(5, &[1, 0x01, 1, 1]),
+        export_sec(&[("run", 0, 3)]),
+        section(9, &elem),
+        code_sec(&[
+            enc_body(&[], &f0),
+            enc_body(&[], &f1),
+            enc_body(&[], &f2),
+            enc_body(&[(3, 0x7f)], &f3),
+            enc_body(&[], &f4),
+        ]),
+    ]);
+
+    let root = crate::build::create_fresh_test_root("wtime-aot-x64-wtpgo2-live");
+    let prof_path = root.0.join("train.wtpgo2");
+    let gen_so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            verify: true,
+            pgo_gen_path: Some(prof_path.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = gen_so;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(driver) = crate::x64::tests_oracle::get_oracle_driver() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        use std::sync::Arc;
+
+        let expected_train = || -> u32 {
+            let mut acc = 1u32;
+            for i in 0..500u32 {
+                acc = if i < 300 {
+                    acc.wrapping_mul(3).wrapping_add(5)
+                } else {
+                    acc.wrapping_mul(7).wrapping_add(11)
+                };
+                if (i & 31) == 0 {
+                    acc = (acc ^ 99).wrapping_add(19);
+                } else {
+                    acc = acc.wrapping_add(1);
+                }
+            }
+            acc
+        };
+        let exp_0 = expected_train();
+        let exp_f2 = 42u32.wrapping_mul(13).wrapping_add(17);
+
+        // 1. Execute instrumented `--pgo-gen` v2 binary natively (`wtime_aot_drop` flushes WTPGO2).
+        let gen_path = root.0.join("gen_v2.so");
+        std::fs::write(&gen_path, &gen_so).unwrap();
+        let mut child = Command::new(driver)
+            .arg(&gen_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"call run 0\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            std::str::from_utf8(&out.stdout).unwrap(),
+            format!("NEW_OK\nCALL 0 {:016x} 0 0\n", u64::from(exp_0))
+        );
+
+        // 2. Verify raw `WTPGO2` magic & parse via `PgoProfile::from_file` and `PgoProfile::from_bytes`.
+        let raw_bytes = std::fs::read(&prof_path).unwrap();
+        assert_eq!(
+            &raw_bytes[..8],
+            &crate::pgo::WTPGO2_MAGIC,
+            "--pgo-gen must emit WTPGO2 binary profile"
+        );
+        let prof = crate::pgo::PgoProfile::from_file(&prof_path).unwrap();
+        assert_eq!(
+            crate::pgo::PgoProfile::from_bytes(&raw_bytes).unwrap(),
+            prof
+        );
+        assert_eq!(prof.n_defs, 5);
+        assert_eq!(prof.n_ci_sites, 2);
+        // Function counts: f0=300, f1=200, f2=0, f3=1, f4=0
+        assert_eq!(prof.func_counts, vec![300, 200, 0, 1, 0]);
+        // Exactly one CallIndirect site is the hot 500-hit polymorphic loop site, and the other
+        // is the 0-hit `mode != 0` direct-probe site (ordered by RPO block ID after early-prune).
+        let hot_site = prof
+            .ci_sites
+            .iter()
+            .position(|s| s.total_hits == 500)
+            .expect("expected a 500-hit polymorphic CallIndirect site");
+        let cold_site = 1 - hot_site;
+        assert_eq!(prof.ci_sites[cold_site].total_hits, 0);
+        assert_eq!(prof.ci_sites[hot_site].total_hits, 500);
+        assert_eq!(prof.ci_sites[hot_site].top_target, 0);
+        assert_eq!(prof.ci_sites[hot_site].top_hits, 300);
+        assert_eq!(prof.ci_sites[hot_site].targets[0], (0, 300));
+        assert_eq!(prof.ci_sites[hot_site].targets[1], (1, 200));
+        assert_eq!(prof.ci_sites[hot_site].targets[2], (0, 0));
+        assert_eq!(prof.hot_devirt_targets(hot_site), vec![0, 1]);
+        // Edge counts recorded for `f3` (`func_bi == 3`): must capture skewed 484 vs 16 branch and 500-trip loop!
+        assert!(
+            prof.has_func_edges(3),
+            "WTPGO2 must record conditional branch edge counts for f3"
+        );
+        let f3_counts: Vec<u64> = prof
+            .edge_counts
+            .range((3, 0, 0)..=(3, u32::MAX, u32::MAX))
+            .map(|(_, &c)| c)
+            .collect();
+        assert!(
+            f3_counts.contains(&484) && f3_counts.contains(&16),
+            "expected skewed (484, 16) conditional branch edge counts in f3, got {f3_counts:?}"
+        );
+        assert!(
+            f3_counts.contains(&499),
+            "expected 499 loop-backedge hits in f3, got {f3_counts:?}"
+        );
+
+        // 3. Verify 2-target polymorphic IC devirtualization + edge-guided block layout fire on `--pgo-use`!
+        let val = wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits())
+            .unwrap();
+        let module = admit_x64_module(val.decoded()).unwrap();
+        let mut irs: Vec<_> = (0..5)
+            .map(|bi| {
+                let mut ir = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, bi).unwrap();
+                crate::x64::opt::prune_early_block_params(&mut ir, None).unwrap();
+                ir
+            })
+            .collect();
+        let devirted =
+            crate::x64::opt::devirtualize_hot_indirect_calls(&mut irs, &module, &prof).unwrap();
+        assert_eq!(
+            devirted, 1,
+            "expected live WTPGO2 profile to devirtualize polymorphic site {hot_site}"
+        );
+        let direct_targets: Vec<u32> = irs[3]
+            .blocks
+            .iter()
+            .flat_map(|b| b.insts.iter())
+            .filter_map(|ins| match ins.op {
+                Op::Call { func, .. } => Some(func),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            direct_targets,
+            vec![0, 1],
+            "polymorphic IC must emit guarded direct calls for BOTH hot targets [f0, f1]"
+        );
+
+        // Verify edge-guided block layout places hot successor ahead of cold successor on skewed branch.
+        let mut skewed_seen = false;
+        let mut ir_layout = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &module, 3).unwrap();
+        let effects = crate::x64::opt::compute_module_effects(&irs, &module, None).unwrap();
+        let mut st_scratch = crate::x64::opt::Stage2Scratch::default();
+        crate::x64::opt::optimize_func_stage2_with_pgo(
+            &mut ir_layout,
+            &module,
+            &effects,
+            false,
+            false,
+            false,
+            Some(&prof),
+            3,
+            None,
+            &mut st_scratch,
+        )
+        .unwrap();
+        let alloc_pgo = crate::x64::regalloc::allocate_with_config_pgo_and_scratch(
+            &ir_layout,
+            crate::x64::regalloc::AllocConfig::default(),
+            Some(&prof),
+            None,
+            &mut crate::x64::regalloc::RegallocScratch::default(),
+        )
+        .unwrap();
+        for (pos, &bid) in alloc_pgo.block_order.iter().enumerate() {
+            if let Term::BranchIf {
+                then_bb, else_bb, ..
+            }
+            | Term::CmpBranch {
+                then_bb, else_bb, ..
+            } = ir_layout.blocks[bid as usize].term
+                && let Some(prefer_then) = prof.preferred_branch_succ(3, bid, then_bb.0, else_bb.0)
+            {
+                let (hot_bb, cold_bb) = if prefer_then {
+                    (then_bb.0, else_bb.0)
+                } else {
+                    (else_bb.0, then_bb.0)
+                };
+                if let (Some(hp), Some(cp)) = (
+                    alloc_pgo.block_order.iter().position(|&b| b == hot_bb),
+                    alloc_pgo.block_order.iter().position(|&b| b == cold_bb),
+                ) && hp > pos
+                    && cp > pos
+                {
+                    assert!(
+                        hp < cp,
+                        "WTPGO2 edge-guided block layout must place hot bb{hot_bb} before cold bb{cold_bb} after bb{bid}"
+                    );
+                    skewed_seen = true;
+                }
+            }
+        }
+        assert!(
+            skewed_seen,
+            "expected at least one skewed branch in f3 with WTPGO2 edge-guided layout"
+        );
+
+        // 4. Recompile with `pgo_profile` and verify bit-exact native oracle parity across
+        //    hot polymorphic loop (`mode=0`), cold fallback `f2` (`mode=3`), null slot (`mode=4`),
+        //    bad-sig slot (`mode=5`), and OOB slot (`mode=10`).
+        let use_so = compile_wasm_to_x64_so(
+            &wasm,
+            &X64CompileOptions {
+                verify: true,
+                pgo_profile: Some(Arc::new(prof)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let use_path = root.0.join("use_v2.so");
+        std::fs::write(&use_path, &use_so).unwrap();
+        let mut child2 = Command::new(driver)
+            .arg(&use_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child2
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"call run 0\ncall run 3\ncall run 4\ncall run 5\ncall run 10\n")
+            .unwrap();
+        let out2 = child2.wait_with_output().unwrap();
+        assert!(out2.status.success());
+        assert_eq!(
+            std::str::from_utf8(&out2.stdout).unwrap(),
+            format!(
+                "NEW_OK\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 0 {:016x} 0 0\n\
+                 CALL 1 deadbeefcafebabe {} 0\n\
+                 CALL 1 deadbeefcafebabe {} 0\n\
+                 CALL 1 deadbeefcafebabe {} 0\n",
+                u64::from(exp_0),
+                u64::from(exp_f2),
+                crate::x64::TRAP_INDIRECT_CALL,
+                crate::x64::TRAP_INDIRECT_CALL,
+                crate::x64::TRAP_TABLE_OOB,
             )
         );
     }

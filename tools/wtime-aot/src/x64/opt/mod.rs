@@ -134,7 +134,7 @@ pub use cfg::{
 };
 pub use gvn::Stage2Scratch;
 pub use inline::{
-    CROSS_MODULE_INLINE_MAX_INSTS, InlineMode, InlineTrack, PreInlineSummary,
+    CROSS_MODULE_INLINE_MAX_INSTS, InlineMode, InlineTrack, PreInlineSummary, assign_pgo_v2_edges,
     collect_pre_inline_callees, devirtualize_hot_indirect_calls,
     devirtualize_static_single_target_indirect_calls,
     devirtualize_static_single_target_indirect_calls_in_func, inline_cross_module_leaves_in_func,
