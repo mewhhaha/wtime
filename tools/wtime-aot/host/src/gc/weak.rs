@@ -72,6 +72,7 @@ impl WeakAnyRef {
             return Ok(None);
         }
         let target = e.target;
+        inner.gc.record_satb_old_val(target);
         Ok(Some(Rooted::from_abi_word(inner, target, false, false)))
     }
 
@@ -289,6 +290,18 @@ impl GcEphemeron {
             if inner.gc.old_weak_table_set.insert(ptr) {
                 inner.gc.old_weak_tables.push(ptr);
             }
+            if inner.gc.mark_phase_active {
+                let old_base = inner.gc.old_base(inner.gc.inc_mark_old_is_b);
+                if ptr >= old_base && ptr < inner.gc.old_alloc_ptr {
+                    let bit = ((ptr - old_base) >> 3) as usize;
+                    if let Some(&word) = inner.gc.old_mark_bits.get(bit >> 6)
+                        && (word & (1u64 << (bit & 63))) != 0
+                        && inner.gc.inc_live_weak_table_set.insert(ptr)
+                    {
+                        inner.gc.inc_live_weak_tables.push(ptr);
+                    }
+                }
+            }
         } else {
             inner.gc.young_weak_tables.insert(ptr);
         }
@@ -373,6 +386,7 @@ impl GcEphemeron {
             return Ok(None);
         }
         let v = e.value;
+        inner.gc.record_satb_old_val(v);
         Ok(Some(Rooted::from_abi_word(inner, v, false, false)))
     }
 
@@ -387,7 +401,9 @@ impl GcEphemeron {
         if !e.live || e.generation != self.generation || e.value == 0 {
             return Ok(0);
         }
-        Ok(inner.gc.abi_word_to_raw_u32(e.value))
+        let v = e.value;
+        inner.gc.record_satb_old_val(v);
+        Ok(inner.gc.abi_word_to_raw_u32(v))
     }
 
     pub fn set_value<V: GcRefType>(

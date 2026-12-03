@@ -449,12 +449,25 @@ pub(super) unsafe fn read_gc_storage(
 }
 
 pub(super) unsafe fn write_gc_storage(
-    store: &StoreInner,
+    store: &mut StoreInner,
     obj_ptr: u64,
     ptr: *mut u8,
     sk: GcStorageKind,
     [lo, hi]: [u64; 2],
 ) {
+    if store.gc.mark_phase_active {
+        if obj_ptr != 0 && obj_ptr < store.gc.nursery_base() {
+            let field_len = (sk.byte_size() as usize).max(8);
+            store.gc.prepare_old_write_for_incremental(obj_ptr, 8);
+            store
+                .gc
+                .prepare_old_write_for_incremental(ptr as u64, field_len);
+        }
+        if matches!(sk, GcStorageKind::GcRef | GcStorageKind::ExternRef) {
+            let prev = unsafe { ptr.cast::<u64>().read() };
+            store.gc.record_satb_old_val(prev);
+        }
+    }
     unsafe {
         match sk {
             GcStorageKind::I8 => ptr.write(lo as u8),

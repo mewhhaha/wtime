@@ -6,10 +6,10 @@ use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use wtime_aot_host::{
     ArrayRef, ArrayRefPre, ArrayType, CallAsync, Caller, Collector, Config, Enabled, Engine, EqRef,
-    ExternRef, FieldType, Func, FuncType, Instance, InstanceAllocationStrategy, Linker, Module,
-    Mutability, PoolConcurrencyLimitError, PoolingAllocationConfig, RootScope, Rooted, StorageType,
-    Store, StoreLimitsBuilder, StoreSnapshot, StructRef, StructRefPre, StructType, Trap, Val,
-    ValType,
+    ExternRef, FieldType, Func, FuncType, GcEphemeron, Instance, InstanceAllocationStrategy,
+    Linker, Module, Mutability, PoolConcurrencyLimitError, PoolingAllocationConfig, RefType,
+    RootScope, Rooted, StorageType, Store, StoreLimitsBuilder, StoreSnapshot, StructRef,
+    StructRefPre, StructType, Table, TableType, Trap, Val, ValType, WeakAnyRef,
 };
 
 fn wasm(wat_src: &str) -> Vec<u8> {
@@ -1959,5 +1959,595 @@ fn native_fuel_budget_and_async_yield_slice_are_shared_store_wide_across_instanc
     assert_eq!(
         async_oof.unwrap_err().downcast_ref::<Trap>(),
         Some(&Trap::OutOfFuel)
+    );
+}
+
+#[test]
+fn incremental_gc_tri_color_satb_survives_wasm_and_host_mutations_minor_gc_weakmap_and_snapshot() {
+    use std::sync::atomic::AtomicUsize;
+
+    let mut cfg = Config::new();
+    cfg.wasm_gc(true)
+        .gc_heap_initial_size(256 * 1024)
+        .incremental_gc_marking(false);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"
+            (module
+              (type $node (struct
+                (field $id (mut i32))
+                (field $next (mut (ref null $node)))
+                (field $extra (mut (ref null $node)))
+              ))
+              (type $warr (array (mut (ref null eq))))
+
+              (global $root (mut (ref null $node)) (ref.null $node))
+              (global $garbage (mut (ref null $node)) (ref.null $node))
+              (global $weak_tbl (mut (ref null $warr)) (ref.null $warr))
+              (global $g_ext (mut externref) (ref.null extern))
+              (global $scratch (mut (ref null $node)) (ref.null $node))
+
+              (func (export "build_chain") (param $n i32) (result (ref null $node))
+                (local $cur (ref null $node))
+                (local $i i32)
+                (local.set $i (local.get $n))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.le_s (local.get $i) (i32.const 0)))
+                    (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+                    (local.set $cur (struct.new $node (local.get $i) (local.get $cur) (ref.null $node)))
+                    (br $lp)
+                  )
+                )
+                (local.get $cur)
+              )
+
+              (func (export "set_root") (param $r (ref null $node))
+                (global.set $root (local.get $r))
+              )
+              (func (export "get_root") (result (ref null $node))
+                (global.get $root)
+              )
+              (func (export "set_garbage") (param $g (ref null $node))
+                (global.set $garbage (local.get $g))
+              )
+              (func (export "nth") (param $head (ref null $node)) (param $idx i32) (result (ref null $node))
+                (local $cur (ref null $node))
+                (local.set $cur (local.get $head))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.le_s (local.get $idx) (i32.const 0)))
+                    (br_if $done (ref.is_null (local.get $cur)))
+                    (local.set $cur (struct.get $node $next (local.get $cur)))
+                    (local.set $idx (i32.sub (local.get $idx) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (local.get $cur)
+              )
+
+              ;; Classic tri-color mutation hazard executed inside compiled Wasm machine code:
+              ;; moves `parent_of_white.next` (a WHITE Old-gen object) into `black_node.extra`
+              ;; (an already-BLACK Old-gen object), then clears `parent_of_white.next = null`.
+              (func (export "wasm_tricolor_move") (param $black (ref null $node)) (param $parent (ref null $node))
+                (local $white (ref null $node))
+                (local.set $white (struct.get $node $next (local.get $parent)))
+                (struct.set $node $extra (local.get $black) (local.get $white))
+                (struct.set $node $next (local.get $parent) (ref.null $node))
+              )
+
+              (func (export "get_extra_id") (param $n (ref null $node)) (result i32)
+                (local $ex (ref null $node))
+                (local.set $ex (struct.get $node $extra (local.get $n)))
+                (if (result i32) (ref.is_null (local.get $ex))
+                  (then (i32.const -1))
+                  (else (struct.get $node $id (local.get $ex)))
+                )
+              )
+
+              (func (export "sum_from") (param $head (ref null $node)) (result i32)
+                (local $sum i32)
+                (local $cur (ref null $node))
+                (local.set $cur (local.get $head))
+                (block $done
+                  (loop $lp
+                    (br_if $done (ref.is_null (local.get $cur)))
+                    (local.set $sum (i32.add (local.get $sum) (struct.get $node $id (local.get $cur))))
+                    (local.set $cur (struct.get $node $next (local.get $cur)))
+                    (br $lp)
+                  )
+                )
+                (local.get $sum)
+              )
+
+              (func (export "churn_nursery") (param $count i32) (result i32)
+                (local $i i32)
+                (local $acc i32)
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $count)))
+                    (global.set $scratch
+                      (struct.new $node (local.get $i) (ref.null $node) (ref.null $node)))
+                    (local.set $acc (i32.add (local.get $acc)
+                      (struct.get $node $id (global.get $scratch))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (global.set $scratch (ref.null $node))
+                (local.get $acc)
+              )
+
+              (func (export "make_weak_table") (result (ref $warr))
+                (local $arr (ref $warr))
+                (local.set $arr (array.new $warr (ref.null eq) (i32.const 4)))
+                (global.set $weak_tbl (local.get $arr))
+                (local.get $arr)
+              )
+              (func (export "set_weak_pair") (param $slot i32) (param $k (ref null eq)) (param $v (ref null eq))
+                (local $arr (ref null $warr))
+                (local.set $arr (global.get $weak_tbl))
+                (array.set $warr (local.get $arr) (i32.mul (local.get $slot) (i32.const 2)) (local.get $k))
+                (array.set $warr (local.get $arr) (i32.add (i32.mul (local.get $slot) (i32.const 2)) (i32.const 1)) (local.get $v))
+              )
+              (func (export "get_weak_val_id") (param $slot i32) (result i32)
+                (local $arr (ref null $warr))
+                (local $v (ref null eq))
+                (local.set $arr (global.get $weak_tbl))
+                (local.set $v (array.get $warr (local.get $arr) (i32.add (i32.mul (local.get $slot) (i32.const 2)) (i32.const 1))))
+                (if (result i32) (ref.is_null (local.get $v))
+                  (then (i32.const -1))
+                  (else (struct.get $node $id (ref.cast (ref $node) (local.get $v))))
+                )
+              )
+
+              (export "g_ext" (global $g_ext))
+            )
+            "#,
+        ),
+    )
+    .unwrap();
+
+    struct DropCounter(Arc<AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+
+    let build_chain = instance.get_func(&mut store, "build_chain").unwrap();
+    let set_root = instance.get_func(&mut store, "set_root").unwrap();
+    let get_root = instance.get_func(&mut store, "get_root").unwrap();
+    let set_garbage = instance.get_func(&mut store, "set_garbage").unwrap();
+    let nth = instance.get_func(&mut store, "nth").unwrap();
+    let wasm_tricolor_move = instance.get_func(&mut store, "wasm_tricolor_move").unwrap();
+    let get_extra_id = instance.get_func(&mut store, "get_extra_id").unwrap();
+    let sum_from = instance.get_func(&mut store, "sum_from").unwrap();
+    let churn_nursery = instance.get_func(&mut store, "churn_nursery").unwrap();
+    let make_weak_table = instance.get_func(&mut store, "make_weak_table").unwrap();
+    let set_weak_pair = instance.get_func(&mut store, "set_weak_pair").unwrap();
+    let get_weak_val_id = instance.get_func(&mut store, "get_weak_val_id").unwrap();
+    let g_ext = instance.get_global(&mut store, "g_ext").unwrap();
+
+    // 1. Build a 64-node live chain, a 200-node garbage chain, WeakMap table, Ephemeron,
+    //    WeakAnyRef, Table, and live + dead ExternRef payloads.
+    let live_ext_drops = Arc::new(AtomicUsize::new(0));
+    let dead_ext_drops = Arc::new(AtomicUsize::new(0));
+    let (live_ephem, dead_ephem, live_weak, dead_weak, host_table);
+    {
+        let mut scope = RootScope::new(&mut store);
+        let mut res = [Val::I32(0)];
+        build_chain
+            .call(&mut scope, &[Val::I32(64)], &mut res)
+            .unwrap();
+        let head = res[0];
+        set_root.call(&mut scope, &[head], &mut []).unwrap();
+
+        build_chain
+            .call(&mut scope, &[Val::I32(200)], &mut res)
+            .unwrap();
+        let garbage_head = res[0];
+        set_garbage
+            .call(&mut scope, &[garbage_head], &mut [])
+            .unwrap();
+
+        // Register WeakMap table: slot 0 has live key (node 50, moved into black!) -> live value;
+        // slot 1 has dead key (garbage node) -> dead value.
+        make_weak_table.call(&mut scope, &[], &mut res).unwrap();
+        let warr = res[0].unwrap_anyref().unwrap();
+        let warr_raw = warr.to_raw(&mut scope).unwrap();
+        unsafe { GcEphemeron::register_table_raw(&mut scope, warr_raw).unwrap() };
+
+        let mut n50_out = [Val::I32(0)];
+        nth.call(&mut scope, &[head, Val::I32(50)], &mut n50_out)
+            .unwrap();
+        let mut val_live_out = [Val::I32(0)];
+        build_chain
+            .call(&mut scope, &[Val::I32(3)], &mut val_live_out)
+            .unwrap();
+        let mut val_dead_out = [Val::I32(0)];
+        build_chain
+            .call(&mut scope, &[Val::I32(3)], &mut val_dead_out)
+            .unwrap();
+        set_weak_pair
+            .call(
+                &mut scope,
+                &[Val::I32(0), n50_out[0], val_live_out[0]],
+                &mut [],
+            )
+            .unwrap();
+        set_weak_pair
+            .call(
+                &mut scope,
+                &[Val::I32(1), garbage_head, val_dead_out[0]],
+                &mut [],
+            )
+            .unwrap();
+
+        // Explicit GcEphemeron + WeakAnyRef keyed on node 50 (live via Wasm tri-color move!) and garbage (dead).
+        let head_r = head.unwrap_anyref().unwrap();
+        let n50_r = n50_out[0].unwrap_anyref().unwrap();
+        let garb_r = garbage_head.unwrap_anyref().unwrap();
+        let mut ephem_val_out = [Val::I32(0)];
+        build_chain
+            .call(&mut scope, &[Val::I32(2)], &mut ephem_val_out)
+            .unwrap();
+        let ephem_val_r = ephem_val_out[0].unwrap_anyref().unwrap();
+        live_ephem = GcEphemeron::new(&mut scope, &head_r, &n50_r, Some(&ephem_val_r)).unwrap();
+        dead_ephem = GcEphemeron::new(&mut scope, &head_r, &garb_r, Some(&ephem_val_r)).unwrap();
+        live_weak = WeakAnyRef::new(&mut scope, &head_r, &n50_r).unwrap();
+        dead_weak = WeakAnyRef::new(&mut scope, &head_r, &garb_r).unwrap();
+
+        // Host Table storing node 60 (which we will also overwrite via Table::set mid-mark to test SATB).
+        let mut n60_out = [Val::I32(0)];
+        nth.call(&mut scope, &[head, Val::I32(60)], &mut n60_out)
+            .unwrap();
+        host_table = Table::new(
+            &mut scope,
+            TableType::new(RefType::ANYREF, 2, Some(4)),
+            Val::AnyRef(None),
+        )
+        .unwrap();
+        host_table.set(&mut scope, 0, n60_out[0]).unwrap();
+
+        // Live & dead ExternRefs.
+        let ext_live =
+            ExternRef::new(&mut scope, DropCounter(Arc::clone(&live_ext_drops))).unwrap();
+        g_ext.set(&mut scope, ext_live.into()).unwrap();
+        let _ext_dead =
+            ExternRef::new(&mut scope, DropCounter(Arc::clone(&dead_ext_drops))).unwrap();
+    }
+
+    // 2. Promote ALL objects (live chain + 200 garbage nodes + WeakMap) into Old Space.
+    store.gc(None).unwrap();
+    assert_eq!(dead_ext_drops.load(Ordering::Relaxed), 1);
+    assert_eq!(live_ext_drops.load(Ordering::Relaxed), 0);
+
+    // Create a second dead ExternRef promoted to Old Space via a global, then clear it mid-mark.
+    let dead_ext2_drops = Arc::new(AtomicUsize::new(0));
+    {
+        let mut scope = RootScope::new(&mut store);
+        let ext_old_live =
+            ExternRef::new(&mut scope, DropCounter(Arc::clone(&dead_ext2_drops))).unwrap();
+        // Put in global temporarily, promote, then drop later.
+        let _ = g_ext.get(&mut scope);
+        g_ext.set(&mut scope, ext_old_live.into()).unwrap();
+    }
+    store.gc(None).unwrap();
+    assert_eq!(live_ext_drops.load(Ordering::Relaxed), 1); // first ext collected cleanly
+    assert_eq!(dead_ext2_drops.load(Ordering::Relaxed), 0); // second ext is now alive in Old Space
+
+    // Now drop the 200-node Old-gen garbage root so it becomes dead Old-gen garbage!
+    set_garbage
+        .call(&mut store, &[Val::AnyRef(None)], &mut [])
+        .unwrap();
+    let old_live_with_garbage = store.gc_old_live_bytes();
+
+    // 3. Start incremental tri-color marking with a small slice budget (8 objects per slice)!
+    //    Slice 1 marks root (`n0`) and ~7 successors BLACK, leaving `n49..n63` WHITE!
+    let done1 = store.gc_incremental_step(8).unwrap();
+    assert!(
+        !done1,
+        "64-node chain must take multiple incremental slices"
+    );
+    assert_eq!(store.gc_incremental_slices(), 1);
+
+    // 4. Execute the classic TRI-COLOR MUTATION HAZARD in compiled Wasm machine code:
+    //    `n0` is ALREADY BLACK; `n50` is still WHITE (referenced only by `n49.next`).
+    //    Move `n50` into `n0.extra` and null out `n49.next`!
+    {
+        let mut scope = RootScope::new(&mut store);
+        let mut root_out = [Val::I32(0)];
+        get_root.call(&mut scope, &[], &mut root_out).unwrap();
+        let mut n49_out = [Val::I32(0)];
+        nth.call(&mut scope, &[root_out[0], Val::I32(49)], &mut n49_out)
+            .unwrap();
+        wasm_tricolor_move
+            .call(&mut scope, &[root_out[0], n49_out[0]], &mut [])
+            .unwrap();
+
+        // Also test Host SATB mutation via Table::set & Global::set mid-mark!
+        host_table.set(&mut scope, 0, Val::AnyRef(None)).unwrap();
+        let live_ext3 = ExternRef::new(&mut scope, 12345u32).unwrap();
+        g_ext.set(&mut scope, live_ext3.into()).unwrap();
+    }
+
+    // 5. Force multiple Minor GCs via Wasm Nursery churn WHILE incremental marking is active!
+    let minor_before = store.gc_minor_count();
+    let mut churn_out = [Val::I32(0)];
+    churn_nursery
+        .call(&mut store, &[Val::I32(100_000)], &mut churn_out)
+        .unwrap();
+    assert!(
+        store.gc_minor_count() > minor_before,
+        "expected Minor GC during active incremental marking"
+    );
+
+    // 6. Drive remaining incremental slices to completion!
+    let mut slices = 1usize;
+    loop {
+        slices += 1;
+        let finished = store.gc_incremental_step(8).unwrap();
+        if finished {
+            break;
+        }
+        assert!(slices < 128, "incremental mark failed to terminate");
+    }
+    assert!(
+        store.gc_incremental_slices() >= 4,
+        "expected >= 4 incremental slices, got {}",
+        store.gc_incremental_slices()
+    );
+
+    // 7. Verify 100% soundness:
+    //    - `n50` (moved into BLACK `n0.extra` by Wasm code!) and its entire tail `50..63` survived!
+    //    - Dead 200-node Old-gen garbage WAS reclaimed (`old_live_bytes` dropped significantly)!
+    //    - WeakMap slot 0 (keyed on `n50`), `live_ephem`, and `live_weak` survived!
+    //    - WeakMap slot 1 (keyed on dead garbage), `dead_ephem`, and `dead_weak` retired!
+    //    - Wait: `dead_ext2` was overwritten via `g_ext.set` mid-mark (SATB kept it alive for THIS
+    //      cycle as floating garbage; a follow-up GC reclaims it!).
+    assert!(
+        store.gc_old_live_bytes() < old_live_with_garbage,
+        "expected dead Old-gen garbage to be swept: before={old_live_with_garbage} after={}",
+        store.gc_old_live_bytes()
+    );
+    {
+        let mut scope = RootScope::new(&mut store);
+        let mut root_out = [Val::I32(0)];
+        get_root.call(&mut scope, &[], &mut root_out).unwrap();
+
+        let mut extra_id = [Val::I32(0)];
+        get_extra_id
+            .call(&mut scope, &[root_out[0]], &mut extra_id)
+            .unwrap();
+        assert_eq!(
+            extra_id[0].unwrap_i32(),
+            50,
+            "WHITE Old-gen node 50 moved into BLACK node 0 by Wasm must survive incremental GC!"
+        );
+
+        let mut sum_head = [Val::I32(0)];
+        sum_from
+            .call(&mut scope, &[root_out[0]], &mut sum_head)
+            .unwrap();
+        let expected_0_49: i32 = (0..50).sum();
+        assert_eq!(sum_head[0].unwrap_i32(), expected_0_49);
+
+        let n0_struct = root_out[0]
+            .unwrap_anyref()
+            .unwrap()
+            .as_struct(&scope)
+            .unwrap()
+            .unwrap();
+        let n50_val = n0_struct.field(&mut scope, 2).unwrap();
+        let mut sum_tail = [Val::I32(0)];
+        sum_from
+            .call(&mut scope, &[n50_val], &mut sum_tail)
+            .unwrap();
+        let expected_50_63: i32 = (50..64).sum();
+        assert_eq!(sum_tail[0].unwrap_i32(), expected_50_63);
+
+        let mut wm_live = [Val::I32(0)];
+        get_weak_val_id
+            .call(&mut scope, &[Val::I32(0)], &mut wm_live)
+            .unwrap();
+        assert_eq!(wm_live[0].unwrap_i32(), 0);
+        let mut wm_dead = [Val::I32(0)];
+        get_weak_val_id
+            .call(&mut scope, &[Val::I32(1)], &mut wm_dead)
+            .unwrap();
+        assert_eq!(wm_dead[0].unwrap_i32(), -1);
+
+        assert!(live_ephem.is_live(&scope).unwrap());
+        assert!(!dead_ephem.is_live(&scope).unwrap());
+        assert!(live_weak.upgrade(&mut scope).unwrap().is_some());
+        assert!(dead_weak.upgrade(&mut scope).unwrap().is_none());
+
+        let ext_val = g_ext.get(&mut scope).unwrap_externref().unwrap();
+        assert_eq!(
+            ext_val.data(&scope).unwrap().unwrap().downcast_ref::<u32>(),
+            Some(&12345)
+        );
+    }
+
+    // 8. Start a NEW incremental cycle, leave it mid-flight, and verify `StoreSnapshot` capture
+    //    and restore roundtrip cleanly (aborting mid-flight mark state with 100% wire compatibility).
+    assert!(!store.gc_incremental_step(4).unwrap());
+    // Clear host extern before plain snapshot (since StoreSnapshot without extern encoder rejects host externs).
+    g_ext.set(&mut store, Val::ExternRef(None)).unwrap();
+    let snap = store.capture_snapshot::<Rooted<EqRef>>(&[]).unwrap();
+
+    let mut restored_store = Store::new(&engine, ());
+    let restored_inst = Instance::new(&mut restored_store, &module, &[]).unwrap();
+    let _restored_table = Table::new(
+        &mut restored_store,
+        TableType::new(RefType::ANYREF, 2, Some(4)),
+        Val::AnyRef(None),
+    )
+    .unwrap();
+    // Even if destination store had an in-flight incremental mark, restore_snapshot aborts it cleanly.
+    let _ = restored_store.gc_incremental_step(2).unwrap();
+    restored_store.restore_snapshot(&snap).unwrap();
+    let r_get_root = restored_inst
+        .get_func(&mut restored_store, "get_root")
+        .unwrap();
+    let r_get_extra_id = restored_inst
+        .get_func(&mut restored_store, "get_extra_id")
+        .unwrap();
+    let mut r_root = [Val::I32(0)];
+    r_get_root
+        .call(&mut restored_store, &[], &mut r_root)
+        .unwrap();
+    let mut r_extra = [Val::I32(0)];
+    r_get_extra_id
+        .call(&mut restored_store, &[r_root[0]], &mut r_extra)
+        .unwrap();
+    assert_eq!(r_extra[0].unwrap_i32(), 50);
+
+    // Follow-up Major GC reclaims the SATB floating garbage `dead_ext2`.
+    store.gc(None).unwrap();
+    assert_eq!(dead_ext2_drops.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn incremental_gc_auto_triggers_on_minor_gc_and_handles_straddling_large_arrays() {
+    let mut cfg = Config::new();
+    cfg.wasm_gc(true)
+        .gc_heap_initial_size(128 * 1024)
+        .incremental_gc_marking(true)
+        .incremental_gc_mark_slice_objects(16);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"
+            (module
+              (type $box (struct (field $val (mut i32)) (field $next (mut (ref null $box)))))
+              (type $big_arr (array (mut (ref null $box))))
+              (global $big (mut (ref null $big_arr)) (ref.null $big_arr))
+              (global $holder (mut (ref null $box)) (ref.null $box))
+              (global $scratch (mut (ref null $box)) (ref.null $box))
+
+              (func (export "init_big") (param $len i32)
+                (local $a (ref $big_arr))
+                (local $h (ref $box))
+                (local $i i32)
+                ;; Allocate a large multi-page array (`len * 8` bytes >= 32 KiB) in Old Space
+                ;; plus a deep chain rooted at `$holder`.
+                (local.set $a (array.new $big_arr (ref.null $box) (local.get $len)))
+                (global.set $big (local.get $a))
+                (local.set $h (struct.new $box (i32.const 999) (ref.null $box)))
+                (local.set $i (i32.const 0))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (i32.const 200)))
+                    (local.set $h (struct.new $box (local.get $i) (local.get $h)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (global.set $holder (local.get $h))
+              )
+
+              ;; Moves deep white box from end of `$holder` chain into far page of `$big` array!
+              (func (export "move_into_far_element") (param $idx i32)
+                (local $cur (ref null $box))
+                (local $prev (ref null $box))
+                (local $i i32)
+                (local.set $cur (global.get $holder))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (i32.const 150)))
+                    (local.set $prev (local.get $cur))
+                    (local.set $cur (struct.get $box $next (local.get $cur)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (array.set $big_arr (global.get $big) (local.get $idx) (local.get $cur))
+                (struct.set $box $next (local.get $prev) (ref.null $box))
+              )
+
+              (func (export "read_far_element") (param $idx i32) (result i32)
+                (local $b (ref null $box))
+                (local.set $b (array.get $big_arr (global.get $big) (local.get $idx)))
+                (if (result i32) (ref.is_null (local.get $b))
+                  (then (i32.const -1))
+                  (else (struct.get $box $val (local.get $b)))
+                )
+              )
+
+              (func (export "churn") (param $n i32) (result i32)
+                (local $i i32)
+                (local $s i32)
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
+                    (global.set $scratch
+                      (struct.new $box (local.get $i) (ref.null $box)))
+                    (local.set $s (i32.add (local.get $s)
+                      (struct.get $box $val (global.get $scratch))))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (global.set $scratch (ref.null $box))
+                (local.get $s)
+              )
+            )
+            "#,
+        ),
+    )
+    .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let instance = Instance::new(&mut store, &module, &[]).unwrap();
+    let init_big = instance
+        .get_typed_func::<i32, ()>(&mut store, "init_big")
+        .unwrap();
+    let move_into_far = instance
+        .get_typed_func::<i32, ()>(&mut store, "move_into_far_element")
+        .unwrap();
+    let read_far = instance
+        .get_typed_func::<i32, i32>(&mut store, "read_far_element")
+        .unwrap();
+    let churn = instance
+        .get_typed_func::<i32, i32>(&mut store, "churn")
+        .unwrap();
+
+    // 1. Allocate a 9_000-element array (72 KiB, direct-to-Old > 50% of 128 KiB initial Old cap!)
+    //    plus a 200-node chain in Nursery (promoted to Old on the first Minor GC).
+    init_big.call(&mut store, 9_000).unwrap();
+
+    // 2. Churn Nursery -> triggers Minor GC -> promotes the 200-node chain AND automatically
+    //    starts & advances incremental marking because Old-gen occupancy exceeds 50% of `old_cap`!
+    let slices_before = store.gc_incremental_slices();
+    let _ = churn.call(&mut store, 4_000).unwrap();
+    assert!(store.gc_minor_count() > 0);
+    assert!(
+        store.gc_incremental_slices() > slices_before,
+        "expected Minor GC above 50% Old-gen occupancy to automatically run incremental slices"
+    );
+
+    // 3. Ensure an incremental mark cycle is mid-flight (with `$big` already BLACK), then write
+    //    an unmarked WHITE Old-gen box into element `8900` (on page +17 of `$big`!) via Wasm!
+    while store.gc_incremental_step(4).unwrap() {}
+    // Now we are strictly mid-mark (slice 1 ran with budget 4, so `$big` root is BLACK while
+    // deep nodes around depth 150 of `$holder` are still WHITE!).
+    move_into_far.call(&mut store, 8_900).unwrap();
+
+    // Complete the incremental mark cycle and verify the far-page element survived intact!
+    while !store.gc_incremental_step(16).unwrap() {}
+    assert_eq!(
+        read_far.call(&mut store, 8_900).unwrap(),
+        49,
+        "WHITE Old-gen object stored into far page of BLACK large array must survive STW Remark!"
     );
 }

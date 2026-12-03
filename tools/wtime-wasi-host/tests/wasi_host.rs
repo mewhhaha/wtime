@@ -3,16 +3,22 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+#[cfg(unix)]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::thread;
 
 use wtime_aot_host::{Config, Engine, Linker, Module, Store, Trap};
 use wtime_wasi_host::{
-    DeterministicClock, DirPerms, Errno, FilePerms, FileType, MemoryPipe, RandomSource, WasiClock,
-    WasiExit, WasiHostCtx, WasiHostCtxBuilder, add_to_linker, fdflags, fstflags, lookupflags,
-    oflags, poll, rights, run_wasi_start, whence,
+    DeterministicClock, DirPerms, FilePerms, FileType, MemoryPipe, RandomSource, WasiClock,
+    WasiExit, WasiHostCtx, WasiHostCtxBuilder, add_to_linker, fdflags, fstflags, oflags, poll,
+    rights, run_wasi_start, whence,
 };
+#[cfg(unix)]
+use wtime_wasi_host::{Errno, lookupflags};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);

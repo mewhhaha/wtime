@@ -331,13 +331,21 @@ impl Table {
         let wvt = wtime_types::ValType::Ref(inner.tables[self.index].ty.element().to_wasm());
         let [word, _] = val.encode(inner, wvt)?;
         let is_young = inner.gc.word_is_young(word);
-        let tbl = &mut inner.tables[self.index];
-        if index >= u64::from(tbl.desc.cur_len) {
-            return Err(Trap::TableOutOfBounds.into());
-        }
-        unsafe { *tbl.desc.ptr.add(index as usize) = word };
-        if tbl.is_traced && is_young {
-            tbl.may_have_young = true;
+        let prev_traced = {
+            let tbl = &mut inner.tables[self.index];
+            if index >= u64::from(tbl.desc.cur_len) {
+                return Err(Trap::TableOutOfBounds.into());
+            }
+            let slot = unsafe { tbl.desc.ptr.add(index as usize) };
+            let prev = unsafe { *slot };
+            unsafe { *slot = word };
+            if tbl.is_traced && is_young {
+                tbl.may_have_young = true;
+            }
+            if tbl.is_traced { Some(prev) } else { None }
+        };
+        if let Some(prev) = prev_traced {
+            inner.gc.record_satb_old_val(prev);
         }
         Ok(())
     }
@@ -2798,12 +2806,39 @@ fn ref_family_of_reftype(inner: &StoreInner, rt: &crate::types::RefType) -> GcRe
 }
 
 fn write_val_to_cell(
-    inner: &StoreInner,
+    inner: &mut StoreInner,
     cell: *mut u8,
     vt: wtime_types::ValType,
     val: &Val,
 ) -> Result<()> {
     let [lo, hi] = val.encode(inner, vt)?;
+    if inner.gc.mark_phase_active
+        && let wtime_types::ValType::Ref(rt) = vt
+    {
+        let is_traced = match rt.heap {
+            wtime_types::HeapType::Func
+            | wtime_types::HeapType::NoFunc
+            | wtime_types::HeapType::Exn
+            | wtime_types::HeapType::NoExn => false,
+            wtime_types::HeapType::Defined(idx) | wtime_types::HeapType::ExactDefined(idx) => {
+                let reg = inner
+                    .engine
+                    .inner
+                    .types
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                !matches!(
+                    reg.infos[idx.0 as usize].composite,
+                    crate::types::CanonComposite::Func { .. }
+                )
+            }
+            _ => true,
+        };
+        if is_traced {
+            let prev = unsafe { cell.cast::<u64>().read() };
+            inner.gc.record_satb_old_val(prev);
+        }
+    }
     unsafe {
         match vt {
             wtime_types::ValType::I32 | wtime_types::ValType::F32 => {

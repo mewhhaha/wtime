@@ -4,6 +4,7 @@
 use std::io::SeekFrom;
 use std::sync::Arc;
 use std::thread;
+#[cfg(not(windows))]
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
@@ -2350,6 +2351,8 @@ fn poll_oneoff<T>(
     let mut pending_clocks: Vec<ClockSub> = Vec::new();
     #[cfg(unix)]
     let mut os_poll_items: Vec<OsPollItem> = Vec::new();
+    #[cfg(windows)]
+    let mut win_poll_items: Vec<crate::os_fs_windows::WinPollItem> = Vec::new();
 
     let clock_clone = {
         let state = &mut get_ctx(caller.data_mut()).state;
@@ -2444,7 +2447,14 @@ fn poll_oneoff<T>(
                                                 raw_fd: libc::STDIN_FILENO,
                                                 regular_remaining: None,
                                             });
-                                            #[cfg(not(unix))]
+                                            #[cfg(windows)]
+                                            win_poll_items
+                                                .push(crate::os_fs_windows::WinPollItem {
+                                                userdata,
+                                                event_type: poll::EVENTTYPE_FD_READ,
+                                                kind: crate::os_fs_windows::WinStdHandleKind::Stdin,
+                                            });
+                                            #[cfg(not(any(unix, windows)))]
                                             ready_events.push(PollEvent {
                                                 userdata,
                                                 error: Errno::NoSys,
@@ -2520,59 +2530,74 @@ fn poll_oneoff<T>(
                                 });
                             } else {
                                 match entry {
-                                    FdEntry::Stdout { stream, .. } => match stream {
-                                        StdoutStream::Null => ready_events.push(PollEvent {
-                                            userdata,
-                                            error: Errno::Success,
-                                            event_type: poll::EVENTTYPE_FD_WRITE,
-                                            nbytes: IO_CHUNK_BYTES as u64,
-                                            flags: 0,
-                                        }),
-                                        StdoutStream::Pipe(pipe) => {
-                                            let cap = pipe.writable_capacity().min(IO_CHUNK_BYTES);
-                                            ready_events.push(PollEvent {
-                                                userdata,
-                                                error: Errno::Success,
-                                                event_type: poll::EVENTTYPE_FD_WRITE,
-                                                nbytes: cap as u64,
-                                                flags: 0,
-                                            });
-                                        }
-                                        StdoutStream::InheritStdout => {
-                                            #[cfg(unix)]
-                                            os_poll_items.push(OsPollItem {
-                                                userdata,
-                                                event_type: poll::EVENTTYPE_FD_WRITE,
-                                                raw_fd: libc::STDOUT_FILENO,
-                                                regular_remaining: None,
-                                            });
-                                            #[cfg(not(unix))]
-                                            ready_events.push(PollEvent {
+                                    FdEntry::Stdout { stream, .. } => {
+                                        match stream {
+                                            StdoutStream::Null => ready_events.push(PollEvent {
                                                 userdata,
                                                 error: Errno::Success,
                                                 event_type: poll::EVENTTYPE_FD_WRITE,
                                                 nbytes: IO_CHUNK_BYTES as u64,
                                                 flags: 0,
-                                            });
-                                        }
-                                        StdoutStream::InheritStderr => {
-                                            #[cfg(unix)]
-                                            os_poll_items.push(OsPollItem {
+                                            }),
+                                            StdoutStream::Pipe(pipe) => {
+                                                let cap =
+                                                    pipe.writable_capacity().min(IO_CHUNK_BYTES);
+                                                ready_events.push(PollEvent {
+                                                    userdata,
+                                                    error: Errno::Success,
+                                                    event_type: poll::EVENTTYPE_FD_WRITE,
+                                                    nbytes: cap as u64,
+                                                    flags: 0,
+                                                });
+                                            }
+                                            StdoutStream::InheritStdout => {
+                                                #[cfg(unix)]
+                                                os_poll_items.push(OsPollItem {
+                                                    userdata,
+                                                    event_type: poll::EVENTTYPE_FD_WRITE,
+                                                    raw_fd: libc::STDOUT_FILENO,
+                                                    regular_remaining: None,
+                                                });
+                                                #[cfg(windows)]
+                                            win_poll_items.push(crate::os_fs_windows::WinPollItem {
                                                 userdata,
                                                 event_type: poll::EVENTTYPE_FD_WRITE,
-                                                raw_fd: libc::STDERR_FILENO,
-                                                regular_remaining: None,
+                                                kind: crate::os_fs_windows::WinStdHandleKind::Stdout,
                                             });
-                                            #[cfg(not(unix))]
-                                            ready_events.push(PollEvent {
+                                                #[cfg(not(any(unix, windows)))]
+                                                ready_events.push(PollEvent {
+                                                    userdata,
+                                                    error: Errno::Success,
+                                                    event_type: poll::EVENTTYPE_FD_WRITE,
+                                                    nbytes: IO_CHUNK_BYTES as u64,
+                                                    flags: 0,
+                                                });
+                                            }
+                                            StdoutStream::InheritStderr => {
+                                                #[cfg(unix)]
+                                                os_poll_items.push(OsPollItem {
+                                                    userdata,
+                                                    event_type: poll::EVENTTYPE_FD_WRITE,
+                                                    raw_fd: libc::STDERR_FILENO,
+                                                    regular_remaining: None,
+                                                });
+                                                #[cfg(windows)]
+                                            win_poll_items.push(crate::os_fs_windows::WinPollItem {
                                                 userdata,
-                                                error: Errno::Success,
                                                 event_type: poll::EVENTTYPE_FD_WRITE,
-                                                nbytes: IO_CHUNK_BYTES as u64,
-                                                flags: 0,
+                                                kind: crate::os_fs_windows::WinStdHandleKind::Stderr,
                                             });
+                                                #[cfg(not(any(unix, windows)))]
+                                                ready_events.push(PollEvent {
+                                                    userdata,
+                                                    error: Errno::Success,
+                                                    event_type: poll::EVENTTYPE_FD_WRITE,
+                                                    nbytes: IO_CHUNK_BYTES as u64,
+                                                    flags: 0,
+                                                });
+                                            }
                                         }
-                                    },
+                                    }
                                     FdEntry::File(f) => {
                                         #[cfg(unix)]
                                         os_poll_items.push(OsPollItem {
@@ -2649,11 +2674,63 @@ fn poll_oneoff<T>(
         }
     }
 
+    #[cfg(windows)]
+    if !win_poll_items.is_empty() {
+        let to_event = |ev: crate::os_fs_windows::WinPollReady| PollEvent {
+            userdata: ev.userdata,
+            error: ev.error,
+            event_type: ev.event_type,
+            nbytes: ev.nbytes,
+            flags: ev.flags,
+        };
+        if !ready_events.is_empty() {
+            ready_events.extend(
+                crate::os_fs_windows::poll_windows_handles(&win_poll_items, Some(0))
+                    .into_iter()
+                    .map(to_event),
+            );
+        } else if !pending_clocks.is_empty() {
+            let min_wait = pending_clocks.iter().map(|c| c.wait_ns).min().unwrap_or(0);
+            match &clock_clone {
+                WasiClock::Deterministic(det) => {
+                    let os_ready =
+                        crate::os_fs_windows::poll_windows_handles(&win_poll_items, Some(0));
+                    if !os_ready.is_empty() {
+                        ready_events.extend(os_ready.into_iter().map(to_event));
+                    } else {
+                        det.advance_ns(min_wait);
+                        push_expired_clocks(&mut ready_events, &pending_clocks, min_wait);
+                    }
+                }
+                WasiClock::System { .. } => {
+                    let os_ready =
+                        crate::os_fs_windows::poll_windows_handles(&win_poll_items, Some(min_wait));
+                    if !os_ready.is_empty() {
+                        ready_events.extend(os_ready.into_iter().map(to_event));
+                    } else {
+                        push_expired_clocks(&mut ready_events, &pending_clocks, min_wait);
+                    }
+                }
+            }
+        } else {
+            ready_events.extend(
+                crate::os_fs_windows::poll_windows_handles(&win_poll_items, None)
+                    .into_iter()
+                    .map(to_event),
+            );
+        }
+    }
+
     if ready_events.is_empty() && !pending_clocks.is_empty() {
         let min_wait = pending_clocks.iter().map(|c| c.wait_ns).min().unwrap_or(0);
         match clock_clone {
             WasiClock::Deterministic(det) => det.advance_ns(min_wait),
-            WasiClock::System { .. } => thread::sleep(Duration::from_nanos(min_wait)),
+            WasiClock::System { .. } => {
+                #[cfg(windows)]
+                crate::os_fs_windows::windows_sleep_ns(min_wait);
+                #[cfg(not(windows))]
+                thread::sleep(Duration::from_nanos(min_wait));
+            }
         }
         push_expired_clocks(&mut ready_events, &pending_clocks, min_wait);
     }

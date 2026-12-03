@@ -25,8 +25,8 @@ mod values;
 pub(crate) use values::{heap_family, host_type_to_wasm, ref_type_matches};
 mod weak;
 
-pub(crate) use collect::compact_for_snapshot;
 use collect::{collect_major_mark_sweep, collect_minor_gc};
+pub(crate) use collect::{compact_for_snapshot, incremental_mark_step};
 
 /// Generational GC arena layout (16 GiB object address space + 26 MiB card table):
 /// - `OLD_A`:      `[arena_base + 0 GiB + 64,    arena_base + 6.5 GiB)` (6.5 GiB Old semi-space A)
@@ -250,6 +250,35 @@ pub(crate) struct GcHeap {
     pub(crate) weak_refs_may_have_young: bool,
     pub(crate) ephemerons_may_have_young: bool,
     pub(crate) exn_objects_may_have_young: bool,
+    // ---- Incremental Tri-Color SATB Major GC Marking State ----
+    /// `true` while an incremental tri-color SATB Major GC marking cycle is in progress.
+    pub(crate) mark_phase_active: bool,
+    /// Active Old semi-space locked for the active incremental marking cycle.
+    pub(crate) inc_mark_old_is_b: bool,
+    /// Tri-color gray worklist of marked Old-gen objects awaiting field scanning.
+    pub(crate) inc_mark_stack: Vec<u64>,
+    /// SATB pre-write buffer capturing overwritten Old-gen/extern references during active marking.
+    pub(crate) satb_buffer: Vec<u64>,
+    /// Old-gen card indices dirtied/cleared while incremental marking is active (rescanned at Remark).
+    pub(crate) inc_dirty_cards: Vec<usize>,
+    /// WeakMap tables discovered live during the active incremental marking cycle.
+    pub(crate) inc_live_weak_tables: Vec<u64>,
+    pub(crate) inc_live_weak_table_set: HashSet<u64>,
+    /// `ExternRef` liveness flags accumulated during the active incremental marking cycle.
+    pub(crate) inc_extern_live: Vec<bool>,
+    /// Active hardware write-watch slot in `signal::GC_WRITE_WATCH_SLOTS` (`None` if inactive).
+    pub(crate) inc_write_watch_slot: Option<usize>,
+    /// Byte length of active Old Space prefix protected by `inc_write_watch_slot`.
+    pub(crate) inc_write_watch_len: usize,
+    /// Conservative fallback flag forcing STW Remark to rescan all Old cards if write-watch slots
+    /// were exhausted or an `InterruptHandle` altered Old Space protections mid-mark.
+    pub(crate) inc_dirty_all_cards: bool,
+    /// Snapshot of `InterruptHandle::arm_count()` captured when the incremental mark cycle started.
+    pub(crate) inc_interrupt_arm_count: u64,
+    /// Total incremental marking slices completed across the lifetime of this Store.
+    pub(crate) inc_slices_completed: u64,
+    /// Total Old-gen objects scanned during incremental marking slices.
+    pub(crate) inc_objects_marked: u64,
 }
 
 // =========================================================================
@@ -373,12 +402,14 @@ unsafe fn gc_alloc_old_direct(
         let old_base = store.gc.old_base(old_is_b);
 
         if within_heap_cap {
+            let ww_view = store.gc.active_write_watch_view();
             // 1. Prefer reusing an existing coalesced free-list block inside `old_cap`.
             if store.gc.old_live_bytes.saturating_add(size_usize) <= store.gc.old_cap
                 && let Some(ptr) = store.gc.old_free_lists.alloc(
                     size_usize,
                     &mut store.gc.old_card_first_obj,
                     old_space_start,
+                    ww_view,
                 )
             {
                 store.gc.old_live_bytes += size_usize;
@@ -387,6 +418,10 @@ unsafe fn gc_alloc_old_direct(
                 let dirty_slot = store.gc.old_dirty_mut(old_is_b);
                 if end_dirty > *dirty_slot {
                     *dirty_slot = end_dirty;
+                }
+                if store.gc.mark_phase_active {
+                    store.gc.prepare_old_write_for_incremental(ptr, size_usize);
+                    store.gc.mark_old_for_incremental(ptr, size_usize);
                 }
                 store.state.gc_alloc_limit = store.gc.nursery_limit();
                 // Reused free-list blocks may contain stale bytes, so require zeroing if zero-init.
@@ -412,6 +447,12 @@ unsafe fn gc_alloc_old_direct(
                     old_space_start,
                     old_alloc,
                 );
+                if store.gc.mark_phase_active {
+                    store
+                        .gc
+                        .prepare_old_write_for_incremental(old_alloc, size_usize);
+                    store.gc.mark_old_for_incremental(old_alloc, size_usize);
+                }
                 store.state.gc_alloc_limit = store.gc.nursery_limit();
                 return Ok((old_alloc, dirty_end_addr));
             }

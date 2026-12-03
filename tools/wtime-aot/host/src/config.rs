@@ -506,6 +506,8 @@ pub struct Config {
     pub(crate) gc_heap_initial_size: u64,
     pub(crate) gc_heap_reservation: u64,
     pub(crate) gc_heap_guard_size: u64,
+    pub(crate) incremental_gc_marking: bool,
+    pub(crate) incremental_gc_mark_slice_objects: usize,
     pub(crate) max_wasm_stack: usize,
     pub(crate) async_stack_size: usize,
     pub(crate) memory_reservation: u64,
@@ -560,6 +562,8 @@ impl Config {
             gc_heap_initial_size: 4 << 20,
             gc_heap_reservation: crate::gc::SEMI_SPACE_RESERVE_BYTES as u64,
             gc_heap_guard_size: 32 << 20,
+            incremental_gc_marking: false,
+            incremental_gc_mark_slice_objects: 256,
             max_wasm_stack: 32 << 20,
             async_stack_size: 64 << 20,
             memory_reservation: 1 << 32,
@@ -767,6 +771,24 @@ impl Config {
         self
     }
 
+    /// Enables opt-in incremental tri-color SATB Major GC marking (default `false`, zero
+    /// overhead when disabled).
+    ///
+    /// When enabled, Minor GC promotions amortize Old-gen mark work across bounded incremental
+    /// slices once Old-gen occupancy exceeds 50% of its capacity, and embedders can also drive
+    /// explicit slices via [`crate::Store::gc_incremental_step`].
+    pub fn incremental_gc_marking(&mut self, enable: bool) -> &mut Self {
+        self.incremental_gc_marking = enable;
+        self
+    }
+
+    /// Configures the maximum number of Old-gen objects marked per automatic incremental GC
+    /// marking slice (default `256`, clamped to `>= 1`).
+    pub fn incremental_gc_mark_slice_objects(&mut self, max_objects: usize) -> &mut Self {
+        self.incremental_gc_mark_slice_objects = max_objects.max(1);
+        self
+    }
+
     pub fn max_wasm_stack(&mut self, bytes: usize) -> &mut Self {
         self.max_wasm_stack = bytes;
         self
@@ -966,7 +988,11 @@ impl EnginePool {
         }
     }
 
-    fn try_acquire(counter: &AtomicUsize, limit: usize, name: &'static str) -> Result<()> {
+    pub(crate) fn try_acquire(
+        counter: &AtomicUsize,
+        limit: usize,
+        name: &'static str,
+    ) -> Result<()> {
         let mut cur = counter.load(Ordering::Acquire);
         loop {
             if cur >= limit {

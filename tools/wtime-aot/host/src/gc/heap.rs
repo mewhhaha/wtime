@@ -84,6 +84,7 @@ impl OldFreeLists {
         size_bytes: usize,
         card_first_obj: &mut Vec<u16>,
         old_space_start: usize,
+        write_watch: Option<(usize, usize, usize, usize)>,
     ) -> Option<u64> {
         let start_bin = Self::bin_for_size(size_bytes);
         let mut mask = self.non_empty_mask & (!0u32 << start_bin);
@@ -123,6 +124,18 @@ impl OldFreeLists {
                 let rem = block_size - size_bytes;
                 if rem >= 8 {
                     let rem_ptr = ptr + size_bytes as u64;
+                    if let Some((old_start, old_len, card_start, card_len)) = write_watch {
+                        unsafe {
+                            crate::signal::unprotect_gc_write_watch_range(
+                                old_start,
+                                old_len,
+                                card_start,
+                                card_len,
+                                rem_ptr as usize,
+                                8,
+                            );
+                        }
+                    }
                     self.push(rem_ptr, rem);
                     record_card_first_obj_min(card_first_obj, old_space_start, rem_ptr);
                 }
@@ -145,6 +158,7 @@ impl Drop for StoreExnBox {
 
 impl Drop for GcHeap {
     fn drop(&mut self) {
+        self.abort_incremental_mark();
         if self.arena_base != 0 {
             self.interrupt.remove_region(self.old_space_start(false));
             self.interrupt.remove_region(self.old_space_start(true));
@@ -165,14 +179,22 @@ impl GcHeap {
     pub(crate) fn new(
         init_bytes: usize,
         heap_cap: usize,
+        incremental_gc_marking: bool,
         interrupt: InterruptHandle,
     ) -> Result<Self> {
         let max_allowed = SEMI_SPACE_RESERVE_BYTES - 4096;
         let heap_cap = heap_cap.clamp(64 * 1024, max_allowed);
         let init_cap = ((init_bytes.min(heap_cap) + 4095) & !4095).max(64 * 1024);
-        let nursery_init_cap =
-            (((init_cap / 2).clamp(32 * 1024, 1024 * 1024).min(heap_cap) + 4095) & !4095)
-                .max(32 * 1024);
+        // When incremental Old-gen marking is enabled, reserve <= 25% of `init_cap` for the
+        // Young Nursery so Minor GCs keep firing cleanly while Old-gen occupancy is in (50%, 75%]
+        // and amortize incremental marking slices before Old Space ever fills `old_cap`.
+        let nursery_divisor = if incremental_gc_marking { 4 } else { 2 };
+        let nursery_init_cap = (((init_cap / nursery_divisor)
+            .clamp(32 * 1024, 1024 * 1024)
+            .min(heap_cap)
+            + 4095)
+            & !4095)
+            .max(32 * 1024);
 
         #[cfg(unix)]
         let base = {
@@ -315,6 +337,20 @@ impl GcHeap {
             weak_refs_may_have_young: false,
             ephemerons_may_have_young: false,
             exn_objects_may_have_young: false,
+            mark_phase_active: false,
+            inc_mark_old_is_b: false,
+            inc_mark_stack: Vec::new(),
+            satb_buffer: Vec::new(),
+            inc_dirty_cards: Vec::new(),
+            inc_live_weak_tables: Vec::new(),
+            inc_live_weak_table_set: HashSet::new(),
+            inc_extern_live: Vec::new(),
+            inc_write_watch_slot: None,
+            inc_write_watch_len: 0,
+            inc_dirty_all_cards: false,
+            inc_interrupt_arm_count: 0,
+            inc_slices_completed: 0,
+            inc_objects_marked: 0,
         })
     }
 
@@ -618,6 +654,141 @@ impl GcHeap {
             unsafe {
                 *(self.card_table_base() as *mut u8).add(card_idx) = 1;
             }
+        }
+    }
+
+    /// Returns `(old_start, old_len, card_start, card_len)` when hardware Old-gen write-watch is
+    /// armed for an active incremental marking cycle.
+    #[inline]
+    pub(crate) fn active_write_watch_view(&self) -> Option<(usize, usize, usize, usize)> {
+        if self.inc_write_watch_slot.is_some() && self.inc_write_watch_len > 0 {
+            let old_is_b = self.inc_mark_old_is_b;
+            let old_start = self.old_space_start(old_is_b);
+            let card_start = self.card_table_start(old_is_b);
+            let card_len = if old_is_b {
+                self.old_b_card_commit
+            } else {
+                self.old_a_card_commit
+            };
+            Some((old_start, self.inc_write_watch_len, card_start, card_len))
+        } else {
+            None
+        }
+    }
+
+    /// Disarms any active incremental GC write-watch (restoring Old Space pages to RW) and clears
+    /// all in-progress incremental marking state cleanly.
+    pub(crate) fn abort_incremental_mark(&mut self) {
+        if let Some(slot_idx) = self.inc_write_watch_slot.take() {
+            let old_start = self.old_space_start(self.inc_mark_old_is_b);
+            let old_len = self.inc_write_watch_len;
+            unsafe {
+                crate::signal::disarm_gc_write_watch(slot_idx, old_start, old_len);
+            }
+        }
+        self.inc_write_watch_len = 0;
+        self.mark_phase_active = false;
+        self.inc_mark_stack.clear();
+        self.satb_buffer.clear();
+        self.inc_dirty_cards.clear();
+        self.inc_live_weak_tables.clear();
+        self.inc_live_weak_table_set.clear();
+        self.inc_extern_live.clear();
+        self.inc_dirty_all_cards = false;
+    }
+
+    /// Ensures `old_mark_bits` has enough 64-bit words to cover every 8-byte granule in
+    /// `[old_base .. end_addr)`.
+    #[inline]
+    pub(crate) fn ensure_mark_bitmap_covers(&mut self, old_base: u64, end_addr: u64) {
+        if end_addr <= old_base {
+            return;
+        }
+        let span = (end_addr - old_base) as usize;
+        let granules = (span + 7) >> 3;
+        let words = (granules + 63) >> 6;
+        if self.old_mark_bits.len() < words {
+            self.old_mark_bits.resize(words, 0);
+        }
+    }
+
+    /// Immediately marks an Old-gen object allocated or promoted during an active incremental mark
+    /// cycle (marking its bitmap bit and pushing it onto the gray stack for its outgoing edges).
+    #[inline]
+    pub(crate) fn mark_old_for_incremental(&mut self, ptr: u64, size_bytes: usize) {
+        if !self.mark_phase_active {
+            return;
+        }
+        let old_base = self.old_base(self.inc_mark_old_is_b);
+        if ptr < old_base || (ptr & 7) != 0 {
+            return;
+        }
+        self.ensure_mark_bitmap_covers(old_base, ptr + size_bytes as u64);
+        let bit = ((ptr - old_base) >> 3) as usize;
+        let word = &mut self.old_mark_bits[bit >> 6];
+        let mask = 1u64 << (bit & 63);
+        if (*word & mask) == 0 {
+            *word |= mask;
+            self.inc_mark_stack.push(ptr);
+        }
+    }
+
+    /// Unprotects Old-gen pages overlapping `[addr, addr + size_bytes)` during an active
+    /// incremental mark cycle and records every overlapping 512-byte card in both `card_table`
+    /// and `inc_dirty_cards` so STW Remark is guaranteed to rescan any modified Old-gen object.
+    #[inline]
+    pub(crate) fn prepare_old_write_for_incremental(&mut self, addr: u64, size_bytes: usize) {
+        if !self.mark_phase_active || size_bytes == 0 {
+            return;
+        }
+        let old_is_b = self.inc_mark_old_is_b;
+        let old_start = self.old_space_start(old_is_b);
+        let old_end_limit = old_start + *self.old_commit_mut(old_is_b);
+        let addr_usize = addr as usize;
+        if addr_usize < old_start || addr_usize >= old_end_limit {
+            return;
+        }
+        let card_start = self.card_table_start(old_is_b);
+        let card_len = *self.old_card_commit_mut(old_is_b);
+        if let Some((w_start, w_len, w_card_start, w_card_len)) = self.active_write_watch_view() {
+            unsafe {
+                crate::signal::unprotect_gc_write_watch_range(
+                    w_start,
+                    w_len,
+                    w_card_start,
+                    w_card_len,
+                    addr_usize,
+                    size_bytes,
+                );
+            }
+        }
+        let first_card = (addr_usize - old_start) >> CARD_SHIFT;
+        let last_card = (addr_usize
+            .saturating_add(size_bytes)
+            .saturating_sub(1)
+            .min(old_end_limit - 1)
+            - old_start)
+            >> CARD_SHIFT;
+        for ci in first_card..=last_card.min(card_len.saturating_sub(1)) {
+            unsafe {
+                *(card_start as *mut u8).add(ci) = 1;
+            }
+            self.inc_dirty_cards.push(ci);
+        }
+    }
+
+    /// SATB pre-write barrier: records an overwritten Old-gen pointer or host `ExternRef` handle
+    /// into `satb_buffer` when an incremental tri-color marking cycle is active.
+    #[inline]
+    pub(crate) fn record_satb_old_val(&mut self, prev_val: u64) {
+        if !self.mark_phase_active || prev_val == 0 || (prev_val & 1) != 0 {
+            return;
+        }
+        let old_base = self.old_base(self.inc_mark_old_is_b);
+        if (prev_val >= old_base && prev_val < self.old_alloc_ptr && (prev_val & 7) == 0)
+            || decode_host_extern_slot(prev_val).is_some()
+        {
+            self.satb_buffer.push(prev_val);
         }
     }
 

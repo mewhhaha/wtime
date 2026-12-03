@@ -2477,6 +2477,7 @@ where
     }
 
     // 2. Prepare destination `OLD_A` and copy + rebase the compacted GC heap.
+    store.gc.abort_incremental_mark();
     let heap_cap = store.gc.heap_cap;
     let nursery_init = store.gc.nursery_init_cap.min(heap_cap);
     let target_old_cap = ((live_bytes

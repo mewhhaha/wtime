@@ -17,7 +17,7 @@ use crate::config::{
     Engine, PoolInstanceGuard, PoolStoreGuard, PoolTableGuard, RegisteredCodeRange,
 };
 use crate::error::{Error, FrameInfo, Result, WasmBacktrace};
-use crate::gc::{ExnRef, GcHeap, Rooted, StoreExnBox, collect_store_gc};
+use crate::gc::{ExnRef, GcHeap, Rooted, StoreExnBox, collect_store_gc, incremental_mark_step};
 use crate::memory::{PrivateMemoryData, SharedMemory, SharedMemoryInner};
 use crate::module::Module;
 use crate::signal::InterruptHandle;
@@ -383,7 +383,12 @@ impl StoreInner {
             cfg.gc_heap_reservation
                 .min((crate::gc::SEMI_SPACE_RESERVE_BYTES - 4096) as u64) as usize;
         let init_gc = cfg.gc_heap_initial_size.min(heap_cap as u64) as usize;
-        let gc = GcHeap::new(init_gc, heap_cap, interrupt.clone())?;
+        let gc = GcHeap::new(
+            init_gc,
+            heap_cap,
+            cfg.incremental_gc_marking,
+            interrupt.clone(),
+        )?;
 
         let (descs_ptr, descs_len, types_snapshot, synced_types_version) = {
             let reg = engine.inner.types.read().unwrap_or_else(|e| e.into_inner());
@@ -1725,6 +1730,15 @@ impl<T> Store<T> {
         unsafe { collect_store_gc(&mut self.inner, 0, 0, true).map_err(Error::from) }
     }
 
+    /// Advances an incremental tri-color SATB Major GC marking cycle by at most `max_objects`
+    /// Old-gen objects.
+    ///
+    /// Returns `Ok(true)` when marking finishes and the final STW remark + in-place sweep runs,
+    /// or `Ok(false)` when additional slices remain before sweep.
+    pub fn gc_incremental_step(&mut self, max_objects: usize) -> Result<bool> {
+        unsafe { incremental_mark_step(&mut self.inner, max_objects, 0, 0).map_err(Error::from) }
+    }
+
     /// Returns physical pages of the warm inactive GC semi-space to the OS without running a collection.
     /// Useful when an isolate transitions to idle so active throughput keeps zero-syscall warm flips
     /// while idle isolates shed inactive semi-space RSS.
@@ -1738,6 +1752,11 @@ impl<T> Store<T> {
 
     pub fn gc_heap_capacity(&self) -> usize {
         self.inner.gc.heap_capacity()
+    }
+
+    /// Returns the total number of incremental tri-color GC marking slices completed on this Store.
+    pub fn gc_incremental_slices(&self) -> u64 {
+        self.inner.gc.inc_slices_completed
     }
 
     /// Returns the exact number of live bytes currently held in Old Space.
@@ -1964,6 +1983,11 @@ impl<'a, T> StoreContext<'a, T> {
         self.inner.gc.heap_capacity()
     }
 
+    /// Returns the total number of incremental tri-color GC marking slices completed on this Store.
+    pub fn gc_incremental_slices(&self) -> u64 {
+        self.inner.gc.inc_slices_completed
+    }
+
     /// Returns the exact number of live bytes currently held in Old Space.
     pub fn gc_old_live_bytes(&self) -> usize {
         self.inner.gc.old_live_bytes
@@ -2025,8 +2049,19 @@ impl<'a, T> StoreContextMut<'a, T> {
         unsafe { collect_store_gc(self.inner, 0, 0, true).map_err(Error::from) }
     }
 
+    /// Advances an incremental tri-color SATB Major GC marking cycle by at most `max_objects`
+    /// Old-gen objects.
+    pub fn gc_incremental_step(&mut self, max_objects: usize) -> Result<bool> {
+        unsafe { incremental_mark_step(self.inner, max_objects, 0, 0).map_err(Error::from) }
+    }
+
     pub fn gc_heap_capacity(&self) -> usize {
         self.inner.gc.heap_capacity()
+    }
+
+    /// Returns the total number of incremental tri-color GC marking slices completed on this Store.
+    pub fn gc_incremental_slices(&self) -> u64 {
+        self.inner.gc.inc_slices_completed
     }
 
     /// Returns the exact number of live bytes currently held in Old Space.

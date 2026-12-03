@@ -8,12 +8,25 @@
 #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
 const ENABLE_USER_SHADOW_STACK_BIT: u32 = 1 << 0;
 
+/// `PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY::EnableUserShadowStackStrictMode` (bit 4).
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+const ENABLE_USER_SHADOW_STACK_STRICT_MODE_BIT: u32 = 1 << 4;
+
 /// Parses `PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY.Flags` and returns `true` when
 /// hardware-enforced CET user-mode shadow stacks are active (`EnableUserShadowStack == 1`).
 #[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
 #[inline]
 pub(crate) const fn parse_user_shadow_stack_policy(flags: u32) -> bool {
     (flags & ENABLE_USER_SHADOW_STACK_BIT) != 0
+}
+
+/// Parses `PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY.Flags` and returns `true` when both
+/// `EnableUserShadowStack` (bit 0) and `EnableUserShadowStackStrictMode` (bit 4) are active.
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+#[inline]
+pub(crate) const fn parse_user_shadow_stack_strict_mode(flags: u32) -> bool {
+    let required = ENABLE_USER_SHADOW_STACK_BIT | ENABLE_USER_SHADOW_STACK_STRICT_MODE_BIT;
+    (flags & required) == required
 }
 
 #[cfg(windows)]
@@ -38,6 +51,35 @@ mod imp {
     /// `PROCESS_MITIGATION_POLICY::ProcessUserShadowStackPolicy` (`winnt.h` = 15).
     #[cfg(target_arch = "x86_64")]
     pub(crate) const PROCESS_USER_SHADOW_STACK_POLICY: i32 = 15;
+
+    /// `FIBER_FLAG_FLOAT_SWITCH` (`winbase.h` = 1): save/restore x87 FPU and XMM/SSE state
+    /// across Win32 `SwitchToFiber` transitions.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) const FIBER_FLAG_FLOAT_SWITCH: u32 = 0x1;
+
+    /// `DYNAMIC_EH_CONTINUATION_TARGET_ADD` (`winnt.h` = 1).
+    #[cfg(target_arch = "x86_64")]
+    const DYNAMIC_EH_CONTINUATION_TARGET_ADD: usize = 1;
+
+    #[cfg(target_arch = "x86_64")]
+    #[repr(C)]
+    struct ProcessDynamicEhContinuationTarget {
+        target_address: usize,
+        flags: usize,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const _: () = {
+        assert!(size_of::<ProcessDynamicEhContinuationTarget>() == 16);
+        assert!(offset_of!(ProcessDynamicEhContinuationTarget, flags) == 8);
+    };
+
+    #[cfg(target_arch = "x86_64")]
+    type SetProcessDynamicEhContinuationTargetsFn = unsafe extern "system" fn(
+        h_process: *mut c_void,
+        number_of_targets: u16,
+        targets: *mut ProcessDynamicEhContinuationTarget,
+    ) -> i32;
 
     #[cfg(target_arch = "x86_64")]
     pub(crate) const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -226,6 +268,42 @@ mod imp {
         ) -> i32;
 
         #[cfg(target_arch = "x86_64")]
+        pub(crate) fn GetModuleHandleA(lp_module_name: *const std::ffi::c_char) -> *mut c_void;
+
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn GetProcAddress(
+            h_module: *mut c_void,
+            lp_proc_name: *const std::ffi::c_char,
+        ) -> *mut c_void;
+
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn ConvertThreadToFiberEx(
+            lp_parameter: *mut c_void,
+            dw_flags: u32,
+        ) -> *mut c_void;
+
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn ConvertFiberToThread() -> i32;
+
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn CreateFiberEx(
+            dw_stack_commit_size: usize,
+            dw_stack_reserve_size: usize,
+            dw_flags: u32,
+            lp_start_address: unsafe extern "system" fn(*mut c_void),
+            lp_parameter: *mut c_void,
+        ) -> *mut c_void;
+
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn SwitchToFiber(lp_fiber: *mut c_void);
+
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn DeleteFiber(lp_fiber: *mut c_void);
+
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn IsThreadAFiber() -> i32;
+
+        #[cfg(target_arch = "x86_64")]
         pub(crate) fn AddVectoredExceptionHandler(
             first: u32,
             handler: VectoredExceptionHandler,
@@ -243,12 +321,12 @@ mod imp {
         fn _resetstkoflw() -> i32;
     }
 
-    /// Returns `true` if Windows CET user-mode shadow stack enforcement is active on the current
-    /// process. Cached once per process; returns `false` cleanly if the query is unsupported.
+    /// Returns the cached `PROCESS_MITIGATION_USER_SHADOW_STACK_POLICY.Flags` for this process,
+    /// or `0` if the OS query is unsupported.
     #[cfg(target_arch = "x86_64")]
-    pub(crate) fn is_cet_shadow_stack_active() -> bool {
-        static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ACTIVE.get_or_init(|| {
+    fn user_shadow_stack_policy_flags() -> u32 {
+        static FLAGS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FLAGS.get_or_init(|| {
             let mut policy = ProcessMitigationUserShadowStackPolicy { flags: 0 };
             let ok = unsafe {
                 GetProcessMitigationPolicy(
@@ -258,8 +336,64 @@ mod imp {
                     size_of::<ProcessMitigationUserShadowStackPolicy>(),
                 )
             };
-            ok != 0 && super::parse_user_shadow_stack_policy(policy.flags)
+            if ok != 0 { policy.flags } else { 0 }
         })
+    }
+
+    /// Returns `true` if Windows CET user-mode shadow stack enforcement is active on the current
+    /// process. Cached once per process; returns `false` cleanly if the query is unsupported.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn is_cet_shadow_stack_active() -> bool {
+        super::parse_user_shadow_stack_policy(user_shadow_stack_policy_flags())
+    }
+
+    /// Returns `true` if Windows CET user-mode shadow stack strict mode is active on the current
+    /// process (`EnableUserShadowStack && EnableUserShadowStackStrictMode`).
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) fn is_cet_shadow_stack_strict_mode() -> bool {
+        super::parse_user_shadow_stack_strict_mode(user_shadow_stack_policy_flags())
+    }
+
+    /// Reads the current Win32 fiber pointer from the x86-64 TEB (`_NT_TIB.FiberData` at `gs:[0x20]`),
+    /// matching the `GetCurrentFiber()` inline intrinsic in `winnt.h`.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) unsafe fn get_current_fiber() -> *mut c_void {
+        let fiber: *mut c_void;
+        unsafe {
+            std::arch::asm!(
+                "mov {}, qword ptr gs:[0x20]",
+                out(reg) fiber,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        fiber
+    }
+
+    /// Dynamically resolves and calls `kernel32!SetProcessDynamicEHContinuationTargets` to
+    /// register `target_addr` as an OS-sanctioned CET `NtContinue` continuation target.
+    ///
+    /// Uses `GetModuleHandleA` + `GetProcAddress` so the binary still loads cleanly on older
+    /// Windows 10 releases that predate CET. Returns `true` if registration succeeded.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn register_cet_eh_continuation_target(target_addr: usize) -> bool {
+        let k32 = unsafe { GetModuleHandleA(c"kernel32.dll".as_ptr()) };
+        if k32.is_null() {
+            return false;
+        }
+        let proc =
+            unsafe { GetProcAddress(k32, c"SetProcessDynamicEHContinuationTargets".as_ptr()) };
+        if proc.is_null() {
+            return false;
+        }
+        let func: SetProcessDynamicEhContinuationTargetsFn = unsafe { std::mem::transmute(proc) };
+        let mut target = ProcessDynamicEhContinuationTarget {
+            target_address: target_addr,
+            flags: DYNAMIC_EH_CONTINUATION_TARGET_ADD,
+        };
+        unsafe { func(GetCurrentProcess(), 1, &mut target) != 0 }
     }
 
     #[inline]
@@ -356,6 +490,11 @@ mod imp {
     }
 
     #[inline]
+    pub(crate) unsafe fn protect_readonly(addr: *mut c_void, len: usize) -> bool {
+        unsafe { protect_pages(addr, len, PAGE_READONLY) }
+    }
+
+    #[inline]
     pub(crate) unsafe fn protect_rw(addr: *mut c_void, len: usize) -> bool {
         unsafe { protect_pages(addr, len, PAGE_READWRITE) }
     }
@@ -385,7 +524,7 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_user_shadow_stack_policy;
+    use super::{parse_user_shadow_stack_policy, parse_user_shadow_stack_strict_mode};
 
     #[test]
     fn parse_user_shadow_stack_policy_checks_enable_bit_zero() {
@@ -397,5 +536,14 @@ mod tests {
         // EnableUserShadowStack | EnableUserShadowStackStrictMode
         assert!(parse_user_shadow_stack_policy((1 << 0) | (1 << 4)));
         assert!(parse_user_shadow_stack_policy(u32::MAX));
+    }
+
+    #[test]
+    fn parse_user_shadow_stack_strict_mode_requires_both_enable_and_strict_bits() {
+        assert!(!parse_user_shadow_stack_strict_mode(0));
+        assert!(!parse_user_shadow_stack_strict_mode(1 << 0));
+        assert!(!parse_user_shadow_stack_strict_mode(1 << 4));
+        assert!(parse_user_shadow_stack_strict_mode((1 << 0) | (1 << 4)));
+        assert!(parse_user_shadow_stack_strict_mode(u32::MAX));
     }
 }

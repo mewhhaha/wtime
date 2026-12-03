@@ -405,4 +405,17 @@ mod tests {
         assert!(parse_args(s(&["--unknown", "app.wasm"])).is_err());
         assert!(parse_args(s(&[])).is_err());
     }
+
+    #[test]
+    fn parses_windows_drive_letter_mounts() {
+        let m = parse_mount(r"C:\sandbox\work::/work", false).unwrap();
+        assert_eq!(m.host, PathBuf::from(r"C:\sandbox\work"));
+        assert_eq!(m.guest, "/work");
+        assert!(!m.read_only);
+
+        let ro = parse_mount(r"D:\data::/data", true).unwrap();
+        assert_eq!(ro.host, PathBuf::from(r"D:\data"));
+        assert_eq!(ro.guest, "/data");
+        assert!(ro.read_only);
+    }
 }

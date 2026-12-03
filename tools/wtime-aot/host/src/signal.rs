@@ -65,6 +65,12 @@ std::arch::global_asm!(
     "    mov [rcx + 0x48], rax",
     "    stmxcsr [rcx + 0x50]",
     "    fnstcw [rcx + 0x54]",
+    // Capture current CET user-mode Shadow Stack Pointer (`SSP`) into `[rcx + 0x58]`.
+    // Architecturally a multi-byte NOP (`rax == 0`) on non-CET CPUs or when CET-SS is disabled;
+    // when CET-SS is active, `[rax]` holds this function's exact return address on the shadow stack.
+    "    xor eax, eax",
+    "    rdsspq rax",
+    "    mov [rcx + 0x58], rax",
     "    movups [rcx + 0x60], xmm6",
     "    movups [rcx + 0x70], xmm7",
     "    movups [rcx + 0x80], xmm8",
@@ -88,6 +94,7 @@ std::arch::global_asm!(
     ".p2align 4",
     ".globl wtime_win_longjmp",
     "wtime_win_longjmp:",
+    "    endbr64",
     "    cld",
     "    mov eax, edx",
     "    test eax, eax",
@@ -116,6 +123,31 @@ std::arch::global_asm!(
     "    movups xmm14, [rcx + 0xe0]",
     "    movups xmm15, [rcx + 0xf0]",
     "    mov r8, [rcx + 0x48]",
+    "    mov r9, [rcx + 0x58]",
+    "    test r9, r9",
+    "    jz 5f",
+    // CET shadow stack is active: unwind hardware `SSP` up to `saved_ssp` via `incsspq`
+    // (in <= 255-entry steps so we never skip a shadow-stack guard page) and return via `ret`
+    // so both `[rsp]` and `[SSP]` pop the matching return address atomically.
+    "    xor r10d, r10d",
+    "    rdsspq r10",
+    "    sub r9, r10",
+    "    jb 5f",
+    "    je 4f",
+    "    shr r9, 3",
+    "3:",
+    "    mov r11d, 255",
+    "    cmp r9, r11",
+    "    cmovb r11, r9",
+    "    incsspq r11",
+    "    sub r9, r11",
+    "    jnz 3b",
+    "4:",
+    "    mov rsp, [rcx + 0x40]",
+    "    sub rsp, 8",
+    "    mov [rsp], r8",
+    "    ret",
+    "5:",
     "    mov rsp, [rcx + 0x40]",
     "    jmp r8",
 );
@@ -131,14 +163,41 @@ unsafe extern "C" {
     fn wtime_win_longjmp(env: *mut SigJmpBuf, val: i32) -> !;
 }
 
-/// Fails closed when Windows CET user-mode shadow stack enforcement is active, because
-/// `wtime_win_longjmp` redirects `RSP`/`RIP` directly without unwinding the hardware shadow stack.
+/// Evaluates whether Windows CET trap recovery can proceed given the active CET policy and
+/// whether dynamic EH continuation target registration succeeded.
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+#[inline]
+const fn windows_cet_trap_policy_ok(
+    cet_active: bool,
+    cet_strict: bool,
+    eh_target_registered: bool,
+) -> bool {
+    !cet_active || eh_target_registered || !cet_strict
+}
+
+/// Ensures Windows CET shadow-stack trap recovery is ready before entering guest code.
+///
+/// When CET user-mode shadow stacks are active, registers `wtime_win_longjmp` once via
+/// `SetProcessDynamicEHContinuationTargets` so Windows `NtContinue` allows VEH redirection
+/// in both CET Compatibility Mode and CET Strict Mode, while `wtime_win_longjmp` unwinds the
+/// hardware shadow stack (`RDSSPQ`/`INCSSPQ` + matching `ret`). Fails closed only if CET
+/// Strict Mode is active and the OS actively rejects dynamic EH continuation registration.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 #[inline]
 pub(crate) fn check_windows_cet_trap_compat() -> crate::Result<()> {
-    if crate::os_windows::is_cet_shadow_stack_active() {
+    if !crate::os_windows::is_cet_shadow_stack_active() {
+        return Ok(());
+    }
+    static EH_TARGET_REGISTERED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let registered = *EH_TARGET_REGISTERED.get_or_init(|| {
+        crate::os_windows::register_cet_eh_continuation_target(
+            wtime_win_longjmp as *const () as usize,
+        )
+    });
+    let strict = crate::os_windows::is_cet_shadow_stack_strict_mode();
+    if !windows_cet_trap_policy_ok(true, strict, registered) {
         return Err(crate::Error::msg(
-            "wtime-aot-host Windows trap recovery is unsupported when CET user-mode shadow stack enforcement is active",
+            "wtime-aot-host Windows trap recovery failed to register EH continuation target under CET strict mode",
         ));
     }
     Ok(())
@@ -147,10 +206,12 @@ pub(crate) fn check_windows_cet_trap_compat() -> crate::Result<()> {
 /// Runs a non-dropping guest entry closure inside a Win64 `wtime_win_try_call` boundary.
 ///
 /// Returns `Ok(Some(status))` on normal return, `Ok(None)` if `wtime_veh_handler` unwound via
-/// `wtime_win_longjmp`, or `Err` if Windows CET user-mode shadow stack enforcement is active.
-/// Using an opaque `extern "C"` call trampoline avoids any LLVM `returns_twice` optimization
-/// hazard on Windows, and `wtime_win_try_call` publishes `frame.recovery_ready = 1` strictly
-/// after saving every Win64 callee-saved register, `XMM6..XMM15`, `rsp`, and recovery `rip`.
+/// `wtime_win_longjmp` (unwinding both the data stack and, when active, the hardware CET shadow
+/// stack via `RDSSPQ`/`INCSSPQ` + `ret`), or `Err` if CET strict-mode EH continuation registration
+/// was rejected by the OS. Using an opaque `extern "C"` call trampoline avoids any LLVM
+/// `returns_twice` optimization hazard on Windows, and `wtime_win_try_call` publishes
+/// `frame.recovery_ready = 1` strictly after saving every Win64 callee-saved register,
+/// `XMM6..XMM15`, `rsp`, recovery `rip`, and CET `SSP`.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) unsafe fn win_try_call<F: FnOnce() -> u32>(
@@ -629,6 +690,219 @@ impl InterruptRangeSlot {
 static INTERRUPT_SLOTS: [InterruptRangeSlot; MAX_INTERRUPT_RANGES] =
     [const { InterruptRangeSlot::empty() }; MAX_INTERRUPT_RANGES];
 
+/// Maximum number of concurrent Stores with active hardware write-watch during incremental GC.
+const MAX_GC_WRITE_WATCH_SLOTS: usize = 256;
+
+/// Signal-safe entry representing one active `PROT_READ`/`PAGE_READONLY` Old-gen write-watch
+/// window used during incremental tri-color Major GC marking.
+struct GcWriteWatchSlot {
+    old_start: AtomicUsize,
+    old_len: AtomicUsize,
+    card_start: AtomicUsize,
+    card_len: AtomicUsize,
+    page_size: AtomicUsize,
+    armed: AtomicBool,
+}
+
+impl GcWriteWatchSlot {
+    const fn empty() -> Self {
+        Self {
+            old_start: AtomicUsize::new(0),
+            old_len: AtomicUsize::new(0),
+            card_start: AtomicUsize::new(0),
+            card_len: AtomicUsize::new(0),
+            page_size: AtomicUsize::new(4096),
+            armed: AtomicBool::new(false),
+        }
+    }
+}
+
+static GC_WRITE_WATCH_SLOTS: [GcWriteWatchSlot; MAX_GC_WRITE_WATCH_SLOTS] =
+    [const { GcWriteWatchSlot::empty() }; MAX_GC_WRITE_WATCH_SLOTS];
+
+/// Fast-path counter checked in `trap_signal_handler` / `wtime_veh_handler` (`0` = zero scan cost).
+static GC_WRITE_WATCH_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Arms a page-level read-only write-watch over active Old Space `[old_start, old_start + old_len)`
+/// so Wasm guest Old-to-Old mutations dirty the faulting page's 512-byte cards and restore RW on
+/// first write. Returns `None` if all slots are busy (caller falls back to scanning all cards).
+pub(crate) unsafe fn arm_gc_write_watch(
+    old_start: usize,
+    old_len: usize,
+    card_start: usize,
+    card_len: usize,
+) -> Option<usize> {
+    if old_start == 0 || old_len == 0 {
+        return None;
+    }
+    ensure_signal_handlers_installed();
+    let page_sz = crate::memory::host_page_size().max(4096);
+    for (i, slot) in GC_WRITE_WATCH_SLOTS.iter().enumerate() {
+        if slot.old_len.load(Ordering::Relaxed) == 0
+            && slot
+                .old_len
+                .compare_exchange(0, old_len, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            slot.old_start.store(old_start, Ordering::Relaxed);
+            slot.card_start.store(card_start, Ordering::Relaxed);
+            slot.card_len.store(card_len, Ordering::Relaxed);
+            slot.page_size.store(page_sz, Ordering::Relaxed);
+            GC_WRITE_WATCH_ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
+            slot.armed.store(true, Ordering::Release);
+
+            #[cfg(unix)]
+            let ok = unsafe {
+                libc::mprotect(old_start as *mut libc::c_void, old_len, libc::PROT_READ) == 0
+            };
+            #[cfg(windows)]
+            let ok = unsafe {
+                crate::os_windows::protect_readonly(old_start as *mut std::ffi::c_void, old_len)
+            };
+            #[cfg(not(any(unix, windows)))]
+            let ok = false;
+
+            if !ok {
+                slot.armed.store(false, Ordering::Release);
+                GC_WRITE_WATCH_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+                slot.old_start.store(0, Ordering::Release);
+                slot.old_len.store(0, Ordering::Release);
+                return None;
+            }
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Disarms `slot_idx` and restores RW permissions on `[old_start, old_start + old_len)`.
+pub(crate) unsafe fn disarm_gc_write_watch(slot_idx: usize, old_start: usize, old_len: usize) {
+    if let Some(slot) = GC_WRITE_WATCH_SLOTS.get(slot_idx)
+        && slot.armed.swap(false, Ordering::AcqRel)
+    {
+        GC_WRITE_WATCH_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
+        if old_start != 0 && old_len != 0 {
+            #[cfg(unix)]
+            unsafe {
+                let _ = libc::mprotect(
+                    old_start as *mut libc::c_void,
+                    old_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::protect_rw(old_start as *mut std::ffi::c_void, old_len);
+            }
+        }
+        slot.old_start.store(0, Ordering::Release);
+        slot.card_start.store(0, Ordering::Release);
+        slot.card_len.store(0, Ordering::Release);
+        slot.old_len.store(0, Ordering::Release);
+    }
+}
+
+/// Restores RW permissions on the pages overlapping `[addr, addr + byte_len)` inside an armed
+/// write-watch window and marks their covering 512-byte cards dirty.
+pub(crate) unsafe fn unprotect_gc_write_watch_range(
+    old_start: usize,
+    old_len: usize,
+    card_start: usize,
+    card_len: usize,
+    addr: usize,
+    byte_len: usize,
+) {
+    if old_len == 0 || byte_len == 0 {
+        return;
+    }
+    let watch_end = old_start.saturating_add(old_len);
+    let range_end = addr.saturating_add(byte_len);
+    if range_end <= old_start || addr >= watch_end {
+        return;
+    }
+    let page_sz = crate::memory::host_page_size().max(4096);
+    let p_start = addr.max(old_start) & !(page_sz - 1);
+    let p_end = range_end
+        .min(watch_end)
+        .next_multiple_of(page_sz)
+        .min(watch_end);
+    if p_end <= p_start {
+        return;
+    }
+    let first_card = (p_start - old_start) >> 9;
+    let end_card = ((p_end - old_start) >> 9).min(card_len);
+    for ci in first_card..end_card {
+        unsafe {
+            *(card_start as *mut u8).add(ci) = 1;
+        }
+    }
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::mprotect(
+            p_start as *mut libc::c_void,
+            p_end - p_start,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+    }
+    #[cfg(windows)]
+    unsafe {
+        let _ = crate::os_windows::protect_rw(p_start as *mut std::ffi::c_void, p_end - p_start);
+    }
+}
+
+/// Signal/VEH helper: if `fault_addr` falls inside any armed `GC_WRITE_WATCH_SLOTS` entry, marks
+/// the faulting page's 512-byte cards dirty, restores RW on that single page, and returns `true`.
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
+#[inline]
+unsafe fn handle_gc_write_watch_fault(fault_addr: usize) -> bool {
+    if fault_addr == 0 || GC_WRITE_WATCH_ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    for slot in &GC_WRITE_WATCH_SLOTS {
+        if !slot.armed.load(Ordering::Acquire) {
+            continue;
+        }
+        let s = slot.old_start.load(Ordering::Acquire);
+        let len = slot.old_len.load(Ordering::Acquire);
+        if s != 0 && len != 0 && fault_addr >= s && fault_addr < s.saturating_add(len) {
+            let page_sz = slot.page_size.load(Ordering::Relaxed);
+            let page_base = fault_addr & !(page_sz - 1);
+            let first_card = (page_base - s) >> 9;
+            let num_cards = page_sz >> 9;
+            let card_start = slot.card_start.load(Ordering::Acquire);
+            let card_len = slot.card_len.load(Ordering::Acquire);
+            for k in 0..num_cards {
+                let ci = first_card + k;
+                if ci < card_len {
+                    unsafe {
+                        *(card_start as *mut u8).add(ci) = 1;
+                    }
+                }
+            }
+            #[cfg(unix)]
+            unsafe {
+                let _ = libc::mprotect(
+                    page_base as *mut libc::c_void,
+                    page_sz,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                );
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ = crate::os_windows::protect_rw(page_base as *mut std::ffi::c_void, page_sz);
+            }
+            return true;
+        }
+    }
+    false
+}
+
 /// Allocates a global signal-safe slot for a Store's interruptible range.
 fn alloc_interrupt_slot(start: usize, len: usize) -> Option<usize> {
     for (i, slot) in INTERRUPT_SLOTS.iter().enumerate() {
@@ -664,6 +938,10 @@ pub(crate) struct InterruptState {
     /// been restored via `cancel()` or `restore_all_rw()`. Lets `restore_all_rw()` skip locking
     /// and `mprotect` completely on the hot GC path when no interrupt has fired.
     any_protected: AtomicBool,
+    /// Monotonic counter incremented each time `interrupt()` protects Store regions, so incremental
+    /// GC marking can conservatively fall back to full card rescanning if an interrupt altered page
+    /// protections mid-mark.
+    interrupt_arm_count: AtomicU64,
 }
 
 struct InterruptRegion {
@@ -698,6 +976,7 @@ impl InterruptHandle {
                 manual_interrupted: AtomicBool::new(false),
                 epoch_interrupted: AtomicBool::new(false),
                 any_protected: AtomicBool::new(false),
+                interrupt_arm_count: AtomicU64::new(0),
             }),
         }
     }
@@ -747,6 +1026,9 @@ impl InterruptHandle {
             .interrupt_code
             .store(TRAP_INTERRUPT_CODE, Ordering::Release);
         self.state.any_protected.store(true, Ordering::Release);
+        self.state
+            .interrupt_arm_count
+            .fetch_add(1, Ordering::AcqRel);
         for r in regions.iter() {
             if r.base == 0 || r.rw_len == 0 {
                 continue;
@@ -864,6 +1146,11 @@ impl InterruptHandle {
     #[inline]
     pub fn is_interrupted(&self) -> bool {
         self.state.interrupt_code.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    pub(crate) fn arm_count(&self) -> u64 {
+        self.state.interrupt_arm_count.load(Ordering::Acquire)
     }
 }
 
@@ -1284,6 +1571,13 @@ unsafe extern "C" fn trap_signal_handler(
         }
     }
 
+    // 1b. Check if this write fault hit an incremental GC Old-gen write-watch page.
+    if matches!(sig, libc::SIGSEGV | libc::SIGBUS)
+        && unsafe { handle_gc_write_watch_fault(fault_addr) }
+    {
+        return;
+    }
+
     // 2. If RIP is inside compiled Wasm code and we have an active frame, unwind with the exact trap.
     if in_wasm && !frame.is_null() {
         let stack_lo = unsafe { (*frame).stack_lo };
@@ -1439,6 +1733,11 @@ unsafe extern "system" fn wtime_veh_handler(
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
+    }
+
+    // 1b. Check if this write fault hit an incremental GC Old-gen write-watch page.
+    if code == EXCEPTION_ACCESS_VIOLATION && unsafe { handle_gc_write_watch_fault(fault_addr) } {
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
 
     // 2. Intercept Wasm faults (including `EXCEPTION_STACK_OVERFLOW` strictly when `RIP` is
@@ -1768,5 +2067,17 @@ mod tests {
             frame.recovery_ready.store(0, Ordering::Release);
             assert!(!can_recover_windows_trap(&mut frame, guest_pc));
         }
+    }
+
+    #[test]
+    fn windows_cet_trap_policy_handles_compat_and_strict_modes() {
+        // CET inactive: always allowed regardless of registration.
+        assert!(windows_cet_trap_policy_ok(false, false, false));
+        // CET compatibility mode: allowed whether or not dynamic EH registration succeeded.
+        assert!(windows_cet_trap_policy_ok(true, false, true));
+        assert!(windows_cet_trap_policy_ok(true, false, false));
+        // CET strict mode: allowed iff dynamic EH continuation target registration succeeded.
+        assert!(windows_cet_trap_policy_ok(true, true, true));
+        assert!(!windows_cet_trap_policy_ok(true, true, false));
     }
 }

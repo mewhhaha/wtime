@@ -118,6 +118,11 @@ struct Collector<'a> {
     to_free_lists: Option<&'a mut OldFreeLists>,
     /// Optional scan worklist for objects promoted into free-list holes (below `to_scan`).
     scan_worklist: Option<&'a mut Vec<u64>>,
+    /// Active Old-gen hardware write-watch view when incremental marking is in progress.
+    write_watch: Option<(usize, usize, usize, usize)>,
+    /// When incremental marking is active during Minor GC, records `(new_ptr, obj_bytes, is_weak)`
+    /// for every promoted Young object so it is immediately marked black/gray-at-birth.
+    inc_promoted: Option<&'a mut Vec<(u64, usize, bool)>>,
     /// Total live bytes evacuated into `to_old` during this collection.
     promoted_bytes: usize,
     /// `Some(...)` on Compacting Major GC (tracks live host `ExternRef` slots); `None` on Minor GC.
@@ -181,6 +186,7 @@ impl<'a> Collector<'a> {
                 obj_bytes as usize,
                 self.to_card_first_obj,
                 self.to_space_start,
+                self.write_watch,
             )
         } else {
             None
@@ -199,6 +205,18 @@ impl<'a> Collector<'a> {
             self.to_alloc += obj_bytes;
             p
         };
+        if let Some((old_start, old_len, card_start, card_len)) = self.write_watch {
+            unsafe {
+                crate::signal::unprotect_gc_write_watch_range(
+                    old_start,
+                    old_len,
+                    card_start,
+                    card_len,
+                    new_ptr as usize,
+                    obj_bytes as usize,
+                );
+            }
+        }
         self.promoted_bytes += obj_bytes as usize;
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -210,14 +228,16 @@ impl<'a> Collector<'a> {
             *(old_ptr as *mut u64) = new_ptr | 1;
         }
         self.record_card_first_obj(new_ptr);
-        if kind == GC_HDR_KIND_ARRAY
+        let is_weak_table = kind == GC_HDR_KIND_ARRAY
             && ((!self.from_weak_tables.is_empty() && self.from_weak_tables.contains(&old_ptr))
                 || self
                     .from_weak_tables_extra
-                    .is_some_and(|extra| !extra.is_empty() && extra.contains(&old_ptr)))
-            && self.live_weak_table_set.insert(new_ptr)
-        {
+                    .is_some_and(|extra| !extra.is_empty() && extra.contains(&old_ptr)));
+        if is_weak_table && self.live_weak_table_set.insert(new_ptr) {
             self.live_weak_tables.push(new_ptr);
+        }
+        if let Some(inc_promoted) = self.inc_promoted.as_deref_mut() {
+            inc_promoted.push((new_ptr, obj_bytes as usize, is_weak_table));
         }
         new_ptr
     }
@@ -583,6 +603,10 @@ pub(super) unsafe fn collect_minor_gc(
     let mut old_free_lists = std::mem::replace(&mut store.gc.old_free_lists, OldFreeLists::new());
     let mut scan_worklist = std::mem::take(&mut store.gc.gc_scan_worklist);
     scan_worklist.clear();
+    let inc_mark_active = store.gc.mark_phase_active;
+    let write_watch = store.gc.active_write_watch_view();
+    let mut inc_promoted: Vec<(u64, usize, bool)> = Vec::new();
+    let mut inc_dirty_cards_local: Vec<usize> = Vec::new();
 
     let mut col = Collector {
         infos: &types_snap,
@@ -597,6 +621,8 @@ pub(super) unsafe fn collect_minor_gc(
         to_card_first_obj: &mut card_first_obj,
         to_free_lists: Some(&mut old_free_lists),
         scan_worklist: Some(&mut scan_worklist),
+        write_watch,
+        inc_promoted: inc_mark_active.then_some(&mut inc_promoted),
         promoted_bytes: 0,
         extern_live: None,
         from_weak_tables: &young_weak_tables,
@@ -657,6 +683,9 @@ pub(super) unsafe fn collect_minor_gc(
                     while w != 0 {
                         let lane = (w.trailing_zeros() >> 3) as usize;
                         w &= !(0xffu64 << (lane * 8));
+                        if inc_mark_active {
+                            inc_dirty_cards_local.push(c + lane);
+                        }
                         unsafe {
                             scan_dirty_old_card(
                                 &mut col,
@@ -678,6 +707,9 @@ pub(super) unsafe fn collect_minor_gc(
                 while w != 0 {
                     let lane = (w.trailing_zeros() >> 3) as usize;
                     w &= !(0xffu64 << (lane * 8));
+                    if inc_mark_active {
+                        inc_dirty_cards_local.push(c + lane);
+                    }
                     unsafe {
                         scan_dirty_old_card(&mut col, old_space_start, old_alloc_before, c + lane);
                     }
@@ -688,6 +720,9 @@ pub(super) unsafe fn collect_minor_gc(
         while c < old_card_dirty_limit {
             if unsafe { *card_base.add(c) } != 0 {
                 unsafe { *card_base.add(c) = 0 };
+                if inc_mark_active {
+                    inc_dirty_cards_local.push(c);
+                }
                 unsafe {
                     scan_dirty_old_card(&mut col, old_space_start, old_alloc_before, c);
                 }
@@ -944,6 +979,30 @@ pub(super) unsafe fn collect_minor_gc(
     store.state.gc_alloc_limit = store.gc.nursery_limit();
     store.state.gc_count = store.state.gc_count.wrapping_add(1);
     store.gc.minor_gc_count = store.gc.minor_gc_count.wrapping_add(1);
+
+    // Preserve tri-color / SATB invariants across Minor GC promotions during an active
+    // incremental mark cycle: retain cleared dirty cards and mark every newly promoted Old object.
+    if inc_mark_active {
+        store.gc.inc_dirty_cards.extend(inc_dirty_cards_local);
+        for (new_ptr, obj_bytes, is_weak) in inc_promoted {
+            store
+                .gc
+                .prepare_old_write_for_incremental(new_ptr, obj_bytes);
+            store.gc.mark_old_for_incremental(new_ptr, obj_bytes);
+            if is_weak && store.gc.inc_live_weak_table_set.insert(new_ptr) {
+                store.gc.inc_live_weak_tables.push(new_ptr);
+            }
+        }
+    }
+
+    // When opt-in incremental marking is enabled and Old-gen occupancy exceeds 50% of cap
+    // (or a marking cycle is already active), amortize one bounded marking slice on Minor GC!
+    if store.engine.config().incremental_gc_marking
+        && (store.gc.mark_phase_active || store.gc.old_live_bytes > store.gc.old_cap / 2)
+    {
+        let budget = store.engine.config().incremental_gc_mark_slice_objects;
+        let _ = unsafe { incremental_mark_step(store, budget, gc_call_ret_rsp, req_usize as u64) };
+    }
 }
 
 /// Full stop-the-world compacting Cheney Major GC (used for `StoreSnapshot` capture to emit a
@@ -953,6 +1012,7 @@ pub(crate) unsafe fn compact_for_snapshot(
     store: &mut StoreInner,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
     store.drain_dropped_owned_roots();
+    store.gc.abort_incremental_mark();
     store.interrupt.restore_all_rw();
     unsafe { collect_major_copying(store, 0, 0, true, false) }
 }
@@ -964,6 +1024,7 @@ unsafe fn collect_major_copying(
     reclaim_old: bool,
     alloc_in_old: bool,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
+    store.gc.abort_incremental_mark();
     let old_is_b = store.gc.old_active_is_b;
     let to_is_b = !old_is_b;
     let from_old_base = store.gc.old_base(old_is_b);
@@ -1024,6 +1085,8 @@ unsafe fn collect_major_copying(
         to_card_first_obj: &mut new_card_first_obj,
         to_free_lists: None,
         scan_worklist: None,
+        write_watch: None,
+        inc_promoted: None,
         promoted_bytes: 0,
         extern_live: Some(&mut extern_live),
         from_weak_tables: &prev_old_weak_table_set,
@@ -1427,6 +1490,7 @@ impl<'a> MarkSweepCollector<'a> {
                 obj_bytes as usize,
                 self.scratch_card_first_obj,
                 self.old_space_start,
+                None,
             ) {
                 p
             } else {
@@ -1584,6 +1648,9 @@ impl GcTracer for MarkSweepCollector<'_> {
 /// - Sweeps dead Old objects in place with adjacent-block coalescing into `OldFreeLists`,
 /// - Shrinks `old_alloc_ptr` and returns freed tail + large interior pages via `madvise(MADV_DONTNEED)`,
 /// - Rebuilds `old_card_first_obj` cleanly and keeps peak RSS near `~1x` live Old-gen!
+///
+/// If an incremental tri-color SATB marking cycle is currently active, completes that cycle via
+/// STW Remark + Sweep rather than discarding already-completed incremental marking work.
 pub(super) unsafe fn collect_major_mark_sweep(
     store: &mut StoreInner,
     req_bytes: u64,
@@ -1591,6 +1658,497 @@ pub(super) unsafe fn collect_major_mark_sweep(
     reclaim_old: bool,
     alloc_in_old: bool,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
+    let resume_incremental = store.gc.mark_phase_active;
+    if resume_incremental {
+        store.gc.inc_slices_completed = store.gc.inc_slices_completed.saturating_add(1);
+    }
+    unsafe {
+        collect_major_mark_sweep_inner(
+            store,
+            req_bytes,
+            gc_call_ret_rsp,
+            reclaim_old,
+            alloc_in_old,
+            resume_incremental,
+        )
+    }
+}
+
+/// Non-moving tri-color marker used during incremental marking slices (before STW Remark).
+///
+/// Marks Old-gen objects in place in `old_mark_bits`, pushes newly discovered Old-gen objects
+/// onto `inc_mark_stack`, and traverses through any live Nursery objects (via a local visited
+/// set, without moving them) to discover Old-gen pointers reachable through the Nursery.
+struct IncrementalMarker<'a> {
+    infos: &'a [CanonTypeInfo],
+    old_base: u64,
+    old_alloc: u64,
+    nursery_base: u64,
+    nursery_end: u64,
+    mark_bits: &'a mut [u64],
+    worklist: &'a mut Vec<u64>,
+    extern_live: &'a mut Vec<bool>,
+    old_weak_table_set: &'a HashSet<u64>,
+    young_weak_tables: &'a HashSet<u64>,
+    live_weak_tables: &'a mut Vec<u64>,
+    live_weak_table_set: &'a mut HashSet<u64>,
+    visited_nursery: HashSet<u64>,
+    nursery_worklist: Vec<u64>,
+}
+
+impl<'a> IncrementalMarker<'a> {
+    #[inline]
+    fn in_old(&self, ptr: u64) -> bool {
+        (ptr & 7) == 0 && ptr >= self.old_base && ptr < self.old_alloc
+    }
+
+    #[inline]
+    fn in_nursery(&self, ptr: u64) -> bool {
+        (ptr & 7) == 0 && ptr >= self.nursery_base && ptr < self.nursery_end
+    }
+
+    #[inline]
+    fn set_old_marked(&mut self, ptr: u64) -> bool {
+        let bit = ((ptr - self.old_base) >> 3) as usize;
+        let idx = bit >> 6;
+        if idx >= self.mark_bits.len() {
+            return false;
+        }
+        let word = &mut self.mark_bits[idx];
+        let mask = 1u64 << (bit & 63);
+        let was = (*word & mask) != 0;
+        *word |= mask;
+        !was
+    }
+
+    #[inline]
+    fn mark_extern_word(&mut self, word: u64) {
+        if let Some(slot) = decode_host_extern_slot(word) {
+            let idx = slot as usize;
+            if idx >= self.extern_live.len() {
+                self.extern_live.resize(idx + 1, false);
+            }
+            self.extern_live[idx] = true;
+        }
+    }
+
+    #[inline]
+    unsafe fn mark_word(&mut self, v: u64) {
+        if v == 0 || (v & 1) != 0 {
+            return;
+        }
+        if self.in_old(v) {
+            let hdr = unsafe { *(v as *const u64) };
+            if ((hdr as u32) & 6) == GC_HDR_KIND_FREE {
+                return;
+            }
+            if self.set_old_marked(v) {
+                self.worklist.push(v);
+                if !self.old_weak_table_set.is_empty()
+                    && self.old_weak_table_set.contains(&v)
+                    && self.live_weak_table_set.insert(v)
+                {
+                    self.live_weak_tables.push(v);
+                }
+            }
+        } else if self.in_nursery(v) {
+            if self.visited_nursery.insert(v) {
+                self.nursery_worklist.push(v);
+            }
+        } else {
+            self.mark_extern_word(v);
+        }
+    }
+
+    unsafe fn scan_object_fields_non_moving(&mut self, obj: u64, is_nursery: bool) {
+        let hdr = unsafe { *(obj as *const u64) };
+        let kind = (hdr as u32) & 6;
+        match kind {
+            GC_HDR_KIND_STRUCT => {
+                let cid = (hdr as u32) >> 3;
+                match &self.infos[cid as usize].composite {
+                    CanonComposite::Struct {
+                        gc_ref_mask,
+                        ext_ref_mask,
+                        refs_inline,
+                        gc_ref_offs,
+                        ext_ref_offs,
+                        ..
+                    } => {
+                        if *refs_inline {
+                            let mut mask = *gc_ref_mask | *ext_ref_mask;
+                            while mask != 0 {
+                                let slot = mask.trailing_zeros();
+                                mask &= mask - 1;
+                                let v = unsafe { *((obj + 8 + u64::from(slot) * 8) as *const u64) };
+                                unsafe { self.mark_word(v) };
+                            }
+                        } else {
+                            for &off in gc_ref_offs {
+                                let v = unsafe { *((obj + u64::from(off)) as *const u64) };
+                                unsafe { self.mark_word(v) };
+                            }
+                            for &off in ext_ref_offs {
+                                let v = unsafe { *((obj + u64::from(off)) as *const u64) };
+                                unsafe { self.mark_word(v) };
+                            }
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            GC_HDR_KIND_ARRAY => {
+                let cid = (hdr as u32) >> 3;
+                let len = unsafe { *((obj + 4) as *const u32) } as u64;
+                let elem = match &self.infos[cid as usize].composite {
+                    CanonComposite::Array { elem, .. } => *elem,
+                    _ => unreachable!(),
+                };
+                let skip_weak = if is_nursery {
+                    !self.young_weak_tables.is_empty() && self.young_weak_tables.contains(&obj)
+                } else {
+                    (!self.live_weak_table_set.is_empty()
+                        && self.live_weak_table_set.contains(&obj))
+                        || (!self.old_weak_table_set.is_empty()
+                            && self.old_weak_table_set.contains(&obj))
+                };
+                if !is_nursery
+                    && !self.old_weak_table_set.is_empty()
+                    && self.old_weak_table_set.contains(&obj)
+                    && self.live_weak_table_set.insert(obj)
+                {
+                    self.live_weak_tables.push(obj);
+                }
+                if matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef) && !skip_weak {
+                    for i in 0..len {
+                        let v = unsafe { *((obj + 8 + i * 8) as *const u64) };
+                        unsafe { self.mark_word(v) };
+                    }
+                }
+            }
+            GC_HDR_KIND_INTERNAL_EXTERN => {
+                let payload = unsafe { *((obj + 8) as *const u64) };
+                self.mark_extern_word(payload);
+            }
+            GC_HDR_KIND_FREE => {}
+            other => {
+                unreachable!("corrupt incrementally marked GC object kind {other} at {obj:#x}")
+            }
+        }
+    }
+
+    unsafe fn drain_nursery_reachability(&mut self) {
+        while let Some(nobj) = self.nursery_worklist.pop() {
+            unsafe { self.scan_object_fields_non_moving(nobj, true) };
+        }
+    }
+}
+
+impl GcTracer for IncrementalMarker<'_> {
+    #[inline]
+    unsafe fn trace_slot(&mut self, slot: *mut u64) {
+        let v = unsafe { *slot };
+        unsafe { self.mark_word(v) };
+    }
+
+    #[inline]
+    fn nursery_range(&self) -> (u64, u64) {
+        (self.nursery_base, self.nursery_end)
+    }
+
+    #[inline]
+    unsafe fn evacuate_nursery_word(&mut self, ptr: u64) -> u64 {
+        unsafe { self.mark_word(ptr) };
+        ptr
+    }
+}
+
+/// Starts a fresh incremental tri-color SATB Major GC marking cycle, seeding `inc_mark_stack`
+/// from all strong roots and arming Old-gen page write-watch to catch Wasm Old-to-Old mutations.
+unsafe fn start_incremental_mark(store: &mut StoreInner, gc_call_ret_rsp: u64) {
+    store.drain_dropped_owned_roots();
+    store.interrupt.restore_all_rw();
+    store.sync_type_descs();
+    store.sync_pinned_code_ranges();
+
+    let old_is_b = store.gc.old_active_is_b;
+    let old_space_start = store.gc.old_space_start(old_is_b);
+    let old_base = store.gc.old_base(old_is_b);
+    let old_alloc = store.gc.old_alloc_ptr;
+    let nursery_base = store.gc.nursery_base();
+    let nursery_end = store.state.gc_alloc_ptr;
+
+    let cover_bytes = ((old_alloc - old_base) as usize).max(store.gc.old_cap);
+    let granules = (cover_bytes + 7) >> 3;
+    let bitmap_words = (granules + 63) >> 6;
+    if store.gc.old_mark_bits.len() < bitmap_words {
+        store.gc.old_mark_bits.resize(bitmap_words, 0);
+    }
+    store.gc.old_mark_bits[..bitmap_words].fill(0);
+
+    store.gc.inc_mark_stack.clear();
+    store.gc.satb_buffer.clear();
+    store.gc.inc_dirty_cards.clear();
+    store.gc.inc_live_weak_tables.clear();
+    store.gc.inc_live_weak_table_set.clear();
+    store.gc.inc_extern_live.clear();
+    store
+        .gc
+        .inc_extern_live
+        .resize(store.gc.extern_arena.len(), false);
+    store.gc.inc_mark_old_is_b = old_is_b;
+    store.gc.inc_dirty_all_cards = false;
+    store.gc.inc_interrupt_arm_count = store.interrupt.arm_count();
+
+    // Arm hardware page write-watch over active committed Old Space prefix `[old_space_start .. used)`.
+    let used_aligned = if old_alloc > old_base {
+        page_extent((old_alloc as usize) - old_space_start).min(*store.gc.old_commit_mut(old_is_b))
+    } else {
+        0
+    };
+    if used_aligned > 0 {
+        let card_start = store.gc.card_table_start(old_is_b);
+        let card_len = *store.gc.old_card_commit_mut(old_is_b);
+        if let Some(slot_idx) = unsafe {
+            crate::signal::arm_gc_write_watch(old_space_start, used_aligned, card_start, card_len)
+        } {
+            store.gc.inc_write_watch_slot = Some(slot_idx);
+            store.gc.inc_write_watch_len = used_aligned;
+        } else {
+            store.gc.inc_write_watch_slot = None;
+            store.gc.inc_write_watch_len = 0;
+            store.gc.inc_dirty_all_cards = true;
+        }
+    } else {
+        store.gc.inc_write_watch_slot = None;
+        store.gc.inc_write_watch_len = 0;
+    }
+
+    store.gc.mark_phase_active = true;
+
+    let types_snap = Arc::clone(&store.types_snapshot);
+    let mut mark_bits = std::mem::take(&mut store.gc.old_mark_bits);
+    let mut worklist = std::mem::take(&mut store.gc.inc_mark_stack);
+    let mut extern_live = std::mem::take(&mut store.gc.inc_extern_live);
+    let mut live_weak_tables = std::mem::take(&mut store.gc.inc_live_weak_tables);
+    let mut live_weak_table_set = std::mem::take(&mut store.gc.inc_live_weak_table_set);
+
+    {
+        let mut marker = IncrementalMarker {
+            infos: &types_snap,
+            old_base,
+            old_alloc,
+            nursery_base,
+            nursery_end,
+            mark_bits: &mut mark_bits[..bitmap_words],
+            worklist: &mut worklist,
+            extern_live: &mut extern_live,
+            old_weak_table_set: &store.gc.old_weak_table_set,
+            young_weak_tables: &store.gc.young_weak_tables,
+            live_weak_tables: &mut live_weak_tables,
+            live_weak_table_set: &mut live_weak_table_set,
+            visited_nursery: HashSet::new(),
+            nursery_worklist: Vec::new(),
+        };
+        unsafe {
+            trace_all_strong_roots(
+                &mut marker,
+                &store.state,
+                &store.instances,
+                &mut store.standalone_globals,
+                &store.tables,
+                &mut store.gc.host_roots,
+                &store.gc.exn_objects,
+                &store.pinned_code_ranges,
+                gc_call_ret_rsp,
+                false,
+                true,
+                true,
+            );
+            marker.drain_nursery_reachability();
+        }
+    }
+
+    store.gc.old_mark_bits = mark_bits;
+    store.gc.inc_mark_stack = worklist;
+    store.gc.inc_extern_live = extern_live;
+    store.gc.inc_live_weak_tables = live_weak_tables;
+    store.gc.inc_live_weak_table_set = live_weak_table_set;
+}
+
+/// Advances an incremental tri-color SATB Major GC marking cycle by at most `max_objects`
+/// Old-gen objects.
+///
+/// Returns `Ok(true)` once marking completes and the final STW Remark + in-place sweep finishes,
+/// or `Ok(false)` if additional gray Old-gen objects remain for subsequent slices.
+pub(crate) unsafe fn incremental_mark_step(
+    store: &mut StoreInner,
+    max_objects: usize,
+    gc_call_ret_rsp: u64,
+    req_bytes: u64,
+) -> std::result::Result<bool, GcHeapOutOfMemory<()>> {
+    let budget = max_objects.max(1);
+    if !store.gc.mark_phase_active {
+        unsafe { start_incremental_mark(store, gc_call_ret_rsp) };
+    } else {
+        store.sync_type_descs();
+    }
+
+    let old_is_b = store.gc.inc_mark_old_is_b;
+    let old_base = store.gc.old_base(old_is_b);
+    let old_alloc = store.gc.old_alloc_ptr;
+    let nursery_base = store.gc.nursery_base();
+    let nursery_end = store.state.gc_alloc_ptr;
+    store.gc.ensure_mark_bitmap_covers(old_base, old_alloc);
+
+    let types_snap = Arc::clone(&store.types_snapshot);
+    let mut mark_bits = std::mem::take(&mut store.gc.old_mark_bits);
+    let mut worklist = std::mem::take(&mut store.gc.inc_mark_stack);
+    let mut extern_live = std::mem::take(&mut store.gc.inc_extern_live);
+    let mut live_weak_tables = std::mem::take(&mut store.gc.inc_live_weak_tables);
+    let mut live_weak_table_set = std::mem::take(&mut store.gc.inc_live_weak_table_set);
+
+    let mut processed = 0usize;
+    {
+        let mut marker = IncrementalMarker {
+            infos: &types_snap,
+            old_base,
+            old_alloc,
+            nursery_base,
+            nursery_end,
+            mark_bits: &mut mark_bits,
+            worklist: &mut worklist,
+            extern_live: &mut extern_live,
+            old_weak_table_set: &store.gc.old_weak_table_set,
+            young_weak_tables: &store.gc.young_weak_tables,
+            live_weak_tables: &mut live_weak_tables,
+            live_weak_table_set: &mut live_weak_table_set,
+            visited_nursery: HashSet::new(),
+            nursery_worklist: Vec::new(),
+        };
+        while processed < budget
+            && let Some(obj) = marker.worklist.pop()
+        {
+            unsafe {
+                marker.scan_object_fields_non_moving(obj, false);
+                marker.drain_nursery_reachability();
+            }
+            processed += 1;
+        }
+    }
+
+    let more_work = !worklist.is_empty();
+    store.gc.old_mark_bits = mark_bits;
+    store.gc.inc_mark_stack = worklist;
+    store.gc.inc_extern_live = extern_live;
+    store.gc.inc_live_weak_tables = live_weak_tables;
+    store.gc.inc_live_weak_table_set = live_weak_table_set;
+    store.gc.inc_objects_marked = store.gc.inc_objects_marked.saturating_add(processed as u64);
+    store.gc.inc_slices_completed = store.gc.inc_slices_completed.saturating_add(1);
+
+    if more_work {
+        return Ok(false);
+    }
+
+    // All initial gray objects have been scanned: run final STW Remark + Sweep!
+    store.drain_dropped_owned_roots();
+    store.interrupt.restore_all_rw();
+    unsafe {
+        collect_major_mark_sweep_inner(store, req_bytes, gc_call_ret_rsp, false, false, true)?;
+    }
+    Ok(true)
+}
+
+/// Rescans every marked Old-gen object starting in or straddling into dirty card `card_idx`
+/// during incremental GC's final STW Remark phase.
+unsafe fn remark_scan_dirty_old_card(
+    col: &mut MarkSweepCollector<'_>,
+    old_space_start: usize,
+    old_alloc_before: u64,
+    card_idx: usize,
+    last_scanned_end: &mut u64,
+) {
+    let card_start = (old_space_start + (card_idx << CARD_SHIFT)) as u64;
+    let card_end = (card_start + CARD_BYTES as u64).min(old_alloc_before);
+    if card_start >= old_alloc_before {
+        return;
+    }
+
+    // Check if an object starting in an earlier card straddles into `card_start`
+    // (e.g. a large array or wide struct whose interior page took a write-watch fault).
+    if *last_scanned_end <= card_start && card_idx > 0 {
+        let mut prev_c = card_idx;
+        while prev_c > 0 {
+            prev_c -= 1;
+            let off = col
+                .scratch_card_first_obj
+                .get(prev_c)
+                .copied()
+                .unwrap_or(u16::MAX);
+            if off != u16::MAX {
+                let mut p = (old_space_start + (prev_c << CARD_SHIFT)) as u64 + u64::from(off);
+                while p < card_start {
+                    let hdr = unsafe { *(p as *const u64) };
+                    let sz = unsafe { object_or_free_size(col.infos, p, hdr) };
+                    let end = p + sz;
+                    if end > card_start {
+                        if ((hdr as u32) & 6) != GC_HDR_KIND_FREE && col.is_old_marked(p) {
+                            unsafe { col.scan_object_fields(p) };
+                        }
+                        *last_scanned_end = end;
+                        break;
+                    }
+                    p = end;
+                }
+                break;
+            }
+        }
+    }
+
+    let first_off = col
+        .scratch_card_first_obj
+        .get(card_idx)
+        .copied()
+        .unwrap_or(u16::MAX);
+    if first_off != u16::MAX {
+        let mut p = card_start + u64::from(first_off);
+        while p < card_end {
+            let hdr = unsafe { *(p as *const u64) };
+            let sz = unsafe { object_or_free_size(col.infos, p, hdr) };
+            let end = p + sz;
+            if p >= *last_scanned_end {
+                if ((hdr as u32) & 6) != GC_HDR_KIND_FREE && col.is_old_marked(p) {
+                    unsafe { col.scan_object_fields(p) };
+                }
+                *last_scanned_end = end;
+            }
+            p = end;
+        }
+    }
+}
+
+unsafe fn collect_major_mark_sweep_inner(
+    store: &mut StoreInner,
+    req_bytes: u64,
+    gc_call_ret_rsp: u64,
+    reclaim_old: bool,
+    alloc_in_old: bool,
+    resume_incremental: bool,
+) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
+    // Disarm any active hardware write-watch first so Old Space pages are writable for Remark/Sweep.
+    let mut interrupt_changed = false;
+    if resume_incremental {
+        if let Some(slot_idx) = store.gc.inc_write_watch_slot.take() {
+            let old_start = store.gc.old_space_start(store.gc.inc_mark_old_is_b);
+            let old_len = store.gc.inc_write_watch_len;
+            unsafe {
+                crate::signal::disarm_gc_write_watch(slot_idx, old_start, old_len);
+            }
+        }
+        store.gc.inc_write_watch_len = 0;
+        interrupt_changed = store.interrupt.arm_count() != store.gc.inc_interrupt_arm_count;
+    }
+
     let old_is_b = store.gc.old_active_is_b;
     let old_space_start = store.gc.old_space_start(old_is_b);
     let old_base = store.gc.old_base(old_is_b);
@@ -1604,6 +2162,9 @@ pub(super) unsafe fn collect_major_mark_sweep(
     let max_old_bytes = SEMI_SPACE_RESERVE_BYTES - SPACE_START_PAD;
     let worst_old_span = old_span_before.saturating_add(nursery_used);
     if worst_old_span > max_old_bytes {
+        if resume_incremental {
+            store.gc.abort_incremental_mark();
+        }
         return Err(GcHeapOutOfMemory::new((), req_bytes));
     }
 
@@ -1611,6 +2172,9 @@ pub(super) unsafe fn collect_major_mark_sweep(
     // any headers, so lowering `StoreLimits` mid-run never corrupts live objects on OOM.
     let evac_reserve = store.gc.old_cap.max(worst_old_span);
     if !store.gc.ensure_old_committed(old_is_b, evac_reserve) {
+        if resume_incremental {
+            store.gc.abort_incremental_mark();
+        }
         return Err(GcHeapOutOfMemory::new((), req_bytes));
     }
 
@@ -1624,19 +2188,79 @@ pub(super) unsafe fn collect_major_mark_sweep(
     if mark_bits.len() < bitmap_words {
         mark_bits.resize(bitmap_words, 0);
     }
-    mark_bits[..bitmap_words].fill(0);
+    if !resume_incremental {
+        mark_bits[..bitmap_words].fill(0);
+    }
 
-    let mut worklist = std::mem::take(&mut store.gc.gc_scan_worklist);
-    worklist.clear();
+    let mut worklist = if resume_incremental {
+        std::mem::take(&mut store.gc.inc_mark_stack)
+    } else {
+        let mut wl = std::mem::take(&mut store.gc.gc_scan_worklist);
+        wl.clear();
+        wl
+    };
+    let satb_buffer = if resume_incremental {
+        std::mem::take(&mut store.gc.satb_buffer)
+    } else {
+        Vec::new()
+    };
+    let mut remark_dirty_cards = if resume_incremental {
+        std::mem::take(&mut store.gc.inc_dirty_cards)
+    } else {
+        Vec::new()
+    };
+    let dirty_all_cards = if resume_incremental {
+        let flag = store.gc.inc_dirty_all_cards || interrupt_changed;
+        store.gc.inc_dirty_all_cards = false;
+        store.gc.mark_phase_active = false;
+        flag
+    } else {
+        false
+    };
+
+    // Collect every card currently dirty in `card_table` for STW Remark before clearing cards.
+    if resume_incremental && old_alloc_before > old_base {
+        let active_card_commit = *store.gc.old_card_commit_mut(old_is_b);
+        let max_cards = ((((old_alloc_before as usize) - old_space_start) + CARD_BYTES - 1)
+            >> CARD_SHIFT)
+            .min(active_card_commit);
+        if dirty_all_cards {
+            remark_dirty_cards.clear();
+            remark_dirty_cards.extend(0..max_cards);
+        } else {
+            let card_base = store.gc.card_table_start(old_is_b) as *const u8;
+            for ci in 0..max_cards {
+                if unsafe { *card_base.add(ci) } != 0 {
+                    remark_dirty_cards.push(ci);
+                }
+            }
+            remark_dirty_cards.retain(|&ci| ci < max_cards);
+            remark_dirty_cards.sort_unstable();
+            remark_dirty_cards.dedup();
+        }
+    }
+
     let mut old_free_lists = std::mem::replace(&mut store.gc.old_free_lists, OldFreeLists::new());
     let mut scratch_card_first_obj = std::mem::take(&mut store.gc.old_card_first_obj);
 
-    let mut extern_live = vec![false; store.gc.extern_arena.len()];
+    let mut extern_live = if resume_incremental {
+        let mut el = std::mem::take(&mut store.gc.inc_extern_live);
+        el.resize(store.gc.extern_arena.len(), false);
+        el
+    } else {
+        vec![false; store.gc.extern_arena.len()]
+    };
     store.gc.old_weak_tables.clear();
     let prev_old_weak_tables = std::mem::take(&mut store.gc.old_weak_table_set);
     let prev_young_weak_tables = std::mem::take(&mut store.gc.young_weak_tables);
-    let mut live_weak_tables: Vec<u64> = Vec::new();
-    let mut live_weak_table_set: HashSet<u64> = HashSet::new();
+    let (mut live_weak_tables, mut live_weak_table_set) = if resume_incremental {
+        (
+            std::mem::take(&mut store.gc.inc_live_weak_tables),
+            std::mem::take(&mut store.gc.inc_live_weak_table_set),
+        )
+    } else {
+        (Vec::new(), HashSet::new())
+    };
 
     let mut col = MarkSweepCollector {
         infos: &types_snap,
@@ -1657,7 +2281,7 @@ pub(super) unsafe fn collect_major_mark_sweep(
         live_weak_table_set: &mut live_weak_table_set,
     };
 
-    // ---- 1. Trace ALL strong roots ----
+    // ---- 1. Trace ALL strong roots (full mark OR STW Remark rescan) ----
     unsafe {
         trace_all_strong_roots(
             &mut col,
@@ -1673,6 +2297,32 @@ pub(super) unsafe fn collect_major_mark_sweep(
             true,
             true,
         );
+    }
+
+    // ---- 1b. Incremental STW Remark: drain SATB pre-write buffer & rescan dirty Old cards ----
+    if resume_incremental {
+        for prev_val in satb_buffer {
+            if col.in_old(prev_val) {
+                let hdr = unsafe { *(prev_val as *const u64) };
+                if ((hdr as u32) & 6) != GC_HDR_KIND_FREE {
+                    let _ = unsafe { col.mark_or_evacuate(prev_val) };
+                }
+            } else {
+                col.mark_extern_word(prev_val);
+            }
+        }
+        let mut last_scanned_end = 0u64;
+        for card_idx in remark_dirty_cards {
+            unsafe {
+                remark_scan_dirty_old_card(
+                    &mut col,
+                    old_space_start,
+                    old_alloc_before,
+                    card_idx,
+                    &mut last_scanned_end,
+                );
+            }
+        }
     }
 
     // ---- 2. Drain strong mark worklist ----

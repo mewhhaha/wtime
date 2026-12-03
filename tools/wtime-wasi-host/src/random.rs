@@ -1,17 +1,35 @@
 //! Entropy sources for WASI `random_get` (OS CSPRNG and deterministic seeded PRNG).
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use std::collections::hash_map::RandomState;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 use std::hash::{BuildHasher, Hasher};
 
 use crate::types::Errno;
+
+#[cfg(windows)]
+mod win_bcrypt {
+    use std::ffi::c_void;
+
+    /// `BCRYPT_USE_SYSTEM_PREFERRED_RNG` (`bcrypt.h` = `0x00000002`).
+    pub(super) const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        pub(super) fn BCryptGenRandom(
+            h_algorithm: *mut c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+}
 
 /// Random number generator configured for WASI `random_get`.
 #[derive(Clone, Debug, Default)]
 pub enum RandomSource {
     /// Operating-system CSPRNG (`getrandom` on Linux, `arc4random_buf` on macOS,
-    /// with `/dev/urandom` and [`std::collections::hash_map::RandomState`] fallbacks).
+    /// `BCryptGenRandom` on Windows, with `/dev/urandom` fallback on other Unix targets).
     #[default]
     Os,
     /// Deterministic PRNG seeded with a 64-bit seed (useful for reproducible testing).
@@ -114,6 +132,30 @@ fn fill_os_random(dst: &mut [u8], counter: &mut u64) -> Result<(), Errno> {
         Ok(())
     }
 
+    #[cfg(windows)]
+    {
+        let _ = counter;
+        let mut offset = 0usize;
+        while offset < dst.len() {
+            let rem = &mut dst[offset..];
+            let chunk = rem.len().min(i32::MAX as usize);
+            // SAFETY: `rem` is a valid writable buffer of at least `chunk` bytes.
+            let status = unsafe {
+                win_bcrypt::BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    rem.as_mut_ptr(),
+                    chunk as u32,
+                    win_bcrypt::BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status < 0 {
+                return Err(Errno::Io);
+            }
+            offset += chunk;
+        }
+        Ok(())
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::fs::File;
@@ -125,7 +167,7 @@ fn fill_os_random(dst: &mut [u8], counter: &mut u64) -> Result<(), Errno> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let mut offset = 0usize;
         while offset < dst.len() {

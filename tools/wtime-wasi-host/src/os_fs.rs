@@ -14,12 +14,27 @@
 //!   operations via `*at` syscalls (`openat`, `fstatat`, `utimensat`, `mkdirat`, `unlinkat`,
 //!   `renameat`, `linkat`, `symlinkat`, `readlinkat`) with `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`,
 //!   strictly rejecting `..` past root, absolute paths, and symlink escapes.
-//! - **Non-Unix**: minimal fallback so crates check cleanly on non-Unix hosts.
+//! - **Windows**: retains an open Win32 directory handle (`CreateFileW` with
+//!   `FILE_FLAG_BACKUP_SEMANTICS`) and its canonical extended-length path
+//!   (`GetFinalPathNameByHandleW`), lexically normalizes guest paths (rejecting `..` escapes,
+//!   drive prefixes, UNC paths, NUL bytes, DOS device names, and NTFS ADS), and walks
+//!   component by component verifying `GetFinalPathNameByHandleW` stays strictly beneath root.
+//! - **Other non-Unix**: minimal fallback so crates check cleanly on unsupported targets.
 
-use std::io::{self, Read, Seek, SeekFrom, Write};
+#[cfg(not(windows))]
+use std::io;
+#[cfg(unix)]
+use std::io::SeekFrom;
+#[cfg(not(any(unix, windows)))]
+use std::io::SeekFrom;
+#[cfg(not(windows))]
+use std::io::{Read, Seek, Write};
+#[cfg(not(windows))]
 use std::path::Path;
 
-use crate::types::{Errno, FileType, fdflags, fstflags};
+#[cfg(unix)]
+use crate::types::fdflags;
+use crate::types::{Errno, FileType, fstflags};
 
 /// Maximum symlink indirections allowed during component-by-component traversal.
 #[cfg(unix)]
@@ -98,6 +113,7 @@ pub(crate) enum OpenedPath {
 // Shared guest-path validation helpers
 // =========================================================================
 
+#[cfg(not(windows))]
 fn validate_guest_path_basic(guest_path: &str) -> Result<(), Errno> {
     if guest_path.is_empty() {
         return Err(Errno::NoEnt);
@@ -144,7 +160,7 @@ fn path_lexically_escapes(guest_path: &str) -> bool {
     false
 }
 
-fn validate_fstflags(flags: u16) -> Result<(), Errno> {
+pub(crate) fn validate_fstflags(flags: u16) -> Result<(), Errno> {
     if (flags & fstflags::ATIM != 0 && flags & fstflags::ATIM_NOW != 0)
         || (flags & fstflags::MTIM != 0 && flags & fstflags::MTIM_NOW != 0)
     {
@@ -1922,7 +1938,7 @@ mod unix_impl {
 // Non-Unix minimal fallback (allows compilation/checking on non-Unix targets)
 // =========================================================================
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod non_unix_impl {
     use super::*;
     use std::fs::{self, File};
@@ -2140,7 +2156,10 @@ mod non_unix_impl {
 #[cfg(unix)]
 pub(crate) use unix_impl::{OsDir, OsDirCursor, OsFile, fionread, is_pipe_or_socket};
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) use crate::os_fs_windows::{OsDir, OsDirCursor, OsFile};
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) use non_unix_impl::{OsDir, OsDirCursor, OsFile};
 
 #[cfg(all(test, unix))]

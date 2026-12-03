@@ -1,9 +1,70 @@
 //! Wall-clock and monotonic clock implementations (system and deterministic virtual clocks).
 
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+#[cfg(not(windows))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::types::ClockId;
+
+#[cfg(windows)]
+mod win_clock {
+    use std::sync::OnceLock;
+
+    use crate::os_fs_windows::filetime_to_unix_ns;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+        fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+        fn GetSystemTimePreciseAsFileTime(lp_system_time_as_file_time: *mut FileTime);
+    }
+
+    fn qpc_frequency() -> u64 {
+        static FREQ: OnceLock<u64> = OnceLock::new();
+        *FREQ.get_or_init(|| {
+            let mut freq: i64 = 0;
+            let ok = unsafe { QueryPerformanceFrequency(&mut freq) };
+            if ok != 0 && freq > 0 {
+                freq as u64
+            } else {
+                10_000_000
+            }
+        })
+    }
+
+    pub(super) fn monotonic_resolution_ns() -> u64 {
+        (1_000_000_000u64 / qpc_frequency()).max(1)
+    }
+
+    pub(super) fn realtime_resolution_ns() -> u64 {
+        100
+    }
+
+    pub(super) fn realtime_now_ns() -> u64 {
+        let mut ft = FileTime::default();
+        unsafe { GetSystemTimePreciseAsFileTime(&mut ft) };
+        filetime_to_unix_ns(ft.dw_low_date_time, ft.dw_high_date_time)
+    }
+
+    pub(super) fn monotonic_now_ns() -> u64 {
+        let mut counter: i64 = 0;
+        let ok = unsafe { QueryPerformanceCounter(&mut counter) };
+        if ok == 0 || counter <= 0 {
+            return 0;
+        }
+        let freq = u128::from(qpc_frequency());
+        let ns = (u128::from(counter as u64) * 1_000_000_000u128) / freq;
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
+}
 
 /// Handle to a deterministic virtual clock shared with a [`crate::WasiHostCtx`].
 ///
@@ -97,7 +158,8 @@ impl DeterministicClock {
 /// Clock backend configured on a [`crate::WasiHostCtxBuilder`].
 #[derive(Clone, Debug)]
 pub enum WasiClock {
-    /// Real host system clocks backed by [`SystemTime`] and [`Instant`].
+    /// Real host system clocks backed by [`std::time::SystemTime`] and [`Instant`] on Unix,
+    /// or `GetSystemTimePreciseAsFileTime` and `QueryPerformanceCounter` on Windows.
     System {
         /// Reference instant captured when the clock was created.
         origin: Instant,
@@ -133,10 +195,24 @@ impl WasiClock {
     /// Returns the resolution in nanoseconds for `clock`.
     pub(crate) fn resolution_ns(&self, clock: ClockId) -> u64 {
         match self {
-            Self::System { .. } => match clock {
-                ClockId::Realtime => 1_000,
-                ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => 1,
-            },
+            Self::System { .. } => {
+                #[cfg(windows)]
+                {
+                    match clock {
+                        ClockId::Realtime => win_clock::realtime_resolution_ns(),
+                        ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
+                            win_clock::monotonic_resolution_ns()
+                        }
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    match clock {
+                        ClockId::Realtime => 1_000,
+                        ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => 1,
+                    }
+                }
+            }
             Self::Deterministic(det) => det.resolution(),
         }
     }
@@ -144,15 +220,30 @@ impl WasiClock {
     /// Returns the current timestamp in nanoseconds for `clock`.
     pub(crate) fn now_ns(&self, clock: ClockId) -> u64 {
         match self {
-            Self::System { origin } => match clock {
-                ClockId::Realtime => SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-                    .unwrap_or(0),
-                ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
-                    u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+            Self::System { origin } => {
+                #[cfg(windows)]
+                {
+                    let _ = origin;
+                    match clock {
+                        ClockId::Realtime => win_clock::realtime_now_ns(),
+                        ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
+                            win_clock::monotonic_now_ns()
+                        }
+                    }
                 }
-            },
+                #[cfg(not(windows))]
+                {
+                    match clock {
+                        ClockId::Realtime => SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+                            .unwrap_or(0),
+                        ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
+                            u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+                        }
+                    }
+                }
+            }
             Self::Deterministic(det) => det.now(clock),
         }
     }
