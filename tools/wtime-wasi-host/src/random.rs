@@ -11,7 +11,7 @@ use crate::types::Errno;
 #[derive(Clone, Debug, Default)]
 pub enum RandomSource {
     /// Operating-system CSPRNG (`getrandom` on Linux, `arc4random_buf` on macOS,
-    /// with `/dev/urandom` and [`RandomState`] fallbacks).
+    /// with `/dev/urandom` and [`std::collections::hash_map::RandomState`] fallbacks).
     #[default]
     Os,
     /// Deterministic PRNG seeded with a 64-bit seed (useful for reproducible testing).
