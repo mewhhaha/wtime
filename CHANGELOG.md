@@ -2,6 +2,118 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.1.22] - 2026-12-03
+
+Major binary-size, compile-time, runtime-performance, WASI, and host-isolation
+release: **−46.0%** stripped `wtime-cli` size (`2.41 → 1.30 MB`), **−74.6% to
+−80.8%** AArch64 compiled `.so` size via compact ELF64 segments, **−25% to
+−26%** faster x64 incremental `--cache` rebuilds with `x64-inc` WasmGC support
+and flat CSR cache pools, **−9.1%** stripped `wtime-aot` size, live-range
+splitting + alias-aware LICM + static `call_indirect` devirtualization,
+lock-free `SharedMemory` and host-call-preserving `register-executor`,
+`wtime-aot-host` next-gen GC / fast snapshots / `SA_ONSTACK` / cross-Store
+pooling / epoch interruption / opt-in `StoreCdylib` Spectre v1 / Wasm
+backtraces + `perf` maps, the new standalone `#![forbid(unsafe_code)]`
+`tools/wtime-wasi` Preview 1 host crate, and Windows CI + `crates.io` publish
+workflow. Core crates (`wtime-types`, `wtime-decode`, `wtime-validate`,
+`wtime-runtime`) and `wtime-cli` remain `#![forbid(unsafe_code)]` with zero
+external production dependencies.
+
+### Core runtime & CLI (`crates/*`)
+- **−46.0% stripped `wtime-cli` size (`2,409,536 → 1,300,824 B`)**:
+  - Eliminated the `1.00 MiB` static `lowered::SLOW` `.rodata` array in
+    `wtime-runtime`, added `[profile.release]` (`lto = "thin"`,
+    `codegen-units = 1`), fixed `module_stale` clearing in the default outer
+    dispatch loop, and skipped dead eager `FunctionPlans`/`PreparedModule`
+    preparation when inactive.
+- **Lock-free `#![forbid(unsafe_code)]` `SharedMemory`**:
+  - Replaced the process-wide `SC` mutex and per-memory `Mutex<State>` with a
+    two-level `OnceLock<Box<[AtomicU64]>>` page table and `SeqCst` length
+    publication (`AtomicU64::try_update` for subword/cross-lane atomics,
+    lost-wakeup-free `atomic.wait`/`notify`).
+- **`register-executor` fast-tier maturity & Wasm stack backtraces**:
+  - Kept fast-tier callers in `register-executor` across `HostCall` and
+    `HostTailCall` (including host re-entry, GC roots, exceptions, and exact
+    fuel), enabled dense `memory64` (`IndexType::I64`) backing with overflow-safe
+    `u64` bounds checks, and added fast lowering for `br_on_null`,
+    `br_on_non_null`, `call_ref`, and `return_call_ref`.
+  - Added `BacktraceFrame`, `Error::backtrace()`, and lazy `"name"` custom
+    section parsing (with export fallback) across all interpreter tiers.
+
+### Ahead-of-time compiler (`tools/wtime-aot`)
+- **AArch64 compact ELF64, regalloc, GC, SIMD, and parallel-link parity**:
+  - Switched AArch64 ELF64 to `FILE_ALIGN = 0x1000` with `p_vaddr ≡ p_offset
+    (mod 0x10000)` (`p_align = 0x10000`, strictly 64 KiB page-disjoint virtual
+    ranges), cutting 256-fn `Cdylib` `--opt-size` `.so` from `131,736 B` to
+    `25,240 B` (**−80.8%**) and `StoreCdylib` `--opt-size` to `29,336 B`
+    (**−77.7%**), plus `--opt-size` 4 B alignment and trap-stub fallthrough
+    (**−14.3% to −15.0%** `.text`).
+  - Enabled lifetime-hole GP/FP scan, caller-saved GC roots across inline
+    bump-allocs, `X25..X27` reclamation, `known_young` write-barrier elision,
+    out-of-line GC collect/card-mark slow paths, NEON 16 B/iter
+    `MemByteBlur3Div` + unrolled `F64AxpyLoop` / 64 B/iter `MemByteSum`, and
+    parallel `own_effs` / `.text` merge / reloc patching (`a64-inc` v26).
+- **x64 `x64-inc` WasmGC, CSR cache pools, compile-time, & binary shrink**:
+  - Enabled `x64-inc` incremental caching for `StoreCdylib` + WasmGC (`x64-inc`
+    v43) with 100% byte-identical ELF parity across `{Speed, Size} ×
+    {Inline, Shared}`.
+  - Flattened `.bin`/`.vidx` caches into CSR pools, eliminated double `.wasm`
+    SHA-256 hashing, direct-emitted `.text` straight into the ELF buffer,
+    fixed accidental release `verify = true` in CLI & `build_aarch64`, raised
+    x64 `compile_threads` to 16, enabled join coalescing across all targets +
+    `share_trap_branches` under `--opt-size`, cutting 1-edit incremental
+    `--cache` wall time by **−25.1% to −26.4%**.
+  - Shrank stripped `wtime-aot` release binary by **−681.8 KiB (−9.1%)** via
+    `lto = "fat"`, CLI `panic = "abort"`, and monomorphic POD sort helpers
+    (**−95.4%** `x64` `core::slice::sort` bloat).
+- **Mid-end & loop optimizations (`x64` + `aarch64`)**:
+  - Extended `split_live_ranges_for_regalloc` around inline GC bump-allocs and
+    cold calls in loops, hoisted x64 `StoreCdylib` loop interrupt pointers into
+    free callee-saved GPs across call/safepoint-bearing functions, added
+    memory-alias-aware LICM for provably read-only loads, and added static
+    single-target `call_indirect` devirtualization + inlining on immutable
+    private tables.
+
+### Embedded native host (`tools/wtime-aot/host`)
+- **Compact ELF, snapshots, calls, & next-gen GC**:
+  - Relaxed `decode_store_elf_layout` and `load_so_mmap_file`/`populate_segments`
+    to standard ELF64 `p_vaddr ≡ p_offset (mod page_size)` across 4 KiB /
+    16 KiB / 64 KiB pages, verified against live AArch64 `StoreCdylib` ELFs.
+  - Added trusted in-memory `StoreSnapshot` fast restore (preserving full
+    `SnapshotValidator` for all wire snapshots), `NT_GNU_BUILD_ID`
+    `host_cache_salt()`, runtime AVX-512 detection, inline GC struct pointer
+    bitmasks, 64-card OR-reduction + `u64` clear, dirty-table tracking, and
+    EMA nursery survival headroom.
+- **Hardening, pooling, preemption, & observability (audited with GPT-6 Daybreak `xhigh`)**:
+  - Added `SA_ONSTACK` + per-thread 64 KiB RAII `sigaltstack`, 1-frame
+    fault-PC-only `Trap::StackOverflow` recovery (preventing guard-page
+    double-faults), and Store-pinned `ActiveWasmFrame` code-range backtraces
+    (eliminating concurrent-unmap races during signal capture).
+  - Implemented cross-Store `EnginePool` scrubbed linear-memory slot reuse
+    (`total_memories`, `total_tables`, `total_core_instances`, `total_gc_heaps`,
+    `max_unused_warm_slots`), opt-in `Config::spectre_mitigations(bool)` on x64
+    and AArch64 `StoreCdylib` (with barriers on all 8 bulk memory/table helpers
+    and cross-mode deserialization rejection), real `Engine::increment_epoch()`
+    / `Store::set_epoch_deadline()` preemption with zero extra loop
+    instructions, `Config::opt_level`, `Error::wasm_backtrace()`, hardened
+    `/tmp/perf-<pid>.map` (`Config::profiler_perf_map`, `O_NOFOLLOW |
+    O_NONBLOCK`, `0o600`, ownership/regular-file checks, symbol sanitization),
+    and unconditional unwind-safe root scopes on all `Caller`/dynamic callbacks.
+
+### WASI Preview 1 & CI / release engineering (`tools/wtime-wasi`, `.github/workflows`)
+- Added standalone `tools/wtime-wasi` (`#![forbid(unsafe_code)]`,
+  `#![warn(missing_docs)]`, zero external production dependencies) implementing
+  all 46 `wasi_snapshot_preview1` imports with capability-sandboxed path &
+  symlink confinement (`O_NOFOLLOW`, deferred post-verification `set_len(0)`,
+  `(dev, ino)` identity checks, `path_filestat_set_times` nofollow rejection),
+  OS-atomic `O_APPEND` `fd_write` + positional `fd_pwrite`, deterministic
+  clock/RNG options, `MemoryPipe` stdio, and honest `PollStatus::Unsupported`
+  for inherited stdin.
+- Added `wtime-wasi` and `core-windows` (`windows-latest`) lanes to
+  `.github/workflows/ci.yml` plus manual `dry_run`-default
+  `.github/workflows/publish-crates.yml` for dependency-ordered `crates.io`
+  publishing.
+
 ## [0.1.21] - 2026-12-02
 
 Comprehensive safe-tenant security hardening across `wtime-aot` and
