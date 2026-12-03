@@ -1442,6 +1442,16 @@ impl Engine {
         if c.spectre_mitigations {
             b"spectre-mitigations-v1".hash(&mut h);
         }
+        if !c.cross_module_inlines.is_empty() {
+            b"cross-module-inlines-v1".hash(&mut h);
+            (c.cross_module_inlines.len() as u32).hash(&mut h);
+            for cm in &c.cross_module_inlines {
+                cm.import_idx.hash(&mut h);
+                cm.export_func_idx.hash(&mut h);
+                (cm.wasm_body_module_bytes.len() as u64).hash(&mut h);
+                wtime_aot::sha256::digest(&cm.wasm_body_module_bytes).hash(&mut h);
+            }
+        }
         match &c.module_version {
             ModuleVersionStrategy::WasmtimeVersion => {
                 0u8.hash(&mut h);

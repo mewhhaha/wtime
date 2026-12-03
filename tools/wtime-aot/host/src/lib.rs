@@ -15,7 +15,7 @@ mod jit_arena;
 pub mod memory;
 pub mod module;
 pub mod mpk;
-#[cfg(windows)]
+#[cfg(any(test, windows))]
 mod os_windows;
 pub mod signal;
 pub mod snapshot;

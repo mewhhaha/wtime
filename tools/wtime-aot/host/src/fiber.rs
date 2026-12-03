@@ -272,6 +272,19 @@ unsafe extern "C" {
     fn wtime_fiber_trampoline();
 }
 
+/// Fails closed when Windows CET user-mode shadow stack enforcement is active, because
+/// `wtime_fiber_switch` swaps `RSP` and `ret`s across stacks without an OS shadow-stack switch.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+fn check_windows_cet_fiber_compat() -> Result<()> {
+    if crate::os_windows::is_cet_shadow_stack_active() {
+        return Err(Error::msg(
+            "wtime-aot-host guest fibers are unsupported when Windows CET user-mode shadow stack enforcement is active",
+        ));
+    }
+    Ok(())
+}
+
 // =========================================================================
 // Guarded & Pooled `FiberStack`
 // =========================================================================
@@ -644,6 +657,8 @@ pub(crate) fn suspend_current_fiber() -> Result<()> {
     if ctrl.aborting {
         return Err(Error::msg("async Wasm call cancelled before completion"));
     }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    check_windows_cet_fiber_compat()?;
     let root_frame = ctrl.root_frame;
     let saved_chain_head = if !root_frame.is_null() {
         unsafe { suspend_active_frame_to(root_frame) }
@@ -1035,6 +1050,21 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
             };
         }
 
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if let Err(err) = check_windows_cet_fiber_compat() {
+            return Self {
+                store,
+                init_err: Some(err),
+                stack: None,
+                run_state: None,
+                rooted_args: Vec::new(),
+                started: false,
+                completed: false,
+                _marker: PhantomData,
+                _not_send: PhantomData,
+            };
+        }
+
         let mut stack = match store.engine.acquire_fiber_stack() {
             Ok(s) => s,
             Err(err) => {
@@ -1188,6 +1218,14 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
                 }
             }
 
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            if let Err(err) = check_windows_cet_fiber_compat() {
+                this.completed = true;
+                this.release_rooted_args();
+                this.stack.take();
+                this.run_state.take();
+                return Poll::Ready(Err(err));
+            }
             let Some(ref mut run_state) = this.run_state else {
                 this.completed = true;
                 this.release_rooted_args();

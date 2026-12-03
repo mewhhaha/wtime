@@ -13,7 +13,7 @@
 
 use std::cell::Cell;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence, fence,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, compiler_fence, fence,
 };
 use std::sync::{Arc, Mutex, Once};
 
@@ -75,8 +75,12 @@ std::arch::global_asm!(
     "    movups [rcx + 0xd0], xmm13",
     "    movups [rcx + 0xe0], xmm14",
     "    movups [rcx + 0xf0], xmm15",
+    "    mov [rsp + 0x20], r9",
+    "    mov byte ptr [r9], 1",
     "    mov rcx, r8",
     "    call rdx",
+    "    mov r9, [rsp + 0x20]",
+    "    mov byte ptr [r9], 0",
     "    xor eax, eax",
     "    add rsp, 40",
     "    ret",
@@ -122,21 +126,38 @@ unsafe extern "C" {
         env: *mut SigJmpBuf,
         body: unsafe extern "C" fn(*mut std::ffi::c_void),
         arg: *mut std::ffi::c_void,
+        recovery_ready: *mut u8,
     ) -> i32;
     fn wtime_win_longjmp(env: *mut SigJmpBuf, val: i32) -> !;
 }
 
+/// Fails closed when Windows CET user-mode shadow stack enforcement is active, because
+/// `wtime_win_longjmp` redirects `RSP`/`RIP` directly without unwinding the hardware shadow stack.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[inline]
+pub(crate) fn check_windows_cet_trap_compat() -> crate::Result<()> {
+    if crate::os_windows::is_cet_shadow_stack_active() {
+        return Err(crate::Error::msg(
+            "wtime-aot-host Windows trap recovery is unsupported when CET user-mode shadow stack enforcement is active",
+        ));
+    }
+    Ok(())
+}
+
 /// Runs a non-dropping guest entry closure inside a Win64 `wtime_win_try_call` boundary.
 ///
-/// Returns `Some(status)` on normal return, or `None` if `wtime_veh_handler` unwound via
-/// `wtime_win_longjmp`. Using an opaque `extern "C"` call trampoline avoids any LLVM
-/// `returns_twice` optimization hazard on Windows.
+/// Returns `Ok(Some(status))` on normal return, `Ok(None)` if `wtime_veh_handler` unwound via
+/// `wtime_win_longjmp`, or `Err` if Windows CET user-mode shadow stack enforcement is active.
+/// Using an opaque `extern "C"` call trampoline avoids any LLVM `returns_twice` optimization
+/// hazard on Windows, and `wtime_win_try_call` publishes `frame.recovery_ready = 1` strictly
+/// after saving every Win64 callee-saved register, `XMM6..XMM15`, `rsp`, and recovery `rip`.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) unsafe fn win_try_call<F: FnOnce() -> u32>(
-    jmp_buf: *mut SigJmpBuf,
+    frame: *mut ActiveWasmFrame,
     f: F,
-) -> Option<u32> {
+) -> crate::Result<Option<u32>> {
+    check_windows_cet_trap_compat()?;
     struct Payload<F> {
         f: std::mem::MaybeUninit<F>,
         out: u32,
@@ -150,17 +171,20 @@ pub(crate) unsafe fn win_try_call<F: FnOnce() -> u32>(
         f: std::mem::MaybeUninit::new(f),
         out: 0,
     };
+    let jmp_buf = unsafe { std::ptr::addr_of_mut!((*frame).jmp_buf).cast::<SigJmpBuf>() };
+    let ready_ptr = unsafe { (*std::ptr::addr_of!((*frame).recovery_ready)).as_ptr() };
     let trapped = unsafe {
         wtime_win_try_call(
             jmp_buf,
             thunk::<F>,
             std::ptr::addr_of_mut!(payload).cast::<std::ffi::c_void>(),
+            ready_ptr,
         )
     };
     if trapped == 0 {
-        Some(payload.out)
+        Ok(Some(payload.out))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -174,6 +198,10 @@ pub(crate) struct ActiveWasmFrame {
     pub(crate) jmp_buf: std::mem::MaybeUninit<SigJmpBuf>,
     pub(crate) store_ptr: *mut StoreState,
     pub(crate) trap_code: u32,
+    /// Set to `1` by `wtime_win_try_call` strictly AFTER saving all Win64 callee-saved GPRs,
+    /// `XMM6..XMM15`, `rsp`, and recovery `rip` into `jmp_buf`, and cleared back to `0` before
+    /// returning normally or when `wtime_veh_handler` redirects to `wtime_win_longjmp`.
+    pub(crate) recovery_ready: AtomicU8,
     /// Set by `wtime_veh_handler` on `EXCEPTION_STACK_OVERFLOW` so the unwound caller restores
     /// the OS thread's `PAGE_GUARD` via `_resetstkoflw()` once back on safe stack space.
     #[cfg(windows)]
@@ -548,6 +576,37 @@ fn is_in_wasm_code(pc: usize) -> bool {
         }
     }
     false
+}
+
+/// Returns `true` iff `pc` falls inside a compiled Wasm code range pinned on `frame`
+/// or registered in the global Wasm code-range table.
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+#[inline]
+unsafe fn is_registered_code_pc(frame: *mut ActiveWasmFrame, pc: usize) -> bool {
+    if frame.is_null() {
+        return false;
+    }
+    (unsafe { lookup_pinned_code_range(frame, pc).is_some() }) || is_in_wasm_code(pc)
+}
+
+/// Gate for Windows VEH trap/stack-overflow recovery.
+///
+/// Requires both:
+/// 1. `frame` is non-null and `wtime_win_try_call` has completely populated `jmp_buf`
+///    (`recovery_ready == 1`), and
+/// 2. the faulting `pc` lies strictly inside registered Wasm guest code so faults or stack
+///    overflows inside Rust host frames (which may hold mutex guards / `Drop` frames) are never
+///    longjmp'd over.
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+#[inline]
+unsafe fn can_recover_windows_trap(frame: *mut ActiveWasmFrame, pc: usize) -> bool {
+    if frame.is_null() {
+        return false;
+    }
+    if unsafe { (*frame).recovery_ready.load(Ordering::Acquire) } != 1 {
+        return false;
+    }
+    unsafe { is_registered_code_pc(frame, pc) }
 }
 
 /// Signal-safe entry representing one currently `PROT_NONE`-protected Store memory region.
@@ -1352,11 +1411,6 @@ unsafe extern "system" fn wtime_veh_handler(
         };
 
     let frame = ACTIVE_FRAME.with(Cell::get);
-    let in_wasm = if !frame.is_null() {
-        (unsafe { lookup_pinned_code_range(frame, pc).is_some() }) || is_in_wasm_code(pc)
-    } else {
-        false
-    };
 
     // 1. Check if this access violation hit an `InterruptHandle`-protected region.
     if code == EXCEPTION_ACCESS_VIOLATION && fault_addr != 0 {
@@ -1371,25 +1425,26 @@ unsafe extern "system" fn wtime_veh_handler(
                 unsafe {
                     let _ = protect_rw(s as *mut std::ffi::c_void, len);
                 }
-                if !in_wasm {
-                    // Host Rust code touched the protected page first: retry cleanly.
+                if !unsafe { can_recover_windows_trap(frame, pc) } {
+                    // Host Rust code (or a frame whose jump buffer is not yet ready) touched the
+                    // protected page first: retry cleanly without jumping over live host frames.
                     return EXCEPTION_CONTINUE_EXECUTION;
                 }
-                if !frame.is_null() {
-                    unsafe {
-                        capture_signal_backtrace(frame, pc, sp, 0);
-                        (*frame).trap_code = TRAP_INTERRUPT_CODE;
-                        redirect_context_to_longjmp(ctx, (*frame).jmp_buf.as_mut_ptr());
-                    }
-                    return EXCEPTION_CONTINUE_EXECUTION;
+                unsafe {
+                    (*frame).recovery_ready.store(0, Ordering::Release);
+                    capture_signal_backtrace(frame, pc, sp, 0);
+                    (*frame).trap_code = TRAP_INTERRUPT_CODE;
+                    redirect_context_to_longjmp(ctx, (*frame).jmp_buf.as_mut_ptr());
                 }
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
     }
 
-    // 2. Intercept Wasm faults (and OS stack overflow while `ACTIVE_FRAME` is active) cleanly
+    // 2. Intercept Wasm faults (including `EXCEPTION_STACK_OVERFLOW` strictly when `RIP` is
+    //    inside registered Wasm guest code AND `wtime_win_try_call` published `recovery_ready == 1`)
     //    by redirecting `ContextRecord` to `wtime_win_longjmp` and exiting the VEH dispatcher.
-    if (in_wasm || code == EXCEPTION_STACK_OVERFLOW) && !frame.is_null() {
+    if unsafe { can_recover_windows_trap(frame, pc) } {
         let stack_lo = unsafe { (*frame).stack_lo };
         let is_stack_guard_fault = code == EXCEPTION_ACCESS_VIOLATION
             && fault_addr >= 4096
@@ -1429,6 +1484,7 @@ unsafe extern "system" fn wtime_veh_handler(
             _ => return EXCEPTION_CONTINUE_SEARCH,
         };
         unsafe {
+            (*frame).recovery_ready.store(0, Ordering::Release);
             if trap_code == wtime_aot::x64::TRAP_CALL_STACK as u32 {
                 capture_fault_pc_only_backtrace(frame, pc);
             } else {
@@ -1595,6 +1651,7 @@ mod tests {
             jmp_buf: std::mem::MaybeUninit::uninit(),
             store_ptr: store_state_ptr,
             trap_code: 0,
+            recovery_ready: AtomicU8::new(0),
             #[cfg(windows)]
             os_stack_overflow: false,
             stack_lo: stack_page,
@@ -1652,6 +1709,64 @@ mod tests {
         unsafe {
             let _ = crate::os_windows::release_region(unpinned_page);
             let _ = crate::os_windows::release_region(two_pages);
+        }
+    }
+
+    #[test]
+    fn windows_recovery_gate_rejects_uninitialized_frames_and_host_pcs() {
+        let guest_code = [0x90u8; 64];
+        let guest_start = guest_code.as_ptr() as usize;
+        let guest_end = guest_start + guest_code.len();
+        let guest_pc = guest_start + 16;
+        let host_pc =
+            windows_recovery_gate_rejects_uninitialized_frames_and_host_pcs as *const () as usize;
+        let pinned_ranges = [RegisteredCodeRange {
+            code_start: guest_start,
+            code_end: guest_end,
+            safepoint_header: std::ptr::null(),
+        }];
+
+        let mut frame = ActiveWasmFrame {
+            prev: std::ptr::null_mut(),
+            jmp_buf: std::mem::MaybeUninit::uninit(),
+            store_ptr: std::ptr::null_mut(),
+            trap_code: 0,
+            recovery_ready: AtomicU8::new(0),
+            #[cfg(windows)]
+            os_stack_overflow: false,
+            stack_lo: 0,
+            stack_hi: 0,
+            stack_floor: 0,
+            code_ranges_ptr: AtomicUsize::new(pinned_ranges.as_ptr() as usize),
+            code_ranges_len: AtomicUsize::new(pinned_ranges.len()),
+            backtrace_len: 0,
+            backtrace_pcs: std::mem::MaybeUninit::uninit(),
+        };
+
+        unsafe {
+            // Null frame is always rejected.
+            assert!(!is_registered_code_pc(std::ptr::null_mut(), guest_pc));
+            assert!(!can_recover_windows_trap(std::ptr::null_mut(), guest_pc));
+
+            // PC range classification recognizes guest PCs and rejects host Rust PCs.
+            assert!(is_registered_code_pc(&mut frame, guest_pc));
+            assert!(!is_registered_code_pc(&mut frame, host_pc));
+            assert!(!is_registered_code_pc(&mut frame, guest_end));
+
+            // Uninitialized jump buffer (`recovery_ready == 0`) MUST be rejected even for guest PC.
+            assert!(!can_recover_windows_trap(&mut frame, guest_pc));
+            assert!(!can_recover_windows_trap(&mut frame, host_pc));
+
+            // Once `wtime_win_try_call` finishes saving `SigJmpBuf` (`recovery_ready == 1`),
+            // guest PCs are accepted while host PCs are STILL rejected (including stack overflow!).
+            frame.recovery_ready.store(1, Ordering::Release);
+            assert!(can_recover_windows_trap(&mut frame, guest_pc));
+            assert!(!can_recover_windows_trap(&mut frame, host_pc));
+            assert!(!can_recover_windows_trap(&mut frame, guest_end));
+
+            // Clearing `recovery_ready` back to `0` (normal return or post-redirect) closes the gate.
+            frame.recovery_ready.store(0, Ordering::Release);
+            assert!(!can_recover_windows_trap(&mut frame, guest_pc));
         }
     }
 }

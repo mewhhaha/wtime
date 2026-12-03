@@ -1252,34 +1252,59 @@ impl HeapType {
 pub struct RefType {
     nullable: bool,
     heap_type: HeapType,
+    exact: bool,
 }
 
 impl RefType {
     pub const FUNCREF: Self = Self {
         nullable: true,
         heap_type: HeapType::Func,
+        exact: false,
     };
     pub const EXTERNREF: Self = Self {
         nullable: true,
         heap_type: HeapType::Extern,
+        exact: false,
     };
     pub const ANYREF: Self = Self {
         nullable: true,
         heap_type: HeapType::Any,
+        exact: false,
     };
     pub const EQREF: Self = Self {
         nullable: true,
         heap_type: HeapType::Eq,
+        exact: false,
     };
     pub const EXNREF: Self = Self {
         nullable: true,
         heap_type: HeapType::Exn,
+        exact: false,
     };
 
     pub const fn new(nullable: bool, heap_type: HeapType) -> Self {
         Self {
             nullable,
             heap_type,
+            exact: false,
+        }
+    }
+
+    /// Constructs an exact concrete reference type (`(ref [null] (exact $t))`).
+    pub fn new_exact(nullable: bool, heap_type: HeapType) -> Result<Self> {
+        if matches!(
+            heap_type,
+            HeapType::ConcreteFunc(_) | HeapType::ConcreteStruct(_) | HeapType::ConcreteArray(_)
+        ) {
+            Ok(Self {
+                nullable,
+                heap_type,
+                exact: true,
+            })
+        } else {
+            Err(Error::msg(
+                "exact reference type requires a concrete func, struct, or array heap type",
+            ))
         }
     }
 
@@ -1287,25 +1312,49 @@ impl RefType {
         self.nullable
     }
 
+    /// Returns `true` if this reference type carries an `(exact ...)` constraint on a concrete heap type.
+    pub const fn is_exact(&self) -> bool {
+        self.exact
+    }
+
     pub const fn heap_type(&self) -> &HeapType {
         &self.heap_type
     }
 
     pub fn matches(&self, other: &Self) -> bool {
-        (!self.nullable || other.nullable) && self.heap_type.matches(&other.heap_type)
+        if self.nullable && !other.nullable {
+            return false;
+        }
+        match (self.exact, other.exact) {
+            (true, true) => self.heap_type == other.heap_type,
+            (_, false) => self.heap_type.matches(&other.heap_type),
+            (false, true) => matches!(
+                (&self.heap_type, &other.heap_type),
+                (
+                    HeapType::None,
+                    HeapType::ConcreteStruct(_) | HeapType::ConcreteArray(_)
+                ) | (HeapType::NoFunc, HeapType::ConcreteFunc(_))
+            ),
+        }
     }
 
     pub(crate) fn to_wasm(&self) -> WRefType {
+        let heap = match (self.exact, self.heap_type.to_wasm()) {
+            (true, WHeapType::Defined(idx)) => WHeapType::ExactDefined(idx),
+            (_, other) => other,
+        };
         WRefType {
             nullable: self.nullable,
-            heap: self.heap_type.to_wasm(),
+            heap,
         }
     }
 
     pub(crate) fn from_wasm_canon(engine: &Arc<EngineInner>, rt: WRefType) -> Self {
+        let exact = matches!(rt.heap, WHeapType::ExactDefined(_));
         Self {
             nullable: rt.nullable,
             heap_type: HeapType::from_wasm_canon(engine, rt.heap),
+            exact,
         }
     }
 }
@@ -1382,8 +1431,11 @@ impl ValType {
             WValType::Ref(rt) => WValType::Ref(WRefType {
                 nullable: rt.nullable,
                 heap: match rt.heap {
-                    WHeapType::Defined(idx) | WHeapType::ExactDefined(idx) => {
+                    WHeapType::Defined(idx) => {
                         WHeapType::Defined(TypeIdx(type_to_global_canon[idx.0 as usize]))
+                    }
+                    WHeapType::ExactDefined(idx) => {
+                        WHeapType::ExactDefined(TypeIdx(type_to_global_canon[idx.0 as usize]))
                     }
                     other => other,
                 },
@@ -1637,6 +1689,25 @@ impl TableType {
 
     pub fn is_table64(&self) -> bool {
         self.is_64
+    }
+
+    /// Wasm import-matching check (`self` = actual table type, `expected` = import requirement).
+    pub fn matches(&self, expected: &Self) -> bool {
+        self.matches_with_size(expected, self.min)
+    }
+
+    pub(crate) fn matches_with_size(&self, expected: &Self, cur_len: u64) -> bool {
+        if self.is_64 != expected.is_64 || self.element != expected.element {
+            return false;
+        }
+        if cur_len < expected.min {
+            return false;
+        }
+        match (self.max, expected.max) {
+            (_, None) => true,
+            (Some(actual_max), Some(exp_max)) => actual_max <= exp_max,
+            (None, Some(_)) => false,
+        }
     }
 }
 

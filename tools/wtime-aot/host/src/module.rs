@@ -1355,29 +1355,6 @@ fn read_elf_gnu_build_id(file: &File) -> Option<Vec<u8>> {
     None
 }
 
-/// Reads a compact PE32+ executable identity (COFF timestamp/machine/size + optional-header
-/// checksum/image size + file length) from the current Windows executable.
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn read_pe_cache_identity(file: &File) -> Option<[u8; 32]> {
-    let file_len = file.metadata().ok()?.len();
-    let mut dos = [0u8; 64];
-    file_read_exact_at(file, &mut dos, 0).ok()?;
-    if &dos[0..2] != b"MZ" {
-        return None;
-    }
-    let pe_off = u64::from(read_u32_le(&dos, 60)?);
-    // Read PE signature (4) + COFF header (20) + first 96 bytes of Optional Header (120 bytes total).
-    let mut pe = [0u8; 120];
-    file_read_exact_at(file, &mut pe, pe_off).ok()?;
-    if &pe[0..4] != b"PE\0\0" {
-        return None;
-    }
-    let mut h = wtime_aot::sha256::Sha256::new();
-    h.update(&file_len.to_le_bytes());
-    h.update(&pe);
-    Some(h.finish())
-}
-
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn host_cache_salt() -> [u8; 32] {
     static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
@@ -1399,17 +1376,6 @@ fn host_cache_salt() -> [u8; 32] {
                 h.update(b"GNU-BUILD-ID\0");
                 h.update(&(build_id.len() as u32).to_le_bytes());
                 h.update(&build_id);
-                return h.finish();
-            }
-        }
-        #[cfg(windows)]
-        {
-            if let Ok(exe_path) = std::env::current_exe()
-                && let Ok(exe_file) = File::open(&exe_path)
-                && let Some(pe_id) = read_pe_cache_identity(&exe_file)
-            {
-                h.update(b"PE-HEADER-ID\0");
-                h.update(&pe_id);
                 return h.finish();
             }
         }

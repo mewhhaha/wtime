@@ -27,8 +27,14 @@ pub(crate) fn host_page_size() -> usize {
     })
 }
 
-/// Discard exclusive, page-aligned anonymous RW pages. A subsequent read must
-/// return zero even when the OS cannot satisfy a discard request.
+/// Discard or zero exclusive, page-aligned anonymous RW pages while keeping the range committed
+/// and writable. A subsequent read must return zero even when the OS cannot satisfy a discard
+/// request.
+///
+/// On Windows, pages that must remain committed and writable are zeroed in place rather than
+/// `MEM_DECOMMIT` + `MEM_COMMIT`, so resetting can never fail or abort under commit pressure.
+/// Paths that leave pages inaccessible (such as returning unused regions to a warm pool) use
+/// `os_windows::decommit_pages` directly.
 pub(crate) unsafe fn reset_private_pages(ptr: *mut std::ffi::c_void, len: usize) {
     if len == 0 {
         return;
@@ -49,13 +55,6 @@ pub(crate) unsafe fn reset_private_pages(ptr: *mut std::ffi::c_void, len: usize)
         )
     } != libc::MAP_FAILED
     {
-        return;
-    }
-    #[cfg(windows)]
-    if unsafe { crate::os_windows::decommit_pages(ptr, len) } {
-        if !unsafe { crate::os_windows::commit_rw_pages(ptr, len) } {
-            std::process::abort();
-        }
         return;
     }
     unsafe { std::ptr::write_bytes(ptr.cast::<u8>(), 0, len) };
@@ -1431,5 +1430,58 @@ impl SharedMemory {
 
     pub fn data_ptr(&self) -> *mut u8 {
         self.inner.desc.base
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_private_pages_zeroes_committed_pages_in_place() {
+        let page = host_page_size();
+        let len = page * 2;
+        #[cfg(unix)]
+        let ptr = {
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(p, libc::MAP_FAILED);
+            p
+        };
+        #[cfg(windows)]
+        let ptr = {
+            let p = unsafe { crate::os_windows::alloc_rw_region(len) };
+            assert!(!p.is_null());
+            p
+        };
+
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len);
+            slice.fill(0xA5);
+            reset_private_pages(ptr, len);
+            assert!(slice.iter().all(|&b| b == 0));
+            // Must remain committed and writable after reset.
+            slice[0] = 0x5A;
+            slice[len - 1] = 0x3C;
+            assert_eq!(slice[0], 0x5A);
+            assert_eq!(slice[len - 1], 0x3C);
+        }
+
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::munmap(ptr, len);
+        }
+        #[cfg(windows)]
+        unsafe {
+            let _ = crate::os_windows::release_region(ptr);
+        }
     }
 }

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use wtime_aot::x64::module::GcRefFamily;
 use wtime_aot::x64::store_rt::{ty_to_code, val_type_to_machine_ty};
@@ -30,9 +30,9 @@ use crate::memory::{PrivateMemoryData, SharedMemory};
 use crate::module::Module;
 #[cfg(unix)]
 use crate::signal::sigsetjmp;
-#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-use crate::signal::win_try_call;
 use crate::signal::{ActiveWasmFrame, ensure_thread_altstack, pop_active_frame, push_active_frame};
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+use crate::signal::{check_windows_cet_trap_compat, win_try_call};
 use crate::store::{
     ActiveCaller, AsContext, AsContextMut, DynamicTableData, ErasedHostCallback, HostFuncEntry,
     InstanceData, MemRef, StandaloneGlobalData, StoreContext, StoreContextMut, StoreInner,
@@ -721,6 +721,8 @@ pub(crate) fn invoke_store_func_on_fiber(
     }
 
     inner.check_entry_epoch()?;
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    check_windows_cet_trap_compat()?;
     let tramp: WtStoreExportTrampFn = match cached_tramp {
         Some(t) => t,
         None => {
@@ -761,6 +763,7 @@ pub(crate) fn invoke_store_func_on_fiber(
         jmp_buf: MaybeUninit::uninit(),
         store_ptr: store_state_ptr,
         trap_code: 0,
+        recovery_ready: AtomicU8::new(0),
         #[cfg(windows)]
         os_stack_overflow: false,
         stack_lo: fiber_stack_lo,
@@ -773,10 +776,10 @@ pub(crate) fn invoke_store_func_on_fiber(
     };
 
     let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
-    let status: u32 = unsafe {
+    let status: Result<u32> = unsafe {
         push_active_frame(&mut frame);
         #[cfg(unix)]
-        let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
+        let rc: Result<u32> = Ok(if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
             tramp(
                 fr.ctx_ptr,
                 fr.code_ptr,
@@ -791,9 +794,9 @@ pub(crate) fn invoke_store_func_on_fiber(
             inner.state.gc_init_roots_len = saved_init_len;
             inner.interrupt.restore_all_rw();
             frame.trap_code
-        };
+        });
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        let rc = match win_try_call(frame.jmp_buf.as_mut_ptr(), || {
+        let rc: Result<u32> = match win_try_call(&mut frame, || {
             tramp(
                 fr.ctx_ptr,
                 fr.code_ptr,
@@ -801,8 +804,8 @@ pub(crate) fn invoke_store_func_on_fiber(
                 rets_buf.as_mut_ptr(),
             )
         }) {
-            Some(v) => v,
-            None => {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => {
                 if frame.os_stack_overflow {
                     crate::os_windows::reset_stack_overflow_guard();
                 }
@@ -812,8 +815,9 @@ pub(crate) fn invoke_store_func_on_fiber(
                 inner.state.gc_init_roots_ptr = saved_init_ptr;
                 inner.state.gc_init_roots_len = saved_init_len;
                 inner.interrupt.restore_all_rw();
-                frame.trap_code
+                Ok(frame.trap_code)
             }
+            Err(err) => Err(err),
         };
         pop_active_frame(&mut frame);
         rc
@@ -824,6 +828,7 @@ pub(crate) fn invoke_store_func_on_fiber(
     }
     inner.active_entry_instance = prev_entry;
 
+    let status = status?;
     if status == 0 {
         return Ok(());
     }
@@ -885,6 +890,8 @@ fn invoke_store_func_raw(
         }
     };
 
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    check_windows_cet_trap_compat()?;
     let sp_approx = std::ptr::addr_of!(fr) as usize;
     let prev_fuel = inner.prepare_guest_entry(sp_approx)?;
     inner.state.last_trap_code = 0;
@@ -912,6 +919,7 @@ fn invoke_store_func_raw(
         jmp_buf: MaybeUninit::uninit(),
         store_ptr: store_state_ptr,
         trap_code: 0,
+        recovery_ready: AtomicU8::new(0),
         #[cfg(windows)]
         os_stack_overflow: false,
         stack_lo: inner.stamped_stack_lo,
@@ -924,10 +932,10 @@ fn invoke_store_func_raw(
     };
 
     let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
-    let status: u32 = unsafe {
+    let status: Result<u32> = unsafe {
         push_active_frame(&mut frame);
         #[cfg(unix)]
-        let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
+        let rc: Result<u32> = Ok(if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
             tramp(
                 fr.ctx_ptr,
                 fr.code_ptr,
@@ -943,9 +951,9 @@ fn invoke_store_func_raw(
             inner.state.gc_init_roots_len = saved_init_len;
             inner.interrupt.restore_all_rw();
             frame.trap_code
-        };
+        });
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        let rc = match win_try_call(frame.jmp_buf.as_mut_ptr(), || {
+        let rc: Result<u32> = match win_try_call(&mut frame, || {
             tramp(
                 fr.ctx_ptr,
                 fr.code_ptr,
@@ -953,8 +961,8 @@ fn invoke_store_func_raw(
                 rets_buf.as_mut_ptr(),
             )
         }) {
-            Some(v) => v,
-            None => {
+            Ok(Some(v)) => Ok(v),
+            Ok(None) => {
                 // Unwound from VEH handler (Interrupt / Guard-page / StackOverflow / DivZero / IllegalInsn).
                 if frame.os_stack_overflow {
                     crate::os_windows::reset_stack_overflow_guard();
@@ -965,8 +973,9 @@ fn invoke_store_func_raw(
                 inner.state.gc_init_roots_ptr = saved_init_ptr;
                 inner.state.gc_init_roots_len = saved_init_len;
                 inner.interrupt.restore_all_rw();
-                frame.trap_code
+                Ok(frame.trap_code)
             }
+            Err(err) => Err(err),
         };
         pop_active_frame(&mut frame);
         rc
@@ -977,6 +986,7 @@ fn invoke_store_func_raw(
     }
     inner.active_entry_instance = prev_entry;
 
+    let status = status?;
     if status == 0 {
         return Ok(());
     }
@@ -1409,6 +1419,19 @@ impl Instance {
                     if t.store_id != inner.id {
                         return Err(Error::msg("imported Table belongs to another Store"));
                     }
+                    let expected = TableType::from_module_wasm(
+                        &inner.engine.inner,
+                        meta.imported_tables[idx].2,
+                        &module.inner.local_type_to_global_canon,
+                    );
+                    let actual = &inner.tables[t.index];
+                    let actual_len = u64::from(actual.desc.cur_len);
+                    if !actual.ty.matches_with_size(&expected, actual_len) {
+                        return Err(Error::msg(format!(
+                            "incompatible table import `{}`::`{}`",
+                            meta.imported_tables[idx].0, meta.imported_tables[idx].1
+                        )));
+                    }
                     imp_tables[idx] = Some(*t);
                 }
                 (2, Extern::Memory(m)) => {
@@ -1456,11 +1479,41 @@ impl Instance {
                     if g.store_id != inner.id {
                         return Err(Error::msg("imported Global belongs to another Store"));
                     }
+                    let (ref imp_mod, ref imp_name, vt, mutable, _) = meta.imported_globals[idx];
+                    let expected_content = ValType::from_module_wasm(
+                        &inner.engine.inner,
+                        vt,
+                        &module.inner.local_type_to_global_canon,
+                    );
+                    let expected = GlobalType::new(
+                        expected_content,
+                        if mutable {
+                            Mutability::Var
+                        } else {
+                            Mutability::Const
+                        },
+                    );
+                    let (_, ref actual_ty) = inner.global_handles[g.index];
+                    if !actual_ty.matches(&expected) {
+                        return Err(Error::msg(format!(
+                            "incompatible global import `{imp_mod}`::`{imp_name}`"
+                        )));
+                    }
                     imp_globals[idx] = Some(*g);
                 }
                 (4, Extern::Tag(t)) => {
                     if t.store_id != inner.id {
                         return Err(Error::msg("imported Tag belongs to another Store"));
+                    }
+                    let (ref imp_mod, ref imp_name, ti) = meta.imported_tags[idx];
+                    let expected_gcid = module.inner.local_type_to_global_canon[ti as usize];
+                    let actual_ft = inner.tags[t.index].ty.ty();
+                    if actual_ft.engine.id != inner.engine.inner.id
+                        || actual_ft.canon_id != expected_gcid
+                    {
+                        return Err(Error::msg(format!(
+                            "incompatible tag import `{imp_mod}`::`{imp_name}`"
+                        )));
                     }
                     imp_tags[idx] = Some(*t);
                 }
@@ -1797,6 +1850,8 @@ impl Instance {
             // The private snapshot constructor owns the Store until relocation finishes.
             return Ok(instance);
         }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        check_windows_cet_trap_compat()?;
         let prev_fuel = if will_run_start {
             inner.enter_guest_fuel()
         } else {
@@ -1815,6 +1870,7 @@ impl Instance {
             jmp_buf: MaybeUninit::uninit(),
             store_ptr: store_state_ptr,
             trap_code: 0,
+            recovery_ready: AtomicU8::new(0),
             #[cfg(windows)]
             os_stack_overflow: false,
             stack_lo: inner.stamped_stack_lo,
@@ -1826,10 +1882,10 @@ impl Instance {
             backtrace_pcs: MaybeUninit::uninit(),
         };
         let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
-        let status: u32 = unsafe {
+        let status: Result<u32> = unsafe {
             push_active_frame(&mut frame);
             #[cfg(unix)]
-            let rc = if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
+            let rc: Result<u32> = Ok(if sigsetjmp(frame.jmp_buf.as_mut_ptr(), 0) == 0 {
                 init_fn(ctx_ptr)
             } else {
                 mpk_guard.restore_now();
@@ -1839,11 +1895,11 @@ impl Instance {
                 inner.state.gc_init_roots_len = saved_init_len;
                 inner.interrupt.restore_all_rw();
                 frame.trap_code
-            };
+            });
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            let rc = match win_try_call(frame.jmp_buf.as_mut_ptr(), || init_fn(ctx_ptr)) {
-                Some(v) => v,
-                None => {
+            let rc: Result<u32> = match win_try_call(&mut frame, || init_fn(ctx_ptr)) {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => {
                     if frame.os_stack_overflow {
                         crate::os_windows::reset_stack_overflow_guard();
                     }
@@ -1853,8 +1909,9 @@ impl Instance {
                     inner.state.gc_init_roots_ptr = saved_init_ptr;
                     inner.state.gc_init_roots_len = saved_init_len;
                     inner.interrupt.restore_all_rw();
-                    frame.trap_code
+                    Ok(frame.trap_code)
                 }
+                Err(err) => Err(err),
             };
             pop_active_frame(&mut frame);
             rc
@@ -1864,6 +1921,7 @@ impl Instance {
             inner.exit_guest_fuel(prev_fuel);
         }
         inner.active_entry_instance = prev_entry;
+        let status = status?;
         let signal_bt = if status != 0 && frame.backtrace_len > 0 {
             let pcs = unsafe {
                 std::slice::from_raw_parts(

@@ -4347,3 +4347,309 @@ fn config_pgo_profile_and_cross_module_inlines_native() {
         ((7 * 31) ^ 13) + 9
     );
 }
+
+#[test]
+fn exact_defined_enforced_in_host_global_table_and_imports() {
+    use wtime_aot_host::{Global, Table};
+
+    fn sec(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![id];
+        let mut n = payload.len();
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    // Type section:
+    //   type 0 ($base): (sub (struct (field i32)))
+    //   type 1 ($sub):  (sub final 0 (struct (field i32) (field i64)))
+    //   type 2:         (func (param i32) (result (ref 0)))
+    //   type 3:         (func (param i32 i64) (result (ref 1)))
+    let mut type_sec = vec![3];
+    type_sec.extend_from_slice(&[
+        0x4e, 2, // rec group of 2 types ($base, $sub)
+        0x50, 0, 0x5f, 1, 0x7f, 0, // type 0: (sub (struct (field i32)))
+        0x4f, 1, 0, 0x5f, 2, 0x7f, 0, 0x7e,
+        0, // type 1: (sub final 0 (struct (field i32) (field i64)))
+        0x60, 1, 0x7f, 1, 0x64, 0, // type 2: (i32) -> (ref 0)
+        0x60, 2, 0x7f, 0x7e, 1, 0x64, 1, // type 3: (i32, i64) -> (ref 1)
+    ]);
+
+    let func_sec = vec![2, 2, 3];
+
+    // Tables:
+    //   table 0: (table 1 4 (ref null (exact 0)))
+    //   table 1: (table 1 4 (ref null 0))
+    let table_sec = vec![
+        2, // count
+        0x63, 0x62, 0, 0x01, 1, 4, // table 0: (ref null (exact $base))
+        0x63, 0, 0x01, 1, 4, // table 1: (ref null $base)
+    ];
+
+    // Globals:
+    //   global 0: (global (mut (ref null (exact 0))) (ref.null (exact 0)))
+    //   global 1: (global (mut (ref null 0)) (ref.null 0))
+    let global_sec = vec![
+        2, // count
+        0x63, 0x62, 0, 1, 0xd0, 0x62, 0, 0x0b, // global 0: exact
+        0x63, 0, 1, 0xd0, 0, 0x0b, // global 1: inexact
+    ];
+
+    let mut export_sec = vec![6];
+    for (name, kind, idx) in [
+        ("make_base", 0x00u8, 0u8),
+        ("make_sub", 0x00, 1),
+        ("t_exact", 0x01, 0),
+        ("t_inexact", 0x01, 1),
+        ("g_exact", 0x03, 0),
+        ("g_inexact", 0x03, 1),
+    ] {
+        export_sec.push(name.len() as u8);
+        export_sec.extend_from_slice(name.as_bytes());
+        export_sec.push(kind);
+        export_sec.push(idx);
+    }
+
+    let body_base = vec![0, 0x20, 0, 0xfb, 0x00, 0, 0x0b];
+    let body_sub = vec![0, 0x20, 0, 0x20, 1, 0xfb, 0x00, 1, 0x0b];
+    let mut code_sec = vec![2];
+    for body in [&body_base, &body_sub] {
+        code_sec.push(body.len() as u8);
+        code_sec.extend_from_slice(body);
+    }
+
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    wasm.extend_from_slice(&sec(1, &type_sec));
+    wasm.extend_from_slice(&sec(3, &func_sec));
+    wasm.extend_from_slice(&sec(4, &table_sec));
+    wasm.extend_from_slice(&sec(6, &global_sec));
+    wasm.extend_from_slice(&sec(7, &export_sec));
+    wasm.extend_from_slice(&sec(10, &code_sec));
+
+    let mut cfg = Config::new();
+    cfg.collector(Collector::Copying)
+        .wasm_gc(true)
+        .wasm_custom_descriptors(true);
+    let engine = Engine::new(&cfg).expect("engine");
+    let module = Module::new(&engine, &wasm).expect("compile exact global/table module");
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).expect("instantiate");
+
+    let g_exact = inst
+        .get_export(&mut store, "g_exact")
+        .unwrap()
+        .into_global()
+        .unwrap();
+    let g_inexact = inst
+        .get_export(&mut store, "g_inexact")
+        .unwrap()
+        .into_global()
+        .unwrap();
+    let t_exact = inst
+        .get_export(&mut store, "t_exact")
+        .unwrap()
+        .into_table()
+        .unwrap();
+    let t_inexact = inst
+        .get_export(&mut store, "t_inexact")
+        .unwrap()
+        .into_table()
+        .unwrap();
+
+    assert!(g_exact.ty(&store).content().unwrap_ref().is_exact());
+    assert!(!g_inexact.ty(&store).content().unwrap_ref().is_exact());
+    assert!(t_exact.ty(&store).element().is_exact());
+    assert!(!t_inexact.ty(&store).element().is_exact());
+
+    let make_base = inst.get_func(&mut store, "make_base").unwrap();
+    let make_sub = inst.get_func(&mut store, "make_sub").unwrap();
+
+    let mut base_out = [Val::I32(0)];
+    make_base
+        .call(&mut store, &[Val::I32(11)], &mut base_out)
+        .expect("construct $base");
+    let base_val = base_out[0];
+
+    let mut sub_out = [Val::I32(0)];
+    make_sub
+        .call(&mut store, &[Val::I32(22), Val::I64(33)], &mut sub_out)
+        .expect("construct $sub");
+    let sub_val = sub_out[0];
+
+    // Exact global and table MUST accept `$base` (and null), and MUST reject proper subtype `$sub`.
+    g_exact
+        .set(&mut store, base_val)
+        .expect("Global::set exact accepts $base");
+    assert!(
+        g_exact.set(&mut store, sub_val).is_err(),
+        "Global::set on (ref null (exact $base)) must reject subtype $sub"
+    );
+    g_exact
+        .set(&mut store, Val::AnyRef(None))
+        .expect("Global::set exact accepts null");
+
+    t_exact
+        .set(&mut store, 0, base_val)
+        .expect("Table::set exact accepts $base");
+    assert!(
+        t_exact.set(&mut store, 0, sub_val).is_err(),
+        "Table::set on (ref null (exact $base)) must reject subtype $sub"
+    );
+    assert!(
+        t_exact.grow(&mut store, 1, sub_val).is_err(),
+        "Table::grow on (ref null (exact $base)) must reject subtype $sub"
+    );
+    assert_eq!(
+        t_exact
+            .grow(&mut store, 1, base_val)
+            .expect("Table::grow exact accepts $base"),
+        1
+    );
+    t_exact
+        .set(&mut store, 0, Val::AnyRef(None))
+        .expect("Table::set exact accepts null");
+
+    // Standalone host Global::new / Table::new with exact types enforce exactness too.
+    let g_exact_ty = g_exact.ty(&store);
+    let t_exact_ty = t_exact.ty(&store);
+    assert!(Global::new(&mut store, g_exact_ty.clone(), sub_val).is_err());
+    Global::new(&mut store, g_exact_ty, base_val).expect("Global::new exact accepts $base");
+    assert!(Table::new(&mut store, t_exact_ty.clone(), sub_val).is_err());
+    Table::new(&mut store, t_exact_ty, base_val).expect("Table::new exact accepts $base");
+
+    // Inexact global and table still accept proper subtype `$sub <: $base`.
+    g_inexact
+        .set(&mut store, sub_val)
+        .expect("inexact Global::set accepts subtype $sub");
+    t_inexact
+        .set(&mut store, 0, sub_val)
+        .expect("inexact Table::set accepts subtype $sub");
+
+    // Linker import checks must reject inexact global/table for exact mutable imports.
+    let mut imp_type_sec = vec![1];
+    imp_type_sec.extend_from_slice(&[
+        0x4e, 2, // identical rec group ($base, $sub)
+        0x50, 0, 0x5f, 1, 0x7f, 0, 0x4f, 1, 0, 0x5f, 2, 0x7f, 0, 0x7e, 0,
+    ]);
+    let mut imp_sec = vec![2];
+    // import "env" "g" (global (mut (ref null (exact 0))))
+    imp_sec.extend_from_slice(&[3, b'e', b'n', b'v', 1, b'g', 0x03, 0x63, 0x62, 0, 1]);
+    // import "env" "t" (table 1 4 (ref null (exact 0)))
+    imp_sec.extend_from_slice(&[
+        3, b'e', b'n', b'v', 1, b't', 0x01, 0x63, 0x62, 0, 0x01, 1, 4,
+    ]);
+    let mut imp_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    imp_wasm.extend_from_slice(&sec(1, &imp_type_sec));
+    imp_wasm.extend_from_slice(&sec(2, &imp_sec));
+    let imp_mod = Module::new(&engine, &imp_wasm).expect("compile exact importer");
+
+    let mut ok_linker = Linker::new(&engine);
+    ok_linker.define(&store, "env", "g", g_exact).unwrap();
+    ok_linker.define(&store, "env", "t", t_exact).unwrap();
+    ok_linker
+        .instantiate(&mut store, &imp_mod)
+        .expect("exact imports satisfy exact module requirements");
+
+    let mut bad_global_linker = Linker::new(&engine);
+    bad_global_linker
+        .define(&store, "env", "g", g_inexact)
+        .unwrap();
+    bad_global_linker
+        .define(&store, "env", "t", t_exact)
+        .unwrap();
+    assert!(
+        bad_global_linker.instantiate(&mut store, &imp_mod).is_err(),
+        "inexact global must not satisfy exact mutable global import"
+    );
+
+    let mut bad_table_linker = Linker::new(&engine);
+    bad_table_linker
+        .define(&store, "env", "g", g_exact)
+        .unwrap();
+    bad_table_linker
+        .define(&store, "env", "t", t_inexact)
+        .unwrap();
+    assert!(
+        bad_table_linker.instantiate(&mut store, &imp_mod).is_err(),
+        "inexact table must not satisfy exact table import"
+    );
+}
+
+#[test]
+fn serialized_module_compatibility_tracks_cross_module_inlines() {
+    let leaf_one_wasm = parse_wat(
+        r#"(module
+            (func (export "val") (result i32) (i32.const 1))
+        )"#,
+    );
+    let leaf_two_wasm = parse_wat(
+        r#"(module
+            (func (export "val") (result i32) (i32.const 2))
+        )"#,
+    );
+    let caller_wasm = parse_wat(
+        r#"(module
+            (import "leaf" "val" (func $val (result i32)))
+            (func (export "run") (result i32) (call $val))
+        )"#,
+    );
+
+    let engine_default = Engine::default();
+
+    let mut cfg_one = Config::new();
+    cfg_one.cross_module_inlines(vec![CrossModuleInline::new(0, leaf_one_wasm.clone(), 0)]);
+    let engine_one = Engine::new(&cfg_one).unwrap();
+
+    let mut cfg_one_match = Config::new();
+    cfg_one_match.cross_module_inlines(vec![CrossModuleInline::new(0, leaf_one_wasm, 0)]);
+    let engine_one_match = Engine::new(&cfg_one_match).unwrap();
+
+    let mut cfg_two = Config::new();
+    cfg_two.cross_module_inlines(vec![CrossModuleInline::new(0, leaf_two_wasm, 0)]);
+    let engine_two = Engine::new(&cfg_two).unwrap();
+
+    assert_ne!(
+        engine_one.precompile_compatibility_hash(),
+        engine_default.precompile_compatibility_hash()
+    );
+    assert_ne!(
+        engine_one.precompile_compatibility_hash(),
+        engine_two.precompile_compatibility_hash()
+    );
+    assert_eq!(
+        engine_one.precompile_compatibility_hash(),
+        engine_one_match.precompile_compatibility_hash()
+    );
+
+    let artifact = engine_one
+        .precompile_module(&caller_wasm)
+        .expect("precompile caller with leaf=1 inline");
+
+    assert!(
+        unsafe { Module::deserialize(&engine_default, &artifact) }.is_err(),
+        "default Engine (no inlines) must reject artifact precompiled with cross_module_inlines"
+    );
+    assert!(
+        unsafe { Module::deserialize(&engine_two, &artifact) }.is_err(),
+        "Engine with different cross_module_inlines (leaf=2) must reject leaf=1 artifact"
+    );
+
+    let deser = unsafe { Module::deserialize(&engine_one_match, &artifact) }
+        .expect("matching Engine must accept leaf=1 artifact");
+    let mut store = Store::new(&engine_one_match, ());
+    let mut linker = Linker::new(&engine_one_match);
+    linker.func_wrap("leaf", "val", || 1i32).unwrap();
+    let inst = linker.instantiate(&mut store, &deser).unwrap();
+    let run = inst.get_typed_func::<(), i32>(&mut store, "run").unwrap();
+    assert_eq!(run.call(&mut store, ()).unwrap(), 1);
+}
