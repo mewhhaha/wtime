@@ -64,6 +64,96 @@ impl PendingGuestDtor {
     }
 }
 
+/// Deferred host destructor callback and owned payload returned by [`ResourceTable::drop_handle`].
+///
+/// Returning this instead of executing the callback while holding the [`ResourceTable`] mutex
+/// prevents deadlocks when a host destructor reentrantly inspects, allocates, or drops handles
+/// on the same [`ResourceTable`].
+pub struct PendingHostDtor {
+    /// Host destructor callback to invoke outside the [`ResourceTable`] lock.
+    pub callback: HostDestructor,
+    /// Resource representation passed to `callback`.
+    pub rep: u32,
+    /// Optional owned host payload moved out of the removed handle entry.
+    pub host_payload: Option<Box<dyn Any + Send + Sync>>,
+}
+
+impl std::fmt::Debug for PendingHostDtor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHostDtor")
+            .field("rep", &self.rep)
+            .field("has_payload", &self.host_payload.is_some())
+            .finish()
+    }
+}
+
+impl PendingHostDtor {
+    /// Invokes the deferred host destructor callback outside any [`ResourceTable`] lock.
+    pub fn invoke(self) {
+        (self.callback)(self.rep, self.host_payload);
+    }
+}
+
+/// Deferred resource destructor returned by [`ResourceTable::drop_handle`].
+///
+/// Callers MUST invoke this value **after** releasing any lock on [`ResourceTable`] so that
+/// reentrant guest destructors, host destructor callbacks, or host payload `Drop`
+/// implementations cannot deadlock on the table mutex.
+pub enum PendingDtor {
+    /// Deferred guest core WebAssembly destructor (`(i32) -> ()`).
+    Guest(PendingGuestDtor),
+    /// Deferred host destructor callback and payload.
+    Host(PendingHostDtor),
+    /// Owned host payload with no explicit callback, deferred so its Rust `Drop`
+    /// implementation also executes outside the [`ResourceTable`] lock.
+    Payload(Box<dyn Any + Send + Sync>),
+}
+
+impl std::fmt::Debug for PendingDtor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Guest(g) => f.debug_tuple("Guest").field(g).finish(),
+            Self::Host(h) => f.debug_tuple("Host").field(h).finish(),
+            Self::Payload(_) => f.debug_tuple("Payload").field(&"<opaque>").finish(),
+        }
+    }
+}
+
+impl PendingDtor {
+    /// Invokes this deferred destructor (guest or host) outside any [`ResourceTable`] lock.
+    pub fn invoke(self, store: &mut Store) -> ComponentResult<()> {
+        match self {
+            Self::Guest(g) => g.invoke(store),
+            Self::Host(h) => {
+                h.invoke();
+                Ok(())
+            }
+            Self::Payload(payload) => {
+                drop(payload);
+                Ok(())
+            }
+        }
+    }
+
+    /// Invokes a deferred host destructor or drops a host payload without requiring a [`Store`].
+    ///
+    /// Returns `Some(PendingGuestDtor)` if this value is a guest core WebAssembly destructor
+    /// that must be invoked with a [`Store`].
+    pub fn invoke_host_or_into_guest(self) -> Option<PendingGuestDtor> {
+        match self {
+            Self::Guest(g) => Some(g),
+            Self::Host(h) => {
+                h.invoke();
+                None
+            }
+            Self::Payload(payload) => {
+                drop(payload);
+                None
+            }
+        }
+    }
+}
+
 struct ResourceTypeMeta {
     name: Option<String>,
     locally_defined: bool,
@@ -355,13 +445,14 @@ impl ResourceTable {
     /// - For a `borrow` handle: removes the handle and decrements its lender's `num_lends`.
     /// - For an `own` handle with `num_lends > 0`: returns a [`ComponentError`] trap without
     ///   removing the handle.
-    /// - For an `own` handle with `num_lends == 0`: removes the handle, executes any host
-    ///   destructor immediately, and returns any [`PendingGuestDtor`] to be run outside the lock.
+    /// - For an `own` handle with `num_lends == 0`: removes the handle and returns any
+    ///   [`PendingDtor`] (host callback, guest destructor, or owned host payload) so the caller
+    ///   can invoke/drop it **after** releasing the [`ResourceTable`] mutex.
     pub fn drop_handle(
         &mut self,
         type_id: ResourceTypeId,
         handle: u32,
-    ) -> ComponentResult<Option<PendingGuestDtor>> {
+    ) -> ComponentResult<Option<PendingDtor>> {
         let (owned, num_lends, lender) = {
             let entry = self.get_checked(type_id, handle)?;
             (entry.owned, entry.num_lends, entry.lender_handle)
@@ -376,21 +467,25 @@ impl ResourceTable {
             if let Some(owner_id) = lender {
                 self.end_lend(owner_id);
             }
-            return Ok(None);
+            return Ok(entry.host_payload.map(PendingDtor::Payload));
         }
         let dtor = self.types.get(&type_id).map(|m| m.dtor.clone());
         match dtor {
-            Some(ResourceDestructor::Host(cb)) => {
-                cb(entry.rep, entry.host_payload);
-                Ok(None)
+            Some(ResourceDestructor::Host(callback)) => {
+                Ok(Some(PendingDtor::Host(PendingHostDtor {
+                    callback,
+                    rep: entry.rep,
+                    host_payload: entry.host_payload,
+                })))
             }
-            Some(ResourceDestructor::Guest(func)) => Ok(Some(PendingGuestDtor {
-                func,
-                rep: entry.rep,
-            })),
+            Some(ResourceDestructor::Guest(func)) => {
+                Ok(Some(PendingDtor::Guest(PendingGuestDtor {
+                    func,
+                    rep: entry.rep,
+                })))
+            }
             Some(ResourceDestructor::None) | None => {
-                drop(entry.host_payload);
-                Ok(None)
+                Ok(entry.host_payload.map(PendingDtor::Payload))
             }
         }
     }
@@ -444,16 +539,26 @@ impl CallBorrowScope {
         self.borrow_handles.push((type_id, borrow_handle));
     }
 
-    /// Releases all tracked borrows against `table`.
-    pub fn release_all(&mut self, table: &mut ResourceTable) {
+    /// Returns `true` if no direct lends or borrow handles are tracked in this scope.
+    pub fn is_empty(&self) -> bool {
+        self.direct_lends.is_empty() && self.borrow_handles.is_empty()
+    }
+
+    /// Releases all tracked borrows against `table` and returns any deferred [`PendingDtor`]s
+    /// to be invoked outside the [`ResourceTable`] lock.
+    pub fn release_all(&mut self, table: &mut ResourceTable) -> Vec<PendingDtor> {
+        let mut pending = Vec::new();
         for (type_id, bh) in self.borrow_handles.drain(..).rev() {
-            if table.contains(bh) {
-                let _ = table.drop_handle(type_id, bh);
+            if table.contains(bh)
+                && let Ok(Some(dtor)) = table.drop_handle(type_id, bh)
+            {
+                pending.push(dtor);
             }
         }
         for owner in self.direct_lends.drain(..).rev() {
             table.end_lend(owner);
         }
+        pending
     }
 }
 
@@ -478,18 +583,29 @@ impl ActiveCallScope {
         &mut self.scope
     }
 
-    /// Explicitly releases all tracked borrows immediately.
+    /// Explicitly releases all tracked borrows immediately, running any deferred host
+    /// destructors after releasing the [`ResourceTable`] lock.
     pub fn release(mut self) {
-        if let Ok(mut guard) = self.resources.lock() {
-            self.scope.release_all(&mut guard);
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.scope.is_empty() {
+            return;
+        }
+        let pending = if let Ok(mut guard) = self.resources.lock() {
+            self.scope.release_all(&mut guard)
+        } else {
+            Vec::new()
+        };
+        for dtor in pending {
+            let _ = dtor.invoke_host_or_into_guest();
         }
     }
 }
 
 impl Drop for ActiveCallScope {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.resources.lock() {
-            self.scope.release_all(&mut guard);
-        }
+        self.release_inner();
     }
 }

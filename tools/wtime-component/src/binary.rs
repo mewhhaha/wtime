@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use wtime_decode::{DecodedModule, ExternalKind, ImportKind};
 use wtime_types::{
     FeatureSet, FuncType as CoreFuncType, GlobalType, IndexType, Limits, MemoryType, RefType,
     ResourceLimits, TableType, TagType, TypeIdx, ValType as CoreValType,
@@ -1275,12 +1276,16 @@ enum InstanceExportKind {
 
 #[derive(Clone, Default)]
 struct ValidationScope {
-    core_modules: usize,
-    core_instances: usize,
-    core_types: usize,
+    /// Exported memory `IndexType`s (`export_name -> IndexType`) per core module.
+    core_modules: Vec<BTreeMap<String, IndexType>>,
+    /// Exported memory `IndexType`s (`export_name -> IndexType`) per core instance.
+    core_instances: Vec<BTreeMap<String, IndexType>>,
+    /// Optional exported memory `IndexType`s for `CoreType::Module` definitions.
+    core_types: Vec<Option<BTreeMap<String, IndexType>>>,
     core_funcs: usize,
     core_tables: usize,
-    core_memories: usize,
+    /// Known `IndexType` (if statically resolved) for each core linear memory.
+    core_memories: Vec<Option<IndexType>>,
     core_globals: usize,
 
     components: usize,
@@ -1299,11 +1304,11 @@ impl ValidationScope {
         let count = match sort {
             CoreSort::Func => self.core_funcs,
             CoreSort::Table => self.core_tables,
-            CoreSort::Memory => self.core_memories,
+            CoreSort::Memory => self.core_memories.len(),
             CoreSort::Global => self.core_globals,
-            CoreSort::Type => self.core_types,
-            CoreSort::Module => self.core_modules,
-            CoreSort::Instance => self.core_instances,
+            CoreSort::Type => self.core_types.len(),
+            CoreSort::Module => self.core_modules.len(),
+            CoreSort::Instance => self.core_instances.len(),
         };
         if (idx as usize) >= count {
             return Err(ComponentError::validation(format!(
@@ -1368,11 +1373,11 @@ impl ValidationScope {
         match sort {
             CoreSort::Func => self.core_funcs += 1,
             CoreSort::Table => self.core_tables += 1,
-            CoreSort::Memory => self.core_memories += 1,
+            CoreSort::Memory => self.core_memories.push(None),
             CoreSort::Global => self.core_globals += 1,
-            CoreSort::Type => self.core_types += 1,
-            CoreSort::Module => self.core_modules += 1,
-            CoreSort::Instance => self.core_instances += 1,
+            CoreSort::Type => self.core_types.push(None),
+            CoreSort::Module => self.core_modules.push(BTreeMap::new()),
+            CoreSort::Instance => self.core_instances.push(BTreeMap::new()),
         }
     }
 
@@ -1425,12 +1430,14 @@ fn validate_component_in_scope(
         match section {
             DecodedSection::Custom(_) => {}
             DecodedSection::CoreModule(bytes) => {
-                wtime_validate::validate(bytes, &features, &core_limits)?;
-                scope.core_modules += 1;
+                let validated = wtime_validate::validate(bytes, &features, &core_limits)?;
+                scope
+                    .core_modules
+                    .push(extract_core_module_memory_exports(validated.decoded()));
             }
             DecodedSection::CoreInstances(exprs) => {
                 for expr in exprs {
-                    match expr {
+                    let mem_exports = match expr {
                         CoreInstanceExpr::Instantiate { module, args } => {
                             scope.check_core_index(CoreSort::Module, *module)?;
                             let mut seen = HashSet::new();
@@ -1442,9 +1449,11 @@ fn validate_component_in_scope(
                                 }
                                 scope.check_core_index(CoreSort::Instance, *inst_idx)?;
                             }
+                            scope.core_modules[*module as usize].clone()
                         }
                         CoreInstanceExpr::FromExports(exports) => {
                             let mut seen = HashSet::new();
+                            let mut mem_exports = BTreeMap::new();
                             for (name, sort, idx) in exports {
                                 if !seen.insert(name.as_str()) {
                                     return Err(ComponentError::validation(format!(
@@ -1452,16 +1461,22 @@ fn validate_component_in_scope(
                                     )));
                                 }
                                 scope.check_core_index(*sort, *idx)?;
+                                if *sort == CoreSort::Memory
+                                    && let Some(index_type) = scope.core_memories[*idx as usize]
+                                {
+                                    mem_exports.insert(name.clone(), index_type);
+                                }
                             }
+                            mem_exports
                         }
-                    }
-                    scope.core_instances += 1;
+                    };
+                    scope.core_instances.push(mem_exports);
                 }
             }
             DecodedSection::CoreTypes(types) => {
                 for ct in types {
                     validate_core_type(ct)?;
-                    scope.core_types += 1;
+                    scope.core_types.push(extract_core_type_memory_exports(ct));
                 }
             }
             DecodedSection::Component(nested) => {
@@ -1525,12 +1540,13 @@ fn validate_component_in_scope(
                             func_type,
                         } => {
                             scope.check_core_index(CoreSort::Func, *core_func)?;
-                            validate_canon_options(
+                            let validated = validate_canon_options(
                                 options,
                                 true,
-                                scope.core_memories,
+                                scope.core_memories.len(),
                                 scope.core_funcs,
                             )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
                             let ft = scope.types.get(*func_type as usize).ok_or_else(|| {
                                 ComponentError::validation(format!(
                                     "canon lift func_type {func_type} out of bounds"
@@ -1545,12 +1561,13 @@ fn validate_component_in_scope(
                         }
                         CanonFunc::Lower { func, options } => {
                             scope.check_sort_index(Sort::Func, *func)?;
-                            validate_canon_options(
+                            let validated = validate_canon_options(
                                 options,
                                 false,
-                                scope.core_memories,
+                                scope.core_memories.len(),
                                 scope.core_funcs,
                             )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
                             scope.core_funcs += 1;
                         }
                         CanonFunc::ResourceNew { resource_type } => {
@@ -1643,6 +1660,22 @@ fn validate_component_in_scope(
                     }
                     // Per Component Model spec, every export appends a new entry to its index space.
                     match exp.sort {
+                        Sort::Core(CoreSort::Memory) => {
+                            let cloned = scope.core_memories[exp.index as usize];
+                            scope.core_memories.push(cloned);
+                        }
+                        Sort::Core(CoreSort::Module) => {
+                            let cloned = scope.core_modules[exp.index as usize].clone();
+                            scope.core_modules.push(cloned);
+                        }
+                        Sort::Core(CoreSort::Instance) => {
+                            let cloned = scope.core_instances[exp.index as usize].clone();
+                            scope.core_instances.push(cloned);
+                        }
+                        Sort::Core(CoreSort::Type) => {
+                            let cloned = scope.core_types[exp.index as usize].clone();
+                            scope.core_types.push(cloned);
+                        }
                         Sort::Core(cs) => scope.push_core_sort(cs),
                         Sort::Func => scope.funcs += 1,
                         Sort::Value => scope.values += 1,
@@ -1754,7 +1787,14 @@ fn validate_extern_desc_ref(scope: &ValidationScope, desc: ExternDesc) -> Compon
 fn apply_extern_desc(scope: &mut ValidationScope, desc: ExternDesc) -> ComponentResult<()> {
     validate_extern_desc_ref(scope, desc)?;
     match desc {
-        ExternDesc::CoreModule(_) => scope.core_modules += 1,
+        ExternDesc::CoreModule(idx) => {
+            let mem_exports = scope
+                .core_types
+                .get(idx as usize)
+                .and_then(|m| m.clone())
+                .unwrap_or_default();
+            scope.core_modules.push(mem_exports);
+        }
         ExternDesc::Func(_) => scope.funcs += 1,
         ExternDesc::Value(_) => scope.values += 1,
         ExternDesc::Type(TypeBound::SubResource) => {
@@ -1836,10 +1876,15 @@ fn validate_alias(
         Alias::CoreInstanceExport {
             sort,
             instance,
-            name: _,
+            name,
         } => {
             scope.check_core_index(CoreSort::Instance, *instance)?;
-            scope.push_core_sort(*sort);
+            if *sort == CoreSort::Memory {
+                let index_type = scope.core_instances[*instance as usize].get(name).copied();
+                scope.core_memories.push(index_type);
+            } else {
+                scope.push_core_sort(*sort);
+            }
             Ok(())
         }
         Alias::Outer { sort, count, index } => {
@@ -1866,7 +1911,39 @@ fn validate_alias(
             } else {
                 None
             };
+            let cloned_core_mem = if matches!(sort, Sort::Core(CoreSort::Memory)) {
+                Some(target.core_memories[*index as usize])
+            } else {
+                None
+            };
+            let cloned_core_mod = if matches!(sort, Sort::Core(CoreSort::Module)) {
+                Some(target.core_modules[*index as usize].clone())
+            } else {
+                None
+            };
+            let cloned_core_inst = if matches!(sort, Sort::Core(CoreSort::Instance)) {
+                Some(target.core_instances[*index as usize].clone())
+            } else {
+                None
+            };
+            let cloned_core_ty = if matches!(sort, Sort::Core(CoreSort::Type)) {
+                Some(target.core_types[*index as usize].clone())
+            } else {
+                None
+            };
             match sort {
+                Sort::Core(CoreSort::Memory) => {
+                    scope.core_memories.push(cloned_core_mem.unwrap());
+                }
+                Sort::Core(CoreSort::Module) => {
+                    scope.core_modules.push(cloned_core_mod.unwrap());
+                }
+                Sort::Core(CoreSort::Instance) => {
+                    scope.core_instances.push(cloned_core_inst.unwrap());
+                }
+                Sort::Core(CoreSort::Type) => {
+                    scope.core_types.push(cloned_core_ty.unwrap());
+                }
                 Sort::Core(cs) => scope.push_core_sort(*cs),
                 Sort::Func => scope.funcs += 1,
                 Sort::Value => scope.values += 1,
@@ -2046,7 +2123,7 @@ fn validate_raw_type(
                 match decl {
                     InstanceTypeDecl::CoreType(ct) => {
                         validate_core_type(ct)?;
-                        inner.core_types += 1;
+                        inner.core_types.push(extract_core_type_memory_exports(ct));
                     }
                     InstanceTypeDecl::Type(t) => {
                         let k = validate_raw_type(t, &inner, &nested_outer, limits, depth + 1)?;
@@ -2078,7 +2155,7 @@ fn validate_raw_type(
                 match decl {
                     ComponentTypeDecl::CoreType(ct) => {
                         validate_core_type(ct)?;
-                        inner.core_types += 1;
+                        inner.core_types.push(extract_core_type_memory_exports(ct));
                     }
                     ComponentTypeDecl::Type(t) => {
                         let k = validate_raw_type(t, &inner, &nested_outer, limits, depth + 1)?;
@@ -2110,6 +2187,60 @@ fn validate_raw_type(
             Ok(TypeEntryKind::Component)
         }
     }
+}
+
+fn extract_core_module_memory_exports(decoded: &DecodedModule) -> BTreeMap<String, IndexType> {
+    let mut mem_index_types = Vec::new();
+    for imp in &decoded.imports {
+        if let ImportKind::Memory(m) = &imp.kind {
+            mem_index_types.push(m.index_type);
+        }
+    }
+    for m in &decoded.memories {
+        mem_index_types.push(m.index_type);
+    }
+    let mut exports = BTreeMap::new();
+    for exp in &decoded.exports {
+        if exp.kind == ExternalKind::Memory
+            && let Some(&index_type) = mem_index_types.get(exp.index as usize)
+        {
+            exports.insert(exp.name.clone(), index_type);
+        }
+    }
+    exports
+}
+
+fn extract_core_type_memory_exports(ct: &CoreType) -> Option<BTreeMap<String, IndexType>> {
+    match ct {
+        CoreType::Func(_) => None,
+        CoreType::Module(decls) => {
+            let mut exports = BTreeMap::new();
+            for decl in decls {
+                if let CoreModuleDecl::Export {
+                    name,
+                    desc: CoreExternDesc::Memory(mem_ty),
+                } = decl
+                {
+                    exports.insert(name.clone(), mem_ty.index_type);
+                }
+            }
+            Some(exports)
+        }
+    }
+}
+
+fn validate_canon_memory_index_type(
+    scope: &ValidationScope,
+    memory: Option<u32>,
+) -> ComponentResult<()> {
+    if let Some(mem_idx) = memory
+        && scope.core_memories.get(mem_idx as usize).copied().flatten() == Some(IndexType::I64)
+    {
+        return Err(ComponentError::validation(format!(
+            "canonical memory index {mem_idx} uses memory64 (i64); Canonical ABI requires 32-bit linear memory"
+        )));
+    }
+    Ok(())
 }
 
 fn instance_export_kind_for_desc(

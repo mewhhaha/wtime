@@ -20,6 +20,7 @@
 //! full sandbox confinement and observability (`stdout_bytes`, `stderr_bytes`, `exit_code`,
 //! deterministic clocks/RNG, and preopened directories).
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use wtime_runtime::{Config, Engine, External, Func, Linker, Memory, RunOutcome, Store, Value};
@@ -64,6 +65,9 @@ pub const WASI_FILESYSTEM_TYPES: &str = "wasi:filesystem/types@0.2.0";
 pub const WASI_FILESYSTEM_PREOPENS: &str = "wasi:filesystem/preopens@0.2.0";
 
 const IO_CHUNK_BYTES: usize = 64 * 1024;
+const DIR_READDIR_CHUNK_BYTES: usize = 4 * 1024;
+const DIR_READDIR_MAX_CHUNK_BYTES: usize = IO_CHUNK_BYTES;
+const MAX_EMPTY_DIR_REFILLS: usize = 8;
 const MAX_RANDOM_BYTES: usize = 16 * 1024 * 1024;
 const SCRATCH_PAGES: u32 = 16; // 1 MiB internal bridge scratch space
 const SCRATCH_SIZE: usize = (SCRATCH_PAGES as usize) * 65_536;
@@ -118,8 +122,52 @@ struct WasiDescriptor {
 }
 
 struct WasiDirEntryStream {
-    entries: Vec<(String, FileType)>,
-    cursor: usize,
+    dir_fd: u32,
+    cookie: u64,
+    buffer: VecDeque<(String, FileType)>,
+    eof: bool,
+}
+
+struct DirReadChunk {
+    entries: VecDeque<(String, FileType)>,
+    next_cookie: u64,
+    eof: bool,
+}
+
+enum DirReadStep {
+    Entry((String, FileType)),
+    Eof,
+    Refill { dir_fd: u32, cookie: u64 },
+}
+
+/// RAII cleanup guard ensuring a newly opened WASI file descriptor is closed immediately
+/// if inserting it into the component's [`crate::ResourceTable`] fails (or unwinds).
+struct OwnedFdGuard<'a> {
+    bridge: &'a Mutex<WasiP1Bridge>,
+    fd: Option<u32>,
+}
+
+impl<'a> OwnedFdGuard<'a> {
+    fn new(bridge: &'a Mutex<WasiP1Bridge>, fd: u32) -> Self {
+        Self {
+            bridge,
+            fd: Some(fd),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.fd = None;
+    }
+}
+
+impl Drop for OwnedFdGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(fd) = self.fd.take()
+            && let Ok(mut guard) = self.bridge.lock()
+        {
+            let _ = guard.fd_close(fd);
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -782,11 +830,9 @@ impl WasiP1Bridge {
         )
     }
 
-    fn fd_readdir_all(&mut self, dir_fd: u32) -> Result<Vec<(String, FileType)>, Errno> {
-        let mut entries = Vec::new();
-        let mut cookie = 0u64;
+    fn fd_readdir_chunk(&mut self, dir_fd: u32, cookie: u64) -> Result<DirReadChunk, Errno> {
         let buf_ptr = 16u32;
-        let buf_len = IO_CHUNK_BYTES as u32;
+        let mut buf_len = DIR_READDIR_CHUNK_BYTES as u32;
         let f = self.fd_readdir;
         loop {
             self.call_errno(
@@ -801,12 +847,22 @@ impl WasiP1Bridge {
             )?;
             let used = self.read_u32(0) as usize;
             if used == 0 {
-                break;
+                return Ok(DirReadChunk {
+                    entries: VecDeque::new(),
+                    next_cookie: cookie,
+                    eof: true,
+                });
+            }
+            if used > buf_len as usize {
+                return Err(Errno::Io);
             }
             let raw = self
                 .store
                 .read_memory(self.mem, u64::from(buf_ptr), used)
                 .map_err(|_| Errno::Io)?;
+            let mut entries = VecDeque::new();
+            let mut next_cookie = cookie;
+            let mut parsed_any = false;
             let mut pos = 0usize;
             while pos + 24 <= raw.len() {
                 let d_next = u64::from_le_bytes(raw[pos..pos + 8].try_into().unwrap());
@@ -814,21 +870,34 @@ impl WasiP1Bridge {
                     u32::from_le_bytes(raw[pos + 16..pos + 20].try_into().unwrap()) as usize;
                 let d_type = filetype_from_u8(raw[pos + 20]);
                 pos += 24;
-                if pos + d_namlen > raw.len() {
+                if d_namlen > raw.len() - pos {
                     break;
                 }
                 let name = String::from_utf8_lossy(&raw[pos..pos + d_namlen]).into_owned();
                 pos += d_namlen;
-                cookie = d_next;
+                next_cookie = d_next;
+                parsed_any = true;
                 if name != "." && name != ".." {
-                    entries.push((name, d_type));
+                    entries.push_back((name, d_type));
                 }
             }
-            if used < buf_len as usize {
-                break;
+            let eof = used < buf_len as usize;
+            if !parsed_any {
+                if !eof && (buf_len as usize) < DIR_READDIR_MAX_CHUNK_BYTES {
+                    buf_len = DIR_READDIR_MAX_CHUNK_BYTES as u32;
+                    continue;
+                }
+                return Err(Errno::Overflow);
             }
+            if !eof && next_cookie <= cookie {
+                return Err(Errno::Io);
+            }
+            return Ok(DirReadChunk {
+                entries,
+                next_cookie,
+                eof,
+            });
         }
-        Ok(entries)
     }
 
     fn poll_clock_abstime(&mut self, clock_id: ClockId, when_ns: u64) -> Result<(), Errno> {
@@ -2419,7 +2488,7 @@ fn register_filesystem(
             )?;
         }
 
-        // read-directory
+        // read-directory (streams entries incrementally in bounded cookie-paginated chunks)
         {
             let br = Arc::clone(bridge);
             fs_types.func(
@@ -2434,12 +2503,18 @@ fn register_filesystem(
                 move |ctx, args| {
                     let h = expect_handle(args.first())?;
                     let fd = get_descriptor_fd(ctx, desc_ty, h)?;
-                    match lock_bridge(&br)?.fd_readdir_all(fd) {
-                        Ok(entries) => {
+                    let first_chunk = lock_bridge(&br)?.fd_readdir_chunk(fd, 0);
+                    match first_chunk {
+                        Ok(chunk) => {
                             let stream_h = ctx.with_resources(|res| {
                                 res.new_host_own(
                                     dir_stream_ty,
-                                    WasiDirEntryStream { entries, cursor: 0 },
+                                    WasiDirEntryStream {
+                                        dir_fd: fd,
+                                        cookie: chunk.next_cookie,
+                                        buffer: chunk.entries,
+                                        eof: chunk.eof,
+                                    },
                                 )
                             })?;
                             Ok(Some(ComponentVal::ok(Some(ComponentVal::Own(stream_h)))))
@@ -2624,7 +2699,7 @@ fn register_filesystem(
                         p1_fdflags |= u32::from(fdflags::DSYNC);
                     }
 
-                    match lock_bridge(&br)?.path_open(
+                    let open_res = lock_bridge(&br)?.path_open(
                         dir_fd,
                         dirflags,
                         path,
@@ -2632,8 +2707,10 @@ fn register_filesystem(
                         rights_base,
                         rights_inh,
                         p1_fdflags,
-                    ) {
+                    );
+                    match open_res {
                         Ok(new_fd) => {
+                            let mut fd_guard = OwnedFdGuard::new(&br, new_fd);
                             let new_h = ctx.with_resources(|res| {
                                 res.new_host_own(
                                     desc_ty,
@@ -2643,6 +2720,7 @@ fn register_filesystem(
                                     },
                                 )
                             })?;
+                            fd_guard.disarm();
                             Ok(Some(ComponentVal::ok(Some(ComponentVal::Own(new_h)))))
                         }
                         Err(e) => Ok(Some(ComponentVal::err(Some(errno_to_error_code(e))))),
@@ -2876,39 +2954,86 @@ fn register_filesystem(
             )?;
         }
 
-        // directory-entry-stream.read-directory-entry
-        fs_types.func(
-            "[method]directory-entry-stream.read-directory-entry",
-            ComponentFuncType::new(
-                vec![("self".into(), ValType::Borrow(dir_stream_ty))],
-                Some(ValType::result(
-                    Some(ValType::option(directory_entry_type())),
-                    Some(err_code_ty.clone()),
-                )),
-            ),
-            move |ctx, args| {
-                let h = expect_handle(args.first())?;
-                let next = ctx.with_resources(|res| {
-                    let stream =
-                        res.get_payload_mut::<WasiDirEntryStream>(dir_stream_ty, h.table_id)?;
-                    if stream.cursor < stream.entries.len() {
-                        let item = stream.entries[stream.cursor].clone();
-                        stream.cursor += 1;
-                        Ok(Some(item))
-                    } else {
-                        Ok(None)
+        // directory-entry-stream.read-directory-entry (paginates incrementally via WASI cookie)
+        {
+            let br = Arc::clone(bridge);
+            fs_types.func(
+                "[method]directory-entry-stream.read-directory-entry",
+                ComponentFuncType::new(
+                    vec![("self".into(), ValType::Borrow(dir_stream_ty))],
+                    Some(ValType::result(
+                        Some(ValType::option(directory_entry_type())),
+                        Some(err_code_ty.clone()),
+                    )),
+                ),
+                move |ctx, args| {
+                    let h = expect_handle(args.first())?;
+                    let mut empty_refills = 0usize;
+                    loop {
+                        let step = ctx.with_resources(|res| {
+                            let stream = res
+                                .get_payload_mut::<WasiDirEntryStream>(dir_stream_ty, h.table_id)?;
+                            if let Some(item) = stream.buffer.pop_front() {
+                                return Ok(DirReadStep::Entry(item));
+                            }
+                            if stream.eof {
+                                return Ok(DirReadStep::Eof);
+                            }
+                            Ok(DirReadStep::Refill {
+                                dir_fd: stream.dir_fd,
+                                cookie: stream.cookie,
+                            })
+                        })?;
+
+                        match step {
+                            DirReadStep::Entry((name, ft)) => {
+                                let val = ComponentVal::some(ComponentVal::Record(vec![
+                                    ("type".into(), p1_filetype_to_p2(ft as u8)),
+                                    ("name".into(), ComponentVal::String(name)),
+                                ]));
+                                return Ok(Some(ComponentVal::ok(Some(val))));
+                            }
+                            DirReadStep::Eof => {
+                                return Ok(Some(ComponentVal::ok(Some(ComponentVal::none()))));
+                            }
+                            DirReadStep::Refill { dir_fd, cookie } => {
+                                let chunk = lock_bridge(&br)?.fd_readdir_chunk(dir_fd, cookie);
+                                match chunk {
+                                    Ok(page) => {
+                                        let was_empty = page.entries.is_empty();
+                                        let eof = page.eof;
+                                        ctx.with_resources(|res| {
+                                            let stream = res
+                                                .get_payload_mut::<WasiDirEntryStream>(
+                                                    dir_stream_ty,
+                                                    h.table_id,
+                                                )?;
+                                            stream.buffer = page.entries;
+                                            stream.cookie = page.next_cookie;
+                                            stream.eof = page.eof;
+                                            Ok(())
+                                        })?;
+                                        if was_empty && !eof {
+                                            empty_refills += 1;
+                                            if empty_refills >= MAX_EMPTY_DIR_REFILLS {
+                                                return Ok(Some(ComponentVal::err(Some(
+                                                    errno_to_error_code(Errno::Io),
+                                                ))));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        return Ok(Some(ComponentVal::err(Some(
+                                            errno_to_error_code(e),
+                                        ))));
+                                    }
+                                }
+                            }
+                        }
                     }
-                })?;
-                let val = match next {
-                    Some((name, ft)) => ComponentVal::some(ComponentVal::Record(vec![
-                        ("type".into(), p1_filetype_to_p2(ft as u8)),
-                        ("name".into(), ComponentVal::String(name)),
-                    ])),
-                    None => ComponentVal::none(),
-                };
-                Ok(Some(ComponentVal::ok(Some(val))))
-            },
-        )?;
+                },
+            )?;
+        }
 
         // filesystem-error-code
         fs_types.func(
@@ -2947,22 +3072,43 @@ fn register_filesystem(
             ),
             move |ctx, _args| {
                 let dirs = lock_bridge(&br)?.preopens();
-                let mut out = Vec::with_capacity(dirs.len());
-                for (fd, guest_path) in dirs {
-                    let handle = ctx.with_resources(|res| {
-                        res.new_host_own(
+                let mut created: Vec<(ResourceHandle, String)> = Vec::with_capacity(dirs.len());
+                let mut rollback_dtors = Vec::new();
+                let alloc_res = ctx.with_resources(|res| {
+                    for (fd, guest_path) in dirs {
+                        match res.new_host_own(
                             desc_ty,
                             WasiDescriptor {
                                 fd,
                                 is_preopen: true,
                             },
-                        )
-                    })?;
-                    out.push(ComponentVal::Tuple(vec![
-                        ComponentVal::Own(handle),
-                        ComponentVal::String(guest_path),
-                    ]));
+                        ) {
+                            Ok(handle) => created.push((handle, guest_path)),
+                            Err(err) => {
+                                for (h, _) in created.drain(..) {
+                                    if let Ok(Some(dtor)) = res.drop_handle(desc_ty, h.table_id) {
+                                        rollback_dtors.push(dtor);
+                                    }
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Ok(())
+                });
+                for dtor in rollback_dtors {
+                    let _ = dtor.invoke_host_or_into_guest();
                 }
+                alloc_res?;
+                let out = created
+                    .into_iter()
+                    .map(|(handle, guest_path)| {
+                        ComponentVal::Tuple(vec![
+                            ComponentVal::Own(handle),
+                            ComponentVal::String(guest_path),
+                        ])
+                    })
+                    .collect();
                 Ok(Some(ComponentVal::List(out)))
             },
         )?;
@@ -3230,5 +3376,77 @@ fn errno_from_raw(raw: u16) -> Errno {
         75 => Errno::Xdev,
         76 => Errno::NotCapable,
         _ => Errno::Io,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DIR_READDIR_CHUNK_BYTES, WasiP1Bridge};
+    use std::fs;
+    use wtime_wasi::{DirPerms, FilePerms, FileType, WasiCtxBuilder};
+
+    #[test]
+    fn readdir_streams_in_bounded_chunks_without_full_materialization() {
+        let base = std::env::temp_dir().join(format!(
+            "wtime_comp_p2_readdir_chunk_unit_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let total_entries = 250usize;
+        let mut expected = Vec::with_capacity(total_entries);
+        for i in 0..total_entries {
+            let name = format!("entry_{i:04}_padding_filename_for_bounded_chunk_test.txt");
+            fs::write(base.join(&name), b"x").unwrap();
+            expected.push(name);
+        }
+        expected.sort();
+
+        let mut builder = WasiCtxBuilder::new();
+        builder
+            .preopened_dir(&base, "/dir", DirPerms::READ, FilePerms::READ)
+            .unwrap();
+        let ctx = builder.build();
+        let mut bridge = WasiP1Bridge::new(&ctx).unwrap();
+
+        let preopens = bridge.preopens();
+        assert_eq!(preopens.len(), 1);
+        let dir_fd = preopens[0].0;
+
+        let mut cookie = 0u64;
+        let mut collected = Vec::new();
+        let mut chunks = 0usize;
+        let max_expected_per_chunk = DIR_READDIR_CHUNK_BYTES / (24 + 40);
+        loop {
+            let chunk = bridge.fd_readdir_chunk(dir_fd, cookie).unwrap();
+            chunks += 1;
+            assert!(
+                chunk.entries.len() <= max_expected_per_chunk,
+                "single readdir chunk buffered {} entries, exceeding bounded page cap {}",
+                chunk.entries.len(),
+                max_expected_per_chunk
+            );
+            for (name, ft) in chunk.entries {
+                assert_eq!(ft, FileType::RegularFile);
+                collected.push(name);
+            }
+            if chunk.eof {
+                break;
+            }
+            assert!(
+                chunk.next_cookie > cookie,
+                "cookie must advance across paginated chunks"
+            );
+            cookie = chunk.next_cookie;
+        }
+
+        assert!(
+            chunks >= 4,
+            "expected multi-chunk pagination across {total_entries} entries, got {chunks} chunk(s)"
+        );
+        assert_eq!(collected, expected);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

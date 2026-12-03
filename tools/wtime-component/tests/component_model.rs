@@ -24,7 +24,7 @@ use wtime_component::{
     ValType, VariantCase, decode_and_validate, decode_component, fresh_resource_type_id,
 };
 use wtime_runtime::{Config, Engine, Store, Value};
-use wtime_types::{Limits, MemoryType, ValType as CoreValType};
+use wtime_types::{IndexType, Limits, MemoryType, ValType as CoreValType};
 use wtime_wasi::{DirPerms, FilePerms, WasiCtxBuilder, WasiExit};
 
 // =============================================================================
@@ -109,6 +109,7 @@ struct CoreMod {
     imports: Vec<(String, String, u8, u32)>, // (mod, name, kind, idx)
     funcs: Vec<CoreFuncDef>,
     has_memory: Option<u32>,
+    has_memory64: Option<u32>,
     globals: Vec<(u8, bool, Vec<u8>)>,
     exports: Vec<(String, u8, u32)>,
     data: Vec<(u32, Vec<u8>)>,
@@ -149,6 +150,10 @@ impl CoreMod {
 
     fn memory(&mut self, pages: u32) {
         self.has_memory = Some(pages);
+    }
+
+    fn memory64(&mut self, pages: u32) {
+        self.has_memory64 = Some(pages);
     }
 
     fn global_i32_mut(&mut self, init: i32) -> u32 {
@@ -234,7 +239,13 @@ impl CoreMod {
             }
             push_section(&mut out, 3, &s);
         }
-        if let Some(pages) = self.has_memory {
+        if let Some(pages) = self.has_memory64 {
+            let mut s = Vec::new();
+            push_leb_u32(&mut s, 1);
+            s.push(0x04); // memory64, no max
+            push_leb_u32(&mut s, pages);
+            push_section(&mut out, 5, &s);
+        } else if let Some(pages) = self.has_memory {
             let mut s = Vec::new();
             push_leb_u32(&mut s, 1);
             s.push(0x00);
@@ -320,6 +331,20 @@ impl CompBuilder {
 
     fn core_module(&mut self, wasm: &[u8]) -> &mut Self {
         push_section(&mut self.bytes, 1, wasm);
+        self
+    }
+
+    fn core_module_type_empty(&mut self) -> &mut Self {
+        push_section(&mut self.bytes, 3, &[1, 0x50, 0x00]);
+        self
+    }
+
+    fn import_core_module(&mut self, name: &str, core_type_idx: u32) -> &mut Self {
+        let mut p = vec![1, 0x00];
+        push_str(&mut p, name);
+        p.extend_from_slice(&[0x00, 0x11]);
+        push_leb_u32(&mut p, core_type_idx);
+        push_section(&mut self.bytes, 10, &p);
         self
     }
 
@@ -3012,4 +3037,799 @@ fn wasi_p2_filesystem_streams_stat_readdir_and_error_diagnostics() {
     inst.drop_resource(&mut store, dir_h).unwrap();
 
     let _ = fs::remove_dir_all(&base);
+}
+
+// =============================================================================
+// 7. Security Audit Regression Tests (Memory64, FD Leak, Bounded Readdir, Reentrant Dtor)
+// =============================================================================
+
+#[test]
+fn memory64_canonical_memory_rejected_at_validation_instantiation_and_canon() {
+    // Build a valid core module using a 64-bit linear memory (`memory64`).
+    let mut mem64_mod = CoreMod::new();
+    mem64_mod.memory64(1);
+    let ty = mem64_mod.ty(&[CORE_I32, CORE_I32], &[CORE_I32]);
+    let f = mem64_mod.func(ty, &[], vec![0x20, 1, 0x0b]); // return len
+    mem64_mod.export_memory("memory");
+    mem64_mod.export_func("take-list", f);
+    let mem64_wasm = mem64_mod.finish();
+
+    // 1) Static validation rejects `canon lift` referencing a memory64 memory.
+    let mut cb_lift = CompBuilder::new();
+    cb_lift
+        .core_module(&mem64_wasm)
+        .core_instantiate(0, &[])
+        .alias_core_export(0x00, 0, "take-list")
+        .alias_core_export(0x02, 0, "memory")
+        .list_type(VT_U32)
+        .func_type(&[("xs", 0)], Some(VT_U32))
+        .canon_lift(0, &[opt_memory(0)], 1)
+        .export_func("take-list", 0);
+    let err = decode_and_validate(&cb_lift.finish(), &ComponentLimits::default()).unwrap_err();
+    assert_eq!(err.kind, ComponentErrorKind::Validation);
+    assert!(
+        err.message.contains("memory64"),
+        "unexpected error message: {}",
+        err.message
+    );
+
+    // 2) Static validation rejects `canon lower` referencing a memory64 memory.
+    let mut cb_lower = CompBuilder::new();
+    cb_lower
+        .list_type(VT_U32)
+        .func_type(&[("xs", 0)], None)
+        .import_func("sink", 1)
+        .core_module(&mem64_wasm)
+        .core_instantiate(0, &[])
+        .alias_core_export(0x02, 0, "memory")
+        .canon_lower(0, &[opt_memory(0)]);
+    let err = decode_and_validate(&cb_lower.finish(), &ComponentLimits::default()).unwrap_err();
+    assert_eq!(err.kind, ComponentErrorKind::Validation);
+    assert!(
+        err.message.contains("memory64"),
+        "unexpected error message: {}",
+        err.message
+    );
+
+    // 3) Instantiation rejects an imported core module supplying a memory64 memory
+    //    even when the component's CoreType::Module omitted the memory export declaration.
+    let mut cb_imp = CompBuilder::new();
+    cb_imp
+        .core_module_type_empty()
+        .import_core_module("m64", 0)
+        .core_instantiate(0, &[])
+        .alias_core_export(0x00, 0, "take-list")
+        .alias_core_export(0x02, 0, "memory")
+        .list_type(VT_U32)
+        .func_type(&[("xs", 0)], Some(VT_U32))
+        .canon_lift(0, &[opt_memory(0)], 1)
+        .export_func("take-list", 0);
+    let comp_imp = Component::from_binary(&cb_imp.finish()).unwrap();
+
+    let engine = Engine::new(Config::default()).unwrap();
+    let mut store = Store::new(&engine);
+    let compiled_m64 = engine.compile(&mem64_wasm).unwrap();
+    let mut linker = ComponentLinker::new(&engine);
+    linker.core_module("m64", compiled_m64).unwrap();
+    let inst_err = linker.instantiate(&mut store, &comp_imp).unwrap_err();
+    assert_eq!(inst_err.kind, ComponentErrorKind::Validation);
+    assert!(
+        inst_err.message.contains("memory64"),
+        "unexpected instantiation error: {}",
+        inst_err.message
+    );
+
+    // 4) Direct `canon` API defense-in-depth rejects memory64 handles.
+    let mem64 = store
+        .create_memory(MemoryType {
+            limits: Limits::new(1, None),
+            index_type: IndexType::I64,
+            ..Default::default()
+        })
+        .unwrap();
+    let opts64 = CanonRuntimeOptions {
+        memory: Some(mem64),
+        ..CanonRuntimeOptions::default()
+    };
+    let res = Arc::new(Mutex::new(ResourceTable::default()));
+    let mut scope = CallBorrowScope::new();
+
+    let mut cur = FlatCursor::new(&[Value::I32(0), Value::I32(1)]);
+    assert_eq!(
+        canon::lift_flat(
+            &store,
+            &opts64,
+            &res,
+            &mut scope,
+            &ValType::list(ValType::U32),
+            &mut cur,
+        )
+        .unwrap_err()
+        .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+    assert_eq!(
+        canon::load_from_memory(&store, &opts64, &res, &mut scope, 0, &ValType::U32)
+            .unwrap_err()
+            .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+    assert_eq!(
+        canon::store_to_memory(
+            &mut store,
+            &opts64,
+            &res,
+            &mut scope,
+            0,
+            &ValType::U32,
+            &ComponentVal::U32(7),
+        )
+        .unwrap_err()
+        .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+    let mut flat_out = Vec::new();
+    assert_eq!(
+        canon::lower_flat(
+            &mut store,
+            &opts64,
+            &res,
+            &mut scope,
+            &ValType::String,
+            &ComponentVal::String(String::new()),
+            &mut flat_out,
+        )
+        .unwrap_err()
+        .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+}
+
+#[test]
+fn canon_overflowing_list_and_string_pointers_trap_cleanly_without_wrapping() {
+    let engine = Engine::new(Config::default()).unwrap();
+    let mut store = Store::new(&engine);
+    let mem = store
+        .create_memory(MemoryType {
+            limits: Limits::new(1, Some(1)),
+            index_type: IndexType::I32,
+            ..Default::default()
+        })
+        .unwrap();
+    // Write a recognizable marker at address 0 so any silent wraparound would read it.
+    store
+        .write_memory(mem, 0, &[0xde, 0xad, 0xbe, 0xef])
+        .unwrap();
+
+    // Host cabi_realloc stub returning an overflowing near-u32::MAX pointer.
+    let bad_realloc = store
+        .create_host_func(
+            wtime_types::FuncType::new(
+                vec![
+                    CoreValType::I32,
+                    CoreValType::I32,
+                    CoreValType::I32,
+                    CoreValType::I32,
+                ],
+                vec![CoreValType::I32],
+            ),
+            |_args| Ok(vec![Value::I32(0xFFFF_FFFCu32 as i32)]),
+        )
+        .unwrap();
+
+    let opts = CanonRuntimeOptions {
+        encoding: StringEncoding::Utf8,
+        memory: Some(mem),
+        realloc: Some(bad_realloc),
+        post_return: None,
+        limits: ComponentLimits::default(),
+    };
+    let res = Arc::new(Mutex::new(ResourceTable::default()));
+    let mut scope = CallBorrowScope::new();
+
+    // List pointer `0xFFFF_FFFC` with 2 u32 elements (8 bytes) overflows 32-bit address space.
+    let mut cur = FlatCursor::new(&[Value::I32(0xFFFF_FFFCu32 as i32), Value::I32(2)]);
+    assert_eq!(
+        canon::lift_flat(
+            &store,
+            &opts,
+            &res,
+            &mut scope,
+            &ValType::list(ValType::U32),
+            &mut cur,
+        )
+        .unwrap_err()
+        .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+
+    // List length causing `len * elem_size` u32 overflow traps cleanly.
+    let huge_opts = CanonRuntimeOptions {
+        limits: ComponentLimits {
+            max_list_elements: usize::MAX,
+            ..ComponentLimits::default()
+        },
+        ..opts.clone()
+    };
+    let mut cur = FlatCursor::new(&[Value::I32(0), Value::I32(0x4000_0001u32 as i32)]);
+    assert_eq!(
+        canon::lift_flat(
+            &store,
+            &huge_opts,
+            &res,
+            &mut scope,
+            &ValType::list(ValType::U32),
+            &mut cur,
+        )
+        .unwrap_err()
+        .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+
+    // UTF-8, Latin-1, and UTF-16 string pointers overflowing u32 trap cleanly.
+    let mut cur = FlatCursor::new(&[Value::I32(0xFFFF_FFFCu32 as i32), Value::I32(8)]);
+    assert_eq!(
+        canon::lift_flat(&store, &opts, &res, &mut scope, &ValType::String, &mut cur)
+            .unwrap_err()
+            .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+    let opts_utf16 = CanonRuntimeOptions {
+        encoding: StringEncoding::Utf16,
+        ..opts.clone()
+    };
+    let mut cur = FlatCursor::new(&[Value::I32(0xFFFF_FFFEu32 as i32), Value::I32(4)]);
+    assert_eq!(
+        canon::lift_flat(
+            &store,
+            &opts_utf16,
+            &res,
+            &mut scope,
+            &ValType::String,
+            &mut cur,
+        )
+        .unwrap_err()
+        .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+
+    // Record and flags loads/stores at `0xFFFF_FFFC` trap cleanly without wrapping `ptr + off`.
+    let rec_ty = ValType::Record(vec![("a".into(), ValType::U32), ("b".into(), ValType::U32)]);
+    assert_eq!(
+        canon::load_from_memory(&store, &opts, &res, &mut scope, 0xFFFF_FFFC, &rec_ty)
+            .unwrap_err()
+            .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+    let big_flags_ty = ValType::Flags((0..40).map(|i| format!("f{i}")).collect());
+    assert_eq!(
+        canon::load_from_memory(&store, &opts, &res, &mut scope, 0xFFFF_FFFC, &big_flags_ty)
+            .unwrap_err()
+            .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+
+    // `store_list` with a `cabi_realloc` returning `0xFFFF_FFFC` for 8 bytes traps cleanly
+    // and never overwrites address 0.
+    let mut out = Vec::new();
+    assert_eq!(
+        canon::lower_flat(
+            &mut store,
+            &opts,
+            &res,
+            &mut scope,
+            &ValType::list(ValType::U32),
+            &ComponentVal::List(vec![ComponentVal::U32(1), ComponentVal::U32(2)]),
+            &mut out,
+        )
+        .unwrap_err()
+        .kind,
+        ComponentErrorKind::CanonicalAbi
+    );
+    assert_eq!(
+        store.read_memory(mem, 0, 4).unwrap(),
+        [0xde, 0xad, 0xbe, 0xef]
+    );
+}
+
+#[test]
+fn wasi_p2_open_at_closes_fd_when_resource_table_is_full() {
+    let base = std::env::temp_dir().join(format!(
+        "wtime_comp_p2_open_at_no_fd_leak_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    fs::write(base.join("probe.txt"), b"ok-no-leak").unwrap();
+
+    let mut b = WasiCtxBuilder::new();
+    b.preopened_dir(&base, "/data", DirPerms::all(), FilePerms::all())
+        .unwrap();
+    let wasi_ctx = b.build();
+
+    let engine = Engine::new(Config::default()).unwrap();
+    let mut store = Store::new(&engine);
+    // Cap ResourceTable at 2 live handles: 1 for preopen dir + 1 for a single opened file.
+    let mut linker = ComponentLinker::new(&engine).with_limits(ComponentLimits {
+        max_resource_handles: 2,
+        ..ComponentLimits::default()
+    });
+    let _types = add_wasi_p2_to_linker(&mut linker, &wasi_ctx).unwrap();
+
+    let mut cb = CompBuilder::new();
+    cb.empty_instance_type()
+        .import_instance(WASI_FILESYSTEM_PREOPENS, 0)
+        .import_instance(WASI_FILESYSTEM_TYPES, 0)
+        .export_instance("preopens", 0)
+        .export_instance("fs", 1);
+
+    let comp = Component::from_binary(&cb.finish()).unwrap();
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+    // Slot 1: preopen directory descriptor
+    let Some(ComponentVal::List(dirs)) = inst
+        .call_interface(&mut store, "preopens", "get-directories", &[])
+        .unwrap()
+    else {
+        panic!("expected preopen directory list");
+    };
+    let ComponentVal::Tuple(ref pair) = dirs[0] else {
+        panic!();
+    };
+    let ComponentVal::Own(dir_h) = pair[0] else {
+        panic!();
+    };
+
+    // Slot 2: fill the ResourceTable to exact capacity by opening probe.txt once.
+    let Some(ComponentVal::Result(Ok(Some(file1_val)))) = inst
+        .call_interface(
+            &mut store,
+            "fs",
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Borrow(dir_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("probe.txt".into()),
+                ComponentVal::flags_u32(0),
+                ComponentVal::flags_u32(1), // read
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("expected first open-at to succeed");
+    };
+    let ComponentVal::Own(file1_h) = *file1_val else {
+        panic!();
+    };
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 2);
+
+    // Attempt 4,200 open-at calls while ResourceTable is full (> WASI MAX_OPEN_FDS = 4096).
+    // Every call must fail with LimitExceeded AND immediately close the opened WASI fd.
+    for _ in 0..4_200 {
+        let err = inst
+            .call_interface(
+                &mut store,
+                "fs",
+                "[method]descriptor.open-at",
+                &[
+                    ComponentVal::Borrow(dir_h),
+                    ComponentVal::flags_u32(0),
+                    ComponentVal::String("probe.txt".into()),
+                    ComponentVal::flags_u32(0),
+                    ComponentVal::flags_u32(1),
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(err.kind, ComponentErrorKind::LimitExceeded);
+    }
+
+    // Free 1 slot in ResourceTable and verify WASI fd table was NOT exhausted!
+    inst.drop_resource(&mut store, file1_h).unwrap();
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 1);
+
+    let Some(ComponentVal::Result(Ok(Some(file2_val)))) = inst
+        .call_interface(
+            &mut store,
+            "fs",
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Borrow(dir_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String("probe.txt".into()),
+                ComponentVal::flags_u32(0),
+                ComponentVal::flags_u32(1),
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("open-at failed after freeing resource slot (WASI fd leak!)");
+    };
+    let ComponentVal::Own(file2_h) = *file2_val else {
+        panic!();
+    };
+
+    // Confirm the newly opened descriptor works cleanly.
+    let Some(ComponentVal::Result(Ok(Some(read_tuple)))) = inst
+        .call_interface(
+            &mut store,
+            "fs",
+            "[method]descriptor.read",
+            &[
+                ComponentVal::Borrow(file2_h),
+                ComponentVal::U64(64),
+                ComponentVal::U64(0),
+            ],
+        )
+        .unwrap()
+    else {
+        panic!("expected descriptor.read to succeed");
+    };
+    let ComponentVal::Tuple(ref parts) = *read_tuple else {
+        panic!();
+    };
+    assert_eq!(parts[0].as_bytes().unwrap(), b"ok-no-leak");
+
+    inst.drop_resource(&mut store, file2_h).unwrap();
+    inst.drop_resource(&mut store, dir_h).unwrap();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wasi_p2_preopens_get_directories_rolls_back_on_table_capacity() {
+    let base = std::env::temp_dir().join(format!(
+        "wtime_comp_p2_preopens_rollback_{}",
+        std::process::id()
+    ));
+    let dir_a = base.join("a");
+    let dir_b = base.join("b");
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let mut b = WasiCtxBuilder::new();
+    b.preopened_dir(&dir_a, "/a", DirPerms::READ, FilePerms::READ)
+        .unwrap()
+        .preopened_dir(&dir_b, "/b", DirPerms::READ, FilePerms::READ)
+        .unwrap();
+    let wasi_ctx = b.build();
+
+    let engine = Engine::new(Config::default()).unwrap();
+    let mut store = Store::new(&engine);
+    // Only room for 1 handle, but 2 preopens exist.
+    let mut linker = ComponentLinker::new(&engine).with_limits(ComponentLimits {
+        max_resource_handles: 1,
+        ..ComponentLimits::default()
+    });
+    let _types = add_wasi_p2_to_linker(&mut linker, &wasi_ctx).unwrap();
+
+    let mut cb = CompBuilder::new();
+    cb.empty_instance_type()
+        .import_instance(WASI_FILESYSTEM_PREOPENS, 0)
+        .export_instance("preopens", 0);
+    let comp = Component::from_binary(&cb.finish()).unwrap();
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+    let err = inst
+        .call_interface(&mut store, "preopens", "get-directories", &[])
+        .unwrap_err();
+    assert_eq!(err.kind, ComponentErrorKind::LimitExceeded);
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 0);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wasi_p2_read_directory_paginates_multi_entry_directory_incrementally() {
+    let base = std::env::temp_dir().join(format!(
+        "wtime_comp_p2_readdir_paginated_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    // Create 250 files with ~46-byte names (~17.5 KiB of dirents, spanning >= 5 pages of 4 KiB).
+    let total_entries = 250usize;
+    let mut expected = Vec::with_capacity(total_entries);
+    for i in 0..total_entries {
+        let name = format!("file_{i:04}_multi_chunk_pagination_verification.txt");
+        fs::write(base.join(&name), b"data").unwrap();
+        expected.push(name);
+    }
+    expected.sort();
+
+    let mut b = WasiCtxBuilder::new();
+    b.preopened_dir(&base, "/data", DirPerms::READ, FilePerms::READ)
+        .unwrap();
+    let wasi_ctx = b.build();
+
+    let engine = Engine::new(Config::default()).unwrap();
+    let mut store = Store::new(&engine);
+    let mut linker = ComponentLinker::new(&engine);
+    let _types = add_wasi_p2_to_linker(&mut linker, &wasi_ctx).unwrap();
+
+    let mut cb = CompBuilder::new();
+    cb.empty_instance_type()
+        .import_instance(WASI_FILESYSTEM_PREOPENS, 0)
+        .import_instance(WASI_FILESYSTEM_TYPES, 0)
+        .export_instance("preopens", 0)
+        .export_instance("fs", 1);
+    let comp = Component::from_binary(&cb.finish()).unwrap();
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+
+    let Some(ComponentVal::List(dirs)) = inst
+        .call_interface(&mut store, "preopens", "get-directories", &[])
+        .unwrap()
+    else {
+        panic!();
+    };
+    let ComponentVal::Tuple(ref pair) = dirs[0] else {
+        panic!();
+    };
+    let ComponentVal::Own(dir_h) = pair[0] else {
+        panic!();
+    };
+
+    // Verify calling read-directory on a regular file still fails immediately with not-directory.
+    let Some(ComponentVal::Result(Ok(Some(file_val)))) = inst
+        .call_interface(
+            &mut store,
+            "fs",
+            "[method]descriptor.open-at",
+            &[
+                ComponentVal::Borrow(dir_h),
+                ComponentVal::flags_u32(0),
+                ComponentVal::String(expected[0].clone()),
+                ComponentVal::flags_u32(0),
+                ComponentVal::flags_u32(1),
+            ],
+        )
+        .unwrap()
+    else {
+        panic!();
+    };
+    let ComponentVal::Own(file_h) = *file_val else {
+        panic!();
+    };
+    assert_eq!(
+        inst.call_interface(
+            &mut store,
+            "fs",
+            "[method]descriptor.read-directory",
+            &[ComponentVal::Borrow(file_h)],
+        )
+        .unwrap(),
+        Some(ComponentVal::err(Some(ComponentVal::enum_val(
+            24,
+            "not-directory"
+        ))))
+    );
+    inst.drop_resource(&mut store, file_h).unwrap();
+
+    // Open directory-entry-stream and stream all 250 entries across multiple 4 KiB pages.
+    let Some(ComponentVal::Result(Ok(Some(ds_val)))) = inst
+        .call_interface(
+            &mut store,
+            "fs",
+            "[method]descriptor.read-directory",
+            &[ComponentVal::Borrow(dir_h)],
+        )
+        .unwrap()
+    else {
+        panic!("expected read-directory to succeed");
+    };
+    let ComponentVal::Own(ds_h) = *ds_val else {
+        panic!();
+    };
+
+    let mut seen = Vec::new();
+    loop {
+        let Some(ComponentVal::Result(Ok(Some(opt_entry)))) = inst
+            .call_interface(
+                &mut store,
+                "fs",
+                "[method]directory-entry-stream.read-directory-entry",
+                &[ComponentVal::Borrow(ds_h)],
+            )
+            .unwrap()
+        else {
+            panic!("expected Ok(option<directory-entry>)");
+        };
+        match *opt_entry {
+            ComponentVal::Option(None) => break,
+            ComponentVal::Option(Some(entry)) => {
+                let ComponentVal::Record(fields) = *entry else {
+                    panic!();
+                };
+                assert_eq!(
+                    fields[0],
+                    ("type".into(), ComponentVal::enum_val(6, "regular-file"))
+                );
+                let ComponentVal::String(name) = &fields[1].1 else {
+                    panic!();
+                };
+                seen.push(name.clone());
+            }
+            other => panic!("unexpected value: {other:?}"),
+        }
+    }
+
+    assert_eq!(seen, expected);
+
+    // Calling read-directory-entry again after EOF stays cleanly at None.
+    assert_eq!(
+        inst.call_interface(
+            &mut store,
+            "fs",
+            "[method]directory-entry-stream.read-directory-entry",
+            &[ComponentVal::Borrow(ds_h)],
+        )
+        .unwrap(),
+        Some(ComponentVal::ok(Some(ComponentVal::none())))
+    );
+
+    inst.drop_resource(&mut store, ds_h).unwrap();
+    inst.drop_resource(&mut store, dir_h).unwrap();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn reentrant_host_destructor_inspects_allocates_and_drops_without_deadlock() {
+    let engine = Engine::new(Config::default()).unwrap();
+    let mut store = Store::new(&engine);
+
+    // Shared cell allowing host destructors to access the ComponentInstance's ResourceTable.
+    let shared_table: Arc<Mutex<Option<Arc<Mutex<ResourceTable>>>>> = Arc::new(Mutex::new(None));
+    let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sibling_handle_slot: Arc<Mutex<Option<ResourceHandle>>> = Arc::new(Mutex::new(None));
+
+    let child_ty = fresh_resource_type_id();
+    let parent_ty = fresh_resource_type_id();
+    let payload_drop_ty = fresh_resource_type_id();
+
+    let child_dtor = {
+        let tbl_slot = Arc::clone(&shared_table);
+        let log = Arc::clone(&events);
+        ResourceDestructor::Host(Arc::new(move |rep, _payload| {
+            // Reentrantly lock ResourceTable inside child's host destructor!
+            let tbl = tbl_slot.lock().unwrap().as_ref().unwrap().clone();
+            let live = tbl.lock().unwrap().live_count();
+            log.lock()
+                .unwrap()
+                .push(format!("child-dtor(rep={rep},live={live})"));
+        }))
+    };
+
+    let parent_dtor = {
+        let tbl_slot = Arc::clone(&shared_table);
+        let log = Arc::clone(&events);
+        let sib_slot = Arc::clone(&sibling_handle_slot);
+        ResourceDestructor::Host(Arc::new(move |rep, _payload| {
+            let tbl = tbl_slot.lock().unwrap().as_ref().unwrap().clone();
+            // 1) Reentrantly inspect live_count() and allocate a replacement handle.
+            let (live_before, replacement) = {
+                let mut guard = tbl.lock().unwrap();
+                let live_before = guard.live_count();
+                let replacement = guard.new_host_own(child_ty, 999u32).unwrap();
+                (live_before, replacement)
+            };
+            log.lock().unwrap().push(format!(
+                "parent-dtor(rep={rep},live_before={live_before},allocated={})",
+                replacement.table_id
+            ));
+            // 2) Reentrantly drop the sibling child handle and run its deferred host destructor!
+            if let Some(sib) = sib_slot.lock().unwrap().take() {
+                let pending = tbl
+                    .lock()
+                    .unwrap()
+                    .drop_handle(sib.type_id, sib.table_id)
+                    .unwrap();
+                if let Some(dtor) = pending {
+                    assert!(dtor.invoke_host_or_into_guest().is_none());
+                }
+            }
+        }))
+    };
+
+    // Also test a guest component calling `canon resource.drop` on an imported host resource!
+    let mut core = CoreMod::new();
+    let drop_fn_ty = core.ty(&[CORE_I32], &[]);
+    let imp_drop = core.import_func("env", "drop-parent", drop_fn_ty);
+    let wrapper = core.func(drop_fn_ty, &[], vec![0x20, 0, 0x10, imp_drop as u8, 0x0b]);
+    core.export_func("drop-via-guest", wrapper);
+    let wasm = core.finish();
+
+    let mut cb = CompBuilder::new();
+    cb.import_resource("parent") // type 0
+        .own_type(0) // type 1
+        .func_type(&[("p", 1)], None) // type 2
+        .canon_resource_drop(0) // core func 0
+        .core_instance_from_exports(&[("drop-parent", 0x00, 0)]) // core inst 0
+        .core_module(&wasm) // core mod 0
+        .core_instantiate(0, &[("env", 0)]) // core inst 1
+        .alias_core_export(0x00, 1, "drop-via-guest") // core func 1
+        .canon_lift(1, &[], 2) // func 0
+        .export_func("drop-via-guest", 0);
+
+    let mut linker = ComponentLinker::new(&engine);
+    linker.resource("parent", parent_ty, parent_dtor).unwrap();
+    linker.resource("child", child_ty, child_dtor).unwrap();
+    linker
+        .resource("payload-only", payload_drop_ty, ResourceDestructor::None)
+        .unwrap();
+
+    let comp = Component::from_binary(&cb.finish()).unwrap();
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+    *shared_table.lock().unwrap() = Some(Arc::clone(inst.resources()));
+
+    // Path A: Host-initiated `ComponentInstance::drop_resource`.
+    let (parent_h1, child_h1) = {
+        let mut guard = inst.resources().lock().unwrap();
+        let p = guard.new_host_own(parent_ty, 1u32).unwrap();
+        let c = guard.new_host_own(child_ty, 2u32).unwrap();
+        (p, c)
+    };
+    *sibling_handle_slot.lock().unwrap() = Some(child_h1);
+
+    inst.drop_resource(&mut store, parent_h1).unwrap();
+    // Replacement handle allocated inside `parent_dtor` remains live; parent & child were dropped.
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 1);
+    {
+        let log = events.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with("parent-dtor("));
+        assert!(log[1].starts_with("child-dtor("));
+    }
+
+    // Path B: Guest-initiated `canon resource.drop` inside core WebAssembly!
+    events.lock().unwrap().clear();
+    let (parent_h2, child_h2) = {
+        let mut guard = inst.resources().lock().unwrap();
+        let p = guard.new_host_own(parent_ty, 10u32).unwrap();
+        let c = guard.new_host_own(child_ty, 20u32).unwrap();
+        (p, c)
+    };
+    *sibling_handle_slot.lock().unwrap() = Some(child_h2);
+
+    inst.call(
+        &mut store,
+        "drop-via-guest",
+        &[ComponentVal::Own(parent_h2)],
+    )
+    .unwrap();
+    // 1 previous replacement + 1 new replacement = 2 live handles.
+    assert_eq!(inst.resources().lock().unwrap().live_count(), 2);
+    {
+        let log = events.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log[0].starts_with("parent-dtor("));
+        assert!(log[1].starts_with("child-dtor("));
+    }
+
+    // Path C: Resource with `ResourceDestructor::None` whose Rust payload `Drop` impl
+    // reentrantly locks the same `ResourceTable`.
+    struct ReentrantDropPayload {
+        table: Arc<Mutex<ResourceTable>>,
+        ran: Arc<AtomicU32>,
+    }
+    impl Drop for ReentrantDropPayload {
+        fn drop(&mut self) {
+            let live = self.table.lock().unwrap().live_count();
+            self.ran.store(live as u32 + 1, Ordering::SeqCst);
+        }
+    }
+    let payload_ran = Arc::new(AtomicU32::new(0));
+    let payload_h = inst
+        .resources()
+        .lock()
+        .unwrap()
+        .new_host_own(
+            payload_drop_ty,
+            ReentrantDropPayload {
+                table: Arc::clone(inst.resources()),
+                ran: Arc::clone(&payload_ran),
+            },
+        )
+        .unwrap();
+    inst.drop_resource(&mut store, payload_h).unwrap();
+    assert_eq!(payload_ran.load(Ordering::SeqCst), 3); // 2 live handles + 1
 }

@@ -63,8 +63,8 @@ pub use instance::{
 };
 pub use linker::{ComponentLinker, HostCallContext, HostCallback, HostFunc, HostInstance};
 pub use resource::{
-    ActiveCallScope, CallBorrowScope, HostDestructor, PendingGuestDtor, ResourceDestructor,
-    ResourceTable, fresh_resource_type_id,
+    ActiveCallScope, CallBorrowScope, HostDestructor, PendingDtor, PendingGuestDtor,
+    PendingHostDtor, ResourceDestructor, ResourceTable, fresh_resource_type_id,
 };
 pub use types::{
     Alias, CanonFunc, CanonOpt, CanonOptions, ComponentError, ComponentErrorKind,

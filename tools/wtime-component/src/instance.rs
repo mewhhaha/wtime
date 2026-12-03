@@ -10,8 +10,8 @@ use crate::binary::{
     DecodedComponent, DecodedSection, decode_and_validate, validate_canon_options,
 };
 use crate::canon::{
-    CanonRuntimeOptions, core_func_type_for_lower, invoke_lifted, lift_lowered_args,
-    lower_lowered_result,
+    CanonRuntimeOptions, core_func_type_for_lower, ensure_memory32, invoke_lifted,
+    lift_lowered_args, lower_lowered_result,
 };
 use crate::linker::{
     ComponentLinker, HostCallContext, HostFunc, HostInstance, func_types_compatible,
@@ -257,13 +257,16 @@ impl ComponentInstance {
         func.call(store, &self.resources, args)
     }
 
-    /// Drops a resource handle owned by the host, invoking any guest or host destructor.
+    /// Drops a resource handle owned by the host, invoking any guest or host destructor
+    /// after releasing the [`ResourceTable`] mutex.
     pub fn drop_resource(&self, store: &mut Store, handle: ResourceHandle) -> ComponentResult<()> {
-        let pending = self
-            .resources
-            .lock()
-            .map_err(|_| ComponentError::resource("resource table lock poisoned"))?
-            .drop_handle(handle.type_id, handle.table_id)?;
+        let pending = {
+            let mut guard = self
+                .resources
+                .lock()
+                .map_err(|_| ComponentError::resource("resource table lock poisoned"))?;
+            guard.drop_handle(handle.type_id, handle.table_id)?
+        };
         if let Some(dtor) = pending {
             dtor.invoke(store)?;
         }
@@ -1152,9 +1155,18 @@ fn eval_canon(
                     )));
                 }
             };
+            let memory = match validated.memory {
+                Some(m) => {
+                    let mem = scope.core_memories[m as usize];
+                    ensure_memory32(store, mem)
+                        .map_err(|e| ComponentError::validation(e.message))?;
+                    Some(mem)
+                }
+                None => None,
+            };
             let runtime_opts = CanonRuntimeOptions {
                 encoding: validated.encoding,
-                memory: validated.memory.map(|m| scope.core_memories[m as usize]),
+                memory,
                 realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
                 post_return: validated.post_return.map(|f| scope.core_funcs[f as usize]),
                 limits,
@@ -1176,9 +1188,18 @@ fn eval_canon(
             )?;
             let target = scope.funcs[*func as usize].clone();
             let func_ty = target.ty().clone();
+            let memory = match validated.memory {
+                Some(m) => {
+                    let mem = scope.core_memories[m as usize];
+                    ensure_memory32(store, mem)
+                        .map_err(|e| ComponentError::validation(e.message))?;
+                    Some(mem)
+                }
+                None => None,
+            };
             let runtime_opts = CanonRuntimeOptions {
                 encoding: validated.encoding,
-                memory: validated.memory.map(|m| scope.core_memories[m as usize]),
+                memory,
                 realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
                 post_return: None,
                 limits,
@@ -1275,14 +1296,15 @@ fn eval_canon(
                         )
                         .into_runtime_error());
                     };
-                    let pending = res_handle
-                        .lock()
-                        .map_err(|_| {
+                    let pending = {
+                        let mut guard = res_handle.lock().map_err(|_| {
                             ComponentError::resource("resource table lock poisoned")
                                 .into_runtime_error()
-                        })?
-                        .drop_handle(res_id, *handle as u32)
-                        .map_err(ComponentError::into_runtime_error)?;
+                        })?;
+                        guard
+                            .drop_handle(res_id, *handle as u32)
+                            .map_err(ComponentError::into_runtime_error)?
+                    };
                     if let Some(dtor) = pending {
                         dtor.invoke(caller.store())
                             .map_err(ComponentError::into_runtime_error)?;

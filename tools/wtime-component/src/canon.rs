@@ -7,8 +7,8 @@
 
 use std::sync::{Arc, Mutex};
 
-use wtime_runtime::{Func, Memory, RunOutcome, Store, Value};
-use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
+use wtime_runtime::{External, ExternalType, Func, Memory, RunOutcome, Store, Value};
+use wtime_types::{FuncType as CoreFuncType, IndexType, ValType as CoreValType};
 
 use crate::resource::{CallBorrowScope, ResourceTable};
 use crate::types::{
@@ -468,8 +468,13 @@ pub fn invoke_lifted(
             cursor.ensure_empty()?;
             v
         };
-        if let Ok(mut guard) = resources.lock() {
-            result_borrow_scope.release_all(&mut guard);
+        let pending_dtors = if let Ok(mut guard) = resources.lock() {
+            result_borrow_scope.release_all(&mut guard)
+        } else {
+            Vec::new()
+        };
+        for dtor in pending_dtors {
+            dtor.invoke(store)?;
         }
         Some(val)
     } else {
@@ -592,8 +597,13 @@ pub fn lower_lowered_result(
             }
         }
     };
-    if let Ok(mut guard) = resources.lock() {
-        temp_scope.release_all(&mut guard);
+    let pending_dtors = if let Ok(mut guard) = resources.lock() {
+        temp_scope.release_all(&mut guard)
+    } else {
+        Vec::new()
+    };
+    for dtor in pending_dtors {
+        let _ = dtor.invoke(store);
     }
     out
 }
@@ -1117,7 +1127,7 @@ pub fn load_from_memory(
     ptr: u32,
     ty: &ValType,
 ) -> ComponentResult<ComponentVal> {
-    let mem = require_memory(opts)?;
+    let mem = require_memory(store, opts)?;
     let align = alignment(ty);
     let size = byte_size(ty)?;
     check_aligned_range(store, mem, ptr, align, size)?;
@@ -1147,14 +1157,14 @@ pub fn load_from_memory(
         }
         ValType::String => {
             let data_ptr = read_u32(store, mem, ptr)?;
-            let data_len = read_u32(store, mem, ptr + 4)?;
+            let data_len = read_u32(store, mem, checked_ptr_add(ptr, 4)?)?;
             Ok(ComponentVal::String(load_string(
                 store, opts, data_ptr, data_len,
             )?))
         }
         ValType::List(elem_ty) => {
             let data_ptr = read_u32(store, mem, ptr)?;
-            let data_len = read_u32(store, mem, ptr + 4)?;
+            let data_len = read_u32(store, mem, checked_ptr_add(ptr, 4)?)?;
             let items = load_list(
                 store,
                 opts,
@@ -1170,7 +1180,8 @@ pub fn load_from_memory(
             let (offsets, _, _) = elem_offsets(fields.iter().map(|(_, t)| t))?;
             let mut out = Vec::with_capacity(fields.len());
             for ((name, fty), off) in fields.iter().zip(offsets) {
-                let v = load_from_memory(store, opts, resources, borrow_scope, ptr + off, fty)?;
+                let field_ptr = checked_ptr_add(ptr, off)?;
+                let v = load_from_memory(store, opts, resources, borrow_scope, field_ptr, fty)?;
                 out.push((name.clone(), v));
             }
             Ok(ComponentVal::Record(out))
@@ -1179,12 +1190,13 @@ pub fn load_from_memory(
             let (offsets, _, _) = elem_offsets(elems.iter())?;
             let mut out = Vec::with_capacity(elems.len());
             for (ety, off) in elems.iter().zip(offsets) {
+                let elem_ptr = checked_ptr_add(ptr, off)?;
                 out.push(load_from_memory(
                     store,
                     opts,
                     resources,
                     borrow_scope,
-                    ptr + off,
+                    elem_ptr,
                     ety,
                 )?);
             }
@@ -1224,7 +1236,7 @@ pub fn load_from_memory(
                     opts,
                     resources,
                     borrow_scope,
-                    ptr + payload_off,
+                    checked_ptr_add(ptr, payload_off)?,
                     pty,
                 )?)),
             };
@@ -1245,7 +1257,7 @@ pub fn load_from_memory(
                         opts,
                         resources,
                         borrow_scope,
-                        ptr + payload_off,
+                        checked_ptr_add(ptr, payload_off)?,
                         inner,
                     )?;
                     Ok(ComponentVal::Option(Some(Box::new(v))))
@@ -1267,7 +1279,7 @@ pub fn load_from_memory(
                             opts,
                             resources,
                             borrow_scope,
-                            ptr + payload_off,
+                            checked_ptr_add(ptr, payload_off)?,
                             ty,
                         )?)),
                     };
@@ -1281,7 +1293,7 @@ pub fn load_from_memory(
                             opts,
                             resources,
                             borrow_scope,
-                            ptr + payload_off,
+                            checked_ptr_add(ptr, payload_off)?,
                             ty,
                         )?)),
                     };
@@ -1322,7 +1334,7 @@ pub fn store_to_memory(
     ty: &ValType,
     val: &ComponentVal,
 ) -> ComponentResult<()> {
-    let mem = require_memory(opts)?;
+    let mem = require_memory(store, opts)?;
     let align = alignment(ty);
     let size = byte_size(ty)?;
     check_aligned_range(store, mem, ptr, align, size)?;
@@ -1349,13 +1361,23 @@ pub fn store_to_memory(
         (ValType::String, ComponentVal::String(s)) => {
             let (data_ptr, data_len) = store_string(store, opts, s)?;
             write_bytes(store, mem, ptr, &data_ptr.to_le_bytes())?;
-            write_bytes(store, mem, ptr + 4, &data_len.to_le_bytes())
+            write_bytes(
+                store,
+                mem,
+                checked_ptr_add(ptr, 4)?,
+                &data_len.to_le_bytes(),
+            )
         }
         (ValType::List(elem_ty), ComponentVal::List(items)) => {
             let (data_ptr, data_len) =
                 store_list(store, opts, resources, borrow_scope, elem_ty, items)?;
             write_bytes(store, mem, ptr, &data_ptr.to_le_bytes())?;
-            write_bytes(store, mem, ptr + 4, &data_len.to_le_bytes())
+            write_bytes(
+                store,
+                mem,
+                checked_ptr_add(ptr, 4)?,
+                &data_len.to_le_bytes(),
+            )
         }
         (ValType::Record(fields), ComponentVal::Record(vals)) => {
             if fields.len() != vals.len() {
@@ -1370,7 +1392,8 @@ pub fn store_to_memory(
                         "record field name mismatch: expected '{expected_name}', got '{got_name}'"
                     )));
                 }
-                store_to_memory(store, opts, resources, borrow_scope, ptr + off, fty, fval)?;
+                let field_ptr = checked_ptr_add(ptr, off)?;
+                store_to_memory(store, opts, resources, borrow_scope, field_ptr, fty, fval)?;
             }
             Ok(())
         }
@@ -1380,7 +1403,8 @@ pub fn store_to_memory(
             }
             let (offsets, _, _) = elem_offsets(elems.iter())?;
             for ((ety, eval), off) in elems.iter().zip(vals.iter()).zip(offsets) {
-                store_to_memory(store, opts, resources, borrow_scope, ptr + off, ety, eval)?;
+                let elem_ptr = checked_ptr_add(ptr, off)?;
+                store_to_memory(store, opts, resources, borrow_scope, elem_ptr, ety, eval)?;
             }
             Ok(())
         }
@@ -1416,7 +1440,7 @@ pub fn store_to_memory(
                     opts,
                     resources,
                     borrow_scope,
-                    ptr + payload_off,
+                    checked_ptr_add(ptr, payload_off)?,
                     pty,
                     pval,
                 ),
@@ -1433,7 +1457,7 @@ pub fn store_to_memory(
                     opts,
                     resources,
                     borrow_scope,
-                    ptr + payload_off,
+                    checked_ptr_add(ptr, payload_off)?,
                     inner,
                     v,
                 )
@@ -1451,7 +1475,7 @@ pub fn store_to_memory(
                             opts,
                             resources,
                             borrow_scope,
-                            ptr + payload_off,
+                            checked_ptr_add(ptr, payload_off)?,
                             pty,
                             pval,
                         ),
@@ -1467,7 +1491,7 @@ pub fn store_to_memory(
                             opts,
                             resources,
                             borrow_scope,
-                            ptr + payload_off,
+                            checked_ptr_add(ptr, payload_off)?,
                             pty,
                             pval,
                         ),
@@ -1515,7 +1539,7 @@ fn load_string(
     ptr: u32,
     len: u32,
 ) -> ComponentResult<String> {
-    let mem = require_memory(opts)?;
+    let mem = require_memory(store, opts)?;
     match opts.encoding {
         StringEncoding::Utf8 => {
             let byte_len = len as usize;
@@ -1525,6 +1549,7 @@ fn load_string(
                     opts.limits.max_string_bytes
                 )));
             }
+            check_aligned_range(store, mem, ptr, 1, len)?;
             let raw = store
                 .read_memory(mem, u64::from(ptr), byte_len)
                 .map_err(|e| ComponentError::canon(format!("string memory read failed: {e}")))?;
@@ -1544,6 +1569,7 @@ fn load_string(
                         opts.limits.max_string_bytes
                     )));
                 }
+                check_aligned_range(store, mem, ptr, 1, len)?;
                 let raw = store
                     .read_memory(mem, u64::from(ptr), byte_len)
                     .map_err(|e| {
@@ -1567,16 +1593,17 @@ fn load_utf16_string(
             "UTF-16 string pointer 0x{ptr:x} is not 2-byte aligned"
         )));
     }
-    let byte_len = code_units
+    let byte_len_u32 = code_units
         .checked_mul(2)
-        .ok_or_else(|| ComponentError::canon("UTF-16 string byte length overflow"))?
-        as usize;
+        .ok_or_else(|| ComponentError::canon("UTF-16 string byte length overflow"))?;
+    let byte_len = byte_len_u32 as usize;
     if byte_len > opts.limits.max_string_bytes {
         return Err(ComponentError::limit(format!(
             "UTF-16 string byte length {byte_len} exceeds limit {}",
             opts.limits.max_string_bytes
         )));
     }
+    check_aligned_range(store, mem, ptr, 2, byte_len_u32)?;
     let raw = store
         .read_memory(mem, u64::from(ptr), byte_len)
         .map_err(|e| ComponentError::canon(format!("UTF-16 string memory read failed: {e}")))?;
@@ -1594,7 +1621,7 @@ fn store_string(
     opts: &CanonRuntimeOptions,
     s: &str,
 ) -> ComponentResult<(u32, u32)> {
-    let mem = require_memory(opts)?;
+    let mem = require_memory(store, opts)?;
     match opts.encoding {
         StringEncoding::Utf8 => {
             let bytes = s.as_bytes();
@@ -1686,7 +1713,7 @@ fn load_list(
     len: u32,
     elem_ty: &ValType,
 ) -> ComponentResult<Vec<ComponentVal>> {
-    let mem = require_memory(opts)?;
+    let mem = require_memory(store, opts)?;
     let count = len as usize;
     if count > opts.limits.max_list_elements {
         return Err(ComponentError::limit(format!(
@@ -1710,7 +1737,7 @@ fn load_list(
 
     let mut out = Vec::with_capacity(count);
     for i in 0..len {
-        let elem_ptr = ptr + i * elem_size;
+        let elem_ptr = checked_elem_ptr(ptr, i, elem_size)?;
         out.push(load_from_memory(
             store,
             opts,
@@ -1731,7 +1758,7 @@ fn store_list(
     elem_ty: &ValType,
     items: &[ComponentVal],
 ) -> ComponentResult<(u32, u32)> {
-    let mem = require_memory(opts)?;
+    let mem = require_memory(store, opts)?;
     if items.len() > opts.limits.max_list_elements {
         return Err(ComponentError::limit(format!(
             "list length {} exceeds limit {}",
@@ -1764,7 +1791,8 @@ fn store_list(
     }
 
     for (i, item) in items.iter().enumerate() {
-        let elem_ptr = ptr + (i as u32) * elem_size;
+        let idx = u32::try_from(i).map_err(|_| ComponentError::canon("list index exceeds u32"))?;
+        let elem_ptr = checked_elem_ptr(ptr, idx, elem_size)?;
         store_to_memory(
             store,
             opts,
@@ -1784,7 +1812,7 @@ fn alloc_guest(
     align: u32,
     size: u32,
 ) -> ComponentResult<u32> {
-    let mem = require_memory(opts)?;
+    let mem = require_memory(store, opts)?;
     if size == 0 {
         return Ok(0);
     }
@@ -1827,10 +1855,57 @@ fn alloc_guest(
 // Low-level Memory, Discriminant, Flags, and Coercion Helpers
 // -----------------------------------------------------------------------------
 
-fn require_memory(opts: &CanonRuntimeOptions) -> ComponentResult<Memory> {
-    opts.memory.ok_or_else(|| {
+/// Ensures `mem` is a 32-bit linear memory (`IndexType::I32`), as required by Canonical ABI v1.
+pub(crate) fn ensure_memory32(store: &Store, mem: Memory) -> ComponentResult<()> {
+    match store.external_type(External::Memory(mem))? {
+        ExternalType::Memory(ty) if ty.index_type == IndexType::I32 => Ok(()),
+        ExternalType::Memory(ty) => Err(ComponentError::canon(format!(
+            "canonical linear memory uses {:?} addressing (memory64); Canonical ABI requires 32-bit memory",
+            ty.index_type
+        ))),
+        _ => Err(ComponentError::canon(
+            "canonical memory handle does not refer to a linear memory",
+        )),
+    }
+}
+
+#[inline]
+fn checked_ptr_add(ptr: u32, offset: u32) -> ComponentResult<u32> {
+    ptr.checked_add(offset)
+        .ok_or_else(|| ComponentError::canon("Canonical ABI pointer address overflow"))
+}
+
+#[inline]
+fn checked_elem_ptr(base: u32, index: u32, elem_size: u32) -> ComponentResult<u32> {
+    let byte_offset = u64::from(index)
+        .checked_mul(u64::from(elem_size))
+        .ok_or_else(|| ComponentError::canon("Canonical ABI element offset overflow"))?;
+    let addr = u64::from(base)
+        .checked_add(byte_offset)
+        .ok_or_else(|| ComponentError::canon("Canonical ABI element address overflow"))?;
+    u32::try_from(addr)
+        .map_err(|_| ComponentError::canon("Canonical ABI element address exceeds 32-bit memory"))
+}
+
+#[inline]
+fn checked_range_end(ptr: u32, len: u64) -> ComponentResult<u64> {
+    let end = u64::from(ptr)
+        .checked_add(len)
+        .ok_or_else(|| ComponentError::canon("pointer + size overflow"))?;
+    if end > (1u64 << 32) {
+        return Err(ComponentError::canon(format!(
+            "memory range [0x{ptr:x}, 0x{end:x}) exceeds 32-bit address space"
+        )));
+    }
+    Ok(end)
+}
+
+fn require_memory(store: &Store, opts: &CanonRuntimeOptions) -> ComponentResult<Memory> {
+    let mem = opts.memory.ok_or_else(|| {
         ComponentError::canon("canonical linear memory option is required for this operation")
-    })
+    })?;
+    ensure_memory32(store, mem)?;
+    Ok(mem)
 }
 
 fn check_aligned_range(
@@ -1840,21 +1915,20 @@ fn check_aligned_range(
     align: u32,
     size: u32,
 ) -> ComponentResult<()> {
+    ensure_memory32(store, mem)?;
     let align = align.max(1);
     if !ptr.is_multiple_of(align) {
         return Err(ComponentError::canon(format!(
             "unaligned Canonical ABI pointer 0x{ptr:x} (required alignment {align})"
         )));
     }
+    let end = checked_range_end(ptr, u64::from(size))?;
     if size == 0 {
         store.read_memory(mem, u64::from(ptr), 0).map_err(|e| {
             ComponentError::canon(format!("pointer 0x{ptr:x} out of memory bounds: {e}"))
         })?;
         return Ok(());
     }
-    let end = u64::from(ptr)
-        .checked_add(u64::from(size))
-        .ok_or_else(|| ComponentError::canon("pointer + size overflow"))?;
     store.read_memory(mem, end - 1, 1).map_err(|e| {
         ComponentError::canon(format!(
             "memory range [0x{ptr:x}, 0x{end:x}) out of bounds: {e}"
@@ -1864,6 +1938,7 @@ fn check_aligned_range(
 }
 
 fn read_u8(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u8> {
+    checked_range_end(ptr, 1)?;
     let b = store
         .read_memory(mem, u64::from(ptr), 1)
         .map_err(|e| ComponentError::canon(format!("memory read u8 failed: {e}")))?;
@@ -1871,6 +1946,7 @@ fn read_u8(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u8> {
 }
 
 fn read_u16(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u16> {
+    checked_range_end(ptr, 2)?;
     let b = store
         .read_memory(mem, u64::from(ptr), 2)
         .map_err(|e| ComponentError::canon(format!("memory read u16 failed: {e}")))?;
@@ -1878,6 +1954,7 @@ fn read_u16(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u16> {
 }
 
 fn read_u32(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u32> {
+    checked_range_end(ptr, 4)?;
     let b = store
         .read_memory(mem, u64::from(ptr), 4)
         .map_err(|e| ComponentError::canon(format!("memory read u32 failed: {e}")))?;
@@ -1885,6 +1962,7 @@ fn read_u32(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u32> {
 }
 
 fn read_u64(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u64> {
+    checked_range_end(ptr, 8)?;
     let b = store
         .read_memory(mem, u64::from(ptr), 8)
         .map_err(|e| ComponentError::canon(format!("memory read u64 failed: {e}")))?;
@@ -1894,6 +1972,7 @@ fn read_u64(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u64> {
 }
 
 fn write_bytes(store: &mut Store, mem: Memory, ptr: u32, data: &[u8]) -> ComponentResult<()> {
+    checked_range_end(ptr, data.len() as u64)?;
     store
         .write_memory(mem, u64::from(ptr), data)
         .map_err(|e| ComponentError::canon(format!("memory write failed: {e}")))
@@ -1954,7 +2033,10 @@ fn load_flags_mem(
     let count = flags_u32_count(num_flags);
     let mut words = Vec::with_capacity(count);
     for i in 0..count {
-        let mut w = read_u32(store, mem, ptr + (i as u32) * 4)?;
+        let idx =
+            u32::try_from(i).map_err(|_| ComponentError::canon("flags word index overflow"))?;
+        let word_ptr = checked_elem_ptr(ptr, idx, 4)?;
+        let mut w = read_u32(store, mem, word_ptr)?;
         if i + 1 == count {
             let rem = num_flags % 32;
             if rem != 0 {
@@ -1996,6 +2078,9 @@ fn store_flags_mem(
     }
     let count = flags_u32_count(num_flags);
     for i in 0..count {
+        let idx =
+            u32::try_from(i).map_err(|_| ComponentError::canon("flags word index overflow"))?;
+        let word_ptr = checked_elem_ptr(ptr, idx, 4)?;
         let mut w = words.get(i).copied().unwrap_or(0);
         if i + 1 == count {
             let rem = num_flags % 32;
@@ -2003,7 +2088,7 @@ fn store_flags_mem(
                 w &= (1u32 << rem) - 1;
             }
         }
-        write_bytes(store, mem, ptr + (i as u32) * 4, &w.to_le_bytes())?;
+        write_bytes(store, mem, word_ptr, &w.to_le_bytes())?;
     }
     Ok(())
 }
@@ -2113,4 +2198,40 @@ fn coerce_flat_to_joined(
 /// Ensures [`VariantCase`] stays cleanly referenced by layout helpers.
 pub fn variant_cases_payload_offset(cases: &[VariantCase]) -> ComponentResult<u32> {
     variant_payload_offset(cases.len(), cases.iter().map(|c| c.ty.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_elem_ptr, checked_ptr_add, checked_range_end};
+    use crate::types::ComponentErrorKind;
+
+    #[test]
+    fn checked_pointer_helpers_reject_32bit_wraparound() {
+        assert_eq!(checked_ptr_add(u32::MAX - 4, 4).unwrap(), u32::MAX);
+        assert_eq!(
+            checked_ptr_add(u32::MAX - 3, 4).unwrap_err().kind,
+            ComponentErrorKind::CanonicalAbi
+        );
+
+        assert_eq!(checked_elem_ptr(0xFFFF_FFF0, 3, 4).unwrap(), 0xFFFF_FFFC);
+        assert_eq!(
+            checked_elem_ptr(0xFFFF_FFF0, 4, 4).unwrap_err().kind,
+            ComponentErrorKind::CanonicalAbi
+        );
+        assert_eq!(
+            checked_elem_ptr(0x1000, u32::MAX, 4).unwrap_err().kind,
+            ComponentErrorKind::CanonicalAbi
+        );
+
+        // Exact end of 4 GiB 32-bit address space is valid (`0x1_0000_0000`), one byte past is rejected.
+        assert_eq!(checked_range_end(0xFFFF_FFF8, 8).unwrap(), 1u64 << 32);
+        assert_eq!(
+            checked_range_end(0xFFFF_FFF8, 9).unwrap_err().kind,
+            ComponentErrorKind::CanonicalAbi
+        );
+        assert_eq!(
+            checked_range_end(u32::MAX, 2).unwrap_err().kind,
+            ComponentErrorKind::CanonicalAbi
+        );
+    }
 }
