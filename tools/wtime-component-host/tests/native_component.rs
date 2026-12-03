@@ -3817,7 +3817,22 @@ fn wasi_p2_open_at_succeeds_at_exact_handle_limit_and_does_not_leak_fd_on_retptr
     // Part B: Lowered `open-at` with OOB retptr traps cleanly AND drops the newly returned
     // descriptor (running its store-aware `fd_close` destructor -> zero handle or OS FD leak)!
     #[cfg(target_os = "linux")]
-    let fds_before = fs::read_dir("/proc/self/fd").unwrap().count();
+    let count_test_file_fds = || -> usize {
+        let target_file = dir.join("a.txt");
+        let target_canon = fs::canonicalize(&target_file).unwrap_or_else(|_| target_file.clone());
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                fs::read_link(entry.path())
+                    .ok()
+                    .is_some_and(|link| link == target_file || link == target_canon)
+            })
+            .count()
+    };
+
+    #[cfg(target_os = "linux")]
+    assert_eq!(count_test_file_fds(), 0);
 
     for _ in 0..32 {
         let err = inst
@@ -3839,13 +3854,11 @@ fn wasi_p2_open_at_succeeds_at_exact_handle_limit_and_does_not_leak_fd_on_retptr
     }
 
     #[cfg(target_os = "linux")]
-    {
-        let fds_after = fs::read_dir("/proc/self/fd").unwrap().count();
-        assert!(
-            fds_after <= fds_before + 2,
-            "OOB return-area traps leaked OS FDs: before={fds_before}, after={fds_after}"
-        );
-    }
+    assert_eq!(
+        count_test_file_fds(),
+        0,
+        "OOB return-area traps leaked OS FDs for test file"
+    );
 
     // Subsequent valid open-at still succeeds!
     inst.call(
@@ -3855,6 +3868,12 @@ fn wasi_p2_open_at_succeeds_at_exact_handle_limit_and_does_not_leak_fd_on_retptr
     )
     .unwrap();
     assert_eq!(inst.resources().lock().unwrap().live_count(), 2);
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        count_test_file_fds(),
+        1,
+        "valid open-into must hold exactly one OS FD for test file"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
