@@ -122,7 +122,10 @@ pub fn alignment(ty: &ValType) -> u32 {
         | ValType::String
         | ValType::List(_)
         | ValType::Own(_)
-        | ValType::Borrow(_) => 4,
+        | ValType::Borrow(_)
+        | ValType::Future(_)
+        | ValType::Stream(_)
+        | ValType::ErrorContext => 4,
         ValType::S64 | ValType::U64 | ValType::F64 => 8,
         ValType::Record(fields) => fields.iter().map(|(_, t)| alignment(t)).max().unwrap_or(1),
         ValType::Tuple(elems) => elems.iter().map(alignment).max().unwrap_or(1),
@@ -199,7 +202,10 @@ pub fn byte_size(ty: &ValType) -> ComponentResult<u32> {
         | ValType::F32
         | ValType::Char
         | ValType::Own(_)
-        | ValType::Borrow(_) => Ok(4),
+        | ValType::Borrow(_)
+        | ValType::Future(_)
+        | ValType::Stream(_)
+        | ValType::ErrorContext => Ok(4),
         ValType::S64 | ValType::U64 | ValType::F64 | ValType::String | ValType::List(_) => Ok(8),
         ValType::Record(fields) => Ok(elem_offsets(fields.iter().map(|(_, t)| t))?.1),
         ValType::Tuple(elems) => Ok(elem_offsets(elems.iter())?.1),
@@ -283,7 +289,10 @@ pub fn flat_types(ty: &ValType) -> Vec<CoreValType> {
         | ValType::Char
         | ValType::Enum(_)
         | ValType::Own(_)
-        | ValType::Borrow(_) => vec![CoreValType::I32],
+        | ValType::Borrow(_)
+        | ValType::Future(_)
+        | ValType::Stream(_)
+        | ValType::ErrorContext => vec![CoreValType::I32],
         ValType::S64 | ValType::U64 => vec![CoreValType::I64],
         ValType::F32 => vec![CoreValType::F32],
         ValType::F64 => vec![CoreValType::F64],
@@ -356,6 +365,65 @@ pub fn core_func_type_for_lower(func_ty: &ComponentFuncType) -> CoreFuncType {
 pub fn core_func_type_for_post_return(func_ty: &ComponentFuncType) -> CoreFuncType {
     let lift_sig = core_func_type_for_lift(func_ty);
     CoreFuncType::new(lift_sig.results, Vec::new())
+}
+
+/// Computes the core WebAssembly function signature expected for an async `canon lift` of `func_ty`.
+///
+/// With a `callback` function, the lifted entry point returns a single `i32` callback status code;
+/// without a callback (stackful async), it returns no core values and delivers results via `task.return`.
+pub fn core_func_type_for_async_lift(
+    func_ty: &ComponentFuncType,
+    has_callback: bool,
+) -> CoreFuncType {
+    let flat_params: Vec<CoreValType> = func_ty
+        .params
+        .iter()
+        .flat_map(|(_, t)| flat_types(t))
+        .collect();
+    let params = if flat_params.len() > MAX_FLAT_PARAMS {
+        vec![CoreValType::I32]
+    } else {
+        flat_params
+    };
+    let results = if has_callback {
+        vec![CoreValType::I32]
+    } else {
+        Vec::new()
+    };
+    CoreFuncType::new(params, results)
+}
+
+/// Computes the core WebAssembly function signature exposed by an async `canon lower` of `func_ty`.
+///
+/// Flattened parameters (or a single spilled `i32` pointer) are followed by an optional `i32`
+/// return pointer whenever `func_ty.result` is present, and the call returns a packed `i32`
+/// subtask status/handle code.
+pub fn core_func_type_for_async_lower(func_ty: &ComponentFuncType) -> CoreFuncType {
+    let flat_params: Vec<CoreValType> = func_ty
+        .params
+        .iter()
+        .flat_map(|(_, t)| flat_types(t))
+        .collect();
+    let mut params = if flat_params.len() > MAX_FLAT_PARAMS {
+        vec![CoreValType::I32]
+    } else {
+        flat_params
+    };
+    if func_ty.result.is_some() {
+        params.push(CoreValType::I32);
+    }
+    CoreFuncType::new(params, vec![CoreValType::I32])
+}
+
+/// Computes the core WebAssembly function signature of `canon task.return` for `result_ty`.
+pub fn core_func_type_for_task_return(result_ty: Option<&ValType>) -> CoreFuncType {
+    let flat_params = result_ty.map_or_else(Vec::new, flat_types);
+    let params = if flat_params.len() > MAX_FLAT_PARAMS {
+        vec![CoreValType::I32]
+    } else {
+        flat_params
+    };
+    CoreFuncType::new(params, Vec::new())
 }
 
 // -----------------------------------------------------------------------------
@@ -848,6 +916,11 @@ pub fn lift_flat(
             borrow_scope.record_direct_lend(owner_id);
             Ok(ComponentVal::Borrow(handle))
         }
+        ValType::Future(_) => Ok(ComponentVal::Future(expect_i32(cursor.next_val()?)? as u32)),
+        ValType::Stream(_) => Ok(ComponentVal::Stream(expect_i32(cursor.next_val()?)? as u32)),
+        ValType::ErrorContext => Ok(ComponentVal::ErrorContext(
+            expect_i32(cursor.next_val()?)? as u32
+        )),
     }
 }
 
@@ -1048,6 +1121,11 @@ pub fn lower_flat(
             }
             let core_val = lower_borrow_handle(resources, borrow_scope, *type_id, h.table_id)?;
             out.push(Value::I32(core_val as i32));
+        }
+        (ValType::Future(_), ComponentVal::Future(h))
+        | (ValType::Stream(_), ComponentVal::Stream(h))
+        | (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
+            out.push(Value::I32(*h as i32));
         }
         _ => {
             return Err(ComponentError::canon(format!(
@@ -1321,6 +1399,9 @@ pub fn load_from_memory(
             borrow_scope.record_direct_lend(owner_id);
             Ok(ComponentVal::Borrow(handle))
         }
+        ValType::Future(_) => Ok(ComponentVal::Future(read_u32(store, mem, ptr)?)),
+        ValType::Stream(_) => Ok(ComponentVal::Stream(read_u32(store, mem, ptr)?)),
+        ValType::ErrorContext => Ok(ComponentVal::ErrorContext(read_u32(store, mem, ptr)?)),
     }
 }
 
@@ -1523,6 +1604,11 @@ pub fn store_to_memory(
             let core_val = lower_borrow_handle(resources, borrow_scope, *type_id, h.table_id)?;
             write_bytes(store, mem, ptr, &core_val.to_le_bytes())
         }
+        (ValType::Future(_), ComponentVal::Future(h))
+        | (ValType::Stream(_), ComponentVal::Stream(h))
+        | (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
+            write_bytes(store, mem, ptr, &h.to_le_bytes())
+        }
         _ => Err(ComponentError::canon(format!(
             "value/type mismatch storing {ty:?} to linear memory"
         ))),
@@ -1533,7 +1619,7 @@ pub fn store_to_memory(
 // String & List Memory Helpers
 // -----------------------------------------------------------------------------
 
-fn load_string(
+pub(crate) fn load_string(
     store: &Store,
     opts: &CanonRuntimeOptions,
     ptr: u32,
@@ -1806,7 +1892,7 @@ fn store_list(
     Ok((ptr, len))
 }
 
-fn alloc_guest(
+pub(crate) fn alloc_guest(
     store: &mut Store,
     opts: &CanonRuntimeOptions,
     align: u32,
@@ -1876,7 +1962,7 @@ fn checked_ptr_add(ptr: u32, offset: u32) -> ComponentResult<u32> {
 }
 
 #[inline]
-fn checked_elem_ptr(base: u32, index: u32, elem_size: u32) -> ComponentResult<u32> {
+pub(crate) fn checked_elem_ptr(base: u32, index: u32, elem_size: u32) -> ComponentResult<u32> {
     let byte_offset = u64::from(index)
         .checked_mul(u64::from(elem_size))
         .ok_or_else(|| ComponentError::canon("Canonical ABI element offset overflow"))?;
@@ -1908,7 +1994,7 @@ fn require_memory(store: &Store, opts: &CanonRuntimeOptions) -> ComponentResult<
     Ok(mem)
 }
 
-fn check_aligned_range(
+pub(crate) fn check_aligned_range(
     store: &Store,
     mem: Memory,
     ptr: u32,
@@ -1971,7 +2057,12 @@ fn read_u64(store: &Store, mem: Memory, ptr: u32) -> ComponentResult<u64> {
     ]))
 }
 
-fn write_bytes(store: &mut Store, mem: Memory, ptr: u32, data: &[u8]) -> ComponentResult<()> {
+pub(crate) fn write_bytes(
+    store: &mut Store,
+    mem: Memory,
+    ptr: u32,
+    data: &[u8],
+) -> ComponentResult<()> {
     checked_range_end(ptr, data.len() as u64)?;
     store
         .write_memory(mem, u64::from(ptr), data)

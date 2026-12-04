@@ -50,6 +50,8 @@ pub struct WitDocument {
     pub interfaces: BTreeMap<String, InstanceType>,
     /// Resolved worlds keyed by world name, represented as [`ComponentType::Component`].
     pub worlds: BTreeMap<String, ComponentType>,
+    /// Named types declared or `use`d directly inside each world body, keyed by world name.
+    pub world_types: BTreeMap<String, BTreeMap<String, ComponentType>>,
 }
 
 impl WitDocument {
@@ -61,6 +63,11 @@ impl WitDocument {
     /// Looks up a parsed world by name (e.g. `"command"`).
     pub fn world(&self, name: &str) -> Option<&ComponentType> {
         self.worlds.get(name)
+    }
+
+    /// Looks up named types declared inside a parsed world by world name.
+    pub fn world_types(&self, name: &str) -> Option<&BTreeMap<String, ComponentType>> {
+        self.world_types.get(name)
     }
 
     /// Converts every interface and world into top-level [`ComponentType`] entries keyed by
@@ -656,8 +663,11 @@ impl<'a> Parser<'a> {
                 doc.interfaces.insert(name, iface);
             } else if self.eat_keyword("world") {
                 let name = self.expect_ident()?;
-                let world = self.parse_world_body()?;
-                doc.worlds.insert(name, world);
+                let (world, types) = self.parse_world_body()?;
+                doc.worlds.insert(name.clone(), world);
+                if !types.is_empty() {
+                    doc.world_types.insert(name, types);
+                }
             } else if self.eat_keyword("use") {
                 // Top-level use alias (`use pkg/iface as alias;`)
                 let _path = self.parse_use_path()?;
@@ -771,11 +781,12 @@ impl<'a> Parser<'a> {
             let name = self.expect_ident()?;
             self.parse_resource_item(&name, iface)?;
         } else {
-            // Function item: `name: func(...) -> ...;`
+            // Function item: `name: [async] func(...) -> ...;`
             let name = self.expect_ident()?;
             self.expect(TokenKind::Colon)?;
+            let is_async = self.eat_keyword("async");
             self.expect_keyword("func")?;
-            let fty = self.parse_func_sig(&iface.types)?;
+            let fty = self.parse_func_sig(&iface.types, is_async)?;
             self.expect(TokenKind::Semicolon)?;
             iface.funcs.insert(name, fty);
         }
@@ -814,26 +825,38 @@ impl<'a> Parser<'a> {
                 let item_name = self.expect_ident()?;
                 self.expect(TokenKind::Colon)?;
                 if self.eat_keyword("static") {
+                    let is_async = self.eat_keyword("async");
                     self.expect_keyword("func")?;
-                    let sig = self.parse_func_sig(&iface.types)?;
+                    let sig = self.parse_func_sig(&iface.types, is_async)?;
                     self.expect(TokenKind::Semicolon)?;
                     let sname = format!("[static]{res_name}.{item_name}");
                     iface.funcs.insert(sname, sig);
                 } else {
-                    self.expect_keyword("func")?;
-                    let mut sig = self.parse_func_sig(&iface.types)?;
-                    self.expect(TokenKind::Semicolon)?;
-                    sig.params
-                        .insert(0, ("self".to_owned(), ValType::Borrow(res_id)));
-                    let mname = format!("[method]{res_name}.{item_name}");
-                    iface.funcs.insert(mname, sig);
+                    let is_async = self.eat_keyword("async");
+                    if self.eat_keyword("static") {
+                        self.expect_keyword("func")?;
+                        let sig = self.parse_func_sig(&iface.types, is_async)?;
+                        self.expect(TokenKind::Semicolon)?;
+                        let sname = format!("[static]{res_name}.{item_name}");
+                        iface.funcs.insert(sname, sig);
+                    } else {
+                        self.expect_keyword("func")?;
+                        let mut sig = self.parse_func_sig(&iface.types, is_async)?;
+                        self.expect(TokenKind::Semicolon)?;
+                        sig.params
+                            .insert(0, ("self".to_owned(), ValType::Borrow(res_id)));
+                        let mname = format!("[method]{res_name}.{item_name}");
+                        iface.funcs.insert(mname, sig);
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    fn parse_world_body(&mut self) -> ComponentResult<ComponentType> {
+    fn parse_world_body(
+        &mut self,
+    ) -> ComponentResult<(ComponentType, BTreeMap<String, ComponentType>)> {
         self.expect(TokenKind::LBrace)?;
         let mut type_env = BTreeMap::new();
         let mut imports = BTreeMap::new();
@@ -897,22 +920,28 @@ impl<'a> Parser<'a> {
             }
         }
 
-        Ok(ComponentType::Component { imports, exports })
+        Ok((ComponentType::Component { imports, exports }, type_env))
     }
 
     fn parse_world_extern(
         &mut self,
         type_env: &BTreeMap<String, ComponentType>,
     ) -> ComponentResult<(String, ComponentType)> {
-        // Distinguish `name: func(...)` / `name: interface { ... }` from `pkg:name/iface@ver;`
+        // Distinguish `name: [async] func(...)` / `name: interface { ... }` from `pkg:name/iface@ver;`
         let is_named_inline = matches!(self.peek_at(1).kind, TokenKind::Colon)
-            && (matches!(&self.peek_at(2).kind, TokenKind::Ident(k) if k == "func" || k == "interface"));
+            && (matches!(
+                &self.peek_at(2).kind,
+                TokenKind::Ident(k) if k == "func" || k == "interface"
+            ) || (matches!(&self.peek_at(2).kind, TokenKind::Ident(k) if k == "async")
+                && matches!(&self.peek_at(3).kind, TokenKind::Ident(k) if k == "func")));
 
         if is_named_inline {
             let name = self.expect_ident()?;
             self.expect(TokenKind::Colon)?;
-            if self.eat_keyword("func") {
-                let fty = self.parse_func_sig(type_env)?;
+            let is_async = self.eat_keyword("async");
+            if is_async || self.is_keyword("func") {
+                self.expect_keyword("func")?;
+                let fty = self.parse_func_sig(type_env, is_async)?;
                 self.expect(TokenKind::Semicolon)?;
                 return Ok((name, ComponentType::Func(fty)));
             }
@@ -1045,6 +1074,7 @@ impl<'a> Parser<'a> {
     fn parse_func_sig(
         &mut self,
         type_env: &BTreeMap<String, ComponentType>,
+        is_async: bool,
     ) -> ComponentResult<ComponentFuncType> {
         let params = self.parse_param_list(type_env)?;
         let result = if self.eat(TokenKind::Arrow) {
@@ -1063,7 +1093,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Ok(ComponentFuncType::new(params, result))
+        Ok(ComponentFuncType::new(params, result).with_async(is_async))
     }
 
     fn parse_valtype(
@@ -1165,6 +1195,25 @@ impl<'a> Parser<'a> {
                 let id = resolve_resource_id(&rname, type_env, tok.offset)?;
                 Ok(ValType::Borrow(id))
             }
+            "future" => {
+                if self.eat(TokenKind::LAngle) {
+                    let inner = self.parse_valtype(type_env)?;
+                    self.expect(TokenKind::RAngle)?;
+                    Ok(ValType::future(Some(inner)))
+                } else {
+                    Ok(ValType::future(None))
+                }
+            }
+            "stream" => {
+                if self.eat(TokenKind::LAngle) {
+                    let inner = self.parse_valtype(type_env)?;
+                    self.expect(TokenKind::RAngle)?;
+                    Ok(ValType::stream(Some(inner)))
+                } else {
+                    Ok(ValType::stream(None))
+                }
+            }
+            "error-context" => Ok(ValType::ErrorContext),
             other => resolve_named_type(other, type_env, tok.offset),
         }
     }

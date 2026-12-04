@@ -98,6 +98,12 @@ pub enum ComponentVal {
     Own(ResourceHandle),
     /// Borrowed resource handle (`borrow<R>`).
     Borrow(ResourceHandle),
+    /// Component Model Async future handle (`future` / `future<T>`).
+    Future(u32),
+    /// Component Model Async stream handle (`stream` / `stream<T>`).
+    Stream(u32),
+    /// Component Model Async opaque error context handle (`error-context`).
+    ErrorContext(u32),
 }
 
 impl ComponentVal {
@@ -234,6 +240,9 @@ impl ComponentVal {
             }
             (Self::Own(h), ValType::Own(id)) => h.owned && h.type_id == *id,
             (Self::Borrow(h), ValType::Borrow(id)) => h.type_id == *id,
+            (Self::Future(_), ValType::Future(_))
+            | (Self::Stream(_), ValType::Stream(_))
+            | (Self::ErrorContext(_), ValType::ErrorContext) => true,
             _ => false,
         }
     }

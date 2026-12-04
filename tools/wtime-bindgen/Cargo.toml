@@ -1,0 +1,18 @@
+[package]
+name = "wtime-bindgen"
+version = "0.4.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.99"
+publish = false
+description = "Zero-dependency WIT-to-Rust host trait and TypedComponentFunc bindings generator for wtime-component-host"
+
+# Standalone tool crate, excluded from the zero-dependency core workspace.
+[workspace]
+
+[[bin]]
+name = "wtime-bindgen"
+path = "src/main.rs"
+
+[dependencies]
+wtime-component = { path = "../wtime-component" }

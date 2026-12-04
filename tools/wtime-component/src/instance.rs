@@ -3,20 +3,31 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use wtime_runtime::{External, Func, Global, Linker, Memory, Module, Store, Table, Value};
+use wtime_runtime::{
+    External, Func, Global, Linker, Memory, Module, RunOutcome, Store, Table, Value,
+};
 use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
+use crate::async_abi::{
+    AsyncEventCode, AsyncResultCode, AsyncStateTable, SubtaskState, pack_handle_pair,
+};
 use crate::binary::{
-    DecodedComponent, DecodedSection, decode_and_validate, validate_canon_options,
+    DecodedComponent, DecodedSection, decode_and_validate, validate_async_builtin_options,
+    validate_canon_options,
 };
 use crate::canon::{
-    CanonRuntimeOptions, core_func_type_for_lower, ensure_memory32, invoke_lifted,
-    lift_lowered_args, lower_lowered_result,
+    CanonRuntimeOptions, FlatCursor, MAX_FLAT_PARAMS, alignment, alloc_guest, byte_size,
+    check_aligned_range, checked_elem_ptr, core_func_type_for_async_lower,
+    core_func_type_for_lower, core_func_type_for_task_return, ensure_memory32, flat_types,
+    invoke_lifted, lift_flat, lift_lowered_args, load_from_memory, load_string, lower_flat,
+    lower_lowered_result, store_to_memory, write_bytes,
 };
 use crate::linker::{
     ComponentLinker, HostCallContext, HostFunc, HostInstance, func_types_compatible,
 };
-use crate::resource::{ActiveCallScope, ResourceDestructor, ResourceTable, fresh_resource_type_id};
+use crate::resource::{
+    ActiveCallScope, CallBorrowScope, ResourceDestructor, ResourceTable, fresh_resource_type_id,
+};
 use crate::types::{
     Alias, CanonFunc, ComponentError, ComponentFuncType, ComponentLimits, ComponentResult,
     ComponentType, CoreInstanceExpr, CoreSort, CoreType, ExternDesc, InstanceExpr,
@@ -68,11 +79,17 @@ pub enum ComponentFunc {
         /// Underlying guest core WebAssembly function.
         core_func: Func,
         /// Component function signature.
-        ty: ComponentFuncType,
+        ty: Box<ComponentFuncType>,
         /// Resolved canonical options (memory, realloc, post-return, string encoding).
-        opts: CanonRuntimeOptions,
+        opts: Box<CanonRuntimeOptions>,
         /// Shared component resource table.
         resources: Arc<Mutex<ResourceTable>>,
+        /// `true` when lifted with the `async` canonical option.
+        is_async: bool,
+        /// Optional core callback function when lifted with `async` + `callback`.
+        callback: Option<Func>,
+        /// Shared Component Model Async handle table for this component instance.
+        async_state: Arc<Mutex<AsyncStateTable>>,
     },
 }
 
@@ -102,7 +119,18 @@ impl ComponentFunc {
                 ty,
                 opts,
                 resources: res,
+                is_async: false,
+                ..
             } => invoke_lifted(store, *core_func, ty, opts, res, args),
+            Self::Lifted {
+                core_func,
+                ty,
+                opts,
+                resources: res,
+                is_async: true,
+                async_state,
+                ..
+            } => invoke_async_lifted(store, *core_func, ty, opts, res, async_state, args),
         }
     }
 }
@@ -179,11 +207,13 @@ impl ComponentInstanceBag {
     }
 }
 
-/// An instantiated WebAssembly Component bound to a [`Store`] and [`ResourceTable`].
+/// An instantiated WebAssembly Component bound to a [`Store`], [`ResourceTable`], and
+/// [`AsyncStateTable`].
 #[derive(Clone)]
 pub struct ComponentInstance {
     exports: ComponentInstanceBag,
     resources: Arc<Mutex<ResourceTable>>,
+    async_state: Arc<Mutex<AsyncStateTable>>,
 }
 
 impl std::fmt::Debug for ComponentInstance {
@@ -198,6 +228,12 @@ impl ComponentInstance {
     /// Returns the shared [`ResourceTable`] backing all resources in this component instance.
     pub fn resources(&self) -> &Arc<Mutex<ResourceTable>> {
         &self.resources
+    }
+
+    /// Returns the shared [`AsyncStateTable`] backing Component Model Async handles in this
+    /// component instance.
+    pub fn async_state(&self) -> &Arc<Mutex<AsyncStateTable>> {
+        &self.async_state
     }
 
     /// Returns the top-level export bag of this component instance.
@@ -327,6 +363,10 @@ pub(crate) fn instantiate_with_linker(
         table.register_type(hr.type_id, Some(hr.name), false, hr.dtor);
     }
     let resources = Arc::new(Mutex::new(table));
+    let async_state = Arc::new(Mutex::new(AsyncStateTable::new(
+        limits.max_resource_handles,
+        limits.max_list_elements.min(65_536),
+    )));
 
     let mut bindings = BTreeMap::new();
     for (name, hf) in &linker.funcs {
@@ -360,11 +400,16 @@ pub(crate) fn instantiate_with_linker(
         component.decoded(),
         &bindings,
         &resources,
+        &async_state,
         &mut outer,
         limits,
     )?;
 
-    Ok(ComponentInstance { exports, resources })
+    Ok(ComponentInstance {
+        exports,
+        resources,
+        async_state,
+    })
 }
 
 fn host_instance_to_bag(hi: &HostInstance) -> ComponentInstanceBag {
@@ -414,12 +459,14 @@ fn resolved_type_to_export(rt: &ResolvedType) -> ComponentExport {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_component(
     linker: &ComponentLinker,
     store: &mut Store,
     decoded: &DecodedComponent,
     imports: &BTreeMap<String, ImportBinding>,
     resources: &Arc<Mutex<ResourceTable>>,
+    async_state: &Arc<Mutex<AsyncStateTable>>,
     outer: &mut Vec<EvalScope>,
     limits: ComponentLimits,
 ) -> ComponentResult<ComponentInstanceBag> {
@@ -528,6 +575,7 @@ fn eval_component(
                                 &nested,
                                 &nested_imports,
                                 resources,
+                                async_state,
                                 outer,
                                 limits,
                             );
@@ -559,7 +607,7 @@ fn eval_component(
             }
             DecodedSection::Canonicals(canons) => {
                 for canon in canons {
-                    eval_canon(canon, &mut scope, store, resources, limits)?;
+                    eval_canon(canon, &mut scope, store, resources, async_state, limits)?;
                 }
             }
             DecodedSection::Start(start) => {
@@ -1035,7 +1083,7 @@ fn resolve_raw_func_type(
         }
         Some(ValType::Record(fields))
     };
-    Ok(ComponentFuncType::new(params, result))
+    Ok(ComponentFuncType::new(params, result).with_async(rf.is_async))
 }
 
 fn resolve_raw_type(
@@ -1098,6 +1146,21 @@ fn resolve_raw_type(
                     let res_id = expect_resource_type(scope, *idx)?;
                     ValType::Borrow(res_id)
                 }
+                RawDefinedType::Future(payload) => {
+                    let inner = match payload {
+                        Some(t) => Some(resolve_valtype(*t, scope)?),
+                        None => None,
+                    };
+                    ValType::future(inner)
+                }
+                RawDefinedType::Stream(payload) => {
+                    let inner = match payload {
+                        Some(t) => Some(resolve_valtype(*t, scope)?),
+                        None => None,
+                    };
+                    ValType::stream(inner)
+                }
+                RawDefinedType::ErrorContext => ValType::ErrorContext,
             };
             Ok(ResolvedType::Val(vt))
         }
@@ -1128,11 +1191,155 @@ fn expect_resource_type(scope: &EvalScope, idx: u32) -> ComponentResult<Resource
     }
 }
 
+fn expect_stream_elem_type(scope: &EvalScope, idx: u32) -> ComponentResult<Option<ValType>> {
+    match scope.types.get(idx as usize) {
+        Some(ResolvedType::Val(ValType::Stream(inner))) => Ok(inner.as_deref().cloned()),
+        _ => Err(ComponentError::validation(format!(
+            "type index {idx} is not a stream type"
+        ))),
+    }
+}
+
+fn expect_future_elem_type(scope: &EvalScope, idx: u32) -> ComponentResult<Option<ValType>> {
+    match scope.types.get(idx as usize) {
+        Some(ResolvedType::Val(ValType::Future(inner))) => Ok(inner.as_deref().cloned()),
+        _ => Err(ComponentError::validation(format!(
+            "type index {idx} is not a future type"
+        ))),
+    }
+}
+
+fn resolve_runtime_opts(
+    store: &Store,
+    scope: &EvalScope,
+    validated: crate::types::CanonOptions,
+    limits: ComponentLimits,
+) -> ComponentResult<CanonRuntimeOptions> {
+    let memory = match validated.memory {
+        Some(m) => {
+            let mem = scope.core_memories[m as usize];
+            ensure_memory32(store, mem).map_err(|e| ComponentError::validation(e.message))?;
+            Some(mem)
+        }
+        None => None,
+    };
+    Ok(CanonRuntimeOptions {
+        encoding: validated.encoding,
+        memory,
+        realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
+        post_return: validated.post_return.map(|f| scope.core_funcs[f as usize]),
+        limits,
+    })
+}
+
+fn invoke_async_lifted(
+    store: &mut Store,
+    core_func: Func,
+    func_ty: &ComponentFuncType,
+    opts: &CanonRuntimeOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    async_state: &Arc<Mutex<AsyncStateTable>>,
+    args: &[ComponentVal],
+) -> ComponentResult<Option<ComponentVal>> {
+    if args.len() != func_ty.params.len() {
+        return Err(ComponentError::canon(format!(
+            "argument count mismatch: expected {}, got {}",
+            func_ty.params.len(),
+            args.len()
+        )));
+    }
+
+    if let Ok(mut guard) = async_state.lock() {
+        let _ = guard.take_task_return();
+    }
+
+    let mut borrow_guard = ActiveCallScope::new(Arc::clone(resources));
+    let flat_param_types: Vec<CoreValType> = func_ty
+        .params
+        .iter()
+        .flat_map(|(_, t)| flat_types(t))
+        .collect();
+
+    let core_args = if flat_param_types.len() > MAX_FLAT_PARAMS {
+        let param_tys: Vec<ValType> = func_ty.params.iter().map(|(_, t)| t.clone()).collect();
+        let tuple_ty = ValType::Tuple(param_tys);
+        let tuple_val = ComponentVal::Tuple(args.to_vec());
+        let size = byte_size(&tuple_ty)?;
+        let align = alignment(&tuple_ty);
+        let ptr = alloc_guest(store, opts, align, size)?;
+        store_to_memory(
+            store,
+            opts,
+            resources,
+            borrow_guard.scope_mut(),
+            ptr,
+            &tuple_ty,
+            &tuple_val,
+        )?;
+        vec![Value::I32(ptr as i32)]
+    } else {
+        let mut out = Vec::with_capacity(flat_param_types.len());
+        for ((_, ty), val) in func_ty.params.iter().zip(args.iter()) {
+            lower_flat(
+                store,
+                opts,
+                resources,
+                borrow_guard.scope_mut(),
+                ty,
+                val,
+                &mut out,
+            )?;
+        }
+        out
+    };
+
+    match store.invoke(core_func, &core_args)? {
+        RunOutcome::Returned(_) => {}
+        RunOutcome::Exception(exn) => {
+            return Err(ComponentError::canon(format!(
+                "uncaught WebAssembly exception in async lift: {exn:?}"
+            )));
+        }
+        RunOutcome::Suspended { tag, .. } => {
+            return Err(ComponentError::canon(format!(
+                "async component call suspended on unhandled tag {tag:?}"
+            )));
+        }
+    }
+
+    borrow_guard.release();
+
+    let returned = async_state
+        .lock()
+        .map_err(|_| ComponentError::resource("async state lock poisoned"))?
+        .take_task_return();
+
+    match (returned, &func_ty.result) {
+        (Some(val), _) => Ok(val),
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(ComponentError::canon(
+            "async lifted function returned without invoking task.return",
+        )),
+    }
+}
+
+fn expect_i32_arg(args: &[Value], idx: usize, context: &str) -> Result<i32, wtime_runtime::Error> {
+    match args.get(idx) {
+        Some(Value::I32(v)) => Ok(*v),
+        _ => Err(ComponentError::canon(format!(
+            "{context} expected i32 argument at position {idx}"
+        ))
+        .into_runtime_error()),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn eval_canon(
     canon: &CanonFunc,
     scope: &mut EvalScope,
     store: &mut Store,
     resources: &Arc<Mutex<ResourceTable>>,
+    async_state: &Arc<Mutex<AsyncStateTable>>,
     limits: ComponentLimits,
 ) -> ComponentResult<()> {
     match canon {
@@ -1155,27 +1362,15 @@ fn eval_canon(
                     )));
                 }
             };
-            let memory = match validated.memory {
-                Some(m) => {
-                    let mem = scope.core_memories[m as usize];
-                    ensure_memory32(store, mem)
-                        .map_err(|e| ComponentError::validation(e.message))?;
-                    Some(mem)
-                }
-                None => None,
-            };
-            let runtime_opts = CanonRuntimeOptions {
-                encoding: validated.encoding,
-                memory,
-                realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
-                post_return: validated.post_return.map(|f| scope.core_funcs[f as usize]),
-                limits,
-            };
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
             let func = ComponentFunc::Lifted {
                 core_func: scope.core_funcs[*core_func as usize],
-                ty,
-                opts: runtime_opts,
+                ty: Box::new(ty),
+                opts: Box::new(runtime_opts),
                 resources: Arc::clone(resources),
+                is_async: validated.is_async,
+                callback: validated.callback.map(|f| scope.core_funcs[f as usize]),
+                async_state: Arc::clone(async_state),
             };
             scope.funcs.push(func);
         }
@@ -1188,51 +1383,134 @@ fn eval_canon(
             )?;
             let target = scope.funcs[*func as usize].clone();
             let func_ty = target.ty().clone();
-            let memory = match validated.memory {
-                Some(m) => {
-                    let mem = scope.core_memories[m as usize];
-                    ensure_memory32(store, mem)
-                        .map_err(|e| ComponentError::validation(e.message))?;
-                    Some(mem)
-                }
-                None => None,
-            };
-            let runtime_opts = CanonRuntimeOptions {
-                encoding: validated.encoding,
-                memory,
-                realloc: validated.realloc.map(|f| scope.core_funcs[f as usize]),
-                post_return: None,
-                limits,
-            };
-            let core_sig = core_func_type_for_lower(&func_ty);
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
             let res_handle = Arc::clone(resources);
-            let core_fn =
-                store.create_host_func_with_caller(core_sig, move |caller, core_args| {
-                    let mut borrow_guard = ActiveCallScope::new(Arc::clone(&res_handle));
-                    let (lifted_args, retptr) = lift_lowered_args(
-                        caller.store(),
-                        &func_ty,
-                        &runtime_opts,
-                        &res_handle,
-                        borrow_guard.scope_mut(),
-                        core_args,
-                    )
-                    .map_err(ComponentError::into_runtime_error)?;
-                    let result = target
-                        .call(caller.store(), &res_handle, &lifted_args)
+            if validated.is_async {
+                let core_sig = core_func_type_for_async_lower(&func_ty);
+                let core_fn =
+                    store.create_host_func_with_caller(core_sig, move |caller, core_args| {
+                        let mut borrow_guard = ActiveCallScope::new(Arc::clone(&res_handle));
+                        let has_result = func_ty.result.is_some();
+                        let (param_slice, retptr) = if has_result {
+                            let split = core_args.len().checked_sub(1).ok_or_else(|| {
+                                ComponentError::canon(
+                                    "async canon lower missing return pointer argument",
+                                )
+                                .into_runtime_error()
+                            })?;
+                            let rp = expect_i32_arg(core_args, split, "async canon lower")? as u32;
+                            (&core_args[..split], Some(rp))
+                        } else {
+                            (core_args, None)
+                        };
+
+                        let flat_param_types: Vec<CoreValType> = func_ty
+                            .params
+                            .iter()
+                            .flat_map(|(_, t)| flat_types(t))
+                            .collect();
+                        let lifted_args = if flat_param_types.len() > MAX_FLAT_PARAMS {
+                            let ptr = expect_i32_arg(param_slice, 0, "async canon lower")? as u32;
+                            let param_tys: Vec<ValType> =
+                                func_ty.params.iter().map(|(_, t)| t.clone()).collect();
+                            let tuple_ty = ValType::Tuple(param_tys);
+                            let ComponentVal::Tuple(elems) = load_from_memory(
+                                caller.store(),
+                                &runtime_opts,
+                                &res_handle,
+                                borrow_guard.scope_mut(),
+                                ptr,
+                                &tuple_ty,
+                            )
+                            .map_err(ComponentError::into_runtime_error)?
+                            else {
+                                unreachable!()
+                            };
+                            elems
+                        } else {
+                            let mut cursor = FlatCursor::new(param_slice);
+                            let mut out = Vec::with_capacity(func_ty.params.len());
+                            for (_, ty) in &func_ty.params {
+                                out.push(
+                                    lift_flat(
+                                        caller.store(),
+                                        &runtime_opts,
+                                        &res_handle,
+                                        borrow_guard.scope_mut(),
+                                        ty,
+                                        &mut cursor,
+                                    )
+                                    .map_err(ComponentError::into_runtime_error)?,
+                                );
+                            }
+                            cursor
+                                .ensure_empty()
+                                .map_err(ComponentError::into_runtime_error)?;
+                            out
+                        };
+
+                        let result = target
+                            .call(caller.store(), &res_handle, &lifted_args)
+                            .map_err(ComponentError::into_runtime_error)?;
+                        borrow_guard.release();
+
+                        if let (Some(res_ty), Some(ptr), Some(val)) =
+                            (&func_ty.result, retptr, result)
+                        {
+                            let mut temp_scope = CallBorrowScope::new();
+                            store_to_memory(
+                                caller.store(),
+                                &runtime_opts,
+                                &res_handle,
+                                &mut temp_scope,
+                                ptr,
+                                res_ty,
+                                &val,
+                            )
+                            .map_err(ComponentError::into_runtime_error)?;
+                            let pending_dtors = if let Ok(mut guard) = res_handle.lock() {
+                                temp_scope.release_all(&mut guard)
+                            } else {
+                                Vec::new()
+                            };
+                            for dtor in pending_dtors {
+                                let _ = dtor.invoke(caller.store());
+                            }
+                        }
+
+                        Ok(vec![Value::I32(SubtaskState::Returned as i32)])
+                    })?;
+                scope.core_funcs.push(core_fn);
+            } else {
+                let core_sig = core_func_type_for_lower(&func_ty);
+                let core_fn =
+                    store.create_host_func_with_caller(core_sig, move |caller, core_args| {
+                        let mut borrow_guard = ActiveCallScope::new(Arc::clone(&res_handle));
+                        let (lifted_args, retptr) = lift_lowered_args(
+                            caller.store(),
+                            &func_ty,
+                            &runtime_opts,
+                            &res_handle,
+                            borrow_guard.scope_mut(),
+                            core_args,
+                        )
                         .map_err(ComponentError::into_runtime_error)?;
-                    borrow_guard.release();
-                    lower_lowered_result(
-                        caller.store(),
-                        &func_ty,
-                        &runtime_opts,
-                        &res_handle,
-                        retptr,
-                        result,
-                    )
-                    .map_err(ComponentError::into_runtime_error)
-                })?;
-            scope.core_funcs.push(core_fn);
+                        let result = target
+                            .call(caller.store(), &res_handle, &lifted_args)
+                            .map_err(ComponentError::into_runtime_error)?;
+                        borrow_guard.release();
+                        lower_lowered_result(
+                            caller.store(),
+                            &func_ty,
+                            &runtime_opts,
+                            &res_handle,
+                            retptr,
+                            result,
+                        )
+                        .map_err(ComponentError::into_runtime_error)
+                    })?;
+                scope.core_funcs.push(core_fn);
+            }
         }
         CanonFunc::ResourceNew { resource_type } => {
             let res_id = expect_resource_type(scope, *resource_type)?;
@@ -1240,19 +1518,14 @@ fn eval_canon(
             let core_fn = store.create_host_func_with_caller(
                 CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
                 move |_caller, args| {
-                    let Some(Value::I32(rep)) = args.first() else {
-                        return Err(ComponentError::resource(
-                            "canon resource.new expected i32 rep",
-                        )
-                        .into_runtime_error());
-                    };
+                    let rep = expect_i32_arg(args, 0, "canon resource.new")?;
                     let handle = res_handle
                         .lock()
                         .map_err(|_| {
                             ComponentError::resource("resource table lock poisoned")
                                 .into_runtime_error()
                         })?
-                        .new_own(res_id, *rep as u32)
+                        .new_own(res_id, rep as u32)
                         .map_err(ComponentError::into_runtime_error)?;
                     Ok(vec![Value::I32(handle as i32)])
                 },
@@ -1265,19 +1538,14 @@ fn eval_canon(
             let core_fn = store.create_host_func_with_caller(
                 CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
                 move |_caller, args| {
-                    let Some(Value::I32(handle)) = args.first() else {
-                        return Err(ComponentError::resource(
-                            "canon resource.rep expected i32 handle",
-                        )
-                        .into_runtime_error());
-                    };
+                    let handle = expect_i32_arg(args, 0, "canon resource.rep")?;
                     let rep = res_handle
                         .lock()
                         .map_err(|_| {
                             ComponentError::resource("resource table lock poisoned")
                                 .into_runtime_error()
                         })?
-                        .rep(res_id, *handle as u32)
+                        .rep(res_id, handle as u32)
                         .map_err(ComponentError::into_runtime_error)?;
                     Ok(vec![Value::I32(rep as i32)])
                 },
@@ -1290,25 +1558,818 @@ fn eval_canon(
             let core_fn = store.create_host_func_with_caller(
                 CoreFuncType::new(vec![CoreValType::I32], vec![]),
                 move |caller, args| {
-                    let Some(Value::I32(handle)) = args.first() else {
-                        return Err(ComponentError::resource(
-                            "canon resource.drop expected i32 handle",
-                        )
-                        .into_runtime_error());
-                    };
+                    let handle = expect_i32_arg(args, 0, "canon resource.drop")?;
                     let pending = {
                         let mut guard = res_handle.lock().map_err(|_| {
                             ComponentError::resource("resource table lock poisoned")
                                 .into_runtime_error()
                         })?;
                         guard
-                            .drop_handle(res_id, *handle as u32)
+                            .drop_handle(res_id, handle as u32)
                             .map_err(ComponentError::into_runtime_error)?
                     };
                     if let Some(dtor) = pending {
                         dtor.invoke(caller.store())
                             .map_err(ComponentError::into_runtime_error)?;
                     }
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::TaskReturn {
+            result,
+            named_results,
+            options,
+        } => {
+            let res_ty = if let Some(vt) = result {
+                Some(resolve_valtype(*vt, scope)?)
+            } else if named_results.is_empty() {
+                None
+            } else if named_results.len() == 1 {
+                Some(resolve_valtype(named_results[0].1, scope)?)
+            } else {
+                let mut fields = Vec::with_capacity(named_results.len());
+                for (name, vt) in named_results {
+                    fields.push((name.clone(), resolve_valtype(*vt, scope)?));
+                }
+                Some(ValType::Record(fields))
+            };
+            let validated = validate_async_builtin_options(
+                "canon task.return",
+                options,
+                false,
+                false,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )?;
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
+            let core_sig = core_func_type_for_task_return(res_ty.as_ref());
+            let res_handle = Arc::clone(resources);
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(core_sig, move |caller, args| {
+                let mut borrow_scope = CallBorrowScope::new();
+                let lifted = match &res_ty {
+                    None => None,
+                    Some(ty) => {
+                        let flat = flat_types(ty);
+                        let val = if flat.len() > MAX_FLAT_PARAMS {
+                            let ptr = expect_i32_arg(args, 0, "canon task.return")? as u32;
+                            load_from_memory(
+                                caller.store(),
+                                &runtime_opts,
+                                &res_handle,
+                                &mut borrow_scope,
+                                ptr,
+                                ty,
+                            )
+                            .map_err(ComponentError::into_runtime_error)?
+                        } else {
+                            let mut cursor = FlatCursor::new(args);
+                            let v = lift_flat(
+                                caller.store(),
+                                &runtime_opts,
+                                &res_handle,
+                                &mut borrow_scope,
+                                ty,
+                                &mut cursor,
+                            )
+                            .map_err(ComponentError::into_runtime_error)?;
+                            cursor
+                                .ensure_empty()
+                                .map_err(ComponentError::into_runtime_error)?;
+                            v
+                        };
+                        Some(val)
+                    }
+                };
+                let pending_dtors = if let Ok(mut guard) = res_handle.lock() {
+                    borrow_scope.release_all(&mut guard)
+                } else {
+                    Vec::new()
+                };
+                for dtor in pending_dtors {
+                    dtor.invoke(caller.store())
+                        .map_err(ComponentError::into_runtime_error)?;
+                }
+                async_handle
+                    .lock()
+                    .map_err(|_| {
+                        ComponentError::resource("async state lock poisoned").into_runtime_error()
+                    })?
+                    .set_task_return(lifted);
+                Ok(Vec::new())
+            })?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::TaskBackpressure => {
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let flag = expect_i32_arg(args, 0, "canon task.backpressure")?;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .set_backpressure(flag != 0);
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::WaitableSetNew => {
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(Vec::new(), vec![CoreValType::I32]),
+                move |_caller, _args| {
+                    let handle = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .waitable_set_new()
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(handle as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::WaitableSetWait { memory, .. } | CanonFunc::WaitableSetPoll { memory, .. } => {
+            let is_wait = matches!(canon, CanonFunc::WaitableSetWait { .. });
+            let mem = scope.core_memories[*memory as usize];
+            ensure_memory32(store, mem).map_err(|e| ComponentError::validation(e.message))?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32, CoreValType::I32], vec![CoreValType::I32]),
+                move |caller, args| {
+                    let set = expect_i32_arg(args, 0, "canon waitable-set")? as u32;
+                    let payload_ptr = expect_i32_arg(args, 1, "canon waitable-set")? as u32;
+                    let ev = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .waitable_set_poll(set)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    match ev {
+                        Some(event) => {
+                            check_aligned_range(caller.store(), mem, payload_ptr, 4, 8)
+                                .map_err(ComponentError::into_runtime_error)?;
+                            let mut buf = [0u8; 8];
+                            buf[0..4].copy_from_slice(&event.waitable.to_le_bytes());
+                            buf[4..8].copy_from_slice(&event.payload.to_le_bytes());
+                            write_bytes(caller.store(), mem, payload_ptr, &buf)
+                                .map_err(ComponentError::into_runtime_error)?;
+                            Ok(vec![Value::I32(event.code.as_u32() as i32)])
+                        }
+                        None if !is_wait => {
+                            Ok(vec![Value::I32(AsyncEventCode::None.as_u32() as i32)])
+                        }
+                        None => Err(ComponentError::canon(
+                            "waitable-set.wait blocked with no ready events in synchronous interpreter",
+                        )
+                        .into_runtime_error()),
+                    }
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::WaitableSetDrop => {
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let set = expect_i32_arg(args, 0, "canon waitable-set.drop")? as u32;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .waitable_set_drop(set)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::WaitableJoin => {
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32, CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let waitable = expect_i32_arg(args, 0, "canon waitable.join")? as u32;
+                    let set = expect_i32_arg(args, 1, "canon waitable.join")? as u32;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .waitable_join(waitable, set)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::SubtaskDrop => {
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let subtask = expect_i32_arg(args, 0, "canon subtask.drop")? as u32;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .subtask_drop(subtask)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::SubtaskCancel { .. } => {
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
+                move |_caller, args| {
+                    let subtask = expect_i32_arg(args, 0, "canon subtask.cancel")? as u32;
+                    let code = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .subtask_cancel(subtask)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::StreamNew { ty } => {
+            let elem_ty = expect_stream_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(Vec::new(), vec![CoreValType::I64]),
+                move |_caller, _args| {
+                    let (r, w) = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .stream_new(elem_ty.clone())
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I64(pack_handle_pair(r, w) as i64)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::StreamRead { ty, options } => {
+            let elem_ty = expect_stream_elem_type(scope, *ty)?;
+            let validated = validate_async_builtin_options(
+                "canon stream.read",
+                options,
+                true,
+                true,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )?;
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
+            let res_handle = Arc::clone(resources);
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(
+                    vec![CoreValType::I32, CoreValType::I32, CoreValType::I32],
+                    vec![CoreValType::I32],
+                ),
+                move |caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon stream.read")? as u32;
+                    let ptr = expect_i32_arg(args, 1, "canon stream.read")? as u32;
+                    let count = expect_i32_arg(args, 2, "canon stream.read")? as u32;
+                    if (count as usize) > runtime_opts.limits.max_list_elements {
+                        return Err(ComponentError::limit(format!(
+                            "stream.read count {count} exceeds limit {}",
+                            runtime_opts.limits.max_list_elements
+                        ))
+                        .into_runtime_error());
+                    }
+                    let (code, items) = {
+                        let mut guard = async_handle.lock().map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?;
+                        guard
+                            .stream_read(handle, count as usize)
+                            .map_err(ComponentError::into_runtime_error)?
+                    };
+                    if let Some(ety) = &elem_ty
+                        && !items.is_empty()
+                    {
+                        let elem_size =
+                            byte_size(ety).map_err(ComponentError::into_runtime_error)?;
+                        let mut temp_scope = CallBorrowScope::new();
+                        for (i, item) in items.iter().enumerate() {
+                            let elem_ptr = checked_elem_ptr(ptr, i as u32, elem_size)
+                                .map_err(ComponentError::into_runtime_error)?;
+                            store_to_memory(
+                                caller.store(),
+                                &runtime_opts,
+                                &res_handle,
+                                &mut temp_scope,
+                                elem_ptr,
+                                ety,
+                                item,
+                            )
+                            .map_err(ComponentError::into_runtime_error)?;
+                        }
+                        let pending_dtors = if let Ok(mut guard) = res_handle.lock() {
+                            temp_scope.release_all(&mut guard)
+                        } else {
+                            Vec::new()
+                        };
+                        for dtor in pending_dtors {
+                            let _ = dtor.invoke(caller.store());
+                        }
+                    }
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::StreamWrite { ty, options } => {
+            let elem_ty = expect_stream_elem_type(scope, *ty)?;
+            let validated = validate_async_builtin_options(
+                "canon stream.write",
+                options,
+                false,
+                true,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )?;
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
+            let res_handle = Arc::clone(resources);
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(
+                    vec![CoreValType::I32, CoreValType::I32, CoreValType::I32],
+                    vec![CoreValType::I32],
+                ),
+                move |caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon stream.write")? as u32;
+                    let ptr = expect_i32_arg(args, 1, "canon stream.write")? as u32;
+                    let count = expect_i32_arg(args, 2, "canon stream.write")? as u32;
+                    if (count as usize) > runtime_opts.limits.max_list_elements {
+                        return Err(ComponentError::limit(format!(
+                            "stream.write count {count} exceeds limit {}",
+                            runtime_opts.limits.max_list_elements
+                        ))
+                        .into_runtime_error());
+                    }
+                    let items = match &elem_ty {
+                        Some(ety) => {
+                            let elem_size =
+                                byte_size(ety).map_err(ComponentError::into_runtime_error)?;
+                            let mut temp_scope = CallBorrowScope::new();
+                            let mut out = Vec::with_capacity(count as usize);
+                            for i in 0..count {
+                                let elem_ptr = checked_elem_ptr(ptr, i, elem_size)
+                                    .map_err(ComponentError::into_runtime_error)?;
+                                out.push(
+                                    load_from_memory(
+                                        caller.store(),
+                                        &runtime_opts,
+                                        &res_handle,
+                                        &mut temp_scope,
+                                        elem_ptr,
+                                        ety,
+                                    )
+                                    .map_err(ComponentError::into_runtime_error)?,
+                                );
+                            }
+                            let pending_dtors = if let Ok(mut guard) = res_handle.lock() {
+                                temp_scope.release_all(&mut guard)
+                            } else {
+                                Vec::new()
+                            };
+                            for dtor in pending_dtors {
+                                let _ = dtor.invoke(caller.store());
+                            }
+                            out
+                        }
+                        None => vec![ComponentVal::Bool(false); count as usize],
+                    };
+                    let code = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .stream_write(handle, items)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::StreamCancelRead { ty, .. } => {
+            let _ = expect_stream_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon stream.cancel-read")? as u32;
+                    let code = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .stream_cancel_read(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::StreamCancelWrite { ty, .. } => {
+            let _ = expect_stream_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon stream.cancel-write")? as u32;
+                    let code = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .stream_cancel_write(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::StreamDropReadable { ty } => {
+            let _ = expect_stream_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon stream.drop-readable")? as u32;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .stream_drop_readable(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::StreamDropWritable { ty } => {
+            let _ = expect_stream_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon stream.drop-writable")? as u32;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .stream_drop_writable(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::FutureNew { ty } => {
+            let elem_ty = expect_future_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(Vec::new(), vec![CoreValType::I64]),
+                move |_caller, _args| {
+                    let (r, w) = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .future_new(elem_ty.clone())
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I64(pack_handle_pair(r, w) as i64)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::FutureRead { ty, options } => {
+            let elem_ty = expect_future_elem_type(scope, *ty)?;
+            let validated = validate_async_builtin_options(
+                "canon future.read",
+                options,
+                true,
+                true,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )?;
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
+            let res_handle = Arc::clone(resources);
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(
+                    vec![CoreValType::I32, CoreValType::I32],
+                    vec![CoreValType::I32],
+                ),
+                move |caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon future.read")? as u32;
+                    let ptr = expect_i32_arg(args, 1, "canon future.read")? as u32;
+                    let (code, value) = {
+                        let mut guard = async_handle.lock().map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?;
+                        guard
+                            .future_read(handle)
+                            .map_err(ComponentError::into_runtime_error)?
+                    };
+                    if code == AsyncResultCode::COMPLETED
+                        && let (Some(ety), Some(val)) = (&elem_ty, value)
+                    {
+                        let mut temp_scope = CallBorrowScope::new();
+                        store_to_memory(
+                            caller.store(),
+                            &runtime_opts,
+                            &res_handle,
+                            &mut temp_scope,
+                            ptr,
+                            ety,
+                            &val,
+                        )
+                        .map_err(ComponentError::into_runtime_error)?;
+                        let pending_dtors = if let Ok(mut guard) = res_handle.lock() {
+                            temp_scope.release_all(&mut guard)
+                        } else {
+                            Vec::new()
+                        };
+                        for dtor in pending_dtors {
+                            let _ = dtor.invoke(caller.store());
+                        }
+                    }
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::FutureWrite { ty, options } => {
+            let elem_ty = expect_future_elem_type(scope, *ty)?;
+            let validated = validate_async_builtin_options(
+                "canon future.write",
+                options,
+                false,
+                true,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )?;
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
+            let res_handle = Arc::clone(resources);
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(
+                    vec![CoreValType::I32, CoreValType::I32],
+                    vec![CoreValType::I32],
+                ),
+                move |caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon future.write")? as u32;
+                    let ptr = expect_i32_arg(args, 1, "canon future.write")? as u32;
+                    let val = match &elem_ty {
+                        Some(ety) => {
+                            let mut temp_scope = CallBorrowScope::new();
+                            let v = load_from_memory(
+                                caller.store(),
+                                &runtime_opts,
+                                &res_handle,
+                                &mut temp_scope,
+                                ptr,
+                                ety,
+                            )
+                            .map_err(ComponentError::into_runtime_error)?;
+                            let pending_dtors = if let Ok(mut guard) = res_handle.lock() {
+                                temp_scope.release_all(&mut guard)
+                            } else {
+                                Vec::new()
+                            };
+                            for dtor in pending_dtors {
+                                let _ = dtor.invoke(caller.store());
+                            }
+                            Some(v)
+                        }
+                        None => None,
+                    };
+                    let code = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .future_write(handle, val)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::FutureCancelRead { ty, .. } => {
+            let _ = expect_future_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon future.cancel-read")? as u32;
+                    let code = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .future_cancel_read(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::FutureCancelWrite { ty, .. } => {
+            let _ = expect_future_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], vec![CoreValType::I32]),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon future.cancel-write")? as u32;
+                    let code = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .future_cancel_write(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(code as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::FutureDropReadable { ty } => {
+            let _ = expect_future_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon future.drop-readable")? as u32;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .future_drop_readable(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::FutureDropWritable { ty } => {
+            let _ = expect_future_elem_type(scope, *ty)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon future.drop-writable")? as u32;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .future_drop_writable(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::ErrorContextNew { options } => {
+            let validated = validate_async_builtin_options(
+                "canon error-context.new",
+                options,
+                false,
+                false,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )?;
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(
+                    vec![CoreValType::I32, CoreValType::I32],
+                    vec![CoreValType::I32],
+                ),
+                move |caller, args| {
+                    let ptr = expect_i32_arg(args, 0, "canon error-context.new")? as u32;
+                    let len = expect_i32_arg(args, 1, "canon error-context.new")? as u32;
+                    let msg = load_string(caller.store(), &runtime_opts, ptr, len)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    let handle = async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .error_context_new(msg)
+                        .map_err(ComponentError::into_runtime_error)?;
+                    Ok(vec![Value::I32(handle as i32)])
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::ErrorContextDebugMessage { options } => {
+            let validated = validate_async_builtin_options(
+                "canon error-context.debug-message",
+                options,
+                true,
+                false,
+                scope.core_memories.len(),
+                scope.core_funcs.len(),
+            )?;
+            let runtime_opts = resolve_runtime_opts(store, scope, validated, limits)?;
+            let res_handle = Arc::clone(resources);
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32, CoreValType::I32], Vec::new()),
+                move |caller, args| {
+                    let handle =
+                        expect_i32_arg(args, 0, "canon error-context.debug-message")? as u32;
+                    let retptr =
+                        expect_i32_arg(args, 1, "canon error-context.debug-message")? as u32;
+                    let msg = {
+                        let guard = async_handle.lock().map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?;
+                        guard
+                            .error_context_debug_message(handle)
+                            .map(ToOwned::to_owned)
+                            .map_err(ComponentError::into_runtime_error)?
+                    };
+                    let mut temp_scope = CallBorrowScope::new();
+                    store_to_memory(
+                        caller.store(),
+                        &runtime_opts,
+                        &res_handle,
+                        &mut temp_scope,
+                        retptr,
+                        &ValType::String,
+                        &ComponentVal::String(msg),
+                    )
+                    .map_err(ComponentError::into_runtime_error)?;
+                    Ok(Vec::new())
+                },
+            )?;
+            scope.core_funcs.push(core_fn);
+        }
+        CanonFunc::ErrorContextDrop => {
+            let async_handle = Arc::clone(async_state);
+            let core_fn = store.create_host_func_with_caller(
+                CoreFuncType::new(vec![CoreValType::I32], Vec::new()),
+                move |_caller, args| {
+                    let handle = expect_i32_arg(args, 0, "canon error-context.drop")? as u32;
+                    async_handle
+                        .lock()
+                        .map_err(|_| {
+                            ComponentError::resource("async state lock poisoned")
+                                .into_runtime_error()
+                        })?
+                        .error_context_drop(handle)
+                        .map_err(ComponentError::into_runtime_error)?;
                     Ok(Vec::new())
                 },
             )?;

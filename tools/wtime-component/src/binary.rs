@@ -52,7 +52,7 @@ pub enum DecodedSection {
     Aliases(Vec<Alias>),
     /// Section 7: Component type definitions.
     Types(Vec<RawComponentType>),
-    /// Section 8: Canonical ABI definitions (`lift`, `lower`, `resource.{new,drop,rep}`).
+    /// Section 8: Canonical ABI definitions (`lift`, `lower`, `resource.*`, and async built-ins).
     Canonicals(Vec<CanonFunc>),
     /// Section 9: Component start function.
     Start(StartSection),
@@ -108,6 +108,8 @@ pub fn validate_canon_options(
     let mut memory: Option<u32> = None;
     let mut realloc: Option<u32> = None;
     let mut post_return: Option<u32> = None;
+    let mut is_async = false;
+    let mut callback: Option<u32> = None;
 
     for &opt in options {
         match opt {
@@ -179,7 +181,44 @@ pub fn validate_canon_options(
                 }
                 post_return = Some(idx);
             }
+            CanonOpt::Async => {
+                if is_async {
+                    return Err(ComponentError::validation(
+                        "duplicate async canonical option",
+                    ));
+                }
+                is_async = true;
+            }
+            CanonOpt::Callback(idx) => {
+                if !is_lift {
+                    return Err(ComponentError::validation(
+                        "callback canonical option is only valid on canon lift",
+                    ));
+                }
+                if callback.is_some() {
+                    return Err(ComponentError::validation(
+                        "duplicate callback canonical option",
+                    ));
+                }
+                if (idx as usize) >= core_func_count {
+                    return Err(ComponentError::validation(format!(
+                        "canonical callback func index {idx} out of bounds (have {core_func_count})"
+                    )));
+                }
+                callback = Some(idx);
+            }
         }
+    }
+
+    if callback.is_some() && !is_async {
+        return Err(ComponentError::validation(
+            "callback canonical option requires async canonical option",
+        ));
+    }
+    if post_return.is_some() && is_async {
+        return Err(ComponentError::validation(
+            "post-return canonical option cannot be combined with async canonical option",
+        ));
     }
 
     Ok(CanonOptions {
@@ -187,12 +226,124 @@ pub fn validate_canon_options(
         memory,
         realloc,
         post_return,
+        is_async,
+        callback,
+    })
+}
+
+/// Validates canonical options on Component Model Async built-ins (`task.return`,
+/// `stream.{read,write}`, `future.{read,write}`, `error-context.{new,debug-message}`).
+pub fn validate_async_builtin_options(
+    builtin_name: &str,
+    options: &[CanonOpt],
+    allow_realloc: bool,
+    allow_async: bool,
+    core_memory_count: usize,
+    core_func_count: usize,
+) -> ComponentResult<CanonOptions> {
+    let mut encoding: Option<StringEncoding> = None;
+    let mut memory: Option<u32> = None;
+    let mut realloc: Option<u32> = None;
+    let mut is_async = false;
+
+    for &opt in options {
+        match opt {
+            CanonOpt::Utf8 => {
+                if encoding.is_some() {
+                    return Err(ComponentError::validation(format!(
+                        "duplicate string encoding option on {builtin_name}"
+                    )));
+                }
+                encoding = Some(StringEncoding::Utf8);
+            }
+            CanonOpt::Utf16 => {
+                if encoding.is_some() {
+                    return Err(ComponentError::validation(format!(
+                        "duplicate string encoding option on {builtin_name}"
+                    )));
+                }
+                encoding = Some(StringEncoding::Utf16);
+            }
+            CanonOpt::Latin1Utf16 => {
+                if encoding.is_some() {
+                    return Err(ComponentError::validation(format!(
+                        "duplicate string encoding option on {builtin_name}"
+                    )));
+                }
+                encoding = Some(StringEncoding::Latin1Utf16);
+            }
+            CanonOpt::Memory(idx) => {
+                if memory.is_some() {
+                    return Err(ComponentError::validation(format!(
+                        "duplicate memory option on {builtin_name}"
+                    )));
+                }
+                if (idx as usize) >= core_memory_count {
+                    return Err(ComponentError::validation(format!(
+                        "{builtin_name} memory index {idx} out of bounds (have {core_memory_count})"
+                    )));
+                }
+                memory = Some(idx);
+            }
+            CanonOpt::Realloc(idx) => {
+                if !allow_realloc {
+                    return Err(ComponentError::validation(format!(
+                        "realloc canonical option is not valid on {builtin_name}"
+                    )));
+                }
+                if realloc.is_some() {
+                    return Err(ComponentError::validation(format!(
+                        "duplicate realloc option on {builtin_name}"
+                    )));
+                }
+                if (idx as usize) >= core_func_count {
+                    return Err(ComponentError::validation(format!(
+                        "{builtin_name} realloc func index {idx} out of bounds (have {core_func_count})"
+                    )));
+                }
+                realloc = Some(idx);
+            }
+            CanonOpt::Async => {
+                if !allow_async {
+                    return Err(ComponentError::validation(format!(
+                        "async canonical option is not valid on {builtin_name}"
+                    )));
+                }
+                if is_async {
+                    return Err(ComponentError::validation(format!(
+                        "duplicate async option on {builtin_name}"
+                    )));
+                }
+                is_async = true;
+            }
+            CanonOpt::PostReturn(_) => {
+                return Err(ComponentError::validation(format!(
+                    "post-return canonical option is not valid on {builtin_name}"
+                )));
+            }
+            CanonOpt::Callback(_) => {
+                return Err(ComponentError::validation(format!(
+                    "callback canonical option is not valid on {builtin_name}"
+                )));
+            }
+        }
+    }
+
+    Ok(CanonOptions {
+        encoding: encoding.unwrap_or(StringEncoding::Utf8),
+        memory,
+        realloc,
+        post_return: None,
+        is_async,
+        callback: None,
     })
 }
 
 // -----------------------------------------------------------------------------
 // Binary Reader
 // -----------------------------------------------------------------------------
+
+type RawResultList = (Option<RawValType>, Vec<(String, RawValType)>);
 
 struct BinaryReader<'a> {
     bytes: &'a [u8],
@@ -703,12 +854,60 @@ impl<'a> BinaryReader<'a> {
         }
     }
 
+    fn read_result_list(&mut self) -> ComponentResult<RawResultList> {
+        let result_tag = self.read_byte()?;
+        match result_tag {
+            0x00 => Ok((Some(self.read_valtype()?), Vec::new())),
+            0x01 => {
+                let res_count = self.read_count()?;
+                let mut named = Vec::with_capacity(res_count);
+                for _ in 0..res_count {
+                    let name = self.read_string()?;
+                    let ty = self.read_valtype()?;
+                    named.push((name, ty));
+                }
+                Ok((None, named))
+            }
+            other => Err(
+                ComponentError::decode(format!("invalid resultlist tag 0x{other:02x}"))
+                    .at(self.abs_offset()),
+            ),
+        }
+    }
+
+    fn read_bool_flag(&mut self, context: &str) -> ComponentResult<bool> {
+        let offset = self.abs_offset();
+        match self.read_byte()? {
+            0x00 => Ok(false),
+            0x01 => Ok(true),
+            other => Err(ComponentError::decode(format!(
+                "invalid boolean flag 0x{other:02x} for {context} (expected 0x00 or 0x01)"
+            ))
+            .at(offset)),
+        }
+    }
+
+    fn expect_zero_byte(&mut self, context: &str) -> ComponentResult<()> {
+        let offset = self.abs_offset();
+        let b = self.read_byte()?;
+        if b != 0x00 {
+            return Err(ComponentError::decode(format!(
+                "expected 0x00 sub-opcode after {context}, got 0x{b:02x}"
+            ))
+            .at(offset));
+        }
+        Ok(())
+    }
+
     fn read_component_type(&mut self, depth: usize) -> ComponentResult<RawComponentType> {
         let offset = self.abs_offset();
         if depth > self.limits.max_type_depth {
             return Err(ComponentError::limit("component type nesting depth exceeded").at(offset));
         }
         let tag = self.read_byte()?;
+        if tag == 0x64 {
+            return Ok(RawComponentType::Defined(RawDefinedType::ErrorContext));
+        }
         if let Some(prim) = PrimitiveType::from_opcode(tag) {
             return Ok(RawComponentType::Defined(RawDefinedType::Primitive(prim)));
         }
@@ -791,7 +990,16 @@ impl<'a> BinaryReader<'a> {
                 let idx = self.read_u32()?;
                 Ok(RawComponentType::Defined(RawDefinedType::Borrow(idx)))
             }
-            0x40 => {
+            0x66 => {
+                let payload = self.read_opt_valtype()?;
+                Ok(RawComponentType::Defined(RawDefinedType::Stream(payload)))
+            }
+            0x65 => {
+                let payload = self.read_opt_valtype()?;
+                Ok(RawComponentType::Defined(RawDefinedType::Future(payload)))
+            }
+            0x40 | 0x43 => {
+                let is_async = tag == 0x43;
                 let param_count = self.read_count()?;
                 let mut params = Vec::with_capacity(param_count);
                 for _ in 0..param_count {
@@ -799,30 +1007,12 @@ impl<'a> BinaryReader<'a> {
                     let ty = self.read_valtype()?;
                     params.push((name, ty));
                 }
-                let result_tag = self.read_byte()?;
-                let (result, named_results) = match result_tag {
-                    0x00 => (Some(self.read_valtype()?), Vec::new()),
-                    0x01 => {
-                        let res_count = self.read_count()?;
-                        let mut named = Vec::with_capacity(res_count);
-                        for _ in 0..res_count {
-                            let name = self.read_string()?;
-                            let ty = self.read_valtype()?;
-                            named.push((name, ty));
-                        }
-                        (None, named)
-                    }
-                    other => {
-                        return Err(ComponentError::decode(format!(
-                            "invalid func resultlist tag 0x{other:02x}"
-                        ))
-                        .at(self.abs_offset()));
-                    }
-                };
+                let (result, named_results) = self.read_result_list()?;
                 Ok(RawComponentType::Func(RawFuncType {
                     params,
                     result,
                     named_results,
+                    is_async,
                 }))
             }
             0x41 => {
@@ -919,6 +1109,8 @@ impl<'a> BinaryReader<'a> {
                 0x03 => opts.push(CanonOpt::Memory(self.read_u32()?)),
                 0x04 => opts.push(CanonOpt::Realloc(self.read_u32()?)),
                 0x05 => opts.push(CanonOpt::PostReturn(self.read_u32()?)),
+                0x06 => opts.push(CanonOpt::Async),
+                0x07 => opts.push(CanonOpt::Callback(self.read_u32()?)),
                 other => {
                     return Err(ComponentError::decode(format!(
                         "invalid canonical option 0x{other:02x}"
@@ -971,6 +1163,123 @@ impl<'a> BinaryReader<'a> {
             0x04 => Ok(CanonFunc::ResourceRep {
                 resource_type: self.read_u32()?,
             }),
+            0x05 => {
+                let (result, named_results) = self.read_result_list()?;
+                let options = self.read_canon_opts()?;
+                Ok(CanonFunc::TaskReturn {
+                    result,
+                    named_results,
+                    options,
+                })
+            }
+            0x06 => {
+                self.expect_zero_byte("canon task.backpressure")?;
+                Ok(CanonFunc::TaskBackpressure)
+            }
+            0x07 => {
+                self.expect_zero_byte("canon waitable-set.new")?;
+                Ok(CanonFunc::WaitableSetNew)
+            }
+            0x08 => {
+                let cancellable = self.read_bool_flag("canon waitable-set.wait")?;
+                let memory = self.read_u32()?;
+                Ok(CanonFunc::WaitableSetWait {
+                    cancellable,
+                    memory,
+                })
+            }
+            0x09 => {
+                let cancellable = self.read_bool_flag("canon waitable-set.poll")?;
+                let memory = self.read_u32()?;
+                Ok(CanonFunc::WaitableSetPoll {
+                    cancellable,
+                    memory,
+                })
+            }
+            0x0a => {
+                self.expect_zero_byte("canon waitable-set.drop")?;
+                Ok(CanonFunc::WaitableSetDrop)
+            }
+            0x0b => {
+                self.expect_zero_byte("canon waitable.join")?;
+                Ok(CanonFunc::WaitableJoin)
+            }
+            0x0c => {
+                self.expect_zero_byte("canon subtask.drop")?;
+                Ok(CanonFunc::SubtaskDrop)
+            }
+            0x0d => {
+                let is_async = self.read_bool_flag("canon subtask.cancel")?;
+                Ok(CanonFunc::SubtaskCancel { is_async })
+            }
+            0x0e => Ok(CanonFunc::StreamNew {
+                ty: self.read_u32()?,
+            }),
+            0x0f => {
+                let ty = self.read_u32()?;
+                let options = self.read_canon_opts()?;
+                Ok(CanonFunc::StreamRead { ty, options })
+            }
+            0x10 => {
+                let ty = self.read_u32()?;
+                let options = self.read_canon_opts()?;
+                Ok(CanonFunc::StreamWrite { ty, options })
+            }
+            0x11 => {
+                let ty = self.read_u32()?;
+                let is_async = self.read_bool_flag("canon stream.cancel-read")?;
+                Ok(CanonFunc::StreamCancelRead { ty, is_async })
+            }
+            0x12 => {
+                let ty = self.read_u32()?;
+                let is_async = self.read_bool_flag("canon stream.cancel-write")?;
+                Ok(CanonFunc::StreamCancelWrite { ty, is_async })
+            }
+            0x13 => Ok(CanonFunc::StreamDropReadable {
+                ty: self.read_u32()?,
+            }),
+            0x14 => Ok(CanonFunc::StreamDropWritable {
+                ty: self.read_u32()?,
+            }),
+            0x15 => Ok(CanonFunc::FutureNew {
+                ty: self.read_u32()?,
+            }),
+            0x16 => {
+                let ty = self.read_u32()?;
+                let options = self.read_canon_opts()?;
+                Ok(CanonFunc::FutureRead { ty, options })
+            }
+            0x17 => {
+                let ty = self.read_u32()?;
+                let options = self.read_canon_opts()?;
+                Ok(CanonFunc::FutureWrite { ty, options })
+            }
+            0x18 => {
+                let ty = self.read_u32()?;
+                let is_async = self.read_bool_flag("canon future.cancel-read")?;
+                Ok(CanonFunc::FutureCancelRead { ty, is_async })
+            }
+            0x19 => {
+                let ty = self.read_u32()?;
+                let is_async = self.read_bool_flag("canon future.cancel-write")?;
+                Ok(CanonFunc::FutureCancelWrite { ty, is_async })
+            }
+            0x1a => Ok(CanonFunc::FutureDropReadable {
+                ty: self.read_u32()?,
+            }),
+            0x1b => Ok(CanonFunc::FutureDropWritable {
+                ty: self.read_u32()?,
+            }),
+            0x1c => Ok(CanonFunc::ErrorContextNew {
+                options: self.read_canon_opts()?,
+            }),
+            0x1d => Ok(CanonFunc::ErrorContextDebugMessage {
+                options: self.read_canon_opts()?,
+            }),
+            0x1e => {
+                self.expect_zero_byte("canon error-context.drop")?;
+                Ok(CanonFunc::ErrorContextDrop)
+            }
             other => Err(ComponentError::decode(format!(
                 "invalid canonical function opcode 0x{other:02x}"
             ))
@@ -1255,9 +1564,17 @@ fn ensure_consumed(sr: &BinaryReader<'_>) -> ComponentResult<()> {
 // Static Validator
 // -----------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefinedTypeKind {
+    Value,
+    Future,
+    Stream,
+    ErrorContext,
+}
+
 #[derive(Clone, Debug)]
 enum TypeEntryKind {
-    Defined,
+    Defined(DefinedTypeKind),
     Func,
     Resource { defined_locally: bool },
     Instance(BTreeMap<String, InstanceExportKind>),
@@ -1275,14 +1592,21 @@ enum InstanceExportKind {
 }
 
 #[derive(Clone, Default)]
+struct CoreExportsSummary {
+    memories: BTreeMap<String, IndexType>,
+    funcs: BTreeMap<String, CoreFuncType>,
+}
+
+#[derive(Clone, Default)]
 struct ValidationScope {
-    /// Exported memory `IndexType`s (`export_name -> IndexType`) per core module.
-    core_modules: Vec<BTreeMap<String, IndexType>>,
-    /// Exported memory `IndexType`s (`export_name -> IndexType`) per core instance.
-    core_instances: Vec<BTreeMap<String, IndexType>>,
-    /// Optional exported memory `IndexType`s for `CoreType::Module` definitions.
-    core_types: Vec<Option<BTreeMap<String, IndexType>>>,
-    core_funcs: usize,
+    /// Exported memories and function signatures per core module.
+    core_modules: Vec<CoreExportsSummary>,
+    /// Exported memories and function signatures per core instance.
+    core_instances: Vec<CoreExportsSummary>,
+    /// Optional exported summary for `CoreType::Module` definitions.
+    core_types: Vec<Option<CoreExportsSummary>>,
+    /// Known core function signature (if statically resolved) for each core function.
+    core_funcs: Vec<Option<CoreFuncType>>,
     core_tables: usize,
     /// Known `IndexType` (if statically resolved) for each core linear memory.
     core_memories: Vec<Option<IndexType>>,
@@ -1302,7 +1626,7 @@ struct ValidationScope {
 impl ValidationScope {
     fn check_core_index(&self, sort: CoreSort, idx: u32) -> ComponentResult<()> {
         let count = match sort {
-            CoreSort::Func => self.core_funcs,
+            CoreSort::Func => self.core_funcs.len(),
             CoreSort::Table => self.core_tables,
             CoreSort::Memory => self.core_memories.len(),
             CoreSort::Global => self.core_globals,
@@ -1371,13 +1695,13 @@ impl ValidationScope {
 
     fn push_core_sort(&mut self, sort: CoreSort) {
         match sort {
-            CoreSort::Func => self.core_funcs += 1,
+            CoreSort::Func => self.core_funcs.push(None),
             CoreSort::Table => self.core_tables += 1,
             CoreSort::Memory => self.core_memories.push(None),
             CoreSort::Global => self.core_globals += 1,
             CoreSort::Type => self.core_types.push(None),
-            CoreSort::Module => self.core_modules.push(BTreeMap::new()),
-            CoreSort::Instance => self.core_instances.push(BTreeMap::new()),
+            CoreSort::Module => self.core_modules.push(CoreExportsSummary::default()),
+            CoreSort::Instance => self.core_instances.push(CoreExportsSummary::default()),
         }
     }
 
@@ -1391,7 +1715,7 @@ impl ValidationScope {
                         self.types.len()
                     ))
                 })?;
-                if !matches!(kind, TypeEntryKind::Defined) {
+                if !matches!(kind, TypeEntryKind::Defined(_)) {
                     return Err(ComponentError::validation(format!(
                         "type index {idx} is not a defined value type"
                     )));
@@ -1399,6 +1723,30 @@ impl ValidationScope {
                 Ok(())
             }
         }
+    }
+
+    fn check_stream_type(&self, idx: u32, builtin: &str) -> ComponentResult<()> {
+        if !matches!(
+            self.types.get(idx as usize),
+            Some(TypeEntryKind::Defined(DefinedTypeKind::Stream))
+        ) {
+            return Err(ComponentError::validation(format!(
+                "{builtin} type index {idx} is not a stream type"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_future_type(&self, idx: u32, builtin: &str) -> ComponentResult<()> {
+        if !matches!(
+            self.types.get(idx as usize),
+            Some(TypeEntryKind::Defined(DefinedTypeKind::Future))
+        ) {
+            return Err(ComponentError::validation(format!(
+                "{builtin} type index {idx} is not a future type"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -1433,11 +1781,11 @@ fn validate_component_in_scope(
                 let validated = wtime_validate::validate(bytes, &features, &core_limits)?;
                 scope
                     .core_modules
-                    .push(extract_core_module_memory_exports(validated.decoded()));
+                    .push(extract_core_module_exports(validated.decoded()));
             }
             DecodedSection::CoreInstances(exprs) => {
                 for expr in exprs {
-                    let mem_exports = match expr {
+                    let summary = match expr {
                         CoreInstanceExpr::Instantiate { module, args } => {
                             scope.check_core_index(CoreSort::Module, *module)?;
                             let mut seen = HashSet::new();
@@ -1453,7 +1801,7 @@ fn validate_component_in_scope(
                         }
                         CoreInstanceExpr::FromExports(exports) => {
                             let mut seen = HashSet::new();
-                            let mut mem_exports = BTreeMap::new();
+                            let mut summary = CoreExportsSummary::default();
                             for (name, sort, idx) in exports {
                                 if !seen.insert(name.as_str()) {
                                     return Err(ComponentError::validation(format!(
@@ -1464,19 +1812,24 @@ fn validate_component_in_scope(
                                 if *sort == CoreSort::Memory
                                     && let Some(index_type) = scope.core_memories[*idx as usize]
                                 {
-                                    mem_exports.insert(name.clone(), index_type);
+                                    summary.memories.insert(name.clone(), index_type);
+                                }
+                                if *sort == CoreSort::Func
+                                    && let Some(sig) = &scope.core_funcs[*idx as usize]
+                                {
+                                    summary.funcs.insert(name.clone(), sig.clone());
                                 }
                             }
-                            mem_exports
+                            summary
                         }
                     };
-                    scope.core_instances.push(mem_exports);
+                    scope.core_instances.push(summary);
                 }
             }
             DecodedSection::CoreTypes(types) => {
                 for ct in types {
                     validate_core_type(ct)?;
-                    scope.core_types.push(extract_core_type_memory_exports(ct));
+                    scope.core_types.push(extract_core_type_exports(ct));
                 }
             }
             DecodedSection::Component(nested) => {
@@ -1544,9 +1897,19 @@ fn validate_component_in_scope(
                                 options,
                                 true,
                                 scope.core_memories.len(),
-                                scope.core_funcs,
+                                scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if let Some(cb_idx) = validated.callback
+                                && let Some(sig) = &scope.core_funcs[cb_idx as usize]
+                                && (sig.params.as_slice()
+                                    != [CoreValType::I32, CoreValType::I32, CoreValType::I32]
+                                    || sig.results.as_slice() != [CoreValType::I32])
+                            {
+                                return Err(ComponentError::validation(format!(
+                                    "canonical callback func {cb_idx} must have signature (i32, i32, i32) -> (i32)"
+                                )));
+                            }
                             let ft = scope.types.get(*func_type as usize).ok_or_else(|| {
                                 ComponentError::validation(format!(
                                     "canon lift func_type {func_type} out of bounds"
@@ -1565,10 +1928,10 @@ fn validate_component_in_scope(
                                 options,
                                 false,
                                 scope.core_memories.len(),
-                                scope.core_funcs,
+                                scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
-                            scope.core_funcs += 1;
+                            scope.core_funcs.push(None);
                         }
                         CanonFunc::ResourceNew { resource_type } => {
                             match scope.types.get(*resource_type as usize) {
@@ -1588,7 +1951,10 @@ fn validate_component_in_scope(
                                     )));
                                 }
                             }
-                            scope.core_funcs += 1;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
                         }
                         CanonFunc::ResourceDrop { resource_type } => {
                             if !matches!(
@@ -1599,7 +1965,9 @@ fn validate_component_in_scope(
                                     "canon resource.drop type {resource_type} is not a resource type"
                                 )));
                             }
-                            scope.core_funcs += 1;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
                         }
                         CanonFunc::ResourceRep { resource_type } => {
                             match scope.types.get(*resource_type as usize) {
@@ -1619,7 +1987,234 @@ fn validate_component_in_scope(
                                     )));
                                 }
                             }
-                            scope.core_funcs += 1;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::TaskReturn {
+                            result,
+                            named_results,
+                            options,
+                        } => {
+                            if let Some(vt) = result {
+                                scope.check_valtype(*vt)?;
+                            }
+                            let mut seen = HashSet::new();
+                            for (name, vt) in named_results {
+                                if !seen.insert(name.as_str()) {
+                                    return Err(ComponentError::validation(format!(
+                                        "duplicate task.return named result '{name}'"
+                                    )));
+                                }
+                                scope.check_valtype(*vt)?;
+                            }
+                            let validated = validate_async_builtin_options(
+                                "canon task.return",
+                                options,
+                                false,
+                                false,
+                                scope.core_memories.len(),
+                                scope.core_funcs.len(),
+                            )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
+                            scope.core_funcs.push(None);
+                        }
+                        CanonFunc::TaskBackpressure => {
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
+                        }
+                        CanonFunc::WaitableSetNew => {
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(Vec::new(), vec![CoreValType::I32])));
+                        }
+                        CanonFunc::WaitableSetWait { memory, .. }
+                        | CanonFunc::WaitableSetPoll { memory, .. } => {
+                            scope.check_core_index(CoreSort::Memory, *memory)?;
+                            validate_canon_memory_index_type(&scope, Some(*memory))?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32, CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::WaitableSetDrop
+                        | CanonFunc::SubtaskDrop
+                        | CanonFunc::ErrorContextDrop => {
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
+                        }
+                        CanonFunc::WaitableJoin => {
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32, CoreValType::I32],
+                                Vec::new(),
+                            )));
+                        }
+                        CanonFunc::SubtaskCancel { .. } => {
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::StreamNew { ty } => {
+                            scope.check_stream_type(*ty, "canon stream.new")?;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(Vec::new(), vec![CoreValType::I64])));
+                        }
+                        CanonFunc::StreamRead { ty, options } => {
+                            scope.check_stream_type(*ty, "canon stream.read")?;
+                            let validated = validate_async_builtin_options(
+                                "canon stream.read",
+                                options,
+                                true,
+                                true,
+                                scope.core_memories.len(),
+                                scope.core_funcs.len(),
+                            )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32, CoreValType::I32, CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::StreamWrite { ty, options } => {
+                            scope.check_stream_type(*ty, "canon stream.write")?;
+                            let validated = validate_async_builtin_options(
+                                "canon stream.write",
+                                options,
+                                false,
+                                true,
+                                scope.core_memories.len(),
+                                scope.core_funcs.len(),
+                            )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32, CoreValType::I32, CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::StreamCancelRead { ty, .. } => {
+                            scope.check_stream_type(*ty, "canon stream.cancel-read")?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::StreamCancelWrite { ty, .. } => {
+                            scope.check_stream_type(*ty, "canon stream.cancel-write")?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::StreamDropReadable { ty } => {
+                            scope.check_stream_type(*ty, "canon stream.drop-readable")?;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
+                        }
+                        CanonFunc::StreamDropWritable { ty } => {
+                            scope.check_stream_type(*ty, "canon stream.drop-writable")?;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
+                        }
+                        CanonFunc::FutureNew { ty } => {
+                            scope.check_future_type(*ty, "canon future.new")?;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(Vec::new(), vec![CoreValType::I64])));
+                        }
+                        CanonFunc::FutureRead { ty, options } => {
+                            scope.check_future_type(*ty, "canon future.read")?;
+                            let validated = validate_async_builtin_options(
+                                "canon future.read",
+                                options,
+                                true,
+                                true,
+                                scope.core_memories.len(),
+                                scope.core_funcs.len(),
+                            )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32, CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::FutureWrite { ty, options } => {
+                            scope.check_future_type(*ty, "canon future.write")?;
+                            let validated = validate_async_builtin_options(
+                                "canon future.write",
+                                options,
+                                false,
+                                true,
+                                scope.core_memories.len(),
+                                scope.core_funcs.len(),
+                            )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32, CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::FutureCancelRead { ty, .. } => {
+                            scope.check_future_type(*ty, "canon future.cancel-read")?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::FutureCancelWrite { ty, .. } => {
+                            scope.check_future_type(*ty, "canon future.cancel-write")?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::FutureDropReadable { ty } => {
+                            scope.check_future_type(*ty, "canon future.drop-readable")?;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
+                        }
+                        CanonFunc::FutureDropWritable { ty } => {
+                            scope.check_future_type(*ty, "canon future.drop-writable")?;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
+                        }
+                        CanonFunc::ErrorContextNew { options } => {
+                            let validated = validate_async_builtin_options(
+                                "canon error-context.new",
+                                options,
+                                false,
+                                false,
+                                scope.core_memories.len(),
+                                scope.core_funcs.len(),
+                            )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32, CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
+                        CanonFunc::ErrorContextDebugMessage { options } => {
+                            let validated = validate_async_builtin_options(
+                                "canon error-context.debug-message",
+                                options,
+                                true,
+                                false,
+                                scope.core_memories.len(),
+                                scope.core_funcs.len(),
+                            )?;
+                            validate_canon_memory_index_type(&scope, validated.memory)?;
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32, CoreValType::I32],
+                                Vec::new(),
+                            )));
                         }
                     }
                 }
@@ -1660,6 +2255,10 @@ fn validate_component_in_scope(
                     }
                     // Per Component Model spec, every export appends a new entry to its index space.
                     match exp.sort {
+                        Sort::Core(CoreSort::Func) => {
+                            let cloned = scope.core_funcs[exp.index as usize].clone();
+                            scope.core_funcs.push(cloned);
+                        }
                         Sort::Core(CoreSort::Memory) => {
                             let cloned = scope.core_memories[exp.index as usize];
                             scope.core_memories.push(cloned);
@@ -1865,7 +2464,7 @@ fn validate_alias(
                             },
                             other => other,
                         },
-                        _ => TypeEntryKind::Defined,
+                        _ => TypeEntryKind::Defined(DefinedTypeKind::Value),
                     };
                     scope.types.push(kind);
                 }
@@ -1880,8 +2479,17 @@ fn validate_alias(
         } => {
             scope.check_core_index(CoreSort::Instance, *instance)?;
             if *sort == CoreSort::Memory {
-                let index_type = scope.core_instances[*instance as usize].get(name).copied();
+                let index_type = scope.core_instances[*instance as usize]
+                    .memories
+                    .get(name)
+                    .copied();
                 scope.core_memories.push(index_type);
+            } else if *sort == CoreSort::Func {
+                let sig = scope.core_instances[*instance as usize]
+                    .funcs
+                    .get(name)
+                    .cloned();
+                scope.core_funcs.push(sig);
             } else {
                 scope.push_core_sort(*sort);
             }
@@ -1911,6 +2519,11 @@ fn validate_alias(
             } else {
                 None
             };
+            let cloned_core_func = if matches!(sort, Sort::Core(CoreSort::Func)) {
+                Some(target.core_funcs[*index as usize].clone())
+            } else {
+                None
+            };
             let cloned_core_mem = if matches!(sort, Sort::Core(CoreSort::Memory)) {
                 Some(target.core_memories[*index as usize])
             } else {
@@ -1932,6 +2545,9 @@ fn validate_alias(
                 None
             };
             match sort {
+                Sort::Core(CoreSort::Func) => {
+                    scope.core_funcs.push(cloned_core_func.unwrap());
+                }
                 Sort::Core(CoreSort::Memory) => {
                     scope.core_memories.push(cloned_core_mem.unwrap());
                 }
@@ -2074,8 +2690,27 @@ fn validate_raw_type(
                         )));
                     }
                 }
+                RawDefinedType::Future(payload) => {
+                    if let Some(vt) = payload {
+                        scope.check_valtype(*vt)?;
+                    }
+                    return Ok(TypeEntryKind::Defined(DefinedTypeKind::Future));
+                }
+                RawDefinedType::Stream(payload) => {
+                    if let Some(vt) = payload {
+                        scope.check_valtype(*vt)?;
+                    }
+                    return Ok(TypeEntryKind::Defined(DefinedTypeKind::Stream));
+                }
+                RawDefinedType::ErrorContext => {
+                    return Ok(TypeEntryKind::Defined(DefinedTypeKind::ErrorContext));
+                }
             }
-            Ok(TypeEntryKind::Defined)
+            if matches!(def, RawDefinedType::Primitive(PrimitiveType::ErrorContext)) {
+                Ok(TypeEntryKind::Defined(DefinedTypeKind::ErrorContext))
+            } else {
+                Ok(TypeEntryKind::Defined(DefinedTypeKind::Value))
+            }
         }
         RawComponentType::Func(func) => {
             let mut seen = HashSet::new();
@@ -2123,7 +2758,7 @@ fn validate_raw_type(
                 match decl {
                     InstanceTypeDecl::CoreType(ct) => {
                         validate_core_type(ct)?;
-                        inner.core_types.push(extract_core_type_memory_exports(ct));
+                        inner.core_types.push(extract_core_type_exports(ct));
                     }
                     InstanceTypeDecl::Type(t) => {
                         let k = validate_raw_type(t, &inner, &nested_outer, limits, depth + 1)?;
@@ -2155,7 +2790,7 @@ fn validate_raw_type(
                 match decl {
                     ComponentTypeDecl::CoreType(ct) => {
                         validate_core_type(ct)?;
-                        inner.core_types.push(extract_core_type_memory_exports(ct));
+                        inner.core_types.push(extract_core_type_exports(ct));
                     }
                     ComponentTypeDecl::Type(t) => {
                         let k = validate_raw_type(t, &inner, &nested_outer, limits, depth + 1)?;
@@ -2189,42 +2824,79 @@ fn validate_raw_type(
     }
 }
 
-fn extract_core_module_memory_exports(decoded: &DecodedModule) -> BTreeMap<String, IndexType> {
+fn extract_core_module_exports(decoded: &DecodedModule) -> CoreExportsSummary {
     let mut mem_index_types = Vec::new();
+    let mut func_type_indices = Vec::new();
     for imp in &decoded.imports {
-        if let ImportKind::Memory(m) = &imp.kind {
-            mem_index_types.push(m.index_type);
+        match &imp.kind {
+            ImportKind::Memory(m) => mem_index_types.push(m.index_type),
+            ImportKind::Func(tidx) => func_type_indices.push(*tidx),
+            _ => {}
         }
     }
     for m in &decoded.memories {
         mem_index_types.push(m.index_type);
     }
-    let mut exports = BTreeMap::new();
+    for &tidx in &decoded.functions {
+        func_type_indices.push(tidx);
+    }
+    let mut summary = CoreExportsSummary::default();
     for exp in &decoded.exports {
-        if exp.kind == ExternalKind::Memory
-            && let Some(&index_type) = mem_index_types.get(exp.index as usize)
-        {
-            exports.insert(exp.name.clone(), index_type);
+        match exp.kind {
+            ExternalKind::Memory => {
+                if let Some(&index_type) = mem_index_types.get(exp.index as usize) {
+                    summary.memories.insert(exp.name.clone(), index_type);
+                }
+            }
+            ExternalKind::Func => {
+                if let Some(&tidx) = func_type_indices.get(exp.index as usize)
+                    && let Some(ft) = decoded.types.get(tidx.0 as usize)
+                {
+                    summary.funcs.insert(exp.name.clone(), ft.clone());
+                }
+            }
+            _ => {}
         }
     }
-    exports
+    summary
 }
 
-fn extract_core_type_memory_exports(ct: &CoreType) -> Option<BTreeMap<String, IndexType>> {
+fn extract_core_type_exports(ct: &CoreType) -> Option<CoreExportsSummary> {
     match ct {
         CoreType::Func(_) => None,
         CoreType::Module(decls) => {
-            let mut exports = BTreeMap::new();
+            let mut summary = CoreExportsSummary::default();
+            let mut local_funcs: Vec<Option<CoreFuncType>> = Vec::new();
             for decl in decls {
-                if let CoreModuleDecl::Export {
-                    name,
-                    desc: CoreExternDesc::Memory(mem_ty),
-                } = decl
-                {
-                    exports.insert(name.clone(), mem_ty.index_type);
+                match decl {
+                    CoreModuleDecl::Type(CoreType::Func(ft)) => {
+                        local_funcs.push(Some(ft.clone()));
+                    }
+                    CoreModuleDecl::Type(_)
+                    | CoreModuleDecl::OuterAlias {
+                        sort: CoreSort::Type,
+                        ..
+                    } => {
+                        local_funcs.push(None);
+                    }
+                    CoreModuleDecl::Export {
+                        name,
+                        desc: CoreExternDesc::Memory(mem_ty),
+                    } => {
+                        summary.memories.insert(name.clone(), mem_ty.index_type);
+                    }
+                    CoreModuleDecl::Export {
+                        name,
+                        desc: CoreExternDesc::Func(tidx),
+                    } => {
+                        if let Some(Some(ft)) = local_funcs.get(*tidx as usize) {
+                            summary.funcs.insert(name.clone(), ft.clone());
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Some(exports)
+            Some(summary)
         }
     }
 }

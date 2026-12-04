@@ -1,0 +1,828 @@
+//! Integration tests for `wtime-bindgen` code generation, Rust 2024 compiler verification via
+//! `rustc`, determinism, options handling, and CLI invocation.
+
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use wtime_bindgen::{BindgenError, BindgenOptions, generate_bindings, generate_bindings_from_doc};
+use wtime_component::wit::parse_wit;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "wtime-bindgen-test-{}-{}-{id}",
+        std::process::id(),
+        label
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+/// API-accurate `wtime_component_host` shim module used to compile-check and run-check generated
+/// bindings with `rustc --edition 2024` while keeping `wtime-bindgen` zero-dependency.
+const HOST_SHIM: &str = r#"
+#![allow(dead_code, unused_variables)]
+use core::future::Future;
+use core::marker::PhantomData;
+use core::pin::Pin;
+
+    pub type Result<T> = core::result::Result<T, ComponentError>;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ComponentError(pub String);
+
+    impl ComponentError {
+        pub fn canon(msg: impl Into<String>) -> Self {
+            Self(msg.into())
+        }
+    }
+
+    pub fn component_err(err: ComponentError) -> ComponentError {
+        err
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct ResourceTypeId(pub u32);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct ResourceHandle {
+        pub type_id: ResourceTypeId,
+        pub rep: u32,
+        pub table_id: u32,
+        pub owned: bool,
+    }
+
+    impl ResourceHandle {
+        pub const fn own(type_id: ResourceTypeId, rep: u32, table_id: u32) -> Self {
+            Self { type_id, rep, table_id, owned: true }
+        }
+        pub const fn borrow(type_id: ResourceTypeId, rep: u32, table_id: u32) -> Self {
+            Self { type_id, rep, table_id, owned: false }
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct VariantCase {
+        pub name: String,
+        pub ty: Option<ValType>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum ValType {
+        Bool, S8, U8, S16, U16, S32, U32, S64, U64, F32, F64, Char, String,
+        Record(Vec<(String, ValType)>),
+        Variant(Vec<VariantCase>),
+        List(Box<ValType>),
+        Tuple(Vec<ValType>),
+        Flags(Vec<String>),
+        Enum(Vec<String>),
+        Option(Box<ValType>),
+        Result { ok: Option<Box<ValType>>, err: Option<Box<ValType>> },
+        Own(ResourceTypeId),
+        Borrow(ResourceTypeId),
+        Future(Option<Box<ValType>>),
+        Stream(Option<Box<ValType>>),
+        ErrorContext,
+    }
+
+    impl ValType {
+        pub fn list(t: ValType) -> Self { Self::List(Box::new(t)) }
+        pub fn option(t: ValType) -> Self { Self::Option(Box::new(t)) }
+        pub fn result(ok: Option<ValType>, err: Option<ValType>) -> Self {
+            Self::Result { ok: ok.map(Box::new), err: err.map(Box::new) }
+        }
+        pub fn future(t: Option<ValType>) -> Self { Self::Future(t.map(Box::new)) }
+        pub fn stream(t: Option<ValType>) -> Self { Self::Stream(t.map(Box::new)) }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub enum ComponentVal {
+        Bool(bool), S8(i8), U8(u8), S16(i16), U16(u16), S32(i32), U32(u32),
+        S64(i64), U64(u64), F32(f32), F64(f64), Char(char), String(String),
+        List(Vec<ComponentVal>),
+        Record(Vec<(String, ComponentVal)>),
+        Tuple(Vec<ComponentVal>),
+        Variant { discriminant: u32, name: String, payload: Option<Box<ComponentVal>> },
+        Enum { discriminant: u32, name: String },
+        Option(Option<Box<ComponentVal>>),
+        Result(core::result::Result<Option<Box<ComponentVal>>, Option<Box<ComponentVal>>>),
+        Flags(Vec<u32>),
+        Own(ResourceHandle),
+        Borrow(ResourceHandle),
+        Future(u32),
+        Stream(u32),
+        ErrorContext(u32),
+    }
+
+    impl ComponentVal {
+        pub fn flags_u32(bits: u32) -> Self { Self::Flags(vec![bits]) }
+        pub fn bytes(data: &[u8]) -> Self {
+            Self::List(data.iter().copied().map(Self::U8).collect())
+        }
+        pub fn as_bytes(&self) -> Result<Vec<u8>> {
+            let Self::List(items) = self else { return Err(ComponentError::canon("expected bytes")); };
+            items.iter().map(|v| match v {
+                Self::U8(b) => Ok(*b),
+                _ => Err(ComponentError::canon("expected u8")),
+            }).collect()
+        }
+        pub fn variant(discriminant: u32, name: impl Into<String>, payload: Option<Self>) -> Self {
+            Self::Variant { discriminant, name: name.into(), payload: payload.map(Box::new) }
+        }
+        pub fn enum_val(discriminant: u32, name: impl Into<String>) -> Self {
+            Self::Enum { discriminant, name: name.into() }
+        }
+        pub fn some(v: Self) -> Self { Self::Option(Some(Box::new(v))) }
+        pub fn none() -> Self { Self::Option(None) }
+        pub fn ok(v: Option<Self>) -> Self { Self::Result(Ok(v.map(Box::new))) }
+        pub fn err(e: Option<Self>) -> Self { Self::Result(Err(e.map(Box::new))) }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ComponentFuncType {
+        pub params: Vec<(String, ValType)>,
+        pub result: Option<ValType>,
+        pub is_async: bool,
+    }
+
+    impl ComponentFuncType {
+        pub fn new(params: Vec<(String, ValType)>, result: Option<ValType>) -> Self {
+            Self { params, result, is_async: false }
+        }
+        pub fn new_async(params: Vec<(String, ValType)>, result: Option<ValType>) -> Self {
+            Self { params, result, is_async: true }
+        }
+    }
+
+    pub struct Store<T>(pub T);
+    pub struct StoreContext<'a, T>(&'a T);
+    impl<T> Clone for StoreContext<'_, T> {
+        fn clone(&self) -> Self { *self }
+    }
+    impl<T> Copy for StoreContext<'_, T> {}
+    pub struct StoreContextMut<'a, T>(&'a mut T);
+    pub struct NativeCanonOptions;
+    pub struct FlatTypeBuf;
+    pub struct FlatValBuf;
+    #[derive(Clone, Copy)]
+    pub struct TypedFunc<P, R>(PhantomData<fn(P) -> R>);
+
+    pub trait ComponentLower: Sized {
+        const FLAT_LEN: usize;
+        const MEM_ALIGN: u32;
+        const MEM_SIZE: u32;
+        type FastScalar;
+        type DirectCoreParams;
+        fn matches_val_type(ty: &ValType) -> bool;
+        fn push_flat_types(out: &mut FlatTypeBuf);
+        fn lower_flat<T>(
+            self,
+            store: &mut StoreContextMut<'_, T>,
+            opts: &NativeCanonOptions,
+            realloc: Option<TypedFunc<(i32, i32, i32, i32), i32>>,
+            out: &mut FlatValBuf,
+        ) -> Result<()>;
+        fn store_mem<T>(
+            self,
+            store: &mut StoreContextMut<'_, T>,
+            opts: &NativeCanonOptions,
+            realloc: Option<TypedFunc<(i32, i32, i32, i32), i32>>,
+            ptr: u32,
+        ) -> Result<()>;
+        fn collect_guest_allocs(&self, opts: &NativeCanonOptions, out: &mut Vec<(u32, u32)>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    pub trait ComponentLift: Sized {
+        const FLAT_LEN: usize;
+        const MEM_ALIGN: u32;
+        const MEM_SIZE: u32;
+        type CoreResult: Copy;
+        fn matches_val_type(ty: &ValType) -> bool;
+        fn lift_core_result<T>(store: StoreContext<'_, T>, opts: &NativeCanonOptions, raw: Self::CoreResult) -> Result<Self>;
+        fn load_mem<T>(store: StoreContext<'_, T>, opts: &NativeCanonOptions, ptr: u32) -> Result<Self>;
+    }
+
+    macro_rules! impl_shim_ty {
+        ($t:ty, $core:ty, $vt:pat) => {
+            impl ComponentLower for $t {
+                const FLAT_LEN: usize = 1;
+                const MEM_ALIGN: u32 = 4;
+                const MEM_SIZE: u32 = 4;
+                type FastScalar = i32;
+                type DirectCoreParams = ();
+                fn matches_val_type(ty: &ValType) -> bool { matches!(ty, $vt) }
+                fn push_flat_types(_: &mut FlatTypeBuf) {}
+                fn lower_flat<T>(self, _: &mut StoreContextMut<'_, T>, _: &NativeCanonOptions, _: Option<TypedFunc<(i32, i32, i32, i32), i32>>, _: &mut FlatValBuf) -> Result<()> { Ok(()) }
+                fn store_mem<T>(self, _: &mut StoreContextMut<'_, T>, _: &NativeCanonOptions, _: Option<TypedFunc<(i32, i32, i32, i32), i32>>, _: u32) -> Result<()> { Ok(()) }
+            }
+            impl ComponentLift for $t {
+                const FLAT_LEN: usize = 1;
+                const MEM_ALIGN: u32 = 4;
+                const MEM_SIZE: u32 = 4;
+                type CoreResult = $core;
+                fn matches_val_type(ty: &ValType) -> bool { matches!(ty, $vt) }
+                fn lift_core_result<T>(_: StoreContext<'_, T>, _: &NativeCanonOptions, _: Self::CoreResult) -> Result<Self> { unreachable!() }
+                fn load_mem<T>(_: StoreContext<'_, T>, _: &NativeCanonOptions, _: u32) -> Result<Self> { unreachable!() }
+            }
+        };
+    }
+
+    impl_shim_ty!((), (), _);
+    impl_shim_ty!(bool, i32, ValType::Bool);
+    impl_shim_ty!(i8, i32, ValType::S8);
+    impl_shim_ty!(u8, i32, ValType::U8);
+    impl_shim_ty!(i16, i32, ValType::S16);
+    impl_shim_ty!(u16, i32, ValType::U16);
+    impl_shim_ty!(i32, i32, ValType::S32);
+    impl_shim_ty!(u32, i32, ValType::U32);
+    impl_shim_ty!(i64, i64, ValType::S64);
+    impl_shim_ty!(u64, i64, ValType::U64);
+    impl_shim_ty!(f32, f32, ValType::F32);
+    impl_shim_ty!(f64, f64, ValType::F64);
+    impl_shim_ty!(char, i32, ValType::Char);
+    impl_shim_ty!(String, i32, ValType::String);
+    impl_shim_ty!(Vec<u8>, i32, ValType::List(_));
+
+    impl<V: ComponentLower> ComponentLower for Option<V> {
+        const FLAT_LEN: usize = 1 + V::FLAT_LEN;
+        const MEM_ALIGN: u32 = 4;
+        const MEM_SIZE: u32 = 8;
+        type FastScalar = i32;
+        type DirectCoreParams = ();
+        fn matches_val_type(ty: &ValType) -> bool { matches!(ty, ValType::Option(i) if V::matches_val_type(i)) }
+        fn push_flat_types(_: &mut FlatTypeBuf) {}
+        fn lower_flat<T>(self, _: &mut StoreContextMut<'_, T>, _: &NativeCanonOptions, _: Option<TypedFunc<(i32, i32, i32, i32), i32>>, _: &mut FlatValBuf) -> Result<()> { Ok(()) }
+        fn store_mem<T>(self, _: &mut StoreContextMut<'_, T>, _: &NativeCanonOptions, _: Option<TypedFunc<(i32, i32, i32, i32), i32>>, _: u32) -> Result<()> { Ok(()) }
+    }
+    impl<V: ComponentLift> ComponentLift for Option<V> {
+        const FLAT_LEN: usize = 1 + V::FLAT_LEN;
+        const MEM_ALIGN: u32 = 4;
+        const MEM_SIZE: u32 = 8;
+        type CoreResult = i32;
+        fn matches_val_type(ty: &ValType) -> bool { matches!(ty, ValType::Option(i) if V::matches_val_type(i)) }
+        fn lift_core_result<T>(_: StoreContext<'_, T>, _: &NativeCanonOptions, _: i32) -> Result<Self> { unreachable!() }
+        fn load_mem<T>(_: StoreContext<'_, T>, _: &NativeCanonOptions, _: u32) -> Result<Self> { unreachable!() }
+    }
+    impl<O: ComponentLower, E: ComponentLower> ComponentLower for core::result::Result<O, E> {
+        const FLAT_LEN: usize = 2;
+        const MEM_ALIGN: u32 = 4;
+        const MEM_SIZE: u32 = 8;
+        type FastScalar = i32;
+        type DirectCoreParams = ();
+        fn matches_val_type(ty: &ValType) -> bool { matches!(ty, ValType::Result { .. }) }
+        fn push_flat_types(_: &mut FlatTypeBuf) {}
+        fn lower_flat<T>(self, _: &mut StoreContextMut<'_, T>, _: &NativeCanonOptions, _: Option<TypedFunc<(i32, i32, i32, i32), i32>>, _: &mut FlatValBuf) -> Result<()> { Ok(()) }
+        fn store_mem<T>(self, _: &mut StoreContextMut<'_, T>, _: &NativeCanonOptions, _: Option<TypedFunc<(i32, i32, i32, i32), i32>>, _: u32) -> Result<()> { Ok(()) }
+    }
+    impl<O: ComponentLift, E: ComponentLift> ComponentLift for core::result::Result<O, E> {
+        const FLAT_LEN: usize = 2;
+        const MEM_ALIGN: u32 = 4;
+        const MEM_SIZE: u32 = 8;
+        type CoreResult = i32;
+        fn matches_val_type(ty: &ValType) -> bool { matches!(ty, ValType::Result { .. }) }
+        fn lift_core_result<T>(_: StoreContext<'_, T>, _: &NativeCanonOptions, _: i32) -> Result<Self> { unreachable!() }
+        fn load_mem<T>(_: StoreContext<'_, T>, _: &NativeCanonOptions, _: u32) -> Result<Self> { unreachable!() }
+    }
+    macro_rules! impl_shim_tuple {
+        ($($t:ident),+) => {
+            impl<$($t: ComponentLower),+> ComponentLower for ($($t,)+) {
+                const FLAT_LEN: usize = 2;
+                const MEM_ALIGN: u32 = 4;
+                const MEM_SIZE: u32 = 8;
+                type FastScalar = i32;
+                type DirectCoreParams = ();
+                fn matches_val_type(ty: &ValType) -> bool { matches!(ty, ValType::Tuple(_)) }
+                fn push_flat_types(_: &mut FlatTypeBuf) {}
+                fn lower_flat<T>(self, _: &mut StoreContextMut<'_, T>, _: &NativeCanonOptions, _: Option<TypedFunc<(i32, i32, i32, i32), i32>>, _: &mut FlatValBuf) -> Result<()> { Ok(()) }
+                fn store_mem<T>(self, _: &mut StoreContextMut<'_, T>, _: &NativeCanonOptions, _: Option<TypedFunc<(i32, i32, i32, i32), i32>>, _: u32) -> Result<()> { Ok(()) }
+            }
+            impl<$($t: ComponentLift),+> ComponentLift for ($($t,)+) {
+                const FLAT_LEN: usize = 2;
+                const MEM_ALIGN: u32 = 4;
+                const MEM_SIZE: u32 = 8;
+                type CoreResult = i32;
+                fn matches_val_type(ty: &ValType) -> bool { matches!(ty, ValType::Tuple(_)) }
+                fn lift_core_result<T>(_: StoreContext<'_, T>, _: &NativeCanonOptions, _: i32) -> Result<Self> { unreachable!() }
+                fn load_mem<T>(_: StoreContext<'_, T>, _: &NativeCanonOptions, _: u32) -> Result<Self> { unreachable!() }
+            }
+        };
+    }
+    impl_shim_tuple!(A);
+    impl_shim_tuple!(A, B);
+    impl_shim_tuple!(A, B, C);
+    impl_shim_tuple!(A, B, C, D);
+
+    pub struct ComponentCallAsync<'a, R>(Pin<Box<dyn Future<Output = Result<R>> + 'a>>);
+    impl<R> Future for ComponentCallAsync<'_, R> {
+        type Output = Result<R>;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut core::task::Context<'_>) -> core::task::Poll<Self::Output> {
+            self.0.as_mut().poll(cx)
+        }
+    }
+
+    pub struct TypedComponentFunc<P: ComponentLower, R: ComponentLift>(PhantomData<fn(P) -> R>);
+    impl<P: ComponentLower, R: ComponentLift> TypedComponentFunc<P, R> {
+        pub fn call<T>(&self, _store: &mut Store<T>, _params: P) -> Result<R> { unreachable!() }
+        pub fn call_async<'a, T: Send + 'static>(&'a self, _store: &'a mut Store<T>, _params: P) -> ComponentCallAsync<'a, R>
+        where P: 'a, R: 'a {
+            ComponentCallAsync(Box::pin(async { unreachable!() }))
+        }
+    }
+
+    pub struct NativeComponent;
+    pub struct NativeComponentInstance<T>(PhantomData<T>);
+    impl<T> NativeComponentInstance<T> {
+        pub fn get_typed_func<P: ComponentLower, R: ComponentLift>(&self, _store: &Store<T>, _name: &str) -> Result<TypedComponentFunc<P, R>> {
+            Ok(TypedComponentFunc(PhantomData))
+        }
+        pub fn get_interface_typed_func<P: ComponentLower, R: ComponentLift>(&self, _store: &Store<T>, _iface: &str, _name: &str) -> Result<TypedComponentFunc<P, R>> {
+            Ok(TypedComponentFunc(PhantomData))
+        }
+        pub fn call(&self, _store: &mut Store<T>, _name: &str, _args: &[ComponentVal]) -> Result<Option<ComponentVal>> {
+            Ok(None)
+        }
+        pub fn call_async<'a>(&self, _store: &'a mut Store<T>, _name: &str, _args: &[ComponentVal]) -> ComponentCallAsync<'a, Option<ComponentVal>>
+        where T: Send + 'static {
+            ComponentCallAsync(Box::pin(async { Ok(None) }))
+        }
+        pub fn call_interface(&self, _store: &mut Store<T>, _iface: &str, _name: &str, _args: &[ComponentVal]) -> Result<Option<ComponentVal>> {
+            Ok(None)
+        }
+        pub fn call_interface_async<'a>(&self, _store: &'a mut Store<T>, _iface: &str, _name: &str, _args: &[ComponentVal]) -> ComponentCallAsync<'a, Option<ComponentVal>>
+        where T: Send + 'static {
+            ComponentCallAsync(Box::pin(async { Ok(None) }))
+        }
+    }
+
+    pub struct NativeHostCallContext<'a, T>(&'a mut T);
+    impl<'a, T> NativeHostCallContext<'a, T> {
+        pub fn data_mut(&mut self) -> &mut T { self.0 }
+    }
+
+    pub struct NativeAsyncHostCallContext<'a, T>(&'a mut T);
+    impl<'a, T> NativeAsyncHostCallContext<'a, T> {
+        pub fn data_mut(&mut self) -> &mut T { self.0 }
+    }
+
+    pub struct NativeHostInstance<T>(PhantomData<T>);
+    impl<T> NativeHostInstance<T> {
+        pub fn func<F>(&mut self, _name: impl Into<String>, _ty: ComponentFuncType, _cb: F) -> Result<&mut Self>
+        where F: Fn(&mut NativeHostCallContext<'_, T>, &[ComponentVal]) -> Result<Option<ComponentVal>> + Send + Sync + 'static {
+            Ok(self)
+        }
+        pub fn func_async<F>(&mut self, _name: impl Into<String>, _ty: ComponentFuncType, _cb: F) -> Result<&mut Self>
+        where
+            T: Send + 'static,
+            F: for<'a> Fn(NativeAsyncHostCallContext<'a, T>, Vec<ComponentVal>) -> Pin<Box<dyn Future<Output = Result<(NativeAsyncHostCallContext<'a, T>, Option<ComponentVal>)>> + Send + 'a>> + Send + Sync + 'static,
+        {
+            Ok(self)
+        }
+    }
+
+    pub struct NativeComponentLinker<T>(NativeHostInstance<T>);
+    impl<T> NativeComponentLinker<T> {
+        pub fn new() -> Self { Self(NativeHostInstance(PhantomData)) }
+        pub fn instance(&mut self, _name: impl Into<String>) -> &mut NativeHostInstance<T> { &mut self.0 }
+        pub fn func<F>(&mut self, name: impl Into<String>, ty: ComponentFuncType, cb: F) -> Result<&mut Self>
+        where F: Fn(&mut NativeHostCallContext<'_, T>, &[ComponentVal]) -> Result<Option<ComponentVal>> + Send + Sync + 'static {
+            self.0.func(name, ty, cb)?;
+            Ok(self)
+        }
+        pub fn func_async<F>(&mut self, name: impl Into<String>, ty: ComponentFuncType, cb: F) -> Result<&mut Self>
+        where
+            T: Send + 'static,
+            F: for<'a> Fn(NativeAsyncHostCallContext<'a, T>, Vec<ComponentVal>) -> Pin<Box<dyn Future<Output = Result<(NativeAsyncHostCallContext<'a, T>, Option<ComponentVal>)>> + Send + 'a>> + Send + Sync + 'static,
+        {
+            self.0.func_async(name, ty, cb)?;
+            Ok(self)
+        }
+        pub fn instantiate(&self, _store: &mut Store<T>, _component: &NativeComponent) -> Result<NativeComponentInstance<T>> {
+            Ok(NativeComponentInstance(PhantomData))
+        }
+    }
+"#;
+
+fn compile_and_run_generated(label: &str, generated: &str, test_snippet: &str) {
+    let dir = fresh_temp_dir(label);
+    let shim_src = dir.join("wtime_component_host.rs");
+    let shim_rlib = dir.join("libwtime_component_host.rlib");
+    let src_path = dir.join("bindings_check.rs");
+    let bin_path = dir.join("bindings_check_bin");
+
+    fs::write(&shim_src, HOST_SHIM).expect("write host shim");
+    let shim_out = Command::new("rustc")
+        .arg("--edition=2024")
+        .arg("--crate-type=lib")
+        .arg("--crate-name=wtime_component_host")
+        .arg(&shim_src)
+        .arg("-o")
+        .arg(&shim_rlib)
+        .output()
+        .expect("compile host shim");
+    assert!(
+        shim_out.status.success(),
+        "failed to compile host shim:\n{}",
+        String::from_utf8_lossy(&shim_out.stderr)
+    );
+
+    let full_source = format!(
+        "#![forbid(unsafe_code)]\n{generated}\n#[test]\nfn generated_bindings_runtime_checks() {{\n{test_snippet}\n}}\n"
+    );
+    fs::write(&src_path, &full_source).expect("write generated source");
+
+    let output = Command::new("rustc")
+        .arg("--edition=2024")
+        .arg("--test")
+        .arg("-D")
+        .arg("warnings")
+        .arg("--extern")
+        .arg(format!("wtime_component_host={}", shim_rlib.display()))
+        .arg(&src_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("spawn rustc");
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let _ = fs::remove_dir_all(&dir);
+        panic!(
+            "rustc failed to compile generated bindings:\n{stderr}\n--- GENERATED ---\n{generated}"
+        );
+    }
+
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run compiled test binary");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        run.status.success(),
+        "generated bindings runtime check failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn complex_multi_interface_wasi_03_wit_generates_and_compiles_cleanly() {
+    let wit = r#"
+        package acme:service@0.3.0;
+
+        interface types {
+            record point {
+                x: u32,
+                y: u32,
+            }
+
+            record envelope {
+                origin: point,
+                %type: string,
+                %match: list<u8>,
+                tag: option<u64>,
+            }
+
+            enum status {
+                ok,
+                not-found,
+                timeout,
+            }
+
+            flags perms {
+                read,
+                write,
+                execute,
+            }
+
+            variant event {
+                moved(point),
+                bytes(list<u8>),
+                closed,
+                failed(status),
+            }
+
+            resource channel {
+                constructor(cap: u32);
+                send: func(data: list<u8>) -> result<u32, status>;
+                recv: async func() -> result<event, error-context>;
+                open: static async func(name: string) -> result<channel, error-context>;
+            }
+
+            type alias-bytes = list<u8>;
+        }
+
+        interface ops {
+            use types.{point, envelope, status, perms, event, channel};
+
+            add: func(a: u32, b: u32) -> u32;
+            echo: func(msg: string) -> string;
+            transform: func(env: envelope, p: perms) -> result<event, status>;
+            stream-copy: async func(src: stream<u8>, dst: stream<u8>, done: future) -> future<result<u64, error-context>>;
+            inspect-chan: func(ch: borrow<channel>) -> u32;
+        }
+
+        world full-service {
+            use types.{point, status, perms, event};
+
+            import types;
+            import ops;
+            import %match: func(%type: string, %async: bool, %self: u32) -> option<u32>;
+            import fetch: async func(url: string) -> future<result<string, error-context>>;
+
+            export ops;
+            export fast-add: func(a: u32, b: u32) -> u32;
+            export fast-tuple: func(a: u32, b: string, c: list<u8>, d: option<u64>) -> result<tuple<u32, bool>, u32>;
+            export fast-async: async func(name: string) -> string;
+            export complex-op: func(p: point, f: perms, items: list<point>) -> result<event, status>;
+            export async-stream: async func(body: stream<u8>) -> future<result<u32, error-context>>;
+        }
+    "#;
+
+    let opts = BindgenOptions {
+        world: Some("full-service".to_owned()),
+        async_exports: true,
+        async_imports: true,
+        derive_serde: false,
+        module_prefix: "wtime_component_host".to_owned(),
+    };
+
+    let code = generate_bindings(wit, &opts).expect("generate bindings");
+
+    // Verify deterministic output
+    let code2 = generate_bindings(wit, &opts).expect("second generate bindings");
+    assert_eq!(code, code2, "bindgen output must be 100% deterministic");
+
+    // Verify key generated items
+    assert!(code.contains("pub struct FutureHandle<T = ()>"));
+    assert!(code.contains("pub struct StreamHandle<T = ()>"));
+    assert!(code.contains("pub struct ErrorContextHandle(pub u32)"));
+    assert!(code.contains("pub struct Point"));
+    assert!(code.contains("impl wtime_component_host::ComponentLower for Point"));
+    assert!(code.contains("impl wtime_component_host::ComponentLift for Point"));
+    assert!(code.contains("pub r#type: String"));
+    assert!(code.contains("pub r#match: Vec<u8>"));
+    assert!(code.contains("pub enum Status"));
+    assert!(code.contains("pub struct Perms(pub u32)"));
+    assert!(code.contains("pub const READ: Self = Self(1u32 << 0)"));
+    assert!(code.contains("pub enum Event"));
+    assert!(code.contains("pub struct Channel(pub u32)"));
+    assert!(code.contains("pub trait Host"));
+    assert!(code.contains("pub trait AsyncHost: Send"));
+    assert!(code.contains("pub fn add_to_linker<T, F>"));
+    assert!(code.contains("pub fn add_to_linker_async<T, F>"));
+    assert!(code.contains("pub struct FullService<T>"));
+    assert!(code.contains("TypedComponentFunc<(u32, u32), u32>"));
+    assert!(code.contains("TypedComponentFunc<String, String>"));
+    assert!(code.contains("pub fn fast_add_async<'call>"));
+    assert!(code.contains("pub async fn complex_op_async"));
+    assert!(code.contains("fn r#match(&mut self, r#type: String, r#async: bool, self_: u32)"));
+
+    // Compile the ENTIRE generated module with rustc --edition=2024 -D warnings AND run roundtrip checks!
+    compile_and_run_generated(
+        "full_service",
+        &code,
+        r#"
+            use wtime_component_host::ComponentVal;
+
+            let p = types::Point { x: 10, y: 20 };
+            let pv = ComponentVal::from(p.clone());
+            assert_eq!(types::Point::try_from(pv).unwrap(), p);
+
+            let env = types::Envelope {
+                origin: p.clone(),
+                r#type: "msg".into(),
+                r#match: vec![1, 2, 3],
+                tag: Some(42),
+            };
+            let ev_val = ComponentVal::from(env.clone());
+            assert_eq!(types::Envelope::try_from(ev_val).unwrap(), env);
+
+            let mut perms = types::Perms::READ | types::Perms::EXECUTE;
+            assert!(perms.contains(types::Perms::READ));
+            assert!(!perms.contains(types::Perms::WRITE));
+            perms.insert(types::Perms::WRITE);
+            assert!(perms.contains(types::Perms::WRITE));
+            let fv = ComponentVal::from(perms);
+            assert_eq!(types::Perms::try_from(fv).unwrap(), perms);
+
+            let ev = types::Event::Moved(p);
+            assert_eq!(types::Event::try_from(ComponentVal::from(ev.clone())).unwrap(), ev);
+
+            let st = types::Status::NotFound;
+            assert_eq!(types::Status::try_from(ComponentVal::from(st)).unwrap(), st);
+
+            let fh: FutureHandle<u32> = FutureHandle::new(7);
+            assert_eq!(FutureHandle::<u32>::try_from(ComponentVal::from(fh)).unwrap(), fh);
+
+            let sh: StreamHandle<u8> = StreamHandle::new(9);
+            assert_eq!(StreamHandle::<u8>::try_from(ComponentVal::from(sh)).unwrap(), sh);
+
+            let ec = ErrorContextHandle::new(11);
+            assert_eq!(ErrorContextHandle::try_from(ComponentVal::from(ec)).unwrap(), ec);
+
+            struct MyHost;
+            impl ops::Host for MyHost {
+                fn add(&mut self, a: u32, b: u32) -> u32 { a + b }
+                fn echo(&mut self, msg: String) -> String { msg }
+                fn inspect_chan(&mut self, ch: ops::Channel) -> u32 { ch.raw() }
+                fn stream_copy(
+                    &mut self,
+                    _src: StreamHandle<u8>,
+                    _dst: StreamHandle<u8>,
+                    _done: FutureHandle<()>,
+                ) -> FutureHandle<core::result::Result<u64, ErrorContextHandle>> {
+                    FutureHandle::new(1)
+                }
+                fn transform(
+                    &mut self,
+                    _env: ops::Envelope,
+                    _p: ops::Perms,
+                ) -> core::result::Result<ops::Event, ops::Status> {
+                    Ok(ops::Event::Closed)
+                }
+            }
+            impl ops::AsyncHost for MyHost {
+                fn add<'a>(&'a mut self, a: u32, b: u32) -> core::pin::Pin<Box<dyn core::future::Future<Output = u32> + Send + 'a>> {
+                    Box::pin(async move { a + b })
+                }
+                fn echo<'a>(&'a mut self, msg: String) -> core::pin::Pin<Box<dyn core::future::Future<Output = String> + Send + 'a>> {
+                    Box::pin(async move { msg })
+                }
+                fn inspect_chan<'a>(&'a mut self, ch: ops::Channel) -> core::pin::Pin<Box<dyn core::future::Future<Output = u32> + Send + 'a>> {
+                    Box::pin(async move { ch.raw() })
+                }
+                fn stream_copy<'a>(
+                    &'a mut self,
+                    _src: StreamHandle<u8>,
+                    _dst: StreamHandle<u8>,
+                    _done: FutureHandle<()>,
+                ) -> core::pin::Pin<Box<dyn core::future::Future<Output = FutureHandle<core::result::Result<u64, ErrorContextHandle>>> + Send + 'a>> {
+                    Box::pin(async move { FutureHandle::new(1) })
+                }
+                fn transform<'a>(
+                    &'a mut self,
+                    _env: ops::Envelope,
+                    _p: ops::Perms,
+                ) -> core::pin::Pin<Box<dyn core::future::Future<Output = core::result::Result<ops::Event, ops::Status>> + Send + 'a>> {
+                    Box::pin(async move { Ok(ops::Event::Closed) })
+                }
+            }
+            impl full_service_imports::Host for MyHost {
+                fn fetch(&mut self, _url: String) -> FutureHandle<core::result::Result<String, ErrorContextHandle>> {
+                    FutureHandle::new(2)
+                }
+                fn r#match(&mut self, _type: String, _async: bool, self_: u32) -> Option<u32> {
+                    Some(self_)
+                }
+            }
+
+            let mut store = wtime_component_host::Store(MyHost);
+            let mut linker = wtime_component_host::NativeComponentLinker::new();
+            ops::add_to_linker(&mut linker, |h: &mut MyHost| h).unwrap();
+            ops::add_to_linker_async(&mut linker, |h: &mut MyHost| h).unwrap();
+            full_service_imports::add_to_linker(&mut linker, |h: &mut MyHost| h).unwrap();
+            let svc = FullService::instantiate(&mut store, &wtime_component_host::NativeComponent, &linker).unwrap();
+            let _ops_exports = svc.ops();
+        "#,
+    );
+}
+
+#[test]
+fn generate_from_doc_handles_interface_only_and_errors() {
+    let wit = r#"
+        package demo:only-ifaces@0.1.0;
+        interface math {
+            square: func(n: s64) -> s64;
+        }
+    "#;
+    let doc = parse_wit(wit).unwrap();
+    let code = generate_bindings_from_doc(&doc, &BindgenOptions::default()).unwrap();
+    assert!(code.contains("pub mod math"));
+    assert!(code.contains("fn square(&mut self, n: i64) -> i64;"));
+
+    compile_and_run_generated("only_ifaces", &code, "");
+
+    // Unknown world produces clear BindgenError::UnknownWorld
+    let err = generate_bindings_from_doc(
+        &doc,
+        &BindgenOptions {
+            world: Some("missing".to_owned()),
+            ..BindgenOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, BindgenError::UnknownWorld { .. }));
+    assert!(err.to_string().contains("missing"));
+
+    // Empty module prefix fails cleanly
+    let err = generate_bindings_from_doc(
+        &doc,
+        &BindgenOptions {
+            module_prefix: "   ".to_owned(),
+            ..BindgenOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, BindgenError::InvalidOption(_)));
+}
+
+#[test]
+fn derive_serde_option_and_custom_module_prefix() {
+    let wit = r#"
+        interface data {
+            record item { id: u32, name: string }
+            enum kind { a, b }
+            flags bits { one, two }
+        }
+    "#;
+    let code = generate_bindings(
+        wit,
+        &BindgenOptions {
+            derive_serde: true,
+            module_prefix: "my_custom_host".to_owned(),
+            ..BindgenOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(code.contains("serde::Serialize, serde::Deserialize"));
+    assert!(code.contains("my_custom_host::ComponentVal"));
+}
+
+#[test]
+fn cli_binary_supports_help_version_stdout_output_file_and_error_exit_codes() {
+    let bin = env!("CARGO_BIN_EXE_wtime-bindgen");
+
+    // --help -> exit 0
+    let help = Command::new(bin).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage: wtime-bindgen"));
+
+    // --version -> exit 0
+    let ver = Command::new(bin).arg("--version").output().unwrap();
+    assert!(ver.status.success());
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("wtime-bindgen 0.4.0"));
+
+    // Missing args -> exit 2
+    let no_args = Command::new(bin).output().unwrap();
+    assert_eq!(no_args.status.code(), Some(2));
+
+    // Unknown flag -> exit 2
+    let bad_flag = Command::new(bin).arg("--bogus").output().unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
+
+    // Nonexistent input -> exit 1
+    let missing = Command::new(bin)
+        .arg("/nonexistent/path/to/does-not-exist.wit")
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+
+    // Real WIT file -> stdout and `-o <output.rs>`
+    let dir = fresh_temp_dir("cli");
+    let wit_path = dir.join("demo.wit");
+    let out_path = dir.join("generated.rs");
+    fs::write(
+        &wit_path,
+        r#"
+            package demo:cli@0.1.0;
+            world cli-world {
+                export greet: func(name: string) -> string;
+            }
+        "#,
+    )
+    .unwrap();
+
+    let to_stdout = Command::new(bin)
+        .arg(&wit_path)
+        .arg("--world")
+        .arg("cli-world")
+        .arg("--async-exports")
+        .output()
+        .unwrap();
+    assert!(to_stdout.status.success());
+    let stdout_str = String::from_utf8(to_stdout.stdout).unwrap();
+    assert!(stdout_str.contains("pub struct CliWorld<T>"));
+    assert!(stdout_str.contains("pub fn greet_async<'call>"));
+
+    let to_file = Command::new(bin)
+        .arg(&wit_path)
+        .arg("-o")
+        .arg(&out_path)
+        .arg("--world")
+        .arg("cli-world")
+        .arg("--async-exports")
+        .output()
+        .unwrap();
+    assert!(to_file.status.success());
+    let file_str = fs::read_to_string(&out_path).unwrap();
+    assert_eq!(file_str, stdout_str);
+
+    let _ = fs::remove_dir_all(&dir);
+}

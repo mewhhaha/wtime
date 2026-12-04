@@ -370,6 +370,9 @@ pub(crate) fn val_types_compatible(actual: &ValType, expected: &ValType) -> bool
         }
         (ValType::Enum(a), ValType::Enum(b)) => a == b,
         (ValType::Flags(a), ValType::Flags(b)) => a == b,
+        (ValType::Future(a), ValType::Future(b)) | (ValType::Stream(a), ValType::Stream(b)) => {
+            opt_val_compatible(a.as_deref(), b.as_deref())
+        }
         _ => actual == expected,
     }
 }

@@ -216,10 +216,12 @@ pub enum PrimitiveType {
     Char,
     /// Unicode string (`string`, opcode `0x73`).
     String,
+    /// Component Model Async opaque error context handle (`error-context`, opcode `0x64`).
+    ErrorContext,
 }
 
 impl PrimitiveType {
-    /// Decodes a primitive value type opcode (`0x73..=0x7f`).
+    /// Decodes a primitive value type opcode (`0x73..=0x7f` and `0x64` for `error-context`).
     pub const fn from_opcode(byte: u8) -> Option<Self> {
         match byte {
             0x7f => Some(Self::Bool),
@@ -235,6 +237,7 @@ impl PrimitiveType {
             0x75 => Some(Self::F64),
             0x74 => Some(Self::Char),
             0x73 => Some(Self::String),
+            0x64 => Some(Self::ErrorContext),
             _ => None,
         }
     }
@@ -255,6 +258,7 @@ impl PrimitiveType {
             Self::F64 => 0x75,
             Self::Char => 0x74,
             Self::String => 0x73,
+            Self::ErrorContext => 0x64,
         }
     }
 }
@@ -309,9 +313,15 @@ pub enum RawDefinedType {
     Own(u32),
     /// Borrowed resource handle type (`0x68`) pointing at a resource `typeidx`.
     Borrow(u32),
+    /// Component Model Async `future` / `future<T>` type (`0x65`).
+    Future(Option<RawValType>),
+    /// Component Model Async `stream` / `stream<T>` type (`0x66`).
+    Stream(Option<RawValType>),
+    /// Component Model Async `error-context` type (`0x64`).
+    ErrorContext,
 }
 
-/// Decoded component function type (`0x40`) before type resolution.
+/// Decoded component function type (`0x40` sync or `0x43` async) before type resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RawFuncType {
     /// Named parameters in declaration order.
@@ -320,6 +330,8 @@ pub struct RawFuncType {
     pub result: Option<RawValType>,
     /// Named multi-results when encoded via `0x01 vec(...)` with non-zero length.
     pub named_results: Vec<(String, RawValType)>,
+    /// `true` for Component Model Async `async func` (`0x43`), `false` for sync `func` (`0x40`).
+    pub is_async: bool,
 }
 
 /// Extern name discriminator and UTF-8 string (Section 5, 7, 10, 11).
@@ -587,11 +599,15 @@ pub enum CanonOpt {
     Memory(u32),
     /// Core `cabi_realloc` function index (`0x04`).
     Realloc(u32),
-    /// Core `post-return` cleanup function index (`0x05`, valid on `canon lift` only).
+    /// Core `post-return` cleanup function index (`0x05`, valid on sync `canon lift` only).
     PostReturn(u32),
+    /// Component Model Async `async` canonical option (`0x06`).
+    Async,
+    /// Component Model Async `callback` core function index (`0x07`, valid on async `canon lift` only).
+    Callback(u32),
 }
 
-/// Validated canonical options bundle for `canon lift` or `canon lower`.
+/// Validated canonical options bundle for `canon lift`, `canon lower`, or async canonical built-ins.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CanonOptions {
     /// Selected string encoding (defaults to UTF-8).
@@ -600,8 +616,12 @@ pub struct CanonOptions {
     pub memory: Option<u32>,
     /// Optional core `cabi_realloc` function index.
     pub realloc: Option<u32>,
-    /// Optional core `post-return` function index (only valid on `canon lift`).
+    /// Optional core `post-return` function index (only valid on sync `canon lift`).
     pub post_return: Option<u32>,
+    /// `true` when the `async` canonical option (`0x06`) is present.
+    pub is_async: bool,
+    /// Optional core `callback` function index (`0x07`, requires `is_async == true` on `canon lift`).
+    pub callback: Option<u32>,
 }
 
 /// Entry in Section 8 (Canonical section).
@@ -638,6 +658,142 @@ pub enum CanonFunc {
         /// Component type index referring to a locally-defined resource.
         resource_type: u32,
     },
+    /// `canon task.return` (`0x05`): returns results from an async lifted task.
+    TaskReturn {
+        /// Optional anonymous single return value type (`0x00 <valtype>`).
+        result: Option<RawValType>,
+        /// Named multi-results when encoded via `0x01 vec(...)`.
+        named_results: Vec<(String, RawValType)>,
+        /// Raw canonical options (string encoding and optional linear memory).
+        options: Vec<CanonOpt>,
+    },
+    /// `canon task.backpressure` (`0x06 0x00`): sets component instance backpressure flag (`(param i32)`).
+    TaskBackpressure,
+    /// `canon waitable-set.new` (`0x07 0x00`): allocates a new waitable set (`(result i32)`).
+    WaitableSetNew,
+    /// `canon waitable-set.wait` (`0x08 <cancellable> <memidx>`): blocks for an event (`(param i32 i32) (result i32)`).
+    WaitableSetWait {
+        /// Whether this wait point can observe `TaskCancelled`.
+        cancellable: bool,
+        /// Core linear memory index for writing the 8-byte event payload.
+        memory: u32,
+    },
+    /// `canon waitable-set.poll` (`0x09 <cancellable> <memidx>`): non-blocking event poll (`(param i32 i32) (result i32)`).
+    WaitableSetPoll {
+        /// Whether this poll point can observe `TaskCancelled`.
+        cancellable: bool,
+        /// Core linear memory index for writing the 8-byte event payload.
+        memory: u32,
+    },
+    /// `canon waitable-set.drop` (`0x0a 0x00`): drops an empty waitable set (`(param i32)`).
+    WaitableSetDrop,
+    /// `canon waitable.join` (`0x0b 0x00`): joins or detaches a waitable handle in a waitable set (`(param i32 i32)`).
+    WaitableJoin,
+    /// `canon subtask.drop` (`0x0c 0x00`): drops a completed or cancelled subtask handle (`(param i32)`).
+    SubtaskDrop,
+    /// `canon subtask.cancel` (`0x0d <async>`): requests cancellation of a subtask (`(param i32) (result i32)`).
+    SubtaskCancel {
+        /// `true` if cancellation may complete asynchronously.
+        is_async: bool,
+    },
+    /// `canon stream.new` (`0x0e <typeidx>`): creates a `(readable, writable)` stream pair (`(result i64)`).
+    StreamNew {
+        /// Component type index referring to a `stream` defined type.
+        ty: u32,
+    },
+    /// `canon stream.read` (`0x0f <typeidx> <canonopt*>`): reads items from a stream (`(param i32 i32 i32) (result i32)`).
+    StreamRead {
+        /// Component type index referring to a `stream` defined type.
+        ty: u32,
+        /// Raw canonical options.
+        options: Vec<CanonOpt>,
+    },
+    /// `canon stream.write` (`0x10 <typeidx> <canonopt*>`): writes items to a stream (`(param i32 i32 i32) (result i32)`).
+    StreamWrite {
+        /// Component type index referring to a `stream` defined type.
+        ty: u32,
+        /// Raw canonical options.
+        options: Vec<CanonOpt>,
+    },
+    /// `canon stream.cancel-read` (`0x11 <typeidx> <async>`): cancels a pending stream read (`(param i32) (result i32)`).
+    StreamCancelRead {
+        /// Component type index referring to a `stream` defined type.
+        ty: u32,
+        /// `true` if cancellation may complete asynchronously.
+        is_async: bool,
+    },
+    /// `canon stream.cancel-write` (`0x12 <typeidx> <async>`): cancels a pending stream write (`(param i32) (result i32)`).
+    StreamCancelWrite {
+        /// Component type index referring to a `stream` defined type.
+        ty: u32,
+        /// `true` if cancellation may complete asynchronously.
+        is_async: bool,
+    },
+    /// `canon stream.drop-readable` (`0x13 <typeidx>`): drops the readable end of a stream (`(param i32)`).
+    StreamDropReadable {
+        /// Component type index referring to a `stream` defined type.
+        ty: u32,
+    },
+    /// `canon stream.drop-writable` (`0x14 <typeidx>`): drops the writable end of a stream (`(param i32)`).
+    StreamDropWritable {
+        /// Component type index referring to a `stream` defined type.
+        ty: u32,
+    },
+    /// `canon future.new` (`0x15 <typeidx>`): creates a `(readable, writable)` future pair (`(result i64)`).
+    FutureNew {
+        /// Component type index referring to a `future` defined type.
+        ty: u32,
+    },
+    /// `canon future.read` (`0x16 <typeidx> <canonopt*>`): reads a value from a future (`(param i32 i32) (result i32)`).
+    FutureRead {
+        /// Component type index referring to a `future` defined type.
+        ty: u32,
+        /// Raw canonical options.
+        options: Vec<CanonOpt>,
+    },
+    /// `canon future.write` (`0x17 <typeidx> <canonopt*>`): writes a value to a future (`(param i32 i32) (result i32)`).
+    FutureWrite {
+        /// Component type index referring to a `future` defined type.
+        ty: u32,
+        /// Raw canonical options.
+        options: Vec<CanonOpt>,
+    },
+    /// `canon future.cancel-read` (`0x18 <typeidx> <async>`): cancels a pending future read (`(param i32) (result i32)`).
+    FutureCancelRead {
+        /// Component type index referring to a `future` defined type.
+        ty: u32,
+        /// `true` if cancellation may complete asynchronously.
+        is_async: bool,
+    },
+    /// `canon future.cancel-write` (`0x19 <typeidx> <async>`): cancels a pending future write (`(param i32) (result i32)`).
+    FutureCancelWrite {
+        /// Component type index referring to a `future` defined type.
+        ty: u32,
+        /// `true` if cancellation may complete asynchronously.
+        is_async: bool,
+    },
+    /// `canon future.drop-readable` (`0x1a <typeidx>`): drops the readable end of a future (`(param i32)`).
+    FutureDropReadable {
+        /// Component type index referring to a `future` defined type.
+        ty: u32,
+    },
+    /// `canon future.drop-writable` (`0x1b <typeidx>`): drops the writable end of a future (`(param i32)`).
+    FutureDropWritable {
+        /// Component type index referring to a `future` defined type.
+        ty: u32,
+    },
+    /// `canon error-context.new` (`0x1c <canonopt*>`): allocates a new error context (`(param i32 i32) (result i32)`).
+    ErrorContextNew {
+        /// Raw canonical options (string encoding and linear memory).
+        options: Vec<CanonOpt>,
+    },
+    /// `canon error-context.debug-message` (`0x1d <canonopt*>`): lifts error context debug string (`(param i32 i32)`).
+    ErrorContextDebugMessage {
+        /// Raw canonical options (string encoding, linear memory, and realloc).
+        options: Vec<CanonOpt>,
+    },
+    /// `canon error-context.drop` (`0x1e 0x00`): drops an error context handle (`(param i32)`).
+    ErrorContextDrop,
 }
 
 /// Entry in Section 2 (Core Instance section).
@@ -759,6 +915,12 @@ pub enum ValType {
     Own(ResourceTypeId),
     /// Borrowed handle to a nominal resource (`borrow<R>`).
     Borrow(ResourceTypeId),
+    /// Component Model Async single-shot future handle (`future` / `future<T>`).
+    Future(Option<Box<ValType>>),
+    /// Component Model Async typed stream handle (`stream` / `stream<T>`).
+    Stream(Option<Box<ValType>>),
+    /// Component Model Async opaque error context handle (`error-context`).
+    ErrorContext,
 }
 
 impl ValType {
@@ -778,6 +940,7 @@ impl ValType {
             PrimitiveType::F64 => Self::F64,
             PrimitiveType::Char => Self::Char,
             PrimitiveType::String => Self::String,
+            PrimitiveType::ErrorContext => Self::ErrorContext,
         }
     }
 
@@ -798,6 +961,16 @@ impl ValType {
             err: err.map(Box::new),
         }
     }
+
+    /// Convenience constructor for `future` (`None`) or `future<T>` (`Some(T)`).
+    pub fn future(inner: Option<ValType>) -> Self {
+        Self::Future(inner.map(Box::new))
+    }
+
+    /// Convenience constructor for `stream` (`None`) or `stream<T>` (`Some(T)`).
+    pub fn stream(inner: Option<ValType>) -> Self {
+        Self::Stream(inner.map(Box::new))
+    }
 }
 
 /// A single case of a resolved [`ValType::Variant`].
@@ -816,12 +989,34 @@ pub struct ComponentFuncType {
     pub params: Vec<(String, ValType)>,
     /// Optional return type (`None` for void functions).
     pub result: Option<ValType>,
+    /// `true` for Component Model Async `async func`, `false` for synchronous `func`.
+    pub is_async: bool,
 }
 
 impl ComponentFuncType {
-    /// Creates a resolved function signature from parameters and an optional return type.
+    /// Creates a synchronous resolved function signature from parameters and an optional return type.
     pub fn new(params: Vec<(String, ValType)>, result: Option<ValType>) -> Self {
-        Self { params, result }
+        Self {
+            params,
+            result,
+            is_async: false,
+        }
+    }
+
+    /// Creates an asynchronous resolved function signature (`async func`) from parameters and an
+    /// optional return type.
+    pub fn new_async(params: Vec<(String, ValType)>, result: Option<ValType>) -> Self {
+        Self {
+            params,
+            result,
+            is_async: true,
+        }
+    }
+
+    /// Sets whether this function signature is asynchronous (`async func`).
+    pub fn with_async(mut self, is_async: bool) -> Self {
+        self.is_async = is_async;
+        self
     }
 }
 
