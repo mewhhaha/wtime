@@ -658,7 +658,14 @@ pub enum CanonFunc {
         /// Component type index referring to a locally-defined resource.
         resource_type: u32,
     },
-    /// `canon task.return` (`0x05`): returns results from an async lifted task.
+    /// `canon task.cancel` (`0x05`): acknowledges cancellation of the active async task (`() -> ()`).
+    TaskCancel,
+    /// `canon subtask.cancel` (`0x06 <async>`): requests cancellation of a subtask (`(param i32) (result i32)`).
+    SubtaskCancel {
+        /// `true` if cancellation may complete asynchronously.
+        is_async: bool,
+    },
+    /// `canon task.return` (`0x09 <resultlist> <canonopt*>`): returns results from an async lifted task.
     TaskReturn {
         /// Optional anonymous single return value type (`0x00 <valtype>`).
         result: Option<RawValType>,
@@ -667,35 +674,24 @@ pub enum CanonFunc {
         /// Raw canonical options (string encoding and optional linear memory).
         options: Vec<CanonOpt>,
     },
-    /// `canon task.backpressure` (`0x06 0x00`): sets component instance backpressure flag (`(param i32)`).
-    TaskBackpressure,
-    /// `canon waitable-set.new` (`0x07 0x00`): allocates a new waitable set (`(result i32)`).
-    WaitableSetNew,
-    /// `canon waitable-set.wait` (`0x08 <cancellable> <memidx>`): blocks for an event (`(param i32 i32) (result i32)`).
-    WaitableSetWait {
-        /// Whether this wait point can observe `TaskCancelled`.
-        cancellable: bool,
-        /// Core linear memory index for writing the 8-byte event payload.
-        memory: u32,
+    /// `canon context.get` (`0x0a <valtype> <slot>`): reads task-local storage slot (`() -> (valtype)`).
+    ContextGet {
+        /// Core value type of the task-local slot (`i32`).
+        ty: CoreValType,
+        /// Task-local slot index (`0` or `1`).
+        slot: u32,
     },
-    /// `canon waitable-set.poll` (`0x09 <cancellable> <memidx>`): non-blocking event poll (`(param i32 i32) (result i32)`).
-    WaitableSetPoll {
-        /// Whether this poll point can observe `TaskCancelled`.
-        cancellable: bool,
-        /// Core linear memory index for writing the 8-byte event payload.
-        memory: u32,
+    /// `canon context.set` (`0x0b <valtype> <slot>`): writes task-local storage slot (`(param valtype)`).
+    ContextSet {
+        /// Core value type of the task-local slot (`i32`).
+        ty: CoreValType,
+        /// Task-local slot index (`0` or `1`).
+        slot: u32,
     },
-    /// `canon waitable-set.drop` (`0x0a 0x00`): drops an empty waitable set (`(param i32)`).
-    WaitableSetDrop,
-    /// `canon waitable.join` (`0x0b 0x00`): joins or detaches a waitable handle in a waitable set (`(param i32 i32)`).
-    WaitableJoin,
-    /// `canon subtask.drop` (`0x0c 0x00`): drops a completed or cancelled subtask handle (`(param i32)`).
+    /// `canon thread.yield` (`0x0c 0x00`): yields control cooperatively (`() -> (i32)`).
+    ThreadYield,
+    /// `canon subtask.drop` (`0x0d`): drops a completed or cancelled subtask handle (`(param i32)`).
     SubtaskDrop,
-    /// `canon subtask.cancel` (`0x0d <async>`): requests cancellation of a subtask (`(param i32) (result i32)`).
-    SubtaskCancel {
-        /// `true` if cancellation may complete asynchronously.
-        is_async: bool,
-    },
     /// `canon stream.new` (`0x0e <typeidx>`): creates a `(readable, writable)` stream pair (`(result i64)`).
     StreamNew {
         /// Component type index referring to a `stream` defined type.
@@ -792,8 +788,28 @@ pub enum CanonFunc {
         /// Raw canonical options (string encoding, linear memory, and realloc).
         options: Vec<CanonOpt>,
     },
-    /// `canon error-context.drop` (`0x1e 0x00`): drops an error context handle (`(param i32)`).
+    /// `canon error-context.drop` (`0x1e`): drops an error context handle (`(param i32)`).
     ErrorContextDrop,
+    /// `canon waitable-set.new` (`0x1f`): allocates a new waitable set (`(result i32)`).
+    WaitableSetNew,
+    /// `canon waitable-set.wait` (`0x20 0x00 <memidx>`): blocks for an event (`(param i32 i32) (result i32)`).
+    WaitableSetWait {
+        /// Core linear memory index for writing the 8-byte event payload.
+        memory: u32,
+    },
+    /// `canon waitable-set.poll` (`0x21 0x00 <memidx>`): non-blocking event poll (`(param i32 i32) (result i32)`).
+    WaitableSetPoll {
+        /// Core linear memory index for writing the 8-byte event payload.
+        memory: u32,
+    },
+    /// `canon waitable-set.drop` (`0x22`): drops an empty waitable set (`(param i32)`).
+    WaitableSetDrop,
+    /// `canon waitable.join` (`0x23`): joins or detaches a waitable handle in a waitable set (`(param i32 i32)`).
+    WaitableJoin,
+    /// `canon backpressure.inc` (`0x24`): increments component instance backpressure counter (`() -> ()`).
+    BackpressureInc,
+    /// `canon backpressure.dec` (`0x25`): decrements component instance backpressure counter (`() -> ()`).
+    BackpressureDec,
 }
 
 /// Entry in Section 2 (Core Instance section).
@@ -970,6 +986,80 @@ impl ValType {
     /// Convenience constructor for `stream` (`None`) or `stream<T>` (`Some(T)`).
     pub fn stream(inner: Option<ValType>) -> Self {
         Self::Stream(inner.map(Box::new))
+    }
+
+    /// Returns `true` if this value type transitively contains any `borrow<R>` handle.
+    pub fn contains_borrow(&self) -> bool {
+        match self {
+            Self::Borrow(_) => true,
+            Self::Record(fields) => fields.iter().any(|(_, ty)| ty.contains_borrow()),
+            Self::Variant(cases) => cases
+                .iter()
+                .any(|c| c.ty.as_ref().is_some_and(Self::contains_borrow)),
+            Self::List(elem) | Self::Option(elem) => elem.contains_borrow(),
+            Self::Tuple(elems) => elems.iter().any(Self::contains_borrow),
+            Self::Result { ok, err } => {
+                ok.as_deref().is_some_and(Self::contains_borrow)
+                    || err.as_deref().is_some_and(Self::contains_borrow)
+            }
+            Self::Future(inner) | Self::Stream(inner) => {
+                inner.as_deref().is_some_and(Self::contains_borrow)
+            }
+            Self::Bool
+            | Self::S8
+            | Self::U8
+            | Self::S16
+            | Self::U16
+            | Self::S32
+            | Self::U32
+            | Self::S64
+            | Self::U64
+            | Self::F32
+            | Self::F64
+            | Self::Char
+            | Self::String
+            | Self::Flags(_)
+            | Self::Enum(_)
+            | Self::Own(_)
+            | Self::ErrorContext => false,
+        }
+    }
+
+    /// Returns `true` if this value type transitively contains a linear-memory pointer
+    /// (`string` or `list<T>`), requiring `memory`/`realloc` during Canonical ABI lifting/lowering.
+    pub fn contains_ptr(&self) -> bool {
+        match self {
+            Self::String | Self::List(_) => true,
+            Self::Record(fields) => fields.iter().any(|(_, ty)| ty.contains_ptr()),
+            Self::Variant(cases) => cases
+                .iter()
+                .any(|c| c.ty.as_ref().is_some_and(Self::contains_ptr)),
+            Self::Tuple(elems) => elems.iter().any(Self::contains_ptr),
+            Self::Option(inner) => inner.contains_ptr(),
+            Self::Result { ok, err } => {
+                ok.as_deref().is_some_and(Self::contains_ptr)
+                    || err.as_deref().is_some_and(Self::contains_ptr)
+            }
+            Self::Bool
+            | Self::S8
+            | Self::U8
+            | Self::S16
+            | Self::U16
+            | Self::S32
+            | Self::U32
+            | Self::S64
+            | Self::U64
+            | Self::F32
+            | Self::F64
+            | Self::Char
+            | Self::Flags(_)
+            | Self::Enum(_)
+            | Self::Own(_)
+            | Self::Borrow(_)
+            | Self::Future(_)
+            | Self::Stream(_)
+            | Self::ErrorContext => false,
+        }
     }
 }
 

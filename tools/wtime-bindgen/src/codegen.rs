@@ -258,6 +258,39 @@ impl TypeRegistry {
     }
 }
 
+fn alloc_unique_ident(base: &str, used: &mut BTreeSet<String>) -> String {
+    let mut candidate = base.to_owned();
+    let mut suffix = 2usize;
+    while !used.insert(candidate.clone()) {
+        candidate = format!("{}_{suffix}", strip_raw_prefix(base));
+        suffix += 1;
+    }
+    candidate
+}
+
+fn alloc_unique_module_name(
+    world_name: &str,
+    wit_name: &str,
+    existing: &BTreeMap<String, (String, InstanceType, bool)>,
+) -> String {
+    let candidate = to_module_ident(wit_name);
+    if !existing.contains_key(&candidate) {
+        return candidate;
+    }
+    let prefixed = to_snake_ident(&format!("{world_name}-{wit_name}"));
+    if !existing.contains_key(&prefixed) {
+        return prefixed;
+    }
+    let mut suffix = 2usize;
+    loop {
+        let next = format!("{}_{suffix}", strip_raw_prefix(&prefixed));
+        if !existing.contains_key(&next) {
+            return next;
+        }
+        suffix += 1;
+    }
+}
+
 /// Generates complete Rust host bindings source code from a parsed [`WitDocument`].
 pub fn emit_bindings(doc: &WitDocument, opts: &BindgenOptions) -> Result<String, BindgenError> {
     if opts.module_prefix.trim().is_empty() {
@@ -288,19 +321,8 @@ pub fn emit_bindings(doc: &WitDocument, opts: &BindgenOptions) -> Result<String,
     };
 
     // Collect all interfaces to emit as modules (top-level interfaces + any inline world interfaces).
+    // Key: rust module name -> (canonical_wit_link_name, InstanceType, is_imported_by_world)
     let mut iface_modules: BTreeMap<String, (String, InstanceType, bool)> = BTreeMap::new();
-    // Key: rust module name -> (wit_link_name, InstanceType, is_imported_by_world)
-
-    let mut world_imported_ifaces: BTreeSet<String> = BTreeSet::new();
-    for &(_, imports, _) in &selected_worlds {
-        for (imp_name, imp_ct) in imports {
-            if matches!(imp_ct, ComponentType::Instance(_)) {
-                world_imported_ifaces.insert(imp_name.clone());
-                let local = to_module_ident(imp_name);
-                world_imported_ifaces.insert(local);
-            }
-        }
-    }
 
     for (local_name, iface) in &doc.interfaces {
         let mod_name = to_module_ident(local_name);
@@ -308,37 +330,32 @@ pub fn emit_bindings(doc: &WitDocument, opts: &BindgenOptions) -> Result<String,
             Some(pkg) => pkg.interface_id(local_name),
             None => local_name.clone(),
         };
-        let is_imp = world_imported_ifaces.contains(&link_name)
-            || world_imported_ifaces.contains(local_name)
-            || world_imported_ifaces.contains(&mod_name);
-        iface_modules.insert(mod_name, (link_name, iface.clone(), is_imp));
+        iface_modules.insert(mod_name, (link_name, iface.clone(), false));
     }
 
-    // Also include inline world import/export interfaces not declared at top-level.
+    // Match world imports and exports by exact canonical link name first so package-qualified
+    // interfaces (`demo:api/ops@0.3.0`) never have their link ID overwritten by local names, while
+    // inline interfaces with colliding local names receive distinct module names.
     for &(world_name, imports, exports) in &selected_worlds {
         for (imp_name, imp_ct) in imports {
             if let ComponentType::Instance(iface) = imp_ct {
-                let candidate_mod = to_module_ident(imp_name);
-                if let Some(existing) = iface_modules.get_mut(&candidate_mod) {
+                if let Some((_, existing)) = iface_modules
+                    .iter_mut()
+                    .find(|(_, (link, _, _))| link == imp_name)
+                {
                     existing.2 = true;
-                    // Prefer the exact import key used in the world when registering on linker.
-                    existing.0 = imp_name.clone();
                 } else {
-                    let mod_name = if iface_modules.contains_key(&candidate_mod) {
-                        to_snake_ident(&format!("{world_name}-{imp_name}"))
-                    } else {
-                        candidate_mod
-                    };
+                    let mod_name = alloc_unique_module_name(world_name, imp_name, &iface_modules);
                     iface_modules.insert(mod_name, (imp_name.clone(), iface.clone(), true));
                 }
             }
         }
         for (exp_name, exp_ct) in exports {
-            if let ComponentType::Instance(iface) = exp_ct {
-                let candidate_mod = to_module_ident(exp_name);
-                iface_modules
-                    .entry(candidate_mod)
-                    .or_insert_with(|| (exp_name.clone(), iface.clone(), false));
+            if let ComponentType::Instance(iface) = exp_ct
+                && !iface_modules.values().any(|(link, _, _)| link == exp_name)
+            {
+                let mod_name = alloc_unique_module_name(world_name, exp_name, &iface_modules);
+                iface_modules.insert(mod_name, (exp_name.clone(), iface.clone(), false));
             }
         }
     }
@@ -502,16 +519,20 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
             "/// Typed handle wrapper for Component Model Async `future<T>`."
         )
         .unwrap();
-        writeln!(out, "#[derive(Debug, PartialEq, Eq, Hash)]").unwrap();
         writeln!(
             out,
-            "pub struct FutureHandle<T = ()>(pub u32, core::marker::PhantomData<fn() -> T>);"
+            "#[derive(::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]"
         )
         .unwrap();
-        writeln!(out, "impl<T> Clone for FutureHandle<T> {{").unwrap();
+        writeln!(
+            out,
+            "pub struct FutureHandle<T = ()>(pub u32, ::core::marker::PhantomData<fn() -> T>);"
+        )
+        .unwrap();
+        writeln!(out, "impl<T> ::core::clone::Clone for FutureHandle<T> {{").unwrap();
         writeln!(out, "    fn clone(&self) -> Self {{ *self }}").unwrap();
         writeln!(out, "}}").unwrap();
-        writeln!(out, "impl<T> Copy for FutureHandle<T> {{}}").unwrap();
+        writeln!(out, "impl<T> ::core::marker::Copy for FutureHandle<T> {{}}").unwrap();
         writeln!(out, "impl<T> FutureHandle<T> {{").unwrap();
         writeln!(
             out,
@@ -519,31 +540,31 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
         )
         .unwrap();
         writeln!(out, "    pub const fn new(handle: u32) -> Self {{").unwrap();
-        writeln!(out, "        Self(handle, core::marker::PhantomData)").unwrap();
+        writeln!(out, "        Self(handle, ::core::marker::PhantomData)").unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out, "    /// Returns the raw numeric future handle ID.").unwrap();
         writeln!(out, "    pub const fn raw(self) -> u32 {{ self.0 }}").unwrap();
         writeln!(out, "}}").unwrap();
         writeln!(
             out,
-            "impl<T> TryFrom<{prefix}::ComponentVal> for FutureHandle<T> {{"
+            "impl<T> ::core::convert::TryFrom<{prefix}::ComponentVal> for FutureHandle<T> {{"
         )
         .unwrap();
         writeln!(out, "    type Error = {prefix}::ComponentError;").unwrap();
         writeln!(
             out,
-            "    fn try_from(val: {prefix}::ComponentVal) -> core::result::Result<Self, Self::Error> {{"
+            "    fn try_from(__wtime_val: {prefix}::ComponentVal) -> ::core::result::Result<Self, {prefix}::ComponentError> {{"
         )
         .unwrap();
-        writeln!(out, "        match val {{").unwrap();
+        writeln!(out, "        match __wtime_val {{").unwrap();
         writeln!(
             out,
-            "            {prefix}::ComponentVal::Future(h) => Ok(Self::new(h)),"
+            "            {prefix}::ComponentVal::Future(__wtime_h) => ::core::result::Result::Ok(Self::new(__wtime_h)),"
         )
         .unwrap();
         writeln!(
             out,
-            "            _ => Err({prefix}::ComponentError::canon(\"expected ComponentVal::Future\")),"
+            "            _ => ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected ComponentVal::Future\")),"
         )
         .unwrap();
         writeln!(out, "        }}").unwrap();
@@ -551,11 +572,11 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
         writeln!(out, "}}").unwrap();
         writeln!(
             out,
-            "impl<T> From<FutureHandle<T>> for {prefix}::ComponentVal {{"
+            "impl<T> ::core::convert::From<FutureHandle<T>> for {prefix}::ComponentVal {{"
         )
         .unwrap();
-        writeln!(out, "    fn from(h: FutureHandle<T>) -> Self {{").unwrap();
-        writeln!(out, "        {prefix}::ComponentVal::Future(h.0)").unwrap();
+        writeln!(out, "    fn from(__wtime_h: FutureHandle<T>) -> Self {{").unwrap();
+        writeln!(out, "        {prefix}::ComponentVal::Future(__wtime_h.0)").unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
@@ -567,16 +588,20 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
             "/// Typed handle wrapper for Component Model Async `stream<T>`."
         )
         .unwrap();
-        writeln!(out, "#[derive(Debug, PartialEq, Eq, Hash)]").unwrap();
         writeln!(
             out,
-            "pub struct StreamHandle<T = ()>(pub u32, core::marker::PhantomData<fn() -> T>);"
+            "#[derive(::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]"
         )
         .unwrap();
-        writeln!(out, "impl<T> Clone for StreamHandle<T> {{").unwrap();
+        writeln!(
+            out,
+            "pub struct StreamHandle<T = ()>(pub u32, ::core::marker::PhantomData<fn() -> T>);"
+        )
+        .unwrap();
+        writeln!(out, "impl<T> ::core::clone::Clone for StreamHandle<T> {{").unwrap();
         writeln!(out, "    fn clone(&self) -> Self {{ *self }}").unwrap();
         writeln!(out, "}}").unwrap();
-        writeln!(out, "impl<T> Copy for StreamHandle<T> {{}}").unwrap();
+        writeln!(out, "impl<T> ::core::marker::Copy for StreamHandle<T> {{}}").unwrap();
         writeln!(out, "impl<T> StreamHandle<T> {{").unwrap();
         writeln!(
             out,
@@ -584,31 +609,31 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
         )
         .unwrap();
         writeln!(out, "    pub const fn new(handle: u32) -> Self {{").unwrap();
-        writeln!(out, "        Self(handle, core::marker::PhantomData)").unwrap();
+        writeln!(out, "        Self(handle, ::core::marker::PhantomData)").unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out, "    /// Returns the raw numeric stream handle ID.").unwrap();
         writeln!(out, "    pub const fn raw(self) -> u32 {{ self.0 }}").unwrap();
         writeln!(out, "}}").unwrap();
         writeln!(
             out,
-            "impl<T> TryFrom<{prefix}::ComponentVal> for StreamHandle<T> {{"
+            "impl<T> ::core::convert::TryFrom<{prefix}::ComponentVal> for StreamHandle<T> {{"
         )
         .unwrap();
         writeln!(out, "    type Error = {prefix}::ComponentError;").unwrap();
         writeln!(
             out,
-            "    fn try_from(val: {prefix}::ComponentVal) -> core::result::Result<Self, Self::Error> {{"
+            "    fn try_from(__wtime_val: {prefix}::ComponentVal) -> ::core::result::Result<Self, {prefix}::ComponentError> {{"
         )
         .unwrap();
-        writeln!(out, "        match val {{").unwrap();
+        writeln!(out, "        match __wtime_val {{").unwrap();
         writeln!(
             out,
-            "            {prefix}::ComponentVal::Stream(h) => Ok(Self::new(h)),"
+            "            {prefix}::ComponentVal::Stream(__wtime_h) => ::core::result::Result::Ok(Self::new(__wtime_h)),"
         )
         .unwrap();
         writeln!(
             out,
-            "            _ => Err({prefix}::ComponentError::canon(\"expected ComponentVal::Stream\")),"
+            "            _ => ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected ComponentVal::Stream\")),"
         )
         .unwrap();
         writeln!(out, "        }}").unwrap();
@@ -616,11 +641,11 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
         writeln!(out, "}}").unwrap();
         writeln!(
             out,
-            "impl<T> From<StreamHandle<T>> for {prefix}::ComponentVal {{"
+            "impl<T> ::core::convert::From<StreamHandle<T>> for {prefix}::ComponentVal {{"
         )
         .unwrap();
-        writeln!(out, "    fn from(h: StreamHandle<T>) -> Self {{").unwrap();
-        writeln!(out, "        {prefix}::ComponentVal::Stream(h.0)").unwrap();
+        writeln!(out, "    fn from(__wtime_h: StreamHandle<T>) -> Self {{").unwrap();
+        writeln!(out, "        {prefix}::ComponentVal::Stream(__wtime_h.0)").unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
@@ -632,7 +657,11 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
             "/// Typed handle wrapper for Component Model Async `error-context`."
         )
         .unwrap();
-        writeln!(out, "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]").unwrap();
+        writeln!(
+            out,
+            "#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]"
+        )
+        .unwrap();
         writeln!(out, "pub struct ErrorContextHandle(pub u32);").unwrap();
         writeln!(out, "impl ErrorContextHandle {{").unwrap();
         writeln!(out, "    /// Wraps a raw `error-context` handle ID.").unwrap();
@@ -650,24 +679,24 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
         writeln!(out, "}}").unwrap();
         writeln!(
             out,
-            "impl TryFrom<{prefix}::ComponentVal> for ErrorContextHandle {{"
+            "impl ::core::convert::TryFrom<{prefix}::ComponentVal> for ErrorContextHandle {{"
         )
         .unwrap();
         writeln!(out, "    type Error = {prefix}::ComponentError;").unwrap();
         writeln!(
             out,
-            "    fn try_from(val: {prefix}::ComponentVal) -> core::result::Result<Self, Self::Error> {{"
+            "    fn try_from(__wtime_val: {prefix}::ComponentVal) -> ::core::result::Result<Self, {prefix}::ComponentError> {{"
         )
         .unwrap();
-        writeln!(out, "        match val {{").unwrap();
+        writeln!(out, "        match __wtime_val {{").unwrap();
         writeln!(
             out,
-            "            {prefix}::ComponentVal::ErrorContext(h) => Ok(Self(h)),"
+            "            {prefix}::ComponentVal::ErrorContext(__wtime_h) => ::core::result::Result::Ok(Self(__wtime_h)),"
         )
         .unwrap();
         writeln!(
             out,
-            "            _ => Err({prefix}::ComponentError::canon(\"expected ComponentVal::ErrorContext\")),"
+            "            _ => ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected ComponentVal::ErrorContext\")),"
         )
         .unwrap();
         writeln!(out, "        }}").unwrap();
@@ -675,11 +704,15 @@ fn emit_async_handle_wrappers(out: &mut String, reg: &TypeRegistry, prefix: &str
         writeln!(out, "}}").unwrap();
         writeln!(
             out,
-            "impl From<ErrorContextHandle> for {prefix}::ComponentVal {{"
+            "impl ::core::convert::From<ErrorContextHandle> for {prefix}::ComponentVal {{"
         )
         .unwrap();
-        writeln!(out, "    fn from(h: ErrorContextHandle) -> Self {{").unwrap();
-        writeln!(out, "        {prefix}::ComponentVal::ErrorContext(h.0)").unwrap();
+        writeln!(out, "    fn from(__wtime_h: ErrorContextHandle) -> Self {{").unwrap();
+        writeln!(
+            out,
+            "        {prefix}::ComponentVal::ErrorContext(__wtime_h.0)"
+        )
+        .unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
@@ -765,7 +798,7 @@ fn emit_interface_module(
         }
     }
 
-    // Emit Host trait and add_to_linker if the interface has any functions.
+    // Emit Host trait and add_to_linker (with type/resource registrations).
     if !iface.funcs.is_empty() {
         let has_async = opts.async_imports || iface.funcs.values().any(|f| f.is_async);
         emit_host_trait_and_linker(
@@ -773,6 +806,7 @@ fn emit_interface_module(
             "Host",
             "add_to_linker",
             Some(link_name),
+            &iface.types,
             &iface.funcs,
             Some(mod_name),
             reg,
@@ -785,6 +819,7 @@ fn emit_interface_module(
                 "AsyncHost",
                 "add_to_linker_async",
                 Some(link_name),
+                &iface.types,
                 &iface.funcs,
                 Some(mod_name),
                 reg,
@@ -792,6 +827,16 @@ fn emit_interface_module(
                 "    ",
             );
         }
+    } else if !iface.types.is_empty() {
+        emit_type_only_linker_fn(
+            out,
+            "add_to_linker",
+            Some(link_name),
+            &iface.types,
+            reg,
+            prefix,
+            "    ",
+        );
     }
 
     writeln!(out, "}}").unwrap();
@@ -860,7 +905,7 @@ fn emit_resource_wrapper(
     .unwrap();
     writeln!(
         out,
-        "{indent}#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]"
+        "{indent}#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash)]"
     )
     .unwrap();
     writeln!(out, "{indent}pub struct {rust_name}(pub u32);").unwrap();
@@ -926,24 +971,24 @@ fn emit_resource_wrapper(
     writeln!(out, "{indent}}}").unwrap();
     writeln!(
         out,
-        "{indent}impl TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
+        "{indent}impl ::core::convert::TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
     )
     .unwrap();
     writeln!(out, "{indent}    type Error = {prefix}::ComponentError;").unwrap();
     writeln!(
         out,
-        "{indent}    fn try_from(val: {prefix}::ComponentVal) -> core::result::Result<Self, Self::Error> {{"
+        "{indent}    fn try_from(__wtime_val: {prefix}::ComponentVal) -> ::core::result::Result<Self, {prefix}::ComponentError> {{"
     )
     .unwrap();
-    writeln!(out, "{indent}        match val {{").unwrap();
+    writeln!(out, "{indent}        match __wtime_val {{").unwrap();
     writeln!(
         out,
-        "{indent}            {prefix}::ComponentVal::Own(h) | {prefix}::ComponentVal::Borrow(h) => Ok(Self(if h.table_id != 0 {{ h.table_id }} else {{ h.rep }})),"
+        "{indent}            {prefix}::ComponentVal::Own(__wtime_h) | {prefix}::ComponentVal::Borrow(__wtime_h) => ::core::result::Result::Ok(Self(if __wtime_h.table_id != 0 {{ __wtime_h.table_id }} else {{ __wtime_h.rep }})),"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}            _ => Err({prefix}::ComponentError::canon(\"expected resource handle for {wit_name}\")),"
+        "{indent}            _ => ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected resource handle for {wit_name}\")),"
     )
     .unwrap();
     writeln!(out, "{indent}        }}").unwrap();
@@ -951,12 +996,12 @@ fn emit_resource_wrapper(
     writeln!(out, "{indent}}}").unwrap();
     writeln!(
         out,
-        "{indent}impl From<{rust_name}> for {prefix}::ComponentVal {{"
+        "{indent}impl ::core::convert::From<{rust_name}> for {prefix}::ComponentVal {{"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}    fn from(h: {rust_name}) -> Self {{ h.into_own() }}"
+        "{indent}    fn from(__wtime_h: {rust_name}) -> Self {{ __wtime_h.into_own() }}"
     )
     .unwrap();
     writeln!(out, "{indent}}}").unwrap();
@@ -986,7 +1031,7 @@ fn emit_named_val_type(
             writeln!(out, "{indent}/// Generated from WIT record `{wit_name}`.").unwrap();
             writeln!(
                 out,
-                "{indent}#[derive(Clone, Debug, PartialEq{serde_attr})]"
+                "{indent}#[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq{serde_attr})]"
             )
             .unwrap();
             writeln!(out, "{indent}pub struct {rust_name} {{").unwrap();
@@ -1003,46 +1048,44 @@ fn emit_named_val_type(
             // TryFrom<ComponentVal>
             writeln!(
                 out,
-                "{indent}impl TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
+                "{indent}impl ::core::convert::TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
             )
             .unwrap();
             writeln!(out, "{indent}    type Error = {prefix}::ComponentError;").unwrap();
             writeln!(
                 out,
-                "{indent}    fn try_from(val: {prefix}::ComponentVal) -> core::result::Result<Self, Self::Error> {{"
+                "{indent}    fn try_from(__wtime_val: {prefix}::ComponentVal) -> ::core::result::Result<Self, {prefix}::ComponentError> {{"
             )
             .unwrap();
             writeln!(
                 out,
-                "{indent}        let {prefix}::ComponentVal::Record(fields) = val else {{"
+                "{indent}        let {prefix}::ComponentVal::Record(__wtime_fields) = __wtime_val else {{"
             )
             .unwrap();
             writeln!(
                 out,
-                "{indent}            return Err({prefix}::ComponentError::canon(\"expected ComponentVal::Record for {wit_name}\"));"
+                "{indent}            return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected ComponentVal::Record for {wit_name}\"));"
             )
             .unwrap();
             writeln!(out, "{indent}        }};").unwrap();
-            writeln!(out, "{indent}        let mut iter = fields.into_iter();").unwrap();
-            for ((fname, fty), rname) in fields.iter().zip(&field_rust_names) {
+            writeln!(
+                out,
+                "{indent}        let mut __wtime_iter = __wtime_fields.into_iter();"
+            )
+            .unwrap();
+            for (idx, (fname, fty)) in fields.iter().enumerate() {
                 writeln!(
                     out,
-                    "{indent}        let (_, raw_{raw}) = iter.next().ok_or_else(|| {prefix}::ComponentError::canon(\"missing record field '{fname}'\"))?;",
-                    raw = strip_raw_prefix(rname)
+                    "{indent}        let (_, __wtime_raw_{idx}) = __wtime_iter.next().ok_or_else(|| {prefix}::ComponentError::canon(\"missing record field '{fname}'\"))?;"
                 )
                 .unwrap();
-                let conv = val_to_rust_expr(
-                    &format!("raw_{}", strip_raw_prefix(rname)),
-                    fty,
-                    current_mod,
-                    reg,
-                    prefix,
-                );
-                writeln!(out, "{indent}        let {rname} = {conv};").unwrap();
+                let conv =
+                    val_to_rust_expr(&format!("__wtime_raw_{idx}"), fty, current_mod, reg, prefix);
+                writeln!(out, "{indent}        let __wtime_f_{idx} = {conv};").unwrap();
             }
-            writeln!(out, "{indent}        Ok(Self {{").unwrap();
-            for rname in &field_rust_names {
-                writeln!(out, "{indent}            {rname},").unwrap();
+            writeln!(out, "{indent}        ::core::result::Result::Ok(Self {{").unwrap();
+            for (idx, rname) in field_rust_names.iter().enumerate() {
+                writeln!(out, "{indent}            {rname}: __wtime_f_{idx},").unwrap();
             }
             writeln!(out, "{indent}        }})").unwrap();
             writeln!(out, "{indent}    }}").unwrap();
@@ -1051,14 +1094,26 @@ fn emit_named_val_type(
             // From<Self> for ComponentVal
             writeln!(
                 out,
-                "{indent}impl From<{rust_name}> for {prefix}::ComponentVal {{"
+                "{indent}impl ::core::convert::From<{rust_name}> for {prefix}::ComponentVal {{"
             )
             .unwrap();
-            writeln!(out, "{indent}    fn from(v: {rust_name}) -> Self {{").unwrap();
-            writeln!(out, "{indent}        {prefix}::ComponentVal::Record(vec![").unwrap();
+            writeln!(
+                out,
+                "{indent}    fn from(__wtime_v: {rust_name}) -> Self {{"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "{indent}        {prefix}::ComponentVal::Record(::std::vec!["
+            )
+            .unwrap();
             for ((fname, fty), rname) in fields.iter().zip(&field_rust_names) {
-                let expr = rust_to_val_expr(&format!("v.{rname}"), fty, reg, prefix);
-                writeln!(out, "{indent}            ({fname:?}.to_owned(), {expr}),").unwrap();
+                let expr = rust_to_val_expr(&format!("__wtime_v.{rname}"), fty, reg, prefix);
+                writeln!(
+                    out,
+                    "{indent}            (::std::string::String::from({fname:?}), {expr}),"
+                )
+                .unwrap();
             }
             writeln!(out, "{indent}        ])").unwrap();
             writeln!(out, "{indent}    }}").unwrap();
@@ -1092,7 +1147,7 @@ fn emit_named_val_type(
             writeln!(out, "{indent}/// Generated from WIT enum `{wit_name}`.").unwrap();
             writeln!(
                 out,
-                "{indent}#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash{serde_attr})]"
+                "{indent}#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash{serde_attr})]"
             )
             .unwrap();
             writeln!(out, "{indent}#[repr(u32)]").unwrap();
@@ -1108,33 +1163,37 @@ fn emit_named_val_type(
 
             writeln!(
                 out,
-                "{indent}impl TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
+                "{indent}impl ::core::convert::TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
             )
             .unwrap();
             writeln!(out, "{indent}    type Error = {prefix}::ComponentError;").unwrap();
             writeln!(
                 out,
-                "{indent}    fn try_from(val: {prefix}::ComponentVal) -> core::result::Result<Self, Self::Error> {{"
+                "{indent}    fn try_from(__wtime_val: {prefix}::ComponentVal) -> ::core::result::Result<Self, {prefix}::ComponentError> {{"
             )
             .unwrap();
             writeln!(
                 out,
-                "{indent}        let {prefix}::ComponentVal::Enum {{ discriminant, .. }} = val else {{"
+                "{indent}        let {prefix}::ComponentVal::Enum {{ discriminant: __wtime_disc, .. }} = __wtime_val else {{"
             )
             .unwrap();
             writeln!(
                 out,
-                "{indent}            return Err({prefix}::ComponentError::canon(\"expected ComponentVal::Enum for {wit_name}\"));"
+                "{indent}            return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected ComponentVal::Enum for {wit_name}\"));"
             )
             .unwrap();
             writeln!(out, "{indent}        }};").unwrap();
-            writeln!(out, "{indent}        match discriminant {{").unwrap();
+            writeln!(out, "{indent}        match __wtime_disc {{").unwrap();
             for (idx, rname) in case_rust_names.iter().enumerate() {
-                writeln!(out, "{indent}            {idx} => Ok(Self::{rname}),").unwrap();
+                writeln!(
+                    out,
+                    "{indent}            {idx} => ::core::result::Result::Ok(Self::{rname}),"
+                )
+                .unwrap();
             }
             writeln!(
                 out,
-                "{indent}            other => Err({prefix}::ComponentError::canon(format!(\"invalid enum discriminant {{other}} for {wit_name}\"))),"
+                "{indent}            __wtime_other => ::core::result::Result::Err({prefix}::ComponentError::canon(::std::format!(\"invalid enum discriminant {{__wtime_other}} for {wit_name}\"))),"
             )
             .unwrap();
             writeln!(out, "{indent}        }}").unwrap();
@@ -1143,11 +1202,15 @@ fn emit_named_val_type(
 
             writeln!(
                 out,
-                "{indent}impl From<{rust_name}> for {prefix}::ComponentVal {{"
+                "{indent}impl ::core::convert::From<{rust_name}> for {prefix}::ComponentVal {{"
             )
             .unwrap();
-            writeln!(out, "{indent}    fn from(v: {rust_name}) -> Self {{").unwrap();
-            writeln!(out, "{indent}        match v {{").unwrap();
+            writeln!(
+                out,
+                "{indent}    fn from(__wtime_v: {rust_name}) -> Self {{"
+            )
+            .unwrap();
+            writeln!(out, "{indent}        match __wtime_v {{").unwrap();
             for (idx, (cname, rname)) in cases.iter().zip(&case_rust_names).enumerate() {
                 writeln!(
                     out,
@@ -1164,7 +1227,7 @@ fn emit_named_val_type(
             writeln!(out, "{indent}/// Generated from WIT variant `{wit_name}`.").unwrap();
             writeln!(
                 out,
-                "{indent}#[derive(Clone, Debug, PartialEq{serde_attr})]"
+                "{indent}#[derive(::core::clone::Clone, ::core::fmt::Debug, ::core::cmp::PartialEq{serde_attr})]"
             )
             .unwrap();
             writeln!(out, "{indent}pub enum {rust_name} {{").unwrap();
@@ -1187,49 +1250,58 @@ fn emit_named_val_type(
 
             writeln!(
                 out,
-                "{indent}impl TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
+                "{indent}impl ::core::convert::TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
             )
             .unwrap();
             writeln!(out, "{indent}    type Error = {prefix}::ComponentError;").unwrap();
             writeln!(
                 out,
-                "{indent}    fn try_from(val: {prefix}::ComponentVal) -> core::result::Result<Self, Self::Error> {{"
+                "{indent}    fn try_from(__wtime_val: {prefix}::ComponentVal) -> ::core::result::Result<Self, {prefix}::ComponentError> {{"
             )
             .unwrap();
             writeln!(
                 out,
-                "{indent}        let {prefix}::ComponentVal::Variant {{ discriminant, payload, .. }} = val else {{"
+                "{indent}        let {prefix}::ComponentVal::Variant {{ discriminant: __wtime_disc, payload: __wtime_payload, .. }} = __wtime_val else {{"
             )
             .unwrap();
             writeln!(
                 out,
-                "{indent}            return Err({prefix}::ComponentError::canon(\"expected ComponentVal::Variant for {wit_name}\"));"
+                "{indent}            return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected ComponentVal::Variant for {wit_name}\"));"
             )
             .unwrap();
             writeln!(out, "{indent}        }};").unwrap();
-            writeln!(out, "{indent}        match discriminant {{").unwrap();
+            writeln!(out, "{indent}        match __wtime_disc {{").unwrap();
             for (idx, (case, rname)) in cases.iter().zip(&case_rust_names).enumerate() {
                 match &case.ty {
                     Some(pty) => {
-                        let conv = val_to_rust_expr("raw_payload", pty, current_mod, reg, prefix);
+                        let conv =
+                            val_to_rust_expr("__wtime_raw_payload", pty, current_mod, reg, prefix);
                         writeln!(out, "{indent}            {idx} => {{").unwrap();
                         writeln!(
                             out,
-                            "{indent}                let raw_payload = *payload.ok_or_else(|| {prefix}::ComponentError::canon(\"missing payload for variant case '{}'\"))?;",
+                            "{indent}                let __wtime_raw_payload = *__wtime_payload.ok_or_else(|| {prefix}::ComponentError::canon(\"missing payload for variant case '{}'\"))?;",
                             case.name
                         )
                         .unwrap();
-                        writeln!(out, "{indent}                Ok(Self::{rname}({conv}))").unwrap();
+                        writeln!(
+                            out,
+                            "{indent}                ::core::result::Result::Ok(Self::{rname}({conv}))"
+                        )
+                        .unwrap();
                         writeln!(out, "{indent}            }}").unwrap();
                     }
                     None => {
-                        writeln!(out, "{indent}            {idx} => Ok(Self::{rname}),").unwrap();
+                        writeln!(
+                            out,
+                            "{indent}            {idx} => ::core::result::Result::Ok(Self::{rname}),"
+                        )
+                        .unwrap();
                     }
                 }
             }
             writeln!(
                 out,
-                "{indent}            other => Err({prefix}::ComponentError::canon(format!(\"invalid variant discriminant {{other}} for {wit_name}\"))),"
+                "{indent}            __wtime_other => ::core::result::Result::Err({prefix}::ComponentError::canon(::std::format!(\"invalid variant discriminant {{__wtime_other}} for {wit_name}\"))),"
             )
             .unwrap();
             writeln!(out, "{indent}        }}").unwrap();
@@ -1238,18 +1310,22 @@ fn emit_named_val_type(
 
             writeln!(
                 out,
-                "{indent}impl From<{rust_name}> for {prefix}::ComponentVal {{"
+                "{indent}impl ::core::convert::From<{rust_name}> for {prefix}::ComponentVal {{"
             )
             .unwrap();
-            writeln!(out, "{indent}    fn from(v: {rust_name}) -> Self {{").unwrap();
-            writeln!(out, "{indent}        match v {{").unwrap();
+            writeln!(
+                out,
+                "{indent}    fn from(__wtime_v: {rust_name}) -> Self {{"
+            )
+            .unwrap();
+            writeln!(out, "{indent}        match __wtime_v {{").unwrap();
             for (idx, (case, rname)) in cases.iter().zip(&case_rust_names).enumerate() {
                 match &case.ty {
                     Some(pty) => {
-                        let expr = rust_to_val_expr("p", pty, reg, prefix);
+                        let expr = rust_to_val_expr("__wtime_p", pty, reg, prefix);
                         writeln!(
                             out,
-                            "{indent}            {rust_name}::{rname}(p) => {prefix}::ComponentVal::variant({idx}, {:?}, Some({expr})),",
+                            "{indent}            {rust_name}::{rname}(__wtime_p) => {prefix}::ComponentVal::variant({idx}, {:?}, ::core::option::Option::Some({expr})),",
                             case.name
                         )
                         .unwrap();
@@ -1257,7 +1333,7 @@ fn emit_named_val_type(
                     None => {
                         writeln!(
                             out,
-                            "{indent}            {rust_name}::{rname} => {prefix}::ComponentVal::variant({idx}, {:?}, None),",
+                            "{indent}            {rust_name}::{rname} => {prefix}::ComponentVal::variant({idx}, {:?}, ::core::option::Option::None),",
                             case.name
                         )
                         .unwrap();
@@ -1290,7 +1366,7 @@ fn emit_flags_type(
     writeln!(out, "{indent}/// Generated from WIT flags `{wit_name}`.").unwrap();
     writeln!(
         out,
-        "{indent}#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash{serde_attr})]"
+        "{indent}#[derive(::core::clone::Clone, ::core::marker::Copy, ::core::fmt::Debug, ::core::default::Default, ::core::cmp::PartialEq, ::core::cmp::Eq, ::core::hash::Hash{serde_attr})]"
     )
     .unwrap();
     writeln!(out, "{indent}pub struct {rust_name}(pub {repr});").unwrap();
@@ -1352,7 +1428,7 @@ fn emit_flags_type(
     .unwrap();
     writeln!(out, "{indent}}}").unwrap();
 
-    writeln!(out, "{indent}impl core::ops::BitOr for {rust_name} {{").unwrap();
+    writeln!(out, "{indent}impl ::core::ops::BitOr for {rust_name} {{").unwrap();
     writeln!(out, "{indent}    type Output = Self;").unwrap();
     writeln!(
         out,
@@ -1362,7 +1438,7 @@ fn emit_flags_type(
     writeln!(out, "{indent}}}").unwrap();
     writeln!(
         out,
-        "{indent}impl core::ops::BitOrAssign for {rust_name} {{"
+        "{indent}impl ::core::ops::BitOrAssign for {rust_name} {{"
     )
     .unwrap();
     writeln!(
@@ -1371,7 +1447,7 @@ fn emit_flags_type(
     )
     .unwrap();
     writeln!(out, "{indent}}}").unwrap();
-    writeln!(out, "{indent}impl core::ops::BitAnd for {rust_name} {{").unwrap();
+    writeln!(out, "{indent}impl ::core::ops::BitAnd for {rust_name} {{").unwrap();
     writeln!(out, "{indent}    type Output = Self;").unwrap();
     writeln!(
         out,
@@ -1381,7 +1457,7 @@ fn emit_flags_type(
     writeln!(out, "{indent}}}").unwrap();
     writeln!(
         out,
-        "{indent}impl core::ops::BitAndAssign for {rust_name} {{"
+        "{indent}impl ::core::ops::BitAndAssign for {rust_name} {{"
     )
     .unwrap();
     writeln!(
@@ -1393,42 +1469,46 @@ fn emit_flags_type(
 
     writeln!(
         out,
-        "{indent}impl TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
+        "{indent}impl ::core::convert::TryFrom<{prefix}::ComponentVal> for {rust_name} {{"
     )
     .unwrap();
     writeln!(out, "{indent}    type Error = {prefix}::ComponentError;").unwrap();
     writeln!(
         out,
-        "{indent}    fn try_from(val: {prefix}::ComponentVal) -> core::result::Result<Self, Self::Error> {{"
+        "{indent}    fn try_from(__wtime_val: {prefix}::ComponentVal) -> ::core::result::Result<Self, {prefix}::ComponentError> {{"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}        let {prefix}::ComponentVal::Flags(words) = val else {{"
+        "{indent}        let {prefix}::ComponentVal::Flags(__wtime_words) = __wtime_val else {{"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}            return Err({prefix}::ComponentError::canon(\"expected ComponentVal::Flags for {wit_name}\"));"
+        "{indent}            return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected ComponentVal::Flags for {wit_name}\"));"
     )
     .unwrap();
     writeln!(out, "{indent}        }};").unwrap();
     if use_u64 {
         writeln!(
             out,
-            "{indent}        let lo = u64::from(words.first().copied().unwrap_or(0));"
+            "{indent}        let __wtime_lo = u64::from(__wtime_words.first().copied().unwrap_or(0));"
         )
         .unwrap();
         writeln!(
             out,
-            "{indent}        let hi = u64::from(words.get(1).copied().unwrap_or(0));"
+            "{indent}        let __wtime_hi = u64::from(__wtime_words.get(1).copied().unwrap_or(0));"
         )
         .unwrap();
-        writeln!(out, "{indent}        Ok(Self(lo | (hi << 32)))").unwrap();
+        writeln!(
+            out,
+            "{indent}        ::core::result::Result::Ok(Self(__wtime_lo | (__wtime_hi << 32)))"
+        )
+        .unwrap();
     } else {
         writeln!(
             out,
-            "{indent}        Ok(Self(words.first().copied().unwrap_or(0)))"
+            "{indent}        ::core::result::Result::Ok(Self(__wtime_words.first().copied().unwrap_or(0)))"
         )
         .unwrap();
     }
@@ -1437,20 +1517,24 @@ fn emit_flags_type(
 
     writeln!(
         out,
-        "{indent}impl From<{rust_name}> for {prefix}::ComponentVal {{"
+        "{indent}impl ::core::convert::From<{rust_name}> for {prefix}::ComponentVal {{"
     )
     .unwrap();
-    writeln!(out, "{indent}    fn from(v: {rust_name}) -> Self {{").unwrap();
+    writeln!(
+        out,
+        "{indent}    fn from(__wtime_v: {rust_name}) -> Self {{"
+    )
+    .unwrap();
     if use_u64 {
         writeln!(
             out,
-            "{indent}        {prefix}::ComponentVal::Flags(vec![v.0 as u32, (v.0 >> 32) as u32])"
+            "{indent}        {prefix}::ComponentVal::Flags(::std::vec![__wtime_v.0 as u32, (__wtime_v.0 >> 32) as u32])"
         )
         .unwrap();
     } else {
         writeln!(
             out,
-            "{indent}        {prefix}::ComponentVal::flags_u32(v.0)"
+            "{indent}        {prefix}::ComponentVal::flags_u32(__wtime_v.0)"
         )
         .unwrap();
     }
@@ -1492,24 +1576,24 @@ fn emit_record_lower_lift_impls(
     writeln!(out, "{indent}    type DirectCoreParams = ();").unwrap();
     writeln!(
         out,
-        "{indent}    fn matches_val_type(ty: &{prefix}::ValType) -> bool {{"
+        "{indent}    fn matches_val_type(__wtime_ty: &{prefix}::ValType) -> bool {{"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}        let {prefix}::ValType::Record(fields) = ty else {{ return false; }};"
+        "{indent}        let {prefix}::ValType::Record(__wtime_fields) = __wtime_ty else {{ return false; }};"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}        if fields.len() != {} {{ return false; }}",
+        "{indent}        if __wtime_fields.len() != {} {{ return false; }}",
         fields.len()
     )
     .unwrap();
     for (i, ((fname, _), rty)) in fields.iter().zip(&field_rust_tys).enumerate() {
         writeln!(
             out,
-            "{indent}        if fields[{i}].0 != {fname:?} || !<{rty} as {prefix}::ComponentLower>::matches_val_type(&fields[{i}].1) {{ return false; }}"
+            "{indent}        if __wtime_fields[{i}].0 != {fname:?} || !<{rty} as {prefix}::ComponentLower>::matches_val_type(&__wtime_fields[{i}].1) {{ return false; }}"
         )
         .unwrap();
     }
@@ -1518,13 +1602,13 @@ fn emit_record_lower_lift_impls(
 
     writeln!(
         out,
-        "{indent}    fn push_flat_types(out: &mut {prefix}::FlatTypeBuf) {{"
+        "{indent}    fn push_flat_types(__wtime_out: &mut {prefix}::FlatTypeBuf) {{"
     )
     .unwrap();
     for rty in &field_rust_tys {
         writeln!(
             out,
-            "{indent}        <{rty} as {prefix}::ComponentLower>::push_flat_types(out);"
+            "{indent}        <{rty} as {prefix}::ComponentLower>::push_flat_types(__wtime_out);"
         )
         .unwrap();
     }
@@ -1534,81 +1618,101 @@ fn emit_record_lower_lift_impls(
     writeln!(out, "{indent}        self,").unwrap();
     writeln!(
         out,
-        "{indent}        store: &mut {prefix}::StoreContextMut<'_, T>,"
+        "{indent}        __wtime_store: &mut {prefix}::StoreContextMut<'_, T>,"
     )
     .unwrap();
-    writeln!(out, "{indent}        opts: &{prefix}::NativeCanonOptions,").unwrap();
     writeln!(
         out,
-        "{indent}        realloc: Option<{prefix}::TypedFunc<(i32, i32, i32, i32), i32>>,"
+        "{indent}        __wtime_opts: &{prefix}::NativeCanonOptions,"
     )
     .unwrap();
-    writeln!(out, "{indent}        out: &mut {prefix}::FlatValBuf,").unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_realloc: ::core::option::Option<{prefix}::TypedFunc<(i32, i32, i32, i32), i32>>,"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_out: &mut {prefix}::FlatValBuf,"
+    )
+    .unwrap();
     writeln!(out, "{indent}    ) -> {prefix}::Result<()> {{").unwrap();
     for rname in field_rust_names {
         writeln!(
             out,
-            "{indent}        self.{rname}.lower_flat(store, opts, realloc, out)?;"
+            "{indent}        self.{rname}.lower_flat(__wtime_store, __wtime_opts, __wtime_realloc, __wtime_out)?;"
         )
         .unwrap();
     }
-    writeln!(out, "{indent}        Ok(())").unwrap();
+    writeln!(out, "{indent}        ::core::result::Result::Ok(())").unwrap();
     writeln!(out, "{indent}    }}").unwrap();
 
     writeln!(out, "{indent}    fn store_mem<T>(").unwrap();
     writeln!(out, "{indent}        self,").unwrap();
     writeln!(
         out,
-        "{indent}        store: &mut {prefix}::StoreContextMut<'_, T>,"
+        "{indent}        __wtime_store: &mut {prefix}::StoreContextMut<'_, T>,"
     )
     .unwrap();
-    writeln!(out, "{indent}        opts: &{prefix}::NativeCanonOptions,").unwrap();
     writeln!(
         out,
-        "{indent}        realloc: Option<{prefix}::TypedFunc<(i32, i32, i32, i32), i32>>,"
+        "{indent}        __wtime_opts: &{prefix}::NativeCanonOptions,"
     )
     .unwrap();
-    writeln!(out, "{indent}        ptr: u32,").unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_realloc: ::core::option::Option<{prefix}::TypedFunc<(i32, i32, i32, i32), i32>>,"
+    )
+    .unwrap();
+    writeln!(out, "{indent}        __wtime_ptr: u32,").unwrap();
     writeln!(out, "{indent}    ) -> {prefix}::Result<()> {{").unwrap();
     writeln!(
         out,
-        "{indent}        if !ptr.is_multiple_of(Self::MEM_ALIGN) {{"
+        "{indent}        if !__wtime_ptr.is_multiple_of(Self::MEM_ALIGN) {{"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}            return Err({prefix}::component_err({prefix}::ComponentError::canon(\"unaligned record pointer\")));"
+        "{indent}            return ::core::result::Result::Err({prefix}::component_err({prefix}::ComponentError::canon(\"unaligned record pointer\")));"
     )
     .unwrap();
     writeln!(out, "{indent}        }}").unwrap();
     for (rname, &off) in field_rust_names.iter().zip(offsets) {
         writeln!(
             out,
-            "{indent}        let field_ptr = ptr.checked_add({off}).ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"record field pointer overflow\")))?;"
+            "{indent}        let __wtime_field_ptr = __wtime_ptr.checked_add({off}).ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"record field pointer overflow\")))?;"
         )
         .unwrap();
         writeln!(
             out,
-            "{indent}        self.{rname}.store_mem(store, opts, realloc, field_ptr)?;"
+            "{indent}        self.{rname}.store_mem(__wtime_store, __wtime_opts, __wtime_realloc, __wtime_field_ptr)?;"
         )
         .unwrap();
     }
-    writeln!(out, "{indent}        Ok(())").unwrap();
+    writeln!(out, "{indent}        ::core::result::Result::Ok(())").unwrap();
     writeln!(out, "{indent}    }}").unwrap();
 
     writeln!(out, "{indent}    fn collect_guest_allocs(").unwrap();
     writeln!(out, "{indent}        &self,").unwrap();
-    writeln!(out, "{indent}        opts: &{prefix}::NativeCanonOptions,").unwrap();
-    writeln!(out, "{indent}        out: &mut Vec<(u32, u32)>,").unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_opts: &{prefix}::NativeCanonOptions,"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_out: &mut ::std::vec::Vec<(u32, u32)>,"
+    )
+    .unwrap();
     writeln!(out, "{indent}    ) -> {prefix}::Result<()> {{").unwrap();
     for rname in field_rust_names {
         writeln!(
             out,
-            "{indent}        self.{rname}.collect_guest_allocs(opts, out)?;"
+            "{indent}        self.{rname}.collect_guest_allocs(__wtime_opts, __wtime_out)?;"
         )
         .unwrap();
     }
-    writeln!(out, "{indent}        Ok(())").unwrap();
+    writeln!(out, "{indent}        ::core::result::Result::Ok(())").unwrap();
     writeln!(out, "{indent}    }}").unwrap();
     writeln!(out, "{indent}}}").unwrap();
 
@@ -1633,24 +1737,24 @@ fn emit_record_lower_lift_impls(
     }
     writeln!(
         out,
-        "{indent}    fn matches_val_type(ty: &{prefix}::ValType) -> bool {{"
+        "{indent}    fn matches_val_type(__wtime_ty: &{prefix}::ValType) -> bool {{"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}        let {prefix}::ValType::Record(fields) = ty else {{ return false; }};"
+        "{indent}        let {prefix}::ValType::Record(__wtime_fields) = __wtime_ty else {{ return false; }};"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}        if fields.len() != {} {{ return false; }}",
+        "{indent}        if __wtime_fields.len() != {} {{ return false; }}",
         fields.len()
     )
     .unwrap();
     for (i, ((fname, _), rty)) in fields.iter().zip(&field_rust_tys).enumerate() {
         writeln!(
             out,
-            "{indent}        if fields[{i}].0 != {fname:?} || !<{rty} as {prefix}::ComponentLift>::matches_val_type(&fields[{i}].1) {{ return false; }}"
+            "{indent}        if __wtime_fields[{i}].0 != {fname:?} || !<{rty} as {prefix}::ComponentLift>::matches_val_type(&__wtime_fields[{i}].1) {{ return false; }}"
         )
         .unwrap();
     }
@@ -1658,63 +1762,149 @@ fn emit_record_lower_lift_impls(
     writeln!(out, "{indent}    }}").unwrap();
 
     writeln!(out, "{indent}    fn lift_core_result<T>(").unwrap();
-    writeln!(out, "{indent}        store: {prefix}::StoreContext<'_, T>,").unwrap();
-    writeln!(out, "{indent}        opts: &{prefix}::NativeCanonOptions,").unwrap();
-    writeln!(out, "{indent}        raw: Self::CoreResult,").unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_store: {prefix}::StoreContext<'_, T>,"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_opts: &{prefix}::NativeCanonOptions,"
+    )
+    .unwrap();
+    writeln!(out, "{indent}        __wtime_raw: Self::CoreResult,").unwrap();
     writeln!(out, "{indent}    ) -> {prefix}::Result<Self> {{").unwrap();
     if total_flat_len == 1 && fields.len() == 1 {
         let f0_name = &field_rust_names[0];
         let f0_ty = &field_rust_tys[0];
         writeln!(
             out,
-            "{indent}        let {f0_name} = <{f0_ty} as {prefix}::ComponentLift>::lift_core_result(store, opts, raw)?;"
+            "{indent}        let __wtime_f_0 = <{f0_ty} as {prefix}::ComponentLift>::lift_core_result(__wtime_store, __wtime_opts, __wtime_raw)?;"
         )
         .unwrap();
-        writeln!(out, "{indent}        Ok(Self {{ {f0_name} }})").unwrap();
+        writeln!(
+            out,
+            "{indent}        ::core::result::Result::Ok(Self {{ {f0_name}: __wtime_f_0 }})"
+        )
+        .unwrap();
     } else {
         writeln!(
             out,
-            "{indent}        Self::load_mem(store, opts, raw as u32)"
+            "{indent}        Self::load_mem(__wtime_store, __wtime_opts, __wtime_raw as u32)"
         )
         .unwrap();
     }
     writeln!(out, "{indent}    }}").unwrap();
 
     writeln!(out, "{indent}    fn load_mem<T>(").unwrap();
-    writeln!(out, "{indent}        store: {prefix}::StoreContext<'_, T>,").unwrap();
-    writeln!(out, "{indent}        opts: &{prefix}::NativeCanonOptions,").unwrap();
-    writeln!(out, "{indent}        ptr: u32,").unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_store: {prefix}::StoreContext<'_, T>,"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{indent}        __wtime_opts: &{prefix}::NativeCanonOptions,"
+    )
+    .unwrap();
+    writeln!(out, "{indent}        __wtime_ptr: u32,").unwrap();
     writeln!(out, "{indent}    ) -> {prefix}::Result<Self> {{").unwrap();
     writeln!(
         out,
-        "{indent}        if !ptr.is_multiple_of(Self::MEM_ALIGN) {{"
+        "{indent}        if !__wtime_ptr.is_multiple_of(Self::MEM_ALIGN) {{"
     )
     .unwrap();
     writeln!(
         out,
-        "{indent}            return Err({prefix}::component_err({prefix}::ComponentError::canon(\"unaligned record pointer\")));"
+        "{indent}            return ::core::result::Result::Err({prefix}::component_err({prefix}::ComponentError::canon(\"unaligned record pointer\")));"
     )
     .unwrap();
     writeln!(out, "{indent}        }}").unwrap();
-    for ((rname, rty), &off) in field_rust_names.iter().zip(&field_rust_tys).zip(offsets) {
+    for (idx, (rty, &off)) in field_rust_tys.iter().zip(offsets).enumerate() {
         writeln!(
             out,
-            "{indent}        let field_ptr = ptr.checked_add({off}).ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"record field pointer overflow\")))?;"
+            "{indent}        let __wtime_field_ptr = __wtime_ptr.checked_add({off}).ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"record field pointer overflow\")))?;"
         )
         .unwrap();
         writeln!(
             out,
-            "{indent}        let {rname} = <{rty} as {prefix}::ComponentLift>::load_mem(store, opts, field_ptr)?;"
+            "{indent}        let __wtime_f_{idx} = <{rty} as {prefix}::ComponentLift>::load_mem(__wtime_store, __wtime_opts, __wtime_field_ptr)?;"
         )
         .unwrap();
     }
-    writeln!(out, "{indent}        Ok(Self {{").unwrap();
-    for rname in field_rust_names {
-        writeln!(out, "{indent}            {rname},").unwrap();
+    writeln!(out, "{indent}        ::core::result::Result::Ok(Self {{").unwrap();
+    for (idx, rname) in field_rust_names.iter().enumerate() {
+        writeln!(out, "{indent}            {rname}: __wtime_f_{idx},").unwrap();
     }
     writeln!(out, "{indent}        }})").unwrap();
     writeln!(out, "{indent}    }}").unwrap();
     writeln!(out, "{indent}}}").unwrap();
+}
+
+fn emit_type_registrations(
+    out: &mut String,
+    types: &BTreeMap<String, ComponentType>,
+    reg: &TypeRegistry,
+    prefix: &str,
+    indent: &str,
+) {
+    for (wit_tname, ct) in types {
+        match ct {
+            ComponentType::Val(vt) => {
+                let vt_expr = valtype_expr(vt, reg, prefix);
+                writeln!(
+                    out,
+                    "{indent}    __wtime_target.ty({wit_tname:?}, {prefix}::ComponentType::Val({vt_expr}));"
+                )
+                .unwrap();
+            }
+            ComponentType::Resource(id) => {
+                let det_id = reg.deterministic_resource_id(*id);
+                writeln!(
+                    out,
+                    "{indent}    __wtime_target.resource({wit_tname:?}, {prefix}::ResourceTypeId({det_id}), {prefix}::NativeResourceDestructor::None)?;"
+                )
+                .unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn emit_type_only_linker_fn(
+    out: &mut String,
+    linker_fn_name: &str,
+    interface_key: Option<&str>,
+    types: &BTreeMap<String, ComponentType>,
+    reg: &TypeRegistry,
+    prefix: &str,
+    indent: &str,
+) {
+    writeln!(
+        out,
+        "{indent}/// Registers all named types and resources from this interface onto `linker`."
+    )
+    .unwrap();
+    writeln!(out, "{indent}pub fn {linker_fn_name}<T: 'static>(").unwrap();
+    writeln!(
+        out,
+        "{indent}    linker: &mut {prefix}::NativeComponentLinker<T>,"
+    )
+    .unwrap();
+    writeln!(out, "{indent}) -> {prefix}::Result<()> {{").unwrap();
+    if let Some(key) = interface_key {
+        writeln!(
+            out,
+            "{indent}    let __wtime_target = linker.instance({key:?});"
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "{indent}    let __wtime_target = linker;").unwrap();
+    }
+    emit_type_registrations(out, types, reg, prefix, indent);
+    writeln!(out, "{indent}    ::core::result::Result::Ok(())").unwrap();
+    writeln!(out, "{indent}}}").unwrap();
+    writeln!(out).unwrap();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1723,6 +1913,7 @@ fn emit_host_trait_and_linker(
     trait_name: &str,
     linker_fn_name: &str,
     interface_key: Option<&str>,
+    types: &BTreeMap<String, ComponentType>,
     funcs: &BTreeMap<String, ComponentFuncType>,
     current_mod: Option<&str>,
     reg: &TypeRegistry,
@@ -1739,7 +1930,8 @@ fn emit_host_trait_and_linker(
     writeln!(out, "{indent}pub trait {trait_name} {{").unwrap();
     for (wit_fname, fty) in funcs {
         let mname = &method_names[wit_fname];
-        let params_sig = format_param_sig(&fty.params, current_mod, reg);
+        let param_idents = assign_unique_param_idents(&fty.params, &["self"]);
+        let params_sig = format_param_sig_with_idents(&fty.params, &param_idents, current_mod, reg);
         let ret_ty = format_ret_type(fty.result.as_ref(), current_mod, reg);
         writeln!(
             out,
@@ -1761,7 +1953,7 @@ fn emit_host_trait_and_linker(
 
     writeln!(
         out,
-        "{indent}/// Registers every imported function from [`{trait_name}`] onto `linker`."
+        "{indent}/// Registers every imported type, resource, and function from [`{trait_name}`] onto `linker`."
     )
     .unwrap();
     writeln!(out, "{indent}pub fn {linker_fn_name}<T, F>(").unwrap();
@@ -1773,63 +1965,95 @@ fn emit_host_trait_and_linker(
     writeln!(out, "{indent}    get_host: F,").unwrap();
     writeln!(out, "{indent}) -> {prefix}::Result<()>").unwrap();
     writeln!(out, "{indent}where").unwrap();
-    writeln!(out, "{indent}    T: Send + 'static,").unwrap();
+    writeln!(out, "{indent}    T: ::core::marker::Send + 'static,").unwrap();
     writeln!(
         out,
-        "{indent}    F: for<'h> Fn(&'h mut T) -> &'h mut (dyn {trait_name} + 'h) + Send + Sync + Clone + 'static,"
+        "{indent}    F: for<'h> Fn(&'h mut T) -> &'h mut (dyn {trait_name} + 'h) + ::core::marker::Send + ::core::marker::Sync + ::core::clone::Clone + 'static,"
     )
     .unwrap();
     writeln!(out, "{indent}{{").unwrap();
 
     if let Some(key) = interface_key {
-        writeln!(out, "{indent}    let target = linker.instance({key:?});").unwrap();
+        writeln!(
+            out,
+            "{indent}    let __wtime_target = linker.instance({key:?});"
+        )
+        .unwrap();
     } else {
-        writeln!(out, "{indent}    let target = linker;").unwrap();
+        writeln!(out, "{indent}    let __wtime_target = linker;").unwrap();
     }
+
+    emit_type_registrations(out, types, reg, prefix, indent);
 
     for (wit_fname, fty) in funcs {
         let mname = &method_names[wit_fname];
         let func_ty_expr = component_func_type_expr(fty, reg, prefix);
         writeln!(out, "{indent}    {{").unwrap();
-        writeln!(out, "{indent}        let get_host = get_host.clone();").unwrap();
-        writeln!(out, "{indent}        target.func(").unwrap();
+        writeln!(
+            out,
+            "{indent}        let __wtime_get_host = ::core::clone::Clone::clone(&get_host);"
+        )
+        .unwrap();
+        writeln!(out, "{indent}        __wtime_target.func(").unwrap();
         writeln!(out, "{indent}            {wit_fname:?},").unwrap();
         writeln!(out, "{indent}            {func_ty_expr},").unwrap();
-        writeln!(out, "{indent}            move |ctx, args| {{").unwrap();
+        writeln!(
+            out,
+            "{indent}            move |__wtime_ctx, __wtime_args| {{"
+        )
+        .unwrap();
         let mut arg_vars = Vec::with_capacity(fty.params.len());
         for (i, (_, pty)) in fty.params.iter().enumerate() {
             writeln!(
                 out,
-                "{indent}                let raw_arg_{i} = args.get({i}).cloned().ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"missing argument {i} for '{wit_fname}'\")))?;"
+                "{indent}                let __wtime_raw_arg_{i} = __wtime_args.get({i}).cloned().ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"missing argument {i} for '{wit_fname}'\")))?;"
             )
             .unwrap();
-            let conv = val_to_rust_expr(&format!("raw_arg_{i}"), pty, current_mod, reg, prefix);
+            let conv = val_to_rust_expr(
+                &format!("__wtime_raw_arg_{i}"),
+                pty,
+                current_mod,
+                reg,
+                prefix,
+            );
             writeln!(
                 out,
-                "{indent}                let arg_{i} = (|| -> core::result::Result<_, {prefix}::ComponentError> {{ Ok({conv}) }})().map_err({prefix}::component_err)?;"
+                "{indent}                let __wtime_arg_{i} = (|| -> ::core::result::Result<_, {prefix}::ComponentError> {{ ::core::result::Result::Ok({conv}) }})().map_err({prefix}::component_err)?;"
             )
             .unwrap();
-            arg_vars.push(format!("arg_{i}"));
+            arg_vars.push(format!("__wtime_arg_{i}"));
         }
         writeln!(
             out,
-            "{indent}                let host = get_host(ctx.data_mut());"
+            "{indent}                let __wtime_host = __wtime_get_host(__wtime_ctx.data_mut());"
         )
         .unwrap();
         let call_args = arg_vars.join(", ");
         match &fty.result {
             None => {
-                writeln!(out, "{indent}                host.{mname}({call_args});").unwrap();
-                writeln!(out, "{indent}                Ok(None)").unwrap();
+                writeln!(
+                    out,
+                    "{indent}                __wtime_host.{mname}({call_args});"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "{indent}                ::core::result::Result::Ok(::core::option::Option::None)"
+                )
+                .unwrap();
             }
             Some(rty) => {
                 writeln!(
                     out,
-                    "{indent}                let res = host.{mname}({call_args});"
+                    "{indent}                let __wtime_res = __wtime_host.{mname}({call_args});"
                 )
                 .unwrap();
-                let lowered = rust_to_val_expr("res", rty, reg, prefix);
-                writeln!(out, "{indent}                Ok(Some({lowered}))").unwrap();
+                let lowered = rust_to_val_expr("__wtime_res", rty, reg, prefix);
+                writeln!(
+                    out,
+                    "{indent}                ::core::result::Result::Ok(::core::option::Option::Some({lowered}))"
+                )
+                .unwrap();
             }
         }
         writeln!(out, "{indent}            }},").unwrap();
@@ -1837,7 +2061,7 @@ fn emit_host_trait_and_linker(
         writeln!(out, "{indent}    }}").unwrap();
     }
 
-    writeln!(out, "{indent}    Ok(())").unwrap();
+    writeln!(out, "{indent}    ::core::result::Result::Ok(())").unwrap();
     writeln!(out, "{indent}}}").unwrap();
     writeln!(out).unwrap();
 }
@@ -1848,6 +2072,7 @@ fn emit_async_host_trait_and_linker(
     trait_name: &str,
     linker_fn_name: &str,
     interface_key: Option<&str>,
+    types: &BTreeMap<String, ComponentType>,
     funcs: &BTreeMap<String, ComponentFuncType>,
     current_mod: Option<&str>,
     reg: &TypeRegistry,
@@ -1861,10 +2086,15 @@ fn emit_async_host_trait_and_linker(
         "{indent}/// Asynchronous host implementation trait for imported functions."
     )
     .unwrap();
-    writeln!(out, "{indent}pub trait {trait_name}: Send {{").unwrap();
+    writeln!(
+        out,
+        "{indent}pub trait {trait_name}: ::core::marker::Send {{"
+    )
+    .unwrap();
     for (wit_fname, fty) in funcs {
         let mname = &method_names[wit_fname];
-        let params_sig = format_param_sig(&fty.params, current_mod, reg);
+        let param_idents = assign_unique_param_idents(&fty.params, &["self"]);
+        let params_sig = format_param_sig_with_idents(&fty.params, &param_idents, current_mod, reg);
         let ret_ty = format_ret_type(fty.result.as_ref(), current_mod, reg);
         writeln!(
             out,
@@ -1874,13 +2104,13 @@ fn emit_async_host_trait_and_linker(
         if params_sig.is_empty() {
             writeln!(
                 out,
-                "{indent}    fn {mname}<'a>(&'a mut self) -> core::pin::Pin<Box<dyn core::future::Future<Output = {ret_ty}> + Send + 'a>>;"
+                "{indent}    fn {mname}<'a>(&'a mut self) -> ::core::pin::Pin<::std::boxed::Box<dyn ::core::future::Future<Output = {ret_ty}> + ::core::marker::Send + 'a>>;"
             )
             .unwrap();
         } else {
             writeln!(
                 out,
-                "{indent}    fn {mname}<'a>(&'a mut self, {params_sig}) -> core::pin::Pin<Box<dyn core::future::Future<Output = {ret_ty}> + Send + 'a>>;"
+                "{indent}    fn {mname}<'a>(&'a mut self, {params_sig}) -> ::core::pin::Pin<::std::boxed::Box<dyn ::core::future::Future<Output = {ret_ty}> + ::core::marker::Send + 'a>>;"
             )
             .unwrap();
         }
@@ -1890,7 +2120,7 @@ fn emit_async_host_trait_and_linker(
 
     writeln!(
         out,
-        "{indent}/// Registers every imported function from [`{trait_name}`] onto `linker` using async host callbacks."
+        "{indent}/// Registers every imported type, resource, and function from [`{trait_name}`] onto `linker` using async host callbacks."
     )
     .unwrap();
     writeln!(out, "{indent}pub fn {linker_fn_name}<T, F>(").unwrap();
@@ -1902,49 +2132,73 @@ fn emit_async_host_trait_and_linker(
     writeln!(out, "{indent}    get_host: F,").unwrap();
     writeln!(out, "{indent}) -> {prefix}::Result<()>").unwrap();
     writeln!(out, "{indent}where").unwrap();
-    writeln!(out, "{indent}    T: Send + 'static,").unwrap();
+    writeln!(out, "{indent}    T: ::core::marker::Send + 'static,").unwrap();
     writeln!(
         out,
-        "{indent}    F: for<'h> Fn(&'h mut T) -> &'h mut (dyn {trait_name} + 'h) + Send + Sync + Clone + 'static,"
+        "{indent}    F: for<'h> Fn(&'h mut T) -> &'h mut (dyn {trait_name} + 'h) + ::core::marker::Send + ::core::marker::Sync + ::core::clone::Clone + 'static,"
     )
     .unwrap();
     writeln!(out, "{indent}{{").unwrap();
 
     if let Some(key) = interface_key {
-        writeln!(out, "{indent}    let target = linker.instance({key:?});").unwrap();
+        writeln!(
+            out,
+            "{indent}    let __wtime_target = linker.instance({key:?});"
+        )
+        .unwrap();
     } else {
-        writeln!(out, "{indent}    let target = linker;").unwrap();
+        writeln!(out, "{indent}    let __wtime_target = linker;").unwrap();
     }
+
+    emit_type_registrations(out, types, reg, prefix, indent);
 
     for (wit_fname, fty) in funcs {
         let mname = &method_names[wit_fname];
         let func_ty_expr = component_func_type_expr(fty, reg, prefix);
         writeln!(out, "{indent}    {{").unwrap();
-        writeln!(out, "{indent}        let get_host = get_host.clone();").unwrap();
-        writeln!(out, "{indent}        target.func_async(").unwrap();
-        writeln!(out, "{indent}            {wit_fname:?},").unwrap();
-        writeln!(out, "{indent}            {func_ty_expr},").unwrap();
-        writeln!(out, "{indent}            move |mut ctx, args| {{").unwrap();
         writeln!(
             out,
-            "{indent}                let get_host = get_host.clone();"
+            "{indent}        let __wtime_get_host = ::core::clone::Clone::clone(&get_host);"
         )
         .unwrap();
-        writeln!(out, "{indent}                Box::pin(async move {{").unwrap();
+        writeln!(out, "{indent}        __wtime_target.func_async(").unwrap();
+        writeln!(out, "{indent}            {wit_fname:?},").unwrap();
+        writeln!(out, "{indent}            {func_ty_expr},").unwrap();
+        writeln!(
+            out,
+            "{indent}            move |mut __wtime_ctx, __wtime_args| {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{indent}                let __wtime_get_host = ::core::clone::Clone::clone(&__wtime_get_host);"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{indent}                ::std::boxed::Box::pin(async move {{"
+        )
+        .unwrap();
         let mut arg_vars = Vec::with_capacity(fty.params.len());
         for (i, (_, pty)) in fty.params.iter().enumerate() {
             writeln!(
                 out,
-                "{indent}                    let raw_arg_{i} = args.get({i}).cloned().ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"missing argument {i} for '{wit_fname}'\")))?;"
+                "{indent}                    let __wtime_raw_arg_{i} = __wtime_args.get({i}).cloned().ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"missing argument {i} for '{wit_fname}'\")))?;"
             )
             .unwrap();
-            let conv = val_to_rust_expr(&format!("raw_arg_{i}"), pty, current_mod, reg, prefix);
+            let conv = val_to_rust_expr(
+                &format!("__wtime_raw_arg_{i}"),
+                pty,
+                current_mod,
+                reg,
+                prefix,
+            );
             writeln!(
                 out,
-                "{indent}                    let arg_{i} = (|| -> core::result::Result<_, {prefix}::ComponentError> {{ Ok({conv}) }})().map_err({prefix}::component_err)?;"
+                "{indent}                    let __wtime_arg_{i} = (|| -> ::core::result::Result<_, {prefix}::ComponentError> {{ ::core::result::Result::Ok({conv}) }})().map_err({prefix}::component_err)?;"
             )
             .unwrap();
-            arg_vars.push(format!("arg_{i}"));
+            arg_vars.push(format!("__wtime_arg_{i}"));
         }
         let call_args = arg_vars.join(", ");
         match &fty.result {
@@ -1952,34 +2206,38 @@ fn emit_async_host_trait_and_linker(
                 writeln!(out, "{indent}                    {{").unwrap();
                 writeln!(
                     out,
-                    "{indent}                        let host = get_host(ctx.data_mut());"
+                    "{indent}                        let __wtime_host = __wtime_get_host(__wtime_ctx.data_mut());"
                 )
                 .unwrap();
                 writeln!(
                     out,
-                    "{indent}                        host.{mname}({call_args}).await;"
+                    "{indent}                        __wtime_host.{mname}({call_args}).await;"
                 )
                 .unwrap();
                 writeln!(out, "{indent}                    }}").unwrap();
-                writeln!(out, "{indent}                    Ok((ctx, None))").unwrap();
-            }
-            Some(rty) => {
-                writeln!(out, "{indent}                    let res = {{").unwrap();
                 writeln!(
                     out,
-                    "{indent}                        let host = get_host(ctx.data_mut());"
+                    "{indent}                    ::core::result::Result::Ok((__wtime_ctx, ::core::option::Option::None))"
+                )
+                .unwrap();
+            }
+            Some(rty) => {
+                writeln!(out, "{indent}                    let __wtime_res = {{").unwrap();
+                writeln!(
+                    out,
+                    "{indent}                        let __wtime_host = __wtime_get_host(__wtime_ctx.data_mut());"
                 )
                 .unwrap();
                 writeln!(
                     out,
-                    "{indent}                        host.{mname}({call_args}).await"
+                    "{indent}                        __wtime_host.{mname}({call_args}).await"
                 )
                 .unwrap();
                 writeln!(out, "{indent}                    }};").unwrap();
-                let lowered = rust_to_val_expr("res", rty, reg, prefix);
+                let lowered = rust_to_val_expr("__wtime_res", rty, reg, prefix);
                 writeln!(
                     out,
-                    "{indent}                    Ok((ctx, Some({lowered})))"
+                    "{indent}                    ::core::result::Result::Ok((__wtime_ctx, ::core::option::Option::Some({lowered})))"
                 )
                 .unwrap();
             }
@@ -1990,9 +2248,17 @@ fn emit_async_host_trait_and_linker(
         writeln!(out, "{indent}    }}").unwrap();
     }
 
-    writeln!(out, "{indent}    Ok(())").unwrap();
+    writeln!(out, "{indent}    ::core::result::Result::Ok(())").unwrap();
     writeln!(out, "{indent}}}").unwrap();
     writeln!(out).unwrap();
+}
+
+struct ExportMethodSlot<'a> {
+    wit_fname: &'a str,
+    fty: &'a ComponentFuncType,
+    sync_method: String,
+    async_method: Option<String>,
+    typed_field: Option<(String, String, String)>, // (field_ident, p_ty, r_ty)
 }
 
 fn emit_world_bindings(
@@ -2006,7 +2272,7 @@ fn emit_world_bindings(
     let prefix = opts.module_prefix.trim();
     let world_struct = to_upper_camel_ident(world_name);
 
-    // 1) World-level imported functions (if any).
+    // 1) World-level imported functions and standalone types/resources (if any).
     let world_import_funcs: BTreeMap<String, ComponentFuncType> = imports
         .iter()
         .filter_map(|(name, ct)| match ct {
@@ -2014,10 +2280,16 @@ fn emit_world_bindings(
             _ => None,
         })
         .collect();
+    let world_import_types: BTreeMap<String, ComponentType> = imports
+        .iter()
+        .filter_map(|(name, ct)| match ct {
+            ComponentType::Val(_) | ComponentType::Resource(_) => Some((name.clone(), ct.clone())),
+            _ => None,
+        })
+        .collect();
 
-    if !world_import_funcs.is_empty() {
+    if !world_import_funcs.is_empty() || !world_import_types.is_empty() {
         let imports_mod = to_snake_ident(&format!("{world_name}-imports"));
-        let has_async = opts.async_imports || world_import_funcs.values().any(|f| f.is_async);
         writeln!(
             out,
             "/// World-level host imports for WIT world `{world_name}`."
@@ -2029,25 +2301,40 @@ fn emit_world_bindings(
         )
         .unwrap();
         writeln!(out, "pub mod {imports_mod} {{").unwrap();
-        emit_host_trait_and_linker(
-            out,
-            "Host",
-            "add_to_linker",
-            None,
-            &world_import_funcs,
-            Some(&imports_mod),
-            reg,
-            prefix,
-            "    ",
-        );
-        if has_async {
-            emit_async_host_trait_and_linker(
+        if !world_import_funcs.is_empty() {
+            let has_async = opts.async_imports || world_import_funcs.values().any(|f| f.is_async);
+            emit_host_trait_and_linker(
                 out,
-                "AsyncHost",
-                "add_to_linker_async",
+                "Host",
+                "add_to_linker",
                 None,
+                &world_import_types,
                 &world_import_funcs,
                 Some(&imports_mod),
+                reg,
+                prefix,
+                "    ",
+            );
+            if has_async {
+                emit_async_host_trait_and_linker(
+                    out,
+                    "AsyncHost",
+                    "add_to_linker_async",
+                    None,
+                    &world_import_types,
+                    &world_import_funcs,
+                    Some(&imports_mod),
+                    reg,
+                    prefix,
+                    "    ",
+                );
+            }
+        } else {
+            emit_type_only_linker_fn(
+                out,
+                "add_to_linker",
+                None,
+                &world_import_types,
                 reg,
                 prefix,
                 "    ",
@@ -2068,25 +2355,81 @@ fn emit_world_bindings(
         }
     }
 
+    // Shared method/field/type allocators for this world so NO two methods, accessors, async
+    // companions, or struct fields can ever collide!
+    let mut used_world_methods: BTreeSet<String> = BTreeSet::new();
+    used_world_methods.insert("instantiate".to_owned());
+    used_world_methods.insert("instance".to_owned());
+
+    let mut used_world_fields: BTreeSet<String> = BTreeSet::new();
+    used_world_fields.insert("instance".to_owned());
+
+    let mut used_iface_structs: BTreeSet<String> = BTreeSet::new();
+
     // Emit pre-bound sub-structs for exported interfaces.
-    let mut iface_field_specs: Vec<(String, String, String, String)> = Vec::new();
-    // (field_name, method_name, struct_name, ref_struct_name)
+    struct ExportIfaceSpec<'a> {
+        iface_key: &'a str,
+        field_name: String,
+        accessor_name: String,
+        struct_name: String,
+        ref_struct_name: String,
+        slots: Vec<ExportMethodSlot<'a>>,
+    }
+    let mut iface_specs: Vec<ExportIfaceSpec<'_>> = Vec::new();
+
     for &(iface_key, iface) in &export_ifaces {
         let local_snake = to_module_ident(iface_key);
         let local_camel = to_upper_camel_ident(strip_raw_prefix(&local_snake));
-        let struct_name = format!("{world_struct}{local_camel}Exports");
-        let ref_struct_name = format!("{world_struct}{local_camel}ExportsRef");
-        let field_name = format!("exports_{}", strip_raw_prefix(&local_snake));
+        let struct_name = alloc_unique_ident(
+            &format!("{world_struct}{local_camel}Exports"),
+            &mut used_iface_structs,
+        );
+        let ref_struct_name = format!("{struct_name}Ref");
+        let field_name = alloc_unique_ident(
+            &format!("exports_{}", strip_raw_prefix(&local_snake)),
+            &mut used_world_fields,
+        );
+        let accessor_name = if used_world_methods.insert(local_snake.clone()) {
+            local_snake.clone()
+        } else {
+            alloc_unique_ident(
+                &format!("export_{}", strip_raw_prefix(&local_snake)),
+                &mut used_world_methods,
+            )
+        };
 
-        let func_methods = assign_unique_method_names(iface.funcs.keys());
-        let mut typed_fields: Vec<(String, String, String, String)> = Vec::new();
-        // (wit_name, field_ident, p_type, r_type)
+        // Allocate sync + async companion method names in ONE shared scope for this interface ref!
+        let mut used_iface_methods: BTreeSet<String> = BTreeSet::new();
+        let mut used_iface_fields: BTreeSet<String> = BTreeSet::new();
+        let mut sync_names: Vec<(&str, &ComponentFuncType, String)> = Vec::new();
         for (wit_fname, fty) in &iface.funcs {
-            if let Some((p_ty, r_ty)) = typed_func_signature(fty, None, reg) {
-                let mname = &func_methods[wit_fname];
-                let field_ident = format!("fn_{}", strip_raw_prefix(mname));
-                typed_fields.push((wit_fname.clone(), field_ident, p_ty, r_ty));
-            }
+            let base = wit_func_to_rust_method(wit_fname);
+            let mname = alloc_unique_ident(&base, &mut used_iface_methods);
+            sync_names.push((wit_fname.as_str(), fty, mname));
+        }
+
+        let mut slots: Vec<ExportMethodSlot<'_>> = Vec::with_capacity(sync_names.len());
+        for (wit_fname, fty, sync_method) in sync_names {
+            let async_method = if fty.is_async || opts.async_exports {
+                let async_base = format!("{}_async", strip_raw_prefix(&sync_method));
+                Some(alloc_unique_ident(&async_base, &mut used_iface_methods))
+            } else {
+                None
+            };
+            let typed_field = typed_func_signature(fty, None, reg).map(|(p_ty, r_ty)| {
+                let field_ident = alloc_unique_ident(
+                    &format!("fn_{}", strip_raw_prefix(&sync_method)),
+                    &mut used_iface_fields,
+                );
+                (field_ident, p_ty, r_ty)
+            });
+            slots.push(ExportMethodSlot {
+                wit_fname,
+                fty,
+                sync_method,
+                async_method,
+                typed_field,
+            });
         }
 
         writeln!(
@@ -2096,12 +2439,14 @@ fn emit_world_bindings(
         .unwrap();
         writeln!(out, "#[allow(dead_code, clippy::all)]").unwrap();
         writeln!(out, "pub struct {struct_name} {{").unwrap();
-        for (_, field_ident, p_ty, r_ty) in &typed_fields {
-            writeln!(
-                out,
-                "    {field_ident}: {prefix}::TypedComponentFunc<{p_ty}, {r_ty}>,"
-            )
-            .unwrap();
+        for slot in &slots {
+            if let Some((field_ident, p_ty, r_ty)) = &slot.typed_field {
+                writeln!(
+                    out,
+                    "    {field_ident}: ::core::option::Option<{prefix}::TypedComponentFunc<{p_ty}, {r_ty}>>,"
+                )
+                .unwrap();
+            }
         }
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
@@ -2125,22 +2470,20 @@ fn emit_world_bindings(
         writeln!(out, "#[allow(dead_code, unused_variables, clippy::all)]").unwrap();
         writeln!(
             out,
-            "impl<'a, T: Send + 'static> {ref_struct_name}<'a, T> {{"
+            "impl<'a, T: ::core::marker::Send + 'static> {ref_struct_name}<'a, T> {{"
         )
         .unwrap();
-        for (wit_fname, fty) in &iface.funcs {
-            let mname = &func_methods[wit_fname];
-            let typed_field = typed_fields
-                .iter()
-                .find(|(w, _, _, _)| w == wit_fname)
-                .map(|(_, fi, _, _)| fi.as_str());
+        for slot in &slots {
             emit_export_method(
                 out,
-                wit_fname,
-                mname,
-                fty,
+                slot.wit_fname,
+                &slot.sync_method,
+                slot.async_method.as_deref(),
+                slot.fty,
                 Some(iface_key),
-                typed_field.map(|fi| format!("self.funcs.{fi}")),
+                slot.typed_field
+                    .as_ref()
+                    .map(|(fi, _, _)| format!("self.funcs.{fi}")),
                 None,
                 reg,
                 opts,
@@ -2150,19 +2493,48 @@ fn emit_world_bindings(
         writeln!(out, "}}").unwrap();
         writeln!(out).unwrap();
 
-        iface_field_specs.push((field_name, local_snake, struct_name, ref_struct_name));
+        iface_specs.push(ExportIfaceSpec {
+            iface_key,
+            field_name,
+            accessor_name,
+            struct_name,
+            ref_struct_name,
+            slots,
+        });
     }
 
-    // Build pre-bound TypedComponentFunc field list for top-level exports.
-    let top_method_names =
-        assign_unique_method_names(top_export_funcs.iter().map(|(name, _)| *name));
-    let mut top_typed_fields: Vec<(String, String, String, String)> = Vec::new();
+    // Allocate top-level export sync methods, then async companion methods in the SAME
+    // `used_world_methods` scope so `export instance: func()`, `export request: async func()`,
+    // `export request-async: func()`, and interface accessors NEVER collide!
+    let mut top_sync_names: Vec<(&str, &ComponentFuncType, String)> = Vec::new();
     for &(wit_fname, fty) in &top_export_funcs {
-        if let Some((p_ty, r_ty)) = typed_func_signature(fty, None, reg) {
-            let mname = &top_method_names[wit_fname];
-            let field_ident = format!("fn_{}", strip_raw_prefix(mname));
-            top_typed_fields.push((wit_fname.to_owned(), field_ident, p_ty, r_ty));
-        }
+        let base = wit_func_to_rust_method(wit_fname);
+        let mname = alloc_unique_ident(&base, &mut used_world_methods);
+        top_sync_names.push((wit_fname, fty, mname));
+    }
+
+    let mut top_slots: Vec<ExportMethodSlot<'_>> = Vec::with_capacity(top_sync_names.len());
+    for (wit_fname, fty, sync_method) in top_sync_names {
+        let async_method = if fty.is_async || opts.async_exports {
+            let async_base = format!("{}_async", strip_raw_prefix(&sync_method));
+            Some(alloc_unique_ident(&async_base, &mut used_world_methods))
+        } else {
+            None
+        };
+        let typed_field = typed_func_signature(fty, None, reg).map(|(p_ty, r_ty)| {
+            let field_ident = alloc_unique_ident(
+                &format!("fn_{}", strip_raw_prefix(&sync_method)),
+                &mut used_world_fields,
+            );
+            (field_ident, p_ty, r_ty)
+        });
+        top_slots.push(ExportMethodSlot {
+            wit_fname,
+            fty,
+            sync_method,
+            async_method,
+            typed_field,
+        });
     }
 
     // Emit World Struct
@@ -2174,24 +2546,30 @@ fn emit_world_bindings(
     writeln!(out, "#[allow(dead_code, clippy::all)]").unwrap();
     writeln!(out, "pub struct {world_struct}<T> {{").unwrap();
     writeln!(out, "    instance: {prefix}::NativeComponentInstance<T>,").unwrap();
-    for (_, field_ident, p_ty, r_ty) in &top_typed_fields {
-        writeln!(
-            out,
-            "    {field_ident}: {prefix}::TypedComponentFunc<{p_ty}, {r_ty}>,"
-        )
-        .unwrap();
+    for slot in &top_slots {
+        if let Some((field_ident, p_ty, r_ty)) = &slot.typed_field {
+            writeln!(
+                out,
+                "    {field_ident}: ::core::option::Option<{prefix}::TypedComponentFunc<{p_ty}, {r_ty}>>,"
+            )
+            .unwrap();
+        }
     }
-    for (field_name, _, struct_name, _) in &iface_field_specs {
-        writeln!(out, "    {field_name}: {struct_name},").unwrap();
+    for spec in &iface_specs {
+        writeln!(out, "    {}: {},", spec.field_name, spec.struct_name).unwrap();
     }
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
 
     writeln!(out, "#[allow(dead_code, unused_variables, clippy::all)]").unwrap();
-    writeln!(out, "impl<T: Send + 'static> {world_struct}<T> {{").unwrap();
     writeln!(
         out,
-        "    /// Instantiates `component` using `linker` and pre-binds all zero-allocation `TypedComponentFunc` handles."
+        "impl<T: ::core::marker::Send + 'static> {world_struct}<T> {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    /// Instantiates `component` using `linker` and pre-binds all eligible zero-allocation `TypedComponentFunc` handles."
     )
     .unwrap();
     writeln!(out, "    pub fn instantiate(").unwrap();
@@ -2204,38 +2582,44 @@ fn emit_world_bindings(
         "        let instance = linker.instantiate(&mut *store, component)?;"
     )
     .unwrap();
-    for (wit_fname, field_ident, p_ty, r_ty) in &top_typed_fields {
+    for slot in &top_slots {
+        if let Some((field_ident, p_ty, r_ty)) = &slot.typed_field {
+            writeln!(
+                out,
+                "        let {field_ident} = instance.get_typed_func::<{p_ty}, {r_ty}>(&*store, {:?}).ok();",
+                slot.wit_fname
+            )
+            .unwrap();
+        }
+    }
+    for spec in &iface_specs {
         writeln!(
             out,
-            "        let {field_ident} = instance.get_typed_func::<{p_ty}, {r_ty}>(&*store, {wit_fname:?})?;"
+            "        let {} = {} {{",
+            spec.field_name, spec.struct_name
         )
         .unwrap();
-    }
-    for ((iface_key, iface), (field_name, _, struct_name, _)) in
-        export_ifaces.iter().zip(&iface_field_specs)
-    {
-        let func_methods = assign_unique_method_names(iface.funcs.keys());
-        writeln!(out, "        let {field_name} = {struct_name} {{").unwrap();
-        for (wit_fname, fty) in &iface.funcs {
-            if let Some((p_ty, r_ty)) = typed_func_signature(fty, None, reg) {
-                let mname = &func_methods[wit_fname];
-                let field_ident = format!("fn_{}", strip_raw_prefix(mname));
+        for slot in &spec.slots {
+            if let Some((field_ident, p_ty, r_ty)) = &slot.typed_field {
                 writeln!(
                     out,
-                    "            {field_ident}: instance.get_interface_typed_func::<{p_ty}, {r_ty}>(&*store, {iface_key:?}, {wit_fname:?})?,"
+                    "            {field_ident}: instance.get_interface_typed_func::<{p_ty}, {r_ty}>(&*store, {:?}, {:?}).ok(),",
+                    spec.iface_key, slot.wit_fname
                 )
                 .unwrap();
             }
         }
         writeln!(out, "        }};").unwrap();
     }
-    writeln!(out, "        Ok(Self {{").unwrap();
+    writeln!(out, "        ::core::result::Result::Ok(Self {{").unwrap();
     writeln!(out, "            instance,").unwrap();
-    for (_, field_ident, _, _) in &top_typed_fields {
-        writeln!(out, "            {field_ident},").unwrap();
+    for slot in &top_slots {
+        if let Some((field_ident, _, _)) = &slot.typed_field {
+            writeln!(out, "            {field_ident},").unwrap();
+        }
     }
-    for (field_name, _, _, _) in &iface_field_specs {
-        writeln!(out, "            {field_name},").unwrap();
+    for spec in &iface_specs {
+        writeln!(out, "            {},", spec.field_name).unwrap();
     }
     writeln!(out, "        }})").unwrap();
     writeln!(out, "    }}").unwrap();
@@ -2256,51 +2640,39 @@ fn emit_world_bindings(
     writeln!(out).unwrap();
 
     // Accessor methods for exported interfaces.
-    let mut used_world_methods: BTreeSet<String> = BTreeSet::new();
-    used_world_methods.insert("instantiate".to_owned());
-    used_world_methods.insert("instance".to_owned());
-    for (wit_fname, _) in &top_export_funcs {
-        used_world_methods.insert(top_method_names[*wit_fname].clone());
-    }
-
-    for (field_name, method_ident, _, ref_struct_name) in &iface_field_specs {
-        let mut accessor = method_ident.clone();
-        if !used_world_methods.insert(accessor.clone()) {
-            accessor = format!("export_{}", strip_raw_prefix(&accessor));
-            used_world_methods.insert(accessor.clone());
-        }
+    for spec in &iface_specs {
         writeln!(
             out,
-            "    /// Returns a typed accessor for the exported interface."
+            "    /// Returns a typed accessor for the exported interface `{}`.",
+            spec.iface_key
         )
         .unwrap();
         writeln!(
             out,
-            "    pub fn {accessor}(&self) -> {ref_struct_name}<'_, T> {{"
+            "    pub fn {}(&self) -> {}<'_, T> {{",
+            spec.accessor_name, spec.ref_struct_name
         )
         .unwrap();
-        writeln!(out, "        {ref_struct_name} {{").unwrap();
+        writeln!(out, "        {} {{", spec.ref_struct_name).unwrap();
         writeln!(out, "            instance: &self.instance,").unwrap();
-        writeln!(out, "            funcs: &self.{field_name},").unwrap();
+        writeln!(out, "            funcs: &self.{},", spec.field_name).unwrap();
         writeln!(out, "        }}").unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out).unwrap();
     }
 
     // Exported top-level methods.
-    for &(wit_fname, fty) in &top_export_funcs {
-        let mname = &top_method_names[wit_fname];
-        let typed_field = top_typed_fields
-            .iter()
-            .find(|(w, _, _, _)| w == wit_fname)
-            .map(|(_, fi, _, _)| format!("self.{fi}"));
+    for slot in &top_slots {
         emit_export_method(
             out,
-            wit_fname,
-            mname,
-            fty,
+            slot.wit_fname,
+            &slot.sync_method,
+            slot.async_method.as_deref(),
+            slot.fty,
             None,
-            typed_field,
+            slot.typed_field
+                .as_ref()
+                .map(|(fi, _, _)| format!("self.{fi}")),
             None,
             reg,
             opts,
@@ -2317,6 +2689,7 @@ fn emit_export_method(
     out: &mut String,
     wit_fname: &str,
     method_name: &str,
+    async_method_name: Option<&str>,
     fty: &ComponentFuncType,
     interface_key: Option<&str>,
     typed_field_expr: Option<String>,
@@ -2326,21 +2699,9 @@ fn emit_export_method(
     indent: &str,
 ) {
     let prefix = opts.module_prefix.trim();
-    let params_sig = format_param_sig(&fty.params, current_mod, reg);
-    let param_idents: Vec<String> = fty
-        .params
-        .iter()
-        .enumerate()
-        .map(|(i, (pname, _))| {
-            if pname.is_empty() {
-                format!("arg_{i}")
-            } else {
-                to_snake_ident(pname)
-            }
-        })
-        .collect();
+    let param_idents = assign_unique_param_idents(&fty.params, &["self", "store"]);
+    let params_sig = format_param_sig_with_idents(&fty.params, &param_idents, current_mod, reg);
     let ret_ty = format_ret_type(fty.result.as_ref(), current_mod, reg);
-    let emit_async = fty.is_async || opts.async_exports;
 
     // Sync method
     writeln!(
@@ -2364,21 +2725,94 @@ fn emit_export_method(
 
     if let Some(tf_expr) = &typed_field_expr {
         let arg_tuple = format_typed_call_arg(&param_idents);
-        writeln!(out, "{indent}    {tf_expr}.call(store, {arg_tuple})").unwrap();
-    } else {
+        writeln!(
+            out,
+            "{indent}    if let ::core::option::Option::Some(ref __wtime_tf) = {tf_expr} {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "{indent}        return __wtime_tf.call(store, {arg_tuple});"
+        )
+        .unwrap();
+        writeln!(out, "{indent}    }}").unwrap();
+    }
+    emit_dynamic_arg_lowering(out, &fty.params, &param_idents, reg, prefix, indent);
+    match interface_key {
+        Some(ikey) => {
+            writeln!(
+                out,
+                "{indent}    let __wtime_raw_ret = self.instance.call_interface(store, {ikey:?}, {wit_fname:?}, &__wtime_args)?;"
+            )
+            .unwrap();
+        }
+        None => {
+            writeln!(
+                out,
+                "{indent}    let __wtime_raw_ret = self.instance.call(store, {wit_fname:?}, &__wtime_args)?;"
+            )
+            .unwrap();
+        }
+    }
+    emit_dynamic_ret_lifting(
+        out,
+        wit_fname,
+        fty.result.as_ref(),
+        current_mod,
+        reg,
+        prefix,
+        indent,
+    );
+    writeln!(out, "{indent}}}").unwrap();
+    writeln!(out).unwrap();
+
+    // Async method when async function or --async-exports
+    if let Some(async_method) = async_method_name {
+        writeln!(
+            out,
+            "{indent}/// Invokes exported WIT function `{wit_fname}` asynchronously on a managed guest fiber."
+        )
+        .unwrap();
+        if params_sig.is_empty() {
+            writeln!(
+                out,
+                "{indent}pub async fn {async_method}(&self, store: &mut {prefix}::Store<T>) -> {prefix}::Result<{ret_ty}> {{"
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                out,
+                "{indent}pub async fn {async_method}(&self, store: &mut {prefix}::Store<T>, {params_sig}) -> {prefix}::Result<{ret_ty}> {{"
+            )
+            .unwrap();
+        }
+        if let Some(tf_expr) = &typed_field_expr {
+            let arg_tuple = format_typed_call_arg(&param_idents);
+            writeln!(
+                out,
+                "{indent}    if let ::core::option::Option::Some(ref __wtime_tf) = {tf_expr} {{"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "{indent}        return __wtime_tf.call_async(store, {arg_tuple}).await;"
+            )
+            .unwrap();
+            writeln!(out, "{indent}    }}").unwrap();
+        }
         emit_dynamic_arg_lowering(out, &fty.params, &param_idents, reg, prefix, indent);
         match interface_key {
             Some(ikey) => {
                 writeln!(
                     out,
-                    "{indent}    let raw_ret = self.instance.call_interface(store, {ikey:?}, {wit_fname:?}, &args)?;"
+                    "{indent}    let __wtime_raw_ret = self.instance.call_interface_async(store, {ikey:?}, {wit_fname:?}, &__wtime_args).await?;"
                 )
                 .unwrap();
             }
             None => {
                 writeln!(
                     out,
-                    "{indent}    let raw_ret = self.instance.call(store, {wit_fname:?}, &args)?;"
+                    "{indent}    let __wtime_raw_ret = self.instance.call_async(store, {wit_fname:?}, &__wtime_args).await?;"
                 )
                 .unwrap();
             }
@@ -2392,77 +2826,7 @@ fn emit_export_method(
             prefix,
             indent,
         );
-    }
-    writeln!(out, "{indent}}}").unwrap();
-    writeln!(out).unwrap();
-
-    // Async method when async function or --async-exports
-    if emit_async {
-        let async_method = format!("{}_async", strip_raw_prefix(method_name));
-        writeln!(
-            out,
-            "{indent}/// Invokes exported WIT function `{wit_fname}` asynchronously on a managed guest fiber."
-        )
-        .unwrap();
-        if let Some(tf_expr) = &typed_field_expr {
-            let arg_tuple = format_typed_call_arg(&param_idents);
-            if params_sig.is_empty() {
-                writeln!(
-                    out,
-                    "{indent}pub fn {async_method}<'call>(&'call self, store: &'call mut {prefix}::Store<T>) -> {prefix}::ComponentCallAsync<'call, {ret_ty}> {{"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "{indent}pub fn {async_method}<'call>(&'call self, store: &'call mut {prefix}::Store<T>, {params_sig}) -> {prefix}::ComponentCallAsync<'call, {ret_ty}> {{"
-                )
-                .unwrap();
-            }
-            writeln!(out, "{indent}    {tf_expr}.call_async(store, {arg_tuple})").unwrap();
-            writeln!(out, "{indent}}}").unwrap();
-        } else {
-            if params_sig.is_empty() {
-                writeln!(
-                    out,
-                    "{indent}pub async fn {async_method}(&self, store: &mut {prefix}::Store<T>) -> {prefix}::Result<{ret_ty}> {{"
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "{indent}pub async fn {async_method}(&self, store: &mut {prefix}::Store<T>, {params_sig}) -> {prefix}::Result<{ret_ty}> {{"
-                )
-                .unwrap();
-            }
-            emit_dynamic_arg_lowering(out, &fty.params, &param_idents, reg, prefix, indent);
-            match interface_key {
-                Some(ikey) => {
-                    writeln!(
-                        out,
-                        "{indent}    let raw_ret = self.instance.call_interface_async(store, {ikey:?}, {wit_fname:?}, &args).await?;"
-                    )
-                    .unwrap();
-                }
-                None => {
-                    writeln!(
-                        out,
-                        "{indent}    let raw_ret = self.instance.call_async(store, {wit_fname:?}, &args).await?;"
-                    )
-                    .unwrap();
-                }
-            }
-            emit_dynamic_ret_lifting(
-                out,
-                wit_fname,
-                fty.result.as_ref(),
-                current_mod,
-                reg,
-                prefix,
-                indent,
-            );
-            writeln!(out, "{indent}}}").unwrap();
-        }
+        writeln!(out, "{indent}}}").unwrap();
         writeln!(out).unwrap();
     }
 }
@@ -2478,11 +2842,11 @@ fn emit_dynamic_arg_lowering(
     if params.is_empty() {
         writeln!(
             out,
-            "{indent}    let args: [{prefix}::ComponentVal; 0] = [];"
+            "{indent}    let __wtime_args: [{prefix}::ComponentVal; 0] = [];"
         )
         .unwrap();
     } else {
-        writeln!(out, "{indent}    let args = [").unwrap();
+        writeln!(out, "{indent}    let __wtime_args = [").unwrap();
         for ((_, pty), ident) in params.iter().zip(param_idents) {
             let expr = rust_to_val_expr(ident, pty, reg, prefix);
             writeln!(out, "{indent}        {expr},").unwrap();
@@ -2502,19 +2866,19 @@ fn emit_dynamic_ret_lifting(
 ) {
     match result {
         None => {
-            writeln!(out, "{indent}    let _ = raw_ret;").unwrap();
-            writeln!(out, "{indent}    Ok(())").unwrap();
+            writeln!(out, "{indent}    let _ = __wtime_raw_ret;").unwrap();
+            writeln!(out, "{indent}    ::core::result::Result::Ok(())").unwrap();
         }
         Some(rty) => {
             writeln!(
                 out,
-                "{indent}    let raw_val = raw_ret.ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"missing return value from '{wit_fname}'\")))?;"
+                "{indent}    let __wtime_raw_val = __wtime_raw_ret.ok_or_else(|| {prefix}::component_err({prefix}::ComponentError::canon(\"missing return value from '{wit_fname}'\")))?;"
             )
             .unwrap();
-            let conv = val_to_rust_expr("raw_val", rty, current_mod, reg, prefix);
+            let conv = val_to_rust_expr("__wtime_raw_val", rty, current_mod, reg, prefix);
             writeln!(
                 out,
-                "{indent}    (|| -> core::result::Result<_, {prefix}::ComponentError> {{ Ok({conv}) }})().map_err({prefix}::component_err)"
+                "{indent}    (|| -> ::core::result::Result<_, {prefix}::ComponentError> {{ ::core::result::Result::Ok({conv}) }})().map_err({prefix}::component_err)"
             )
             .unwrap();
         }
@@ -2533,31 +2897,38 @@ fn assign_unique_method_names<S: AsRef<str>>(
     for wname in wit_names {
         let wname = wname.as_ref();
         let base = wit_func_to_rust_method(wname);
-        let mut candidate = base.clone();
-        let mut suffix = 2usize;
-        while !used.insert(candidate.clone()) {
-            candidate = format!("{}_{suffix}", strip_raw_prefix(&base));
-            suffix += 1;
-        }
+        let candidate = alloc_unique_ident(&base, &mut used);
         out.insert(wname.to_owned(), candidate);
     }
     out
 }
 
-fn format_param_sig(
+fn assign_unique_param_idents(params: &[(String, ValType)], reserved: &[&str]) -> Vec<String> {
+    let mut used: BTreeSet<String> = reserved.iter().map(|s| (*s).to_owned()).collect();
+    params
+        .iter()
+        .enumerate()
+        .map(|(i, (pname, _))| {
+            let base = if pname.is_empty() {
+                format!("arg_{i}")
+            } else {
+                to_snake_ident(pname)
+            };
+            alloc_unique_ident(&base, &mut used)
+        })
+        .collect()
+}
+
+fn format_param_sig_with_idents(
     params: &[(String, ValType)],
+    param_idents: &[String],
     current_mod: Option<&str>,
     reg: &TypeRegistry,
 ) -> String {
     params
         .iter()
-        .enumerate()
-        .map(|(i, (pname, pty))| {
-            let ident = if pname.is_empty() {
-                format!("arg_{i}")
-            } else {
-                to_snake_ident(pname)
-            };
+        .zip(param_idents)
+        .map(|((_, pty), ident)| {
             let ty = rust_type_for_val(pty, current_mod, reg);
             format!("{ident}: {ty}")
         })
@@ -2646,13 +3017,16 @@ fn is_val_lower_lift_eligible(vt: &ValType, reg: &TypeRegistry) -> bool {
     }
 }
 
-/// Returns `Some((P_rust_type, R_rust_type))` when `fty` is eligible for direct pre-bound
-/// `TypedComponentFunc<P, R>` dispatch.
+/// Returns `Some((P_rust_type, R_rust_type))` when `fty` is a synchronous export eligible for
+/// optional pre-bound `TypedComponentFunc<P, R>` dispatch.
 fn typed_func_signature(
     fty: &ComponentFuncType,
     current_mod: Option<&str>,
     reg: &TypeRegistry,
 ) -> Option<(String, String)> {
+    if fty.is_async {
+        return None;
+    }
     if fty.params.len() > 4 {
         return None;
     }
@@ -2713,12 +3087,18 @@ fn rust_type_for_val(vt: &ValType, current_mod: Option<&str>, reg: &TypeRegistry
         ValType::F32 => "f32".to_owned(),
         ValType::F64 => "f64".to_owned(),
         ValType::Char => "char".to_owned(),
-        ValType::String => "String".to_owned(),
+        ValType::String => "::std::string::String".to_owned(),
         ValType::List(inner) => {
-            format!("Vec<{}>", rust_type_for_val(inner, current_mod, reg))
+            format!(
+                "::std::vec::Vec<{}>",
+                rust_type_for_val(inner, current_mod, reg)
+            )
         }
         ValType::Option(inner) => {
-            format!("Option<{}>", rust_type_for_val(inner, current_mod, reg))
+            format!(
+                "::core::option::Option<{}>",
+                rust_type_for_val(inner, current_mod, reg)
+            )
         }
         ValType::Result { ok, err } => {
             let ok_ty = ok.as_deref().map_or_else(
@@ -2729,7 +3109,7 @@ fn rust_type_for_val(vt: &ValType, current_mod: Option<&str>, reg: &TypeRegistry
                 || "()".to_owned(),
                 |t| rust_type_for_val(t, current_mod, reg),
             );
-            format!("core::result::Result<{ok_ty}, {err_ty}>")
+            format!("::core::result::Result<{ok_ty}, {err_ty}>")
         }
         ValType::Tuple(elems) => {
             if elems.len() == 1 {
@@ -2787,94 +3167,94 @@ fn val_to_rust_expr(
 ) -> String {
     match vt {
         ValType::Bool => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::Bool(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected bool\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::Bool(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected bool\")) }}"
         ),
         ValType::S8 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::S8(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected s8\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::S8(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected s8\")) }}"
         ),
         ValType::U8 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::U8(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected u8\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::U8(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected u8\")) }}"
         ),
         ValType::S16 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::S16(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected s16\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::S16(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected s16\")) }}"
         ),
         ValType::U16 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::U16(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected u16\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::U16(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected u16\")) }}"
         ),
         ValType::S32 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::S32(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected s32\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::S32(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected s32\")) }}"
         ),
         ValType::U32 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::U32(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected u32\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::U32(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected u32\")) }}"
         ),
         ValType::S64 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::S64(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected s64\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::S64(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected s64\")) }}"
         ),
         ValType::U64 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::U64(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected u64\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::U64(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected u64\")) }}"
         ),
         ValType::F32 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::F32(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected f32\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::F32(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected f32\")) }}"
         ),
         ValType::F64 => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::F64(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected f64\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::F64(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected f64\")) }}"
         ),
         ValType::Char => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::Char(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected char\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::Char(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected char\")) }}"
         ),
         ValType::String => format!(
-            "match {val_expr} {{ {prefix}::ComponentVal::String(v) => v, _ => return Err({prefix}::ComponentError::canon(\"expected string\")) }}"
+            "match {val_expr} {{ {prefix}::ComponentVal::String(__wtime_v) => __wtime_v, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected string\")) }}"
         ),
         ValType::List(inner) if **inner == ValType::U8 => format!("{val_expr}.as_bytes()?"),
         ValType::List(inner) => {
-            let elem_conv = val_to_rust_expr("item", inner, current_mod, reg, prefix);
+            let elem_conv = val_to_rust_expr("__wtime_item", inner, current_mod, reg, prefix);
             format!(
-                "{{ let {prefix}::ComponentVal::List(items) = {val_expr} else {{ return Err({prefix}::ComponentError::canon(\"expected list\")); }}; let mut out = Vec::with_capacity(items.len()); for item in items {{ out.push({elem_conv}); }} out }}"
+                "{{ let {prefix}::ComponentVal::List(__wtime_items) = {val_expr} else {{ return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected list\")); }}; let mut __wtime_out = ::std::vec::Vec::with_capacity(__wtime_items.len()); for __wtime_item in __wtime_items {{ __wtime_out.push({elem_conv}); }} __wtime_out }}"
             )
         }
         ValType::Option(inner) => {
-            let inner_conv = val_to_rust_expr("inner_v", inner, current_mod, reg, prefix);
+            let inner_conv = val_to_rust_expr("__wtime_inner", inner, current_mod, reg, prefix);
             format!(
-                "match {val_expr} {{ {prefix}::ComponentVal::Option(None) => None, {prefix}::ComponentVal::Option(Some(b)) => {{ let inner_v = *b; Some({inner_conv}) }}, _ => return Err({prefix}::ComponentError::canon(\"expected option\")) }}"
+                "match {val_expr} {{ {prefix}::ComponentVal::Option(::core::option::Option::None) => ::core::option::Option::None, {prefix}::ComponentVal::Option(::core::option::Option::Some(__wtime_b)) => {{ let __wtime_inner = *__wtime_b; ::core::option::Option::Some({inner_conv}) }}, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected option\")) }}"
             )
         }
         ValType::Result { ok, err } => {
             let ok_arm = match ok {
-                None => "Ok(())".to_owned(),
+                None => "::core::result::Result::Ok(())".to_owned(),
                 Some(t) => {
-                    let c = val_to_rust_expr("ok_v", t, current_mod, reg, prefix);
+                    let c = val_to_rust_expr("__wtime_ok", t, current_mod, reg, prefix);
                     format!(
-                        "{{ let ok_v = *b.ok_or_else(|| {prefix}::ComponentError::canon(\"missing ok payload\"))?; Ok({c}) }}"
+                        "{{ let __wtime_ok = *__wtime_b.ok_or_else(|| {prefix}::ComponentError::canon(\"missing ok payload\"))?; ::core::result::Result::Ok({c}) }}"
                     )
                 }
             };
             let err_arm = match err {
-                None => "Err(())".to_owned(),
+                None => "::core::result::Result::Err(())".to_owned(),
                 Some(t) => {
-                    let c = val_to_rust_expr("err_v", t, current_mod, reg, prefix);
+                    let c = val_to_rust_expr("__wtime_err", t, current_mod, reg, prefix);
                     format!(
-                        "{{ let err_v = *b.ok_or_else(|| {prefix}::ComponentError::canon(\"missing err payload\"))?; Err({c}) }}"
+                        "{{ let __wtime_err = *__wtime_b.ok_or_else(|| {prefix}::ComponentError::canon(\"missing err payload\"))?; ::core::result::Result::Err({c}) }}"
                     )
                 }
             };
             format!(
-                "match {val_expr} {{ {prefix}::ComponentVal::Result(Ok(b)) => {{ let _ = &b; {ok_arm} }}, {prefix}::ComponentVal::Result(Err(b)) => {{ let _ = &b; {err_arm} }}, _ => return Err({prefix}::ComponentError::canon(\"expected result\")) }}"
+                "match {val_expr} {{ {prefix}::ComponentVal::Result(::core::result::Result::Ok(__wtime_b)) => {{ let _ = &__wtime_b; {ok_arm} }}, {prefix}::ComponentVal::Result(::core::result::Result::Err(__wtime_b)) => {{ let _ = &__wtime_b; {err_arm} }}, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected result\")) }}"
             )
         }
         ValType::Tuple(elems) => {
             let mut body = format!(
-                "{{ let {prefix}::ComponentVal::Tuple(elems) = {val_expr} else {{ return Err({prefix}::ComponentError::canon(\"expected tuple\")); }}; let mut iter = elems.into_iter();"
+                "{{ let {prefix}::ComponentVal::Tuple(__wtime_elems) = {val_expr} else {{ return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected tuple\")); }}; let mut __wtime_iter = __wtime_elems.into_iter();"
             );
             let mut vars = Vec::with_capacity(elems.len());
             for (i, ety) in elems.iter().enumerate() {
-                let raw_name = format!("t_raw_{i}");
+                let raw_name = format!("__wtime_t_raw_{i}");
                 let conv = val_to_rust_expr(&raw_name, ety, current_mod, reg, prefix);
                 write!(
                     body,
-                    " let {raw_name} = iter.next().ok_or_else(|| {prefix}::ComponentError::canon(\"tuple too short\"))?; let t_{i} = {conv};"
+                    " let {raw_name} = __wtime_iter.next().ok_or_else(|| {prefix}::ComponentError::canon(\"tuple too short\"))?; let __wtime_t_{i} = {conv};"
                 )
                 .unwrap();
-                vars.push(format!("t_{i}"));
+                vars.push(format!("__wtime_t_{i}"));
             }
             if vars.len() == 1 {
                 write!(body, " ({},) }}", vars[0]).unwrap();
@@ -2885,21 +3265,27 @@ fn val_to_rust_expr(
         }
         ValType::Record(_) | ValType::Variant(_) | ValType::Enum(_) | ValType::Flags(_) => {
             let ty = rust_type_for_val(vt, current_mod, reg);
-            format!("<{ty} as TryFrom<{prefix}::ComponentVal>>::try_from({val_expr})?")
+            format!(
+                "<{ty} as ::core::convert::TryFrom<{prefix}::ComponentVal>>::try_from({val_expr})?"
+            )
         }
         ValType::Own(id) | ValType::Borrow(id) => {
             if reg.resources.contains_key(id) {
                 let ty = rust_type_for_val(vt, current_mod, reg);
-                format!("<{ty} as TryFrom<{prefix}::ComponentVal>>::try_from({val_expr})?")
+                format!(
+                    "<{ty} as ::core::convert::TryFrom<{prefix}::ComponentVal>>::try_from({val_expr})?"
+                )
             } else {
                 format!(
-                    "match {val_expr} {{ {prefix}::ComponentVal::Own(h) | {prefix}::ComponentVal::Borrow(h) => if h.table_id != 0 {{ h.table_id }} else {{ h.rep }}, _ => return Err({prefix}::ComponentError::canon(\"expected resource handle\")) }}"
+                    "match {val_expr} {{ {prefix}::ComponentVal::Own(__wtime_h) | {prefix}::ComponentVal::Borrow(__wtime_h) => if __wtime_h.table_id != 0 {{ __wtime_h.table_id }} else {{ __wtime_h.rep }}, _ => return ::core::result::Result::Err({prefix}::ComponentError::canon(\"expected resource handle\")) }}"
                 )
             }
         }
         ValType::Future(_) | ValType::Stream(_) | ValType::ErrorContext => {
             let ty = rust_type_for_val(vt, current_mod, reg);
-            format!("<{ty} as TryFrom<{prefix}::ComponentVal>>::try_from({val_expr})?")
+            format!(
+                "<{ty} as ::core::convert::TryFrom<{prefix}::ComponentVal>>::try_from({val_expr})?"
+            )
         }
     }
 }
@@ -2924,44 +3310,44 @@ fn rust_to_val_expr(rust_expr: &str, vt: &ValType, reg: &TypeRegistry, prefix: &
             format!("{prefix}::ComponentVal::bytes(&{rust_expr})")
         }
         ValType::List(inner) => {
-            let elem_expr = rust_to_val_expr("item", inner, reg, prefix);
+            let elem_expr = rust_to_val_expr("__wtime_item", inner, reg, prefix);
             format!(
-                "{prefix}::ComponentVal::List(({rust_expr}).into_iter().map(|item| {elem_expr}).collect())"
+                "{prefix}::ComponentVal::List(({rust_expr}).into_iter().map(|__wtime_item| {elem_expr}).collect())"
             )
         }
         ValType::Option(inner) => {
-            let inner_expr = rust_to_val_expr("inner_v", inner, reg, prefix);
+            let inner_expr = rust_to_val_expr("__wtime_inner", inner, reg, prefix);
             format!(
-                "match {rust_expr} {{ None => {prefix}::ComponentVal::none(), Some(inner_v) => {prefix}::ComponentVal::some({inner_expr}) }}"
+                "match {rust_expr} {{ ::core::option::Option::None => {prefix}::ComponentVal::none(), ::core::option::Option::Some(__wtime_inner) => {prefix}::ComponentVal::some({inner_expr}) }}"
             )
         }
         ValType::Result { ok, err } => {
             let ok_arm = match ok {
-                None => format!("{prefix}::ComponentVal::ok(None)"),
+                None => format!("{prefix}::ComponentVal::ok(::core::option::Option::None)"),
                 Some(t) => {
-                    let e = rust_to_val_expr("ok_v", t, reg, prefix);
-                    format!("{prefix}::ComponentVal::ok(Some({e}))")
+                    let e = rust_to_val_expr("__wtime_ok", t, reg, prefix);
+                    format!("{prefix}::ComponentVal::ok(::core::option::Option::Some({e}))")
                 }
             };
             let err_arm = match err {
-                None => format!("{prefix}::ComponentVal::err(None)"),
+                None => format!("{prefix}::ComponentVal::err(::core::option::Option::None)"),
                 Some(t) => {
-                    let e = rust_to_val_expr("err_v", t, reg, prefix);
-                    format!("{prefix}::ComponentVal::err(Some({e}))")
+                    let e = rust_to_val_expr("__wtime_err", t, reg, prefix);
+                    format!("{prefix}::ComponentVal::err(::core::option::Option::Some({e}))")
                 }
             };
             format!(
-                "match {rust_expr} {{ Ok(ok_v) => {{ let _ = &ok_v; {ok_arm} }}, Err(err_v) => {{ let _ = &err_v; {err_arm} }} }}"
+                "match {rust_expr} {{ ::core::result::Result::Ok(__wtime_ok) => {{ let _ = &__wtime_ok; {ok_arm} }}, ::core::result::Result::Err(__wtime_err) => {{ let _ = &__wtime_err; {err_arm} }} }}"
             )
         }
         ValType::Tuple(elems) => {
             let mut parts = Vec::with_capacity(elems.len());
             for (i, ety) in elems.iter().enumerate() {
-                let elem_expr = rust_to_val_expr(&format!("tup.{i}"), ety, reg, prefix);
+                let elem_expr = rust_to_val_expr(&format!("__wtime_tup.{i}"), ety, reg, prefix);
                 parts.push(elem_expr);
             }
             format!(
-                "{{ let tup = {rust_expr}; {prefix}::ComponentVal::Tuple(vec![{}]) }}",
+                "{{ let __wtime_tup = {rust_expr}; {prefix}::ComponentVal::Tuple(::std::vec![{}]) }}",
                 parts.join(", ")
             )
         }
@@ -2972,14 +3358,14 @@ fn rust_to_val_expr(rust_expr: &str, vt: &ValType, reg: &TypeRegistry, prefix: &
         | ValType::Future(_)
         | ValType::Stream(_)
         | ValType::ErrorContext => {
-            format!("{prefix}::ComponentVal::from({rust_expr})")
+            format!("<{prefix}::ComponentVal as ::core::convert::From<_>>::from({rust_expr})")
         }
         ValType::Own(id) => {
             if reg.resources.contains_key(id) {
                 format!("({rust_expr}).into_own()")
             } else {
                 format!(
-                    "{{ let h = {rust_expr}; {prefix}::ComponentVal::Own({prefix}::ResourceHandle::own({prefix}::ResourceTypeId({}), h, h)) }}",
+                    "{{ let __wtime_h = {rust_expr}; {prefix}::ComponentVal::Own({prefix}::ResourceHandle::own({prefix}::ResourceTypeId({}), __wtime_h, __wtime_h)) }}",
                     reg.deterministic_resource_id(*id)
                 )
             }
@@ -2989,7 +3375,7 @@ fn rust_to_val_expr(rust_expr: &str, vt: &ValType, reg: &TypeRegistry, prefix: &
                 format!("({rust_expr}).into_borrow()")
             } else {
                 format!(
-                    "{{ let h = {rust_expr}; {prefix}::ComponentVal::Borrow({prefix}::ResourceHandle::borrow({prefix}::ResourceTypeId({}), h, h)) }}",
+                    "{{ let __wtime_h = {rust_expr}; {prefix}::ComponentVal::Borrow({prefix}::ResourceHandle::borrow({prefix}::ResourceTypeId({}), __wtime_h, __wtime_h)) }}",
                     reg.deterministic_resource_id(*id)
                 )
             }
@@ -3002,14 +3388,22 @@ fn component_func_type_expr(fty: &ComponentFuncType, reg: &TypeRegistry, prefix:
     let params: Vec<String> = fty
         .params
         .iter()
-        .map(|(name, vt)| format!("({name:?}.to_owned(), {})", valtype_expr(vt, reg, prefix)))
+        .map(|(name, vt)| {
+            format!(
+                "(::std::string::String::from({name:?}), {})",
+                valtype_expr(vt, reg, prefix)
+            )
+        })
         .collect();
     let result = match &fty.result {
-        None => "None".to_owned(),
-        Some(vt) => format!("Some({})", valtype_expr(vt, reg, prefix)),
+        None => "::core::option::Option::None".to_owned(),
+        Some(vt) => format!(
+            "::core::option::Option::Some({})",
+            valtype_expr(vt, reg, prefix)
+        ),
     };
     format!(
-        "{prefix}::ComponentFuncType::{ctor}(vec![{}], {result})",
+        "{prefix}::ComponentFuncType::{ctor}(::std::vec![{}], {result})",
         params.join(", ")
     )
 }
@@ -3043,46 +3437,86 @@ fn valtype_expr(vt: &ValType, reg: &TypeRegistry, prefix: &str) -> String {
         }
         ValType::Result { ok, err } => {
             let ok_s = ok.as_deref().map_or_else(
-                || "None".to_owned(),
-                |t| format!("Some({})", valtype_expr(t, reg, prefix)),
+                || "::core::option::Option::None".to_owned(),
+                |t| {
+                    format!(
+                        "::core::option::Option::Some({})",
+                        valtype_expr(t, reg, prefix)
+                    )
+                },
             );
             let err_s = err.as_deref().map_or_else(
-                || "None".to_owned(),
-                |t| format!("Some({})", valtype_expr(t, reg, prefix)),
+                || "::core::option::Option::None".to_owned(),
+                |t| {
+                    format!(
+                        "::core::option::Option::Some({})",
+                        valtype_expr(t, reg, prefix)
+                    )
+                },
             );
             format!("{prefix}::ValType::result({ok_s}, {err_s})")
         }
         ValType::Record(fields) => {
             let parts: Vec<String> = fields
                 .iter()
-                .map(|(n, t)| format!("({n:?}.to_owned(), {})", valtype_expr(t, reg, prefix)))
+                .map(|(n, t)| {
+                    format!(
+                        "(::std::string::String::from({n:?}), {})",
+                        valtype_expr(t, reg, prefix)
+                    )
+                })
                 .collect();
-            format!("{prefix}::ValType::Record(vec![{}])", parts.join(", "))
+            format!(
+                "{prefix}::ValType::Record(::std::vec![{}])",
+                parts.join(", ")
+            )
         }
         ValType::Tuple(elems) => {
             let parts: Vec<String> = elems.iter().map(|t| valtype_expr(t, reg, prefix)).collect();
-            format!("{prefix}::ValType::Tuple(vec![{}])", parts.join(", "))
+            format!(
+                "{prefix}::ValType::Tuple(::std::vec![{}])",
+                parts.join(", ")
+            )
         }
         ValType::Flags(labels) => {
-            let parts: Vec<String> = labels.iter().map(|l| format!("{l:?}.to_owned()")).collect();
-            format!("{prefix}::ValType::Flags(vec![{}])", parts.join(", "))
+            let parts: Vec<String> = labels
+                .iter()
+                .map(|l| format!("::std::string::String::from({l:?})"))
+                .collect();
+            format!(
+                "{prefix}::ValType::Flags(::std::vec![{}])",
+                parts.join(", ")
+            )
         }
         ValType::Enum(cases) => {
-            let parts: Vec<String> = cases.iter().map(|c| format!("{c:?}.to_owned()")).collect();
-            format!("{prefix}::ValType::Enum(vec![{}])", parts.join(", "))
+            let parts: Vec<String> = cases
+                .iter()
+                .map(|c| format!("::std::string::String::from({c:?})"))
+                .collect();
+            format!("{prefix}::ValType::Enum(::std::vec![{}])", parts.join(", "))
         }
         ValType::Variant(cases) => {
             let parts: Vec<String> = cases
                 .iter()
                 .map(|VariantCase { name, ty }| {
                     let ty_s = ty.as_ref().map_or_else(
-                        || "None".to_owned(),
-                        |t| format!("Some({})", valtype_expr(t, reg, prefix)),
+                        || "::core::option::Option::None".to_owned(),
+                        |t| {
+                            format!(
+                                "::core::option::Option::Some({})",
+                                valtype_expr(t, reg, prefix)
+                            )
+                        },
                     );
-                    format!("{prefix}::VariantCase {{ name: {name:?}.to_owned(), ty: {ty_s} }}")
+                    format!(
+                        "{prefix}::VariantCase {{ name: ::std::string::String::from({name:?}), ty: {ty_s} }}"
+                    )
                 })
                 .collect();
-            format!("{prefix}::ValType::Variant(vec![{}])", parts.join(", "))
+            format!(
+                "{prefix}::ValType::Variant(::std::vec![{}])",
+                parts.join(", ")
+            )
         }
         ValType::Own(id) => {
             format!(
@@ -3096,15 +3530,25 @@ fn valtype_expr(vt: &ValType, reg: &TypeRegistry, prefix: &str) -> String {
         ),
         ValType::Future(inner) => {
             let s = inner.as_deref().map_or_else(
-                || "None".to_owned(),
-                |t| format!("Some({})", valtype_expr(t, reg, prefix)),
+                || "::core::option::Option::None".to_owned(),
+                |t| {
+                    format!(
+                        "::core::option::Option::Some({})",
+                        valtype_expr(t, reg, prefix)
+                    )
+                },
             );
             format!("{prefix}::ValType::future({s})")
         }
         ValType::Stream(inner) => {
             let s = inner.as_deref().map_or_else(
-                || "None".to_owned(),
-                |t| format!("Some({})", valtype_expr(t, reg, prefix)),
+                || "::core::option::Option::None".to_owned(),
+                |t| {
+                    format!(
+                        "::core::option::Option::Some({})",
+                        valtype_expr(t, reg, prefix)
+                    )
+                },
             );
             format!("{prefix}::ValType::stream({s})")
         }

@@ -390,7 +390,8 @@ pub(crate) fn func_types_compatible(
     actual: &ComponentFuncType,
     expected: &ComponentFuncType,
 ) -> bool {
-    actual.params.len() == expected.params.len()
+    actual.is_async == expected.is_async
+        && actual.params.len() == expected.params.len()
         && actual
             .params
             .iter()

@@ -144,6 +144,17 @@ use core::pin::Pin;
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum ComponentType {
+        Val(ValType),
+        Resource(ResourceTypeId),
+    }
+
+    pub enum NativeResourceDestructor<T> {
+        None,
+        _Marker(PhantomData<T>),
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct ComponentFuncType {
         pub params: Vec<(String, ValType)>,
         pub result: Option<ValType>,
@@ -371,28 +382,69 @@ use core::pin::Pin;
         pub fn data_mut(&mut self) -> &mut T { self.0 }
     }
 
-    pub struct NativeHostInstance<T>(PhantomData<T>);
+    pub struct NativeHostInstance<T> {
+        pub registered_types: Vec<String>,
+        pub registered_resources: Vec<(String, ResourceTypeId)>,
+        pub registered_funcs: Vec<String>,
+        _marker: PhantomData<T>,
+    }
     impl<T> NativeHostInstance<T> {
-        pub fn func<F>(&mut self, _name: impl Into<String>, _ty: ComponentFuncType, _cb: F) -> Result<&mut Self>
-        where F: Fn(&mut NativeHostCallContext<'_, T>, &[ComponentVal]) -> Result<Option<ComponentVal>> + Send + Sync + 'static {
+        fn new() -> Self {
+            Self {
+                registered_types: Vec::new(),
+                registered_resources: Vec::new(),
+                registered_funcs: Vec::new(),
+                _marker: PhantomData,
+            }
+        }
+        pub fn ty(&mut self, name: impl Into<String>, _ty: ComponentType) -> &mut Self {
+            self.registered_types.push(name.into());
+            self
+        }
+        pub fn resource(&mut self, name: impl Into<String>, id: ResourceTypeId, _dtor: NativeResourceDestructor<T>) -> Result<&mut Self> {
+            self.registered_resources.push((name.into(), id));
             Ok(self)
         }
-        pub fn func_async<F>(&mut self, _name: impl Into<String>, _ty: ComponentFuncType, _cb: F) -> Result<&mut Self>
+        pub fn func<F>(&mut self, name: impl Into<String>, _ty: ComponentFuncType, _cb: F) -> Result<&mut Self>
+        where F: Fn(&mut NativeHostCallContext<'_, T>, &[ComponentVal]) -> Result<Option<ComponentVal>> + Send + Sync + 'static {
+            self.registered_funcs.push(name.into());
+            Ok(self)
+        }
+        pub fn func_async<F>(&mut self, name: impl Into<String>, _ty: ComponentFuncType, _cb: F) -> Result<&mut Self>
         where
             T: Send + 'static,
             F: for<'a> Fn(NativeAsyncHostCallContext<'a, T>, Vec<ComponentVal>) -> Pin<Box<dyn Future<Output = Result<(NativeAsyncHostCallContext<'a, T>, Option<ComponentVal>)>> + Send + 'a>> + Send + Sync + 'static,
         {
+            self.registered_funcs.push(name.into());
             Ok(self)
         }
     }
 
-    pub struct NativeComponentLinker<T>(NativeHostInstance<T>);
+    pub struct NativeComponentLinker<T> {
+        pub root: NativeHostInstance<T>,
+        pub instances: std::collections::BTreeMap<String, NativeHostInstance<T>>,
+    }
     impl<T> NativeComponentLinker<T> {
-        pub fn new() -> Self { Self(NativeHostInstance(PhantomData)) }
-        pub fn instance(&mut self, _name: impl Into<String>) -> &mut NativeHostInstance<T> { &mut self.0 }
+        pub fn new() -> Self {
+            Self {
+                root: NativeHostInstance::new(),
+                instances: std::collections::BTreeMap::new(),
+            }
+        }
+        pub fn instance(&mut self, name: impl Into<String>) -> &mut NativeHostInstance<T> {
+            self.instances.entry(name.into()).or_insert_with(NativeHostInstance::new)
+        }
+        pub fn ty(&mut self, name: impl Into<String>, ty: ComponentType) -> &mut Self {
+            self.root.ty(name, ty);
+            self
+        }
+        pub fn resource(&mut self, name: impl Into<String>, id: ResourceTypeId, dtor: NativeResourceDestructor<T>) -> Result<&mut Self> {
+            self.root.resource(name, id, dtor)?;
+            Ok(self)
+        }
         pub fn func<F>(&mut self, name: impl Into<String>, ty: ComponentFuncType, cb: F) -> Result<&mut Self>
         where F: Fn(&mut NativeHostCallContext<'_, T>, &[ComponentVal]) -> Result<Option<ComponentVal>> + Send + Sync + 'static {
-            self.0.func(name, ty, cb)?;
+            self.root.func(name, ty, cb)?;
             Ok(self)
         }
         pub fn func_async<F>(&mut self, name: impl Into<String>, ty: ComponentFuncType, cb: F) -> Result<&mut Self>
@@ -400,7 +452,7 @@ use core::pin::Pin;
             T: Send + 'static,
             F: for<'a> Fn(NativeAsyncHostCallContext<'a, T>, Vec<ComponentVal>) -> Pin<Box<dyn Future<Output = Result<(NativeAsyncHostCallContext<'a, T>, Option<ComponentVal>)>> + Send + 'a>> + Send + Sync + 'static,
         {
-            self.0.func_async(name, ty, cb)?;
+            self.root.func_async(name, ty, cb)?;
             Ok(self)
         }
         pub fn instantiate(&self, _store: &mut Store<T>, _component: &NativeComponent) -> Result<NativeComponentInstance<T>> {
@@ -566,23 +618,28 @@ fn complex_multi_interface_wasi_03_wit_generates_and_compiles_cleanly() {
     assert!(code.contains("pub struct Point"));
     assert!(code.contains("impl wtime_component_host::ComponentLower for Point"));
     assert!(code.contains("impl wtime_component_host::ComponentLift for Point"));
-    assert!(code.contains("pub r#type: String"));
-    assert!(code.contains("pub r#match: Vec<u8>"));
+    assert!(code.contains("pub r#type: ::std::string::String"));
+    assert!(code.contains("pub r#match: ::std::vec::Vec<u8>"));
     assert!(code.contains("pub enum Status"));
     assert!(code.contains("pub struct Perms(pub u32)"));
     assert!(code.contains("pub const READ: Self = Self(1u32 << 0)"));
     assert!(code.contains("pub enum Event"));
     assert!(code.contains("pub struct Channel(pub u32)"));
     assert!(code.contains("pub trait Host"));
-    assert!(code.contains("pub trait AsyncHost: Send"));
+    assert!(code.contains("pub trait AsyncHost: ::core::marker::Send"));
     assert!(code.contains("pub fn add_to_linker<T, F>"));
     assert!(code.contains("pub fn add_to_linker_async<T, F>"));
     assert!(code.contains("pub struct FullService<T>"));
-    assert!(code.contains("TypedComponentFunc<(u32, u32), u32>"));
-    assert!(code.contains("TypedComponentFunc<String, String>"));
-    assert!(code.contains("pub fn fast_add_async<'call>"));
+    assert!(code.contains("Option<wtime_component_host::TypedComponentFunc<(u32, u32), u32>>"));
+    assert!(code.contains("Option<wtime_component_host::TypedComponentFunc<::std::string::String, ::std::string::String>>"));
+    assert!(!code.contains("fn_fast_async:"));
+    assert!(code.contains("pub async fn fast_add_async"));
     assert!(code.contains("pub async fn complex_op_async"));
-    assert!(code.contains("fn r#match(&mut self, r#type: String, r#async: bool, self_: u32)"));
+    assert!(code.contains(
+        "fn r#match(&mut self, r#type: ::std::string::String, r#async: bool, self_: u32)"
+    ));
+    assert!(code.contains("pub const INTERFACE_NAME: &str = \"acme:service/ops@0.3.0\";"));
+    assert!(code.contains("pub const INTERFACE_NAME: &str = \"acme:service/types@0.3.0\";"));
 
     // Compile the ENTIRE generated module with rustc --edition=2024 -D warnings AND run roundtrip checks!
     compile_and_run_generated(
@@ -688,6 +745,9 @@ fn complex_multi_interface_wasi_03_wit_generates_and_compiles_cleanly() {
             ops::add_to_linker(&mut linker, |h: &mut MyHost| h).unwrap();
             ops::add_to_linker_async(&mut linker, |h: &mut MyHost| h).unwrap();
             full_service_imports::add_to_linker(&mut linker, |h: &mut MyHost| h).unwrap();
+            assert!(linker.instances.contains_key("acme:service/ops@0.3.0"));
+            assert!(linker.instances["acme:service/ops@0.3.0"].registered_types.contains(&"point".to_owned()));
+            assert!(linker.instances["acme:service/ops@0.3.0"].registered_resources.iter().any(|(n, _)| n == "channel"));
             let svc = FullService::instantiate(&mut store, &wtime_component_host::NativeComponent, &linker).unwrap();
             let _ops_exports = svc.ops();
         "#,
@@ -809,7 +869,7 @@ fn cli_binary_supports_help_version_stdout_output_file_and_error_exit_codes() {
     assert!(to_stdout.status.success());
     let stdout_str = String::from_utf8(to_stdout.stdout).unwrap();
     assert!(stdout_str.contains("pub struct CliWorld<T>"));
-    assert!(stdout_str.contains("pub fn greet_async<'call>"));
+    assert!(stdout_str.contains("pub async fn greet_async"));
 
     let to_file = Command::new(bin)
         .arg(&wit_path)
@@ -825,4 +885,120 @@ fn cli_binary_supports_help_version_stdout_output_file_and_error_exit_codes() {
     assert_eq!(file_str, stdout_str);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remediation_bindgen_collisions_shadowing_enum_error_and_canonical_ids_compile_cleanly() {
+    let wit = r#"
+        package demo:api@0.3.0;
+
+        interface types-only {
+            record %string {
+                val: u32,
+                iter: u32,
+                fields: u32,
+                ptr: u32,
+                store: u32,
+                out: u32,
+            }
+            record %vec { x: u32 }
+            record %option { x: u32 }
+            record %result { x: u32 }
+            record %box { x: u32 }
+            enum status { ok, error }
+            variant outcome {
+                ok(u32),
+                error(string),
+                some(u32),
+                none,
+            }
+            resource token;
+        }
+
+        interface ops {
+            use types-only.{status, outcome, token};
+            request: async func(store: u32, args: string, raw-ret: u32) -> result<outcome, status>;
+            request-async: func(store: u32) -> u32;
+            use-token: func(t: borrow<token>) -> u32;
+        }
+
+        world edge-world {
+            import types-only;
+            import ops;
+            import ops: interface {
+                inline-call: func(store: u32) -> string;
+            }
+
+            export ops;
+            export instance: func(store: u32) -> u32;
+            export instantiate: func() -> u32;
+            export request: async func(store: u32, args: string, raw-ret: u32) -> string;
+            export request-async: func(store: u32) -> u32;
+        }
+    "#;
+
+    let opts = BindgenOptions {
+        world: Some("edge-world".to_owned()),
+        async_exports: true,
+        async_imports: true,
+        derive_serde: false,
+        module_prefix: "wtime_component_host".to_owned(),
+    };
+    let code = generate_bindings(wit, &opts).expect("generate bindings for edge-world");
+
+    // Package interfaces keep canonical IDs while colliding inline interface gets a distinct module.
+    assert!(code.contains("pub const INTERFACE_NAME: &str = \"demo:api/types-only@0.3.0\";"));
+    assert!(code.contains("pub const INTERFACE_NAME: &str = \"demo:api/ops@0.3.0\";"));
+    assert!(code.contains("pub const INTERFACE_NAME: &str = \"ops\";"));
+
+    // Async exports are NOT eagerly bound as TypedComponentFunc.
+    assert!(!code.contains("fn_request:"));
+
+    // TryFrom return type never uses `Self::Error` (which collides with `Status::Error` and `Outcome::Error`).
+    assert!(!code.contains("Result<Self, Self::Error>"));
+
+    compile_and_run_generated(
+        "edge_world",
+        &code,
+        r#"
+            use wtime_component_host::ComponentVal;
+
+            let s = types_only::String { val: 1, iter: 2, fields: 3, ptr: 4, store: 5, out: 6 };
+            assert_eq!(types_only::String::try_from(ComponentVal::from(s.clone())).unwrap(), s);
+
+            let st = types_only::Status::Error;
+            assert_eq!(types_only::Status::try_from(ComponentVal::from(st)).unwrap(), st);
+
+            let oc = types_only::Outcome::Error("boom".to_owned());
+            assert_eq!(types_only::Outcome::try_from(ComponentVal::from(oc.clone())).unwrap(), oc);
+
+            struct HostImpl;
+            impl ops::Host for HostImpl {
+                fn request(&mut self, _store: u32, _args: String, _raw_ret: u32) -> core::result::Result<ops::Outcome, ops::Status> {
+                    Ok(ops::Outcome::Ok(7))
+                }
+                fn request_async(&mut self, store: u32) -> u32 { store + 1 }
+                fn use_token(&mut self, t: ops::Token) -> u32 { t.raw() }
+            }
+            impl edge_world_ops::Host for HostImpl {
+                fn inline_call(&mut self, store: u32) -> String { format!("{store}") }
+            }
+
+            let mut linker = wtime_component_host::NativeComponentLinker::new();
+            types_only::add_to_linker(&mut linker).unwrap();
+            ops::add_to_linker(&mut linker, |h: &mut HostImpl| h).unwrap();
+            edge_world_ops::add_to_linker(&mut linker, |h: &mut HostImpl| h).unwrap();
+
+            assert!(linker.instances.contains_key("demo:api/types-only@0.3.0"));
+            assert!(linker.instances.contains_key("demo:api/ops@0.3.0"));
+            assert!(linker.instances.contains_key("ops"));
+            assert!(linker.instances["demo:api/types-only@0.3.0"].registered_resources.iter().any(|(n, _)| n == "token"));
+            assert!(linker.instances["demo:api/ops@0.3.0"].registered_resources.iter().any(|(n, _)| n == "token"));
+
+            let mut store = wtime_component_host::Store(HostImpl);
+            let world = EdgeWorld::instantiate(&mut store, &wtime_component_host::NativeComponent, &linker).unwrap();
+            let _ = world.instance();
+            let _ = world.ops();
+        "#,
+    );
 }

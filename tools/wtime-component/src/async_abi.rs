@@ -1,11 +1,13 @@
 //! Component Model Async (WASI `0.3` preview) deterministic handle table, waitable sets,
-//! futures, streams, subtasks, error contexts, and Canonical ABI result-code packing helpers.
+//! futures, streams, subtasks, error contexts, per-instance handle namespaces, per-task return
+//! stacks, and Canonical ABI result-code packing helpers.
 //!
 //! Designed with `#![forbid(unsafe_code)]`, zero external dependencies, and strict handle and
 //! buffer limits so it can be shared directly by both the interpreter component runtime
 //! (`wtime-component`) and native AOT component runtimes (`wtime-component-host`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::task::Waker;
 
 use crate::types::{ComponentError, ComponentResult, ValType};
 use crate::value::ComponentVal;
@@ -19,6 +21,12 @@ pub const DEFAULT_MAX_ASYNC_BUFFERED_ITEMS: usize = 65_536;
 
 /// Default maximum UTF-8 byte length of an `error-context` debug message (`64 KiB`).
 pub const DEFAULT_MAX_ERROR_CONTEXT_BYTES: usize = 64 * 1024;
+
+/// Reserved instance ID representing host-owned async handles (`0`).
+pub const HOST_ASYNC_INSTANCE_ID: u64 = 0;
+
+/// Maximum nested active async task frames per component instance.
+const MAX_TASK_STACK_DEPTH: usize = 256;
 
 /// Event discriminant returned by `waitable-set.wait` and `waitable-set.poll` per Component Model
 /// Async.
@@ -188,6 +196,141 @@ pub struct WaitableEvent {
     pub payload: u32,
 }
 
+/// Pre-lift capacity plan computed before lifting elements from guest memory in `stream.write`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamWritePlan {
+    /// Readable peer has already been dropped; do not lift any items (`AsyncResultCode::DROPPED`).
+    Dropped,
+    /// Up to `count` items can be accepted immediately without blocking.
+    Immediate(usize),
+    /// Channel capacity is currently full; lift `count` (`>= 1`) item(s) to stage as a pending write.
+    Block(usize),
+}
+
+/// Pre-lift state check computed before lifting a payload from guest memory in `future.write`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FutureWritePlan {
+    /// Readable peer has already been dropped; do not lift the value (`AsyncResultCode::DROPPED`).
+    Dropped,
+    /// Future is ready to accept a value.
+    Ready,
+}
+
+/// Rollback journal recording async handle transfers (`future`, `stream`, `error-context`)
+/// performed during multi-argument lifting/lowering or batched `stream.write`.
+#[derive(Clone, Debug, Default)]
+pub struct AsyncTransferJournal {
+    entries: Vec<AsyncTransferEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum AsyncTransferEntry {
+    Future {
+        from_inst: u64,
+        to_inst: u64,
+        old_handle: u32,
+        new_handle: u32,
+    },
+    Stream {
+        from_inst: u64,
+        to_inst: u64,
+        old_handle: u32,
+        new_handle: u32,
+    },
+    ErrorContext {
+        to_inst: u64,
+        new_handle: u32,
+    },
+}
+
+impl AsyncTransferJournal {
+    /// Creates an empty rollback journal.
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    /// Returns `true` if no transfers have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Records a moved `future` readable handle so it can be restored on failure.
+    pub fn record_future(
+        &mut self,
+        from_inst: u64,
+        to_inst: u64,
+        old_handle: u32,
+        new_handle: u32,
+    ) {
+        self.entries.push(AsyncTransferEntry::Future {
+            from_inst,
+            to_inst,
+            old_handle,
+            new_handle,
+        });
+    }
+
+    /// Records a moved `stream` readable handle so it can be restored on failure.
+    pub fn record_stream(
+        &mut self,
+        from_inst: u64,
+        to_inst: u64,
+        old_handle: u32,
+        new_handle: u32,
+    ) {
+        self.entries.push(AsyncTransferEntry::Stream {
+            from_inst,
+            to_inst,
+            old_handle,
+            new_handle,
+        });
+    }
+
+    /// Records a cloned `error-context` handle in `to_inst` so it can be dropped on failure.
+    pub fn record_error_context(&mut self, to_inst: u64, new_handle: u32) {
+        self.entries.push(AsyncTransferEntry::ErrorContext {
+            to_inst,
+            new_handle,
+        });
+    }
+
+    /// Appends all entries from `other` into this journal.
+    pub fn extend_from(&mut self, mut other: Self) {
+        self.entries.append(&mut other.entries);
+    }
+
+    /// Commits all recorded transfers, clearing the journal without rolling back.
+    pub fn commit(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Rolls back all recorded async handle transfers in reverse order.
+    pub fn rollback(&mut self, table: &mut AsyncStateTable) {
+        while let Some(entry) = self.entries.pop() {
+            match entry {
+                AsyncTransferEntry::Future {
+                    from_inst,
+                    to_inst,
+                    old_handle,
+                    new_handle,
+                } => table.rollback_future_transfer(from_inst, to_inst, old_handle, new_handle),
+                AsyncTransferEntry::Stream {
+                    from_inst,
+                    to_inst,
+                    old_handle,
+                    new_handle,
+                } => table.rollback_stream_transfer(from_inst, to_inst, old_handle, new_handle),
+                AsyncTransferEntry::ErrorContext {
+                    to_inst,
+                    new_handle,
+                } => table.rollback_error_context_clone(to_inst, new_handle),
+            }
+        }
+    }
+}
+
 /// Packs `(readable, writable)` handles into the `i64`/`u64` return value of `stream.new` /
 /// `future.new` (`readable` in low 32 bits, `writable` in high 32 bits).
 #[inline]
@@ -214,7 +357,7 @@ enum HandleEntry {
     StreamWritable { channel_id: u32 },
     WaitableSet,
     Subtask,
-    ErrorContext,
+    ErrorContext { id: u32 },
 }
 
 #[derive(Clone, Debug, Default)]
@@ -237,27 +380,28 @@ enum FutureState {
 #[derive(Clone, Debug)]
 struct FutureChannel {
     elem_ty: Option<ValType>,
-    readable: Option<u32>,
-    writable: Option<u32>,
+    readable: Option<(u64, u32)>,
+    writable: Option<(u64, u32)>,
     state: FutureState,
 }
 
 #[derive(Clone, Debug)]
 struct StreamChannel {
     elem_ty: Option<ValType>,
-    readable: Option<u32>,
-    writable: Option<u32>,
+    readable: Option<(u64, u32)>,
+    writable: Option<(u64, u32)>,
     capacity: usize,
     buffer: VecDeque<ComponentVal>,
     pending_read_max: Option<usize>,
     delivered_read: Vec<ComponentVal>,
-    pending_write_waiting: bool,
+    pending_write: Option<Vec<ComponentVal>>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct WaitableSetEntry {
     members: BTreeSet<u32>,
     events: VecDeque<WaitableEvent>,
+    wakers: Vec<(u64, Waker)>,
 }
 
 #[derive(Clone, Debug)]
@@ -266,27 +410,70 @@ struct SubtaskEntry {
     result: Option<ComponentVal>,
 }
 
+#[derive(Clone, Debug)]
+struct ErrorContextEntry {
+    msg: String,
+    refcount: usize,
+}
+
+#[derive(Clone, Debug)]
+struct AsyncTaskFrame {
+    expected_result: Option<ValType>,
+    resolved: bool,
+    cancelled: bool,
+    returned: Option<Option<ComponentVal>>,
+    context_slots: [u32; 2],
+}
+
+#[derive(Clone, Debug)]
+struct InstanceAsyncState {
+    next_handle: u32,
+    handles: BTreeMap<u32, HandleEntry>,
+    waitables: BTreeMap<u32, WaitableMeta>,
+    waitable_sets: BTreeMap<u32, WaitableSetEntry>,
+    subtasks: BTreeMap<u32, SubtaskEntry>,
+    backpressure_count: u32,
+    task_stack: Vec<AsyncTaskFrame>,
+    sync_context_slots: [u32; 2],
+}
+
+impl Default for InstanceAsyncState {
+    fn default() -> Self {
+        Self {
+            next_handle: 1,
+            handles: BTreeMap::new(),
+            waitables: BTreeMap::new(),
+            waitable_sets: BTreeMap::new(),
+            subtasks: BTreeMap::new(),
+            backpressure_count: 0,
+            task_stack: Vec::new(),
+            sync_context_slots: [0; 2],
+        }
+    }
+}
+
 /// Deterministic, bounded state table backing Component Model Async (`0.3` preview) handles:
-/// futures, streams, waitable sets, subtasks, error contexts, backpressure, and task returns.
+/// futures, streams, waitable sets, subtasks, error contexts, backpressure, per-instance handle
+/// namespaces, and per-task return stacks.
 #[derive(Clone, Debug)]
 pub struct AsyncStateTable {
     max_handles: usize,
     max_buffered_items: usize,
     max_debug_message_bytes: usize,
-    next_handle: u32,
+    next_instance_id: u64,
+    root_instance_id: u64,
     next_channel: u32,
+    next_error_context: u32,
+    next_waker_id: u64,
+    live_handles: usize,
     buffered_items: usize,
 
-    handles: BTreeMap<u32, HandleEntry>,
-    waitables: BTreeMap<u32, WaitableMeta>,
+    instances: BTreeMap<u64, InstanceAsyncState>,
     futures: BTreeMap<u32, FutureChannel>,
     streams: BTreeMap<u32, StreamChannel>,
-    waitable_sets: BTreeMap<u32, WaitableSetEntry>,
-    subtasks: BTreeMap<u32, SubtaskEntry>,
-    error_contexts: BTreeMap<u32, String>,
+    error_contexts: BTreeMap<u32, ErrorContextEntry>,
 
-    task_backpressure: bool,
-    last_task_return: Option<Option<ComponentVal>>,
+    legacy_task_return: Option<Option<ComponentVal>>,
 }
 
 impl Default for AsyncStateTable {
@@ -298,22 +485,24 @@ impl Default for AsyncStateTable {
 impl AsyncStateTable {
     /// Creates an empty [`AsyncStateTable`] enforcing `max_handles` and `max_buffered_items`.
     pub fn new(max_handles: usize, max_buffered_items: usize) -> Self {
+        let mut instances = BTreeMap::new();
+        instances.insert(HOST_ASYNC_INSTANCE_ID, InstanceAsyncState::default());
         Self {
             max_handles,
             max_buffered_items,
             max_debug_message_bytes: DEFAULT_MAX_ERROR_CONTEXT_BYTES,
-            next_handle: 1,
+            next_instance_id: 1,
+            root_instance_id: HOST_ASYNC_INSTANCE_ID,
             next_channel: 1,
+            next_error_context: 1,
+            next_waker_id: 1,
+            live_handles: 0,
             buffered_items: 0,
-            handles: BTreeMap::new(),
-            waitables: BTreeMap::new(),
+            instances,
             futures: BTreeMap::new(),
             streams: BTreeMap::new(),
-            waitable_sets: BTreeMap::new(),
-            subtasks: BTreeMap::new(),
             error_contexts: BTreeMap::new(),
-            task_backpressure: false,
-            last_task_return: None,
+            legacy_task_return: None,
         }
     }
 
@@ -323,13 +512,40 @@ impl AsyncStateTable {
         self
     }
 
-    /// Returns the total number of currently live handles in this table.
-    pub fn live_handles(&self) -> usize {
-        self.handles.len()
+    /// Allocates a fresh isolated per-instance async handle namespace ID.
+    pub fn new_instance(&mut self) -> u64 {
+        let id = self.next_instance_id;
+        self.next_instance_id = self.next_instance_id.saturating_add(1);
+        self.instances.insert(id, InstanceAsyncState::default());
+        id
+    }
+
+    /// Sets the root component instance ID queried by convenience helpers such as
+    /// [`Self::backpressure`].
+    pub fn set_root_instance(&mut self, instance_id: u64) {
+        self.instances.entry(instance_id).or_default();
+        self.root_instance_id = instance_id;
+    }
+
+    /// Returns the root component instance ID.
+    pub const fn root_instance_id(&self) -> u64 {
+        self.root_instance_id
+    }
+
+    /// Returns the total number of currently live handles across all instances in this table.
+    pub const fn live_handles(&self) -> usize {
+        self.live_handles
+    }
+
+    /// Returns the total number of currently live handles belonging to `instance_id`.
+    pub fn live_handles_in(&self, instance_id: u64) -> usize {
+        self.instances
+            .get(&instance_id)
+            .map_or(0, |inst| inst.handles.len())
     }
 
     /// Returns the total number of currently buffered items across all futures and streams.
-    pub fn buffered_items(&self) -> usize {
+    pub const fn buffered_items(&self) -> usize {
         self.buffered_items
     }
 
@@ -343,53 +559,294 @@ impl AsyncStateTable {
         self.max_buffered_items
     }
 
-    /// Sets the component instance's `task.backpressure` flag.
+    // -------------------------------------------------------------------------
+    // Backpressure (`backpressure.inc` / `backpressure.dec`)
+    // -------------------------------------------------------------------------
+
+    /// Increments the backpressure counter of `instance_id` (`backpressure.inc`).
+    pub fn backpressure_inc_in(&mut self, instance_id: u64) -> ComponentResult<()> {
+        let inst = self.instance_mut(instance_id)?;
+        inst.backpressure_count = inst
+            .backpressure_count
+            .checked_add(1)
+            .ok_or_else(|| ComponentError::canon("backpressure counter overflow"))?;
+        Ok(())
+    }
+
+    /// Decrements the backpressure counter of `instance_id` (`backpressure.dec`), trapping on
+    /// underflow.
+    pub fn backpressure_dec_in(&mut self, instance_id: u64) -> ComponentResult<()> {
+        let inst = self.instance_mut(instance_id)?;
+        inst.backpressure_count = inst
+            .backpressure_count
+            .checked_sub(1)
+            .ok_or_else(|| ComponentError::canon("backpressure counter underflow"))?;
+        Ok(())
+    }
+
+    /// Returns the backpressure counter for `instance_id`.
+    pub fn backpressure_count_in(&self, instance_id: u64) -> u32 {
+        self.instances
+            .get(&instance_id)
+            .map_or(0, |inst| inst.backpressure_count)
+    }
+
+    /// Increments the root instance's backpressure counter.
+    pub fn backpressure_inc(&mut self) -> ComponentResult<()> {
+        self.backpressure_inc_in(self.root_instance_id)
+    }
+
+    /// Decrements the root instance's backpressure counter.
+    pub fn backpressure_dec(&mut self) -> ComponentResult<()> {
+        self.backpressure_dec_in(self.root_instance_id)
+    }
+
+    /// Returns the root instance's backpressure counter.
+    pub fn backpressure_count(&self) -> u32 {
+        self.backpressure_count_in(self.root_instance_id)
+    }
+
+    /// Sets the root instance's backpressure counter to `1` (`true`) or `0` (`false`).
     pub fn set_backpressure(&mut self, enabled: bool) {
-        self.task_backpressure = enabled;
+        let root = self.root_instance_id;
+        if let Some(inst) = self.instances.get_mut(&root) {
+            inst.backpressure_count = u32::from(enabled);
+        }
     }
 
-    /// Returns the current `task.backpressure` flag value.
-    pub const fn backpressure(&self) -> bool {
-        self.task_backpressure
+    /// Returns `true` if the root instance's backpressure counter is non-zero.
+    pub fn backpressure(&self) -> bool {
+        self.backpressure_count() > 0
     }
 
-    /// Records the result delivered by `canon task.return`.
+    // -------------------------------------------------------------------------
+    // Per-Task Return Stack & Task-Local Context (`task.return`, `task.cancel`, `context.*`)
+    // -------------------------------------------------------------------------
+
+    /// Pushes a new active async task invocation frame onto `instance_id`'s task stack.
+    pub fn push_task_frame_in(
+        &mut self,
+        instance_id: u64,
+        expected_result: Option<ValType>,
+    ) -> ComponentResult<usize> {
+        let inst = self.instance_mut(instance_id)?;
+        if inst.task_stack.len() >= MAX_TASK_STACK_DEPTH {
+            return Err(ComponentError::limit(format!(
+                "async task nesting depth limit {MAX_TASK_STACK_DEPTH} exceeded"
+            )));
+        }
+        inst.task_stack.push(AsyncTaskFrame {
+            expected_result,
+            resolved: false,
+            cancelled: false,
+            returned: None,
+            context_slots: [0; 2],
+        });
+        Ok(inst.task_stack.len())
+    }
+
+    /// Delivers `value` for the active async task frame in `instance_id` (`canon task.return`).
+    ///
+    /// Rejects calling `task.return` outside an active async task, calling it more than once for
+    /// the same task, or supplying a declared result type / runtime value incompatible with the
+    /// active task's expected signature.
+    pub fn task_return_in(
+        &mut self,
+        instance_id: u64,
+        declared_result: Option<&ValType>,
+        value: Option<ComponentVal>,
+    ) -> ComponentResult<()> {
+        let inst = self.instance_mut(instance_id)?;
+        let frame = inst.task_stack.last_mut().ok_or_else(|| {
+            ComponentError::canon("canon task.return called with no active async task")
+        })?;
+        if frame.resolved {
+            return Err(ComponentError::canon(
+                "canon task.return called more than once for the active async task",
+            ));
+        }
+        if !opt_val_types_compatible(declared_result, frame.expected_result.as_ref()) {
+            return Err(ComponentError::canon(format!(
+                "canon task.return result type {:?} does not match active async task signature {:?}",
+                declared_result, frame.expected_result
+            )));
+        }
+        validate_opt_val_against_type(value.as_ref(), frame.expected_result.as_ref())?;
+        frame.resolved = true;
+        frame.returned = Some(value);
+        Ok(())
+    }
+
+    /// Marks the active async task frame in `instance_id` as cancelled (`canon task.cancel`).
+    pub fn task_cancel_in(&mut self, instance_id: u64) -> ComponentResult<()> {
+        let inst = self.instance_mut(instance_id)?;
+        let frame = inst.task_stack.last_mut().ok_or_else(|| {
+            ComponentError::canon("canon task.cancel called with no active async task")
+        })?;
+        if frame.resolved {
+            return Err(ComponentError::canon(
+                "canon task.cancel called after task already returned or cancelled",
+            ));
+        }
+        frame.resolved = true;
+        frame.cancelled = true;
+        Ok(())
+    }
+
+    /// Pops and validates the active async task frame on normal exit from an async lifted function.
+    ///
+    /// Rejects returning without calling `task.return` (even for void async lifts) and propagates
+    /// cancellation if `task.cancel` was invoked.
+    pub fn pop_task_frame_in(&mut self, instance_id: u64) -> ComponentResult<Option<ComponentVal>> {
+        let inst = self.instance_mut(instance_id)?;
+        let frame = inst.task_stack.pop().ok_or_else(|| {
+            ComponentError::canon("async task stack underflow on task completion")
+        })?;
+        if !frame.resolved {
+            return Err(ComponentError::canon(
+                "async lifted function exited without calling task.return or task.cancel",
+            ));
+        }
+        if frame.cancelled {
+            return Err(ComponentError::canon(
+                "async lifted task was cancelled via task.cancel",
+            ));
+        }
+        Ok(frame.returned.unwrap_or(None))
+    }
+
+    /// Unconditionally discards the top async task frame for `instance_id` during error unwind.
+    pub fn discard_task_frame_in(&mut self, instance_id: u64) {
+        if let Some(inst) = self.instances.get_mut(&instance_id) {
+            let _ = inst.task_stack.pop();
+        }
+    }
+
+    /// Returns the current number of active async task frames in `instance_id`.
+    pub fn active_task_depth_in(&self, instance_id: u64) -> usize {
+        self.instances
+            .get(&instance_id)
+            .map_or(0, |inst| inst.task_stack.len())
+    }
+
+    /// Reads task-local storage slot `slot` (`0` or `1`) in `instance_id` (`canon context.get`).
+    pub fn context_get_in(&self, instance_id: u64, slot: u32) -> ComponentResult<u32> {
+        let idx = usize::try_from(slot)
+            .ok()
+            .filter(|&i| i < 2)
+            .ok_or_else(|| {
+                ComponentError::canon(format!("invalid context.get slot index {slot}"))
+            })?;
+        let inst = self.instance(instance_id)?;
+        if let Some(frame) = inst.task_stack.last() {
+            Ok(frame.context_slots[idx])
+        } else {
+            Ok(inst.sync_context_slots[idx])
+        }
+    }
+
+    /// Writes task-local storage slot `slot` (`0` or `1`) in `instance_id` (`canon context.set`).
+    pub fn context_set_in(
+        &mut self,
+        instance_id: u64,
+        slot: u32,
+        value: u32,
+    ) -> ComponentResult<()> {
+        let idx = usize::try_from(slot)
+            .ok()
+            .filter(|&i| i < 2)
+            .ok_or_else(|| {
+                ComponentError::canon(format!("invalid context.set slot index {slot}"))
+            })?;
+        let inst = self.instance_mut(instance_id)?;
+        if let Some(frame) = inst.task_stack.last_mut() {
+            frame.context_slots[idx] = value;
+        } else {
+            inst.sync_context_slots[idx] = value;
+        }
+        Ok(())
+    }
+
+    /// Records a standalone task return value (convenience helper for unit tests).
     pub fn set_task_return(&mut self, value: Option<ComponentVal>) {
-        self.last_task_return = Some(value);
+        self.legacy_task_return = Some(value);
     }
 
-    /// Takes the result delivered by `canon task.return`, if any.
+    /// Takes a standalone task return value recorded by [`Self::set_task_return`].
     pub fn take_task_return(&mut self) -> Option<Option<ComponentVal>> {
-        self.last_task_return.take()
+        self.legacy_task_return.take()
     }
 
     // -------------------------------------------------------------------------
     // Internal Handle & Event Delivery Helpers
     // -------------------------------------------------------------------------
 
+    fn instance(&self, instance_id: u64) -> ComponentResult<&InstanceAsyncState> {
+        self.instances.get(&instance_id).ok_or_else(|| {
+            ComponentError::resource(format!("unknown async instance id {instance_id}"))
+        })
+    }
+
+    fn instance_mut(&mut self, instance_id: u64) -> ComponentResult<&mut InstanceAsyncState> {
+        self.instances.get_mut(&instance_id).ok_or_else(|| {
+            ComponentError::resource(format!("unknown async instance id {instance_id}"))
+        })
+    }
+
     fn ensure_handle_capacity(&self, needed: usize) -> ComponentResult<()> {
-        if self.handles.len().saturating_add(needed) > self.max_handles {
+        if self.live_handles.saturating_add(needed) > self.max_handles {
             return Err(ComponentError::limit(format!(
                 "async handle limit {} exceeded (live {}, requesting {needed})",
-                self.max_handles,
-                self.handles.len()
+                self.max_handles, self.live_handles
             )));
         }
         Ok(())
     }
 
-    fn alloc_handle(&mut self, entry: HandleEntry, is_waitable: bool) -> ComponentResult<u32> {
+    fn alloc_handle_in(
+        &mut self,
+        instance_id: u64,
+        entry: HandleEntry,
+        is_waitable: bool,
+    ) -> ComponentResult<u32> {
         self.ensure_handle_capacity(1)?;
-        let handle = self.next_handle;
-        self.next_handle = self
+        let inst = self.instance_mut(instance_id)?;
+        let handle = inst.next_handle;
+        inst.next_handle = inst
             .next_handle
             .checked_add(1)
             .ok_or_else(|| ComponentError::limit("async handle ID space exhausted"))?;
-        self.handles.insert(handle, entry);
+        inst.handles.insert(handle, entry);
         if is_waitable {
-            self.waitables.insert(handle, WaitableMeta::default());
+            inst.waitables.insert(handle, WaitableMeta::default());
         }
+        self.live_handles += 1;
         Ok(handle)
+    }
+
+    fn insert_exact_handle_in(
+        &mut self,
+        instance_id: u64,
+        handle: u32,
+        entry: HandleEntry,
+        waitable_meta: Option<WaitableMeta>,
+    ) {
+        let inst = self.instances.entry(instance_id).or_default();
+        if inst.handles.insert(handle, entry).is_none() {
+            self.live_handles += 1;
+        }
+        if let Some(meta) = waitable_meta {
+            inst.waitables.insert(handle, meta);
+        }
+    }
+
+    fn remove_handle_in(&mut self, instance_id: u64, handle: u32) -> Option<HandleEntry> {
+        let inst = self.instances.get_mut(&instance_id)?;
+        let removed = inst.handles.remove(&handle);
+        if removed.is_some() {
+            self.live_handles = self.live_handles.saturating_sub(1);
+        }
+        removed
     }
 
     fn alloc_channel_id(&mut self) -> ComponentResult<u32> {
@@ -398,6 +855,15 @@ impl AsyncStateTable {
             .next_channel
             .checked_add(1)
             .ok_or_else(|| ComponentError::limit("async channel ID space exhausted"))?;
+        Ok(id)
+    }
+
+    fn alloc_error_context_id(&mut self) -> ComponentResult<u32> {
+        let id = self.next_error_context;
+        self.next_error_context = self
+            .next_error_context
+            .checked_add(1)
+            .ok_or_else(|| ComponentError::limit("error-context ID space exhausted"))?;
         Ok(id)
     }
 
@@ -420,53 +886,354 @@ impl AsyncStateTable {
         self.buffered_items = self.buffered_items.saturating_sub(count);
     }
 
-    fn notify_waitable(&mut self, waitable: u32, event: WaitableEvent) {
-        let joined = self.waitables.get(&waitable).and_then(|m| m.joined_set);
-        if let Some(set_id) = joined {
-            if let Some(set) = self.waitable_sets.get_mut(&set_id) {
-                set.events.push_back(event);
+    fn notify_waitable(&mut self, target: (u64, u32), event: WaitableEvent) {
+        let (instance_id, waitable) = target;
+        let mut wakers_to_wake = Vec::new();
+        if let Some(inst) = self.instances.get_mut(&instance_id) {
+            let joined = inst.waitables.get(&waitable).and_then(|m| m.joined_set);
+            if let Some(set_id) = joined {
+                if let Some(set) = inst.waitable_sets.get_mut(&set_id) {
+                    set.events.push_back(event);
+                    wakers_to_wake = set.wakers.iter().map(|(_, w)| w.clone()).collect();
+                }
+            } else if let Some(meta) = inst.waitables.get_mut(&waitable) {
+                meta.pending_event = Some(event);
             }
-        } else if let Some(meta) = self.waitables.get_mut(&waitable) {
-            meta.pending_event = Some(event);
+        }
+        for waker in wakers_to_wake {
+            waker.wake();
         }
     }
 
-    fn detach_and_remove_waitable(&mut self, waitable: u32) {
-        if let Some(meta) = self.waitables.remove(&waitable)
-            && let Some(set_id) = meta.joined_set
-            && let Some(set) = self.waitable_sets.get_mut(&set_id)
-        {
-            set.members.remove(&waitable);
-            set.events.retain(|ev| ev.waitable != waitable);
+    fn detach_and_remove_waitable_in(&mut self, instance_id: u64, waitable: u32) {
+        let mut wakers_to_wake = Vec::new();
+        if let Some(inst) = self.instances.get_mut(&instance_id) {
+            if let Some(meta) = inst.waitables.remove(&waitable)
+                && let Some(set_id) = meta.joined_set
+                && let Some(set) = inst.waitable_sets.get_mut(&set_id)
+            {
+                set.members.remove(&waitable);
+                set.events.retain(|ev| ev.waitable != waitable);
+                wakers_to_wake = set.wakers.iter().map(|(_, w)| w.clone()).collect();
+            }
+            if inst.handles.remove(&waitable).is_some() {
+                self.live_handles = self.live_handles.saturating_sub(1);
+            }
         }
-        self.handles.remove(&waitable);
+        for waker in wakers_to_wake {
+            waker.wake();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-Instance Handle Ownership Transfer & Rollback
+    // -------------------------------------------------------------------------
+
+    /// Moves a readable `future` handle from `from_inst` into a newly allocated handle in
+    /// `to_inst`, validating kind, payload type, and non-pending/unjoined state.
+    pub fn transfer_future_readable(
+        &mut self,
+        from_inst: u64,
+        to_inst: u64,
+        handle: u32,
+        expected_elem_ty: Option<&ValType>,
+    ) -> ComponentResult<u32> {
+        let channel_id = match self.instance(from_inst)?.handles.get(&handle).copied() {
+            Some(HandleEntry::FutureReadable { channel_id }) => channel_id,
+            _ => {
+                return Err(ComponentError::resource(format!(
+                    "invalid future readable handle {handle}"
+                )));
+            }
+        };
+        {
+            let ch = self
+                .futures
+                .get(&channel_id)
+                .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+            check_expected_elem_ty(ch.elem_ty.as_ref(), expected_elem_ty, "future transfer")?;
+            if matches!(ch.state, FutureState::PendingRead) {
+                return Err(ComponentError::resource(
+                    "cannot transfer future readable handle while a read is pending",
+                ));
+            }
+        }
+        if self
+            .instance(from_inst)?
+            .waitables
+            .get(&handle)
+            .and_then(|m| m.joined_set)
+            .is_some()
+        {
+            return Err(ComponentError::resource(
+                "cannot transfer future readable handle while joined to a waitable set",
+            ));
+        }
+
+        // Reserve handle in destination (note total live_handles stays constant after move,
+        // so allocate before removing only if under limit; temporarily check capacity for 0 net).
+        let new_handle = {
+            let inst = self.instance_mut(to_inst)?;
+            let h = inst.next_handle;
+            inst.next_handle = inst
+                .next_handle
+                .checked_add(1)
+                .ok_or_else(|| ComponentError::limit("async handle ID space exhausted"))?;
+            h
+        };
+
+        let mut carried_event = self
+            .instance_mut(from_inst)?
+            .waitables
+            .remove(&handle)
+            .and_then(|m| m.pending_event);
+        if let Some(ev) = &mut carried_event {
+            ev.waitable = new_handle;
+        }
+        let _ = self.instance_mut(from_inst)?.handles.remove(&handle);
+
+        let dst = self.instance_mut(to_inst)?;
+        dst.handles
+            .insert(new_handle, HandleEntry::FutureReadable { channel_id });
+        dst.waitables.insert(
+            new_handle,
+            WaitableMeta {
+                joined_set: None,
+                pending_event: carried_event,
+            },
+        );
+        if let Some(ch) = self.futures.get_mut(&channel_id) {
+            ch.readable = Some((to_inst, new_handle));
+        }
+        Ok(new_handle)
+    }
+
+    /// Rolls back a prior [`Self::transfer_future_readable`] call.
+    pub fn rollback_future_transfer(
+        &mut self,
+        from_inst: u64,
+        to_inst: u64,
+        old_handle: u32,
+        new_handle: u32,
+    ) {
+        let Some(HandleEntry::FutureReadable { channel_id }) =
+            self.remove_handle_in(to_inst, new_handle)
+        else {
+            return;
+        };
+        let mut carried_event = self
+            .instances
+            .get_mut(&to_inst)
+            .and_then(|inst| inst.waitables.remove(&new_handle))
+            .and_then(|m| m.pending_event);
+        if let Some(ev) = &mut carried_event {
+            ev.waitable = old_handle;
+        }
+        self.insert_exact_handle_in(
+            from_inst,
+            old_handle,
+            HandleEntry::FutureReadable { channel_id },
+            Some(WaitableMeta {
+                joined_set: None,
+                pending_event: carried_event,
+            }),
+        );
+        if let Some(ch) = self.futures.get_mut(&channel_id) {
+            ch.readable = Some((from_inst, old_handle));
+        }
+    }
+
+    /// Moves a readable `stream` handle from `from_inst` into a newly allocated handle in
+    /// `to_inst`, validating kind, payload type, and non-pending/unjoined state.
+    pub fn transfer_stream_readable(
+        &mut self,
+        from_inst: u64,
+        to_inst: u64,
+        handle: u32,
+        expected_elem_ty: Option<&ValType>,
+    ) -> ComponentResult<u32> {
+        let channel_id = match self.instance(from_inst)?.handles.get(&handle).copied() {
+            Some(HandleEntry::StreamReadable { channel_id }) => channel_id,
+            _ => {
+                return Err(ComponentError::resource(format!(
+                    "invalid stream readable handle {handle}"
+                )));
+            }
+        };
+        {
+            let ch = self
+                .streams
+                .get(&channel_id)
+                .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+            check_expected_elem_ty(ch.elem_ty.as_ref(), expected_elem_ty, "stream transfer")?;
+            if ch.pending_read_max.is_some() {
+                return Err(ComponentError::resource(
+                    "cannot transfer stream readable handle while a read is pending",
+                ));
+            }
+        }
+        if self
+            .instance(from_inst)?
+            .waitables
+            .get(&handle)
+            .and_then(|m| m.joined_set)
+            .is_some()
+        {
+            return Err(ComponentError::resource(
+                "cannot transfer stream readable handle while joined to a waitable set",
+            ));
+        }
+
+        let new_handle = {
+            let inst = self.instance_mut(to_inst)?;
+            let h = inst.next_handle;
+            inst.next_handle = inst
+                .next_handle
+                .checked_add(1)
+                .ok_or_else(|| ComponentError::limit("async handle ID space exhausted"))?;
+            h
+        };
+
+        let mut carried_event = self
+            .instance_mut(from_inst)?
+            .waitables
+            .remove(&handle)
+            .and_then(|m| m.pending_event);
+        if let Some(ev) = &mut carried_event {
+            ev.waitable = new_handle;
+        }
+        let _ = self.instance_mut(from_inst)?.handles.remove(&handle);
+
+        let dst = self.instance_mut(to_inst)?;
+        dst.handles
+            .insert(new_handle, HandleEntry::StreamReadable { channel_id });
+        dst.waitables.insert(
+            new_handle,
+            WaitableMeta {
+                joined_set: None,
+                pending_event: carried_event,
+            },
+        );
+        if let Some(ch) = self.streams.get_mut(&channel_id) {
+            ch.readable = Some((to_inst, new_handle));
+        }
+        Ok(new_handle)
+    }
+
+    /// Rolls back a prior [`Self::transfer_stream_readable`] call.
+    pub fn rollback_stream_transfer(
+        &mut self,
+        from_inst: u64,
+        to_inst: u64,
+        old_handle: u32,
+        new_handle: u32,
+    ) {
+        let Some(HandleEntry::StreamReadable { channel_id }) =
+            self.remove_handle_in(to_inst, new_handle)
+        else {
+            return;
+        };
+        let mut carried_event = self
+            .instances
+            .get_mut(&to_inst)
+            .and_then(|inst| inst.waitables.remove(&new_handle))
+            .and_then(|m| m.pending_event);
+        if let Some(ev) = &mut carried_event {
+            ev.waitable = old_handle;
+        }
+        self.insert_exact_handle_in(
+            from_inst,
+            old_handle,
+            HandleEntry::StreamReadable { channel_id },
+            Some(WaitableMeta {
+                joined_set: None,
+                pending_event: carried_event,
+            }),
+        );
+        if let Some(ch) = self.streams.get_mut(&channel_id) {
+            ch.readable = Some((from_inst, old_handle));
+        }
+    }
+
+    /// Clones a reference to an `error-context` handle from `from_inst` into a newly allocated
+    /// handle in `to_inst`.
+    pub fn clone_error_context(
+        &mut self,
+        from_inst: u64,
+        to_inst: u64,
+        handle: u32,
+    ) -> ComponentResult<u32> {
+        let id = match self.instance(from_inst)?.handles.get(&handle).copied() {
+            Some(HandleEntry::ErrorContext { id }) => id,
+            _ => {
+                return Err(ComponentError::resource(format!(
+                    "invalid error-context handle {handle}"
+                )));
+            }
+        };
+        if !self.error_contexts.contains_key(&id) {
+            return Err(ComponentError::resource(format!(
+                "invalid error-context handle {handle}"
+            )));
+        }
+        let new_handle = self.alloc_handle_in(to_inst, HandleEntry::ErrorContext { id }, false)?;
+        if let Some(entry) = self.error_contexts.get_mut(&id) {
+            entry.refcount += 1;
+        }
+        Ok(new_handle)
+    }
+
+    /// Rolls back a prior [`Self::clone_error_context`] call.
+    pub fn rollback_error_context_clone(&mut self, to_inst: u64, new_handle: u32) {
+        let _ = self.error_context_drop_in(to_inst, new_handle);
     }
 
     // -------------------------------------------------------------------------
     // Futures (`future.*`)
     // -------------------------------------------------------------------------
 
-    /// Allocates a new future `(readable, writable)` handle pair for optional element type `elem_ty`.
-    pub fn future_new(&mut self, elem_ty: Option<ValType>) -> ComponentResult<(u32, u32)> {
+    /// Allocates a new future `(readable, writable)` handle pair in `instance_id`.
+    pub fn future_new_in(
+        &mut self,
+        instance_id: u64,
+        elem_ty: Option<ValType>,
+    ) -> ComponentResult<(u32, u32)> {
         self.ensure_handle_capacity(2)?;
         let channel_id = self.alloc_channel_id()?;
-        let readable = self.alloc_handle(HandleEntry::FutureReadable { channel_id }, true)?;
-        let writable = self.alloc_handle(HandleEntry::FutureWritable { channel_id }, true)?;
+        let readable = self.alloc_handle_in(
+            instance_id,
+            HandleEntry::FutureReadable { channel_id },
+            true,
+        )?;
+        let writable = self.alloc_handle_in(
+            instance_id,
+            HandleEntry::FutureWritable { channel_id },
+            true,
+        )?;
         self.futures.insert(
             channel_id,
             FutureChannel {
                 elem_ty,
-                readable: Some(readable),
-                writable: Some(writable),
+                readable: Some((instance_id, readable)),
+                writable: Some((instance_id, writable)),
                 state: FutureState::Empty,
             },
         );
         Ok((readable, writable))
     }
 
-    /// Returns the element [`ValType`] of a future handle (readable or writable).
-    pub fn future_elem_type(&self, handle: u32) -> ComponentResult<Option<&ValType>> {
-        let channel_id = match self.handles.get(&handle) {
+    /// Allocates a new future `(readable, writable)` handle pair in the host namespace.
+    pub fn future_new(&mut self, elem_ty: Option<ValType>) -> ComponentResult<(u32, u32)> {
+        self.future_new_in(HOST_ASYNC_INSTANCE_ID, elem_ty)
+    }
+
+    /// Returns the element [`ValType`] of a future handle (readable or writable) in `instance_id`.
+    pub fn future_elem_type_in(
+        &self,
+        instance_id: u64,
+        handle: u32,
+    ) -> ComponentResult<Option<&ValType>> {
+        let channel_id = match self.instance(instance_id)?.handles.get(&handle) {
             Some(
                 HandleEntry::FutureReadable { channel_id }
                 | HandleEntry::FutureWritable { channel_id },
@@ -484,49 +1251,104 @@ impl AsyncStateTable {
         Ok(ch.elem_ty.as_ref())
     }
 
-    /// Writes `value` to a future's writable end using single-shot buffered delivery (or immediate
-    /// rendezvous if a reader is already waiting).
-    ///
-    /// Returns [`AsyncResultCode::COMPLETED`] on delivery/buffering or [`AsyncResultCode::DROPPED`]
-    /// if the readable end has already been dropped.
+    /// Returns the element [`ValType`] of a future handle (readable or writable) in the host namespace.
+    pub fn future_elem_type(&self, handle: u32) -> ComponentResult<Option<&ValType>> {
+        self.future_elem_type_in(HOST_ASYNC_INSTANCE_ID, handle)
+    }
+
+    /// Pre-validates `future.write` handle, expected element type, and state BEFORE lifting guest
+    /// memory payloads.
+    pub fn future_write_plan_in(
+        &self,
+        instance_id: u64,
+        writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<FutureWritePlan> {
+        let Some(HandleEntry::FutureWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
+        else {
+            return Err(ComponentError::resource(format!(
+                "invalid future writable handle {writable}"
+            )));
+        };
+        let ch = self
+            .futures
+            .get(&channel_id)
+            .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+        if let Some(expected) = expected_elem_ty {
+            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.write")?;
+        }
+        if ch.readable.is_none() {
+            return Ok(FutureWritePlan::Dropped);
+        }
+        match ch.state {
+            FutureState::Empty | FutureState::PendingRead => Ok(FutureWritePlan::Ready),
+            FutureState::ValueReady(_)
+            | FutureState::PendingWrite(_)
+            | FutureState::DeliveredToReader(_)
+            | FutureState::Completed => Err(ComponentError::resource(
+                "future writable end has already been written",
+            )),
+            FutureState::WritableDropped => Err(ComponentError::resource(
+                "future writable end has already been dropped",
+            )),
+        }
+    }
+
+    /// Writes `value` to a future's writable end in `instance_id` with optional payload type check.
+    pub fn future_write_in(
+        &mut self,
+        instance_id: u64,
+        writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+        value: Option<ComponentVal>,
+    ) -> ComponentResult<u32> {
+        self.future_write_impl(instance_id, writable, expected_elem_ty, value, false)
+    }
+
+    /// Writes `value` to a future's writable end in the host namespace using single-shot buffered
+    /// delivery (or immediate rendezvous if a reader is already waiting).
     pub fn future_write(
         &mut self,
         writable: u32,
         value: Option<ComponentVal>,
     ) -> ComponentResult<u32> {
-        self.future_write_impl(writable, value, false)
+        self.future_write_impl(HOST_ASYNC_INSTANCE_ID, writable, None, value, false)
     }
 
-    /// Writes `value` to a future's writable end in strict rendezvous mode: if no reader is
-    /// currently pending, buffers `value` as a pending write and returns [`AsyncResultCode::BLOCKED`]
-    /// until the reader reads (emitting [`AsyncEventCode::FutureWrite`]) or the write is cancelled.
+    /// Writes `value` to a future's writable end in strict rendezvous mode in the host namespace.
     pub fn future_write_rendezvous(
         &mut self,
         writable: u32,
         value: Option<ComponentVal>,
     ) -> ComponentResult<u32> {
-        self.future_write_impl(writable, value, true)
+        self.future_write_impl(HOST_ASYNC_INSTANCE_ID, writable, None, value, true)
     }
 
     fn future_write_impl(
         &mut self,
+        instance_id: u64,
         writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
         value: Option<ComponentVal>,
         rendezvous: bool,
     ) -> ComponentResult<u32> {
-        let Some(HandleEntry::FutureWritable { channel_id }) = self.handles.get(&writable).copied()
+        let Some(HandleEntry::FutureWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid future writable handle {writable}"
             )));
         };
 
-        // Validate value against channel element type and check current state before mutating.
         let (readable_opt, is_pending_read, is_empty) = {
             let ch = self
                 .futures
                 .get(&channel_id)
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.write")?;
+            }
             validate_opt_val_against_type(value.as_ref(), ch.elem_ty.as_ref())?;
             if ch.readable.is_none() {
                 return Ok(AsyncResultCode::DROPPED);
@@ -555,12 +1377,12 @@ impl AsyncStateTable {
             if let Some(ch) = self.futures.get_mut(&channel_id) {
                 ch.state = FutureState::DeliveredToReader(value);
             }
-            if let Some(r) = readable_opt {
+            if let Some((r_inst, r_handle)) = readable_opt {
                 self.notify_waitable(
-                    r,
+                    (r_inst, r_handle),
                     WaitableEvent {
                         code: AsyncEventCode::FutureRead,
-                        waitable: r,
+                        waitable: r_handle,
                         payload: AsyncResultCode::COMPLETED,
                     },
                 );
@@ -583,13 +1405,15 @@ impl AsyncStateTable {
         }
     }
 
-    /// Reads from a future's readable end.
-    ///
-    /// Returns `(AsyncResultCode::COMPLETED, value)` if a value is ready, `(AsyncResultCode::DROPPED, None)`
-    /// if the writable end was dropped before writing, or `(AsyncResultCode::BLOCKED, None)` if no
-    /// writer has delivered a value yet.
-    pub fn future_read(&mut self, readable: u32) -> ComponentResult<(u32, Option<ComponentVal>)> {
-        let Some(HandleEntry::FutureReadable { channel_id }) = self.handles.get(&readable).copied()
+    /// Reads from a future's readable end in `instance_id` with optional payload type check.
+    pub fn future_read_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<(u32, Option<ComponentVal>)> {
+        let Some(HandleEntry::FutureReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid future readable handle {readable}"
@@ -600,7 +1424,7 @@ impl AsyncStateTable {
             TakeReady(Option<ComponentVal>),
             TakePendingWrite {
                 val: Option<ComponentVal>,
-                writable: Option<u32>,
+                writable: Option<(u64, u32)>,
             },
             Dropped,
             Block,
@@ -611,6 +1435,9 @@ impl AsyncStateTable {
                 .futures
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.read")?;
+            }
             match std::mem::replace(&mut ch.state, FutureState::Empty) {
                 FutureState::ValueReady(v) => {
                     ch.state = FutureState::Completed;
@@ -647,12 +1474,12 @@ impl AsyncStateTable {
             }
             Action::TakePendingWrite { val, writable } => {
                 self.sub_buffered(1);
-                if let Some(w) = writable {
+                if let Some((w_inst, w_handle)) = writable {
                     self.notify_waitable(
-                        w,
+                        (w_inst, w_handle),
                         WaitableEvent {
                             code: AsyncEventCode::FutureWrite,
-                            waitable: w,
+                            waitable: w_handle,
                             payload: AsyncResultCode::COMPLETED,
                         },
                     );
@@ -664,13 +1491,19 @@ impl AsyncStateTable {
         }
     }
 
-    /// Retrieves the value delivered to a previously blocked `future_read` after a
-    /// [`AsyncEventCode::FutureRead`] notification arrived.
-    pub fn future_take_delivered(
+    /// Reads from a future's readable end in the host namespace.
+    pub fn future_read(&mut self, readable: u32) -> ComponentResult<(u32, Option<ComponentVal>)> {
+        self.future_read_in(HOST_ASYNC_INSTANCE_ID, readable, None)
+    }
+
+    /// Retrieves the value delivered to a previously blocked `future_read` in `instance_id`.
+    pub fn future_take_delivered_in(
         &mut self,
+        instance_id: u64,
         readable: u32,
     ) -> ComponentResult<Option<ComponentVal>> {
-        let Some(HandleEntry::FutureReadable { channel_id }) = self.handles.get(&readable).copied()
+        let Some(HandleEntry::FutureReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid future readable handle {readable}"
@@ -694,9 +1527,23 @@ impl AsyncStateTable {
         }
     }
 
-    /// Cancels a pending read on a future's readable end (`future.cancel-read`).
-    pub fn future_cancel_read(&mut self, readable: u32) -> ComponentResult<u32> {
-        let Some(HandleEntry::FutureReadable { channel_id }) = self.handles.get(&readable).copied()
+    /// Retrieves the value delivered to a previously blocked `future_read` in the host namespace.
+    pub fn future_take_delivered(
+        &mut self,
+        readable: u32,
+    ) -> ComponentResult<Option<ComponentVal>> {
+        self.future_take_delivered_in(HOST_ASYNC_INSTANCE_ID, readable)
+    }
+
+    /// Cancels a pending read on a future's readable end in `instance_id` (`future.cancel-read`).
+    pub fn future_cancel_read_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<u32> {
+        let Some(HandleEntry::FutureReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid future readable handle {readable}"
@@ -706,6 +1553,9 @@ impl AsyncStateTable {
             .futures
             .get_mut(&channel_id)
             .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+        if let Some(expected) = expected_elem_ty {
+            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.cancel-read")?;
+        }
         match ch.state {
             FutureState::PendingRead => {
                 ch.state = FutureState::Empty;
@@ -721,9 +1571,20 @@ impl AsyncStateTable {
         }
     }
 
-    /// Cancels a pending write on a future's writable end (`future.cancel-write`).
-    pub fn future_cancel_write(&mut self, writable: u32) -> ComponentResult<u32> {
-        let Some(HandleEntry::FutureWritable { channel_id }) = self.handles.get(&writable).copied()
+    /// Cancels a pending read on a future's readable end in the host namespace.
+    pub fn future_cancel_read(&mut self, readable: u32) -> ComponentResult<u32> {
+        self.future_cancel_read_in(HOST_ASYNC_INSTANCE_ID, readable, None)
+    }
+
+    /// Cancels a pending write on a future's writable end in `instance_id` (`future.cancel-write`).
+    pub fn future_cancel_write_in(
+        &mut self,
+        instance_id: u64,
+        writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<u32> {
+        let Some(HandleEntry::FutureWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid future writable handle {writable}"
@@ -733,6 +1594,9 @@ impl AsyncStateTable {
             .futures
             .get_mut(&channel_id)
             .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+        if let Some(expected) = expected_elem_ty {
+            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon future.cancel-write")?;
+        }
         match ch.state {
             FutureState::PendingWrite(_) => {
                 ch.state = FutureState::Empty;
@@ -749,9 +1613,20 @@ impl AsyncStateTable {
         }
     }
 
-    /// Drops the readable end of a future (`future.drop-readable`).
-    pub fn future_drop_readable(&mut self, readable: u32) -> ComponentResult<()> {
-        let Some(HandleEntry::FutureReadable { channel_id }) = self.handles.get(&readable).copied()
+    /// Cancels a pending write on a future's writable end in the host namespace.
+    pub fn future_cancel_write(&mut self, writable: u32) -> ComponentResult<u32> {
+        self.future_cancel_write_in(HOST_ASYNC_INSTANCE_ID, writable, None)
+    }
+
+    /// Drops the readable end of a future in `instance_id` (`future.drop-readable`).
+    pub fn future_drop_readable_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<()> {
+        let Some(HandleEntry::FutureReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid future readable handle {readable}"
@@ -763,6 +1638,13 @@ impl AsyncStateTable {
                 .futures
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(
+                    ch.elem_ty.as_ref(),
+                    expected,
+                    "canon future.drop-readable",
+                )?;
+            }
             if matches!(ch.state, FutureState::PendingRead) {
                 return Err(ComponentError::resource(
                     "cannot drop future readable handle while a read is pending",
@@ -784,13 +1666,13 @@ impl AsyncStateTable {
         if drop_buffered > 0 {
             self.sub_buffered(drop_buffered);
         }
-        self.detach_and_remove_waitable(readable);
-        if let Some(w) = notify_writer {
+        self.detach_and_remove_waitable_in(instance_id, readable);
+        if let Some((w_inst, w_handle)) = notify_writer {
             self.notify_waitable(
-                w,
+                (w_inst, w_handle),
                 WaitableEvent {
                     code: AsyncEventCode::FutureWrite,
-                    waitable: w,
+                    waitable: w_handle,
                     payload: AsyncResultCode::DROPPED,
                 },
             );
@@ -801,12 +1683,23 @@ impl AsyncStateTable {
         Ok(())
     }
 
-    /// Drops the writable end of a future (`future.drop-writable`).
+    /// Drops the readable end of a future in the host namespace.
+    pub fn future_drop_readable(&mut self, readable: u32) -> ComponentResult<()> {
+        self.future_drop_readable_in(HOST_ASYNC_INSTANCE_ID, readable, None)
+    }
+
+    /// Drops the writable end of a future in `instance_id` (`future.drop-writable`).
     ///
     /// If no value was written yet and a reader is currently pending, immediately notifies the
     /// reader with [`AsyncEventCode::FutureRead`] and payload [`AsyncResultCode::DROPPED`].
-    pub fn future_drop_writable(&mut self, writable: u32) -> ComponentResult<()> {
-        let Some(HandleEntry::FutureWritable { channel_id }) = self.handles.get(&writable).copied()
+    pub fn future_drop_writable_in(
+        &mut self,
+        instance_id: u64,
+        writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<()> {
+        let Some(HandleEntry::FutureWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid future writable handle {writable}"
@@ -818,6 +1711,13 @@ impl AsyncStateTable {
                 .futures
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("future channel missing"))?;
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(
+                    ch.elem_ty.as_ref(),
+                    expected,
+                    "canon future.drop-writable",
+                )?;
+            }
             if matches!(ch.state, FutureState::PendingWrite(_)) {
                 return Err(ComponentError::resource(
                     "cannot drop future writable handle while a write is pending",
@@ -842,13 +1742,13 @@ impl AsyncStateTable {
             (notify, ch.readable.is_none())
         };
 
-        self.detach_and_remove_waitable(writable);
-        if let Some(r) = notify_reader {
+        self.detach_and_remove_waitable_in(instance_id, writable);
+        if let Some((r_inst, r_handle)) = notify_reader {
             self.notify_waitable(
-                r,
+                (r_inst, r_handle),
                 WaitableEvent {
                     code: AsyncEventCode::FutureRead,
-                    waitable: r,
+                    waitable: r_handle,
                     payload: AsyncResultCode::DROPPED,
                 },
             );
@@ -859,46 +1759,83 @@ impl AsyncStateTable {
         Ok(())
     }
 
+    /// Drops the writable end of a future in the host namespace.
+    pub fn future_drop_writable(&mut self, writable: u32) -> ComponentResult<()> {
+        self.future_drop_writable_in(HOST_ASYNC_INSTANCE_ID, writable, None)
+    }
+
     // -------------------------------------------------------------------------
     // Streams (`stream.*`)
     // -------------------------------------------------------------------------
 
-    /// Allocates a new stream `(readable, writable)` handle pair for optional element type `elem_ty`
-    /// with default per-stream capacity (`max_buffered_items`).
-    pub fn stream_new(&mut self, elem_ty: Option<ValType>) -> ComponentResult<(u32, u32)> {
-        self.stream_new_with_capacity(elem_ty, self.max_buffered_items)
+    /// Allocates a new stream `(readable, writable)` handle pair in `instance_id`.
+    pub fn stream_new_in(
+        &mut self,
+        instance_id: u64,
+        elem_ty: Option<ValType>,
+    ) -> ComponentResult<(u32, u32)> {
+        self.stream_new_with_capacity_in(instance_id, elem_ty, self.max_buffered_items)
     }
 
-    /// Allocates a new stream `(readable, writable)` handle pair with an explicit per-stream FIFO
-    /// capacity cap (clamped to `max_buffered_items`).
-    pub fn stream_new_with_capacity(
+    /// Allocates a new stream `(readable, writable)` handle pair in the host namespace with
+    /// default per-stream capacity (`max_buffered_items`).
+    pub fn stream_new(&mut self, elem_ty: Option<ValType>) -> ComponentResult<(u32, u32)> {
+        self.stream_new_in(HOST_ASYNC_INSTANCE_ID, elem_ty)
+    }
+
+    /// Allocates a new stream `(readable, writable)` handle pair in `instance_id` with an explicit
+    /// per-stream FIFO capacity cap (clamped to `max_buffered_items`).
+    pub fn stream_new_with_capacity_in(
         &mut self,
+        instance_id: u64,
         elem_ty: Option<ValType>,
         capacity: usize,
     ) -> ComponentResult<(u32, u32)> {
         self.ensure_handle_capacity(2)?;
         let channel_id = self.alloc_channel_id()?;
-        let readable = self.alloc_handle(HandleEntry::StreamReadable { channel_id }, true)?;
-        let writable = self.alloc_handle(HandleEntry::StreamWritable { channel_id }, true)?;
+        let readable = self.alloc_handle_in(
+            instance_id,
+            HandleEntry::StreamReadable { channel_id },
+            true,
+        )?;
+        let writable = self.alloc_handle_in(
+            instance_id,
+            HandleEntry::StreamWritable { channel_id },
+            true,
+        )?;
         self.streams.insert(
             channel_id,
             StreamChannel {
                 elem_ty,
-                readable: Some(readable),
-                writable: Some(writable),
+                readable: Some((instance_id, readable)),
+                writable: Some((instance_id, writable)),
                 capacity: capacity.min(self.max_buffered_items),
                 buffer: VecDeque::new(),
                 pending_read_max: None,
                 delivered_read: Vec::new(),
-                pending_write_waiting: false,
+                pending_write: None,
             },
         );
         Ok((readable, writable))
     }
 
-    /// Returns the element [`ValType`] of a stream handle (readable or writable).
-    pub fn stream_elem_type(&self, handle: u32) -> ComponentResult<Option<&ValType>> {
-        let channel_id = match self.handles.get(&handle) {
+    /// Allocates a new stream `(readable, writable)` handle pair in the host namespace with an
+    /// explicit per-stream FIFO capacity cap (clamped to `max_buffered_items`).
+    pub fn stream_new_with_capacity(
+        &mut self,
+        elem_ty: Option<ValType>,
+        capacity: usize,
+    ) -> ComponentResult<(u32, u32)> {
+        self.stream_new_with_capacity_in(HOST_ASYNC_INSTANCE_ID, elem_ty, capacity)
+    }
+
+    /// Returns the element [`ValType`] of a stream handle (readable or writable) in `instance_id`.
+    pub fn stream_elem_type_in(
+        &self,
+        instance_id: u64,
+        handle: u32,
+    ) -> ComponentResult<Option<&ValType>> {
+        let channel_id = match self.instance(instance_id)?.handles.get(&handle) {
             Some(
                 HandleEntry::StreamReadable { channel_id }
                 | HandleEntry::StreamWritable { channel_id },
@@ -916,19 +1853,91 @@ impl AsyncStateTable {
         Ok(ch.elem_ty.as_ref())
     }
 
-    /// Writes `items` into a stream's writable end (`stream.write`).
-    ///
-    /// Returns:
-    /// - `(written << 4) | COMPLETED` when one or more items were accepted (or 0 for empty writes),
-    /// - `DROPPED` if the readable end has been dropped,
-    /// - `BLOCKED` if the stream's per-channel capacity is currently full (marking the writer
-    ///   waiting until a reader drains space).
-    pub fn stream_write(
-        &mut self,
+    /// Returns the element [`ValType`] of a stream handle (readable or writable) in the host namespace.
+    pub fn stream_elem_type(&self, handle: u32) -> ComponentResult<Option<&ValType>> {
+        self.stream_elem_type_in(HOST_ASYNC_INSTANCE_ID, handle)
+    }
+
+    /// Computes how many items should be lifted from guest memory for a `stream.write` call BEFORE
+    /// lifting any elements (preventing orphaned `own<R>` transfers on partial writes or peer drops).
+    pub fn stream_write_plan_in(
+        &self,
+        instance_id: u64,
         writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+        requested_count: usize,
+    ) -> ComponentResult<StreamWritePlan> {
+        let Some(HandleEntry::StreamWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
+        else {
+            return Err(ComponentError::resource(format!(
+                "invalid stream writable handle {writable}"
+            )));
+        };
+        let ch = self
+            .streams
+            .get(&channel_id)
+            .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+        if let Some(expected) = expected_elem_ty {
+            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.write")?;
+        }
+        if ch.pending_write.is_some() {
+            return Err(ComponentError::resource(
+                "stream writable end already has a pending write",
+            ));
+        }
+        if ch.readable.is_none() {
+            return Ok(StreamWritePlan::Dropped);
+        }
+        if requested_count == 0 {
+            return Ok(StreamWritePlan::Immediate(0));
+        }
+
+        let global_free = self.max_buffered_items.saturating_sub(self.buffered_items);
+        let ch_free = ch.capacity.saturating_sub(ch.buffer.len());
+        if let Some(max_read) = ch.pending_read_max {
+            let deliver = requested_count.min(max_read).min(global_free);
+            if deliver == 0 {
+                return Err(ComponentError::limit(format!(
+                    "async buffered item limit {} exceeded",
+                    self.max_buffered_items
+                )));
+            }
+            let extra_free = ch_free.min(global_free - deliver);
+            let extra = (requested_count - deliver).min(extra_free);
+            return Ok(StreamWritePlan::Immediate(deliver + extra));
+        }
+
+        if global_free == 0 {
+            return Err(ComponentError::limit(format!(
+                "async buffered item limit {} exceeded",
+                self.max_buffered_items
+            )));
+        }
+        if ch_free == 0 {
+            // Stage exactly 1 item so any reader draining >= 1 slot commits the entire staged
+            // write losslessly without ever stranding transferred `own<R>` handles.
+            return Ok(StreamWritePlan::Block(1));
+        }
+
+        let accept = requested_count.min(ch_free).min(global_free);
+        Ok(StreamWritePlan::Immediate(accept))
+    }
+
+    /// Writes `items` into a stream's writable end in `instance_id` (`stream.write`).
+    ///
+    /// When the channel FIFO capacity is currently full, stages the pending items instead of
+    /// dropping them so the next reader drains space, transfers them into the FIFO, and wakes the
+    /// writer with a non-zero completed count.
+    pub fn stream_write_in(
+        &mut self,
+        instance_id: u64,
+        writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
         items: Vec<ComponentVal>,
     ) -> ComponentResult<u32> {
-        let Some(HandleEntry::StreamWritable { channel_id }) = self.handles.get(&writable).copied()
+        let Some(HandleEntry::StreamWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid stream writable handle {writable}"
@@ -940,7 +1949,10 @@ impl AsyncStateTable {
                 .streams
                 .get(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
-            if ch.pending_write_waiting {
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.write")?;
+            }
+            if ch.pending_write.is_some() {
                 return Err(ComponentError::resource(
                     "stream writable end already has a pending write",
                 ));
@@ -1001,12 +2013,12 @@ impl AsyncStateTable {
                 .map_err(|_| ComponentError::canon("stream write count overflow"))?;
             let read_count_u32 = u32::try_from(deliver_count)
                 .map_err(|_| ComponentError::canon("stream read count overflow"))?;
-            if let Some(r) = readable_opt {
+            if let Some((r_inst, r_handle)) = readable_opt {
                 self.notify_waitable(
-                    r,
+                    (r_inst, r_handle),
                     WaitableEvent {
                         code: AsyncEventCode::StreamRead,
-                        waitable: r,
+                        waitable: r_handle,
                         payload: AsyncResultCode::completed(read_count_u32)?,
                     },
                 );
@@ -1014,18 +2026,22 @@ impl AsyncStateTable {
             return AsyncResultCode::completed(total_written);
         }
 
-        // No pending reader: buffer up to channel capacity and global limit.
-        if ch_free == 0 {
-            if let Some(ch) = self.streams.get_mut(&channel_id) {
-                ch.pending_write_waiting = true;
-            }
-            return Ok(AsyncResultCode::BLOCKED);
-        }
         if global_free == 0 {
             return Err(ComponentError::limit(format!(
                 "async buffered item limit {} exceeded",
                 self.max_buffered_items
             )));
+        }
+
+        // No pending reader and channel buffer is full: retain pending write items until space opens.
+        if ch_free == 0 {
+            let stage_n = items.len().min(global_free);
+            let staged: Vec<ComponentVal> = items.into_iter().take(stage_n).collect();
+            self.add_buffered(staged.len())?;
+            if let Some(ch) = self.streams.get_mut(&channel_id) {
+                ch.pending_write = Some(staged);
+            }
+            return Ok(AsyncResultCode::BLOCKED);
         }
 
         let accept = items.len().min(ch_free).min(global_free);
@@ -1040,29 +2056,39 @@ impl AsyncStateTable {
         AsyncResultCode::completed(accept_u32)
     }
 
-    /// Reads up to `max_items` from a stream's readable end (`stream.read`).
-    ///
-    /// Returns:
-    /// - `((n << 4) | COMPLETED, items)` when items were immediately read from the FIFO buffer,
-    /// - `(DROPPED, vec![])` when the buffer is empty and the writable end has been dropped (EOF),
-    /// - `(BLOCKED, vec![])` when the buffer is empty and the writable end is still open.
-    pub fn stream_read(
+    /// Writes `items` into a stream's writable end in the host namespace.
+    pub fn stream_write(
         &mut self,
+        writable: u32,
+        items: Vec<ComponentVal>,
+    ) -> ComponentResult<u32> {
+        self.stream_write_in(HOST_ASYNC_INSTANCE_ID, writable, None, items)
+    }
+
+    /// Reads up to `max_items` from a stream's readable end in `instance_id` (`stream.read`).
+    pub fn stream_read_in(
+        &mut self,
+        instance_id: u64,
         readable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
         max_items: usize,
     ) -> ComponentResult<(u32, Vec<ComponentVal>)> {
-        let Some(HandleEntry::StreamReadable { channel_id }) = self.handles.get(&readable).copied()
+        let Some(HandleEntry::StreamReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid stream readable handle {readable}"
             )));
         };
 
-        let (result_code, out, wake_writer) = {
+        let (result_code, out, sub_buffered_n, wake_writer) = {
             let ch = self
                 .streams
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.read")?;
+            }
             if ch.pending_read_max.is_some() {
                 return Err(ComponentError::resource(
                     "stream readable end already has a pending read",
@@ -1073,12 +2099,17 @@ impl AsyncStateTable {
                 let drained: Vec<ComponentVal> = ch.delivered_read.drain(..take_n).collect();
                 let n_u32 = u32::try_from(drained.len())
                     .map_err(|_| ComponentError::canon("stream read count overflow"))?;
-                (AsyncResultCode::completed(n_u32)?, drained, None)
+                (
+                    AsyncResultCode::completed(n_u32)?,
+                    drained,
+                    take_n,
+                    None::<((u64, u32), u32)>,
+                )
             } else if max_items == 0 {
-                if ch.buffer.is_empty() && ch.writable.is_none() {
-                    (AsyncResultCode::DROPPED, Vec::new(), None)
+                if ch.buffer.is_empty() && ch.pending_write.is_none() && ch.writable.is_none() {
+                    (AsyncResultCode::DROPPED, Vec::new(), 0, None)
                 } else {
-                    (AsyncResultCode::completed(0)?, Vec::new(), None)
+                    (AsyncResultCode::completed(0)?, Vec::new(), 0, None)
                 }
             } else if !ch.buffer.is_empty() {
                 let take_n = max_items.min(ch.buffer.len());
@@ -1088,43 +2119,84 @@ impl AsyncStateTable {
                         drained.push(item);
                     }
                 }
-                let wake = if ch.pending_write_waiting && ch.buffer.len() < ch.capacity {
-                    ch.pending_write_waiting = false;
-                    ch.writable
+                let mut sub_n = drained.len();
+                let wake = if let Some(staged) = ch.pending_write.take() {
+                    let free_space = ch.capacity.saturating_sub(ch.buffer.len());
+                    let staged_len = staged.len();
+                    let move_n = staged_len.min(free_space);
+                    if move_n > 0 {
+                        for item in staged.into_iter().take(move_n) {
+                            ch.buffer.push_back(item);
+                        }
+                        sub_n += staged_len - move_n;
+                        let move_u32 = u32::try_from(move_n)
+                            .map_err(|_| ComponentError::canon("stream write count overflow"))?;
+                        ch.writable.map(|w| (w, move_u32))
+                    } else {
+                        ch.pending_write = Some(staged);
+                        None
+                    }
                 } else {
                     None
                 };
                 let n_u32 = u32::try_from(drained.len())
                     .map_err(|_| ComponentError::canon("stream read count overflow"))?;
-                (AsyncResultCode::completed(n_u32)?, drained, wake)
+                (AsyncResultCode::completed(n_u32)?, drained, sub_n, wake)
+            } else if let Some(staged) = ch.pending_write.take() {
+                // Zero-capacity rendezvous stream with a pending writer: transfer directly.
+                let staged_len = staged.len();
+                let take_n = max_items.min(staged_len);
+                let drained: Vec<ComponentVal> = staged.into_iter().take(take_n).collect();
+                let n_u32 = u32::try_from(drained.len())
+                    .map_err(|_| ComponentError::canon("stream read count overflow"))?;
+                let wake = ch.writable.map(|w| (w, n_u32));
+                (
+                    AsyncResultCode::completed(n_u32)?,
+                    drained,
+                    staged_len,
+                    wake,
+                )
             } else if ch.writable.is_none() {
-                (AsyncResultCode::DROPPED, Vec::new(), None)
+                (AsyncResultCode::DROPPED, Vec::new(), 0, None)
             } else {
                 ch.pending_read_max = Some(max_items);
-                (AsyncResultCode::BLOCKED, Vec::new(), None)
+                (AsyncResultCode::BLOCKED, Vec::new(), 0, None)
             }
         };
 
-        if !out.is_empty() {
-            self.sub_buffered(out.len());
+        if sub_buffered_n > 0 {
+            self.sub_buffered(sub_buffered_n);
         }
-        if let Some(w) = wake_writer {
+        if let Some(((w_inst, w_handle), moved_count)) = wake_writer {
             self.notify_waitable(
-                w,
+                (w_inst, w_handle),
                 WaitableEvent {
                     code: AsyncEventCode::StreamWrite,
-                    waitable: w,
-                    payload: AsyncResultCode::COMPLETED,
+                    waitable: w_handle,
+                    payload: AsyncResultCode::completed(moved_count)?,
                 },
             );
         }
         Ok((result_code, out))
     }
 
-    /// Retrieves items delivered to a previously blocked `stream_read` after a
-    /// [`AsyncEventCode::StreamRead`] notification arrived.
-    pub fn stream_take_delivered(&mut self, readable: u32) -> ComponentResult<Vec<ComponentVal>> {
-        let Some(HandleEntry::StreamReadable { channel_id }) = self.handles.get(&readable).copied()
+    /// Reads up to `max_items` from a stream's readable end in the host namespace.
+    pub fn stream_read(
+        &mut self,
+        readable: u32,
+        max_items: usize,
+    ) -> ComponentResult<(u32, Vec<ComponentVal>)> {
+        self.stream_read_in(HOST_ASYNC_INSTANCE_ID, readable, None, max_items)
+    }
+
+    /// Retrieves items delivered to a previously blocked `stream_read` in `instance_id`.
+    pub fn stream_take_delivered_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+    ) -> ComponentResult<Vec<ComponentVal>> {
+        let Some(HandleEntry::StreamReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid stream readable handle {readable}"
@@ -1139,9 +2211,20 @@ impl AsyncStateTable {
         Ok(delivered)
     }
 
-    /// Cancels a pending read on a stream's readable end (`stream.cancel-read`).
-    pub fn stream_cancel_read(&mut self, readable: u32) -> ComponentResult<u32> {
-        let Some(HandleEntry::StreamReadable { channel_id }) = self.handles.get(&readable).copied()
+    /// Retrieves items delivered to a previously blocked `stream_read` in the host namespace.
+    pub fn stream_take_delivered(&mut self, readable: u32) -> ComponentResult<Vec<ComponentVal>> {
+        self.stream_take_delivered_in(HOST_ASYNC_INSTANCE_ID, readable)
+    }
+
+    /// Cancels a pending read on a stream's readable end in `instance_id` (`stream.cancel-read`).
+    pub fn stream_cancel_read_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<u32> {
+        let Some(HandleEntry::StreamReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid stream readable handle {readable}"
@@ -1151,6 +2234,9 @@ impl AsyncStateTable {
             .streams
             .get_mut(&channel_id)
             .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+        if let Some(expected) = expected_elem_ty {
+            check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.cancel-read")?;
+        }
         if ch.pending_read_max.take().is_some() {
             Ok(AsyncResultCode::CANCELLED)
         } else if !ch.delivered_read.is_empty() {
@@ -1166,33 +2252,66 @@ impl AsyncStateTable {
         }
     }
 
-    /// Cancels a pending write on a stream's writable end (`stream.cancel-write`).
-    pub fn stream_cancel_write(&mut self, writable: u32) -> ComponentResult<u32> {
-        let Some(HandleEntry::StreamWritable { channel_id }) = self.handles.get(&writable).copied()
+    /// Cancels a pending read on a stream's readable end in the host namespace.
+    pub fn stream_cancel_read(&mut self, readable: u32) -> ComponentResult<u32> {
+        self.stream_cancel_read_in(HOST_ASYNC_INSTANCE_ID, readable, None)
+    }
+
+    /// Cancels a pending write on a stream's writable end in `instance_id` (`stream.cancel-write`).
+    pub fn stream_cancel_write_in(
+        &mut self,
+        instance_id: u64,
+        writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<u32> {
+        let Some(HandleEntry::StreamWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid stream writable handle {writable}"
             )));
         };
-        let ch = self
-            .streams
-            .get_mut(&channel_id)
-            .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
-        if ch.pending_write_waiting {
-            ch.pending_write_waiting = false;
-            Ok(AsyncResultCode::CANCELLED)
-        } else if ch.readable.is_none() {
-            Ok(AsyncResultCode::DROPPED)
-        } else {
-            Err(ComponentError::resource(
-                "stream.cancel-write called with no pending write",
-            ))
+        let (result, dropped_staged) = {
+            let ch = self
+                .streams
+                .get_mut(&channel_id)
+                .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(ch.elem_ty.as_ref(), expected, "canon stream.cancel-write")?;
+            }
+            if let Some(staged) = ch.pending_write.take() {
+                (AsyncResultCode::CANCELLED, staged.len())
+            } else if ch.readable.is_none() {
+                (AsyncResultCode::DROPPED, 0)
+            } else {
+                return Err(ComponentError::resource(
+                    "stream.cancel-write called with no pending write",
+                ));
+            }
+        };
+        if dropped_staged > 0 {
+            self.sub_buffered(dropped_staged);
         }
+        Ok(result)
     }
 
-    /// Drops the readable end of a stream (`stream.drop-readable`).
-    pub fn stream_drop_readable(&mut self, readable: u32) -> ComponentResult<()> {
-        let Some(HandleEntry::StreamReadable { channel_id }) = self.handles.get(&readable).copied()
+    /// Cancels a pending write on a stream's writable end in the host namespace.
+    pub fn stream_cancel_write(&mut self, writable: u32) -> ComponentResult<u32> {
+        self.stream_cancel_write_in(HOST_ASYNC_INSTANCE_ID, writable, None)
+    }
+
+    /// Drops the readable end of a stream in `instance_id` (`stream.drop-readable`).
+    ///
+    /// Returns `Some((writer_instance_id, writer_handle))` if a blocked writer was notified with
+    /// `DROPPED` (allowing the runtime to roll back any staged write journal).
+    pub fn stream_drop_readable_in(
+        &mut self,
+        instance_id: u64,
+        readable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<Option<(u64, u32)>> {
+        let Some(HandleEntry::StreamReadable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&readable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid stream readable handle {readable}"
@@ -1204,17 +2323,24 @@ impl AsyncStateTable {
                 .streams
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(
+                    ch.elem_ty.as_ref(),
+                    expected,
+                    "canon stream.drop-readable",
+                )?;
+            }
             if ch.pending_read_max.is_some() {
                 return Err(ComponentError::resource(
                     "cannot drop stream readable handle while a read is pending",
                 ));
             }
             ch.readable = None;
-            let dropped_items = ch.buffer.len() + ch.delivered_read.len();
+            let staged_len = ch.pending_write.as_ref().map_or(0, Vec::len);
+            let dropped_items = ch.buffer.len() + ch.delivered_read.len() + staged_len;
             ch.buffer.clear();
             ch.delivered_read.clear();
-            let notify = if ch.pending_write_waiting {
-                ch.pending_write_waiting = false;
+            let notify = if ch.pending_write.take().is_some() {
                 ch.writable
             } else {
                 None
@@ -1225,13 +2351,13 @@ impl AsyncStateTable {
         if dropped_items > 0 {
             self.sub_buffered(dropped_items);
         }
-        self.detach_and_remove_waitable(readable);
-        if let Some(w) = notify_writer {
+        self.detach_and_remove_waitable_in(instance_id, readable);
+        if let Some((w_inst, w_handle)) = notify_writer {
             self.notify_waitable(
-                w,
+                (w_inst, w_handle),
                 WaitableEvent {
                     code: AsyncEventCode::StreamWrite,
-                    waitable: w,
+                    waitable: w_handle,
                     payload: AsyncResultCode::DROPPED,
                 },
             );
@@ -1239,15 +2365,24 @@ impl AsyncStateTable {
         if remove_channel {
             self.streams.remove(&channel_id);
         }
+        Ok(notify_writer)
+    }
+
+    /// Drops the readable end of a stream in the host namespace.
+    pub fn stream_drop_readable(&mut self, readable: u32) -> ComponentResult<()> {
+        let _ = self.stream_drop_readable_in(HOST_ASYNC_INSTANCE_ID, readable, None)?;
         Ok(())
     }
 
-    /// Drops the writable end of a stream (`stream.drop-writable`).
-    ///
-    /// If the FIFO buffer is empty and a reader is currently pending, notifies the reader with
-    /// [`AsyncEventCode::StreamRead`] and payload [`AsyncResultCode::DROPPED`] (EOF).
-    pub fn stream_drop_writable(&mut self, writable: u32) -> ComponentResult<()> {
-        let Some(HandleEntry::StreamWritable { channel_id }) = self.handles.get(&writable).copied()
+    /// Drops the writable end of a stream in `instance_id` (`stream.drop-writable`).
+    pub fn stream_drop_writable_in(
+        &mut self,
+        instance_id: u64,
+        writable: u32,
+        expected_elem_ty: Option<Option<&ValType>>,
+    ) -> ComponentResult<()> {
+        let Some(HandleEntry::StreamWritable { channel_id }) =
+            self.instance(instance_id)?.handles.get(&writable).copied()
         else {
             return Err(ComponentError::resource(format!(
                 "invalid stream writable handle {writable}"
@@ -1259,7 +2394,14 @@ impl AsyncStateTable {
                 .streams
                 .get_mut(&channel_id)
                 .ok_or_else(|| ComponentError::resource("stream channel missing"))?;
-            if ch.pending_write_waiting {
+            if let Some(expected) = expected_elem_ty {
+                check_expected_elem_ty(
+                    ch.elem_ty.as_ref(),
+                    expected,
+                    "canon stream.drop-writable",
+                )?;
+            }
+            if ch.pending_write.is_some() {
                 return Err(ComponentError::resource(
                     "cannot drop stream writable handle while a write is pending",
                 ));
@@ -1274,13 +2416,13 @@ impl AsyncStateTable {
             (notify, ch.readable.is_none())
         };
 
-        self.detach_and_remove_waitable(writable);
-        if let Some(r) = notify_reader {
+        self.detach_and_remove_waitable_in(instance_id, writable);
+        if let Some((r_inst, r_handle)) = notify_reader {
             self.notify_waitable(
-                r,
+                (r_inst, r_handle),
                 WaitableEvent {
                     code: AsyncEventCode::StreamRead,
-                    waitable: r,
+                    waitable: r_handle,
                     payload: AsyncResultCode::DROPPED,
                 },
             );
@@ -1291,102 +2433,247 @@ impl AsyncStateTable {
         Ok(())
     }
 
+    /// Drops the writable end of a stream in the host namespace.
+    pub fn stream_drop_writable(&mut self, writable: u32) -> ComponentResult<()> {
+        self.stream_drop_writable_in(HOST_ASYNC_INSTANCE_ID, writable, None)
+    }
+
     // -------------------------------------------------------------------------
     // Waitable Sets (`waitable-set.*`, `waitable.join`)
     // -------------------------------------------------------------------------
 
-    /// Allocates a new empty waitable set (`waitable-set.new`).
-    pub fn waitable_set_new(&mut self) -> ComponentResult<u32> {
-        let handle = self.alloc_handle(HandleEntry::WaitableSet, false)?;
-        self.waitable_sets
+    /// Allocates a new empty waitable set in `instance_id` (`waitable-set.new`).
+    pub fn waitable_set_new_in(&mut self, instance_id: u64) -> ComponentResult<u32> {
+        let handle = self.alloc_handle_in(instance_id, HandleEntry::WaitableSet, false)?;
+        self.instance_mut(instance_id)?
+            .waitable_sets
             .insert(handle, WaitableSetEntry::default());
         Ok(handle)
     }
 
-    /// Joins `waitable` to waitable set `set`, or detaches it from its current set when `set == 0`
+    /// Allocates a new empty waitable set in the host namespace (`waitable-set.new`).
+    pub fn waitable_set_new(&mut self) -> ComponentResult<u32> {
+        self.waitable_set_new_in(HOST_ASYNC_INSTANCE_ID)
+    }
+
+    /// Joins `waitable` to waitable set `set` in `instance_id`, or detaches it when `set == 0`
     /// (`waitable.join`).
-    pub fn waitable_join(&mut self, waitable: u32, set: u32) -> ComponentResult<()> {
-        if !self.waitables.contains_key(&waitable) {
-            return Err(ComponentError::resource(format!(
-                "handle {waitable} is not a valid waitable"
-            )));
-        }
-        if set != 0 && !self.waitable_sets.contains_key(&set) {
-            return Err(ComponentError::resource(format!(
-                "invalid waitable-set handle {set}"
-            )));
-        }
-
-        // Detach from any previous set, preserving any undelivered event for this waitable.
-        let prev_set = self.waitables.get(&waitable).and_then(|m| m.joined_set);
-        let mut carried_event = None;
-        if let Some(old_set_id) = prev_set
-            && let Some(old_set) = self.waitable_sets.get_mut(&old_set_id)
+    pub fn waitable_join_in(
+        &mut self,
+        instance_id: u64,
+        waitable: u32,
+        set: u32,
+    ) -> ComponentResult<()> {
+        let mut wakers_to_wake = Vec::new();
         {
-            old_set.members.remove(&waitable);
-            let mut remaining = VecDeque::with_capacity(old_set.events.len());
-            while let Some(ev) = old_set.events.pop_front() {
-                if ev.waitable == waitable {
-                    carried_event = Some(ev);
-                } else {
-                    remaining.push_back(ev);
-                }
+            let inst = self.instance_mut(instance_id)?;
+            if !inst.waitables.contains_key(&waitable) {
+                return Err(ComponentError::resource(format!(
+                    "handle {waitable} is not a valid waitable"
+                )));
             }
-            old_set.events = remaining;
-        }
+            if set != 0 && !inst.waitable_sets.contains_key(&set) {
+                return Err(ComponentError::resource(format!(
+                    "invalid waitable-set handle {set}"
+                )));
+            }
 
-        if let Some(meta) = self.waitables.get_mut(&waitable) {
-            if let Some(ev) = carried_event {
-                meta.pending_event = Some(ev);
+            let prev_set = inst.waitables.get(&waitable).and_then(|m| m.joined_set);
+            let mut carried_event = None;
+            if let Some(old_set_id) = prev_set
+                && let Some(old_set) = inst.waitable_sets.get_mut(&old_set_id)
+            {
+                old_set.members.remove(&waitable);
+                let mut remaining = VecDeque::with_capacity(old_set.events.len());
+                while let Some(ev) = old_set.events.pop_front() {
+                    if ev.waitable == waitable {
+                        carried_event = Some(ev);
+                    } else {
+                        remaining.push_back(ev);
+                    }
+                }
+                old_set.events = remaining;
+                wakers_to_wake.extend(old_set.wakers.iter().map(|(_, w)| w.clone()));
             }
-            if set == 0 {
-                meta.joined_set = None;
-                return Ok(());
-            }
-            meta.joined_set = Some(set);
-            let pending = meta.pending_event.take();
-            if let Some(target_set) = self.waitable_sets.get_mut(&set) {
-                target_set.members.insert(waitable);
-                if let Some(ev) = pending {
-                    target_set.events.push_back(ev);
+
+            if let Some(meta) = inst.waitables.get_mut(&waitable) {
+                if let Some(ev) = carried_event {
+                    meta.pending_event = Some(ev);
+                }
+                if set == 0 {
+                    meta.joined_set = None;
+                } else {
+                    meta.joined_set = Some(set);
+                    let pending = meta.pending_event.take();
+                    if let Some(target_set) = inst.waitable_sets.get_mut(&set) {
+                        target_set.members.insert(waitable);
+                        if let Some(ev) = pending {
+                            target_set.events.push_back(ev);
+                            wakers_to_wake.extend(target_set.wakers.iter().map(|(_, w)| w.clone()));
+                        }
+                    }
                 }
             }
+        }
+        for waker in wakers_to_wake {
+            waker.wake();
         }
         Ok(())
     }
 
-    /// Polls `set` for the next ready [`WaitableEvent`] without blocking (`waitable-set.poll`).
-    pub fn waitable_set_poll(&mut self, set: u32) -> ComponentResult<Option<WaitableEvent>> {
-        let entry = self.waitable_sets.get_mut(&set).ok_or_else(|| {
+    /// Joins `waitable` to waitable set `set` in the host namespace (`waitable.join`).
+    pub fn waitable_join(&mut self, waitable: u32, set: u32) -> ComponentResult<()> {
+        self.waitable_join_in(HOST_ASYNC_INSTANCE_ID, waitable, set)
+    }
+
+    /// Polls `set` in `instance_id` for the next ready [`WaitableEvent`] without blocking.
+    pub fn waitable_set_poll_in(
+        &mut self,
+        instance_id: u64,
+        set: u32,
+    ) -> ComponentResult<Option<WaitableEvent>> {
+        let inst = self.instance_mut(instance_id)?;
+        let entry = inst.waitable_sets.get_mut(&set).ok_or_else(|| {
             ComponentError::resource(format!("invalid waitable-set handle {set}"))
         })?;
         Ok(entry.events.pop_front())
     }
 
-    /// Drops `set` (`waitable-set.drop`), rejecting the drop if any waitables are still joined.
-    pub fn waitable_set_drop(&mut self, set: u32) -> ComponentResult<()> {
-        let entry = self.waitable_sets.get(&set).ok_or_else(|| {
+    /// Polls `set` in the host namespace for the next ready [`WaitableEvent`] without blocking.
+    pub fn waitable_set_poll(&mut self, set: u32) -> ComponentResult<Option<WaitableEvent>> {
+        self.waitable_set_poll_in(HOST_ASYNC_INSTANCE_ID, set)
+    }
+
+    /// Returns `true` if waitable set `set` in `instance_id` has a queued event OR at least one
+    /// joined waitable with an active pending operation / open peer that can produce a future event.
+    pub fn waitable_set_can_make_progress_in(
+        &self,
+        instance_id: u64,
+        set: u32,
+    ) -> ComponentResult<bool> {
+        let inst = self.instance(instance_id)?;
+        let entry = inst.waitable_sets.get(&set).ok_or_else(|| {
             ComponentError::resource(format!("invalid waitable-set handle {set}"))
         })?;
-        if !entry.members.is_empty() {
-            return Err(ComponentError::resource(format!(
-                "cannot drop waitable-set {set} with {} live joined waitable(s)",
-                entry.members.len()
-            )));
+        if !entry.events.is_empty() {
+            return Ok(true);
         }
-        self.waitable_sets.remove(&set);
-        self.handles.remove(&set);
+        for &member in &entry.members {
+            let Some(kind) = inst.handles.get(&member) else {
+                continue;
+            };
+            match *kind {
+                HandleEntry::Subtask => {
+                    if inst
+                        .subtasks
+                        .get(&member)
+                        .is_some_and(|st| !st.state.is_resolved())
+                    {
+                        return Ok(true);
+                    }
+                }
+                HandleEntry::FutureReadable { channel_id } => {
+                    if let Some(ch) = self.futures.get(&channel_id)
+                        && matches!(
+                            ch.state,
+                            FutureState::PendingRead | FutureState::DeliveredToReader(_)
+                        )
+                    {
+                        return Ok(true);
+                    }
+                }
+                HandleEntry::FutureWritable { channel_id } => {
+                    if let Some(ch) = self.futures.get(&channel_id)
+                        && matches!(ch.state, FutureState::PendingWrite(_))
+                    {
+                        return Ok(true);
+                    }
+                }
+                HandleEntry::StreamReadable { channel_id } => {
+                    if let Some(ch) = self.streams.get(&channel_id)
+                        && (ch.pending_read_max.is_some() || !ch.delivered_read.is_empty())
+                    {
+                        return Ok(true);
+                    }
+                }
+                HandleEntry::StreamWritable { channel_id } => {
+                    if let Some(ch) = self.streams.get(&channel_id)
+                        && ch.pending_write.is_some()
+                    {
+                        return Ok(true);
+                    }
+                }
+                HandleEntry::WaitableSet | HandleEntry::ErrorContext { .. } => {}
+            }
+        }
+        Ok(false)
+    }
+
+    /// Registers a [`Waker`] to be notified when waitable set `set` in `instance_id` receives an
+    /// event or changes membership, returning a registration token for [`Self::unregister_waitable_set_waker_in`].
+    pub fn register_waitable_set_waker_in(
+        &mut self,
+        instance_id: u64,
+        set: u32,
+        waker: Waker,
+    ) -> ComponentResult<u64> {
+        let token = self.next_waker_id;
+        self.next_waker_id = self.next_waker_id.saturating_add(1);
+        let inst = self.instance_mut(instance_id)?;
+        let entry = inst.waitable_sets.get_mut(&set).ok_or_else(|| {
+            ComponentError::resource(format!("invalid waitable-set handle {set}"))
+        })?;
+        entry.wakers.push((token, waker));
+        Ok(token)
+    }
+
+    /// Unregisters a previously registered waker token from waitable set `set` in `instance_id`.
+    pub fn unregister_waitable_set_waker_in(&mut self, instance_id: u64, set: u32, token: u64) {
+        if let Some(inst) = self.instances.get_mut(&instance_id)
+            && let Some(entry) = inst.waitable_sets.get_mut(&set)
+        {
+            entry.wakers.retain(|(id, _)| *id != token);
+        }
+    }
+
+    /// Drops `set` in `instance_id` (`waitable-set.drop`), rejecting if waitables are still joined.
+    pub fn waitable_set_drop_in(&mut self, instance_id: u64, set: u32) -> ComponentResult<()> {
+        let wakers_to_wake = {
+            let inst = self.instance_mut(instance_id)?;
+            let entry = inst.waitable_sets.get(&set).ok_or_else(|| {
+                ComponentError::resource(format!("invalid waitable-set handle {set}"))
+            })?;
+            if !entry.members.is_empty() {
+                return Err(ComponentError::resource(format!(
+                    "cannot drop waitable-set {set} with {} live joined waitable(s)",
+                    entry.members.len()
+                )));
+            }
+            let removed = inst.waitable_sets.remove(&set);
+            if inst.handles.remove(&set).is_some() {
+                self.live_handles = self.live_handles.saturating_sub(1);
+            }
+            removed.map_or_else(Vec::new, |e| e.wakers)
+        };
+        for (_, waker) in wakers_to_wake {
+            waker.wake();
+        }
         Ok(())
+    }
+
+    /// Drops `set` in the host namespace (`waitable-set.drop`).
+    pub fn waitable_set_drop(&mut self, set: u32) -> ComponentResult<()> {
+        self.waitable_set_drop_in(HOST_ASYNC_INSTANCE_ID, set)
     }
 
     // -------------------------------------------------------------------------
     // Subtasks (`subtask.*`)
     // -------------------------------------------------------------------------
 
-    /// Allocates a new subtask handle in [`SubtaskState::Starting`].
-    pub fn subtask_new(&mut self) -> ComponentResult<u32> {
-        let handle = self.alloc_handle(HandleEntry::Subtask, true)?;
-        self.subtasks.insert(
+    /// Allocates a new subtask handle in `instance_id` in [`SubtaskState::Starting`].
+    pub fn subtask_new_in(&mut self, instance_id: u64) -> ComponentResult<u32> {
+        let handle = self.alloc_handle_in(instance_id, HandleEntry::Subtask, true)?;
+        self.instance_mut(instance_id)?.subtasks.insert(
             handle,
             SubtaskEntry {
                 state: SubtaskState::Starting,
@@ -1396,10 +2683,16 @@ impl AsyncStateTable {
         Ok(handle)
     }
 
-    /// Transitions a subtask from [`SubtaskState::Starting`] to [`SubtaskState::Started`],
-    /// notifying any joined waitable set.
-    pub fn subtask_start(&mut self, subtask: u32) -> ComponentResult<()> {
-        let entry = self
+    /// Allocates a new subtask handle in the host namespace in [`SubtaskState::Starting`].
+    pub fn subtask_new(&mut self) -> ComponentResult<u32> {
+        self.subtask_new_in(HOST_ASYNC_INSTANCE_ID)
+    }
+
+    /// Transitions `subtask` in `instance_id` from [`SubtaskState::Starting`] to
+    /// [`SubtaskState::Started`], notifying any joined waitable set.
+    pub fn subtask_start_in(&mut self, instance_id: u64, subtask: u32) -> ComponentResult<()> {
+        let inst = self.instance_mut(instance_id)?;
+        let entry = inst
             .subtasks
             .get_mut(&subtask)
             .ok_or_else(|| ComponentError::resource(format!("invalid subtask handle {subtask}")))?;
@@ -1411,7 +2704,7 @@ impl AsyncStateTable {
         }
         entry.state = SubtaskState::Started;
         self.notify_waitable(
-            subtask,
+            (instance_id, subtask),
             WaitableEvent {
                 code: AsyncEventCode::Subtask,
                 waitable: subtask,
@@ -1421,14 +2714,21 @@ impl AsyncStateTable {
         Ok(())
     }
 
-    /// Transitions a subtask from `Starting` or `Started` to [`SubtaskState::Returned`], storing
-    /// its optional result and notifying any joined waitable set.
-    pub fn subtask_complete(
+    /// Transitions `subtask` in the host namespace to [`SubtaskState::Started`].
+    pub fn subtask_start(&mut self, subtask: u32) -> ComponentResult<()> {
+        self.subtask_start_in(HOST_ASYNC_INSTANCE_ID, subtask)
+    }
+
+    /// Transitions `subtask` in `instance_id` to [`SubtaskState::Returned`], storing its optional
+    /// result and notifying any joined waitable set.
+    pub fn subtask_complete_in(
         &mut self,
+        instance_id: u64,
         subtask: u32,
         result: Option<ComponentVal>,
     ) -> ComponentResult<()> {
-        let entry = self
+        let inst = self.instance_mut(instance_id)?;
+        let entry = inst
             .subtasks
             .get_mut(&subtask)
             .ok_or_else(|| ComponentError::resource(format!("invalid subtask handle {subtask}")))?;
@@ -1441,7 +2741,7 @@ impl AsyncStateTable {
         entry.state = SubtaskState::Returned;
         entry.result = result;
         self.notify_waitable(
-            subtask,
+            (instance_id, subtask),
             WaitableEvent {
                 code: AsyncEventCode::Subtask,
                 waitable: subtask,
@@ -1451,27 +2751,58 @@ impl AsyncStateTable {
         Ok(())
     }
 
-    /// Returns the current [`SubtaskState`] of `subtask`.
-    pub fn subtask_state(&self, subtask: u32) -> ComponentResult<SubtaskState> {
-        self.subtasks
+    /// Transitions `subtask` in the host namespace to [`SubtaskState::Returned`].
+    pub fn subtask_complete(
+        &mut self,
+        subtask: u32,
+        result: Option<ComponentVal>,
+    ) -> ComponentResult<()> {
+        self.subtask_complete_in(HOST_ASYNC_INSTANCE_ID, subtask, result)
+    }
+
+    /// Returns the current [`SubtaskState`] of `subtask` in `instance_id`.
+    pub fn subtask_state_in(
+        &self,
+        instance_id: u64,
+        subtask: u32,
+    ) -> ComponentResult<SubtaskState> {
+        self.instance(instance_id)?
+            .subtasks
             .get(&subtask)
             .map(|e| e.state)
             .ok_or_else(|| ComponentError::resource(format!("invalid subtask handle {subtask}")))
     }
 
-    /// Takes the stored result of a completed subtask.
-    pub fn subtask_take_result(&mut self, subtask: u32) -> ComponentResult<Option<ComponentVal>> {
-        let entry = self
+    /// Returns the current [`SubtaskState`] of `subtask` in the host namespace.
+    pub fn subtask_state(&self, subtask: u32) -> ComponentResult<SubtaskState> {
+        self.subtask_state_in(HOST_ASYNC_INSTANCE_ID, subtask)
+    }
+
+    /// Takes the stored result of a completed subtask in `instance_id`.
+    pub fn subtask_take_result_in(
+        &mut self,
+        instance_id: u64,
+        subtask: u32,
+    ) -> ComponentResult<Option<ComponentVal>> {
+        let inst = self.instance_mut(instance_id)?;
+        let entry = inst
             .subtasks
             .get_mut(&subtask)
             .ok_or_else(|| ComponentError::resource(format!("invalid subtask handle {subtask}")))?;
         Ok(entry.result.take())
     }
 
-    /// Cancels `subtask` (`subtask.cancel`), returning the resulting [`SubtaskState`] code.
-    pub fn subtask_cancel(&mut self, subtask: u32) -> ComponentResult<u32> {
+    /// Takes the stored result of a completed subtask in the host namespace.
+    pub fn subtask_take_result(&mut self, subtask: u32) -> ComponentResult<Option<ComponentVal>> {
+        self.subtask_take_result_in(HOST_ASYNC_INSTANCE_ID, subtask)
+    }
+
+    /// Cancels `subtask` in `instance_id` (`subtask.cancel`), returning the resulting
+    /// [`SubtaskState`] code.
+    pub fn subtask_cancel_in(&mut self, instance_id: u64, subtask: u32) -> ComponentResult<u32> {
         let new_state = {
-            let entry = self.subtasks.get_mut(&subtask).ok_or_else(|| {
+            let inst = self.instance_mut(instance_id)?;
+            let entry = inst.subtasks.get_mut(&subtask).ok_or_else(|| {
                 ComponentError::resource(format!("invalid subtask handle {subtask}"))
             })?;
             match entry.state {
@@ -1493,7 +2824,7 @@ impl AsyncStateTable {
         };
         let st = new_state.unwrap();
         self.notify_waitable(
-            subtask,
+            (instance_id, subtask),
             WaitableEvent {
                 code: AsyncEventCode::Subtask,
                 waitable: subtask,
@@ -1503,31 +2834,45 @@ impl AsyncStateTable {
         Ok(st as u32)
     }
 
-    /// Drops a resolved subtask handle (`subtask.drop`).
-    ///
-    /// Rejects dropping a subtask that is still in `Starting` or `Started` state.
-    pub fn subtask_drop(&mut self, subtask: u32) -> ComponentResult<()> {
-        let entry = self
-            .subtasks
-            .get(&subtask)
-            .ok_or_else(|| ComponentError::resource(format!("invalid subtask handle {subtask}")))?;
-        if !entry.state.is_resolved() {
-            return Err(ComponentError::resource(format!(
-                "cannot drop unresolved subtask {subtask} in state {:?}",
-                entry.state
-            )));
+    /// Cancels `subtask` in the host namespace (`subtask.cancel`).
+    pub fn subtask_cancel(&mut self, subtask: u32) -> ComponentResult<u32> {
+        self.subtask_cancel_in(HOST_ASYNC_INSTANCE_ID, subtask)
+    }
+
+    /// Drops a resolved subtask handle in `instance_id` (`subtask.drop`).
+    pub fn subtask_drop_in(&mut self, instance_id: u64, subtask: u32) -> ComponentResult<()> {
+        {
+            let inst = self.instance(instance_id)?;
+            let entry = inst.subtasks.get(&subtask).ok_or_else(|| {
+                ComponentError::resource(format!("invalid subtask handle {subtask}"))
+            })?;
+            if !entry.state.is_resolved() {
+                return Err(ComponentError::resource(format!(
+                    "cannot drop unresolved subtask {subtask} in state {:?}",
+                    entry.state
+                )));
+            }
         }
-        self.subtasks.remove(&subtask);
-        self.detach_and_remove_waitable(subtask);
+        self.instance_mut(instance_id)?.subtasks.remove(&subtask);
+        self.detach_and_remove_waitable_in(instance_id, subtask);
         Ok(())
+    }
+
+    /// Drops a resolved subtask handle in the host namespace (`subtask.drop`).
+    pub fn subtask_drop(&mut self, subtask: u32) -> ComponentResult<()> {
+        self.subtask_drop_in(HOST_ASYNC_INSTANCE_ID, subtask)
     }
 
     // -------------------------------------------------------------------------
     // Error Contexts (`error-context.*`)
     // -------------------------------------------------------------------------
 
-    /// Allocates a new `error-context` handle storing `debug_message` (`error-context.new`).
-    pub fn error_context_new(&mut self, debug_message: impl Into<String>) -> ComponentResult<u32> {
+    /// Allocates a new `error-context` handle in `instance_id` storing `debug_message`.
+    pub fn error_context_new_in(
+        &mut self,
+        instance_id: u64,
+        debug_message: impl Into<String>,
+    ) -> ComponentResult<u32> {
         let msg = debug_message.into();
         if msg.len() > self.max_debug_message_bytes {
             return Err(ComponentError::limit(format!(
@@ -1536,31 +2881,88 @@ impl AsyncStateTable {
                 self.max_debug_message_bytes
             )));
         }
-        let handle = self.alloc_handle(HandleEntry::ErrorContext, false)?;
-        self.error_contexts.insert(handle, msg);
+        let id = self.alloc_error_context_id()?;
+        let handle = self.alloc_handle_in(instance_id, HandleEntry::ErrorContext { id }, false)?;
+        self.error_contexts
+            .insert(id, ErrorContextEntry { msg, refcount: 1 });
         Ok(handle)
     }
 
-    /// Returns the debug message associated with `handle` (`error-context.debug-message`).
-    pub fn error_context_debug_message(&self, handle: u32) -> ComponentResult<&str> {
+    /// Allocates a new `error-context` handle in the host namespace storing `debug_message`.
+    pub fn error_context_new(&mut self, debug_message: impl Into<String>) -> ComponentResult<u32> {
+        self.error_context_new_in(HOST_ASYNC_INSTANCE_ID, debug_message)
+    }
+
+    /// Returns the debug message associated with `handle` in `instance_id`.
+    pub fn error_context_debug_message_in(
+        &self,
+        instance_id: u64,
+        handle: u32,
+    ) -> ComponentResult<&str> {
+        let Some(HandleEntry::ErrorContext { id }) =
+            self.instance(instance_id)?.handles.get(&handle).copied()
+        else {
+            return Err(ComponentError::resource(format!(
+                "invalid error-context handle {handle}"
+            )));
+        };
         self.error_contexts
-            .get(&handle)
-            .map(String::as_str)
+            .get(&id)
+            .map(|e| e.msg.as_str())
             .ok_or_else(|| {
                 ComponentError::resource(format!("invalid error-context handle {handle}"))
             })
     }
 
-    /// Drops an `error-context` handle (`error-context.drop`).
-    pub fn error_context_drop(&mut self, handle: u32) -> ComponentResult<()> {
-        if self.error_contexts.remove(&handle).is_none() {
+    /// Returns the debug message associated with `handle` in the host namespace.
+    pub fn error_context_debug_message(&self, handle: u32) -> ComponentResult<&str> {
+        self.error_context_debug_message_in(HOST_ASYNC_INSTANCE_ID, handle)
+    }
+
+    /// Drops an `error-context` handle in `instance_id` (`error-context.drop`).
+    pub fn error_context_drop_in(&mut self, instance_id: u64, handle: u32) -> ComponentResult<()> {
+        let Some(HandleEntry::ErrorContext { id }) =
+            self.instance(instance_id)?.handles.get(&handle).copied()
+        else {
             return Err(ComponentError::resource(format!(
                 "invalid error-context handle {handle}"
             )));
+        };
+        let _ = self.remove_handle_in(instance_id, handle);
+        if let Some(entry) = self.error_contexts.get_mut(&id) {
+            entry.refcount = entry.refcount.saturating_sub(1);
+            if entry.refcount == 0 {
+                self.error_contexts.remove(&id);
+            }
         }
-        self.handles.remove(&handle);
         Ok(())
     }
+
+    /// Drops an `error-context` handle in the host namespace (`error-context.drop`).
+    pub fn error_context_drop(&mut self, handle: u32) -> ComponentResult<()> {
+        self.error_context_drop_in(HOST_ASYNC_INSTANCE_ID, handle)
+    }
+}
+
+fn opt_val_types_compatible(a: Option<&ValType>, b: Option<&ValType>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ta), Some(tb)) => crate::linker::val_types_compatible(ta, tb),
+        _ => false,
+    }
+}
+
+fn check_expected_elem_ty(
+    actual: Option<&ValType>,
+    expected: Option<&ValType>,
+    op: &str,
+) -> ComponentResult<()> {
+    if !opt_val_types_compatible(actual, expected) {
+        return Err(ComponentError::resource(format!(
+            "{op}: payload type mismatch (expected {expected:?}, handle has {actual:?})"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_opt_val_against_type(
@@ -1571,13 +2973,13 @@ fn validate_opt_val_against_type(
         (None, None) => Ok(()),
         (Some(v), Some(t)) if v.matches_type(t) => Ok(()),
         (Some(_), None) => Err(ComponentError::canon(
-            "unit future does not accept a payload value",
+            "unit future/task does not accept a payload value",
         )),
         (None, Some(t)) => Err(ComponentError::canon(format!(
-            "typed future requires a payload value of type {t:?}"
+            "typed future/task requires a payload value of type {t:?}"
         ))),
         (Some(_), Some(t)) => Err(ComponentError::canon(format!(
-            "future value does not match element type {t:?}"
+            "value does not match expected type {t:?}"
         ))),
     }
 }

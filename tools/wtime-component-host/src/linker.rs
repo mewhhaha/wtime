@@ -14,6 +14,9 @@ use wtime_component::{
     ComponentVal, ResourceTable, ResourceTypeId, ValType, fresh_resource_type_id,
 };
 
+use crate::async_canon::{
+    WaitableWaitLowerer, make_cm_async_core_lowerer, make_waitable_wait_lowerer,
+};
 use crate::async_rt::{
     AsyncCoreLowerer, NativeAsyncHostCallContext, NativeAsyncHostCallback, make_async_core_lowerer,
 };
@@ -94,6 +97,9 @@ pub struct NativeHostFunc<T> {
     pub(crate) async_callback: Option<NativeAsyncHostCallback<T>>,
     /// Optional async core lowerer used when this host function is registered via `func_async`.
     pub(crate) async_lower: Option<AsyncCoreLowerer<T>>,
+    /// Optional Component Model Async `canon lower (async)` core lowerer used when this async
+    /// host function is lowered with `CanonOpt::Async` (`(params..., retptr?) -> i32`).
+    pub(crate) cm_async_lower: Option<AsyncCoreLowerer<T>>,
 }
 
 impl<T> Clone for NativeHostFunc<T> {
@@ -103,6 +109,7 @@ impl<T> Clone for NativeHostFunc<T> {
             callback: Arc::clone(&self.callback),
             async_callback: self.async_callback.as_ref().map(Arc::clone),
             async_lower: self.async_lower.as_ref().map(Arc::clone),
+            cm_async_lower: self.cm_async_lower.as_ref().map(Arc::clone),
         }
     }
 }
@@ -121,6 +128,7 @@ impl<T> NativeHostFunc<T> {
             callback: Arc::new(callback),
             async_callback: None,
             async_lower: None,
+            cm_async_lower: None,
         }
     }
 
@@ -149,6 +157,7 @@ impl<T> NativeHostFunc<T> {
     {
         let async_cb: NativeAsyncHostCallback<T> = Arc::new(callback);
         let async_lower = make_async_core_lowerer(Arc::clone(&async_cb));
+        let cm_async_lower = make_cm_async_core_lowerer(Arc::clone(&async_cb));
         let sync_stub: NativeHostCallback<T> = Arc::new(|_ctx, _args| {
             Err(component_err(ComponentError::canon(
                 "async host component function cannot be invoked synchronously; use call_async",
@@ -159,6 +168,7 @@ impl<T> NativeHostFunc<T> {
             callback: sync_stub,
             async_callback: Some(async_cb),
             async_lower: Some(async_lower),
+            cm_async_lower: Some(cm_async_lower),
         }
     }
 }
@@ -346,6 +356,7 @@ pub struct NativeComponentLinker<T> {
     pub(crate) resources: BTreeMap<String, NativeHostResource<T>>,
     pub(crate) types: BTreeMap<String, ComponentType>,
     pub(crate) core_modules: BTreeMap<String, Module>,
+    pub(crate) waitable_wait_lowerer: Option<WaitableWaitLowerer<T>>,
 }
 
 impl<T> Clone for NativeComponentLinker<T> {
@@ -358,11 +369,12 @@ impl<T> Clone for NativeComponentLinker<T> {
             resources: self.resources.clone(),
             types: self.types.clone(),
             core_modules: self.core_modules.clone(),
+            waitable_wait_lowerer: self.waitable_wait_lowerer.as_ref().map(Arc::clone),
         }
     }
 }
 
-impl<T: 'static> NativeComponentLinker<T> {
+impl<T: Send + 'static> NativeComponentLinker<T> {
     /// Creates an empty [`NativeComponentLinker`] bound to `engine`.
     pub fn new(engine: &Engine) -> Self {
         Self {
@@ -373,9 +385,12 @@ impl<T: 'static> NativeComponentLinker<T> {
             resources: BTreeMap::new(),
             types: BTreeMap::new(),
             core_modules: BTreeMap::new(),
+            waitable_wait_lowerer: Some(make_waitable_wait_lowerer()),
         }
     }
+}
 
+impl<T: 'static> NativeComponentLinker<T> {
     /// Returns the underlying [`Engine`] bound to this linker.
     pub fn engine(&self) -> &Engine {
         &self.engine
@@ -587,7 +602,8 @@ pub(crate) fn func_types_compatible(
     actual: &ComponentFuncType,
     expected: &ComponentFuncType,
 ) -> bool {
-    actual.params.len() == expected.params.len()
+    actual.is_async == expected.is_async
+        && actual.params.len() == expected.params.len()
         && actual
             .params
             .iter()

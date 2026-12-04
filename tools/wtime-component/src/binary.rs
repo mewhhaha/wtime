@@ -887,16 +887,19 @@ impl<'a> BinaryReader<'a> {
         }
     }
 
-    fn expect_zero_byte(&mut self, context: &str) -> ComponentResult<()> {
+    fn read_legacy_cancellation_byte(&mut self, context: &str) -> ComponentResult<()> {
         let offset = self.abs_offset();
-        let b = self.read_byte()?;
-        if b != 0x00 {
-            return Err(ComponentError::decode(format!(
-                "expected 0x00 sub-opcode after {context}, got 0x{b:02x}"
+        match self.read_byte()? {
+            0x00 => Ok(()),
+            0x01 => Err(ComponentError::decode(format!(
+                "legacy cancellable flag 0x01 is not supported for {context} (expected 0x00)"
             ))
-            .at(offset));
+            .at(offset)),
+            other => Err(ComponentError::decode(format!(
+                "expected 0x00 byte for {context}, got 0x{other:02x}"
+            ))
+            .at(offset)),
         }
-        Ok(())
     }
 
     fn read_component_type(&mut self, depth: usize) -> ComponentResult<RawComponentType> {
@@ -1163,7 +1166,12 @@ impl<'a> BinaryReader<'a> {
             0x04 => Ok(CanonFunc::ResourceRep {
                 resource_type: self.read_u32()?,
             }),
-            0x05 => {
+            0x05 => Ok(CanonFunc::TaskCancel),
+            0x06 => {
+                let is_async = self.read_bool_flag("canon subtask.cancel")?;
+                Ok(CanonFunc::SubtaskCancel { is_async })
+            }
+            0x09 => {
                 let (result, named_results) = self.read_result_list()?;
                 let options = self.read_canon_opts()?;
                 Ok(CanonFunc::TaskReturn {
@@ -1172,46 +1180,21 @@ impl<'a> BinaryReader<'a> {
                     options,
                 })
             }
-            0x06 => {
-                self.expect_zero_byte("canon task.backpressure")?;
-                Ok(CanonFunc::TaskBackpressure)
-            }
-            0x07 => {
-                self.expect_zero_byte("canon waitable-set.new")?;
-                Ok(CanonFunc::WaitableSetNew)
-            }
-            0x08 => {
-                let cancellable = self.read_bool_flag("canon waitable-set.wait")?;
-                let memory = self.read_u32()?;
-                Ok(CanonFunc::WaitableSetWait {
-                    cancellable,
-                    memory,
-                })
-            }
-            0x09 => {
-                let cancellable = self.read_bool_flag("canon waitable-set.poll")?;
-                let memory = self.read_u32()?;
-                Ok(CanonFunc::WaitableSetPoll {
-                    cancellable,
-                    memory,
-                })
-            }
             0x0a => {
-                self.expect_zero_byte("canon waitable-set.drop")?;
-                Ok(CanonFunc::WaitableSetDrop)
+                let ty = self.read_core_valtype()?;
+                let slot = self.read_u32()?;
+                Ok(CanonFunc::ContextGet { ty, slot })
             }
             0x0b => {
-                self.expect_zero_byte("canon waitable.join")?;
-                Ok(CanonFunc::WaitableJoin)
+                let ty = self.read_core_valtype()?;
+                let slot = self.read_u32()?;
+                Ok(CanonFunc::ContextSet { ty, slot })
             }
             0x0c => {
-                self.expect_zero_byte("canon subtask.drop")?;
-                Ok(CanonFunc::SubtaskDrop)
+                self.read_legacy_cancellation_byte("canon thread.yield")?;
+                Ok(CanonFunc::ThreadYield)
             }
-            0x0d => {
-                let is_async = self.read_bool_flag("canon subtask.cancel")?;
-                Ok(CanonFunc::SubtaskCancel { is_async })
-            }
+            0x0d => Ok(CanonFunc::SubtaskDrop),
             0x0e => Ok(CanonFunc::StreamNew {
                 ty: self.read_u32()?,
             }),
@@ -1276,10 +1259,22 @@ impl<'a> BinaryReader<'a> {
             0x1d => Ok(CanonFunc::ErrorContextDebugMessage {
                 options: self.read_canon_opts()?,
             }),
-            0x1e => {
-                self.expect_zero_byte("canon error-context.drop")?;
-                Ok(CanonFunc::ErrorContextDrop)
+            0x1e => Ok(CanonFunc::ErrorContextDrop),
+            0x1f => Ok(CanonFunc::WaitableSetNew),
+            0x20 => {
+                self.read_legacy_cancellation_byte("canon waitable-set.wait")?;
+                let memory = self.read_u32()?;
+                Ok(CanonFunc::WaitableSetWait { memory })
             }
+            0x21 => {
+                self.read_legacy_cancellation_byte("canon waitable-set.poll")?;
+                let memory = self.read_u32()?;
+                Ok(CanonFunc::WaitableSetPoll { memory })
+            }
+            0x22 => Ok(CanonFunc::WaitableSetDrop),
+            0x23 => Ok(CanonFunc::WaitableJoin),
+            0x24 => Ok(CanonFunc::BackpressureInc),
+            0x25 => Ok(CanonFunc::BackpressureDec),
             other => Err(ComponentError::decode(format!(
                 "invalid canonical function opcode 0x{other:02x}"
             ))
@@ -1564,19 +1559,59 @@ fn ensure_consumed(sr: &BinaryReader<'_>) -> ComponentResult<()> {
 // Static Validator
 // -----------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StaticValInfo {
+    contains_ptr: bool,
+    contains_borrow: bool,
+    flat_len: usize,
+}
+
+impl StaticValInfo {
+    const SCALAR: Self = Self {
+        contains_ptr: false,
+        contains_borrow: false,
+        flat_len: 1,
+    };
+
+    const PTR_LEN: Self = Self {
+        contains_ptr: true,
+        contains_borrow: false,
+        flat_len: 2,
+    };
+
+    const BORROW: Self = Self {
+        contains_ptr: false,
+        contains_borrow: true,
+        flat_len: 1,
+    };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum DefinedTypeKind {
     Value,
-    Future,
-    Stream,
+    Future(Option<StaticValInfo>),
+    Stream(Option<StaticValInfo>),
     ErrorContext,
 }
 
 #[derive(Clone, Debug)]
+struct StaticFuncInfo {
+    is_async: bool,
+    params_contain_ptr: bool,
+    params_flat_len: usize,
+    result: Option<StaticValInfo>,
+}
+
+#[derive(Clone, Debug)]
 enum TypeEntryKind {
-    Defined(DefinedTypeKind),
-    Func,
-    Resource { defined_locally: bool },
+    Defined {
+        kind: DefinedTypeKind,
+        info: StaticValInfo,
+    },
+    Func(StaticFuncInfo),
+    Resource {
+        defined_locally: bool,
+    },
     Instance(BTreeMap<String, InstanceExportKind>),
     Component,
 }
@@ -1584,7 +1619,7 @@ enum TypeEntryKind {
 #[derive(Clone, Debug)]
 enum InstanceExportKind {
     Type(TypeEntryKind),
-    Func,
+    Func(Option<StaticFuncInfo>),
     Value,
     Instance(BTreeMap<String, InstanceExportKind>),
     Component,
@@ -1615,8 +1650,9 @@ struct ValidationScope {
     components: usize,
     instances: Vec<BTreeMap<String, InstanceExportKind>>,
     types: Vec<TypeEntryKind>,
-    funcs: usize,
+    funcs: Vec<Option<StaticFuncInfo>>,
     values: usize,
+    context_type: Option<CoreValType>,
 
     import_names: HashSet<String>,
     export_names: HashSet<String>,
@@ -1646,10 +1682,10 @@ impl ValidationScope {
         match sort {
             Sort::Core(cs) => self.check_core_index(cs, idx),
             Sort::Func => {
-                if (idx as usize) >= self.funcs {
+                if (idx as usize) >= self.funcs.len() {
                     return Err(ComponentError::validation(format!(
                         "func index {idx} out of bounds (have {})",
-                        self.funcs
+                        self.funcs.len()
                     )));
                 }
                 Ok(())
@@ -1705,9 +1741,10 @@ impl ValidationScope {
         }
     }
 
-    fn check_valtype(&self, vt: RawValType) -> ComponentResult<()> {
+    fn valtype_info(&self, vt: RawValType) -> ComponentResult<StaticValInfo> {
         match vt {
-            RawValType::Primitive(_) => Ok(()),
+            RawValType::Primitive(PrimitiveType::String) => Ok(StaticValInfo::PTR_LEN),
+            RawValType::Primitive(_) => Ok(StaticValInfo::SCALAR),
             RawValType::TypeIdx(idx) => {
                 let kind = self.types.get(idx as usize).ok_or_else(|| {
                     ComponentError::validation(format!(
@@ -1715,36 +1752,69 @@ impl ValidationScope {
                         self.types.len()
                     ))
                 })?;
-                if !matches!(kind, TypeEntryKind::Defined(_)) {
-                    return Err(ComponentError::validation(format!(
+                match kind {
+                    TypeEntryKind::Defined { info, .. } => Ok(*info),
+                    _ => Err(ComponentError::validation(format!(
                         "type index {idx} is not a defined value type"
-                    )));
+                    ))),
                 }
-                Ok(())
             }
         }
     }
 
-    fn check_stream_type(&self, idx: u32, builtin: &str) -> ComponentResult<()> {
-        if !matches!(
-            self.types.get(idx as usize),
-            Some(TypeEntryKind::Defined(DefinedTypeKind::Stream))
-        ) {
-            return Err(ComponentError::validation(format!(
-                "{builtin} type index {idx} is not a stream type"
-            )));
-        }
+    fn check_valtype(&self, vt: RawValType) -> ComponentResult<()> {
+        let _ = self.valtype_info(vt)?;
         Ok(())
     }
 
-    fn check_future_type(&self, idx: u32, builtin: &str) -> ComponentResult<()> {
-        if !matches!(
-            self.types.get(idx as usize),
-            Some(TypeEntryKind::Defined(DefinedTypeKind::Future))
-        ) {
-            return Err(ComponentError::validation(format!(
+    fn check_stream_type(&self, idx: u32, builtin: &str) -> ComponentResult<Option<StaticValInfo>> {
+        match self.types.get(idx as usize) {
+            Some(TypeEntryKind::Defined {
+                kind: DefinedTypeKind::Stream(elem),
+                ..
+            }) => Ok(*elem),
+            _ => Err(ComponentError::validation(format!(
+                "{builtin} type index {idx} is not a stream type"
+            ))),
+        }
+    }
+
+    fn check_future_type(&self, idx: u32, builtin: &str) -> ComponentResult<Option<StaticValInfo>> {
+        match self.types.get(idx as usize) {
+            Some(TypeEntryKind::Defined {
+                kind: DefinedTypeKind::Future(elem),
+                ..
+            }) => Ok(*elem),
+            _ => Err(ComponentError::validation(format!(
                 "{builtin} type index {idx} is not a future type"
+            ))),
+        }
+    }
+
+    fn validate_context_op(
+        &mut self,
+        ty: CoreValType,
+        slot: u32,
+        builtin: &str,
+    ) -> ComponentResult<()> {
+        if ty != CoreValType::I32 {
+            return Err(ComponentError::validation(format!(
+                "{builtin} only supports i32 task-local storage slots, got {ty:?}"
             )));
+        }
+        if slot > 1 {
+            return Err(ComponentError::validation(format!(
+                "{builtin} slot index {slot} out of bounds (must be 0 or 1)"
+            )));
+        }
+        if let Some(prev) = self.context_type {
+            if prev != ty {
+                return Err(ComponentError::validation(format!(
+                    "{builtin} type {ty:?} does not match previous context type {prev:?}"
+                )));
+            }
+        } else {
+            self.context_type = Some(ty);
         }
         Ok(())
     }
@@ -1915,12 +1985,18 @@ fn validate_component_in_scope(
                                     "canon lift func_type {func_type} out of bounds"
                                 ))
                             })?;
-                            if !matches!(ft, TypeEntryKind::Func) {
+                            let TypeEntryKind::Func(func_info) = ft else {
                                 return Err(ComponentError::validation(format!(
                                     "canon lift type {func_type} is not a function type"
                                 )));
+                            };
+                            if validated.is_async && !func_info.is_async {
+                                return Err(ComponentError::validation(
+                                    "canon lift with async option requires an async function type",
+                                ));
                             }
-                            scope.funcs += 1;
+                            let func_info = func_info.clone();
+                            scope.funcs.push(Some(func_info));
                         }
                         CanonFunc::Lower { func, options } => {
                             scope.check_sort_index(Sort::Func, *func)?;
@@ -1931,6 +2007,33 @@ fn validate_component_in_scope(
                                 scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if let Some(fi) = scope.funcs[*func as usize].as_ref() {
+                                if validated.is_async && !fi.is_async {
+                                    return Err(ComponentError::validation(
+                                        "canon lower with async option requires an async function type",
+                                    ));
+                                }
+                                if validated.is_async {
+                                    let spills_params =
+                                        fi.params_flat_len > crate::canon::MAX_FLAT_ASYNC_PARAMS;
+                                    let has_result =
+                                        fi.result.as_ref().is_some_and(|r| r.flat_len > 0);
+                                    if (fi.params_contain_ptr || spills_params || has_result)
+                                        && validated.memory.is_none()
+                                    {
+                                        return Err(ComponentError::validation(
+                                            "async canon lower requires a memory canonical option",
+                                        ));
+                                    }
+                                    if fi.result.as_ref().is_some_and(|r| r.contains_ptr)
+                                        && validated.realloc.is_none()
+                                    {
+                                        return Err(ComponentError::validation(
+                                            "async canon lower with pointer-containing result requires a realloc canonical option",
+                                        ));
+                                    }
+                                }
+                            }
                             scope.core_funcs.push(None);
                         }
                         CanonFunc::ResourceNew { resource_type } => {
@@ -1992,13 +2095,33 @@ fn validate_component_in_scope(
                                 vec![CoreValType::I32],
                             )));
                         }
+                        CanonFunc::TaskCancel => {
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(Vec::new(), Vec::new())));
+                        }
+                        CanonFunc::SubtaskCancel { .. } => {
+                            scope.core_funcs.push(Some(CoreFuncType::new(
+                                vec![CoreValType::I32],
+                                vec![CoreValType::I32],
+                            )));
+                        }
                         CanonFunc::TaskReturn {
                             result,
                             named_results,
                             options,
                         } => {
+                            let mut any_ptr = false;
+                            let mut total_flat_len = 0usize;
                             if let Some(vt) = result {
-                                scope.check_valtype(*vt)?;
+                                let info = scope.valtype_info(*vt)?;
+                                if info.contains_borrow {
+                                    return Err(ComponentError::validation(
+                                        "canon task.return result cannot contain a borrow handle",
+                                    ));
+                                }
+                                any_ptr |= info.contains_ptr;
+                                total_flat_len = total_flat_len.saturating_add(info.flat_len);
                             }
                             let mut seen = HashSet::new();
                             for (name, vt) in named_results {
@@ -2007,7 +2130,14 @@ fn validate_component_in_scope(
                                         "duplicate task.return named result '{name}'"
                                     )));
                                 }
-                                scope.check_valtype(*vt)?;
+                                let info = scope.valtype_info(*vt)?;
+                                if info.contains_borrow {
+                                    return Err(ComponentError::validation(
+                                        "canon task.return result cannot contain a borrow handle",
+                                    ));
+                                }
+                                any_ptr |= info.contains_ptr;
+                                total_flat_len = total_flat_len.saturating_add(info.flat_len);
                             }
                             let validated = validate_async_builtin_options(
                                 "canon task.return",
@@ -2018,9 +2148,35 @@ fn validate_component_in_scope(
                                 scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if (any_ptr || total_flat_len > crate::canon::MAX_FLAT_PARAMS)
+                                && validated.memory.is_none()
+                            {
+                                return Err(ComponentError::validation(
+                                    "canon task.return requires a memory canonical option for pointer-containing or spilled results",
+                                ));
+                            }
                             scope.core_funcs.push(None);
                         }
-                        CanonFunc::TaskBackpressure => {
+                        CanonFunc::ContextGet { ty, slot } => {
+                            scope.validate_context_op(*ty, *slot, "canon context.get")?;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(Vec::new(), vec![*ty])));
+                        }
+                        CanonFunc::ContextSet { ty, slot } => {
+                            scope.validate_context_op(*ty, *slot, "canon context.set")?;
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(vec![*ty], Vec::new())));
+                        }
+                        CanonFunc::ThreadYield => {
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(Vec::new(), vec![CoreValType::I32])));
+                        }
+                        CanonFunc::SubtaskDrop
+                        | CanonFunc::WaitableSetDrop
+                        | CanonFunc::ErrorContextDrop => {
                             scope
                                 .core_funcs
                                 .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
@@ -2030,8 +2186,8 @@ fn validate_component_in_scope(
                                 .core_funcs
                                 .push(Some(CoreFuncType::new(Vec::new(), vec![CoreValType::I32])));
                         }
-                        CanonFunc::WaitableSetWait { memory, .. }
-                        | CanonFunc::WaitableSetPoll { memory, .. } => {
+                        CanonFunc::WaitableSetWait { memory }
+                        | CanonFunc::WaitableSetPoll { memory } => {
                             scope.check_core_index(CoreSort::Memory, *memory)?;
                             validate_canon_memory_index_type(&scope, Some(*memory))?;
                             scope.core_funcs.push(Some(CoreFuncType::new(
@@ -2039,24 +2195,16 @@ fn validate_component_in_scope(
                                 vec![CoreValType::I32],
                             )));
                         }
-                        CanonFunc::WaitableSetDrop
-                        | CanonFunc::SubtaskDrop
-                        | CanonFunc::ErrorContextDrop => {
-                            scope
-                                .core_funcs
-                                .push(Some(CoreFuncType::new(vec![CoreValType::I32], Vec::new())));
-                        }
                         CanonFunc::WaitableJoin => {
                             scope.core_funcs.push(Some(CoreFuncType::new(
                                 vec![CoreValType::I32, CoreValType::I32],
                                 Vec::new(),
                             )));
                         }
-                        CanonFunc::SubtaskCancel { .. } => {
-                            scope.core_funcs.push(Some(CoreFuncType::new(
-                                vec![CoreValType::I32],
-                                vec![CoreValType::I32],
-                            )));
+                        CanonFunc::BackpressureInc | CanonFunc::BackpressureDec => {
+                            scope
+                                .core_funcs
+                                .push(Some(CoreFuncType::new(Vec::new(), Vec::new())));
                         }
                         CanonFunc::StreamNew { ty } => {
                             scope.check_stream_type(*ty, "canon stream.new")?;
@@ -2065,7 +2213,7 @@ fn validate_component_in_scope(
                                 .push(Some(CoreFuncType::new(Vec::new(), vec![CoreValType::I64])));
                         }
                         CanonFunc::StreamRead { ty, options } => {
-                            scope.check_stream_type(*ty, "canon stream.read")?;
+                            let elem_info = scope.check_stream_type(*ty, "canon stream.read")?;
                             let validated = validate_async_builtin_options(
                                 "canon stream.read",
                                 options,
@@ -2075,13 +2223,25 @@ fn validate_component_in_scope(
                                 scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if elem_info.is_some() && validated.memory.is_none() {
+                                return Err(ComponentError::validation(
+                                    "canon stream.read with payload type requires a memory canonical option",
+                                ));
+                            }
+                            if elem_info.is_some_and(|i| i.contains_ptr)
+                                && validated.realloc.is_none()
+                            {
+                                return Err(ComponentError::validation(
+                                    "canon stream.read with pointer-containing payload requires a realloc canonical option",
+                                ));
+                            }
                             scope.core_funcs.push(Some(CoreFuncType::new(
                                 vec![CoreValType::I32, CoreValType::I32, CoreValType::I32],
                                 vec![CoreValType::I32],
                             )));
                         }
                         CanonFunc::StreamWrite { ty, options } => {
-                            scope.check_stream_type(*ty, "canon stream.write")?;
+                            let elem_info = scope.check_stream_type(*ty, "canon stream.write")?;
                             let validated = validate_async_builtin_options(
                                 "canon stream.write",
                                 options,
@@ -2091,6 +2251,11 @@ fn validate_component_in_scope(
                                 scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if elem_info.is_some() && validated.memory.is_none() {
+                                return Err(ComponentError::validation(
+                                    "canon stream.write with payload type requires a memory canonical option",
+                                ));
+                            }
                             scope.core_funcs.push(Some(CoreFuncType::new(
                                 vec![CoreValType::I32, CoreValType::I32, CoreValType::I32],
                                 vec![CoreValType::I32],
@@ -2129,7 +2294,7 @@ fn validate_component_in_scope(
                                 .push(Some(CoreFuncType::new(Vec::new(), vec![CoreValType::I64])));
                         }
                         CanonFunc::FutureRead { ty, options } => {
-                            scope.check_future_type(*ty, "canon future.read")?;
+                            let elem_info = scope.check_future_type(*ty, "canon future.read")?;
                             let validated = validate_async_builtin_options(
                                 "canon future.read",
                                 options,
@@ -2139,13 +2304,25 @@ fn validate_component_in_scope(
                                 scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if elem_info.is_some() && validated.memory.is_none() {
+                                return Err(ComponentError::validation(
+                                    "canon future.read with payload type requires a memory canonical option",
+                                ));
+                            }
+                            if elem_info.is_some_and(|i| i.contains_ptr)
+                                && validated.realloc.is_none()
+                            {
+                                return Err(ComponentError::validation(
+                                    "canon future.read with pointer-containing payload requires a realloc canonical option",
+                                ));
+                            }
                             scope.core_funcs.push(Some(CoreFuncType::new(
                                 vec![CoreValType::I32, CoreValType::I32],
                                 vec![CoreValType::I32],
                             )));
                         }
                         CanonFunc::FutureWrite { ty, options } => {
-                            scope.check_future_type(*ty, "canon future.write")?;
+                            let elem_info = scope.check_future_type(*ty, "canon future.write")?;
                             let validated = validate_async_builtin_options(
                                 "canon future.write",
                                 options,
@@ -2155,6 +2332,11 @@ fn validate_component_in_scope(
                                 scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if elem_info.is_some() && validated.memory.is_none() {
+                                return Err(ComponentError::validation(
+                                    "canon future.write with payload type requires a memory canonical option",
+                                ));
+                            }
                             scope.core_funcs.push(Some(CoreFuncType::new(
                                 vec![CoreValType::I32, CoreValType::I32],
                                 vec![CoreValType::I32],
@@ -2196,6 +2378,11 @@ fn validate_component_in_scope(
                                 scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if validated.memory.is_none() {
+                                return Err(ComponentError::validation(
+                                    "canon error-context.new requires a memory canonical option",
+                                ));
+                            }
                             scope.core_funcs.push(Some(CoreFuncType::new(
                                 vec![CoreValType::I32, CoreValType::I32],
                                 vec![CoreValType::I32],
@@ -2211,6 +2398,16 @@ fn validate_component_in_scope(
                                 scope.core_funcs.len(),
                             )?;
                             validate_canon_memory_index_type(&scope, validated.memory)?;
+                            if validated.memory.is_none() {
+                                return Err(ComponentError::validation(
+                                    "canon error-context.debug-message requires a memory canonical option",
+                                ));
+                            }
+                            if validated.realloc.is_none() {
+                                return Err(ComponentError::validation(
+                                    "canon error-context.debug-message requires a realloc canonical option",
+                                ));
+                            }
                             scope.core_funcs.push(Some(CoreFuncType::new(
                                 vec![CoreValType::I32, CoreValType::I32],
                                 Vec::new(),
@@ -2276,7 +2473,10 @@ fn validate_component_in_scope(
                             scope.core_types.push(cloned);
                         }
                         Sort::Core(cs) => scope.push_core_sort(cs),
-                        Sort::Func => scope.funcs += 1,
+                        Sort::Func => {
+                            let cloned = scope.funcs[exp.index as usize].clone();
+                            scope.funcs.push(cloned);
+                        }
                         Sort::Value => scope.values += 1,
                         Sort::Type => {
                             let cloned = scope.types[exp.index as usize].clone();
@@ -2299,7 +2499,7 @@ fn validate_component_in_scope(
 fn export_kind_from_sort(scope: &ValidationScope, sort: Sort, idx: u32) -> InstanceExportKind {
     match sort {
         Sort::Core(_) => InstanceExportKind::CoreModule,
-        Sort::Func => InstanceExportKind::Func,
+        Sort::Func => InstanceExportKind::Func(scope.funcs[idx as usize].clone()),
         Sort::Value => InstanceExportKind::Value,
         Sort::Component => InstanceExportKind::Component,
         Sort::Type => InstanceExportKind::Type(scope.types[idx as usize].clone()),
@@ -2348,7 +2548,7 @@ fn validate_extern_desc_ref(scope: &ValidationScope, desc: ExternDesc) -> Compon
             let kind = scope.types.get(idx as usize).ok_or_else(|| {
                 ComponentError::validation(format!("func extern type {idx} out of bounds"))
             })?;
-            if !matches!(kind, TypeEntryKind::Func) {
+            if !matches!(kind, TypeEntryKind::Func(_)) {
                 return Err(ComponentError::validation(format!(
                     "func extern type {idx} is not a func type"
                 )));
@@ -2394,7 +2594,13 @@ fn apply_extern_desc(scope: &mut ValidationScope, desc: ExternDesc) -> Component
                 .unwrap_or_default();
             scope.core_modules.push(mem_exports);
         }
-        ExternDesc::Func(_) => scope.funcs += 1,
+        ExternDesc::Func(idx) => {
+            let info = match &scope.types[idx as usize] {
+                TypeEntryKind::Func(fi) => Some(fi.clone()),
+                _ => None,
+            };
+            scope.funcs.push(info);
+        }
         ExternDesc::Value(_) => scope.values += 1,
         ExternDesc::Type(TypeBound::SubResource) => {
             scope.types.push(TypeEntryKind::Resource {
@@ -2446,7 +2652,13 @@ fn validate_alias(
             })?;
             let found = shape.get(name).cloned();
             match sort {
-                Sort::Func => scope.funcs += 1,
+                Sort::Func => {
+                    let info = match found {
+                        Some(InstanceExportKind::Func(fi)) => fi,
+                        _ => None,
+                    };
+                    scope.funcs.push(info);
+                }
                 Sort::Value => scope.values += 1,
                 Sort::Component => scope.components += 1,
                 Sort::Instance => {
@@ -2464,7 +2676,10 @@ fn validate_alias(
                             },
                             other => other,
                         },
-                        _ => TypeEntryKind::Defined(DefinedTypeKind::Value),
+                        _ => TypeEntryKind::Defined {
+                            kind: DefinedTypeKind::Value,
+                            info: StaticValInfo::SCALAR,
+                        },
                     };
                     scope.types.push(kind);
                 }
@@ -2509,6 +2724,11 @@ fn validate_alias(
                 &outer[outer.len() - back]
             };
             target.check_sort_index(*sort, *index)?;
+            let cloned_func = if matches!(sort, Sort::Func) {
+                Some(target.funcs[*index as usize].clone())
+            } else {
+                None
+            };
             let cloned_type = if matches!(sort, Sort::Type) {
                 Some(target.types[*index as usize].clone())
             } else {
@@ -2561,7 +2781,7 @@ fn validate_alias(
                     scope.core_types.push(cloned_core_ty.unwrap());
                 }
                 Sort::Core(cs) => scope.push_core_sort(*cs),
-                Sort::Func => scope.funcs += 1,
+                Sort::Func => scope.funcs.push(cloned_func.unwrap()),
                 Sort::Value => scope.values += 1,
                 Sort::Type => scope.types.push(cloned_type.unwrap()),
                 Sort::Component => scope.components += 1,
@@ -2586,8 +2806,14 @@ fn validate_raw_type(
     }
     match ty {
         RawComponentType::Defined(def) => {
-            match def {
-                RawDefinedType::Primitive(_) => {}
+            let (kind, info) = match def {
+                RawDefinedType::Primitive(PrimitiveType::String) => {
+                    (DefinedTypeKind::Value, StaticValInfo::PTR_LEN)
+                }
+                RawDefinedType::Primitive(PrimitiveType::ErrorContext) => {
+                    (DefinedTypeKind::ErrorContext, StaticValInfo::SCALAR)
+                }
+                RawDefinedType::Primitive(_) => (DefinedTypeKind::Value, StaticValInfo::SCALAR),
                 RawDefinedType::Record(fields) => {
                     if fields.is_empty() {
                         return Err(ComponentError::validation(
@@ -2595,14 +2821,19 @@ fn validate_raw_type(
                         ));
                     }
                     let mut seen = HashSet::new();
+                    let mut info = StaticValInfo::default();
                     for (name, vt) in fields {
                         if !seen.insert(name.as_str()) {
                             return Err(ComponentError::validation(format!(
                                 "duplicate record field '{name}'"
                             )));
                         }
-                        scope.check_valtype(*vt)?;
+                        let fi = scope.valtype_info(*vt)?;
+                        info.contains_ptr |= fi.contains_ptr;
+                        info.contains_borrow |= fi.contains_borrow;
+                        info.flat_len = info.flat_len.saturating_add(fi.flat_len);
                     }
+                    (DefinedTypeKind::Value, info)
                 }
                 RawDefinedType::Variant(cases) => {
                     if cases.is_empty() {
@@ -2611,6 +2842,9 @@ fn validate_raw_type(
                         ));
                     }
                     let mut seen = HashSet::new();
+                    let mut contains_ptr = false;
+                    let mut contains_borrow = false;
+                    let mut max_payload_flat = 0usize;
                     for (i, case) in cases.iter().enumerate() {
                         if !seen.insert(case.name.as_str()) {
                             return Err(ComponentError::validation(format!(
@@ -2619,7 +2853,10 @@ fn validate_raw_type(
                             )));
                         }
                         if let Some(vt) = case.ty {
-                            scope.check_valtype(vt)?;
+                            let ci = scope.valtype_info(vt)?;
+                            contains_ptr |= ci.contains_ptr;
+                            contains_borrow |= ci.contains_borrow;
+                            max_payload_flat = max_payload_flat.max(ci.flat_len);
                         }
                         if let Some(r) = case.refines
                             && (r as usize) >= i
@@ -2629,17 +2866,40 @@ fn validate_raw_type(
                             )));
                         }
                     }
+                    (
+                        DefinedTypeKind::Value,
+                        StaticValInfo {
+                            contains_ptr,
+                            contains_borrow,
+                            flat_len: 1usize.saturating_add(max_payload_flat),
+                        },
+                    )
                 }
-                RawDefinedType::List(elem) => scope.check_valtype(*elem)?,
+                RawDefinedType::List(elem) => {
+                    let ei = scope.valtype_info(*elem)?;
+                    (
+                        DefinedTypeKind::Value,
+                        StaticValInfo {
+                            contains_ptr: true,
+                            contains_borrow: ei.contains_borrow,
+                            flat_len: 2,
+                        },
+                    )
+                }
                 RawDefinedType::Tuple(elems) => {
                     if elems.is_empty() {
                         return Err(ComponentError::validation(
                             "tuple type must have at least one element",
                         ));
                     }
+                    let mut info = StaticValInfo::default();
                     for &vt in elems {
-                        scope.check_valtype(vt)?;
+                        let ei = scope.valtype_info(vt)?;
+                        info.contains_ptr |= ei.contains_ptr;
+                        info.contains_borrow |= ei.contains_borrow;
+                        info.flat_len = info.flat_len.saturating_add(ei.flat_len);
                     }
+                    (DefinedTypeKind::Value, info)
                 }
                 RawDefinedType::Flags(labels) => {
                     if labels.is_empty() {
@@ -2655,6 +2915,14 @@ fn validate_raw_type(
                             )));
                         }
                     }
+                    (
+                        DefinedTypeKind::Value,
+                        StaticValInfo {
+                            contains_ptr: false,
+                            contains_borrow: false,
+                            flat_len: labels.len().div_ceil(32),
+                        },
+                    )
                 }
                 RawDefinedType::Enum(cases) => {
                     if cases.is_empty() {
@@ -2670,17 +2938,39 @@ fn validate_raw_type(
                             )));
                         }
                     }
+                    (DefinedTypeKind::Value, StaticValInfo::SCALAR)
                 }
-                RawDefinedType::Option(inner) => scope.check_valtype(*inner)?,
+                RawDefinedType::Option(inner) => {
+                    let ii = scope.valtype_info(*inner)?;
+                    (
+                        DefinedTypeKind::Value,
+                        StaticValInfo {
+                            contains_ptr: ii.contains_ptr,
+                            contains_borrow: ii.contains_borrow,
+                            flat_len: 1usize.saturating_add(ii.flat_len),
+                        },
+                    )
+                }
                 RawDefinedType::Result { ok, err } => {
-                    if let Some(vt) = ok {
-                        scope.check_valtype(*vt)?;
-                    }
-                    if let Some(vt) = err {
-                        scope.check_valtype(*vt)?;
-                    }
+                    let ok_i = ok.map(|vt| scope.valtype_info(vt)).transpose()?;
+                    let err_i = err.map(|vt| scope.valtype_info(vt)).transpose()?;
+                    let contains_ptr = ok_i.is_some_and(|i| i.contains_ptr)
+                        || err_i.is_some_and(|i| i.contains_ptr);
+                    let contains_borrow = ok_i.is_some_and(|i| i.contains_borrow)
+                        || err_i.is_some_and(|i| i.contains_borrow);
+                    let max_flat = ok_i
+                        .map_or(0, |i| i.flat_len)
+                        .max(err_i.map_or(0, |i| i.flat_len));
+                    (
+                        DefinedTypeKind::Value,
+                        StaticValInfo {
+                            contains_ptr,
+                            contains_borrow,
+                            flat_len: 1usize.saturating_add(max_flat),
+                        },
+                    )
                 }
-                RawDefinedType::Own(idx) | RawDefinedType::Borrow(idx) => {
+                RawDefinedType::Own(idx) => {
                     if !matches!(
                         scope.types.get(*idx as usize),
                         Some(TypeEntryKind::Resource { .. })
@@ -2689,52 +2979,84 @@ fn validate_raw_type(
                             "own/borrow type index {idx} does not refer to a resource type"
                         )));
                     }
+                    (DefinedTypeKind::Value, StaticValInfo::SCALAR)
+                }
+                RawDefinedType::Borrow(idx) => {
+                    if !matches!(
+                        scope.types.get(*idx as usize),
+                        Some(TypeEntryKind::Resource { .. })
+                    ) {
+                        return Err(ComponentError::validation(format!(
+                            "own/borrow type index {idx} does not refer to a resource type"
+                        )));
+                    }
+                    (DefinedTypeKind::Value, StaticValInfo::BORROW)
                 }
                 RawDefinedType::Future(payload) => {
-                    if let Some(vt) = payload {
-                        scope.check_valtype(*vt)?;
+                    let pinfo = payload.map(|vt| scope.valtype_info(vt)).transpose()?;
+                    if pinfo.is_some_and(|i| i.contains_borrow) {
+                        return Err(ComponentError::validation(
+                            "future payload type cannot transitively contain a borrow handle",
+                        ));
                     }
-                    return Ok(TypeEntryKind::Defined(DefinedTypeKind::Future));
+                    (DefinedTypeKind::Future(pinfo), StaticValInfo::SCALAR)
                 }
                 RawDefinedType::Stream(payload) => {
-                    if let Some(vt) = payload {
-                        scope.check_valtype(*vt)?;
+                    let pinfo = payload.map(|vt| scope.valtype_info(vt)).transpose()?;
+                    if pinfo.is_some_and(|i| i.contains_borrow) {
+                        return Err(ComponentError::validation(
+                            "stream payload type cannot transitively contain a borrow handle",
+                        ));
                     }
-                    return Ok(TypeEntryKind::Defined(DefinedTypeKind::Stream));
+                    (DefinedTypeKind::Stream(pinfo), StaticValInfo::SCALAR)
                 }
                 RawDefinedType::ErrorContext => {
-                    return Ok(TypeEntryKind::Defined(DefinedTypeKind::ErrorContext));
+                    (DefinedTypeKind::ErrorContext, StaticValInfo::SCALAR)
                 }
-            }
-            if matches!(def, RawDefinedType::Primitive(PrimitiveType::ErrorContext)) {
-                Ok(TypeEntryKind::Defined(DefinedTypeKind::ErrorContext))
-            } else {
-                Ok(TypeEntryKind::Defined(DefinedTypeKind::Value))
-            }
+            };
+            Ok(TypeEntryKind::Defined { kind, info })
         }
         RawComponentType::Func(func) => {
             let mut seen = HashSet::new();
+            let mut params_contain_ptr = false;
+            let mut params_flat_len = 0usize;
             for (name, vt) in &func.params {
                 if !seen.insert(name.as_str()) {
                     return Err(ComponentError::validation(format!(
                         "duplicate function parameter '{name}'"
                     )));
                 }
-                scope.check_valtype(*vt)?;
+                let pi = scope.valtype_info(*vt)?;
+                params_contain_ptr |= pi.contains_ptr;
+                params_flat_len = params_flat_len.saturating_add(pi.flat_len);
             }
-            if let Some(vt) = func.result {
-                scope.check_valtype(vt)?;
-            }
+            let mut result_info = if let Some(vt) = func.result {
+                Some(scope.valtype_info(vt)?)
+            } else {
+                None
+            };
             let mut seen_res = HashSet::new();
-            for (name, vt) in &func.named_results {
-                if !seen_res.insert(name.as_str()) {
-                    return Err(ComponentError::validation(format!(
-                        "duplicate function named result '{name}'"
-                    )));
+            if !func.named_results.is_empty() {
+                let mut combined = StaticValInfo::default();
+                for (name, vt) in &func.named_results {
+                    if !seen_res.insert(name.as_str()) {
+                        return Err(ComponentError::validation(format!(
+                            "duplicate function named result '{name}'"
+                        )));
+                    }
+                    let ri = scope.valtype_info(*vt)?;
+                    combined.contains_ptr |= ri.contains_ptr;
+                    combined.contains_borrow |= ri.contains_borrow;
+                    combined.flat_len = combined.flat_len.saturating_add(ri.flat_len);
                 }
-                scope.check_valtype(*vt)?;
+                result_info = Some(combined);
             }
-            Ok(TypeEntryKind::Func)
+            Ok(TypeEntryKind::Func(StaticFuncInfo {
+                is_async: func.is_async,
+                params_contain_ptr,
+                params_flat_len,
+                result: result_info,
+            }))
         }
         RawComponentType::Resource { rep, dtor } => {
             if *rep != CoreValType::I32 {
@@ -2922,7 +3244,13 @@ fn instance_export_kind_for_desc(
     validate_extern_desc_ref(scope, desc)?;
     Ok(match desc {
         ExternDesc::CoreModule(_) => InstanceExportKind::CoreModule,
-        ExternDesc::Func(_) => InstanceExportKind::Func,
+        ExternDesc::Func(idx) => {
+            let info = match &scope.types[idx as usize] {
+                TypeEntryKind::Func(fi) => Some(fi.clone()),
+                _ => None,
+            };
+            InstanceExportKind::Func(info)
+        }
         ExternDesc::Value(_) => InstanceExportKind::Value,
         ExternDesc::Component(_) => InstanceExportKind::Component,
         ExternDesc::Type(TypeBound::SubResource) => {

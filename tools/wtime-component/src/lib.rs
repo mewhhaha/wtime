@@ -52,8 +52,9 @@ pub mod wasi_p2;
 pub mod wit;
 
 pub use async_abi::{
-    AsyncEventCode, AsyncResultCode, AsyncStateTable, DEFAULT_MAX_ASYNC_BUFFERED_ITEMS,
-    DEFAULT_MAX_ASYNC_HANDLES, DEFAULT_MAX_ERROR_CONTEXT_BYTES, SubtaskState, WaitableEvent,
+    AsyncEventCode, AsyncResultCode, AsyncStateTable, AsyncTransferJournal,
+    DEFAULT_MAX_ASYNC_BUFFERED_ITEMS, DEFAULT_MAX_ASYNC_HANDLES, DEFAULT_MAX_ERROR_CONTEXT_BYTES,
+    FutureWritePlan, HOST_ASYNC_INSTANCE_ID, StreamWritePlan, SubtaskState, WaitableEvent,
     pack_handle_pair, unpack_handle_pair,
 };
 pub use binary::{
@@ -61,10 +62,10 @@ pub use binary::{
     decode_component, validate_async_builtin_options, validate_canon_options, validate_component,
 };
 pub use canon::{
-    CanonRuntimeOptions, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, alignment, byte_size,
-    core_func_type_for_async_lift, core_func_type_for_async_lower, core_func_type_for_lift,
-    core_func_type_for_lower, core_func_type_for_post_return, core_func_type_for_task_return,
-    flat_types,
+    CanonRuntimeOptions, MAX_FLAT_ASYNC_PARAMS, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, TransferJournal,
+    alignment, byte_size, core_func_type_for_async_lift, core_func_type_for_async_lower,
+    core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
+    core_func_type_for_task_return, flat_types,
 };
 pub use instance::{
     Component, ComponentExport, ComponentFunc, ComponentInstance, ComponentInstanceBag,

@@ -2289,7 +2289,7 @@ impl<P: ComponentLower, R: ComponentLift> TypedComponentFunc<P, R> {
                 "TypedComponentFunc requires a canon-lifted guest component function",
             )));
         };
-        if *is_async {
+        if *is_async || ty.is_async {
             return Err(component_err(ComponentError::link(
                 "TypedComponentFunc does not support async canon lift (task.return) functions; use call_async instead",
             )));

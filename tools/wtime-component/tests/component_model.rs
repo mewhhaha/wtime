@@ -1031,6 +1031,7 @@ fn canonical_abi_roundtrip_all_types_and_string_encodings() {
             realloc: Some(realloc),
             post_return: None,
             limits: ComponentLimits::default(),
+            ..CanonRuntimeOptions::default()
         };
         for sample in ["", "hello world", "café naïve", "rust 🦀 wasm 🚀"] {
             let mut scope = CallBorrowScope::new();
@@ -1066,6 +1067,7 @@ fn canonical_abi_roundtrip_all_types_and_string_encodings() {
         realloc: Some(realloc),
         post_return: None,
         limits: ComponentLimits::default(),
+        ..CanonRuntimeOptions::default()
     };
 
     let color_enum = ValType::Enum(vec!["red".into(), "green".into(), "blue".into()]);
@@ -1877,7 +1879,7 @@ fn wit_parser_parses_wasi_p2_interfaces_and_worlds() {
     let ComponentType::Component { imports, exports } = doc.world("io-world").unwrap() else {
         panic!()
     };
-    assert!(imports.contains_key("streams"));
+    assert!(imports.contains_key("wasi:io/streams@0.2.0"));
     assert!(exports.contains_key("run"));
 
     // Also parse filesystem-like records, enums, flags, escaped %type keyword, constructor & static func
@@ -3223,6 +3225,7 @@ fn canon_overflowing_list_and_string_pointers_trap_cleanly_without_wrapping() {
         realloc: Some(bad_realloc),
         post_return: None,
         limits: ComponentLimits::default(),
+        ..CanonRuntimeOptions::default()
     };
     let res = Arc::new(Mutex::new(ResourceTable::default()));
     let mut scope = CallBorrowScope::new();

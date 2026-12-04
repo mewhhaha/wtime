@@ -97,8 +97,8 @@ pub use async_rt::{
     block_on, run_concurrent,
 };
 pub use canon::{
-    MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, NativeCanonOptions, alignment, byte_size,
-    core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
+    MAX_FLAT_ASYNC_PARAMS, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, NativeCanonOptions, alignment,
+    byte_size, core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
     core_func_type_to_aot, ensure_memory32, flat_types,
 };
 pub use instance::{
@@ -139,8 +139,9 @@ pub use wtime_component::{
     ActiveCallScope, AsyncEventCode, AsyncResultCode, AsyncStateTable, COMPONENT_HEADER,
     CallBorrowScope, Component, ComponentError, ComponentErrorKind, ComponentFuncType,
     ComponentLimits, ComponentResult, ComponentType, ComponentVal, DecodedComponent,
-    DecodedSection, HostDestructor, PendingDtor, PendingHostDtor, ResourceHandle, ResourceTable,
-    ResourceTypeId, StringEncoding, SubtaskState, ValType, VariantCase, WaitableEvent, WasiP2Types,
+    DecodedSection, FutureWritePlan, HOST_ASYNC_INSTANCE_ID, HostDestructor, PendingDtor,
+    PendingHostDtor, ResourceHandle, ResourceTable, ResourceTypeId, StreamWritePlan,
+    StringEncoding, SubtaskState, ValType, VariantCase, WaitableEvent, WasiP2Types,
     fresh_resource_type_id, pack_handle_pair, unpack_handle_pair, wit,
 };
 pub use wtime_wasi_host::{DirPerms, FilePerms, WasiExit, WasiHostCtx, WasiHostCtxBuilder};

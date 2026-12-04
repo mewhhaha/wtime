@@ -10,15 +10,20 @@ use std::sync::{Arc, Mutex};
 use wtime_runtime::{External, ExternalType, Func, Memory, RunOutcome, Store, Value};
 use wtime_types::{FuncType as CoreFuncType, IndexType, ValType as CoreValType};
 
+use crate::async_abi::{AsyncStateTable, AsyncTransferJournal, HOST_ASYNC_INSTANCE_ID};
 use crate::resource::{CallBorrowScope, ResourceTable};
 use crate::types::{
-    ComponentError, ComponentFuncType, ComponentLimits, ComponentResult, StringEncoding, ValType,
-    VariantCase,
+    ComponentError, ComponentFuncType, ComponentLimits, ComponentResult, ResourceTypeId,
+    StringEncoding, ValType, VariantCase,
 };
 use crate::value::ComponentVal;
 
 /// Maximum number of flat core WebAssembly parameters before spilling to a linear-memory tuple.
 pub const MAX_FLAT_PARAMS: usize = 16;
+
+/// Maximum number of flat core WebAssembly parameters for async `canon lower` before spilling to a
+/// linear-memory tuple (`4` per Component Model Async `CanonicalABI.md`).
+pub const MAX_FLAT_ASYNC_PARAMS: usize = 4;
 
 /// Maximum number of flat core WebAssembly results before spilling to a linear-memory return area.
 pub const MAX_FLAT_RESULTS: usize = 1;
@@ -26,6 +31,67 @@ pub const MAX_FLAT_RESULTS: usize = 1;
 const LATIN1_UTF16_FLAG: u32 = 1 << 31;
 const CANON_F32_NAN: u32 = 0x7fc0_0000;
 const CANON_F64_NAN: u64 = 0x7ff8_0000_0000_0000;
+
+/// Rollback journal for owned resources (`own<R>`) and async handles (`future`, `stream`,
+/// `error-context`) transferred during a single lifting or lowering operation.
+#[derive(Clone, Debug, Default)]
+pub struct TransferJournal {
+    own_transfers: Vec<(ResourceTypeId, u32, u32)>,
+    async_transfers: AsyncTransferJournal,
+}
+
+impl TransferJournal {
+    /// Creates an empty rollback journal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if no transfers have been recorded.
+    pub fn is_empty(&self) -> bool {
+        self.own_transfers.is_empty() && self.async_transfers.is_empty()
+    }
+
+    /// Records an `own<R>` handle transfer so it can be restored on failure.
+    pub fn record_own(&mut self, type_id: ResourceTypeId, old_table_id: u32, new_table_id: u32) {
+        self.own_transfers
+            .push((type_id, old_table_id, new_table_id));
+    }
+
+    /// Mutable access to the nested async-handle transfer journal.
+    pub fn async_mut(&mut self) -> &mut AsyncTransferJournal {
+        &mut self.async_transfers
+    }
+
+    /// Appends all entries from `other` into this journal.
+    pub fn extend_from(&mut self, mut other: Self) {
+        self.own_transfers.append(&mut other.own_transfers);
+        self.async_transfers.extend_from(other.async_transfers);
+    }
+
+    /// Commits all recorded transfers, clearing the journal without rolling back.
+    pub fn commit(&mut self) {
+        self.own_transfers.clear();
+        self.async_transfers.commit();
+    }
+
+    /// Rolls back all recorded resource and async handle transfers in reverse order.
+    pub fn rollback(
+        &mut self,
+        resources: &Arc<Mutex<ResourceTable>>,
+        async_state: Option<&Arc<Mutex<AsyncStateTable>>>,
+    ) {
+        if let Ok(mut guard) = resources.lock() {
+            while let Some((type_id, old_id, new_id)) = self.own_transfers.pop() {
+                guard.rollback_transfer_own(type_id, old_id, new_id);
+            }
+        }
+        if let Some(table) = async_state
+            && let Ok(mut guard) = table.lock()
+        {
+            self.async_transfers.rollback(&mut guard);
+        }
+    }
+}
 
 /// Runtime binding of Canonical ABI options resolved to store handles.
 #[derive(Clone)]
@@ -40,6 +106,11 @@ pub struct CanonRuntimeOptions {
     pub post_return: Option<Func>,
     /// Safety limits enforced on string/list allocations.
     pub limits: ComponentLimits,
+    /// Optional shared Component Model Async handle table for validating/transferring `future`,
+    /// `stream`, and `error-context` handles during lifting and lowering.
+    pub async_state: Option<Arc<Mutex<AsyncStateTable>>>,
+    /// Per-instance async handle namespace ID for the guest instance associated with these options.
+    pub async_instance_id: u64,
 }
 
 impl Default for CanonRuntimeOptions {
@@ -50,6 +121,8 @@ impl Default for CanonRuntimeOptions {
             realloc: None,
             post_return: None,
             limits: ComponentLimits::default(),
+            async_state: None,
+            async_instance_id: HOST_ASYNC_INSTANCE_ID,
         }
     }
 }
@@ -395,21 +468,22 @@ pub fn core_func_type_for_async_lift(
 
 /// Computes the core WebAssembly function signature exposed by an async `canon lower` of `func_ty`.
 ///
-/// Flattened parameters (or a single spilled `i32` pointer) are followed by an optional `i32`
-/// return pointer whenever `func_ty.result` is present, and the call returns a packed `i32`
-/// subtask status/handle code.
+/// Flattened parameters (at most [`MAX_FLAT_ASYNC_PARAMS`], or a single spilled `i32` pointer) are
+/// followed by an optional `i32` return pointer whenever `func_ty.result` flattens to one or more
+/// core slots, and the call returns a packed `i32` subtask status/handle code.
 pub fn core_func_type_for_async_lower(func_ty: &ComponentFuncType) -> CoreFuncType {
     let flat_params: Vec<CoreValType> = func_ty
         .params
         .iter()
         .flat_map(|(_, t)| flat_types(t))
         .collect();
-    let mut params = if flat_params.len() > MAX_FLAT_PARAMS {
+    let mut params = if flat_params.len() > MAX_FLAT_ASYNC_PARAMS {
         vec![CoreValType::I32]
     } else {
         flat_params
     };
-    if func_ty.result.is_some() {
+    let flat_results = func_ty.result.as_ref().map_or_else(Vec::new, flat_types);
+    if !flat_results.is_empty() {
         params.push(CoreValType::I32);
     }
     CoreFuncType::new(params, vec![CoreValType::I32])
@@ -449,6 +523,7 @@ pub fn invoke_lifted(
     }
 
     let mut borrow_guard = crate::resource::ActiveCallScope::new(Arc::clone(resources));
+    let mut lower_journal = TransferJournal::new();
 
     let flat_param_types: Vec<CoreValType> = func_ty
         .params
@@ -462,32 +537,47 @@ pub fn invoke_lifted(
         let tuple_val = ComponentVal::Tuple(args.to_vec());
         let size = byte_size(&tuple_ty)?;
         let align = alignment(&tuple_ty);
-        let ptr = alloc_guest(store, opts, align, size)?;
-        store_to_memory(
+        let ptr = match alloc_guest(store, opts, align, size) {
+            Ok(p) => p,
+            Err(e) => {
+                lower_journal.rollback(resources, opts.async_state.as_ref());
+                return Err(e);
+            }
+        };
+        if let Err(e) = store_to_memory_journaled(
             store,
             opts,
             resources,
             borrow_guard.scope_mut(),
+            &mut lower_journal,
             ptr,
             &tuple_ty,
             &tuple_val,
-        )?;
+        ) {
+            lower_journal.rollback(resources, opts.async_state.as_ref());
+            return Err(e);
+        }
         vec![Value::I32(ptr as i32)]
     } else {
         let mut out = Vec::with_capacity(flat_param_types.len());
         for ((_, ty), val) in func_ty.params.iter().zip(args.iter()) {
-            lower_flat(
+            if let Err(e) = lower_flat_journaled(
                 store,
                 opts,
                 resources,
                 borrow_guard.scope_mut(),
+                &mut lower_journal,
                 ty,
                 val,
                 &mut out,
-            )?;
+            ) {
+                lower_journal.rollback(resources, opts.async_state.as_ref());
+                return Err(e);
+            }
         }
         out
     };
+    lower_journal.commit();
 
     let outcome = store.invoke(core_func, &core_args)?;
     let raw_results = match outcome {
@@ -585,21 +675,93 @@ pub fn lift_lowered_args(
     borrow_scope: &mut CallBorrowScope,
     core_args: &[Value],
 ) -> ComponentResult<(Vec<ComponentVal>, Option<u32>)> {
+    let mut journal = TransferJournal::new();
+    match lift_lowered_args_with_limit(
+        store,
+        func_ty,
+        opts,
+        resources,
+        borrow_scope,
+        &mut journal,
+        core_args,
+        MAX_FLAT_PARAMS,
+        false,
+    ) {
+        Ok(res) => {
+            journal.commit();
+            Ok(res)
+        }
+        Err(e) => {
+            journal.rollback(resources, opts.async_state.as_ref());
+            Err(e)
+        }
+    }
+}
+
+/// Lifts core arguments for an async `canon lower` call using [`MAX_FLAT_ASYNC_PARAMS`] and a
+/// trailing `retptr` iff `func_ty.result` flattens to one or more core slots, recording all
+/// handle transfers in `journal` so the caller can roll back on pre-call failure.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lift_async_lowered_args_journaled(
+    store: &Store,
+    func_ty: &ComponentFuncType,
+    opts: &CanonRuntimeOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
+    core_args: &[Value],
+) -> ComponentResult<(Vec<ComponentVal>, Option<u32>)> {
+    lift_lowered_args_with_limit(
+        store,
+        func_ty,
+        opts,
+        resources,
+        borrow_scope,
+        journal,
+        core_args,
+        MAX_FLAT_ASYNC_PARAMS,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_lowered_args_with_limit(
+    store: &Store,
+    func_ty: &ComponentFuncType,
+    opts: &CanonRuntimeOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
+    core_args: &[Value],
+    max_flat_params: usize,
+    is_async_lower: bool,
+) -> ComponentResult<(Vec<ComponentVal>, Option<u32>)> {
     let flat_param_types: Vec<CoreValType> = func_ty
         .params
         .iter()
         .flat_map(|(_, t)| flat_types(t))
         .collect();
     let flat_res_types = func_ty.result.as_ref().map_or_else(Vec::new, flat_types);
-    let spilled_result = flat_res_types.len() > MAX_FLAT_RESULTS;
+    let has_retptr = if is_async_lower {
+        !flat_res_types.is_empty()
+    } else {
+        flat_res_types.len() > MAX_FLAT_RESULTS
+    };
 
     let mut cursor = FlatCursor::new(core_args);
-    let args = if flat_param_types.len() > MAX_FLAT_PARAMS {
+    let args = if flat_param_types.len() > max_flat_params {
         let ptr = expect_i32(cursor.next_val()?)? as u32;
         let param_tys: Vec<ValType> = func_ty.params.iter().map(|(_, t)| t.clone()).collect();
         let tuple_ty = ValType::Tuple(param_tys);
-        let ComponentVal::Tuple(elems) =
-            load_from_memory(store, opts, resources, borrow_scope, ptr, &tuple_ty)?
+        let ComponentVal::Tuple(elems) = load_from_memory_journaled(
+            store,
+            opts,
+            resources,
+            borrow_scope,
+            journal,
+            ptr,
+            &tuple_ty,
+        )?
         else {
             unreachable!()
         };
@@ -607,11 +769,12 @@ pub fn lift_lowered_args(
     } else {
         let mut out = Vec::with_capacity(func_ty.params.len());
         for (_, ty) in &func_ty.params {
-            out.push(lift_flat(
+            out.push(lift_flat_journaled(
                 store,
                 opts,
                 resources,
                 borrow_scope,
+                journal,
                 ty,
                 &mut cursor,
             )?);
@@ -619,13 +782,26 @@ pub fn lift_lowered_args(
         out
     };
 
-    let retptr = if spilled_result {
+    let retptr = if has_retptr {
         Some(expect_i32(cursor.next_val()?)? as u32)
     } else {
         None
     };
     cursor.ensure_empty()?;
     Ok((args, retptr))
+}
+
+/// Validates guest buffer alignment and bounds against `opts.memory` before mutating async state.
+pub(crate) fn check_aligned_range_opts(
+    store: &Store,
+    opts: &CanonRuntimeOptions,
+    ptr: u32,
+    align: u32,
+    size: u32,
+) -> ComponentResult<Memory> {
+    let mem = require_memory(store, opts)?;
+    check_aligned_range(store, mem, ptr, align, size)?;
+    Ok(mem)
 }
 
 /// Lowers the result of a `canon lower` call back into guest core return values or `retptr`.
@@ -723,6 +899,36 @@ pub fn lift_flat(
     ty: &ValType,
     cursor: &mut FlatCursor<'_>,
 ) -> ComponentResult<ComponentVal> {
+    let mut journal = TransferJournal::new();
+    match lift_flat_journaled(
+        store,
+        opts,
+        resources,
+        borrow_scope,
+        &mut journal,
+        ty,
+        cursor,
+    ) {
+        Ok(v) => {
+            journal.commit();
+            Ok(v)
+        }
+        Err(e) => {
+            journal.rollback(resources, opts.async_state.as_ref());
+            Err(e)
+        }
+    }
+}
+
+pub(crate) fn lift_flat_journaled(
+    store: &Store,
+    opts: &CanonRuntimeOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
+    ty: &ValType,
+    cursor: &mut FlatCursor<'_>,
+) -> ComponentResult<ComponentVal> {
     match ty {
         ValType::Bool => Ok(ComponentVal::Bool(expect_i32(cursor.next_val()?)? != 0)),
         ValType::S8 => Ok(ComponentVal::S8(expect_i32(cursor.next_val()?)? as i8)),
@@ -755,13 +961,30 @@ pub fn lift_flat(
         ValType::List(elem_ty) => {
             let ptr = expect_i32(cursor.next_val()?)? as u32;
             let len = expect_i32(cursor.next_val()?)? as u32;
-            let items = load_list(store, opts, resources, borrow_scope, ptr, len, elem_ty)?;
+            let items = load_list_journaled(
+                store,
+                opts,
+                resources,
+                borrow_scope,
+                journal,
+                ptr,
+                len,
+                elem_ty,
+            )?;
             Ok(ComponentVal::List(items))
         }
         ValType::Record(fields) => {
             let mut out = Vec::with_capacity(fields.len());
             for (name, fty) in fields {
-                let v = lift_flat(store, opts, resources, borrow_scope, fty, cursor)?;
+                let v = lift_flat_journaled(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    journal,
+                    fty,
+                    cursor,
+                )?;
                 out.push((name.clone(), v));
             }
             Ok(ComponentVal::Record(out))
@@ -769,11 +992,12 @@ pub fn lift_flat(
         ValType::Tuple(elems) => {
             let mut out = Vec::with_capacity(elems.len());
             for ety in elems {
-                out.push(lift_flat(
+                out.push(lift_flat_journaled(
                     store,
                     opts,
                     resources,
                     borrow_scope,
+                    journal,
                     ety,
                     cursor,
                 )?);
@@ -826,6 +1050,7 @@ pub fn lift_flat(
                 opts,
                 resources,
                 borrow_scope,
+                journal,
                 case.ty.as_ref(),
                 &joined,
                 &raw,
@@ -851,6 +1076,7 @@ pub fn lift_flat(
                         opts,
                         resources,
                         borrow_scope,
+                        journal,
                         Some(inner.as_ref()),
                         &joined,
                         &raw,
@@ -876,6 +1102,7 @@ pub fn lift_flat(
                         opts,
                         resources,
                         borrow_scope,
+                        journal,
                         ok.as_deref(),
                         &joined,
                         &raw,
@@ -888,6 +1115,7 @@ pub fn lift_flat(
                         opts,
                         resources,
                         borrow_scope,
+                        journal,
                         err.as_deref(),
                         &joined,
                         &raw,
@@ -905,6 +1133,7 @@ pub fn lift_flat(
                 .lock()
                 .map_err(|_| ComponentError::resource("resource table lock poisoned"))?
                 .transfer_own(*type_id, raw_handle)?;
+            journal.record_own(*type_id, raw_handle, handle.table_id);
             Ok(ComponentVal::Own(handle))
         }
         ValType::Borrow(type_id) => {
@@ -916,19 +1145,31 @@ pub fn lift_flat(
             borrow_scope.record_direct_lend(owner_id);
             Ok(ComponentVal::Borrow(handle))
         }
-        ValType::Future(_) => Ok(ComponentVal::Future(expect_i32(cursor.next_val()?)? as u32)),
-        ValType::Stream(_) => Ok(ComponentVal::Stream(expect_i32(cursor.next_val()?)? as u32)),
-        ValType::ErrorContext => Ok(ComponentVal::ErrorContext(
-            expect_i32(cursor.next_val()?)? as u32
-        )),
+        ValType::Future(elem) => {
+            let raw_handle = expect_i32(cursor.next_val()?)? as u32;
+            let moved = lift_future_handle(opts, journal, elem.as_deref(), raw_handle)?;
+            Ok(ComponentVal::Future(moved))
+        }
+        ValType::Stream(elem) => {
+            let raw_handle = expect_i32(cursor.next_val()?)? as u32;
+            let moved = lift_stream_handle(opts, journal, elem.as_deref(), raw_handle)?;
+            Ok(ComponentVal::Stream(moved))
+        }
+        ValType::ErrorContext => {
+            let raw_handle = expect_i32(cursor.next_val()?)? as u32;
+            let cloned = lift_error_context_handle(opts, journal, raw_handle)?;
+            Ok(ComponentVal::ErrorContext(cloned))
+        }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lift_variant_flat_payload(
     store: &Store,
     opts: &CanonRuntimeOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
     payload_ty: Option<&ValType>,
     joined: &[CoreValType],
     raw: &[Value],
@@ -942,7 +1183,7 @@ fn lift_variant_flat_payload(
         coerced.push(coerce_flat_from_joined(raw[i], joined[i], dst_ty)?);
     }
     let mut sub = FlatCursor::new(&coerced);
-    let v = lift_flat(store, opts, resources, borrow_scope, ty, &mut sub)?;
+    let v = lift_flat_journaled(store, opts, resources, borrow_scope, journal, ty, &mut sub)?;
     sub.ensure_empty()?;
     Ok(Some(v))
 }
@@ -953,6 +1194,39 @@ pub fn lower_flat(
     opts: &CanonRuntimeOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    ty: &ValType,
+    val: &ComponentVal,
+    out: &mut Vec<Value>,
+) -> ComponentResult<()> {
+    let mut journal = TransferJournal::new();
+    match lower_flat_journaled(
+        store,
+        opts,
+        resources,
+        borrow_scope,
+        &mut journal,
+        ty,
+        val,
+        out,
+    ) {
+        Ok(()) => {
+            journal.commit();
+            Ok(())
+        }
+        Err(e) => {
+            journal.rollback(resources, opts.async_state.as_ref());
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lower_flat_journaled(
+    store: &mut Store,
+    opts: &CanonRuntimeOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
     ty: &ValType,
     val: &ComponentVal,
     out: &mut Vec<Value>,
@@ -976,7 +1250,15 @@ pub fn lower_flat(
             out.push(Value::I32(len as i32));
         }
         (ValType::List(elem_ty), ComponentVal::List(items)) => {
-            let (ptr, len) = store_list(store, opts, resources, borrow_scope, elem_ty, items)?;
+            let (ptr, len) = store_list_journaled(
+                store,
+                opts,
+                resources,
+                borrow_scope,
+                journal,
+                elem_ty,
+                items,
+            )?;
             out.push(Value::I32(ptr as i32));
             out.push(Value::I32(len as i32));
         }
@@ -990,7 +1272,16 @@ pub fn lower_flat(
                         "record field name mismatch: expected '{expected_name}', got '{got_name}'"
                     )));
                 }
-                lower_flat(store, opts, resources, borrow_scope, fty, fval, out)?;
+                lower_flat_journaled(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    journal,
+                    fty,
+                    fval,
+                    out,
+                )?;
             }
         }
         (ValType::Tuple(elems), ComponentVal::Tuple(vals)) => {
@@ -998,7 +1289,16 @@ pub fn lower_flat(
                 return Err(ComponentError::canon("tuple element count mismatch"));
             }
             for (ety, eval) in elems.iter().zip(vals.iter()) {
-                lower_flat(store, opts, resources, borrow_scope, ety, eval, out)?;
+                lower_flat_journaled(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    journal,
+                    ety,
+                    eval,
+                    out,
+                )?;
             }
         }
         (ValType::Flags(labels), ComponentVal::Flags(words)) => {
@@ -1040,6 +1340,7 @@ pub fn lower_flat(
                 opts,
                 resources,
                 borrow_scope,
+                journal,
                 case.ty.as_ref(),
                 payload.as_deref(),
                 &joined,
@@ -1062,6 +1363,7 @@ pub fn lower_flat(
                         opts,
                         resources,
                         borrow_scope,
+                        journal,
                         Some(inner.as_ref()),
                         Some(v.as_ref()),
                         &joined,
@@ -1080,6 +1382,7 @@ pub fn lower_flat(
                         opts,
                         resources,
                         borrow_scope,
+                        journal,
                         ok.as_deref(),
                         v.as_deref(),
                         &joined,
@@ -1093,6 +1396,7 @@ pub fn lower_flat(
                         opts,
                         resources,
                         borrow_scope,
+                        journal,
                         err.as_deref(),
                         v.as_deref(),
                         &joined,
@@ -1111,6 +1415,7 @@ pub fn lower_flat(
                 .lock()
                 .map_err(|_| ComponentError::resource("resource table lock poisoned"))?
                 .transfer_own(*type_id, h.table_id)?;
+            journal.record_own(*type_id, h.table_id, transferred.table_id);
             out.push(Value::I32(transferred.table_id as i32));
         }
         (ValType::Borrow(type_id), ComponentVal::Borrow(h) | ComponentVal::Own(h)) => {
@@ -1122,10 +1427,17 @@ pub fn lower_flat(
             let core_val = lower_borrow_handle(resources, borrow_scope, *type_id, h.table_id)?;
             out.push(Value::I32(core_val as i32));
         }
-        (ValType::Future(_), ComponentVal::Future(h))
-        | (ValType::Stream(_), ComponentVal::Stream(h))
-        | (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
-            out.push(Value::I32(*h as i32));
+        (ValType::Future(elem), ComponentVal::Future(h)) => {
+            let moved = lower_future_handle(opts, journal, elem.as_deref(), *h)?;
+            out.push(Value::I32(moved as i32));
+        }
+        (ValType::Stream(elem), ComponentVal::Stream(h)) => {
+            let moved = lower_stream_handle(opts, journal, elem.as_deref(), *h)?;
+            out.push(Value::I32(moved as i32));
+        }
+        (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
+            let cloned = lower_error_context_handle(opts, journal, *h)?;
+            out.push(Value::I32(cloned as i32));
         }
         _ => {
             return Err(ComponentError::canon(format!(
@@ -1142,6 +1454,7 @@ fn lower_variant_flat_payload(
     opts: &CanonRuntimeOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
     payload_ty: Option<&ValType>,
     payload_val: Option<&ComponentVal>,
     joined: &[CoreValType],
@@ -1151,7 +1464,16 @@ fn lower_variant_flat_payload(
     let src_types = match (payload_ty, payload_val) {
         (None, None) => Vec::new(),
         (Some(ty), Some(val)) => {
-            lower_flat(store, opts, resources, borrow_scope, ty, val, &mut lowered)?;
+            lower_flat_journaled(
+                store,
+                opts,
+                resources,
+                borrow_scope,
+                journal,
+                ty,
+                val,
+                &mut lowered,
+            )?;
             flat_types(ty)
         }
         _ => {
@@ -1205,6 +1527,28 @@ pub fn load_from_memory(
     ptr: u32,
     ty: &ValType,
 ) -> ComponentResult<ComponentVal> {
+    let mut journal = TransferJournal::new();
+    match load_from_memory_journaled(store, opts, resources, borrow_scope, &mut journal, ptr, ty) {
+        Ok(v) => {
+            journal.commit();
+            Ok(v)
+        }
+        Err(e) => {
+            journal.rollback(resources, opts.async_state.as_ref());
+            Err(e)
+        }
+    }
+}
+
+pub(crate) fn load_from_memory_journaled(
+    store: &Store,
+    opts: &CanonRuntimeOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
+    ptr: u32,
+    ty: &ValType,
+) -> ComponentResult<ComponentVal> {
     let mem = require_memory(store, opts)?;
     let align = alignment(ty);
     let size = byte_size(ty)?;
@@ -1243,11 +1587,12 @@ pub fn load_from_memory(
         ValType::List(elem_ty) => {
             let data_ptr = read_u32(store, mem, ptr)?;
             let data_len = read_u32(store, mem, checked_ptr_add(ptr, 4)?)?;
-            let items = load_list(
+            let items = load_list_journaled(
                 store,
                 opts,
                 resources,
                 borrow_scope,
+                journal,
                 data_ptr,
                 data_len,
                 elem_ty,
@@ -1259,7 +1604,15 @@ pub fn load_from_memory(
             let mut out = Vec::with_capacity(fields.len());
             for ((name, fty), off) in fields.iter().zip(offsets) {
                 let field_ptr = checked_ptr_add(ptr, off)?;
-                let v = load_from_memory(store, opts, resources, borrow_scope, field_ptr, fty)?;
+                let v = load_from_memory_journaled(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    journal,
+                    field_ptr,
+                    fty,
+                )?;
                 out.push((name.clone(), v));
             }
             Ok(ComponentVal::Record(out))
@@ -1269,11 +1622,12 @@ pub fn load_from_memory(
             let mut out = Vec::with_capacity(elems.len());
             for (ety, off) in elems.iter().zip(offsets) {
                 let elem_ptr = checked_ptr_add(ptr, off)?;
-                out.push(load_from_memory(
+                out.push(load_from_memory_journaled(
                     store,
                     opts,
                     resources,
                     borrow_scope,
+                    journal,
                     elem_ptr,
                     ety,
                 )?);
@@ -1309,11 +1663,12 @@ pub fn load_from_memory(
                 variant_payload_offset(cases.len(), cases.iter().map(|c| c.ty.as_ref()))?;
             let payload = match &case.ty {
                 None => None,
-                Some(pty) => Some(Box::new(load_from_memory(
+                Some(pty) => Some(Box::new(load_from_memory_journaled(
                     store,
                     opts,
                     resources,
                     borrow_scope,
+                    journal,
                     checked_ptr_add(ptr, payload_off)?,
                     pty,
                 )?)),
@@ -1330,11 +1685,12 @@ pub fn load_from_memory(
                 0 => Ok(ComponentVal::Option(None)),
                 1 => {
                     let payload_off = variant_payload_offset(2, [None, Some(inner.as_ref())])?;
-                    let v = load_from_memory(
+                    let v = load_from_memory_journaled(
                         store,
                         opts,
                         resources,
                         borrow_scope,
+                        journal,
                         checked_ptr_add(ptr, payload_off)?,
                         inner,
                     )?;
@@ -1352,11 +1708,12 @@ pub fn load_from_memory(
                 0 => {
                     let payload = match ok.as_deref() {
                         None => None,
-                        Some(ty) => Some(Box::new(load_from_memory(
+                        Some(ty) => Some(Box::new(load_from_memory_journaled(
                             store,
                             opts,
                             resources,
                             borrow_scope,
+                            journal,
                             checked_ptr_add(ptr, payload_off)?,
                             ty,
                         )?)),
@@ -1366,11 +1723,12 @@ pub fn load_from_memory(
                 1 => {
                     let payload = match err.as_deref() {
                         None => None,
-                        Some(ty) => Some(Box::new(load_from_memory(
+                        Some(ty) => Some(Box::new(load_from_memory_journaled(
                             store,
                             opts,
                             resources,
                             borrow_scope,
+                            journal,
                             checked_ptr_add(ptr, payload_off)?,
                             ty,
                         )?)),
@@ -1388,6 +1746,7 @@ pub fn load_from_memory(
                 .lock()
                 .map_err(|_| ComponentError::resource("resource table lock poisoned"))?
                 .transfer_own(*type_id, raw_handle)?;
+            journal.record_own(*type_id, raw_handle, handle.table_id);
             Ok(ComponentVal::Own(handle))
         }
         ValType::Borrow(type_id) => {
@@ -1399,9 +1758,21 @@ pub fn load_from_memory(
             borrow_scope.record_direct_lend(owner_id);
             Ok(ComponentVal::Borrow(handle))
         }
-        ValType::Future(_) => Ok(ComponentVal::Future(read_u32(store, mem, ptr)?)),
-        ValType::Stream(_) => Ok(ComponentVal::Stream(read_u32(store, mem, ptr)?)),
-        ValType::ErrorContext => Ok(ComponentVal::ErrorContext(read_u32(store, mem, ptr)?)),
+        ValType::Future(elem) => {
+            let raw_handle = read_u32(store, mem, ptr)?;
+            let moved = lift_future_handle(opts, journal, elem.as_deref(), raw_handle)?;
+            Ok(ComponentVal::Future(moved))
+        }
+        ValType::Stream(elem) => {
+            let raw_handle = read_u32(store, mem, ptr)?;
+            let moved = lift_stream_handle(opts, journal, elem.as_deref(), raw_handle)?;
+            Ok(ComponentVal::Stream(moved))
+        }
+        ValType::ErrorContext => {
+            let raw_handle = read_u32(store, mem, ptr)?;
+            let cloned = lift_error_context_handle(opts, journal, raw_handle)?;
+            Ok(ComponentVal::ErrorContext(cloned))
+        }
     }
 }
 
@@ -1411,6 +1782,39 @@ pub fn store_to_memory(
     opts: &CanonRuntimeOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    ptr: u32,
+    ty: &ValType,
+    val: &ComponentVal,
+) -> ComponentResult<()> {
+    let mut journal = TransferJournal::new();
+    match store_to_memory_journaled(
+        store,
+        opts,
+        resources,
+        borrow_scope,
+        &mut journal,
+        ptr,
+        ty,
+        val,
+    ) {
+        Ok(()) => {
+            journal.commit();
+            Ok(())
+        }
+        Err(e) => {
+            journal.rollback(resources, opts.async_state.as_ref());
+            Err(e)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_to_memory_journaled(
+    store: &mut Store,
+    opts: &CanonRuntimeOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
     ptr: u32,
     ty: &ValType,
     val: &ComponentVal,
@@ -1450,8 +1854,15 @@ pub fn store_to_memory(
             )
         }
         (ValType::List(elem_ty), ComponentVal::List(items)) => {
-            let (data_ptr, data_len) =
-                store_list(store, opts, resources, borrow_scope, elem_ty, items)?;
+            let (data_ptr, data_len) = store_list_journaled(
+                store,
+                opts,
+                resources,
+                borrow_scope,
+                journal,
+                elem_ty,
+                items,
+            )?;
             write_bytes(store, mem, ptr, &data_ptr.to_le_bytes())?;
             write_bytes(
                 store,
@@ -1474,7 +1885,16 @@ pub fn store_to_memory(
                     )));
                 }
                 let field_ptr = checked_ptr_add(ptr, off)?;
-                store_to_memory(store, opts, resources, borrow_scope, field_ptr, fty, fval)?;
+                store_to_memory_journaled(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    journal,
+                    field_ptr,
+                    fty,
+                    fval,
+                )?;
             }
             Ok(())
         }
@@ -1485,7 +1905,16 @@ pub fn store_to_memory(
             let (offsets, _, _) = elem_offsets(elems.iter())?;
             for ((ety, eval), off) in elems.iter().zip(vals.iter()).zip(offsets) {
                 let elem_ptr = checked_ptr_add(ptr, off)?;
-                store_to_memory(store, opts, resources, borrow_scope, elem_ptr, ety, eval)?;
+                store_to_memory_journaled(
+                    store,
+                    opts,
+                    resources,
+                    borrow_scope,
+                    journal,
+                    elem_ptr,
+                    ety,
+                    eval,
+                )?;
             }
             Ok(())
         }
@@ -1516,11 +1945,12 @@ pub fn store_to_memory(
                 variant_payload_offset(cases.len(), cases.iter().map(|c| c.ty.as_ref()))?;
             match (&case.ty, payload.as_deref()) {
                 (None, None) => Ok(()),
-                (Some(pty), Some(pval)) => store_to_memory(
+                (Some(pty), Some(pval)) => store_to_memory_journaled(
                     store,
                     opts,
                     resources,
                     borrow_scope,
+                    journal,
                     checked_ptr_add(ptr, payload_off)?,
                     pty,
                     pval,
@@ -1533,11 +1963,12 @@ pub fn store_to_memory(
             Some(v) => {
                 store_discriminant(store, mem, ptr, 2, 1)?;
                 let payload_off = variant_payload_offset(2, [None, Some(inner.as_ref())])?;
-                store_to_memory(
+                store_to_memory_journaled(
                     store,
                     opts,
                     resources,
                     borrow_scope,
+                    journal,
                     checked_ptr_add(ptr, payload_off)?,
                     inner,
                     v,
@@ -1551,11 +1982,12 @@ pub fn store_to_memory(
                     store_discriminant(store, mem, ptr, 2, 0)?;
                     match (ok.as_deref(), v.as_deref()) {
                         (None, None) => Ok(()),
-                        (Some(pty), Some(pval)) => store_to_memory(
+                        (Some(pty), Some(pval)) => store_to_memory_journaled(
                             store,
                             opts,
                             resources,
                             borrow_scope,
+                            journal,
                             checked_ptr_add(ptr, payload_off)?,
                             pty,
                             pval,
@@ -1567,11 +1999,12 @@ pub fn store_to_memory(
                     store_discriminant(store, mem, ptr, 2, 1)?;
                     match (err.as_deref(), v.as_deref()) {
                         (None, None) => Ok(()),
-                        (Some(pty), Some(pval)) => store_to_memory(
+                        (Some(pty), Some(pval)) => store_to_memory_journaled(
                             store,
                             opts,
                             resources,
                             borrow_scope,
+                            journal,
                             checked_ptr_add(ptr, payload_off)?,
                             pty,
                             pval,
@@ -1593,6 +2026,7 @@ pub fn store_to_memory(
                 .lock()
                 .map_err(|_| ComponentError::resource("resource table lock poisoned"))?
                 .transfer_own(*type_id, h.table_id)?;
+            journal.record_own(*type_id, h.table_id, transferred.table_id);
             write_bytes(store, mem, ptr, &transferred.table_id.to_le_bytes())
         }
         (ValType::Borrow(type_id), ComponentVal::Borrow(h) | ComponentVal::Own(h)) => {
@@ -1604,15 +2038,164 @@ pub fn store_to_memory(
             let core_val = lower_borrow_handle(resources, borrow_scope, *type_id, h.table_id)?;
             write_bytes(store, mem, ptr, &core_val.to_le_bytes())
         }
-        (ValType::Future(_), ComponentVal::Future(h))
-        | (ValType::Stream(_), ComponentVal::Stream(h))
-        | (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
-            write_bytes(store, mem, ptr, &h.to_le_bytes())
+        (ValType::Future(elem), ComponentVal::Future(h)) => {
+            let moved = lower_future_handle(opts, journal, elem.as_deref(), *h)?;
+            write_bytes(store, mem, ptr, &moved.to_le_bytes())
+        }
+        (ValType::Stream(elem), ComponentVal::Stream(h)) => {
+            let moved = lower_stream_handle(opts, journal, elem.as_deref(), *h)?;
+            write_bytes(store, mem, ptr, &moved.to_le_bytes())
+        }
+        (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
+            let cloned = lower_error_context_handle(opts, journal, *h)?;
+            write_bytes(store, mem, ptr, &cloned.to_le_bytes())
         }
         _ => Err(ComponentError::canon(format!(
             "value/type mismatch storing {ty:?} to linear memory"
         ))),
     }
+}
+
+fn require_async_state(
+    opts: &CanonRuntimeOptions,
+) -> ComponentResult<&Arc<Mutex<AsyncStateTable>>> {
+    opts.async_state.as_ref().ok_or_else(|| {
+        ComponentError::resource(
+            "async state table is required for future, stream, and error-context handles",
+        )
+    })
+}
+
+fn lift_future_handle(
+    opts: &CanonRuntimeOptions,
+    journal: &mut TransferJournal,
+    elem_ty: Option<&ValType>,
+    raw_handle: u32,
+) -> ComponentResult<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| ComponentError::resource("async state lock poisoned"))?
+        .transfer_future_readable(
+            opts.async_instance_id,
+            HOST_ASYNC_INSTANCE_ID,
+            raw_handle,
+            elem_ty,
+        )?;
+    journal.async_mut().record_future(
+        opts.async_instance_id,
+        HOST_ASYNC_INSTANCE_ID,
+        raw_handle,
+        new_handle,
+    );
+    Ok(new_handle)
+}
+
+fn lower_future_handle(
+    opts: &CanonRuntimeOptions,
+    journal: &mut TransferJournal,
+    elem_ty: Option<&ValType>,
+    raw_handle: u32,
+) -> ComponentResult<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| ComponentError::resource("async state lock poisoned"))?
+        .transfer_future_readable(
+            HOST_ASYNC_INSTANCE_ID,
+            opts.async_instance_id,
+            raw_handle,
+            elem_ty,
+        )?;
+    journal.async_mut().record_future(
+        HOST_ASYNC_INSTANCE_ID,
+        opts.async_instance_id,
+        raw_handle,
+        new_handle,
+    );
+    Ok(new_handle)
+}
+
+fn lift_stream_handle(
+    opts: &CanonRuntimeOptions,
+    journal: &mut TransferJournal,
+    elem_ty: Option<&ValType>,
+    raw_handle: u32,
+) -> ComponentResult<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| ComponentError::resource("async state lock poisoned"))?
+        .transfer_stream_readable(
+            opts.async_instance_id,
+            HOST_ASYNC_INSTANCE_ID,
+            raw_handle,
+            elem_ty,
+        )?;
+    journal.async_mut().record_stream(
+        opts.async_instance_id,
+        HOST_ASYNC_INSTANCE_ID,
+        raw_handle,
+        new_handle,
+    );
+    Ok(new_handle)
+}
+
+fn lower_stream_handle(
+    opts: &CanonRuntimeOptions,
+    journal: &mut TransferJournal,
+    elem_ty: Option<&ValType>,
+    raw_handle: u32,
+) -> ComponentResult<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| ComponentError::resource("async state lock poisoned"))?
+        .transfer_stream_readable(
+            HOST_ASYNC_INSTANCE_ID,
+            opts.async_instance_id,
+            raw_handle,
+            elem_ty,
+        )?;
+    journal.async_mut().record_stream(
+        HOST_ASYNC_INSTANCE_ID,
+        opts.async_instance_id,
+        raw_handle,
+        new_handle,
+    );
+    Ok(new_handle)
+}
+
+fn lift_error_context_handle(
+    opts: &CanonRuntimeOptions,
+    journal: &mut TransferJournal,
+    raw_handle: u32,
+) -> ComponentResult<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| ComponentError::resource("async state lock poisoned"))?
+        .clone_error_context(opts.async_instance_id, HOST_ASYNC_INSTANCE_ID, raw_handle)?;
+    journal
+        .async_mut()
+        .record_error_context(HOST_ASYNC_INSTANCE_ID, new_handle);
+    Ok(new_handle)
+}
+
+fn lower_error_context_handle(
+    opts: &CanonRuntimeOptions,
+    journal: &mut TransferJournal,
+    raw_handle: u32,
+) -> ComponentResult<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| ComponentError::resource("async state lock poisoned"))?
+        .clone_error_context(HOST_ASYNC_INSTANCE_ID, opts.async_instance_id, raw_handle)?;
+    journal
+        .async_mut()
+        .record_error_context(opts.async_instance_id, new_handle);
+    Ok(new_handle)
 }
 
 // -----------------------------------------------------------------------------
@@ -1790,11 +2373,13 @@ fn store_utf16_string(
     Ok((ptr, tagged_len))
 }
 
-fn load_list(
+#[allow(clippy::too_many_arguments)]
+fn load_list_journaled(
     store: &Store,
     opts: &CanonRuntimeOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
     ptr: u32,
     len: u32,
     elem_ty: &ValType,
@@ -1824,11 +2409,12 @@ fn load_list(
     let mut out = Vec::with_capacity(count);
     for i in 0..len {
         let elem_ptr = checked_elem_ptr(ptr, i, elem_size)?;
-        out.push(load_from_memory(
+        out.push(load_from_memory_journaled(
             store,
             opts,
             resources,
             borrow_scope,
+            journal,
             elem_ptr,
             elem_ty,
         )?);
@@ -1836,11 +2422,13 @@ fn load_list(
     Ok(out)
 }
 
-fn store_list(
+#[allow(clippy::too_many_arguments)]
+fn store_list_journaled(
     store: &mut Store,
     opts: &CanonRuntimeOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     borrow_scope: &mut CallBorrowScope,
+    journal: &mut TransferJournal,
     elem_ty: &ValType,
     items: &[ComponentVal],
 ) -> ComponentResult<(u32, u32)> {
@@ -1879,11 +2467,12 @@ fn store_list(
     for (i, item) in items.iter().enumerate() {
         let idx = u32::try_from(i).map_err(|_| ComponentError::canon("list index exceeds u32"))?;
         let elem_ptr = checked_elem_ptr(ptr, idx, elem_size)?;
-        store_to_memory(
+        store_to_memory_journaled(
             store,
             opts,
             resources,
             borrow_scope,
+            journal,
             elem_ptr,
             elem_ty,
             item,

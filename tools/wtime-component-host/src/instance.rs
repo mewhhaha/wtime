@@ -24,9 +24,9 @@ use wtime_component::{
 use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
 use crate::async_canon::{
-    eval_async_builtin, eval_async_lower, invoke_async_lifted_async,
-    invoke_async_lifted_with_native_resources, validate_async_callback_func,
-    validate_async_lifted_core_func,
+    PendingNativeAsyncIo, WaitableWaitLowerer, eval_async_builtin, eval_async_lower,
+    invoke_async_lifted_async, invoke_async_lifted_with_native_resources,
+    validate_async_callback_func, validate_async_lifted_core_func,
 };
 use crate::async_rt::{ComponentCallAsync, NativeAsyncHostCallContext, invoke_lifted_async};
 use crate::canon::{
@@ -172,6 +172,8 @@ pub enum NativeComponentFunc<T> {
         callback: Option<Func>,
         /// Shared Component Model Async handle/waitable table for this instance.
         async_state: Arc<Mutex<AsyncStateTable>>,
+        /// Shared pending async read/write side-effect registry for this instance.
+        pending_io: PendingNativeAsyncIo,
     },
 }
 
@@ -187,6 +189,7 @@ impl<T> Clone for NativeComponentFunc<T> {
                 is_async,
                 callback,
                 async_state,
+                pending_io,
             } => Self::Lifted {
                 core_func: *core_func,
                 ty: ty.clone(),
@@ -195,6 +198,7 @@ impl<T> Clone for NativeComponentFunc<T> {
                 is_async: *is_async,
                 callback: *callback,
                 async_state: Arc::clone(async_state),
+                pending_io: pending_io.clone(),
             },
         }
     }
@@ -279,6 +283,7 @@ impl<T> NativeComponentFunc<T> {
                 is_async: true,
                 callback,
                 async_state,
+                pending_io,
             } => invoke_async_lifted_async(
                 store,
                 *core_func,
@@ -287,6 +292,7 @@ impl<T> NativeComponentFunc<T> {
                 (**opts).clone(),
                 res.clone(),
                 Arc::clone(async_state),
+                pending_io.clone(),
                 args.to_vec(),
             ),
         }
@@ -319,6 +325,7 @@ impl<T> NativeComponentFunc<T> {
                 is_async: true,
                 callback,
                 async_state,
+                pending_io,
             } => invoke_async_lifted_with_native_resources(
                 store,
                 *core_func,
@@ -327,6 +334,7 @@ impl<T> NativeComponentFunc<T> {
                 opts,
                 res,
                 async_state,
+                pending_io,
                 args,
             ),
         }
@@ -733,6 +741,7 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
         limits.max_resource_handles,
         limits.max_list_elements.min(65_536),
     )));
+    let pending_io = PendingNativeAsyncIo::new();
 
     let mut bindings = BTreeMap::new();
     for (name, hf) in &linker.funcs {
@@ -768,6 +777,8 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
         &bindings,
         &resources,
         &async_state,
+        &pending_io,
+        true,
         &mut outer,
         limits,
     )?;
@@ -837,10 +848,22 @@ fn eval_component<T: 'static>(
     imports: &BTreeMap<String, ImportBinding<T>>,
     resources: &NativeResources<T>,
     async_state: &Arc<Mutex<AsyncStateTable>>,
+    pending_io: &PendingNativeAsyncIo,
+    is_root: bool,
     outer: &mut Vec<EvalScope<T>>,
     limits: ComponentLimits,
 ) -> Result<NativeComponentInstanceBag<T>> {
     let instance_id = fresh_component_instance_id();
+    let async_instance_id = {
+        let mut guard = async_state
+            .lock()
+            .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?;
+        let id = guard.new_instance();
+        if is_root {
+            guard.set_root_instance(id);
+        }
+        id
+    };
     let may_leave = Arc::new(AtomicBool::new(true));
     let mut scope = EvalScope::<T>::default();
     let mut component_exports = BTreeMap::new();
@@ -1000,6 +1023,8 @@ fn eval_component<T: 'static>(
                                 &nested_imports,
                                 resources,
                                 async_state,
+                                pending_io,
+                                false,
                                 outer,
                                 limits,
                             );
@@ -1040,12 +1065,15 @@ fn eval_component<T: 'static>(
                     eval_canon(
                         linker.engine(),
                         instance_id,
+                        async_instance_id,
                         &may_leave,
                         canon,
                         &mut scope,
                         store,
                         resources,
                         async_state,
+                        pending_io,
+                        linker.waitable_wait_lowerer.as_ref(),
                         limits,
                     )?;
                 }
@@ -1845,12 +1873,15 @@ fn expect_resource_type<T>(scope: &EvalScope<T>, idx: u32) -> Result<ResourceTyp
 fn eval_canon<T: 'static>(
     engine: &Engine,
     instance_id: u64,
+    async_instance_id: u64,
     may_leave: &Arc<AtomicBool>,
     canon: &CanonFunc,
     scope: &mut EvalScope<T>,
     store: &mut StoreContextMut<'_, T>,
     resources: &NativeResources<T>,
     async_state: &Arc<Mutex<AsyncStateTable>>,
+    pending_io: &PendingNativeAsyncIo,
+    waitable_wait_lowerer: Option<&WaitableWaitLowerer<T>>,
     limits: ComponentLimits,
 ) -> Result<()> {
     match canon {
@@ -1874,6 +1905,11 @@ fn eval_canon<T: 'static>(
                     ))));
                 }
             };
+            if validated.is_async && !ty.is_async {
+                return Err(component_err(ComponentError::validation(
+                    "canon lift with `async` option requires an async component function type",
+                )));
+            }
             let memory = match validated.memory {
                 Some(m) => {
                     let mem = scope.core_memories[m as usize];
@@ -1930,6 +1966,8 @@ fn eval_canon<T: 'static>(
                 target_instance_id: Some(instance_id),
                 resource_owners: Some(Arc::clone(resources.defining_instances())),
                 may_leave: Some(Arc::clone(may_leave)),
+                async_state: Some(Arc::clone(async_state)),
+                async_instance_id,
             };
             let func = NativeComponentFunc::Lifted {
                 core_func: cf,
@@ -1939,6 +1977,7 @@ fn eval_canon<T: 'static>(
                 is_async: validated.is_async,
                 callback,
                 async_state: Arc::clone(async_state),
+                pending_io: pending_io.clone(),
             };
             scope.funcs.push(func);
         }
@@ -1960,6 +1999,11 @@ fn eval_canon<T: 'static>(
                 })?
                 .clone();
             let func_ty = target.ty().clone();
+            if validated.is_async && !func_ty.is_async {
+                return Err(component_err(ComponentError::validation(
+                    "canon lower with `async` option requires an async component function type",
+                )));
+            }
             let memory = match validated.memory {
                 Some(m) => {
                     let mem = scope.core_memories[m as usize];
@@ -1986,9 +2030,19 @@ fn eval_canon<T: 'static>(
                 target_instance_id: Some(instance_id),
                 resource_owners: Some(Arc::clone(resources.defining_instances())),
                 may_leave: Some(Arc::clone(may_leave)),
+                async_state: Some(Arc::clone(async_state)),
+                async_instance_id,
             };
 
             if validated.is_async {
+                if let NativeComponentFunc::Host(ref hf) = target
+                    && let Some(ref cm_async_lower) = hf.cm_async_lower
+                {
+                    let core_fn =
+                        cm_async_lower(engine, store, func_ty, runtime_opts, resources.clone())?;
+                    scope.core_funcs.push(core_fn);
+                    return Ok(());
+                }
                 let core_fn =
                     eval_async_lower(engine, store, target, func_ty, runtime_opts, resources)?;
                 scope.core_funcs.push(core_fn);
@@ -2210,6 +2264,7 @@ fn eval_canon<T: 'static>(
             let core_fn = eval_async_builtin(
                 engine,
                 instance_id,
+                async_instance_id,
                 may_leave,
                 other,
                 &scope.core_memories,
@@ -2220,6 +2275,8 @@ fn eval_canon<T: 'static>(
                 store,
                 resources,
                 async_state,
+                pending_io,
+                waitable_wait_lowerer,
                 limits,
             )?;
             scope.core_funcs.push(core_fn);

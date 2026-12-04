@@ -23,16 +23,17 @@ use wtime_aot_host::{
     StoreContext, StoreContextMut, Val, ValType as AotValType,
 };
 use wtime_component::{
-    ActiveCallScope, CallBorrowScope, ComponentError, ComponentFuncType, ComponentLimits,
-    ComponentVal, ResourceTable, ResourceTypeId, StringEncoding, ValType,
+    ActiveCallScope, AsyncStateTable, AsyncTransferJournal, CallBorrowScope, ComponentError,
+    ComponentFuncType, ComponentLimits, ComponentVal, HOST_ASYNC_INSTANCE_ID, ResourceTable,
+    ResourceTypeId, StringEncoding, ValType,
 };
 use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
 pub use wtime_component::canon::{
-    MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, align_to, alignment, byte_size, core_func_type_for_lift,
-    core_func_type_for_lower, core_func_type_for_post_return, discriminant_size, elem_offsets,
-    flags_byte_size, flags_u32_count, flat_types, flatten_variant_payload, join_flat,
-    variant_payload_offset,
+    MAX_FLAT_ASYNC_PARAMS, MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, align_to, alignment, byte_size,
+    core_func_type_for_lift, core_func_type_for_lower, core_func_type_for_post_return,
+    discriminant_size, elem_offsets, flags_byte_size, flags_u32_count, flat_types,
+    flatten_variant_payload, join_flat, variant_payload_offset,
 };
 
 use crate::resource::{
@@ -65,6 +66,12 @@ pub struct NativeCanonOptions {
     /// Per-component-instance `may_leave` flag cleared during `cabi_realloc` and `post-return`
     /// invocations and checked at every lowered import entry.
     pub may_leave: Option<Arc<AtomicBool>>,
+    /// Optional shared Component Model Async handle table for validating and transferring
+    /// `future`, `stream`, and `error-context` handles during lifting and lowering.
+    pub async_state: Option<Arc<Mutex<AsyncStateTable>>>,
+    /// Per-instance async handle namespace ID for the guest instance associated with these
+    /// options.
+    pub async_instance_id: u64,
 }
 
 impl Default for NativeCanonOptions {
@@ -78,6 +85,8 @@ impl Default for NativeCanonOptions {
             target_instance_id: None,
             resource_owners: None,
             may_leave: None,
+            async_state: None,
+            async_instance_id: HOST_ASYNC_INSTANCE_ID,
         }
     }
 }
@@ -477,46 +486,84 @@ pub(crate) fn validate_resource_dtor_func(
     Ok(())
 }
 
-/// Records `own<R>` handle transfers `(type_id, old_id -> new_id)` performed during argument or
-/// result marshalling so any failure before handoff can roll them back atomically.
+/// Records `own<R>` and async (`future`, `stream`, `error-context`) handle transfers performed
+/// during argument or result marshalling so any failure before handoff can roll them back
+/// atomically.
 #[derive(Default)]
 pub(crate) struct OwnTransferJournal {
     transfers: Vec<(ResourceTypeId, u32, u32)>,
+    async_state: Option<Arc<Mutex<AsyncStateTable>>>,
+    async_transfers: AsyncTransferJournal,
 }
 
 impl OwnTransferJournal {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.transfers.is_empty() && self.async_transfers.is_empty()
+    }
+
     fn record(&mut self, type_id: ResourceTypeId, old_id: u32, new_id: u32) {
         self.transfers.push((type_id, old_id, new_id));
     }
 
-    pub(crate) fn rollback(&mut self, resources: &Arc<Mutex<ResourceTable>>) {
-        if self.transfers.is_empty() {
-            return;
+    fn async_mut(
+        &mut self,
+        async_state: &Arc<Mutex<AsyncStateTable>>,
+    ) -> &mut AsyncTransferJournal {
+        if self.async_state.is_none() {
+            self.async_state = Some(Arc::clone(async_state));
         }
-        if let Ok(mut guard) = resources.lock() {
-            for (type_id, old_id, new_id) in self.transfers.drain(..).rev() {
-                let _ = guard.rollback_transfer_own(type_id, old_id, new_id);
+        &mut self.async_transfers
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.transfers.clear();
+        self.async_transfers.commit();
+    }
+
+    pub(crate) fn rollback(&mut self, resources: &Arc<Mutex<ResourceTable>>) {
+        if !self.transfers.is_empty() {
+            if let Ok(mut guard) = resources.lock() {
+                for (type_id, old_id, new_id) in self.transfers.drain(..).rev() {
+                    let _ = guard.rollback_transfer_own(type_id, old_id, new_id);
+                }
+            } else {
+                self.transfers.clear();
             }
-        } else {
-            self.transfers.clear();
+        }
+        if !self.async_transfers.is_empty() {
+            if let Some(table) = &self.async_state
+                && let Ok(mut guard) = table.lock()
+            {
+                self.async_transfers.rollback(&mut guard);
+            } else {
+                self.async_transfers.commit();
+            }
         }
     }
 
     /// Disposes any still-live transferred `new_id` entries when an async call is cancelled before
     /// completion, invoking pure host destructors and dropping owned host payloads outside locks.
     pub(crate) fn dispose_pending(&mut self, resources: &Arc<Mutex<ResourceTable>>) {
-        if self.transfers.is_empty() {
-            return;
+        if !self.transfers.is_empty() {
+            let entries: Vec<(ResourceTypeId, u32, u32)> = self.transfers.drain(..).rev().collect();
+            for (type_id, _old_id, new_id) in entries {
+                let pending = if let Ok(mut guard) = resources.lock() {
+                    guard.drop_handle(type_id, new_id).ok().flatten()
+                } else {
+                    None
+                };
+                if let Some(dtor) = pending {
+                    let _ = dtor.invoke_host_or_into_guest();
+                }
+            }
         }
-        let entries: Vec<(ResourceTypeId, u32, u32)> = self.transfers.drain(..).rev().collect();
-        for (type_id, _old_id, new_id) in entries {
-            let pending = if let Ok(mut guard) = resources.lock() {
-                guard.drop_handle(type_id, new_id).ok().flatten()
+        if !self.async_transfers.is_empty() {
+            if let Some(table) = &self.async_state
+                && let Ok(mut guard) = table.lock()
+            {
+                self.async_transfers.rollback(&mut guard);
             } else {
-                None
-            };
-            if let Some(dtor) = pending {
-                let _ = dtor.invoke_host_or_into_guest();
+                self.async_transfers.commit();
             }
         }
     }
@@ -988,6 +1035,52 @@ pub(crate) fn lift_lowered_args_journaled(
     borrow_scope: &mut CallBorrowScope,
     core_args: &[Val],
 ) -> Result<(Vec<ComponentVal>, Option<u32>, OwnTransferJournal)> {
+    lift_lowered_args_with_limit(
+        store,
+        func_ty,
+        opts,
+        resources,
+        borrow_scope,
+        core_args,
+        MAX_FLAT_PARAMS,
+        false,
+    )
+}
+
+/// Lifts core arguments for an async `canon lower` call using [`MAX_FLAT_ASYNC_PARAMS`] (`4`) and
+/// a trailing `retptr` iff `func_ty.result` flattens to one or more core slots, recording every
+/// resource and async handle transfer in a single [`OwnTransferJournal`].
+pub(crate) fn lift_async_lowered_args_journaled(
+    store: impl AsContext,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    core_args: &[Val],
+) -> Result<(Vec<ComponentVal>, Option<u32>, OwnTransferJournal)> {
+    lift_lowered_args_with_limit(
+        store,
+        func_ty,
+        opts,
+        resources,
+        borrow_scope,
+        core_args,
+        MAX_FLAT_ASYNC_PARAMS,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lift_lowered_args_with_limit(
+    store: impl AsContext,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    core_args: &[Val],
+    max_flat_params: usize,
+    is_async_lower: bool,
+) -> Result<(Vec<ComponentVal>, Option<u32>, OwnTransferJournal)> {
     let ctx = store.as_context();
     let flat_param_types: Vec<CoreValType> = func_ty
         .params
@@ -995,12 +1088,16 @@ pub(crate) fn lift_lowered_args_journaled(
         .flat_map(|(_, t)| flat_types(t))
         .collect();
     let flat_res_types = func_ty.result.as_ref().map_or_else(Vec::new, flat_types);
-    let spilled_result = flat_res_types.len() > MAX_FLAT_RESULTS;
+    let has_retptr = if is_async_lower {
+        !flat_res_types.is_empty()
+    } else {
+        flat_res_types.len() > MAX_FLAT_RESULTS
+    };
 
     let mut transfers = OwnTransferJournal::default();
     let lifted = (|| -> Result<(Vec<ComponentVal>, Option<u32>)> {
         let mut cursor = FlatCursor::new(core_args);
-        let args = if flat_param_types.len() > MAX_FLAT_PARAMS {
+        let args = if flat_param_types.len() > max_flat_params {
             let ptr = expect_i32(cursor.next_val()?)? as u32;
             let param_tys: Vec<ValType> = func_ty.params.iter().map(|(_, t)| t.clone()).collect();
             let tuple_ty = ValType::Tuple(param_tys);
@@ -1033,7 +1130,7 @@ pub(crate) fn lift_lowered_args_journaled(
             out
         };
 
-        let retptr = if spilled_result {
+        let retptr = if has_retptr {
             Some(expect_i32(cursor.next_val()?)? as u32)
         } else {
             None
@@ -1050,6 +1147,72 @@ pub(crate) fn lift_lowered_args_journaled(
             Err(err)
         }
     }
+}
+
+/// Lowers the result of an async `canon lower` call into `retptr` (when `func_ty.result` has at
+/// least one flat slot), exhaustively checking declared vs actual result shape and rolling back
+/// transfers / dropping returned owned handles on failure.
+pub(crate) fn lower_async_lowered_result_with_native_resources<T>(
+    mut store: impl AsContextMut<Data = T>,
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    resources: &NativeResources<T>,
+    retptr: Option<u32>,
+    result: Option<ComponentVal>,
+) -> Result<()> {
+    let mut ctx = store.as_context_mut();
+    let table = resources.table();
+    let mut temp_scope = CallBorrowScope::new();
+    let mut transfers = OwnTransferJournal::default();
+    let out = match (&func_ty.result, retptr, result.as_ref()) {
+        (None, None, None) => Ok(()),
+        (None, Some(_), None) => Err(component_err(ComponentError::canon(
+            "unexpected return pointer for void async canon lower",
+        ))),
+        (None, _, Some(_)) => Err(component_err(ComponentError::canon(
+            "void component function returned a value",
+        ))),
+        (Some(_), _, None) => Err(component_err(ComponentError::canon(
+            "non-void component function returned no value",
+        ))),
+        (Some(res_ty), Some(ptr), Some(val)) => store_to_memory_inner(
+            &mut ctx,
+            opts,
+            table,
+            &mut temp_scope,
+            &mut transfers,
+            ptr,
+            res_ty,
+            val,
+        ),
+        (Some(res_ty), None, Some(val)) => {
+            if flat_types(res_ty).is_empty() {
+                let mut core_out = Vec::new();
+                lower_flat_inner(
+                    &mut ctx,
+                    opts,
+                    table,
+                    &mut temp_scope,
+                    &mut transfers,
+                    res_ty,
+                    val,
+                    &mut core_out,
+                )
+            } else {
+                Err(component_err(ComponentError::canon(
+                    "async canon lower missing return pointer for non-void result",
+                )))
+            }
+        }
+    };
+    release_borrow_scope(table, &mut temp_scope);
+    if out.is_err() {
+        transfers.rollback(table);
+        if let Some(val) = result.as_ref() {
+            resources.drop_owned_handles_in_val(&mut ctx, val);
+        }
+    }
+    out
 }
 
 /// Lowers the result of a `canon lower` call back into guest core return values or `retptr`.
@@ -1216,6 +1379,27 @@ pub fn lift_flat(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lift_flat_journaled(
+    store: impl AsContext,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
+    ty: &ValType,
+    cursor: &mut FlatCursor<'_>,
+) -> Result<ComponentVal> {
+    lift_flat_inner(
+        store.as_context(),
+        opts,
+        resources,
+        borrow_scope,
+        transfers,
+        ty,
+        cursor,
+    )
+}
+
 fn lift_flat_inner<T>(
     ctx: StoreContext<'_, T>,
     opts: &NativeCanonOptions,
@@ -1250,11 +1434,21 @@ fn lift_flat_inner<T>(
             })?;
             Ok(ComponentVal::Char(ch))
         }
-        ValType::Future(_) => Ok(ComponentVal::Future(expect_i32(cursor.next_val()?)? as u32)),
-        ValType::Stream(_) => Ok(ComponentVal::Stream(expect_i32(cursor.next_val()?)? as u32)),
-        ValType::ErrorContext => Ok(ComponentVal::ErrorContext(
-            expect_i32(cursor.next_val()?)? as u32
-        )),
+        ValType::Future(elem) => {
+            let raw_handle = expect_i32(cursor.next_val()?)? as u32;
+            let moved = lift_future_handle(opts, transfers, elem.as_deref(), raw_handle)?;
+            Ok(ComponentVal::Future(moved))
+        }
+        ValType::Stream(elem) => {
+            let raw_handle = expect_i32(cursor.next_val()?)? as u32;
+            let moved = lift_stream_handle(opts, transfers, elem.as_deref(), raw_handle)?;
+            Ok(ComponentVal::Stream(moved))
+        }
+        ValType::ErrorContext => {
+            let raw_handle = expect_i32(cursor.next_val()?)? as u32;
+            let cloned = lift_error_context_handle(opts, transfers, raw_handle)?;
+            Ok(ComponentVal::ErrorContext(cloned))
+        }
         ValType::String => {
             let ptr = expect_i32(cursor.next_val()?)? as u32;
             let len = expect_i32(cursor.next_val()?)? as u32;
@@ -1710,10 +1904,17 @@ fn lower_flat_inner<T>(
             transfers.record(*type_id, h.table_id, transferred.table_id);
             out.push(Val::I32(transferred.table_id as i32));
         }
-        (ValType::Future(_), ComponentVal::Future(h))
-        | (ValType::Stream(_), ComponentVal::Stream(h))
-        | (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
-            out.push(Val::I32(*h as i32));
+        (ValType::Future(elem), ComponentVal::Future(h)) => {
+            let moved = lower_future_handle(opts, transfers, elem.as_deref(), *h)?;
+            out.push(Val::I32(moved as i32));
+        }
+        (ValType::Stream(elem), ComponentVal::Stream(h)) => {
+            let moved = lower_stream_handle(opts, transfers, elem.as_deref(), *h)?;
+            out.push(Val::I32(moved as i32));
+        }
+        (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
+            let cloned = lower_error_context_handle(opts, transfers, *h)?;
+            out.push(Val::I32(cloned as i32));
         }
         (ValType::Borrow(type_id), ComponentVal::Borrow(h) | ComponentVal::Own(h)) => {
             if h.type_id != *type_id {
@@ -1840,6 +2041,27 @@ pub fn load_from_memory(
     res
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_from_memory_journaled(
+    store: impl AsContext,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
+    ptr: u32,
+    ty: &ValType,
+) -> Result<ComponentVal> {
+    load_from_memory_inner(
+        store.as_context(),
+        opts,
+        resources,
+        borrow_scope,
+        transfers,
+        ptr,
+        ty,
+    )
+}
+
 fn load_from_memory_inner<T>(
     ctx: StoreContext<'_, T>,
     opts: &NativeCanonOptions,
@@ -1879,9 +2101,21 @@ fn load_from_memory_inner<T>(
             })?;
             Ok(ComponentVal::Char(ch))
         }
-        ValType::Future(_) => Ok(ComponentVal::Future(read_u32(ctx, mem, ptr)?)),
-        ValType::Stream(_) => Ok(ComponentVal::Stream(read_u32(ctx, mem, ptr)?)),
-        ValType::ErrorContext => Ok(ComponentVal::ErrorContext(read_u32(ctx, mem, ptr)?)),
+        ValType::Future(elem) => {
+            let raw_handle = read_u32(ctx, mem, ptr)?;
+            let moved = lift_future_handle(opts, transfers, elem.as_deref(), raw_handle)?;
+            Ok(ComponentVal::Future(moved))
+        }
+        ValType::Stream(elem) => {
+            let raw_handle = read_u32(ctx, mem, ptr)?;
+            let moved = lift_stream_handle(opts, transfers, elem.as_deref(), raw_handle)?;
+            Ok(ComponentVal::Stream(moved))
+        }
+        ValType::ErrorContext => {
+            let raw_handle = read_u32(ctx, mem, ptr)?;
+            let cloned = lift_error_context_handle(opts, transfers, raw_handle)?;
+            Ok(ComponentVal::ErrorContext(cloned))
+        }
         ValType::String => {
             let data_ptr = read_u32(ctx, mem, ptr)?;
             let data_len = read_u32(ctx, mem, checked_ptr_add(ptr, 4)?)?;
@@ -2102,6 +2336,30 @@ pub fn store_to_memory(
         transfers.rollback(resources);
     }
     res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn store_to_memory_journaled(
+    mut store: impl AsContextMut,
+    opts: &NativeCanonOptions,
+    resources: &Arc<Mutex<ResourceTable>>,
+    borrow_scope: &mut CallBorrowScope,
+    transfers: &mut OwnTransferJournal,
+    ptr: u32,
+    ty: &ValType,
+    val: &ComponentVal,
+) -> Result<()> {
+    let mut ctx = store.as_context_mut();
+    store_to_memory_inner(
+        &mut ctx,
+        opts,
+        resources,
+        borrow_scope,
+        transfers,
+        ptr,
+        ty,
+        val,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2356,10 +2614,17 @@ fn store_to_memory_inner<T>(
             transfers.record(*type_id, h.table_id, transferred.table_id);
             write_bytes(&mut *store, mem, ptr, &transferred.table_id.to_le_bytes())
         }
-        (ValType::Future(_), ComponentVal::Future(h))
-        | (ValType::Stream(_), ComponentVal::Stream(h))
-        | (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
-            write_bytes(&mut *store, mem, ptr, &h.to_le_bytes())
+        (ValType::Future(elem), ComponentVal::Future(h)) => {
+            let moved = lower_future_handle(opts, transfers, elem.as_deref(), *h)?;
+            write_bytes(&mut *store, mem, ptr, &moved.to_le_bytes())
+        }
+        (ValType::Stream(elem), ComponentVal::Stream(h)) => {
+            let moved = lower_stream_handle(opts, transfers, elem.as_deref(), *h)?;
+            write_bytes(&mut *store, mem, ptr, &moved.to_le_bytes())
+        }
+        (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
+            let cloned = lower_error_context_handle(opts, transfers, *h)?;
+            write_bytes(&mut *store, mem, ptr, &cloned.to_le_bytes())
         }
         (ValType::Borrow(type_id), ComponentVal::Borrow(h) | ComponentVal::Own(h)) => {
             if h.type_id != *type_id {
@@ -2885,6 +3150,165 @@ pub(crate) fn require_memory(store: impl AsContext, opts: &NativeCanonOptions) -
     })?;
     ensure_memory32(store, mem)?;
     Ok(mem)
+}
+
+pub(crate) fn check_aligned_range_opts(
+    store: impl AsContext,
+    opts: &NativeCanonOptions,
+    ptr: u32,
+    align: u32,
+    size: u32,
+) -> Result<Memory> {
+    let ctx = store.as_context();
+    let mem = require_memory(ctx, opts)?;
+    check_aligned_range(ctx, mem, ptr, align, size)?;
+    Ok(mem)
+}
+
+fn require_async_state(opts: &NativeCanonOptions) -> Result<&Arc<Mutex<AsyncStateTable>>> {
+    opts.async_state.as_ref().ok_or_else(|| {
+        component_err(ComponentError::resource(
+            "async state table is required for future, stream, and error-context handles",
+        ))
+    })
+}
+
+fn lift_future_handle(
+    opts: &NativeCanonOptions,
+    transfers: &mut OwnTransferJournal,
+    elem_ty: Option<&ValType>,
+    raw_handle: u32,
+) -> Result<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?
+        .transfer_future_readable(
+            opts.async_instance_id,
+            HOST_ASYNC_INSTANCE_ID,
+            raw_handle,
+            elem_ty,
+        )
+        .map_err(component_err)?;
+    transfers.async_mut(table).record_future(
+        opts.async_instance_id,
+        HOST_ASYNC_INSTANCE_ID,
+        raw_handle,
+        new_handle,
+    );
+    Ok(new_handle)
+}
+
+fn lower_future_handle(
+    opts: &NativeCanonOptions,
+    transfers: &mut OwnTransferJournal,
+    elem_ty: Option<&ValType>,
+    raw_handle: u32,
+) -> Result<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?
+        .transfer_future_readable(
+            HOST_ASYNC_INSTANCE_ID,
+            opts.async_instance_id,
+            raw_handle,
+            elem_ty,
+        )
+        .map_err(component_err)?;
+    transfers.async_mut(table).record_future(
+        HOST_ASYNC_INSTANCE_ID,
+        opts.async_instance_id,
+        raw_handle,
+        new_handle,
+    );
+    Ok(new_handle)
+}
+
+fn lift_stream_handle(
+    opts: &NativeCanonOptions,
+    transfers: &mut OwnTransferJournal,
+    elem_ty: Option<&ValType>,
+    raw_handle: u32,
+) -> Result<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?
+        .transfer_stream_readable(
+            opts.async_instance_id,
+            HOST_ASYNC_INSTANCE_ID,
+            raw_handle,
+            elem_ty,
+        )
+        .map_err(component_err)?;
+    transfers.async_mut(table).record_stream(
+        opts.async_instance_id,
+        HOST_ASYNC_INSTANCE_ID,
+        raw_handle,
+        new_handle,
+    );
+    Ok(new_handle)
+}
+
+fn lower_stream_handle(
+    opts: &NativeCanonOptions,
+    transfers: &mut OwnTransferJournal,
+    elem_ty: Option<&ValType>,
+    raw_handle: u32,
+) -> Result<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?
+        .transfer_stream_readable(
+            HOST_ASYNC_INSTANCE_ID,
+            opts.async_instance_id,
+            raw_handle,
+            elem_ty,
+        )
+        .map_err(component_err)?;
+    transfers.async_mut(table).record_stream(
+        HOST_ASYNC_INSTANCE_ID,
+        opts.async_instance_id,
+        raw_handle,
+        new_handle,
+    );
+    Ok(new_handle)
+}
+
+fn lift_error_context_handle(
+    opts: &NativeCanonOptions,
+    transfers: &mut OwnTransferJournal,
+    raw_handle: u32,
+) -> Result<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?
+        .clone_error_context(opts.async_instance_id, HOST_ASYNC_INSTANCE_ID, raw_handle)
+        .map_err(component_err)?;
+    transfers
+        .async_mut(table)
+        .record_error_context(HOST_ASYNC_INSTANCE_ID, new_handle);
+    Ok(new_handle)
+}
+
+fn lower_error_context_handle(
+    opts: &NativeCanonOptions,
+    transfers: &mut OwnTransferJournal,
+    raw_handle: u32,
+) -> Result<u32> {
+    let table = require_async_state(opts)?;
+    let new_handle = table
+        .lock()
+        .map_err(|_| component_err(ComponentError::resource("async state lock poisoned")))?
+        .clone_error_context(HOST_ASYNC_INSTANCE_ID, opts.async_instance_id, raw_handle)
+        .map_err(component_err)?;
+    transfers
+        .async_mut(table)
+        .record_error_context(opts.async_instance_id, new_handle);
+    Ok(new_handle)
 }
 
 pub(crate) fn check_aligned_range(

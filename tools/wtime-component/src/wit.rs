@@ -953,7 +953,15 @@ impl<'a> Parser<'a> {
         let path = self.parse_use_path()?;
         self.expect(TokenKind::Semicolon)?;
         let iface = self.lookup_interface(&path).cloned().unwrap_or_default();
-        Ok((path, ComponentType::Instance(iface)))
+        let canonical_name = if !path.contains(':') && !path.contains('/') {
+            match &self.current_package {
+                Some(pkg) => pkg.interface_id(&path),
+                None => path,
+            }
+        } else {
+            path
+        };
+        Ok((canonical_name, ComponentType::Instance(iface)))
     }
 
     fn parse_record_body(
@@ -1199,6 +1207,12 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::LAngle) {
                     let inner = self.parse_valtype(type_env)?;
                     self.expect(TokenKind::RAngle)?;
+                    if inner.contains_borrow() {
+                        return Err(ComponentError::wit(
+                            "future payload type cannot transitively contain a borrow handle",
+                        )
+                        .at(tok.offset));
+                    }
                     Ok(ValType::future(Some(inner)))
                 } else {
                     Ok(ValType::future(None))
@@ -1208,6 +1222,12 @@ impl<'a> Parser<'a> {
                 if self.eat(TokenKind::LAngle) {
                     let inner = self.parse_valtype(type_env)?;
                     self.expect(TokenKind::RAngle)?;
+                    if inner.contains_borrow() {
+                        return Err(ComponentError::wit(
+                            "stream payload type cannot transitively contain a borrow handle",
+                        )
+                        .at(tok.offset));
+                    }
                     Ok(ValType::stream(Some(inner)))
                 } else {
                     Ok(ValType::stream(None))
