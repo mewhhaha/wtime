@@ -822,7 +822,6 @@ impl<K: Copy + Eq + Hash, E: HasReactorToken> RegistrationTable<K, E> {
     }
 
     #[cfg(any(
-        test,
         target_os = "linux",
         target_os = "macos",
         target_os = "freebsd",

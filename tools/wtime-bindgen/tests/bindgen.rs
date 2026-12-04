@@ -827,7 +827,10 @@ fn cli_binary_supports_help_version_stdout_output_file_and_error_exit_codes() {
     // --version -> exit 0
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("wtime-bindgen 0.4.0"));
+    assert!(
+        String::from_utf8_lossy(&ver.stdout)
+            .contains(concat!("wtime-bindgen ", env!("CARGO_PKG_VERSION")))
+    );
 
     // Missing args -> exit 2
     let no_args = Command::new(bin).output().unwrap();
