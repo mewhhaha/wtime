@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use wtime_aot_host::{
     AsContext, AsContextMut, Caller, Engine, Extern, Func, Linker as CoreLinker, Result, Store,
-    StoreContext, StoreContextMut, Val, ValType as AotValType, WasmParams, WasmResults,
+    StoreContext, StoreContextMut, TypedFunc, Val, ValType as AotValType, WasmParams, WasmResults,
 };
 use wtime_component::{
     ActiveCallScope, ComponentError, ComponentFuncType, ComponentResult, ComponentVal,
@@ -29,11 +29,12 @@ use wtime_component::{
 use wtime_types::ValType as CoreValType;
 
 use crate::canon::{
-    NativeCanonOptions, core_func_type_for_lower, expect_f32, expect_f64, expect_i32, expect_i64,
-    finish_lifted_results, lift_lowered_args_journaled, lower_lowered_result_with_native_resources,
-    prepare_lifted_args,
+    MayLeaveGuard, NativeCanonOptions, OwnTransferJournal, PreallocGuestGuard, check_aligned_range,
+    collect_lifted_arg_allocs, core_func_type_for_lower, ensure_may_leave, expect_f32, expect_f64,
+    expect_i32, expect_i64, lift_lifted_results, lift_lowered_args_journaled,
+    lower_lowered_result_with_native_resources, prepare_lifted_args, require_memory,
 };
-use crate::resource::{NativeResources, component_err};
+use crate::resource::{NativeResources, component_err, trap_uncaught_wasm_exception};
 
 // -----------------------------------------------------------------------------
 // `ComponentCallAsync<'a, R>`: Thread-Bound (`!Send`) Guest Fiber Future
@@ -343,13 +344,19 @@ pub fn run_concurrent<'a, R>(futures: Vec<Pin<Box<dyn Future<Output = R> + 'a>>>
 // Async Host Callback Context & Lowering (`Linker::func_wrap_async`)
 // -----------------------------------------------------------------------------
 
+enum AsyncHostStore<'a, T> {
+    Caller(Caller<'a, T>),
+    Store(StoreContextMut<'a, T>),
+}
+
 /// Context passed to an asynchronous host component function registered via
 /// [`crate::NativeComponentLinker::func_async`] or [`crate::NativeHostInstance::func_async`].
 ///
-/// Owns the [`Caller<'a, T>`] and shared [`ResourceTable`] handle so the callback can hold them
-/// across `.await` suspension points inside a managed guest fiber.
+/// Owns store access (either a [`Caller<'a, T>`] when invoked from a guest fiber or a
+/// [`StoreContextMut<'a, T>`] when invoked directly as a re-exported host function) and the shared
+/// [`ResourceTable`] handle so the callback can hold them across `.await` suspension points.
 pub struct NativeAsyncHostCallContext<'a, T> {
-    caller: Caller<'a, T>,
+    store: AsyncHostStore<'a, T>,
     resources: Arc<Mutex<ResourceTable>>,
 }
 
@@ -357,27 +364,54 @@ impl<'a, T> NativeAsyncHostCallContext<'a, T> {
     /// Creates a new [`NativeAsyncHostCallContext`] from an active [`Caller`] and shared
     /// [`ResourceTable`].
     pub fn new(caller: Caller<'a, T>, resources: Arc<Mutex<ResourceTable>>) -> Self {
-        Self { caller, resources }
+        Self {
+            store: AsyncHostStore::Caller(caller),
+            resources,
+        }
+    }
+
+    /// Creates a new [`NativeAsyncHostCallContext`] directly from a [`StoreContextMut`] (used when
+    /// calling a re-exported async host function via `call_async`).
+    pub(crate) fn from_store(
+        store: StoreContextMut<'a, T>,
+        resources: Arc<Mutex<ResourceTable>>,
+    ) -> Self {
+        Self {
+            store: AsyncHostStore::Store(store),
+            resources,
+        }
     }
 
     /// Returns shared access to the store's user data `T`.
     pub fn data(&self) -> &T {
-        self.caller.data()
+        match &self.store {
+            AsyncHostStore::Caller(c) => c.data(),
+            AsyncHostStore::Store(s) => s.data(),
+        }
     }
 
     /// Returns mutable access to the store's user data `T`.
     pub fn data_mut(&mut self) -> &mut T {
-        self.caller.data_mut()
+        match &mut self.store {
+            AsyncHostStore::Caller(c) => c.data_mut(),
+            AsyncHostStore::Store(s) => s.data_mut(),
+        }
     }
 
     /// Returns shared access to the active [`wtime_aot_host::Store`].
     pub fn store(&self) -> StoreContext<'_, T> {
-        self.caller.as_context()
+        match &self.store {
+            AsyncHostStore::Caller(c) => c.as_context(),
+            AsyncHostStore::Store(s) => s.as_context(),
+        }
     }
 
     /// Returns mutable access to the active [`wtime_aot_host::Store`].
     pub fn store_mut(&mut self) -> StoreContextMut<'_, T> {
-        self.caller.as_context_mut()
+        match &mut self.store {
+            AsyncHostStore::Caller(c) => c.as_context_mut(),
+            AsyncHostStore::Store(s) => s.as_context_mut(),
+        }
     }
 
     /// Returns the shared handle to the component's [`ResourceTable`].
@@ -387,7 +421,11 @@ impl<'a, T> NativeAsyncHostCallContext<'a, T> {
 
     /// Splits this context into disjoint mutable store access and shared [`ResourceTable`] access.
     pub fn split(&mut self) -> (StoreContextMut<'_, T>, &Arc<Mutex<ResourceTable>>) {
-        (self.caller.as_context_mut(), &self.resources)
+        let store = match &mut self.store {
+            AsyncHostStore::Caller(c) => c.as_context_mut(),
+            AsyncHostStore::Store(s) => s.as_context_mut(),
+        };
+        (store, &self.resources)
     }
 
     /// Runs `f` with an exclusive lock on the component's [`ResourceTable`].
@@ -402,8 +440,13 @@ impl<'a, T> NativeAsyncHostCallContext<'a, T> {
         f(&mut guard).map_err(component_err)
     }
 
-    pub(crate) fn into_caller(self) -> Caller<'a, T> {
-        self.caller
+    pub(crate) fn into_caller(self) -> Result<Caller<'a, T>> {
+        match self.store {
+            AsyncHostStore::Caller(c) => Ok(c),
+            AsyncHostStore::Store(_) => Err(component_err(ComponentError::canon(
+                "async host context did not originate from a guest caller",
+            ))),
+        }
     }
 }
 
@@ -456,6 +499,58 @@ pub(crate) fn make_async_core_lowerer<T: Send + 'static>(
     })
 }
 
+/// RAII guard protecting call-scoped borrows and transferred `own<R>` handles across `.await`
+/// points so cancelling/dropping a pending async future never strands a resource table entry.
+struct AsyncTransferRollbackGuard<T> {
+    resources: NativeResources<T>,
+    borrow_guard: Option<ActiveCallScope>,
+    transfers: OwnTransferJournal,
+    armed: bool,
+}
+
+impl<T> AsyncTransferRollbackGuard<T> {
+    fn new(
+        resources: NativeResources<T>,
+        borrow_guard: ActiveCallScope,
+        transfers: OwnTransferJournal,
+    ) -> Self {
+        Self {
+            resources,
+            borrow_guard: Some(borrow_guard),
+            transfers,
+            armed: true,
+        }
+    }
+
+    fn release_borrows(&mut self) {
+        if let Some(bg) = self.borrow_guard.take() {
+            bg.release();
+        }
+    }
+
+    fn rollback_and_disarm(&mut self) {
+        self.release_borrows();
+        if self.armed {
+            self.armed = false;
+            self.transfers.rollback(self.resources.table());
+        }
+    }
+
+    fn disarm_transfers(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<T> Drop for AsyncTransferRollbackGuard<T> {
+    fn drop(&mut self) {
+        self.release_borrows();
+        if self.armed {
+            self.armed = false;
+            self.transfers.dispose_pending(self.resources.table());
+        }
+    }
+}
+
 async fn run_async_lowered_call<'a, T: Send + 'static>(
     caller: Caller<'a, T>,
     core_args: Vec<Val>,
@@ -464,8 +559,9 @@ async fn run_async_lowered_call<'a, T: Send + 'static>(
     res_handle: NativeResources<T>,
     callback: NativeAsyncHostCallback<T>,
 ) -> Result<Vec<Val>> {
+    ensure_may_leave(runtime_opts.may_leave.as_ref())?;
     let mut borrow_guard = ActiveCallScope::new(Arc::clone(res_handle.table()));
-    let (lifted_args, retptr, mut lift_transfers) = lift_lowered_args_journaled(
+    let (lifted_args, retptr, lift_transfers) = lift_lowered_args_journaled(
         &caller,
         &func_ty,
         &runtime_opts,
@@ -473,17 +569,19 @@ async fn run_async_lowered_call<'a, T: Send + 'static>(
         borrow_guard.scope_mut(),
         &core_args,
     )?;
+    let mut guard =
+        AsyncTransferRollbackGuard::new(res_handle.clone(), borrow_guard, lift_transfers);
     let async_ctx = NativeAsyncHostCallContext::new(caller, Arc::clone(res_handle.table()));
     let (returned_ctx, result) = match callback(async_ctx, lifted_args).await {
         Ok(pair) => pair,
         Err(err) => {
-            borrow_guard.release();
-            lift_transfers.rollback(res_handle.table());
+            guard.rollback_and_disarm();
             return Err(err);
         }
     };
-    borrow_guard.release();
-    let mut caller = returned_ctx.into_caller();
+    guard.disarm_transfers();
+    guard.release_borrows();
+    let mut caller = returned_ctx.into_caller()?;
     lower_lowered_result_with_native_resources(
         &mut caller,
         &func_ty,
@@ -749,6 +847,100 @@ macro_rules! dispatch_async_lower_for_ret {
                     $ret_fn,
                 )
             }
+            [I32, I32, I32, I32, I32, I32, I32] => {
+                wrap_async_sig::<T, (i32, i32, i32, i32, i32, i32, i32), $ret_ty>(
+                    $engine,
+                    $store,
+                    $func_ty,
+                    $opts,
+                    $res,
+                    $cb,
+                    |(a, b, c, d, e, f, g)| {
+                        vec![
+                            Val::I32(a),
+                            Val::I32(b),
+                            Val::I32(c),
+                            Val::I32(d),
+                            Val::I32(e),
+                            Val::I32(f),
+                            Val::I32(g),
+                        ]
+                    },
+                    $ret_fn,
+                )
+            }
+            [I32, I32, I32, I32, I32, I32, I32, I32] => {
+                wrap_async_sig::<T, (i32, i32, i32, i32, i32, i32, i32, i32), $ret_ty>(
+                    $engine,
+                    $store,
+                    $func_ty,
+                    $opts,
+                    $res,
+                    $cb,
+                    |(a, b, c, d, e, f, g, h)| {
+                        vec![
+                            Val::I32(a),
+                            Val::I32(b),
+                            Val::I32(c),
+                            Val::I32(d),
+                            Val::I32(e),
+                            Val::I32(f),
+                            Val::I32(g),
+                            Val::I32(h),
+                        ]
+                    },
+                    $ret_fn,
+                )
+            }
+            [I32, I32, I32, I32, I32, I32, I32, I32, I32] => {
+                wrap_async_sig::<T, (i32, i32, i32, i32, i32, i32, i32, i32, i32), $ret_ty>(
+                    $engine,
+                    $store,
+                    $func_ty,
+                    $opts,
+                    $res,
+                    $cb,
+                    |(a, b, c, d, e, f, g, h, i)| {
+                        vec![
+                            Val::I32(a),
+                            Val::I32(b),
+                            Val::I32(c),
+                            Val::I32(d),
+                            Val::I32(e),
+                            Val::I32(f),
+                            Val::I32(g),
+                            Val::I32(h),
+                            Val::I32(i),
+                        ]
+                    },
+                    $ret_fn,
+                )
+            }
+            [I32, I32, I32, I32, I32, I32, I32, I32, I32, I32] => {
+                wrap_async_sig::<T, (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32), $ret_ty>(
+                    $engine,
+                    $store,
+                    $func_ty,
+                    $opts,
+                    $res,
+                    $cb,
+                    |(a, b, c, d, e, f, g, h, i, j)| {
+                        vec![
+                            Val::I32(a),
+                            Val::I32(b),
+                            Val::I32(c),
+                            Val::I32(d),
+                            Val::I32(e),
+                            Val::I32(f),
+                            Val::I32(g),
+                            Val::I32(h),
+                            Val::I32(i),
+                            Val::I32(j),
+                        ]
+                    },
+                    $ret_fn,
+                )
+            }
             other => Err(component_err(ComponentError::link(format!(
                 "unsupported async host lowered parameter signature: {other:?}"
             )))),
@@ -844,7 +1036,10 @@ where
     R: WasmResults,
 {
     let typed = func.typed::<P, R>(&*store)?;
-    let out = typed.call_async(store, params).await?;
+    let out = typed
+        .call_async(store, params)
+        .await
+        .map_err(trap_uncaught_wasm_exception)?;
     Ok(encode_ret(out))
 }
 
@@ -1067,6 +1262,364 @@ macro_rules! dispatch_core_async_params {
                 )
                 .await
             }
+            [I32, I32, I32, I32, I32, I32, I32] => {
+                call_typed_async_with_result::<T, (i32, i32, i32, i32, i32, i32, i32), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i32($args[2])?,
+                        expect_i32($args[3])?,
+                        expect_i32($args[4])?,
+                        expect_i32($args[5])?,
+                        expect_i32($args[6])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I32, I32, I32, I32, I32, I32, I32] => call_typed_async_with_result::<
+                T,
+                (i32, i32, i32, i32, i32, i32, i32, i32),
+                $ret_ty,
+            >(
+                $store,
+                $func,
+                (
+                    expect_i32($args[0])?,
+                    expect_i32($args[1])?,
+                    expect_i32($args[2])?,
+                    expect_i32($args[3])?,
+                    expect_i32($args[4])?,
+                    expect_i32($args[5])?,
+                    expect_i32($args[6])?,
+                    expect_i32($args[7])?,
+                ),
+                $enc,
+            )
+            .await,
+            [I32, I32, I32, I32, I32, I32, I32, I32, I32] => {
+                call_typed_async_with_result::<
+                    T,
+                    (i32, i32, i32, i32, i32, i32, i32, i32, i32),
+                    $ret_ty,
+                >(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i32($args[2])?,
+                        expect_i32($args[3])?,
+                        expect_i32($args[4])?,
+                        expect_i32($args[5])?,
+                        expect_i32($args[6])?,
+                        expect_i32($args[7])?,
+                        expect_i32($args[8])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I32, I32, I32, I32, I32, I32, I32, I32, I32] => {
+                call_typed_async_with_result::<
+                    T,
+                    (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32),
+                    $ret_ty,
+                >(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i32($args[2])?,
+                        expect_i32($args[3])?,
+                        expect_i32($args[4])?,
+                        expect_i32($args[5])?,
+                        expect_i32($args[6])?,
+                        expect_i32($args[7])?,
+                        expect_i32($args[8])?,
+                        expect_i32($args[9])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I64, I64] => {
+                call_typed_async_with_result::<T, (i64, i64, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i64($args[2])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I64, I64, I64] => {
+                call_typed_async_with_result::<T, (i64, i64, i64, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i64($args[2])?,
+                        expect_i64($args[3])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I64, I64, I64, I64] => {
+                call_typed_async_with_result::<T, (i64, i64, i64, i64, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i64($args[2])?,
+                        expect_i64($args[3])?,
+                        expect_i64($args[4])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I64, I64, I64, I64, I64] => {
+                call_typed_async_with_result::<T, (i64, i64, i64, i64, i64, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i64($args[2])?,
+                        expect_i64($args[3])?,
+                        expect_i64($args[4])?,
+                        expect_i64($args[5])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I64, I64, I64, I64, I64, I64] => {
+                call_typed_async_with_result::<T, (i64, i64, i64, i64, i64, i64, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i64($args[2])?,
+                        expect_i64($args[3])?,
+                        expect_i64($args[4])?,
+                        expect_i64($args[5])?,
+                        expect_i64($args[6])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I64, I64, I64, I64, I64, I64, I64] => call_typed_async_with_result::<
+                T,
+                (i64, i64, i64, i64, i64, i64, i64, i64),
+                $ret_ty,
+            >(
+                $store,
+                $func,
+                (
+                    expect_i64($args[0])?,
+                    expect_i64($args[1])?,
+                    expect_i64($args[2])?,
+                    expect_i64($args[3])?,
+                    expect_i64($args[4])?,
+                    expect_i64($args[5])?,
+                    expect_i64($args[6])?,
+                    expect_i64($args[7])?,
+                ),
+                $enc,
+            )
+            .await,
+            [I64, I64, I64, I64, I64, I64, I64, I64, I64] => {
+                call_typed_async_with_result::<
+                    T,
+                    (i64, i64, i64, i64, i64, i64, i64, i64, i64),
+                    $ret_ty,
+                >(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i64($args[2])?,
+                        expect_i64($args[3])?,
+                        expect_i64($args[4])?,
+                        expect_i64($args[5])?,
+                        expect_i64($args[6])?,
+                        expect_i64($args[7])?,
+                        expect_i64($args[8])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I64, I64, I64, I64, I64, I64, I64, I64, I64] => {
+                call_typed_async_with_result::<
+                    T,
+                    (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64),
+                    $ret_ty,
+                >(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i64($args[2])?,
+                        expect_i64($args[3])?,
+                        expect_i64($args[4])?,
+                        expect_i64($args[5])?,
+                        expect_i64($args[6])?,
+                        expect_i64($args[7])?,
+                        expect_i64($args[8])?,
+                        expect_i64($args[9])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I32, I32] => {
+                call_typed_async_with_result::<T, (i64, i32, i32), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i32($args[2])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I64, I64] => {
+                call_typed_async_with_result::<T, (i32, i64, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i64($args[2])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I64, I64, I32] => {
+                call_typed_async_with_result::<T, (i64, i64, i32), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i64($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i32($args[2])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I32, I32, I64] => {
+                call_typed_async_with_result::<T, (i32, i32, i32, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i32($args[2])?,
+                        expect_i64($args[3])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I32, I64, I32] => {
+                call_typed_async_with_result::<T, (i32, i32, i64, i32), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i64($args[2])?,
+                        expect_i32($args[3])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I64, I32, I32] => {
+                call_typed_async_with_result::<T, (i32, i64, i32, i32), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i64($args[1])?,
+                        expect_i32($args[2])?,
+                        expect_i32($args[3])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I32, I32, I32, I64] => {
+                call_typed_async_with_result::<T, (i32, i32, i32, i32, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i32($args[2])?,
+                        expect_i32($args[3])?,
+                        expect_i64($args[4])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I32, I32, I32, I32, I64] => {
+                call_typed_async_with_result::<T, (i32, i32, i32, i32, i32, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i32($args[2])?,
+                        expect_i32($args[3])?,
+                        expect_i32($args[4])?,
+                        expect_i64($args[5])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            [I32, I32, I32, I32, I32, I32, I64] => {
+                call_typed_async_with_result::<T, (i32, i32, i32, i32, i32, i32, i64), $ret_ty>(
+                    $store,
+                    $func,
+                    (
+                        expect_i32($args[0])?,
+                        expect_i32($args[1])?,
+                        expect_i32($args[2])?,
+                        expect_i32($args[3])?,
+                        expect_i32($args[4])?,
+                        expect_i32($args[5])?,
+                        expect_i64($args[6])?,
+                    ),
+                    $enc,
+                )
+                .await
+            }
+            // Fallback for >10 flat params (current `wtime_aot_host::WasmParams` tuple arity
+            // ceiling) or uncommon mixed-type flat shapes; swap to `Func::call_async` once
+            // signature-independent dynamic async dispatch lands in `wtime-aot-host`.
             _ => {
                 let ft = $func.ty(&*$store);
                 let mut rets: Vec<Val> = ft
@@ -1080,7 +1633,9 @@ macro_rules! dispatch_core_async_params {
                         AotValType::Ref(_) => Val::AnyRef(None),
                     })
                     .collect();
-                $func.call(&mut *$store, $args, &mut rets)?;
+                $func
+                    .call(&mut *$store, $args, &mut rets)
+                    .map_err(trap_uncaught_wasm_exception)?;
                 Ok(rets)
             }
         }
@@ -1125,10 +1680,50 @@ pub(crate) async fn call_core_func_async_typed<T: Send + 'static>(
                     AotValType::Ref(_) => Val::AnyRef(None),
                 })
                 .collect();
-            func.call(&mut *store, args, &mut rets)?;
+            func.call(&mut *store, args, &mut rets)
+                .map_err(trap_uncaught_wasm_exception)?;
             Ok(rets)
         }
     }
+}
+
+/// Executes a batch of `(align, size)` `cabi_realloc` allocations asynchronously on managed guest
+/// fibers while holding [`MayLeaveGuard`], validating each returned pointer against linear memory.
+pub(crate) async fn prealloc_guest_ptrs_async<T: Send + 'static>(
+    store: &mut Store<T>,
+    opts: &NativeCanonOptions,
+    realloc_typed: Option<TypedFunc<(i32, i32, i32, i32), i32>>,
+    allocs: &[(u32, u32)],
+) -> Result<VecDeque<(u32, u32, u32)>> {
+    if allocs.is_empty() {
+        return Ok(VecDeque::new());
+    }
+    let mem = require_memory(&*store, opts)?;
+    let realloc = match realloc_typed {
+        Some(tf) => tf,
+        None => {
+            let rf = opts.realloc.ok_or_else(|| {
+                component_err(ComponentError::canon(
+                    "canonical realloc function is required to allocate guest memory",
+                ))
+            })?;
+            rf.typed::<(i32, i32, i32, i32), i32>(&*store)?
+        }
+    };
+    let mut out = VecDeque::with_capacity(allocs.len());
+    let _may_leave = MayLeaveGuard::enter(opts.may_leave.as_ref());
+    for &(align, size) in allocs {
+        if size == 0 {
+            continue;
+        }
+        let ptr = realloc
+            .call_async(&mut *store, (0, 0, align as i32, size as i32))
+            .await
+            .map_err(trap_uncaught_wasm_exception)? as u32;
+        check_aligned_range(&*store, mem, ptr, align, size)?;
+        out.push_back((align, size, ptr));
+    }
+    Ok(out)
 }
 
 /// Invokes a `canon lift`-ed native component function asynchronously on a managed guest fiber.
@@ -1141,19 +1736,54 @@ pub(crate) fn invoke_lifted_async<'a, T: Send + 'static>(
     args: Vec<ComponentVal>,
 ) -> ComponentCallAsync<'a, Option<ComponentVal>> {
     ComponentCallAsync::new(async move {
-        let (core_args, borrow_guard) = {
+        let mut allocs = Vec::new();
+        collect_lifted_arg_allocs(&func_ty, &opts, &args, &mut allocs)?;
+        let prealloc = prealloc_guest_ptrs_async(&mut *store, &opts, None, &allocs).await?;
+        let (core_args, borrow_guard, arg_transfers) = {
+            let _prealloc_guard = PreallocGuestGuard::enter(prealloc);
             let mut ctx = store.as_context_mut();
             prepare_lifted_args(&mut ctx, &func_ty, &opts, resources.table(), &args)?
         };
+        let mut arg_guard =
+            AsyncTransferRollbackGuard::new(resources.clone(), borrow_guard, arg_transfers);
         let raw_results = call_core_func_async_typed(&mut *store, core_func, &core_args).await?;
-        let mut ctx = store.as_context_mut();
-        finish_lifted_results(
-            &mut ctx,
-            &func_ty,
-            &opts,
-            &resources,
-            borrow_guard,
-            &raw_results,
-        )
+        // Guest core function has run and taken ownership of any transferred `own<R>` arguments.
+        arg_guard.disarm_transfers();
+        let lifted = {
+            let ctx = store.as_context_mut();
+            match lift_lifted_results(&ctx, &func_ty, &opts, &resources, &raw_results) {
+                Ok(v) => v,
+                Err(err) => {
+                    arg_guard.release_borrows();
+                    return Err(err);
+                }
+            }
+        };
+        if let Some(post_return) = opts.post_return {
+            let pr_res = {
+                let _may_leave = MayLeaveGuard::enter(opts.may_leave.as_ref());
+                call_core_func_async_typed(&mut *store, post_return, &raw_results)
+                    .await
+                    .and_then(|pr_results| {
+                        if !pr_results.is_empty() {
+                            Err(component_err(ComponentError::canon(
+                                "post-return function must return 0 values",
+                            )))
+                        } else {
+                            Ok(())
+                        }
+                    })
+            };
+            if let Err(err) = pr_res {
+                if let Some(val) = lifted.as_ref() {
+                    let mut ctx = store.as_context_mut();
+                    resources.drop_owned_handles_in_val(&mut ctx, val);
+                }
+                arg_guard.release_borrows();
+                return Err(err);
+            }
+        }
+        arg_guard.release_borrows();
+        Ok(lifted)
     })
 }

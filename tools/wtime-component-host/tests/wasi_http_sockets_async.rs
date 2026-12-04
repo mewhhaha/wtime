@@ -1460,6 +1460,7 @@ fn wasi_p2_sockets_default_deny_policy_and_loopback_tcp_udp_dns() {
     let imp_udp_finish_bind = m.import_func("udp", "finish-bind", ty_i32_i32_void);
     let imp_udp_local_addr = m.import_func("udp", "local-address", ty_i32_i32_void);
     let imp_udp_stream = m.import_func("udp", "stream", ty_udp_stream);
+    let imp_udp_check_send = m.import_func("udp", "check-send", ty_i32_i32_void);
     let imp_udp_send = m.import_func("udp", "send", ty_udp_send);
     let imp_udp_recv = m.import_func("udp", "receive", ty_udp_recv);
     let imp_udp_in_sub = m.import_func("udp", "in-sub", ty_i32_i32);
@@ -1726,7 +1727,10 @@ fn wasi_p2_sockets_default_deny_policy_and_loopback_tcp_udp_dns() {
     push_i32_const(&mut udp_body, 0);
     push_i32_store8(&mut udp_body, 8);
 
-    // client send([dg]) -> retptr=2048
+    // client check-send -> retptr=2048, then send([dg]) -> retptr=2048
+    push_local_get(&mut udp_body, 7);
+    push_i32_const(&mut udp_body, 2048);
+    push_call(&mut udp_body, imp_udp_check_send);
     push_local_get(&mut udp_body, 7);
     push_i32_const(&mut udp_body, 2400);
     push_i32_const(&mut udp_body, 1);
@@ -1878,6 +1882,7 @@ fn wasi_p2_sockets_default_deny_policy_and_loopback_tcp_udp_dns() {
     let f_ufb = cb.alias_instance_func(i_udp, "[method]udp-socket.finish-bind");
     let f_ula = cb.alias_instance_func(i_udp, "[method]udp-socket.local-address");
     let f_ustr = cb.alias_instance_func(i_udp, "[method]udp-socket.stream");
+    let f_ucsnd = cb.alias_instance_func(i_udp, "[method]outgoing-datagram-stream.check-send");
     let f_usnd = cb.alias_instance_func(i_udp, "[method]outgoing-datagram-stream.send");
     let f_urcv = cb.alias_instance_func(i_udp, "[method]incoming-datagram-stream.receive");
     let f_usub = cb.alias_instance_func(i_udp, "[method]incoming-datagram-stream.subscribe");
@@ -1906,6 +1911,7 @@ fn wasi_p2_sockets_default_deny_policy_and_loopback_tcp_udp_dns() {
     let c_ufb = cb.canon_lower(f_ufb, &mem_opts);
     let c_ula = cb.canon_lower(f_ula, &mem_opts);
     let c_ustr = cb.canon_lower(f_ustr, &mem_opts);
+    let c_ucsnd = cb.canon_lower(f_ucsnd, &mem_opts);
     let c_usnd = cb.canon_lower(f_usnd, &mem_opts);
     let c_urcv = cb.canon_lower(f_urcv, &mem_opts);
     let c_usub = cb.canon_lower(f_usub, &[]);
@@ -1939,6 +1945,7 @@ fn wasi_p2_sockets_default_deny_policy_and_loopback_tcp_udp_dns() {
         ("finish-bind", 0x00, c_ufb),
         ("local-address", 0x00, c_ula),
         ("stream", 0x00, c_ustr),
+        ("check-send", 0x00, c_ucsnd),
         ("send", 0x00, c_usnd),
         ("receive", 0x00, c_urcv),
         ("in-sub", 0x00, c_usub),
@@ -2992,7 +2999,7 @@ fn wasi_http_incoming_outgoing_chunked_security_and_live_server() {
         let (st, _, _) = fetch
             .call(&mut store, (authority.as_str(), "/smuggle"))
             .unwrap();
-        assert_eq!(st, 1032); // 1000 + HTTP-protocol-error(32)
+        assert_eq!(st, 1035); // 1000 + HTTP-protocol-error(35) in published wasi:http@0.2.0
     }
 
     // (B3) AllowList enforces exact host+port matching

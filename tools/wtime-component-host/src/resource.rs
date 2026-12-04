@@ -9,7 +9,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use wtime_aot_host::{AsContextMut, Error, Func, Result, StoreContextMut, Val};
+use wtime_aot_host::{AsContextMut, Error, Func, Result, StoreContextMut, Trap, Val};
 use wtime_component::{
     ComponentError, ComponentErrorKind, ComponentVal, HostDestructor, PendingDtor, PendingHostDtor,
     ResourceDestructor, ResourceHandle, ResourceTable, ResourceTypeId,
@@ -26,6 +26,32 @@ pub fn component_err(err: ComponentError) -> Error {
 #[inline]
 pub fn component_error_kind(err: &Error) -> Option<ComponentErrorKind> {
     err.downcast_ref::<ComponentError>().map(|e| e.kind)
+}
+
+/// Returns `true` if `err` carries an uncaught core WebAssembly exception (`ThrownExnSignal`)
+/// escaping from `wtime-aot-host`.
+#[inline]
+pub(crate) fn is_uncaught_wasm_exception(err: &Error) -> bool {
+    !err.is::<Trap>()
+        && !err.is::<ComponentError>()
+        && err
+            .root_cause()
+            .to_string()
+            .starts_with("uncaught wasm exception")
+}
+
+/// Translates any uncaught core WebAssembly exception escaping a component boundary into a
+/// non-catchable component trap so caller `try_table` handlers in another component cannot catch
+/// exceptions across a `canon lift` boundary.
+#[inline]
+pub(crate) fn trap_uncaught_wasm_exception(err: Error) -> Error {
+    if is_uncaught_wasm_exception(&err) {
+        component_err(ComponentError::canon(
+            "uncaught core WebAssembly exception at component boundary",
+        ))
+    } else {
+        err
+    }
 }
 
 /// Store-aware host destructor callback receiving `(&mut store, rep, host_payload)` strictly
@@ -148,6 +174,7 @@ impl<T> NativePendingDtor<T> {
             } => {
                 drop(host_payload);
                 func.call(store, &[Val::I32(rep as i32)], &mut [])
+                    .map_err(trap_uncaught_wasm_exception)
             }
             Self::Host(h) => {
                 h.invoke();

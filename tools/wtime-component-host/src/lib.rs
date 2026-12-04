@@ -117,7 +117,7 @@ pub use wasi_http::{
     HttpRequest, HttpResponse, HttpServerConfig, WASI_HTTP_INCOMING_HANDLER,
     WASI_HTTP_OUTGOING_HANDLER, WASI_HTTP_TYPES, encode_http_chunked, is_valid_http_header_name,
     is_valid_http_header_value, run_wasi_http_incoming_handler,
-    run_wasi_http_incoming_handler_async, serve_wasi_http,
+    run_wasi_http_incoming_handler_async, serve_wasi_http, serve_wasi_http_fallible,
 };
 pub use wasi_net::{
     WASI_SOCKETS_INSTANCE_NETWORK, WASI_SOCKETS_IP_NAME_LOOKUP, WASI_SOCKETS_NETWORK,

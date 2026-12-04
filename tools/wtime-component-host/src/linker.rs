@@ -89,6 +89,9 @@ pub struct NativeHostFunc<T> {
     pub ty: ComponentFuncType,
     /// Host callback invoked with lifted [`ComponentVal`] arguments.
     pub callback: NativeHostCallback<T>,
+    /// Optional async host callback used when this host function is invoked directly via
+    /// `call_async` (for example, when re-exported by a component).
+    pub(crate) async_callback: Option<NativeAsyncHostCallback<T>>,
     /// Optional async core lowerer used when this host function is registered via `func_async`.
     pub(crate) async_lower: Option<AsyncCoreLowerer<T>>,
 }
@@ -98,6 +101,7 @@ impl<T> Clone for NativeHostFunc<T> {
         Self {
             ty: self.ty.clone(),
             callback: Arc::clone(&self.callback),
+            async_callback: self.async_callback.as_ref().map(Arc::clone),
             async_lower: self.async_lower.as_ref().map(Arc::clone),
         }
     }
@@ -115,6 +119,7 @@ impl<T> NativeHostFunc<T> {
         Self {
             ty,
             callback: Arc::new(callback),
+            async_callback: None,
             async_lower: None,
         }
     }
@@ -143,7 +148,7 @@ impl<T> NativeHostFunc<T> {
             + 'static,
     {
         let async_cb: NativeAsyncHostCallback<T> = Arc::new(callback);
-        let async_lower = make_async_core_lowerer(async_cb);
+        let async_lower = make_async_core_lowerer(Arc::clone(&async_cb));
         let sync_stub: NativeHostCallback<T> = Arc::new(|_ctx, _args| {
             Err(component_err(ComponentError::canon(
                 "async host component function cannot be invoked synchronously; use call_async",
@@ -152,6 +157,7 @@ impl<T> NativeHostFunc<T> {
         Self {
             ty,
             callback: sync_stub,
+            async_callback: Some(async_cb),
             async_lower: Some(async_lower),
         }
     }

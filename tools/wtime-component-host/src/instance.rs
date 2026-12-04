@@ -6,7 +6,7 @@
 //! [`wtime_aot_host::Store`].
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wtime_aot_host::{
@@ -22,11 +22,11 @@ use wtime_component::{
 };
 use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
-use crate::async_rt::{ComponentCallAsync, invoke_lifted_async};
+use crate::async_rt::{ComponentCallAsync, NativeAsyncHostCallContext, invoke_lifted_async};
 use crate::canon::{
     MAX_FLAT_PARAMS, NativeCanonOptions, canonicalize_f32, canonicalize_f64,
-    core_func_type_for_lower, core_func_type_to_aot, ensure_memory32, expect_f32, expect_f64,
-    expect_i32, invoke_lifted_with_native_resources, lift_lowered_args_journaled,
+    core_func_type_for_lower, core_func_type_to_aot, ensure_may_leave, ensure_memory32, expect_f32,
+    expect_f64, expect_i32, invoke_lifted_with_native_resources, lift_lowered_args_journaled,
     lower_lowered_result_with_native_resources, validate_lifted_core_func,
     validate_post_return_func, validate_realloc_func, validate_resource_dtor_func,
 };
@@ -34,7 +34,9 @@ use crate::linker::{
     NativeComponentLinker, NativeHostCallContext, NativeHostFunc, NativeHostInstance,
     func_types_compatible, val_types_compatible,
 };
-use crate::resource::{NativeResourceDestructor, NativeResources, component_err};
+use crate::resource::{
+    NativeResourceDestructor, NativeResources, component_err, trap_uncaught_wasm_exception,
+};
 use crate::typed::{ComponentLift, ComponentLower, TypedComponentFunc};
 
 static NEXT_COMPONENT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -222,8 +224,18 @@ impl<T> NativeComponentFunc<T> {
                 let res = resources.clone();
                 let owned_args = args.to_vec();
                 ComponentCallAsync::new(async move {
-                    let mut ctx = NativeHostCallContext::new(store.as_context_mut(), res.table());
-                    (h.callback)(&mut ctx, &owned_args)
+                    if let Some(async_cb) = h.async_callback {
+                        let async_ctx = NativeAsyncHostCallContext::from_store(
+                            store.as_context_mut(),
+                            Arc::clone(res.table()),
+                        );
+                        let (_returned_ctx, out) = async_cb(async_ctx, owned_args).await?;
+                        Ok(out)
+                    } else {
+                        let mut ctx =
+                            NativeHostCallContext::new(store.as_context_mut(), res.table());
+                        (h.callback)(&mut ctx, &owned_args)
+                    }
                 })
             }
             Self::Lifted {
@@ -752,6 +764,7 @@ fn eval_component<T: 'static>(
     limits: ComponentLimits,
 ) -> Result<NativeComponentInstanceBag<T>> {
     let instance_id = fresh_component_instance_id();
+    let may_leave = Arc::new(AtomicBool::new(true));
     let mut scope = EvalScope::<T>::default();
     let mut component_exports = BTreeMap::new();
     let mut next_core_mod = 0usize;
@@ -949,6 +962,7 @@ fn eval_component<T: 'static>(
                     eval_canon(
                         linker.engine(),
                         instance_id,
+                        &may_leave,
                         canon,
                         &mut scope,
                         store,
@@ -1733,9 +1747,11 @@ fn expect_resource_type<T>(scope: &EvalScope<T>, idx: u32) -> Result<ResourceTyp
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_canon<T: 'static>(
     engine: &Engine,
     instance_id: u64,
+    may_leave: &Arc<AtomicBool>,
     canon: &CanonFunc,
     scope: &mut EvalScope<T>,
     store: &mut StoreContextMut<'_, T>,
@@ -1806,6 +1822,7 @@ fn eval_canon<T: 'static>(
                 limits,
                 target_instance_id: Some(instance_id),
                 resource_owners: Some(Arc::clone(resources.defining_instances())),
+                may_leave: Some(Arc::clone(may_leave)),
             };
             let func = NativeComponentFunc::Lifted {
                 core_func: cf,
@@ -1858,6 +1875,7 @@ fn eval_canon<T: 'static>(
                 limits,
                 target_instance_id: Some(instance_id),
                 resource_owners: Some(Arc::clone(resources.defining_instances())),
+                may_leave: Some(Arc::clone(may_leave)),
             };
 
             // Fast path 1: Async host function registered via `func_async` -> lower directly
@@ -1870,9 +1888,15 @@ fn eval_canon<T: 'static>(
                 return Ok(());
             }
 
-            // Fast path 2: Direct core-to-core flat scalar adapter bypass for composed components
+            // Fast path 2: Zero-allocation core-to-core flat scalar adapter for composed components
             // where component A's `canon lower` calls component B's `canon lift` and all
             // params/results are flat scalar primitives with no `post-return`.
+            //
+            // Always interposes a tiny stack-only boundary trampoline so:
+            // - Component A's `may_leave` flag is checked on every call (blocking calls from
+            //   `cabi_realloc` / `post-return`).
+            // - Any uncaught core WebAssembly exception escaping component B is converted into a
+            //   non-catchable component trap rather than propagating into component A's `try_table`.
             if let NativeComponentFunc::Lifted {
                 core_func: callee_core,
                 opts: ref callee_opts,
@@ -1882,9 +1906,20 @@ fn eval_canon<T: 'static>(
             {
                 match classify_flat_scalar_bypass(&func_ty) {
                     FlatScalarBypass::DirectIdentical => {
-                        // Bit-identical `s32`/`u32`/`s64`/`u64`/void composition: bind B's native
-                        // core `Func` directly with zero trampoline overhead.
-                        scope.core_funcs.push(callee_core);
+                        let core_sig =
+                            core_func_type_to_aot(engine, &core_func_type_for_lower(&func_ty))?;
+                        let may_leave_flag = Arc::clone(may_leave);
+                        let core_fn = Func::try_new(
+                            &mut *store,
+                            core_sig,
+                            move |mut caller, core_args, core_results| {
+                                ensure_may_leave(Some(&may_leave_flag))?;
+                                callee_core
+                                    .call(&mut caller, core_args, core_results)
+                                    .map_err(trap_uncaught_wasm_exception)
+                            },
+                        )?;
+                        scope.core_funcs.push(core_fn);
                         return Ok(());
                     }
                     FlatScalarBypass::UnboxedNormalized => {
@@ -1898,16 +1933,20 @@ fn eval_canon<T: 'static>(
                             .map(|(_, vt)| scalar_norm_kind(vt))
                             .collect();
                         let result_kind = func_ty.result.as_ref().map(scalar_norm_kind);
+                        let may_leave_flag = Arc::clone(may_leave);
                         let core_fn = Func::try_new(
                             &mut *store,
                             core_sig,
                             move |mut caller, core_args, core_results| {
+                                ensure_may_leave(Some(&may_leave_flag))?;
                                 let n = param_kinds.len();
                                 let mut buf = [Val::I32(0); MAX_FLAT_PARAMS];
                                 for i in 0..n {
                                     buf[i] = normalize_scalar_val(param_kinds[i], core_args[i])?;
                                 }
-                                callee_core.call(&mut caller, &buf[..n], core_results)?;
+                                callee_core
+                                    .call(&mut caller, &buf[..n], core_results)
+                                    .map_err(trap_uncaught_wasm_exception)?;
                                 if let Some(rk) = result_kind
                                     && let Some(slot) = core_results.first_mut()
                                 {
@@ -1929,6 +1968,7 @@ fn eval_canon<T: 'static>(
                 &mut *store,
                 core_sig,
                 move |mut caller, core_args, core_results| {
+                    ensure_may_leave(runtime_opts.may_leave.as_ref())?;
                     let mut borrow_guard = ActiveCallScope::new(Arc::clone(res_handle.table()));
                     let (lifted_args, retptr, mut lift_transfers) = lift_lowered_args_journaled(
                         &caller,

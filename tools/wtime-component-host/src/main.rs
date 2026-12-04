@@ -15,9 +15,10 @@ use std::time::{Duration, Instant};
 
 use wtime_aot_host::{Config, Engine, Linker as CoreLinker, Module, Store};
 use wtime_component_host::{
-    BinaryKind, DirPerms, FilePerms, HttpServerConfig, NativeComponent, NativeComponentLinker,
-    WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy, WasiP2Config,
-    add_wasi_p2_with_config_to_linker, detect_binary_kind, run_wasi_p2_command, serve_wasi_http,
+    BinaryKind, ComponentError, DirPerms, FilePerms, HttpServerConfig, NativeComponent,
+    NativeComponentLinker, WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy, WasiP2Config,
+    add_wasi_p2_with_config_to_linker, component_err, detect_binary_kind, run_wasi_p2_command,
+    serve_wasi_http_fallible,
 };
 use wtime_wasi_host::{add_to_linker as add_wasi_p1_to_linker, run_wasi_start};
 
@@ -598,7 +599,37 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
     }
 }
 
+fn build_serve_wasi_ctx(
+    envs: &[(String, String)],
+    mounts: &[DirMount],
+) -> Result<WasiHostCtx, String> {
+    let mut builder = WasiHostCtxBuilder::new();
+    for (k, v) in envs {
+        builder.env(k, v);
+    }
+    for m in mounts {
+        let (dp, fp) = if m.read_only {
+            (DirPerms::READ, FilePerms::READ)
+        } else {
+            (DirPerms::all(), FilePerms::all())
+        };
+        builder
+            .preopened_dir(&m.host, &m.guest, dp, fp)
+            .map_err(|e| {
+                format!(
+                    "failed to preopen `{}` as `{}`: {e}",
+                    m.host.display(),
+                    m.guest
+                )
+            })?;
+    }
+    Ok(builder.build())
+}
+
 fn serve_cli(opts: ServeOptions) -> Result<(), String> {
+    // Validate and open every configured `--dir`/`--ro-dir` upfront before starting the listener.
+    let _ = build_serve_wasi_ctx(&opts.envs, &opts.mounts)?;
+
     let wasm_bytes = fs::read(&opts.component)
         .map_err(|e| format!("failed to read `{}`: {e}", opts.component.display()))?;
     if detect_binary_kind(&wasm_bytes) != Some(BinaryKind::Component) {
@@ -628,20 +659,9 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
         wasi_config: WasiP2Config::new().with_net_policy(opts.net_policy),
         ..HttpServerConfig::default()
     };
-    serve_wasi_http(&engine, &component, listener, server_cfg, move || {
-        let mut builder = WasiHostCtxBuilder::new();
-        for (k, v) in &envs {
-            builder.env(k, v);
-        }
-        for m in &mounts {
-            let (dp, fp) = if m.read_only {
-                (DirPerms::READ, FilePerms::READ)
-            } else {
-                (DirPerms::all(), FilePerms::all())
-            };
-            let _ = builder.preopened_dir(&m.host, &m.guest, dp, fp);
-        }
-        builder.build()
+    serve_wasi_http_fallible(&engine, &component, listener, server_cfg, move || {
+        build_serve_wasi_ctx(&envs, &mounts)
+            .map_err(|msg| component_err(ComponentError::canon(msg)))
     })
     .map_err(|e| format!("HTTP server failed: {e}"))
 }
@@ -884,6 +904,48 @@ mod tests {
                 OsString::from_vec(b"bad_arg_\xff".to_vec()),
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn serve_cli_rejects_nonexistent_dir_and_ro_dir_preopens_upfront() {
+        let missing = std::env::temp_dir().join("wtime_run_nonexistent_serve_preopen_dir_99999");
+        let _ = fs::remove_dir_all(&missing);
+
+        let err = serve_cli(ServeOptions {
+            addr: "127.0.0.1:0".to_owned(),
+            component: PathBuf::from("unused.wasm"),
+            mounts: vec![DirMount {
+                host: missing.clone(),
+                guest: "/data".to_owned(),
+                read_only: false,
+            }],
+            envs: Vec::new(),
+            spectre: false,
+            net_policy: WasiNetPolicy::DenyAll,
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("failed to preopen") && err.contains("/data"),
+            "unexpected error for nonexistent --dir: {err}"
+        );
+
+        let ro_err = serve_cli(ServeOptions {
+            addr: "127.0.0.1:0".to_owned(),
+            component: PathBuf::from("unused.wasm"),
+            mounts: vec![DirMount {
+                host: missing,
+                guest: "/ro".to_owned(),
+                read_only: true,
+            }],
+            envs: Vec::new(),
+            spectre: false,
+            net_policy: WasiNetPolicy::DenyAll,
+        })
+        .unwrap_err();
+        assert!(
+            ro_err.contains("failed to preopen") && ro_err.contains("/ro"),
+            "unexpected error for nonexistent --ro-dir: {ro_err}"
         );
     }
 }

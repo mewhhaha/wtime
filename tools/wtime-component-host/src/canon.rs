@@ -13,7 +13,9 @@
 //! - Enforces [`ComponentLimits`] (`max_string_bytes`, `max_list_elements`) and canonical alignment.
 //! - Auto-releases call-scoped borrows via [`ActiveCallScope`] / [`CallBorrowScope`] outside locks.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wtime_aot_host::{
@@ -33,7 +35,9 @@ pub use wtime_component::canon::{
     variant_payload_offset,
 };
 
-use crate::resource::{NativeResources, collect_owned_handles, component_err};
+use crate::resource::{
+    NativeResources, collect_owned_handles, component_err, trap_uncaught_wasm_exception,
+};
 
 const LATIN1_UTF16_FLAG: u32 = 1 << 31;
 const CANON_F32_NAN: u32 = 0x7fc0_0000;
@@ -58,6 +62,9 @@ pub struct NativeCanonOptions {
     /// Shared registry mapping locally defined guest [`ResourceTypeId`]s to their defining
     /// component instance IDs.
     pub resource_owners: Option<Arc<Mutex<BTreeMap<ResourceTypeId, u64>>>>,
+    /// Per-component-instance `may_leave` flag cleared during `cabi_realloc` and `post-return`
+    /// invocations and checked at every lowered import entry.
+    pub may_leave: Option<Arc<AtomicBool>>,
 }
 
 impl Default for NativeCanonOptions {
@@ -70,7 +77,304 @@ impl Default for NativeCanonOptions {
             limits: ComponentLimits::default(),
             target_instance_id: None,
             resource_owners: None,
+            may_leave: None,
         }
+    }
+}
+
+/// RAII guard clearing a component instance's `may_leave` flag during `cabi_realloc` or
+/// `post-return` execution and restoring the previous state on drop (even on trap or future
+/// cancellation).
+pub(crate) struct MayLeaveGuard {
+    state: Option<(Arc<AtomicBool>, bool)>,
+}
+
+impl MayLeaveGuard {
+    #[inline]
+    pub(crate) fn enter(flag: Option<&Arc<AtomicBool>>) -> Self {
+        let state = flag.map(|f| {
+            let prev = f.swap(false, Ordering::AcqRel);
+            (Arc::clone(f), prev)
+        });
+        Self { state }
+    }
+}
+
+impl Drop for MayLeaveGuard {
+    fn drop(&mut self) {
+        if let Some((flag, prev)) = self.state.take() {
+            flag.store(prev, Ordering::Release);
+        }
+    }
+}
+
+/// Enforces the Canonical ABI `may_leave` invariant on every lowered import entry.
+#[inline]
+pub(crate) fn ensure_may_leave(flag: Option<&Arc<AtomicBool>>) -> Result<()> {
+    if let Some(f) = flag
+        && !f.load(Ordering::Acquire)
+    {
+        return Err(component_err(ComponentError::canon(
+            "cannot leave component instance",
+        )));
+    }
+    Ok(())
+}
+
+thread_local! {
+    static PREALLOC_GUEST_PTRS: RefCell<Option<VecDeque<(u32, u32, u32)>>> =
+        const { RefCell::new(None) };
+}
+
+/// RAII guard supplying guest pointers that were pre-allocated asynchronously via
+/// `cabi_realloc.call_async(...)` to the subsequent synchronous linear-memory write phase.
+pub(crate) struct PreallocGuestGuard {
+    prev: Option<VecDeque<(u32, u32, u32)>>,
+}
+
+impl PreallocGuestGuard {
+    pub(crate) fn enter(ptrs: VecDeque<(u32, u32, u32)>) -> Self {
+        let prev = PREALLOC_GUEST_PTRS.with(|cell| cell.borrow_mut().replace(ptrs));
+        Self { prev }
+    }
+}
+
+impl Drop for PreallocGuestGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        PREALLOC_GUEST_PTRS.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+fn take_prealloc_guest_ptr(align: u32, size: u32) -> Option<u32> {
+    PREALLOC_GUEST_PTRS.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let queue = borrow.as_mut()?;
+        if let Some(&(ea, es, ptr)) = queue.front()
+            && ea == align
+            && es == size
+        {
+            queue.pop_front();
+            return Some(ptr);
+        }
+        None
+    })
+}
+
+/// Appends the `(align, size)` `cabi_realloc` request required to lower `s` under `opts.encoding`.
+pub(crate) fn collect_string_alloc(
+    opts: &NativeCanonOptions,
+    s: &str,
+    out: &mut Vec<(u32, u32)>,
+) -> Result<()> {
+    match opts.encoding {
+        StringEncoding::Utf8 => {
+            let bytes = s.as_bytes();
+            if bytes.len() > opts.limits.max_string_bytes {
+                return Err(component_err(ComponentError::limit(
+                    "string exceeds max_string_bytes",
+                )));
+            }
+            let len = u32::try_from(bytes.len())
+                .map_err(|_| component_err(ComponentError::canon("string length exceeds u32")))?;
+            if len > 0 {
+                out.push((1, len));
+            }
+            Ok(())
+        }
+        StringEncoding::Utf16 => collect_utf16_string_alloc(opts, s, false, out),
+        StringEncoding::Latin1Utf16 => {
+            if s.chars().all(|c| (c as u32) <= 0xff) {
+                let char_len = s.chars().count();
+                if char_len > opts.limits.max_string_bytes {
+                    return Err(component_err(ComponentError::limit(
+                        "string exceeds max_string_bytes",
+                    )));
+                }
+                let len = u32::try_from(char_len).map_err(|_| {
+                    component_err(ComponentError::canon("Latin-1 string length exceeds u32"))
+                })?;
+                if (len & LATIN1_UTF16_FLAG) != 0 {
+                    return Err(component_err(ComponentError::canon(
+                        "Latin-1 string length collides with tag",
+                    )));
+                }
+                if len > 0 {
+                    out.push((2, len));
+                }
+                Ok(())
+            } else {
+                collect_utf16_string_alloc(opts, s, true, out)
+            }
+        }
+    }
+}
+
+fn collect_utf16_string_alloc(
+    opts: &NativeCanonOptions,
+    s: &str,
+    tag_high_bit: bool,
+    out: &mut Vec<(u32, u32)>,
+) -> Result<()> {
+    let unit_count = s.encode_utf16().count();
+    let unit_len = u32::try_from(unit_count)
+        .map_err(|_| component_err(ComponentError::canon("UTF-16 string length exceeds u32")))?;
+    let byte_len = unit_len
+        .checked_mul(2)
+        .ok_or_else(|| component_err(ComponentError::canon("UTF-16 byte length overflow")))?;
+    if (byte_len as usize) > opts.limits.max_string_bytes {
+        return Err(component_err(ComponentError::limit(
+            "UTF-16 string exceeds max_string_bytes",
+        )));
+    }
+    if tag_high_bit && (unit_len & LATIN1_UTF16_FLAG) != 0 {
+        return Err(component_err(ComponentError::canon(
+            "UTF-16 string length collides with tag",
+        )));
+    }
+    if unit_len > 0 {
+        out.push((2, byte_len));
+    }
+    Ok(())
+}
+
+/// Appends the `(align, size)` `cabi_realloc` request required to lower a byte slice (`list<u8>`).
+pub(crate) fn collect_bytes_list_alloc(
+    opts: &NativeCanonOptions,
+    bytes: &[u8],
+    out: &mut Vec<(u32, u32)>,
+) -> Result<()> {
+    if bytes.len() > opts.limits.max_list_elements {
+        return Err(component_err(ComponentError::limit(format!(
+            "list length {} exceeds limit {}",
+            bytes.len(),
+            opts.limits.max_list_elements
+        ))));
+    }
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| component_err(ComponentError::canon("list length exceeds u32")))?;
+    if len > 0 {
+        out.push((1, len));
+    }
+    Ok(())
+}
+
+/// Collects all `(align, size)` `cabi_realloc` allocations needed to lower `args` for a `canon lift`
+/// call (in exact lowering order) so `invoke_lifted_async` can invoke `cabi_realloc` asynchronously.
+pub(crate) fn collect_lifted_arg_allocs(
+    func_ty: &ComponentFuncType,
+    opts: &NativeCanonOptions,
+    args: &[ComponentVal],
+    out: &mut Vec<(u32, u32)>,
+) -> Result<()> {
+    if args.len() != func_ty.params.len() {
+        return Ok(());
+    }
+    let flat_param_count: usize = func_ty
+        .params
+        .iter()
+        .map(|(_, t)| flat_types(t).len())
+        .sum();
+    if flat_param_count > MAX_FLAT_PARAMS {
+        let param_tys: Vec<ValType> = func_ty.params.iter().map(|(_, t)| t.clone()).collect();
+        let tuple_ty = ValType::Tuple(param_tys);
+        let size = byte_size(&tuple_ty).map_err(component_err)?;
+        let align = alignment(&tuple_ty);
+        if size > 0 {
+            out.push((align, size));
+        }
+    }
+    for ((_, ty), val) in func_ty.params.iter().zip(args.iter()) {
+        collect_val_allocs(opts, ty, val, out)?;
+    }
+    Ok(())
+}
+
+fn collect_val_allocs(
+    opts: &NativeCanonOptions,
+    ty: &ValType,
+    val: &ComponentVal,
+    out: &mut Vec<(u32, u32)>,
+) -> Result<()> {
+    match (ty, val) {
+        (ValType::String, ComponentVal::String(s)) => collect_string_alloc(opts, s, out),
+        (ValType::List(elem_ty), ComponentVal::List(items)) => {
+            if items.len() > opts.limits.max_list_elements {
+                return Err(component_err(ComponentError::limit(format!(
+                    "list length {} exceeds limit {}",
+                    items.len(),
+                    opts.limits.max_list_elements
+                ))));
+            }
+            let len = u32::try_from(items.len())
+                .map_err(|_| component_err(ComponentError::canon("list length exceeds u32")))?;
+            if len == 0 {
+                return Ok(());
+            }
+            let elem_align = alignment(elem_ty);
+            let elem_size = byte_size(elem_ty).map_err(component_err)?;
+            let total_bytes = len
+                .checked_mul(elem_size)
+                .ok_or_else(|| component_err(ComponentError::canon("list byte length overflow")))?;
+            if total_bytes > 0 {
+                out.push((elem_align, total_bytes));
+            }
+            if **elem_ty != ValType::U8 {
+                for item in items {
+                    collect_val_allocs(opts, elem_ty, item, out)?;
+                }
+            }
+            Ok(())
+        }
+        (ValType::Record(fields), ComponentVal::Record(vals)) => {
+            if fields.len() == vals.len() {
+                for ((_, fty), (_, fval)) in fields.iter().zip(vals.iter()) {
+                    collect_val_allocs(opts, fty, fval, out)?;
+                }
+            }
+            Ok(())
+        }
+        (ValType::Tuple(elems), ComponentVal::Tuple(vals)) => {
+            if elems.len() == vals.len() {
+                for (ety, eval) in elems.iter().zip(vals.iter()) {
+                    collect_val_allocs(opts, ety, eval, out)?;
+                }
+            }
+            Ok(())
+        }
+        (
+            ValType::Variant(cases),
+            ComponentVal::Variant {
+                discriminant,
+                payload,
+                ..
+            },
+        ) => {
+            if let Some(case) = cases.get(*discriminant as usize)
+                && let (Some(pty), Some(pval)) = (&case.ty, payload.as_deref())
+            {
+                collect_val_allocs(opts, pty, pval, out)?;
+            }
+            Ok(())
+        }
+        (ValType::Option(inner), ComponentVal::Option(Some(v))) => {
+            collect_val_allocs(opts, inner, v, out)
+        }
+        (
+            ValType::Result {
+                ok: Some(ok_ty), ..
+            },
+            ComponentVal::Result(Ok(Some(v))),
+        ) => collect_val_allocs(opts, ok_ty, v, out),
+        (
+            ValType::Result {
+                err: Some(err_ty), ..
+            },
+            ComponentVal::Result(Err(Some(v))),
+        ) => collect_val_allocs(opts, err_ty, v, out),
+        _ => Ok(()),
     }
 }
 
@@ -197,6 +501,25 @@ impl OwnTransferJournal {
             self.transfers.clear();
         }
     }
+
+    /// Disposes any still-live transferred `new_id` entries when an async call is cancelled before
+    /// completion, invoking pure host destructors and dropping owned host payloads outside locks.
+    pub(crate) fn dispose_pending(&mut self, resources: &Arc<Mutex<ResourceTable>>) {
+        if self.transfers.is_empty() {
+            return;
+        }
+        let entries: Vec<(ResourceTypeId, u32, u32)> = self.transfers.drain(..).rev().collect();
+        for (type_id, _old_id, new_id) in entries {
+            let pending = if let Ok(mut guard) = resources.lock() {
+                guard.drop_handle(type_id, new_id).ok().flatten()
+            } else {
+                None
+            };
+            if let Some(dtor) = pending {
+                let _ = dtor.invoke_host_or_into_guest();
+            }
+        }
+    }
 }
 
 fn release_borrow_scope(resources: &Arc<Mutex<ResourceTable>>, scope: &mut CallBorrowScope) {
@@ -268,7 +591,8 @@ fn default_aot_val(vt: AotValType) -> Val {
 fn call_core_func(mut store: impl AsContextMut, func: Func, args: &[Val]) -> Result<Vec<Val>> {
     let ft = func.ty(&store);
     let mut results: Vec<Val> = ft.results().map(default_aot_val).collect();
-    func.call(&mut store, args, &mut results)?;
+    func.call(&mut store, args, &mut results)
+        .map_err(trap_uncaught_wasm_exception)?;
     Ok(results)
 }
 
@@ -461,15 +785,18 @@ fn invoke_lifted_core<T>(
     };
 
     if let Some(post_return) = opts.post_return {
-        let pr_res = call_core_func(&mut *ctx, post_return, &raw_results).and_then(|pr_results| {
-            if !pr_results.is_empty() {
-                Err(component_err(ComponentError::canon(
-                    "post-return function must return 0 values",
-                )))
-            } else {
-                Ok(())
-            }
-        });
+        let pr_res = {
+            let _may_leave = MayLeaveGuard::enter(opts.may_leave.as_ref());
+            call_core_func(&mut *ctx, post_return, &raw_results).and_then(|pr_results| {
+                if !pr_results.is_empty() {
+                    Err(component_err(ComponentError::canon(
+                        "post-return function must return 0 values",
+                    )))
+                } else {
+                    Ok(())
+                }
+            })
+        };
         if let Err(err) = pr_res {
             if let Some(val) = lifted.as_ref() {
                 if let Some(nr) = native_resources {
@@ -487,14 +814,15 @@ fn invoke_lifted_core<T>(
 }
 
 /// Prepares flattened core WebAssembly arguments for an asynchronous `canon lift` call,
-/// returning `(core_args, borrow_guard)` and rolling back any partial `own<R>` transfers on error.
+/// returning `(core_args, borrow_guard, arg_transfers)` and rolling back any partial `own<R>`
+/// transfers on error.
 pub(crate) fn prepare_lifted_args<T>(
     ctx: &mut StoreContextMut<'_, T>,
     func_ty: &ComponentFuncType,
     opts: &NativeCanonOptions,
     resources: &Arc<Mutex<ResourceTable>>,
     args: &[ComponentVal],
-) -> Result<(Vec<Val>, ActiveCallScope)> {
+) -> Result<(Vec<Val>, ActiveCallScope, OwnTransferJournal)> {
     if args.len() != func_ty.params.len() {
         return Err(component_err(ComponentError::canon(format!(
             "argument count mismatch: expected {}, got {}",
@@ -554,7 +882,7 @@ pub(crate) fn prepare_lifted_args<T>(
     };
 
     match core_args_res {
-        Ok(core_args) => Ok((core_args, borrow_guard)),
+        Ok(core_args) => Ok((core_args, borrow_guard, arg_transfers)),
         Err(err) => {
             borrow_guard.release();
             arg_transfers.rollback(resources);
@@ -563,18 +891,17 @@ pub(crate) fn prepare_lifted_args<T>(
     }
 }
 
-/// Finishes an asynchronous `canon lift` call by lifting `raw_results`, executing any
-/// `post-return` cleanup, and releasing call-scoped borrows.
-pub(crate) fn finish_lifted_results<T>(
-    ctx: &mut StoreContextMut<'_, T>,
+/// Lifts the raw core return values of an asynchronous `canon lift` call before any asynchronous
+/// `post-return` cleanup executes.
+pub(crate) fn lift_lifted_results<T>(
+    ctx: &StoreContextMut<'_, T>,
     func_ty: &ComponentFuncType,
     opts: &NativeCanonOptions,
     resources: &NativeResources<T>,
-    borrow_guard: ActiveCallScope,
     raw_results: &[Val],
 ) -> Result<Option<ComponentVal>> {
     let table = resources.table();
-    let lifted = if let Some(res_ty) = &func_ty.result {
+    if let Some(res_ty) = &func_ty.result {
         let flat_res_types = flat_types(res_ty);
         let mut result_borrow_scope = CallBorrowScope::new();
         let mut res_transfers = OwnTransferJournal::default();
@@ -615,45 +942,21 @@ pub(crate) fn finish_lifted_results<T>(
         };
         release_borrow_scope(table, &mut result_borrow_scope);
         match val_res {
-            Ok(val) => Some(val),
+            Ok(val) => Ok(Some(val)),
             Err(err) => {
                 res_transfers.rollback(table);
-                borrow_guard.release();
-                return Err(err);
+                Err(err)
             }
         }
     } else {
         if !raw_results.is_empty() {
-            borrow_guard.release();
             return Err(component_err(ComponentError::canon(format!(
                 "expected 0 core return values for void component function, got {}",
                 raw_results.len()
             ))));
         }
-        None
-    };
-
-    if let Some(post_return) = opts.post_return {
-        let pr_res = call_core_func(&mut *ctx, post_return, raw_results).and_then(|pr_results| {
-            if !pr_results.is_empty() {
-                Err(component_err(ComponentError::canon(
-                    "post-return function must return 0 values",
-                )))
-            } else {
-                Ok(())
-            }
-        });
-        if let Err(err) = pr_res {
-            if let Some(val) = lifted.as_ref() {
-                resources.drop_owned_handles_in_val(&mut *ctx, val);
-            }
-            borrow_guard.release();
-            return Err(err);
-        }
+        Ok(None)
     }
-
-    borrow_guard.release();
-    Ok(lifted)
 }
 
 /// Lifts core arguments for a `canon lower` call from a guest into a component or host function,
@@ -2355,21 +2658,28 @@ pub(crate) fn alloc_guest(
     if size == 0 {
         return Ok(0);
     }
+    if let Some(ptr) = take_prealloc_guest_ptr(align, size) {
+        check_aligned_range(&store, mem, ptr, align, size)?;
+        return Ok(ptr);
+    }
     let realloc = opts.realloc.ok_or_else(|| {
         component_err(ComponentError::canon(
             "canonical realloc function is required to allocate guest memory",
         ))
     })?;
-    let vals = call_core_func(
-        &mut store,
-        realloc,
-        &[
-            Val::I32(0),
-            Val::I32(0),
-            Val::I32(align as i32),
-            Val::I32(size as i32),
-        ],
-    )?;
+    let vals = {
+        let _may_leave = MayLeaveGuard::enter(opts.may_leave.as_ref());
+        call_core_func(
+            &mut store,
+            realloc,
+            &[
+                Val::I32(0),
+                Val::I32(0),
+                Val::I32(align as i32),
+                Val::I32(size as i32),
+            ],
+        )?
+    };
     if vals.len() != 1 {
         return Err(component_err(ComponentError::canon(
             "cabi_realloc must return exactly one i32 pointer",
@@ -2393,12 +2703,21 @@ pub(crate) fn alloc_guest_typed(
     if size == 0 {
         return Ok(0);
     }
+    if let Some(ptr) = take_prealloc_guest_ptr(align, size) {
+        check_aligned_range(&store, mem, ptr, align, size)?;
+        return Ok(ptr);
+    }
     let realloc = realloc.ok_or_else(|| {
         component_err(ComponentError::canon(
             "canonical realloc function is required to allocate guest memory",
         ))
     })?;
-    let ptr = realloc.call(&mut store, (0, 0, align as i32, size as i32))? as u32;
+    let ptr = {
+        let _may_leave = MayLeaveGuard::enter(opts.may_leave.as_ref());
+        realloc
+            .call(&mut store, (0, 0, align as i32, size as i32))
+            .map_err(trap_uncaught_wasm_exception)? as u32
+    };
     check_aligned_range(&store, mem, ptr, align, size)?;
     Ok(ptr)
 }

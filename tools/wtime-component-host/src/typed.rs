@@ -23,16 +23,17 @@ use wtime_aot_host::{
 use wtime_component::{ComponentError, ComponentFuncType, ValType};
 use wtime_types::ValType as CoreValType;
 
-use crate::async_rt::{ComponentCallAsync, call_core_func_async_typed};
+use crate::async_rt::{ComponentCallAsync, call_core_func_async_typed, prealloc_guest_ptrs_async};
 use crate::canon::{
-    MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, NativeCanonOptions, alloc_guest_typed, canonicalize_f32,
-    canonicalize_f64, check_aligned_range, checked_ptr_add, coerce_flat_to_joined, expect_f32,
-    expect_f64, expect_i32, expect_i64, flat_types, join_flat, load_bytes_list, load_discriminant,
-    load_string, read_u8, read_u16, read_u32, read_u64, require_memory, store_bytes_list_typed,
+    MAX_FLAT_PARAMS, MAX_FLAT_RESULTS, MayLeaveGuard, NativeCanonOptions, PreallocGuestGuard,
+    alloc_guest_typed, canonicalize_f32, canonicalize_f64, check_aligned_range, checked_ptr_add,
+    coerce_flat_to_joined, collect_bytes_list_alloc, collect_string_alloc, expect_f32, expect_f64,
+    expect_i32, expect_i64, flat_types, join_flat, load_bytes_list, load_discriminant, load_string,
+    read_u8, read_u16, read_u32, read_u64, require_memory, store_bytes_list_typed,
     store_discriminant, store_string_typed, write_bytes, zero_core_value,
 };
 use crate::instance::NativeComponentFunc;
-use crate::resource::component_err;
+use crate::resource::{component_err, trap_uncaught_wasm_exception};
 
 /// Stack-allocated buffer holding up to [`MAX_FLAT_PARAMS`] (16) flattened core WebAssembly values
 /// without heap allocation.
@@ -254,6 +255,17 @@ pub trait ComponentLower: Sized {
         realloc: Option<TypedFunc<(i32, i32, i32, i32), i32>>,
         ptr: u32,
     ) -> Result<()>;
+
+    /// Appends every `(align, size)` `cabi_realloc` allocation required to lower `self` in exact
+    /// lowering order so [`TypedComponentFunc::call_async`] can invoke `cabi_realloc`
+    /// asynchronously on managed guest fibers.
+    fn collect_guest_allocs(
+        &self,
+        _opts: &NativeCanonOptions,
+        _out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Canonical ABI typed lifting trait for Rust return values produced by [`TypedComponentFunc`].
@@ -788,6 +800,15 @@ impl ComponentLower for &str {
             &data_len.to_le_bytes(),
         )
     }
+
+    #[inline]
+    fn collect_guest_allocs(
+        &self,
+        opts: &NativeCanonOptions,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        collect_string_alloc(opts, self, out)
+    }
 }
 
 impl ComponentLower for String {
@@ -839,6 +860,15 @@ impl ComponentLower for String {
         ptr: u32,
     ) -> Result<()> {
         self.as_str().store_mem(store, opts, realloc, ptr)
+    }
+
+    #[inline]
+    fn collect_guest_allocs(
+        &self,
+        opts: &NativeCanonOptions,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        collect_string_alloc(opts, self.as_str(), out)
     }
 }
 
@@ -940,6 +970,15 @@ impl ComponentLower for &[u8] {
             &data_len.to_le_bytes(),
         )
     }
+
+    #[inline]
+    fn collect_guest_allocs(
+        &self,
+        opts: &NativeCanonOptions,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        collect_bytes_list_alloc(opts, self, out)
+    }
 }
 
 impl ComponentLower for Vec<u8> {
@@ -991,6 +1030,15 @@ impl ComponentLower for Vec<u8> {
         ptr: u32,
     ) -> Result<()> {
         self.as_slice().store_mem(store, opts, realloc, ptr)
+    }
+
+    #[inline]
+    fn collect_guest_allocs(
+        &self,
+        opts: &NativeCanonOptions,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        collect_bytes_list_alloc(opts, self.as_slice(), out)
     }
 }
 
@@ -1111,6 +1159,17 @@ impl<V: ComponentLower> ComponentLower for Option<V> {
                 v.store_mem(store, opts, realloc, checked_ptr_add(ptr, payload_off)?)
             }
         }
+    }
+
+    fn collect_guest_allocs(
+        &self,
+        opts: &NativeCanonOptions,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        if let Some(v) = self {
+            v.collect_guest_allocs(opts, out)?;
+        }
+        Ok(())
     }
 }
 
@@ -1277,6 +1336,17 @@ impl<OkT: ComponentLower, ErrT: ComponentLower> ComponentLower for std::result::
             }
         }
     }
+
+    fn collect_guest_allocs(
+        &self,
+        opts: &NativeCanonOptions,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        match self {
+            Ok(v) => v.collect_guest_allocs(opts, out),
+            Err(e) => e.collect_guest_allocs(opts, out),
+        }
+    }
 }
 
 impl<OkT: ComponentLift, ErrT: ComponentLift> ComponentLift for std::result::Result<OkT, ErrT> {
@@ -1440,6 +1510,15 @@ impl<A: ComponentLower> ComponentLower for (A,) {
     ) -> Result<()> {
         self.0.store_mem(store, opts, realloc, ptr)
     }
+
+    #[inline]
+    fn collect_guest_allocs(
+        &self,
+        opts: &NativeCanonOptions,
+        out: &mut Vec<(u32, u32)>,
+    ) -> Result<()> {
+        self.0.collect_guest_allocs(opts, out)
+    }
 }
 
 impl<A: ComponentLift> ComponentLift for (A,) {
@@ -1560,6 +1639,15 @@ macro_rules! impl_component_tuple {
                         checked_ptr_add(ptr, offsets[$idx])?,
                     )?;
                 )+
+                Ok(())
+            }
+
+            fn collect_guest_allocs(
+                &self,
+                opts: &NativeCanonOptions,
+                out: &mut Vec<(u32, u32)>,
+            ) -> Result<()> {
+                $(self.$idx.collect_guest_allocs(opts, out)?;)+
                 Ok(())
             }
         }
@@ -2281,29 +2369,40 @@ impl<P: ComponentLower, R: ComponentLift> TypedComponentFunc<P, R> {
             TypedCoreDispatch::Direct(typed_fn) => {
                 let core_params =
                     params.to_direct_core_params(&mut ctx, &self.opts, self.realloc)?;
-                typed_fn.call(&mut ctx, core_params)?
+                typed_fn
+                    .call(&mut ctx, core_params)
+                    .map_err(trap_uncaught_wasm_exception)?
             }
             TypedCoreDispatch::SpilledParams { func, align, size } => {
                 let ptr = alloc_guest_typed(&mut ctx, &self.opts, self.realloc, *align, *size)?;
                 params.store_mem(&mut ctx, &self.opts, self.realloc, ptr)?;
-                func.call(&mut ctx, ptr as i32)?
+                func.call(&mut ctx, ptr as i32)
+                    .map_err(trap_uncaught_wasm_exception)?
             }
             TypedCoreDispatch::FlatCompound(resolved) => {
                 let mut flat_args = FlatValBuf::new();
                 params.lower_flat(&mut ctx, &self.opts, self.realloc, &mut flat_args)?;
-                resolved.call(&mut ctx, flat_args.as_slice())?
+                resolved
+                    .call(&mut ctx, flat_args.as_slice())
+                    .map_err(trap_uncaught_wasm_exception)?
             }
         };
 
         let lifted = R::lift_core_result(ctx.as_context(), &self.opts, raw_result)?;
         if let Some(pr) = self.post_return {
-            pr.call(&mut ctx, raw_result)?;
+            let _may_leave = MayLeaveGuard::enter(self.opts.may_leave.as_ref());
+            pr.call(&mut ctx, raw_result)
+                .map_err(trap_uncaught_wasm_exception)?;
         }
         Ok(lifted)
     }
 
     /// Invokes this typed component function asynchronously on a managed, guard-page-protected
     /// guest fiber (`wtime_aot_host::TypedFunc::call_async`).
+    ///
+    /// Executes `cabi_realloc`, the target component export, and any `post-return` cleanup
+    /// asynchronously on managed guest fibers while enforcing `may_leave` and component exception
+    /// boundaries.
     ///
     /// Returns a `!Send` [`ComponentCallAsync`] future that cooperatively yields `Poll::Pending`
     /// whenever the guest suspends inside async WASI Preview 2 I/O (`wasi:io/poll`, sockets,
@@ -2318,39 +2417,61 @@ impl<P: ComponentLower, R: ComponentLift> TypedComponentFunc<P, R> {
         R: 'a,
     {
         ComponentCallAsync::new(async move {
+            let mut allocs = Vec::new();
+            if let TypedCoreDispatch::SpilledParams { align, size, .. } = &self.dispatch
+                && *size > 0
+            {
+                allocs.push((*align, *size));
+            }
+            params.collect_guest_allocs(&self.opts, &mut allocs)?;
+            let prealloc =
+                prealloc_guest_ptrs_async(&mut *store, &self.opts, self.realloc, &allocs).await?;
+
             let raw_result = match &self.dispatch {
                 TypedCoreDispatch::Direct(typed_fn) => {
                     let core_params = {
+                        let _prealloc_guard = PreallocGuestGuard::enter(prealloc);
                         let mut ctx = store.as_context_mut();
                         params.to_direct_core_params(&mut ctx, &self.opts, self.realloc)?
                     };
-                    typed_fn.call_async(&mut *store, core_params).await?
+                    typed_fn
+                        .call_async(&mut *store, core_params)
+                        .await
+                        .map_err(trap_uncaught_wasm_exception)?
                 }
                 TypedCoreDispatch::SpilledParams { func, align, size } => {
                     let ptr = {
+                        let _prealloc_guard = PreallocGuestGuard::enter(prealloc);
                         let mut ctx = store.as_context_mut();
                         let p =
                             alloc_guest_typed(&mut ctx, &self.opts, self.realloc, *align, *size)?;
                         params.store_mem(&mut ctx, &self.opts, self.realloc, p)?;
                         p
                     };
-                    func.call_async(&mut *store, ptr as i32).await?
+                    func.call_async(&mut *store, ptr as i32)
+                        .await
+                        .map_err(trap_uncaught_wasm_exception)?
                 }
                 TypedCoreDispatch::FlatCompound(resolved) => {
                     let mut flat_args = FlatValBuf::new();
                     {
+                        let _prealloc_guard = PreallocGuestGuard::enter(prealloc);
                         let mut ctx = store.as_context_mut();
                         params.lower_flat(&mut ctx, &self.opts, self.realloc, &mut flat_args)?;
                     }
                     resolved
                         .call_async(&mut *store, flat_args.as_slice())
-                        .await?
+                        .await
+                        .map_err(trap_uncaught_wasm_exception)?
                 }
             };
 
             let lifted = R::lift_core_result(store.as_context(), &self.opts, raw_result)?;
             if let Some(pr) = self.post_return {
-                pr.call(&mut *store, raw_result)?;
+                let _may_leave = MayLeaveGuard::enter(self.opts.may_leave.as_ref());
+                pr.call_async(&mut *store, raw_result)
+                    .await
+                    .map_err(trap_uncaught_wasm_exception)?;
             }
             Ok(lifted)
         })

@@ -53,6 +53,7 @@ pub const WASI_SOCKETS_IP_NAME_LOOKUP: &str = "wasi:sockets/ip-name-lookup@0.2.0
 
 const MAX_UDP_DATAGRAM_BYTES: usize = 65_507;
 const MAX_UDP_BATCH: usize = 64;
+const TCP_OUTPUT_BUF_MAX: usize = 65_536;
 const DEFAULT_MAX_SOCKETS: usize = 64;
 const DEFAULT_MAX_HTTP_HEADERS: usize = 256;
 const DEFAULT_MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
@@ -352,23 +353,84 @@ impl Drop for SocketSlotGuard {
     }
 }
 
+#[derive(Default)]
+struct TcpOutputBuf {
+    pending: VecDeque<u8>,
+    flushing: bool,
+    sticky_err: Option<io::ErrorKind>,
+}
+
 /// Shared nonblocking `TcpStream` refcounted across a `tcp-socket`, its derived `input-stream`,
 /// `output-stream`, and `pollable` handles.
+///
+/// Lock ordering: ALWAYS lock `out` before `stream` (never `stream` before `out`).
 pub(crate) struct SharedTcpStream {
+    out: Mutex<TcpOutputBuf>,
     stream: Mutex<TcpStream>,
     read_closed: AtomicBool,
     write_closed: AtomicBool,
-    _slot: Option<SocketSlotGuard>,
+    _slot: Option<Arc<SocketSlotGuard>>,
 }
 
 impl SharedTcpStream {
-    pub(crate) fn new(stream: TcpStream, slot: Option<SocketSlotGuard>) -> Arc<Self> {
+    pub(crate) fn new(stream: TcpStream, slot: Option<Arc<SocketSlotGuard>>) -> Arc<Self> {
         Arc::new(Self {
+            out: Mutex::new(TcpOutputBuf::default()),
             stream: Mutex::new(stream),
             read_closed: AtomicBool::new(false),
             write_closed: AtomicBool::new(false),
             _slot: slot,
         })
+    }
+
+    fn drain_out_locked(&self, out: &mut TcpOutputBuf) -> io::Result<usize> {
+        if let Some(kind) = out.sticky_err {
+            return Err(io::Error::from(kind));
+        }
+        if out.pending.is_empty() {
+            out.flushing = false;
+            return Ok(0);
+        }
+        let mut guard = self
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
+        while !out.pending.is_empty() {
+            let (front, _) = out.pending.as_slices();
+            match guard.write(front) {
+                Ok(0) => {
+                    self.write_closed.store(true, Ordering::Release);
+                    out.pending.clear();
+                    out.flushing = false;
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "tcp write returned 0",
+                    ));
+                }
+                Ok(n) => {
+                    out.pending.drain(..n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) {
+                        self.write_closed.store(true, Ordering::Release);
+                        out.pending.clear();
+                        out.flushing = false;
+                    } else {
+                        out.sticky_err = Some(e.kind());
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if out.pending.is_empty() {
+            out.flushing = false;
+        }
+        Ok(out.pending.len())
     }
 
     pub(crate) fn is_read_ready(&self) -> bool {
@@ -387,9 +449,36 @@ impl SharedTcpStream {
     }
 
     pub(crate) fn is_write_ready(&self) -> bool {
-        // Nonblocking TCP streams are writable unless closed.
-        let _ = self.write_closed.load(Ordering::Acquire);
-        true
+        if self.write_closed.load(Ordering::Acquire) {
+            return true;
+        }
+        let Ok(mut out) = self.out.lock() else {
+            return true;
+        };
+        if self.drain_out_locked(&mut out).is_err() {
+            return true;
+        }
+        if out.flushing {
+            out.pending.is_empty()
+        } else {
+            out.pending.len() < TCP_OUTPUT_BUF_MAX
+        }
+    }
+
+    pub(crate) fn check_write(&self) -> io::Result<u64> {
+        if self.write_closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
+        }
+        let mut out = self
+            .out
+            .lock()
+            .map_err(|_| io::Error::other("tcp output buffer lock poisoned"))?;
+        let remaining = self.drain_out_locked(&mut out)?;
+        if out.flushing {
+            Ok(0)
+        } else {
+            Ok(TCP_OUTPUT_BUF_MAX.saturating_sub(remaining) as u64)
+        }
     }
 
     pub(crate) fn read_nonblocking(&self, max_len: usize) -> io::Result<Option<Vec<u8>>> {
@@ -429,35 +518,72 @@ impl SharedTcpStream {
         }
     }
 
-    pub(crate) fn write_nonblocking(&self, data: &[u8]) -> io::Result<usize> {
+    pub(crate) fn write_nonblocking(&self, data: &[u8]) -> io::Result<()> {
         if self.write_closed.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
         }
         if data.is_empty() {
-            return Ok(0);
+            return Ok(());
         }
-        let mut guard = self
-            .stream
+        let mut out = self
+            .out
             .lock()
-            .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
-        match guard.write(data) {
-            Ok(n) => Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-                ) =>
-            {
-                self.write_closed.store(true, Ordering::Release);
-                Err(e)
+            .map_err(|_| io::Error::other("tcp output buffer lock poisoned"))?;
+        if let Some(kind) = out.sticky_err {
+            return Err(io::Error::from(kind));
+        }
+        out.pending.extend(data);
+        let _ = self.drain_out_locked(&mut out)?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_nonblocking(&self) -> io::Result<()> {
+        if self.write_closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
+        }
+        let mut out = self
+            .out
+            .lock()
+            .map_err(|_| io::Error::other("tcp output buffer lock poisoned"))?;
+        if !out.pending.is_empty() {
+            out.flushing = true;
+        }
+        let _ = self.drain_out_locked(&mut out)?;
+        Ok(())
+    }
+
+    pub(crate) fn flush_blocking(&self, timeout: Duration) -> io::Result<()> {
+        let start = std::time::Instant::now();
+        loop {
+            if self.write_closed.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
             }
-            Err(e) => Err(e),
+            let remaining = {
+                let mut out = self
+                    .out
+                    .lock()
+                    .map_err(|_| io::Error::other("tcp output buffer lock poisoned"))?;
+                if !out.pending.is_empty() {
+                    out.flushing = true;
+                }
+                self.drain_out_locked(&mut out)?
+            };
+            if remaining == 0 {
+                return Ok(());
+            }
+            if start.elapsed() >= timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "tcp flush timed out",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
     pub(crate) fn write_all_blocking(&self, mut data: &[u8], timeout: Duration) -> io::Result<()> {
         let start = std::time::Instant::now();
+        self.flush_blocking(timeout)?;
         while !data.is_empty() {
             if self.write_closed.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
@@ -505,6 +631,11 @@ impl SharedTcpStream {
     }
 
     pub(crate) fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        if matches!(how, Shutdown::Write | Shutdown::Both)
+            && let Ok(mut out) = self.out.lock()
+        {
+            let _ = self.drain_out_locked(&mut out);
+        }
         match how {
             Shutdown::Read => self.read_closed.store(true, Ordering::Release),
             Shutdown::Write => self.write_closed.store(true, Ordering::Release),
@@ -606,15 +737,17 @@ impl PendingTcpConnect {
 pub(crate) enum TcpState {
     Unbound,
     BindInProgress {
-        result: Option<std::result::Result<(TcpListener, SocketAddr), NetErrorCode>>,
+        result: Option<std::result::Result<SocketAddr, NetErrorCode>>,
+        requested_explicit: bool,
     },
     Bound {
-        listener: TcpListener,
         local_addr: SocketAddr,
+        requested_explicit: bool,
     },
     ListenInProgress {
-        listener: TcpListener,
+        result: Option<std::result::Result<TcpListener, NetErrorCode>>,
         local_addr: SocketAddr,
+        requested_explicit: bool,
     },
     Listening {
         listener: TcpListener,
@@ -637,7 +770,7 @@ pub(crate) enum TcpState {
 pub(crate) struct TcpSocketState {
     family: IpAddressFamily,
     state: TcpState,
-    _slot: Option<SocketSlotGuard>,
+    slot: Option<Arc<SocketSlotGuard>>,
     keep_alive_enabled: bool,
     keep_alive_idle_ns: u64,
     keep_alive_interval_ns: u64,
@@ -650,10 +783,14 @@ pub(crate) struct TcpSocketState {
 
 impl TcpSocketState {
     fn new(family: IpAddressFamily, slot: SocketSlotGuard) -> Self {
+        Self::new_with_shared_slot(family, Arc::new(slot))
+    }
+
+    fn new_with_shared_slot(family: IpAddressFamily, slot: Arc<SocketSlotGuard>) -> Self {
         Self {
             family,
             state: TcpState::Unbound,
-            _slot: Some(slot),
+            slot: Some(slot),
             keep_alive_enabled: false,
             keep_alive_idle_ns: 7_200_000_000_000,
             keep_alive_interval_ns: 75_000_000_000,
@@ -710,7 +847,7 @@ pub(crate) enum UdpState {
         result: Option<std::result::Result<(UdpSocket, SocketAddr), NetErrorCode>>,
     },
     Bound {
-        socket: UdpSocket,
+        socket: Option<UdpSocket>,
         local_addr: SocketAddr,
         connected_remote: Option<SocketAddr>,
     },
@@ -721,10 +858,22 @@ pub(crate) enum UdpState {
 pub(crate) struct UdpSocketState {
     family: IpAddressFamily,
     state: UdpState,
+    stream_generation: u64,
     _slot: Option<SocketSlotGuard>,
     hop_limit: u8,
     recv_buf_size: u64,
     send_buf_size: u64,
+}
+
+struct UdpIncomingStreamHandle {
+    socket: Arc<Mutex<UdpSocketState>>,
+    generation: u64,
+}
+
+struct UdpOutgoingStreamHandle {
+    socket: Arc<Mutex<UdpSocketState>>,
+    generation: u64,
+    send_permit: u64,
 }
 
 impl UdpSocketState {
@@ -732,6 +881,7 @@ impl UdpSocketState {
         Self {
             family,
             state: UdpState::Unbound,
+            stream_generation: 0,
             _slot: Some(slot),
             hop_limit: 64,
             recv_buf_size: 65_536,
@@ -739,9 +889,15 @@ impl UdpSocketState {
         }
     }
 
-    pub(crate) fn is_incoming_ready(&self) -> bool {
+    pub(crate) fn is_incoming_ready(&self, generation: u64) -> bool {
+        if self.stream_generation != generation {
+            return true;
+        }
         match &self.state {
-            UdpState::Bound { socket, .. } => {
+            UdpState::Bound {
+                socket: Some(socket),
+                ..
+            } => {
                 let mut probe = [0u8; 1];
                 match socket.peek(&mut probe) {
                     Ok(_) => true,
@@ -1544,15 +1700,15 @@ fn register_tcp_interface<T: 'static>(
                         NetErrorCode::AccessDenied.to_val(),
                     ))));
                 }
+                // Probe bindability and obtain any ephemeral port WITHOUT keeping a listening
+                // `TcpListener` open before `start-listen` is called.
+                let requested_explicit = addr.port() != 0 || !addr.ip().is_unspecified();
                 let bind_res = TcpListener::bind(addr)
-                    .and_then(|listener| {
-                        listener.set_nonblocking(true)?;
-                        let local = listener.local_addr()?;
-                        Ok((listener, local))
-                    })
+                    .and_then(|probe| probe.local_addr())
                     .map_err(|e| io_err_to_net_error(&e));
                 sock.state = TcpState::BindInProgress {
                     result: Some(bind_res),
+                    requested_explicit,
                 };
                 Ok(Some(ComponentVal::ok(None)))
             },
@@ -1574,16 +1730,21 @@ fn register_tcp_interface<T: 'static>(
                 )?))
             })?;
             let mut sock = arc.lock().unwrap_or_else(|e| e.into_inner());
-            let TcpState::BindInProgress { result } = &mut sock.state else {
+            let TcpState::BindInProgress {
+                result,
+                requested_explicit,
+            } = &mut sock.state
+            else {
                 return Ok(Some(ComponentVal::err(Some(
                     NetErrorCode::NotInProgress.to_val(),
                 ))));
             };
+            let explicit = *requested_explicit;
             match result.take() {
-                Some(Ok((listener, local_addr))) => {
+                Some(Ok(local_addr)) => {
                     sock.state = TcpState::Bound {
-                        listener,
                         local_addr,
+                        requested_explicit: explicit,
                     };
                     Ok(Some(ComponentVal::ok(None)))
                 }
@@ -1621,10 +1782,27 @@ fn register_tcp_interface<T: 'static>(
                     )?))
                 })?;
                 let mut sock = arc.lock().unwrap_or_else(|e| e.into_inner());
-                if !matches!(sock.state, TcpState::Unbound | TcpState::Bound { .. }) {
-                    return Ok(Some(ComponentVal::err(Some(
-                        NetErrorCode::InvalidState.to_val(),
-                    ))));
+                match sock.state {
+                    TcpState::Unbound => {}
+                    TcpState::Bound {
+                        requested_explicit: false,
+                        ..
+                    } => {}
+                    TcpState::Bound {
+                        requested_explicit: true,
+                        ..
+                    } => {
+                        // Safe `std::net::TcpStream` has no bind-before-connect API; refuse
+                        // explicitly bound local endpoints instead of silently dropping them.
+                        return Ok(Some(ComponentVal::err(Some(
+                            NetErrorCode::NotSupported.to_val(),
+                        ))));
+                    }
+                    _ => {
+                        return Ok(Some(ComponentVal::err(Some(
+                            NetErrorCode::InvalidState.to_val(),
+                        ))));
+                    }
                 }
                 if !sock.family.matches_addr(remote) || remote.port() == 0 {
                     return Ok(Some(ComponentVal::err(Some(
@@ -1686,7 +1864,7 @@ fn register_tcp_interface<T: 'static>(
                 match pending.take_result() {
                     Some(Ok(stream)) => {
                         let local_addr = stream.local_addr().unwrap_or(remote);
-                        let shared = SharedTcpStream::new(stream, None);
+                        let shared = SharedTcpStream::new(stream, sock.slot.clone());
                         sock.state = TcpState::Connected {
                             stream: Arc::clone(&shared),
                             local_addr,
@@ -1749,12 +1927,19 @@ fn register_tcp_interface<T: 'static>(
             let prev = std::mem::replace(&mut sock.state, TcpState::Closed);
             match prev {
                 TcpState::Bound {
-                    listener,
                     local_addr,
+                    requested_explicit,
                 } => {
+                    let listen_res = TcpListener::bind(local_addr)
+                        .and_then(|listener| {
+                            listener.set_nonblocking(true)?;
+                            Ok(listener)
+                        })
+                        .map_err(|e| io_err_to_net_error(&e));
                     sock.state = TcpState::ListenInProgress {
-                        listener,
+                        result: Some(listen_res),
                         local_addr,
+                        requested_explicit,
                     };
                     Ok(Some(ComponentVal::ok(None)))
                 }
@@ -1786,16 +1971,36 @@ fn register_tcp_interface<T: 'static>(
             let prev = std::mem::replace(&mut sock.state, TcpState::Closed);
             match prev {
                 TcpState::ListenInProgress {
-                    listener,
+                    mut result,
                     local_addr,
-                } => {
-                    sock.state = TcpState::Listening {
-                        listener,
-                        local_addr,
-                        pending_accept: None,
-                    };
-                    Ok(Some(ComponentVal::ok(None)))
-                }
+                    requested_explicit,
+                } => match result.take() {
+                    Some(Ok(listener)) => {
+                        let actual_local = listener.local_addr().unwrap_or(local_addr);
+                        sock.state = TcpState::Listening {
+                            listener,
+                            local_addr: actual_local,
+                            pending_accept: None,
+                        };
+                        Ok(Some(ComponentVal::ok(None)))
+                    }
+                    Some(Err(code)) => {
+                        sock.state = TcpState::Bound {
+                            local_addr,
+                            requested_explicit,
+                        };
+                        Ok(Some(ComponentVal::err(Some(code.to_val()))))
+                    }
+                    None => {
+                        sock.state = TcpState::Bound {
+                            local_addr,
+                            requested_explicit,
+                        };
+                        Ok(Some(ComponentVal::err(Some(
+                            NetErrorCode::NotInProgress.to_val(),
+                        ))))
+                    }
+                },
                 other => {
                     sock.state = other;
                     Ok(Some(ComponentVal::err(Some(
@@ -1861,8 +2066,10 @@ fn register_tcp_interface<T: 'static>(
                 match accepted {
                     Ok((stream, remote_addr, fam, slot)) => {
                         let local_addr = stream.local_addr().unwrap_or(remote_addr);
-                        let shared = SharedTcpStream::new(stream, None);
-                        let mut child_state = TcpSocketState::new(fam, slot);
+                        let shared_slot = Arc::new(slot);
+                        let shared = SharedTcpStream::new(stream, Some(Arc::clone(&shared_slot)));
+                        let mut child_state =
+                            TcpSocketState::new_with_shared_slot(fam, shared_slot);
                         child_state.state = TcpState::Connected {
                             stream: Arc::clone(&shared),
                             local_addr,
@@ -2036,6 +2243,14 @@ fn register_tcp_interface<T: 'static>(
                 )?))
             })?;
             let mut sock = arc.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(
+                sock.state,
+                TcpState::Unbound | TcpState::BindInProgress { .. } | TcpState::Bound { .. }
+            ) {
+                return Ok(Some(ComponentVal::err(Some(
+                    NetErrorCode::InvalidState.to_val(),
+                ))));
+            }
             sock.listen_backlog = val;
             Ok(Some(ComponentVal::ok(None)))
         },
@@ -2564,7 +2779,7 @@ fn register_udp_interface<T: 'static>(
             match result.take() {
                 Some(Ok((socket, local_addr))) => {
                     sock.state = UdpState::Bound {
-                        socket,
+                        socket: Some(socket),
                         local_addr,
                         connected_remote: None,
                     };
@@ -2618,41 +2833,88 @@ fn register_udp_interface<T: 'static>(
                         udp_ty, h.table_id,
                     )?))
                 })?;
-                {
+                let generation = {
                     let mut sock = arc.lock().unwrap_or_else(|e| e.into_inner());
                     let fam = sock.family;
+                    let ttl = sock.hop_limit;
                     let UdpState::Bound {
                         socket,
+                        local_addr,
                         connected_remote,
-                        ..
                     } = &mut sock.state
                     else {
                         return Ok(Some(ComponentVal::err(Some(
                             NetErrorCode::InvalidState.to_val(),
                         ))));
                     };
-                    if let Some(addr) = remote {
-                        if !fam.matches_addr(addr) || addr.port() == 0 {
-                            return Ok(Some(ComponentVal::err(Some(
-                                NetErrorCode::InvalidArgument.to_val(),
-                            ))));
+                    match remote {
+                        Some(addr) => {
+                            if !fam.matches_addr(addr) || addr.port() == 0 {
+                                return Ok(Some(ComponentVal::err(Some(
+                                    NetErrorCode::InvalidArgument.to_val(),
+                                ))));
+                            }
+                            if !pol.permits_socket_addr(addr) {
+                                return Ok(Some(ComponentVal::err(Some(
+                                    NetErrorCode::AccessDenied.to_val(),
+                                ))));
+                            }
+                            let Some(udp) = socket.as_ref() else {
+                                return Ok(Some(ComponentVal::err(Some(
+                                    NetErrorCode::InvalidState.to_val(),
+                                ))));
+                            };
+                            if let Err(e) = udp.connect(addr) {
+                                return Ok(Some(ComponentVal::err(Some(
+                                    io_err_to_net_error(&e).to_val(),
+                                ))));
+                            }
+                            *connected_remote = Some(addr);
                         }
-                        if !pol.permits_socket_addr(addr) {
-                            return Ok(Some(ComponentVal::err(Some(
-                                NetErrorCode::AccessDenied.to_val(),
-                            ))));
+                        None => {
+                            if connected_remote.is_some() {
+                                let bind_addr = *local_addr;
+                                // Drop the previously connected OS socket before rebinding so the
+                                // kernel truly disassociates any old peer filter cleanly.
+                                *socket = None;
+                                *connected_remote = None;
+                                match UdpSocket::bind(bind_addr).and_then(|fresh| {
+                                    fresh.set_nonblocking(true)?;
+                                    let _ = fresh.set_ttl(u32::from(ttl));
+                                    Ok(fresh)
+                                }) {
+                                    Ok(fresh) => {
+                                        *socket = Some(fresh);
+                                    }
+                                    Err(e) => {
+                                        sock.state = UdpState::Closed;
+                                        return Ok(Some(ComponentVal::err(Some(
+                                            io_err_to_net_error(&e).to_val(),
+                                        ))));
+                                    }
+                                }
+                            }
                         }
-                        if let Err(e) = socket.connect(addr) {
-                            return Ok(Some(ComponentVal::err(Some(
-                                io_err_to_net_error(&e).to_val(),
-                            ))));
-                        }
-                        *connected_remote = Some(addr);
                     }
-                }
+                    sock.stream_generation = sock.stream_generation.wrapping_add(1);
+                    sock.stream_generation
+                };
                 let (ih, oh) = ctx.with_resources(|res| {
-                    let ih = res.new_host_own(in_stream_ty, Arc::clone(&arc))?;
-                    let oh = match res.new_host_own(out_stream_ty, arc) {
+                    let ih = res.new_host_own(
+                        in_stream_ty,
+                        UdpIncomingStreamHandle {
+                            socket: Arc::clone(&arc),
+                            generation,
+                        },
+                    )?;
+                    let oh = match res.new_host_own(
+                        out_stream_ty,
+                        UdpOutgoingStreamHandle {
+                            socket: arc,
+                            generation,
+                            send_permit: 0,
+                        },
+                    ) {
                         Ok(oh) => oh,
                         Err(e) => {
                             let _ = res.drop_handle(in_stream_ty, ih.table_id);
@@ -2789,7 +3051,11 @@ fn register_udp_interface<T: 'static>(
             })?;
             let mut sock = arc.lock().unwrap_or_else(|e| e.into_inner());
             sock.hop_limit = v;
-            if let UdpState::Bound { socket, .. } = &sock.state {
+            if let UdpState::Bound {
+                socket: Some(socket),
+                ..
+            } = &sock.state
+            {
                 let _ = socket.set_ttl(u32::from(v));
             }
             Ok(Some(ComponentVal::ok(None)))
@@ -2921,14 +3187,22 @@ fn register_udp_interface<T: 'static>(
         move |ctx, args| {
             let h = expect_handle(args.first())?;
             let max_results = expect_u64(args.get(1))?.min(MAX_UDP_BATCH as u64) as usize;
-            let arc = ctx.with_resources(|res| {
-                Ok(Arc::clone(res.get_payload::<Arc<Mutex<UdpSocketState>>>(
-                    in_stream_ty,
-                    h.table_id,
-                )?))
+            let (arc, gen_id) = ctx.with_resources(|res| {
+                let stream =
+                    res.get_payload::<UdpIncomingStreamHandle>(in_stream_ty, h.table_id)?;
+                Ok((Arc::clone(&stream.socket), stream.generation))
             })?;
             let sock = arc.lock().unwrap_or_else(|e| e.into_inner());
-            let UdpState::Bound { socket, .. } = &sock.state else {
+            if sock.stream_generation != gen_id {
+                return Ok(Some(ComponentVal::err(Some(
+                    NetErrorCode::InvalidState.to_val(),
+                ))));
+            }
+            let UdpState::Bound {
+                socket: Some(socket),
+                ..
+            } = &sock.state
+            else {
                 return Ok(Some(ComponentVal::err(Some(
                     NetErrorCode::InvalidState.to_val(),
                 ))));
@@ -2968,10 +3242,15 @@ fn register_udp_interface<T: 'static>(
         move |ctx, args| {
             let h = expect_handle(args.first())?;
             let p = ctx.with_resources(|res| {
-                let arc = Arc::clone(
-                    res.get_payload::<Arc<Mutex<UdpSocketState>>>(in_stream_ty, h.table_id)?,
-                );
-                res.new_host_own(poll_ty, WasiPollable::UdpIncoming(arc))
+                let stream =
+                    res.get_payload::<UdpIncomingStreamHandle>(in_stream_ty, h.table_id)?;
+                res.new_host_own(
+                    poll_ty,
+                    WasiPollable::UdpIncoming {
+                        socket: Arc::clone(&stream.socket),
+                        generation: stream.generation,
+                    },
+                )
             })?;
             Ok(Some(ComponentVal::Own(p)))
         },
@@ -2984,10 +3263,37 @@ fn register_udp_interface<T: 'static>(
             vec![("self".into(), ValType::Borrow(out_stream_ty))],
             Some(ValType::result(Some(ValType::U64), Some(err_ty.clone()))),
         ),
-        move |_ctx, _args| {
-            Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(
-                MAX_UDP_BATCH as u64,
-            )))))
+        move |ctx, args| {
+            let h = expect_handle(args.first())?;
+            let (arc, gen_id) = ctx.with_resources(|res| {
+                let stream =
+                    res.get_payload::<UdpOutgoingStreamHandle>(out_stream_ty, h.table_id)?;
+                Ok((Arc::clone(&stream.socket), stream.generation))
+            })?;
+            let valid = {
+                let sock = arc.lock().unwrap_or_else(|e| e.into_inner());
+                sock.stream_generation == gen_id
+                    && matches!(
+                        sock.state,
+                        UdpState::Bound {
+                            socket: Some(_),
+                            ..
+                        }
+                    )
+            };
+            if !valid {
+                return Ok(Some(ComponentVal::err(Some(
+                    NetErrorCode::InvalidState.to_val(),
+                ))));
+            }
+            let permit = MAX_UDP_BATCH as u64;
+            ctx.with_resources(|res| {
+                let stream =
+                    res.get_payload_mut::<UdpOutgoingStreamHandle>(out_stream_ty, h.table_id)?;
+                stream.send_permit = permit;
+                Ok(())
+            })?;
+            Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(permit)))))
         },
     )?;
 
@@ -3010,21 +3316,34 @@ fn register_udp_interface<T: 'static>(
                         "expected list<outgoing-datagram>",
                     )));
                 };
+                let (arc, gen_id, permit) = ctx.with_resources(|res| {
+                    let stream =
+                        res.get_payload_mut::<UdpOutgoingStreamHandle>(out_stream_ty, h.table_id)?;
+                    let permit = stream.send_permit;
+                    if (dgs.len() as u64) > permit {
+                        return Err(ComponentError::canon(format!(
+                            "outgoing-datagram-stream.send count {} exceeds check-send permit {permit}",
+                            dgs.len()
+                        )));
+                    }
+                    stream.send_permit = 0;
+                    Ok((Arc::clone(&stream.socket), stream.generation, permit))
+                })?;
+                let _ = permit;
                 if dgs.len() > MAX_UDP_BATCH {
                     return Ok(Some(ComponentVal::err(Some(
                         NetErrorCode::InvalidArgument.to_val(),
                     ))));
                 }
-                let arc = ctx.with_resources(|res| {
-                    Ok(Arc::clone(res.get_payload::<Arc<Mutex<UdpSocketState>>>(
-                        out_stream_ty,
-                        h.table_id,
-                    )?))
-                })?;
                 let sock = arc.lock().unwrap_or_else(|e| e.into_inner());
+                if sock.stream_generation != gen_id {
+                    return Ok(Some(ComponentVal::err(Some(
+                        NetErrorCode::InvalidState.to_val(),
+                    ))));
+                }
                 let fam = sock.family;
                 let UdpState::Bound {
-                    socket,
+                    socket: Some(socket),
                     connected_remote,
                     ..
                 } = &sock.state

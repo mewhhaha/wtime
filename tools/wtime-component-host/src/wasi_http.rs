@@ -231,6 +231,8 @@ fn parse_authority(
     }
 }
 
+const MAX_INFORMATIONAL_RESPONSES: usize = 8;
+
 /// Encodes `body` using HTTP/1.1 `Transfer-Encoding: chunked`.
 pub fn encode_http_chunked(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + 32);
@@ -241,6 +243,30 @@ pub fn encode_http_chunked(body: &[u8]) -> Vec<u8> {
     }
     out.extend_from_slice(b"0\r\n\r\n");
     out
+}
+
+fn encode_http_chunked_with_trailers(
+    body: &[u8],
+    trailers: &[(String, Vec<u8>)],
+) -> std::result::Result<Vec<u8>, HttpErrorCode> {
+    let mut out = Vec::with_capacity(body.len() + 64);
+    if !body.is_empty() {
+        let _ = write!(&mut out, "{:x}\r\n", body.len());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n");
+    for (k, v) in trailers {
+        if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
+            return Err(HttpErrorCode::HttpProtocolError);
+        }
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(v);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    Ok(out)
 }
 
 /// Internal buffered reader allowing strict head/body framing over a `TcpStream` or test slice.
@@ -564,7 +590,8 @@ fn split_crlf_lines(head_without_term: &[u8]) -> std::result::Result<Vec<&[u8]>,
     Ok(lines)
 }
 
-/// Parses a strict HTTP/1.1 response from `reader`.
+/// Parses a strict HTTP/1.1 response from `reader`, skipping intermediate `1xx` informational
+/// responses (while rejecting `101 Switching Protocols`) until a final `200..=599` status arrives.
 pub(crate) fn parse_http1_response<R: Read>(
     reader: R,
     request_method_is_head: bool,
@@ -573,35 +600,49 @@ pub(crate) fn parse_http1_response<R: Read>(
     max_body_bytes: usize,
 ) -> HttpResponseOutcome {
     let mut br = BoundedReader::new(reader);
-    let head = br.read_head(max_header_bytes)?;
-    let head_body = &head[..head.len() - 4];
-    let lines = split_crlf_lines(head_body)?;
-    let Some((&status_line, header_lines)) = lines.split_first() else {
-        return Err(HttpErrorCode::HttpProtocolError);
+    let mut info_count = 0usize;
+    let (status, headers, framing) = loop {
+        let head = br.read_head(max_header_bytes)?;
+        let head_body = &head[..head.len() - 4];
+        let lines = split_crlf_lines(head_body)?;
+        let Some((&status_line, header_lines)) = lines.split_first() else {
+            return Err(HttpErrorCode::HttpProtocolError);
+        };
+        let status_str =
+            std::str::from_utf8(status_line).map_err(|_| HttpErrorCode::HttpProtocolError)?;
+        let mut parts = status_str.splitn(3, ' ');
+        let version = parts.next().ok_or(HttpErrorCode::HttpProtocolError)?;
+        if version != "HTTP/1.1" && version != "HTTP/1.0" {
+            return Err(HttpErrorCode::HttpProtocolError);
+        }
+        let code_str = parts.next().ok_or(HttpErrorCode::HttpProtocolError)?;
+        if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(HttpErrorCode::HttpProtocolError);
+        }
+        let status: u16 = code_str
+            .parse()
+            .map_err(|_| HttpErrorCode::HttpProtocolError)?;
+        if !(100..=599).contains(&status) {
+            return Err(HttpErrorCode::HttpProtocolError);
+        }
+
+        let (headers, framing) =
+            parse_headers_and_framing(header_lines, max_headers, max_header_bytes)?;
+
+        if (100..200).contains(&status) {
+            if status == 101 {
+                return Err(HttpErrorCode::HttpUpgradeFailed);
+            }
+            info_count += 1;
+            if info_count > MAX_INFORMATIONAL_RESPONSES {
+                return Err(HttpErrorCode::HttpProtocolError);
+            }
+            continue;
+        }
+        break (status, headers, framing);
     };
-    let status_str =
-        std::str::from_utf8(status_line).map_err(|_| HttpErrorCode::HttpProtocolError)?;
-    let mut parts = status_str.splitn(3, ' ');
-    let version = parts.next().ok_or(HttpErrorCode::HttpProtocolError)?;
-    if version != "HTTP/1.1" && version != "HTTP/1.0" {
-        return Err(HttpErrorCode::HttpProtocolError);
-    }
-    let code_str = parts.next().ok_or(HttpErrorCode::HttpProtocolError)?;
-    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(HttpErrorCode::HttpProtocolError);
-    }
-    let status: u16 = code_str
-        .parse()
-        .map_err(|_| HttpErrorCode::HttpProtocolError)?;
-    if !(100..=599).contains(&status) {
-        return Err(HttpErrorCode::HttpProtocolError);
-    }
 
-    let (headers, framing) =
-        parse_headers_and_framing(header_lines, max_headers, max_header_bytes)?;
-
-    let no_body_status =
-        request_method_is_head || (100..200).contains(&status) || status == 204 || status == 304;
+    let no_body_status = request_method_is_head || status == 204 || status == 304;
     let (body, trailers) = if no_body_status {
         (Vec::new(), None)
     } else {
@@ -634,13 +675,14 @@ pub(crate) fn parse_http1_response<R: Read>(
     ))
 }
 
-/// Parses a strict HTTP/1.1 request from `reader` (used by [`serve_wasi_http`]).
+/// Parses a strict HTTP/1.1 request and optional chunked trailers from `reader` (used by
+/// [`serve_wasi_http`]).
 pub(crate) fn parse_http1_request<R: Read>(
     reader: R,
     max_headers: usize,
     max_header_bytes: usize,
     max_body_bytes: usize,
-) -> std::result::Result<HttpRequest, HttpErrorCode> {
+) -> std::result::Result<(HttpRequest, Option<HeaderList>), HttpErrorCode> {
     let mut br = BoundedReader::new(reader);
     let head = br.read_head(max_header_bytes)?;
     let head_body = &head[..head.len() - 4];
@@ -666,17 +708,31 @@ pub(crate) fn parse_http1_request<R: Read>(
     let (headers, framing) =
         parse_headers_and_framing(header_lines, max_headers, max_header_bytes)?;
 
-    let authority = headers
-        .iter()
-        .find(|(k, _)| k == "host")
-        .and_then(|(_, v)| std::str::from_utf8(v).ok())
-        .unwrap_or("localhost")
-        .to_owned();
+    // RFC 9112 §3.2: An HTTP/1.1 server MUST respond with 400 Bad Request to any request that
+    // lacks a `Host` header field or contains more than one `Host` header field.
+    let mut host_iter = headers.iter().filter(|(k, _)| k == "host");
+    let first_host = host_iter.next();
+    if host_iter.next().is_some() {
+        return Err(HttpErrorCode::HttpProtocolError);
+    }
+    let authority = match first_host {
+        Some((_, raw_val)) => {
+            let host_str =
+                std::str::from_utf8(raw_val).map_err(|_| HttpErrorCode::HttpProtocolError)?;
+            let _ = parse_authority(host_str, 80)?;
+            host_str.to_owned()
+        }
+        None if version == "HTTP/1.1" => {
+            return Err(HttpErrorCode::HttpProtocolError);
+        }
+        None => "localhost".to_owned(),
+    };
 
-    let body = match framing {
+    let (body, trailers) = match framing {
         BodyFraming::Chunked => {
-            let (b, _) = br.read_chunked_bounded(max_body_bytes, max_headers, max_header_bytes)?;
-            b
+            let (b, tr) = br.read_chunked_bounded(max_body_bytes, max_headers, max_header_bytes)?;
+            let tr_opt = if tr.is_empty() { None } else { Some(tr) };
+            (b, tr_opt)
         }
         BodyFraming::ContentLength(len) => {
             if len > max_body_bytes {
@@ -684,19 +740,22 @@ pub(crate) fn parse_http1_request<R: Read>(
                     max_body_bytes as u64,
                 )));
             }
-            br.read_exact_bounded(len)?
+            (br.read_exact_bounded(len)?, None)
         }
-        BodyFraming::None => Vec::new(),
+        BodyFraming::None => (Vec::new(), None),
     };
 
-    Ok(HttpRequest {
-        method: method.to_owned(),
-        scheme: "http".into(),
-        authority,
-        path_with_query: target.to_owned(),
-        headers,
-        body,
-    })
+    Ok((
+        HttpRequest {
+            method: method.to_owned(),
+            scheme: "http".into(),
+            authority,
+            path_with_query: target.to_owned(),
+            headers,
+            body,
+        },
+        trailers,
+    ))
 }
 
 /// Serializes an outbound HTTP/1.1 request, re-checking for CRLF injection and conflicting framing.
@@ -706,6 +765,7 @@ pub(crate) fn serialize_http1_request(
     authority: &str,
     headers: &[(String, Vec<u8>)],
     body: &[u8],
+    trailers: Option<&[(String, Vec<u8>)]>,
 ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
     if !is_valid_http_header_name(method)
         || !is_valid_request_target(path_with_query)
@@ -735,6 +795,7 @@ pub(crate) fn serialize_http1_request(
         return Err(HttpErrorCode::HttpProtocolError);
     }
 
+    let send_trailers = trailers.filter(|t| !t.is_empty());
     let mut out = Vec::with_capacity(256 + body.len());
     let _ = write!(&mut out, "{method} {path_with_query} HTTP/1.1\r\n");
     if !has_host {
@@ -749,33 +810,55 @@ pub(crate) fn serialize_http1_request(
         out.extend_from_slice(v);
         out.extend_from_slice(b"\r\n");
     }
-    if !body.is_empty() || has_cl {
+    if send_trailers.is_some() {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+    } else if !body.is_empty() || has_cl {
         let _ = write!(&mut out, "content-length: {}\r\n", body.len());
     }
     if !has_connection {
         out.extend_from_slice(b"connection: close\r\n");
     }
     out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(body);
+    if let Some(tr) = send_trailers {
+        let chunked = encode_http_chunked_with_trailers(body, tr)?;
+        out.extend_from_slice(&chunked);
+    } else {
+        out.extend_from_slice(body);
+    }
     Ok(out)
 }
 
-/// Serializes an HTTP/1.1 response, enforcing header syntax safety.
+/// Serializes an HTTP/1.1 response, enforcing RFC 9110/9112 body and framing rules (`1xx`, `204`,
+/// `304`, `HEAD`), header syntax safety, and optional chunked trailers.
 pub(crate) fn serialize_http1_response(
+    request_method: &str,
     resp: &HttpResponse,
+    trailers: Option<&[(String, Vec<u8>)]>,
 ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
     if !(100..=599).contains(&resp.status) {
         return Err(HttpErrorCode::HttpProtocolError);
     }
+    let is_head = request_method.eq_ignore_ascii_case("HEAD");
+    let is_1xx = (100..200).contains(&resp.status);
+    let is_204 = resp.status == 204;
+    let is_304 = resp.status == 304;
+
     let reason = status_reason(resp.status);
     let mut out = Vec::with_capacity(128 + resp.body.len());
     let _ = write!(&mut out, "HTTP/1.1 {} {reason}\r\n", resp.status);
     let mut has_connection = false;
+    let mut explicit_content_length: Option<&[u8]> = None;
     for (k, v) in &resp.headers {
         if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
             return Err(HttpErrorCode::HttpProtocolError);
         }
-        if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("transfer-encoding") {
+        if k.eq_ignore_ascii_case("content-length") {
+            if !v.is_empty() && v.iter().all(u8::is_ascii_digit) {
+                explicit_content_length = Some(v.as_slice());
+            }
+            continue;
+        }
+        if k.eq_ignore_ascii_case("transfer-encoding") {
             continue;
         }
         if k.eq_ignore_ascii_case("connection") {
@@ -786,12 +869,57 @@ pub(crate) fn serialize_http1_response(
         out.extend_from_slice(v);
         out.extend_from_slice(b"\r\n");
     }
-    let _ = write!(&mut out, "content-length: {}\r\n", resp.body.len());
-    if !has_connection {
-        out.extend_from_slice(b"connection: close\r\n");
+
+    let send_trailers = trailers.filter(|t| !t.is_empty());
+    if is_1xx || is_204 {
+        // RFC 9110 §15.2 / §15.3.5: 1xx and 204 MUST NOT contain Content-Length,
+        // Transfer-Encoding, or message body bytes.
+        if !has_connection {
+            out.extend_from_slice(b"connection: close\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+    } else if is_304 {
+        // RFC 9110 §15.4.5: 304 MUST NOT contain a message body; preserve explicit Content-Length
+        // if supplied by handler without synthesizing a body.
+        if let Some(cl) = explicit_content_length {
+            out.extend_from_slice(b"content-length: ");
+            out.extend_from_slice(cl);
+            out.extend_from_slice(b"\r\n");
+        }
+        if !has_connection {
+            out.extend_from_slice(b"connection: close\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+    } else if is_head {
+        // RFC 9110 §9.3.2: HEAD MUST NOT transmit a response body, while Content-Length may reflect
+        // the representation size.
+        if let Some(cl) = explicit_content_length {
+            out.extend_from_slice(b"content-length: ");
+            out.extend_from_slice(cl);
+            out.extend_from_slice(b"\r\n");
+        } else {
+            let _ = write!(&mut out, "content-length: {}\r\n", resp.body.len());
+        }
+        if !has_connection {
+            out.extend_from_slice(b"connection: close\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+    } else if let Some(tr) = send_trailers {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+        if !has_connection {
+            out.extend_from_slice(b"connection: close\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        let chunked = encode_http_chunked_with_trailers(&resp.body, tr)?;
+        out.extend_from_slice(&chunked);
+    } else {
+        let _ = write!(&mut out, "content-length: {}\r\n", resp.body.len());
+        if !has_connection {
+            out.extend_from_slice(b"connection: close\r\n");
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(&resp.body);
     }
-    out.extend_from_slice(b"\r\n");
-    out.extend_from_slice(&resp.body);
     Ok(out)
 }
 
@@ -817,8 +945,170 @@ fn status_reason(status: u16) -> &'static str {
 }
 
 // -----------------------------------------------------------------------------
-// WASI HTTP 0.2.0 Types & Error Code
+// WASI HTTP 0.2.0 Types & Error Code (exact published `wasi-http v0.2.0` WIT)
 // -----------------------------------------------------------------------------
+
+/// Single canonical definition of all 39 `wasi:http/types@0.2.0` `variant error-code` cases.
+/// Both [`http_error_code_type`] and [`HttpErrorCode::to_val`] derive directly from this enum so
+/// registered WIT types and runtime discriminants can never drift.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum HttpErrorCodeKind {
+    DnsTimeout = 0,
+    DnsError = 1,
+    DestinationNotFound = 2,
+    DestinationUnavailable = 3,
+    DestinationIpProhibited = 4,
+    DestinationIpUnroutable = 5,
+    ConnectionRefused = 6,
+    ConnectionTerminated = 7,
+    ConnectionTimeout = 8,
+    ConnectionReadTimeout = 9,
+    ConnectionWriteTimeout = 10,
+    ConnectionLimitReached = 11,
+    TlsProtocolError = 12,
+    TlsCertificateError = 13,
+    TlsAlertReceived = 14,
+    HttpRequestDenied = 15,
+    HttpRequestLengthRequired = 16,
+    HttpRequestBodySize = 17,
+    HttpRequestMethodInvalid = 18,
+    HttpRequestUriInvalid = 19,
+    HttpRequestUriTooLong = 20,
+    HttpRequestHeaderSectionSize = 21,
+    HttpRequestHeaderSize = 22,
+    HttpRequestTrailerSectionSize = 23,
+    HttpRequestTrailerSize = 24,
+    HttpResponseIncomplete = 25,
+    HttpResponseHeaderSectionSize = 26,
+    HttpResponseHeaderSize = 27,
+    HttpResponseBodySize = 28,
+    HttpResponseTrailerSectionSize = 29,
+    HttpResponseTrailerSize = 30,
+    HttpResponseTransferCoding = 31,
+    HttpResponseContentCoding = 32,
+    HttpResponseTimeout = 33,
+    HttpUpgradeFailed = 34,
+    HttpProtocolError = 35,
+    LoopDetected = 36,
+    ConfigurationError = 37,
+    InternalError = 38,
+}
+
+impl HttpErrorCodeKind {
+    const ALL: [Self; 39] = [
+        Self::DnsTimeout,
+        Self::DnsError,
+        Self::DestinationNotFound,
+        Self::DestinationUnavailable,
+        Self::DestinationIpProhibited,
+        Self::DestinationIpUnroutable,
+        Self::ConnectionRefused,
+        Self::ConnectionTerminated,
+        Self::ConnectionTimeout,
+        Self::ConnectionReadTimeout,
+        Self::ConnectionWriteTimeout,
+        Self::ConnectionLimitReached,
+        Self::TlsProtocolError,
+        Self::TlsCertificateError,
+        Self::TlsAlertReceived,
+        Self::HttpRequestDenied,
+        Self::HttpRequestLengthRequired,
+        Self::HttpRequestBodySize,
+        Self::HttpRequestMethodInvalid,
+        Self::HttpRequestUriInvalid,
+        Self::HttpRequestUriTooLong,
+        Self::HttpRequestHeaderSectionSize,
+        Self::HttpRequestHeaderSize,
+        Self::HttpRequestTrailerSectionSize,
+        Self::HttpRequestTrailerSize,
+        Self::HttpResponseIncomplete,
+        Self::HttpResponseHeaderSectionSize,
+        Self::HttpResponseHeaderSize,
+        Self::HttpResponseBodySize,
+        Self::HttpResponseTrailerSectionSize,
+        Self::HttpResponseTrailerSize,
+        Self::HttpResponseTransferCoding,
+        Self::HttpResponseContentCoding,
+        Self::HttpResponseTimeout,
+        Self::HttpUpgradeFailed,
+        Self::HttpProtocolError,
+        Self::LoopDetected,
+        Self::ConfigurationError,
+        Self::InternalError,
+    ];
+
+    const fn discriminant(self) -> u32 {
+        self as u32
+    }
+
+    const fn wit_name(self) -> &'static str {
+        match self {
+            Self::DnsTimeout => "DNS-timeout",
+            Self::DnsError => "DNS-error",
+            Self::DestinationNotFound => "destination-not-found",
+            Self::DestinationUnavailable => "destination-unavailable",
+            Self::DestinationIpProhibited => "destination-IP-prohibited",
+            Self::DestinationIpUnroutable => "destination-IP-unroutable",
+            Self::ConnectionRefused => "connection-refused",
+            Self::ConnectionTerminated => "connection-terminated",
+            Self::ConnectionTimeout => "connection-timeout",
+            Self::ConnectionReadTimeout => "connection-read-timeout",
+            Self::ConnectionWriteTimeout => "connection-write-timeout",
+            Self::ConnectionLimitReached => "connection-limit-reached",
+            Self::TlsProtocolError => "TLS-protocol-error",
+            Self::TlsCertificateError => "TLS-certificate-error",
+            Self::TlsAlertReceived => "TLS-alert-received",
+            Self::HttpRequestDenied => "HTTP-request-denied",
+            Self::HttpRequestLengthRequired => "HTTP-request-length-required",
+            Self::HttpRequestBodySize => "HTTP-request-body-size",
+            Self::HttpRequestMethodInvalid => "HTTP-request-method-invalid",
+            Self::HttpRequestUriInvalid => "HTTP-request-URI-invalid",
+            Self::HttpRequestUriTooLong => "HTTP-request-URI-too-long",
+            Self::HttpRequestHeaderSectionSize => "HTTP-request-header-section-size",
+            Self::HttpRequestHeaderSize => "HTTP-request-header-size",
+            Self::HttpRequestTrailerSectionSize => "HTTP-request-trailer-section-size",
+            Self::HttpRequestTrailerSize => "HTTP-request-trailer-size",
+            Self::HttpResponseIncomplete => "HTTP-response-incomplete",
+            Self::HttpResponseHeaderSectionSize => "HTTP-response-header-section-size",
+            Self::HttpResponseHeaderSize => "HTTP-response-header-size",
+            Self::HttpResponseBodySize => "HTTP-response-body-size",
+            Self::HttpResponseTrailerSectionSize => "HTTP-response-trailer-section-size",
+            Self::HttpResponseTrailerSize => "HTTP-response-trailer-size",
+            Self::HttpResponseTransferCoding => "HTTP-response-transfer-coding",
+            Self::HttpResponseContentCoding => "HTTP-response-content-coding",
+            Self::HttpResponseTimeout => "HTTP-response-timeout",
+            Self::HttpUpgradeFailed => "HTTP-upgrade-failed",
+            Self::HttpProtocolError => "HTTP-protocol-error",
+            Self::LoopDetected => "loop-detected",
+            Self::ConfigurationError => "configuration-error",
+            Self::InternalError => "internal-error",
+        }
+    }
+
+    fn payload_type(self) -> Option<ValType> {
+        match self {
+            Self::DnsError => Some(dns_error_payload_type()),
+            Self::TlsAlertReceived => Some(tls_alert_payload_type()),
+            Self::HttpRequestBodySize | Self::HttpResponseBodySize => {
+                Some(ValType::option(ValType::U64))
+            }
+            Self::HttpRequestHeaderSectionSize
+            | Self::HttpRequestTrailerSectionSize
+            | Self::HttpResponseHeaderSectionSize
+            | Self::HttpResponseTrailerSectionSize => Some(ValType::option(ValType::U32)),
+            Self::HttpRequestHeaderSize => Some(ValType::option(field_size_payload_type())),
+            Self::HttpRequestTrailerSize
+            | Self::HttpResponseHeaderSize
+            | Self::HttpResponseTrailerSize => Some(field_size_payload_type()),
+            Self::HttpResponseTransferCoding
+            | Self::HttpResponseContentCoding
+            | Self::InternalError => Some(ValType::option(ValType::String)),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
@@ -835,92 +1125,74 @@ pub(crate) enum HttpErrorCode {
     TlsProtocolError,
     HttpRequestDenied,
     HttpRequestBodySize(Option<u64>),
+    HttpRequestMethodInvalid,
+    HttpRequestUriInvalid,
+    HttpRequestUriTooLong,
     HttpResponseIncomplete,
     HttpResponseHeaderSectionSize(Option<u32>),
     HttpResponseBodySize(Option<u64>),
     HttpResponseTrailerSectionSize(Option<u32>),
     HttpResponseTransferCoding(Option<String>),
     HttpResponseTimeout,
+    HttpUpgradeFailed,
     HttpProtocolError,
     InternalError(Option<String>),
 }
 
 impl HttpErrorCode {
-    fn to_val(&self) -> ComponentVal {
+    fn kind(&self) -> HttpErrorCodeKind {
         match self {
-            Self::DnsTimeout => ComponentVal::variant(0, "DNS-timeout", None),
-            Self::DestinationNotFound => ComponentVal::variant(2, "destination-not-found", None),
-            Self::DestinationIpProhibited => {
-                ComponentVal::variant(4, "destination-IP-prohibited", None)
+            Self::DnsTimeout => HttpErrorCodeKind::DnsTimeout,
+            Self::DestinationNotFound => HttpErrorCodeKind::DestinationNotFound,
+            Self::DestinationIpProhibited => HttpErrorCodeKind::DestinationIpProhibited,
+            Self::ConnectionRefused => HttpErrorCodeKind::ConnectionRefused,
+            Self::ConnectionTerminated => HttpErrorCodeKind::ConnectionTerminated,
+            Self::ConnectionTimeout => HttpErrorCodeKind::ConnectionTimeout,
+            Self::ConnectionReadTimeout => HttpErrorCodeKind::ConnectionReadTimeout,
+            Self::ConnectionWriteTimeout => HttpErrorCodeKind::ConnectionWriteTimeout,
+            Self::ConnectionLimitReached => HttpErrorCodeKind::ConnectionLimitReached,
+            Self::TlsProtocolError => HttpErrorCodeKind::TlsProtocolError,
+            Self::HttpRequestDenied => HttpErrorCodeKind::HttpRequestDenied,
+            Self::HttpRequestBodySize(_) => HttpErrorCodeKind::HttpRequestBodySize,
+            Self::HttpRequestMethodInvalid => HttpErrorCodeKind::HttpRequestMethodInvalid,
+            Self::HttpRequestUriInvalid => HttpErrorCodeKind::HttpRequestUriInvalid,
+            Self::HttpRequestUriTooLong => HttpErrorCodeKind::HttpRequestUriTooLong,
+            Self::HttpResponseIncomplete => HttpErrorCodeKind::HttpResponseIncomplete,
+            Self::HttpResponseHeaderSectionSize(_) => {
+                HttpErrorCodeKind::HttpResponseHeaderSectionSize
             }
-            Self::ConnectionRefused => ComponentVal::variant(6, "connection-refused", None),
-            Self::ConnectionTerminated => ComponentVal::variant(7, "connection-terminated", None),
-            Self::ConnectionTimeout => ComponentVal::variant(8, "connection-timeout", None),
-            Self::ConnectionReadTimeout => {
-                ComponentVal::variant(9, "connection-read-timeout", None)
+            Self::HttpResponseBodySize(_) => HttpErrorCodeKind::HttpResponseBodySize,
+            Self::HttpResponseTrailerSectionSize(_) => {
+                HttpErrorCodeKind::HttpResponseTrailerSectionSize
             }
-            Self::ConnectionWriteTimeout => {
-                ComponentVal::variant(10, "connection-write-timeout", None)
-            }
-            Self::ConnectionLimitReached => {
-                ComponentVal::variant(11, "connection-limit-reached", None)
-            }
-            Self::TlsProtocolError => ComponentVal::variant(12, "TLS-protocol-error", None),
-            Self::HttpRequestDenied => ComponentVal::variant(15, "HTTP-request-denied", None),
-            Self::HttpRequestBodySize(n) => ComponentVal::variant(
-                17,
-                "HTTP-request-body-size",
-                Some(match n {
-                    Some(v) => ComponentVal::some(ComponentVal::U64(*v)),
-                    None => ComponentVal::none(),
-                }),
-            ),
-            Self::HttpResponseIncomplete => {
-                ComponentVal::variant(22, "HTTP-response-incomplete", None)
-            }
-            Self::HttpResponseHeaderSectionSize(n) => ComponentVal::variant(
-                23,
-                "HTTP-response-header-section-size",
-                Some(match n {
-                    Some(v) => ComponentVal::some(ComponentVal::U32(*v)),
-                    None => ComponentVal::none(),
-                }),
-            ),
-            Self::HttpResponseBodySize(n) => ComponentVal::variant(
-                25,
-                "HTTP-response-body-size",
-                Some(match n {
-                    Some(v) => ComponentVal::some(ComponentVal::U64(*v)),
-                    None => ComponentVal::none(),
-                }),
-            ),
-            Self::HttpResponseTrailerSectionSize(n) => ComponentVal::variant(
-                26,
-                "HTTP-response-trailer-section-size",
-                Some(match n {
-                    Some(v) => ComponentVal::some(ComponentVal::U32(*v)),
-                    None => ComponentVal::none(),
-                }),
-            ),
-            Self::HttpResponseTransferCoding(s) => ComponentVal::variant(
-                28,
-                "HTTP-response-transfer-coding",
-                Some(match s {
-                    Some(v) => ComponentVal::some(ComponentVal::String(v.clone())),
-                    None => ComponentVal::none(),
-                }),
-            ),
-            Self::HttpResponseTimeout => ComponentVal::variant(30, "HTTP-response-timeout", None),
-            Self::HttpProtocolError => ComponentVal::variant(32, "HTTP-protocol-error", None),
-            Self::InternalError(msg) => ComponentVal::variant(
-                35,
-                "internal-error",
-                Some(match msg {
-                    Some(m) => ComponentVal::some(ComponentVal::String(m.clone())),
-                    None => ComponentVal::none(),
-                }),
-            ),
+            Self::HttpResponseTransferCoding(_) => HttpErrorCodeKind::HttpResponseTransferCoding,
+            Self::HttpResponseTimeout => HttpErrorCodeKind::HttpResponseTimeout,
+            Self::HttpUpgradeFailed => HttpErrorCodeKind::HttpUpgradeFailed,
+            Self::HttpProtocolError => HttpErrorCodeKind::HttpProtocolError,
+            Self::InternalError(_) => HttpErrorCodeKind::InternalError,
         }
+    }
+
+    pub(crate) fn to_val(&self) -> ComponentVal {
+        let kind = self.kind();
+        let payload = match self {
+            Self::HttpRequestBodySize(n) | Self::HttpResponseBodySize(n) => Some(match n {
+                Some(v) => ComponentVal::some(ComponentVal::U64(*v)),
+                None => ComponentVal::none(),
+            }),
+            Self::HttpResponseHeaderSectionSize(n) | Self::HttpResponseTrailerSectionSize(n) => {
+                Some(match n {
+                    Some(v) => ComponentVal::some(ComponentVal::U32(*v)),
+                    None => ComponentVal::none(),
+                })
+            }
+            Self::HttpResponseTransferCoding(s) | Self::InternalError(s) => Some(match s {
+                Some(v) => ComponentVal::some(ComponentVal::String(v.clone())),
+                None => ComponentVal::none(),
+            }),
+            _ => None,
+        };
+        ComponentVal::variant(kind.discriminant(), kind.wit_name(), payload)
     }
 }
 
@@ -957,153 +1229,16 @@ fn field_size_payload_type() -> ValType {
     ])
 }
 
-fn http_error_code_type() -> ValType {
-    ValType::Variant(vec![
-        VariantCase {
-            name: "DNS-timeout".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "DNS-error".into(),
-            ty: Some(dns_error_payload_type()),
-        },
-        VariantCase {
-            name: "destination-not-found".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "destination-unavailable".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "destination-IP-prohibited".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "destination-IP-unroutable".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "connection-refused".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "connection-terminated".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "connection-timeout".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "connection-read-timeout".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "connection-write-timeout".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "connection-limit-reached".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "TLS-protocol-error".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "TLS-certificate-error".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "TLS-alert-received".into(),
-            ty: Some(tls_alert_payload_type()),
-        },
-        VariantCase {
-            name: "HTTP-request-denied".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "HTTP-request-length-required".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "HTTP-request-body-size".into(),
-            ty: Some(ValType::option(ValType::U64)),
-        },
-        VariantCase {
-            name: "HTTP-request-trailer-section-size".into(),
-            ty: Some(ValType::option(ValType::U32)),
-        },
-        VariantCase {
-            name: "HTTP-request-trailer-size".into(),
-            ty: Some(field_size_payload_type()),
-        },
-        VariantCase {
-            name: "HTTP-request-header-section-size".into(),
-            ty: Some(ValType::option(ValType::U32)),
-        },
-        VariantCase {
-            name: "HTTP-request-header-size".into(),
-            ty: Some(ValType::option(field_size_payload_type())),
-        },
-        VariantCase {
-            name: "HTTP-response-incomplete".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "HTTP-response-header-section-size".into(),
-            ty: Some(ValType::option(ValType::U32)),
-        },
-        VariantCase {
-            name: "HTTP-response-header-size".into(),
-            ty: Some(field_size_payload_type()),
-        },
-        VariantCase {
-            name: "HTTP-response-body-size".into(),
-            ty: Some(ValType::option(ValType::U64)),
-        },
-        VariantCase {
-            name: "HTTP-response-trailer-section-size".into(),
-            ty: Some(ValType::option(ValType::U32)),
-        },
-        VariantCase {
-            name: "HTTP-response-trailer-size".into(),
-            ty: Some(field_size_payload_type()),
-        },
-        VariantCase {
-            name: "HTTP-response-transfer-coding".into(),
-            ty: Some(ValType::option(ValType::String)),
-        },
-        VariantCase {
-            name: "HTTP-response-content-coding".into(),
-            ty: Some(ValType::option(ValType::String)),
-        },
-        VariantCase {
-            name: "HTTP-response-timeout".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "HTTP-upgrade-failed".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "HTTP-protocol-error".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "loop-detected".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "configuration-error".into(),
-            ty: None,
-        },
-        VariantCase {
-            name: "internal-error".into(),
-            ty: Some(ValType::option(ValType::String)),
-        },
-    ])
+pub(crate) fn http_error_code_type() -> ValType {
+    ValType::Variant(
+        HttpErrorCodeKind::ALL
+            .iter()
+            .map(|&kind| VariantCase {
+                name: kind.wit_name().to_owned(),
+                ty: kind.payload_type(),
+            })
+            .collect(),
+    )
 }
 
 fn http_method_type() -> ValType {
@@ -1461,6 +1596,16 @@ struct HttpOutgoingBody {
     stream_taken: bool,
 }
 
+impl Drop for HttpOutgoingBody {
+    fn drop(&mut self) {
+        let mut g = self.buf.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.finished {
+            g.aborted = true;
+            g.closed = true;
+        }
+    }
+}
+
 struct HttpRequestOptions {
     connect_timeout_ns: Option<u64>,
     first_byte_timeout_ns: Option<u64>,
@@ -1501,7 +1646,6 @@ pub(crate) struct HttpFutureState {
     taken: AtomicBool,
     wakers: Mutex<Vec<Waker>>,
     cvar: Condvar,
-    _guard: Option<InflightHttpGuard>,
 }
 
 impl HttpFutureState {
@@ -1551,6 +1695,38 @@ impl HttpFutureState {
 // Outbound HTTP/1.1 Execution (Policy-Enforced)
 // -----------------------------------------------------------------------------
 
+/// Wraps a `TcpStream` so `first_byte_timeout` governs waiting for the initial response byte and
+/// `between_bytes_timeout` governs all subsequent reads (remaining headers, body, trailers).
+struct FirstByteTimeoutReader {
+    stream: TcpStream,
+    between_bytes_timeout: Duration,
+    got_first_byte: bool,
+}
+
+impl Read for FirstByteTimeoutReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.stream.read(buf)?;
+        if !self.got_first_byte && n > 0 {
+            self.got_first_byte = true;
+            let _ = self
+                .stream
+                .set_read_timeout(Some(clamp_socket_timeout(self.between_bytes_timeout)));
+        }
+        Ok(n)
+    }
+}
+
+fn clamp_socket_timeout(d: Duration) -> Duration {
+    #[cfg(windows)]
+    {
+        d.max(Duration::from_millis(1))
+    }
+    #[cfg(not(windows))]
+    {
+        d.max(Duration::from_micros(1))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_outbound_http_request(
     method: String,
@@ -1562,7 +1738,9 @@ fn spawn_outbound_http_request(
     body_taken: bool,
     policy: WasiNetPolicy,
     connect_timeout: Duration,
-    io_timeout: Duration,
+    first_byte_timeout: Duration,
+    between_bytes_timeout: Duration,
+    write_timeout: Duration,
     max_headers: usize,
     max_header_bytes: usize,
     max_body_bytes: usize,
@@ -1574,7 +1752,6 @@ fn spawn_outbound_http_request(
         taken: AtomicBool::new(false),
         wakers: Mutex::new(Vec::new()),
         cvar: Condvar::new(),
-        _guard: Some(guard),
     });
     let worker = Arc::clone(&state);
     thread::spawn(move || {
@@ -1588,11 +1765,16 @@ fn spawn_outbound_http_request(
             body_taken,
             &policy,
             connect_timeout,
-            io_timeout,
+            first_byte_timeout,
+            between_bytes_timeout,
+            write_timeout,
             max_headers,
             max_header_bytes,
             max_body_bytes,
         );
+        // Release the in-flight quota BEFORE publishing readiness so waiters woken by completion
+        // can immediately start a new request even if they retain the completed future handle.
+        drop(guard);
         worker.complete(outcome);
     });
     state
@@ -1609,7 +1791,9 @@ fn execute_outbound_http_sync(
     body_taken: bool,
     policy: &WasiNetPolicy,
     connect_timeout: Duration,
-    io_timeout: Duration,
+    first_byte_timeout: Duration,
+    between_bytes_timeout: Duration,
+    write_timeout: Duration,
     max_headers: usize,
     max_header_bytes: usize,
     max_body_bytes: usize,
@@ -1627,23 +1811,27 @@ fn execute_outbound_http_sync(
         return Err(HttpErrorCode::HttpRequestDenied);
     }
 
-    // Wait briefly if caller took outgoing-body and finishes it shortly after handle().
-    let body = if body_taken {
-        let deadline = Instant::now() + io_timeout;
+    // If caller took `outgoing-body`, NEVER transmit a partial unfinished body on timeout or drop:
+    // wait until `outgoing-body.finish` completes, or fail explicitly on abort/timeout.
+    let (body, req_trailers) = if body_taken {
+        let deadline = Instant::now() + write_timeout;
         loop {
             let guard = body_buf.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.finished || Instant::now() >= deadline {
-                break guard.data.clone();
+            if guard.finished {
+                break (guard.data.clone(), guard.trailers.clone());
+            }
+            if guard.aborted {
+                return Err(HttpErrorCode::ConnectionTerminated);
+            }
+            if Instant::now() >= deadline {
+                return Err(HttpErrorCode::ConnectionWriteTimeout);
             }
             drop(guard);
             thread::sleep(Duration::from_millis(1));
         }
     } else {
-        body_buf
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .data
-            .clone()
+        let guard = body_buf.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.data.clone(), guard.trailers.clone())
     };
 
     if body.len() > max_body_bytes {
@@ -1652,7 +1840,14 @@ fn execute_outbound_http_sync(
         )));
     }
 
-    let wire = serialize_http1_request(method, path_with_query, authority, headers, &body)?;
+    let wire = serialize_http1_request(
+        method,
+        path_with_query,
+        authority,
+        headers,
+        &body,
+        req_trailers.as_deref(),
+    )?;
 
     // Resolve destination addresses and validate every resolved IP against policy (DNS-rebinding protection).
     let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
@@ -1693,8 +1888,7 @@ fn execute_outbound_http_sync(
         }
     }
     let mut stream = connected.ok_or(last_err)?;
-    let _ = stream.set_read_timeout(Some(io_timeout));
-    let _ = stream.set_write_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(clamp_socket_timeout(write_timeout)));
     stream.write_all(&wire).map_err(|e| match e.kind() {
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
             HttpErrorCode::ConnectionWriteTimeout
@@ -1703,8 +1897,15 @@ fn execute_outbound_http_sync(
     })?;
     let _ = stream.flush();
 
-    parse_http1_response(
+    let _ = stream.set_read_timeout(Some(clamp_socket_timeout(first_byte_timeout)));
+    let reader = FirstByteTimeoutReader {
         stream,
+        between_bytes_timeout,
+        got_first_byte: false,
+    };
+
+    parse_http1_response(
+        reader,
         method.eq_ignore_ascii_case("HEAD"),
         max_headers,
         max_header_bytes,
@@ -3055,10 +3256,24 @@ pub(crate) fn register_wasi_http<T: 'static>(
             ),
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
-                if let Some(ComponentVal::Option(Some(tr_val))) = args.get(1) {
-                    let tr_h = expect_handle(Some(tr_val))?;
-                    let _ = ctx.with_resources(|res| res.drop_handle(fields_ty, tr_h.table_id))?;
-                }
+                let trailers = match args.get(1) {
+                    Some(ComponentVal::Option(Some(tr_val))) => {
+                        let tr_h = expect_handle(Some(tr_val))?;
+                        ctx.with_resources(|res| {
+                            let entries = res
+                                .get_payload::<HttpFields>(fields_ty, tr_h.table_id)?
+                                .entries
+                                .clone();
+                            let _ = res.drop_handle(fields_ty, tr_h.table_id)?;
+                            Ok(if entries.is_empty() {
+                                None
+                            } else {
+                                Some(entries)
+                            })
+                        })?
+                    }
+                    _ => None,
+                };
                 ctx.with_resources(|res| {
                     let buf = Arc::clone(
                         &res.get_payload::<HttpOutgoingBody>(out_body_ty, h.table_id)?
@@ -3066,6 +3281,7 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     );
                     {
                         let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                        g.trailers = trailers;
                         g.finished = true;
                         g.closed = true;
                     }
@@ -3200,21 +3416,19 @@ pub(crate) fn register_wasi_http<T: 'static>(
             ),
             move |ctx, args| {
                 let req_h = expect_handle(args.first())?;
-                let (opt_connect, opt_io) = match args.get(1) {
+                let (opt_connect, opt_first_byte, opt_between_bytes) = match args.get(1) {
                     Some(ComponentVal::Option(Some(opt_val))) => {
                         let oh = expect_handle(Some(opt_val))?;
                         ctx.with_resources(|res| {
                             let o = res.get_payload::<HttpRequestOptions>(opts_ty, oh.table_id)?;
                             let ct = o.connect_timeout_ns.map(Duration::from_nanos);
-                            let io_t = o
-                                .first_byte_timeout_ns
-                                .or(o.between_bytes_timeout_ns)
-                                .map(Duration::from_nanos);
+                            let fb = o.first_byte_timeout_ns.map(Duration::from_nanos);
+                            let bb = o.between_bytes_timeout_ns.map(Duration::from_nanos);
                             let _ = res.drop_handle(opts_ty, oh.table_id)?;
-                            Ok((ct, io_t))
+                            Ok((ct, fb, bb))
                         })?
                     }
-                    _ => (None, None),
+                    _ => (None, None, None),
                 };
 
                 let (method, scheme, authority, path_with_query, headers, body_buf, body_taken) =
@@ -3282,7 +3496,12 @@ pub(crate) fn register_wasi_http<T: 'static>(
                 };
 
                 let eff_connect = opt_connect.unwrap_or(connect_timeout).min(connect_timeout);
-                let eff_io = opt_io.unwrap_or(io_timeout).min(io_timeout);
+                let eff_first_byte = opt_first_byte.unwrap_or(io_timeout).min(io_timeout);
+                let eff_between_bytes = opt_between_bytes.unwrap_or(io_timeout).min(io_timeout);
+                let eff_write = opt_between_bytes
+                    .or(opt_first_byte)
+                    .unwrap_or(io_timeout)
+                    .min(io_timeout);
 
                 let future_state = spawn_outbound_http_request(
                     method,
@@ -3294,7 +3513,9 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     body_taken,
                     policy.clone(),
                     eff_connect,
-                    eff_io,
+                    eff_first_byte,
+                    eff_between_bytes,
+                    eff_write,
                     max_headers,
                     max_header_bytes,
                     max_body_bytes,
@@ -3345,12 +3566,32 @@ fn prepare_incoming_handler_call<T>(
     instance: &NativeComponentInstance<T>,
     request: HttpRequest,
 ) -> Result<(ResourceHandle, ResourceHandle, HttpResponseSlotCell)> {
+    let max_headers = request.headers.len().max(256);
+    let req_header_bytes: usize = request.headers.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let max_header_bytes = req_header_bytes.max(64 * 1024);
+    prepare_incoming_handler_call_with_options(
+        instance,
+        request,
+        None,
+        max_headers,
+        max_header_bytes,
+    )
+}
+
+fn prepare_incoming_handler_call_with_options<T>(
+    instance: &NativeComponentInstance<T>,
+    request: HttpRequest,
+    trailers: Option<HeaderList>,
+    max_headers: usize,
+    max_header_bytes: usize,
+) -> Result<(ResourceHandle, ResourceHandle, HttpResponseSlotCell)> {
     let (req_ty, outparam_ty) = resolve_incoming_handler_resource_ids(instance)?;
-    let fields = HttpFields::from_entries(request.headers, true, 256, 64 * 1024).map_err(|_| {
-        component_err(ComponentError::canon(
-            "invalid incoming HTTP request headers",
-        ))
-    })?;
+    let fields = HttpFields::from_entries(request.headers, true, max_headers, max_header_bytes)
+        .map_err(|_| {
+            component_err(ComponentError::canon(
+                "invalid incoming HTTP request headers",
+            ))
+        })?;
     let slot = Arc::new(Mutex::new(None));
     let mut guard = instance
         .resources()
@@ -3366,7 +3607,7 @@ fn prepare_incoming_handler_call<T>(
                 path_with_query: Some(request.path_with_query),
                 headers: fields,
                 body: Some(request.body),
-                trailers: None,
+                trailers,
             },
         )
         .map_err(component_err)?;
@@ -3385,9 +3626,9 @@ fn prepare_incoming_handler_call<T>(
     Ok((req_h, out_h, slot))
 }
 
-fn finalize_incoming_handler_response(
+fn finalize_incoming_handler_response_with_trailers(
     slot: &Arc<Mutex<Option<std::result::Result<HttpResponseSlot, String>>>>,
-) -> Result<HttpResponse> {
+) -> Result<(HttpResponse, Option<HeaderList>)> {
     let captured = slot
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3399,20 +3640,27 @@ fn finalize_incoming_handler_response(
         })?;
     match captured {
         Ok(resp) => {
-            let body = resp
-                .body_buf
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .data
-                .clone();
-            Ok(HttpResponse {
-                status: resp.status,
-                headers: resp.headers,
-                body,
-            })
+            let (body, trailers) = {
+                let g = resp.body_buf.lock().unwrap_or_else(|e| e.into_inner());
+                (g.data.clone(), g.trailers.clone())
+            };
+            Ok((
+                HttpResponse {
+                    status: resp.status,
+                    headers: resp.headers,
+                    body,
+                },
+                trailers,
+            ))
         }
         Err(msg) => Err(component_err(ComponentError::canon(msg))),
     }
+}
+
+fn finalize_incoming_handler_response(
+    slot: &Arc<Mutex<Option<std::result::Result<HttpResponseSlot, String>>>>,
+) -> Result<HttpResponse> {
+    finalize_incoming_handler_response_with_trailers(slot).map(|(resp, _)| resp)
 }
 
 /// Invokes a component's exported `wasi:http/incoming-handler@0.2.0::handle` function with
@@ -3465,6 +3713,22 @@ pub fn serve_wasi_http<F>(
 where
     F: Fn() -> WasiHostCtx,
 {
+    serve_wasi_http_fallible(engine, component, listener, config, || Ok(make_ctx()))
+}
+
+/// Fallible variant of [`serve_wasi_http`] whose `make_ctx` closure may return `Err` (for example,
+/// when reopening configured `--dir`/`--ro-dir` preopens fails); failed context creation responds
+/// with HTTP `500` instead of silently invoking the component with missing capabilities.
+pub fn serve_wasi_http_fallible<F>(
+    engine: &Engine,
+    component: &NativeComponent,
+    listener: TcpListener,
+    config: HttpServerConfig,
+    make_ctx: F,
+) -> Result<()>
+where
+    F: Fn() -> Result<WasiHostCtx>,
+{
     let mut linker: NativeComponentLinker<WasiHostCtx> = NativeComponentLinker::new(engine);
     add_wasi_p2_with_config_to_linker(&mut linker, config.wasi_config.clone(), |ctx| ctx)?;
 
@@ -3516,13 +3780,13 @@ fn handle_http_connection<F>(
     config: &HttpServerConfig,
     make_ctx: &F,
 ) where
-    F: Fn() -> WasiHostCtx,
+    F: Fn() -> Result<WasiHostCtx>,
 {
     let reader = match stream.try_clone() {
         Ok(r) => r,
         Err(_) => return,
     };
-    let req = match parse_http1_request(
+    let (req, req_trailers) = match parse_http1_request(
         reader,
         config.wasi_config.max_http_headers,
         config.wasi_config.max_http_header_bytes,
@@ -3538,20 +3802,37 @@ fn handle_http_connection<F>(
         }
     };
 
-    let mut store = Store::new(engine, make_ctx());
-    let resp = match linker
-        .instantiate(&mut store, component)
-        .and_then(|inst| run_wasi_http_incoming_handler(&mut store, &inst, req))
-    {
+    let req_method = req.method.clone();
+    let (resp, resp_trailers) = match make_ctx().and_then(|ctx| {
+        let mut store = Store::new(engine, ctx);
+        let inst = linker.instantiate(&mut store, component)?;
+        let (req_h, out_h, slot) = prepare_incoming_handler_call_with_options(
+            &inst,
+            req,
+            req_trailers,
+            config.wasi_config.max_http_headers,
+            config.wasi_config.max_http_header_bytes,
+        )?;
+        inst.call_interface(
+            &mut store,
+            WASI_HTTP_INCOMING_HANDLER,
+            "handle",
+            &[ComponentVal::Own(req_h), ComponentVal::Own(out_h)],
+        )?;
+        finalize_incoming_handler_response_with_trailers(&slot)
+    }) {
         Ok(r) => r,
-        Err(e) => HttpResponse {
-            status: 500,
-            headers: vec![("content-type".into(), b"text/plain".to_vec())],
-            body: format!("component error: {e}").into_bytes(),
-        },
+        Err(e) => (
+            HttpResponse {
+                status: 500,
+                headers: vec![("content-type".into(), b"text/plain".to_vec())],
+                body: format!("component error: {e}").into_bytes(),
+            },
+            None,
+        ),
     };
 
-    if let Ok(wire) = serialize_http1_response(&resp) {
+    if let Ok(wire) = serialize_http1_response(&req_method, &resp, resp_trailers.as_deref()) {
         let _ = stream.write_all(&wire);
         let _ = stream.flush();
     }
@@ -3602,5 +3883,235 @@ mod tests {
         // Oversized Content-Length rejected before allocating body.
         let big = b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\n";
         assert!(parse_http1_response(&big[..], false, 256, 65536, 1024).is_err());
+    }
+
+    #[test]
+    fn http_error_code_matches_published_wasi_http_0_2_0_wit_exactly() {
+        let ValType::Variant(cases) = http_error_code_type() else {
+            panic!("expected variant");
+        };
+        let expected: &[(&str, Option<ValType>)] = &[
+            ("DNS-timeout", None),
+            ("DNS-error", Some(dns_error_payload_type())),
+            ("destination-not-found", None),
+            ("destination-unavailable", None),
+            ("destination-IP-prohibited", None),
+            ("destination-IP-unroutable", None),
+            ("connection-refused", None),
+            ("connection-terminated", None),
+            ("connection-timeout", None),
+            ("connection-read-timeout", None),
+            ("connection-write-timeout", None),
+            ("connection-limit-reached", None),
+            ("TLS-protocol-error", None),
+            ("TLS-certificate-error", None),
+            ("TLS-alert-received", Some(tls_alert_payload_type())),
+            ("HTTP-request-denied", None),
+            ("HTTP-request-length-required", None),
+            (
+                "HTTP-request-body-size",
+                Some(ValType::option(ValType::U64)),
+            ),
+            ("HTTP-request-method-invalid", None),
+            ("HTTP-request-URI-invalid", None),
+            ("HTTP-request-URI-too-long", None),
+            (
+                "HTTP-request-header-section-size",
+                Some(ValType::option(ValType::U32)),
+            ),
+            (
+                "HTTP-request-header-size",
+                Some(ValType::option(field_size_payload_type())),
+            ),
+            (
+                "HTTP-request-trailer-section-size",
+                Some(ValType::option(ValType::U32)),
+            ),
+            ("HTTP-request-trailer-size", Some(field_size_payload_type())),
+            ("HTTP-response-incomplete", None),
+            (
+                "HTTP-response-header-section-size",
+                Some(ValType::option(ValType::U32)),
+            ),
+            ("HTTP-response-header-size", Some(field_size_payload_type())),
+            (
+                "HTTP-response-body-size",
+                Some(ValType::option(ValType::U64)),
+            ),
+            (
+                "HTTP-response-trailer-section-size",
+                Some(ValType::option(ValType::U32)),
+            ),
+            (
+                "HTTP-response-trailer-size",
+                Some(field_size_payload_type()),
+            ),
+            (
+                "HTTP-response-transfer-coding",
+                Some(ValType::option(ValType::String)),
+            ),
+            (
+                "HTTP-response-content-coding",
+                Some(ValType::option(ValType::String)),
+            ),
+            ("HTTP-response-timeout", None),
+            ("HTTP-upgrade-failed", None),
+            ("HTTP-protocol-error", None),
+            ("loop-detected", None),
+            ("configuration-error", None),
+            ("internal-error", Some(ValType::option(ValType::String))),
+        ];
+        assert_eq!(cases.len(), 39);
+        assert_eq!(expected.len(), 39);
+        for (idx, (case, (exp_name, exp_ty))) in cases.iter().zip(expected.iter()).enumerate() {
+            assert_eq!(case.name, *exp_name, "case {idx} name mismatch");
+            assert_eq!(
+                case.ty, *exp_ty,
+                "case {idx} ({exp_name}) payload type mismatch"
+            );
+        }
+
+        // Verify `HttpErrorCode::to_val()` discriminants align with the exact 0..=38 table.
+        let sample_codes: &[(HttpErrorCode, u32, &str)] = &[
+            (HttpErrorCode::DnsTimeout, 0, "DNS-timeout"),
+            (
+                HttpErrorCode::ConnectionWriteTimeout,
+                10,
+                "connection-write-timeout",
+            ),
+            (HttpErrorCode::HttpRequestDenied, 15, "HTTP-request-denied"),
+            (
+                HttpErrorCode::HttpRequestBodySize(Some(1)),
+                17,
+                "HTTP-request-body-size",
+            ),
+            (
+                HttpErrorCode::HttpRequestMethodInvalid,
+                18,
+                "HTTP-request-method-invalid",
+            ),
+            (
+                HttpErrorCode::HttpRequestUriInvalid,
+                19,
+                "HTTP-request-URI-invalid",
+            ),
+            (
+                HttpErrorCode::HttpRequestUriTooLong,
+                20,
+                "HTTP-request-URI-too-long",
+            ),
+            (
+                HttpErrorCode::HttpResponseIncomplete,
+                25,
+                "HTTP-response-incomplete",
+            ),
+            (
+                HttpErrorCode::HttpResponseHeaderSectionSize(Some(64)),
+                26,
+                "HTTP-response-header-section-size",
+            ),
+            (
+                HttpErrorCode::HttpResponseBodySize(Some(99)),
+                28,
+                "HTTP-response-body-size",
+            ),
+            (
+                HttpErrorCode::HttpResponseTrailerSectionSize(Some(32)),
+                29,
+                "HTTP-response-trailer-section-size",
+            ),
+            (
+                HttpErrorCode::HttpResponseTransferCoding(Some("br".into())),
+                31,
+                "HTTP-response-transfer-coding",
+            ),
+            (
+                HttpErrorCode::HttpResponseTimeout,
+                33,
+                "HTTP-response-timeout",
+            ),
+            (HttpErrorCode::HttpUpgradeFailed, 34, "HTTP-upgrade-failed"),
+            (HttpErrorCode::HttpProtocolError, 35, "HTTP-protocol-error"),
+            (
+                HttpErrorCode::InternalError(Some("boom".into())),
+                38,
+                "internal-error",
+            ),
+        ];
+        for (code, exp_disc, exp_name) in sample_codes {
+            let ComponentVal::Variant {
+                discriminant, name, ..
+            } = code.to_val()
+            else {
+                panic!("expected variant");
+            };
+            assert_eq!(discriminant, *exp_disc);
+            assert_eq!(name, *exp_name);
+            assert_eq!(cases[*exp_disc as usize].name, *exp_name);
+        }
+    }
+
+    #[test]
+    fn skips_1xx_informational_heads_and_rejects_101() {
+        let raw = b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let (resp, trailers) = parse_http1_response(&raw[..], false, 256, 65536, 1024).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        assert!(trailers.is_none());
+
+        let upgrade = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\n";
+        let err = parse_http1_response(&upgrade[..], false, 256, 65536, 1024).unwrap_err();
+        assert!(matches!(err, HttpErrorCode::HttpUpgradeFailed));
+    }
+
+    #[test]
+    fn enforces_rfc9110_no_body_framing_and_host_header_rules() {
+        // 204 must not emit Content-Length, Transfer-Encoding, or body bytes.
+        let r204 = HttpResponse {
+            status: 204,
+            headers: vec![("x-test".into(), b"1".to_vec())],
+            body: b"ignored".to_vec(),
+        };
+        let wire204 = serialize_http1_response("GET", &r204, None).unwrap();
+        let text204 = String::from_utf8(wire204).unwrap();
+        assert!(text204.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(!text204.to_ascii_lowercase().contains("content-length"));
+        assert!(!text204.to_ascii_lowercase().contains("transfer-encoding"));
+        assert!(text204.ends_with("\r\n\r\n"));
+
+        // HEAD must not emit body bytes.
+        let rhead = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"hello".to_vec(),
+        };
+        let wire_head = serialize_http1_response("HEAD", &rhead, None).unwrap();
+        let text_head = String::from_utf8(wire_head).unwrap();
+        assert!(text_head.contains("content-length: 5\r\n"));
+        assert!(text_head.ends_with("\r\n\r\n"));
+
+        // 304 must not emit body bytes or synthesized Content-Length.
+        let r304 = HttpResponse {
+            status: 304,
+            headers: vec![],
+            body: b"ignored".to_vec(),
+        };
+        let wire304 = serialize_http1_response("GET", &r304, None).unwrap();
+        let text304 = String::from_utf8(wire304).unwrap();
+        assert!(!text304.to_ascii_lowercase().contains("content-length"));
+        assert!(text304.ends_with("\r\n\r\n"));
+
+        // Missing or duplicate Host header on HTTP/1.1 must be rejected.
+        let missing_host = b"GET / HTTP/1.1\r\nUser-Agent: test\r\n\r\n";
+        assert!(parse_http1_request(&missing_host[..], 256, 65536, 1024).is_err());
+
+        let dup_host = b"GET / HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n\r\n";
+        assert!(parse_http1_request(&dup_host[..], 256, 65536, 1024).is_err());
+
+        // Chunked request trailers are preserved.
+        let req_chunked = b"POST /tr HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\nX-Req-Trailer: ok\r\n\r\n";
+        let (req, tr) = parse_http1_request(&req_chunked[..], 256, 65536, 1024).unwrap();
+        assert_eq!(req.body, b"data");
+        assert_eq!(tr, Some(vec![("x-req-trailer".to_owned(), b"ok".to_vec())]));
     }
 }
