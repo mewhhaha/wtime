@@ -1348,6 +1348,8 @@ where
             "cannot capture StoreSnapshot while live stack-switching continuations or suspended fibers exist",
         ));
     }
+    let _shared_write_guards =
+        crate::memory::SharedMemoryWriteGuards::acquire(&store.shared_memories)?;
 
     // 1. Run a compacting Major GC so ALL live GC objects are packed densely into contiguous
     //    active Old Space (no free-list holes), Nursery is empty, and all unreachable
@@ -1598,6 +1600,7 @@ where
         .iter()
         .map(|sm| capture_shared_memory_pages(sm))
         .collect();
+    drop(_shared_write_guards);
     // 5. Capture dynamic tables.
     let mut tables = Vec::with_capacity(store.tables.len());
     for tbl in &store.tables {
@@ -2236,6 +2239,11 @@ where
             "cannot restore StoreSnapshot during Wasm execution",
         ));
     }
+    if store.conts.has_live_continuations() {
+        return Err(Error::msg(
+            "cannot restore StoreSnapshot while live stack-switching continuations or suspended fibers exist",
+        ));
+    }
     let pristine = init == crate::instance::InstanceInitialization::Restore;
     store.drain_dropped_owned_roots();
     store.interrupt.restore_all_rw();
@@ -2448,11 +2456,19 @@ where
             ));
         }
     }
+    let _shared_write_guards =
+        crate::memory::SharedMemoryWriteGuards::acquire(&store.shared_memories)?;
     for (sm, saved) in store.shared_memories.iter().zip(&snap.shared_memories) {
         let page_size = sm.ty.page_size();
         if !saved.len_bytes.is_multiple_of(page_size) {
             return Err(Error::msg(
                 "StoreSnapshot shared memory size is not aligned to destination page size",
+            ));
+        }
+        let cur_len = sm.desc.len_bytes.load(Ordering::Acquire);
+        if cur_len > saved.len_bytes {
+            return Err(Error::msg(
+                "StoreSnapshot shared memory is smaller than destination SharedMemory (shared memory cannot shrink)",
             ));
         }
         let max_bytes = sm.desc.max_pages.saturating_mul(page_size);
@@ -2478,7 +2494,7 @@ where
         let cur_len = sm.desc.len_bytes.load(Ordering::Acquire);
         if cur_len < saved.len_bytes {
             let delta_pages = (saved.len_bytes - cur_len) / page_size;
-            sm.grow_with_limit(delta_pages, store.memory_limit_bytes)?;
+            sm.grow_with_limit_unlocked(delta_pages, store.memory_limit_bytes)?;
         }
     }
 
@@ -2655,6 +2671,7 @@ where
     for (sm, ssm) in store.shared_memories.iter().zip(&snap.shared_memories) {
         restore_shared_memory_pages(sm, ssm, pristine);
     }
+    drop(_shared_write_guards);
 
     // 5. Replace the table contents and scrub slots beyond the snapshot length.
     for (tbl, saved) in store.tables.iter_mut().zip(&snap.tables) {

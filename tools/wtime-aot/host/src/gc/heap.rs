@@ -84,7 +84,7 @@ impl OldFreeLists {
         size_bytes: usize,
         card_first_obj: &mut Vec<u16>,
         old_space_start: usize,
-        write_watch: Option<(usize, usize, usize, usize)>,
+        write_watch: Option<(usize, usize, usize, usize, usize)>,
     ) -> Option<u64> {
         let start_bin = Self::bin_for_size(size_bytes);
         let mut mask = self.non_empty_mask & (!0u32 << start_bin);
@@ -124,9 +124,11 @@ impl OldFreeLists {
                 let rem = block_size - size_bytes;
                 if rem >= 8 {
                     let rem_ptr = ptr + size_bytes as u64;
-                    if let Some((old_start, old_len, card_start, card_len)) = write_watch {
+                    if let Some((slot_idx, old_start, old_len, card_start, card_len)) = write_watch
+                    {
                         unsafe {
                             crate::signal::unprotect_gc_write_watch_range(
+                                slot_idx,
                                 old_start,
                                 old_len,
                                 card_start,
@@ -348,7 +350,15 @@ impl GcHeap {
             inc_write_watch_slot: None,
             inc_write_watch_len: 0,
             inc_dirty_all_cards: false,
-            inc_interrupt_arm_count: 0,
+            inc_prot_change_count: 0,
+            inc_initial_old_alloc: 0,
+            inc_initial_extern_len: 0,
+            inc_newly_allocated_old: HashSet::new(),
+            inc_backup_page_sz: 4096,
+            inc_page_saved_bitmap: Vec::new(),
+            inc_backup_buf: Vec::new(),
+            inc_saved_page_addrs: Vec::new(),
+            inc_backup_nursery_valid_from: 0,
             inc_slices_completed: 0,
             inc_objects_marked: 0,
         })
@@ -657,11 +667,13 @@ impl GcHeap {
         }
     }
 
-    /// Returns `(old_start, old_len, card_start, card_len)` when hardware Old-gen write-watch is
-    /// armed for an active incremental marking cycle.
+    /// Returns `(slot_idx, old_start, old_len, card_start, card_len)` when hardware Old-gen
+    /// write-watch is armed for an active incremental marking cycle.
     #[inline]
-    pub(crate) fn active_write_watch_view(&self) -> Option<(usize, usize, usize, usize)> {
-        if self.inc_write_watch_slot.is_some() && self.inc_write_watch_len > 0 {
+    pub(crate) fn active_write_watch_view(&self) -> Option<(usize, usize, usize, usize, usize)> {
+        if let Some(slot_idx) = self.inc_write_watch_slot
+            && self.inc_write_watch_len > 0
+        {
             let old_is_b = self.inc_mark_old_is_b;
             let old_start = self.old_space_start(old_is_b);
             let card_start = self.card_table_start(old_is_b);
@@ -670,7 +682,13 @@ impl GcHeap {
             } else {
                 self.old_a_card_commit
             };
-            Some((old_start, self.inc_write_watch_len, card_start, card_len))
+            Some((
+                slot_idx,
+                old_start,
+                self.inc_write_watch_len,
+                card_start,
+                card_len,
+            ))
         } else {
             None
         }
@@ -683,7 +701,9 @@ impl GcHeap {
             let old_start = self.old_space_start(self.inc_mark_old_is_b);
             let old_len = self.inc_write_watch_len;
             unsafe {
-                crate::signal::disarm_gc_write_watch(slot_idx, old_start, old_len);
+                let _ = self
+                    .interrupt
+                    .disarm_gc_write_watch(slot_idx, old_start, old_len);
             }
         }
         self.inc_write_watch_len = 0;
@@ -695,6 +715,13 @@ impl GcHeap {
         self.inc_live_weak_table_set.clear();
         self.inc_extern_live.clear();
         self.inc_dirty_all_cards = false;
+        self.inc_initial_old_alloc = 0;
+        self.inc_initial_extern_len = 0;
+        self.inc_newly_allocated_old.clear();
+        self.inc_page_saved_bitmap.clear();
+        self.inc_backup_buf = Vec::new();
+        self.inc_saved_page_addrs.clear();
+        self.inc_backup_nursery_valid_from = 0;
     }
 
     /// Ensures `old_mark_bits` has enough 64-bit words to cover every 8-byte granule in
@@ -750,9 +777,12 @@ impl GcHeap {
         }
         let card_start = self.card_table_start(old_is_b);
         let card_len = *self.old_card_commit_mut(old_is_b);
-        if let Some((w_start, w_len, w_card_start, w_card_len)) = self.active_write_watch_view() {
+        if let Some((slot_idx, w_start, w_len, w_card_start, w_card_len)) =
+            self.active_write_watch_view()
+        {
             unsafe {
                 crate::signal::unprotect_gc_write_watch_range(
+                    slot_idx,
                     w_start,
                     w_len,
                     w_card_start,

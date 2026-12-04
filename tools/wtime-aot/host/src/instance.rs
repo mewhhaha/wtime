@@ -528,6 +528,75 @@ impl Func {
         Ok(())
     }
 
+    /// Invokes this dynamically typed Wasm or host function asynchronously on a managed,
+    /// guard-page-protected guest fiber (`PoolingAllocationConfig::total_stacks` /
+    /// `Config::async_stack_size`).
+    ///
+    /// Unlike [`TypedFunc::call_async`], this method is signature-independent and supports
+    /// arbitrary parameter and result arities (including >6-argument component calls),
+    /// cooperatively yielding `Poll::Pending` when calling async host imports registered via
+    /// [`Linker::func_wrap_async`] or when [`crate::Store::fuel_async_yield_interval`] expires.
+    pub fn call_async<'a, T: 'a>(
+        &self,
+        store: impl Into<crate::store::StoreContextMut<'a, T>>,
+        params: &[Val],
+        results: &'a mut [Val],
+    ) -> crate::fiber::CallAsync<'a, ()> {
+        let inner = store.into().inner;
+        if inner.id != self.store_id {
+            return crate::fiber::CallAsync::with_error(
+                inner,
+                Error::msg("Func::call_async called on wrong Store"),
+            );
+        }
+        let fr = unsafe { *self.func_ref_ptr };
+        let ft = FuncType::from_canon(Arc::clone(&inner.engine.inner), fr.canon_type_id);
+        let (wparams, wresults) = ft.wasm_params_results();
+        if params.len() != wparams.len() || results.len() != wresults.len() {
+            return crate::fiber::CallAsync::with_error(
+                inner,
+                Error::msg("Func::call_async argument/result arity mismatch"),
+            );
+        }
+        let mut args = Vec::with_capacity(wparams.len() * 2);
+        let mut pre_err = None;
+        for (val, &vt) in params.iter().zip(&wparams) {
+            if let Err(err) = append_flat_words(inner, val, vt, |word| args.push(word)) {
+                pre_err = Some(err);
+                break;
+            }
+        }
+        let ret_words: usize = wresults
+            .iter()
+            .map(|&vt| {
+                if vt == wtime_types::ValType::V128 {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum();
+        let params_need_rooting = wparams
+            .iter()
+            .any(|vt| matches!(vt, wtime_types::ValType::Ref(_)));
+        let tramp = if fr.host_func_id == u32::MAX {
+            inner.find_export_tramp_for_func_type(&ft)
+        } else {
+            None
+        };
+        crate::fiber::CallAsync::new_dynamic(
+            inner,
+            fr,
+            tramp,
+            args,
+            ret_words,
+            params_need_rooting,
+            pre_err,
+            results,
+            wresults,
+        )
+    }
+
     pub fn typed<Params: WasmParams, Results: WasmResults>(
         &self,
         store: impl AsContext,
@@ -939,6 +1008,7 @@ fn invoke_store_func_raw(
         backtrace_pcs: MaybeUninit::uninit(),
     };
 
+    let _shared_mem_guards = crate::memory::SharedMemoryReadGuards::acquire(&inner.shared_memories);
     let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
     let status: Result<u32> = unsafe {
         push_active_frame(&mut frame);
@@ -989,6 +1059,7 @@ fn invoke_store_func_raw(
         rc
     };
     drop(mpk_guard);
+    drop(_shared_mem_guards);
     if inner.fast_entry_flags != 0 {
         inner.exit_guest_fuel(prev_fuel);
     }
@@ -1890,6 +1961,8 @@ impl Instance {
             backtrace_len: 0,
             backtrace_pcs: MaybeUninit::uninit(),
         };
+        let _shared_mem_guards =
+            crate::memory::SharedMemoryReadGuards::acquire(&inner.shared_memories);
         let mpk_guard = crate::mpk::PkeyGuestGuard::enter(inner.mpk_pkey());
         let status: Result<u32> = unsafe {
             push_active_frame(&mut frame);
@@ -1926,6 +1999,7 @@ impl Instance {
             rc
         };
         drop(mpk_guard);
+        drop(_shared_mem_guards);
         if will_run_start {
             inner.exit_guest_fuel(prev_fuel);
         }

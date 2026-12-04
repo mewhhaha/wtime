@@ -5,11 +5,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
 use wtime_aot_host::{
-    ArrayRef, ArrayRefPre, ArrayType, CallAsync, Caller, Collector, Config, Enabled, Engine, EqRef,
-    ExternRef, FieldType, Func, FuncType, GcEphemeron, Instance, InstanceAllocationStrategy,
-    Linker, Module, Mutability, PoolConcurrencyLimitError, PoolingAllocationConfig, RefType,
-    RootScope, Rooted, StorageType, Store, StoreLimitsBuilder, StoreSnapshot, StructRef,
-    StructRefPre, StructType, Table, TableType, Trap, Val, ValType, WeakAnyRef,
+    ArrayRef, ArrayRefPre, ArrayType, AsContextMut, CallAsync, Caller, Collector, Config, Enabled,
+    Engine, EqRef, ExternRef, FieldType, Func, FuncType, GcEphemeron, Instance,
+    InstanceAllocationStrategy, Linker, Module, Mutability, PoolConcurrencyLimitError,
+    PoolingAllocationConfig, RefType, RootScope, Rooted, StorageType, Store, StoreLimitsBuilder,
+    StoreSnapshot, StructRef, StructRefPre, StructType, Table, TableType, Trap, Val, ValType,
+    WeakAnyRef,
 };
 
 fn wasm(wat_src: &str) -> Vec<u8> {
@@ -2550,4 +2551,447 @@ fn incremental_gc_auto_triggers_on_minor_gc_and_handles_straddling_large_arrays(
         49,
         "WHITE Old-gen object stored into far page of BLACK large array must survive STW Remark!"
     );
+}
+
+#[test]
+fn interrupt_arm_and_cancel_during_incremental_gc_preserves_old_to_old_mutation() {
+    let mut cfg = Config::new();
+    cfg.wasm_gc(true)
+        .gc_heap_initial_size(256 * 1024)
+        .incremental_gc_marking(false);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"
+            (module
+              (type $node (struct
+                (field $id (mut i32))
+                (field $next (mut (ref null $node)))
+                (field $extra (mut (ref null $node)))
+              ))
+              (global $root (mut (ref null $node)) (ref.null $node))
+              (global $scratch (mut (ref null $node)) (ref.null $node))
+
+              (func (export "build") (param $n i32)
+                (local $cur (ref null $node))
+                (local $i i32)
+                (local.set $i (local.get $n))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.le_s (local.get $i) (i32.const 0)))
+                    (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+                    (local.set $cur (struct.new $node (local.get $i) (local.get $cur) (ref.null $node)))
+                    (br $lp)
+                  )
+                )
+                (global.set $root (local.get $cur))
+              )
+
+              ;; Moves node 50 (WHITE) into node 0's `$extra` (BLACK) and severs `n49.next = null`.
+              (func (export "move_50_to_root_extra")
+                (local $head (ref null $node))
+                (local $cur (ref null $node))
+                (local $n50 (ref null $node))
+                (local $i i32)
+                (local.set $head (global.get $root))
+                (local.set $cur (local.get $head))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (i32.const 49)))
+                    (local.set $cur (struct.get $node $next (local.get $cur)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (local.set $n50 (struct.get $node $next (local.get $cur)))
+                (struct.set $node $extra (local.get $head) (local.get $n50))
+                (struct.set $node $next (local.get $cur) (ref.null $node))
+              )
+
+              (func (export "sum_extra_tail") (result i32)
+                (local $cur (ref null $node))
+                (local $sum i32)
+                (local.set $cur (struct.get $node $extra (global.get $root)))
+                (block $done
+                  (loop $lp
+                    (br_if $done (ref.is_null (local.get $cur)))
+                    (local.set $sum (i32.add (local.get $sum) (struct.get $node $id (local.get $cur))))
+                    (local.set $cur (struct.get $node $next (local.get $cur)))
+                    (br $lp)
+                  )
+                )
+                (local.get $sum)
+              )
+
+              (func (export "churn") (param $n i32)
+                (local $i i32)
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
+                    (global.set $scratch (struct.new $node (local.get $i) (ref.null $node) (ref.null $node)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (global.set $scratch (ref.null $node))
+              )
+            )
+            "#,
+        ),
+    )
+    .unwrap();
+
+    // Case A: `interrupt()` followed by `cancel()` during an active incremental GC mark phase.
+    // Case B: `interrupt()` triggering a real `Trap::Interrupt` recovery (`restore_all_rw`) mid-mark.
+    for trigger_trap in [false, true] {
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let build = inst.get_typed_func::<i32, ()>(&mut store, "build").unwrap();
+        let move_50 = inst
+            .get_typed_func::<(), ()>(&mut store, "move_50_to_root_extra")
+            .unwrap();
+        let sum_extra = inst
+            .get_typed_func::<(), i32>(&mut store, "sum_extra_tail")
+            .unwrap();
+        let churn = inst.get_typed_func::<i32, ()>(&mut store, "churn").unwrap();
+
+        build.call(&mut store, 64).unwrap();
+        // Promote entire 64-node chain to Old Space.
+        store.gc(None).unwrap();
+
+        // Start incremental marking: slice 1 marks `n0` BLACK while `n50..n63` stay WHITE.
+        assert!(!store.gc_incremental_step(4).unwrap());
+
+        let ih = store.interrupt_handle();
+        ih.interrupt();
+        if trigger_trap {
+            let err = churn
+                .call(&mut store, 100)
+                .expect_err("armed interrupt must trap guest execution");
+            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::Interrupt));
+        }
+        ih.cancel();
+
+        // Now perform guest Wasm Old-to-Old BLACK -> WHITE write (`n0.extra = n50; n49.next = null`).
+        // Previously, `cancel()`/`restore_all_rw()` restored RW over the GC write-watch range
+        // without re-arming read-only watch or invalidating the Remark scan!
+        move_50.call(&mut store, ()).unwrap();
+
+        // Complete incremental remark + sweep, then churn and run another GC to poison/reuse free blocks.
+        while !store.gc_incremental_step(8).unwrap() {}
+        churn.call(&mut store, 2_000).unwrap();
+        store.gc(None).unwrap();
+
+        let expected: i32 = (50..64).sum();
+        assert_eq!(
+            sum_extra.call(&mut store, ()).unwrap(),
+            expected,
+            "BLACK->WHITE Old mutation after interrupt+cancel (trigger_trap={trigger_trap}) must survive!"
+        );
+    }
+}
+
+#[test]
+fn incremental_gc_guest_old_deletion_preserves_satb_snapshot_until_next_cycle() {
+    let mut cfg = Config::new();
+    cfg.wasm_gc(true)
+        .gc_heap_initial_size(256 * 1024)
+        .incremental_gc_marking(false);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"
+            (module
+              (type $node (struct
+                (field $id (mut i32))
+                (field $next (mut (ref null $node)))
+              ))
+              (global $root (mut (ref null $node)) (ref.null $node))
+              (global $scratch (mut (ref null $node)) (ref.null $node))
+
+              (func (export "build") (param $n i32)
+                (local $cur (ref null $node))
+                (local $i i32)
+                (local.set $i (local.get $n))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.le_s (local.get $i) (i32.const 0)))
+                    (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+                    (local.set $cur (struct.new $node (local.get $i) (local.get $cur)))
+                    (br $lp)
+                  )
+                )
+                (global.set $root (local.get $cur))
+              )
+
+              (func (export "get_nth") (param $idx i32) (result (ref null $node))
+                (local $cur (ref null $node))
+                (local $i i32)
+                (local.set $cur (global.get $root))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $idx)))
+                    (br_if $done (ref.is_null (local.get $cur)))
+                    (local.set $cur (struct.get $node $next (local.get $cur)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (local.get $cur)
+              )
+
+              (func (export "node_id") (param (ref $node)) (result i32)
+                (struct.get $node $id (local.get 0))
+              )
+
+              ;; Pure guest deletion: walks to node `$idx` and overwrites its `$next` field with null!
+              ;; No host root is created for the unlinked target!
+              (func (export "cut_after") (param $idx i32)
+                (local $cur (ref null $node))
+                (local $i i32)
+                (local.set $cur (global.get $root))
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $idx)))
+                    (br_if $done (ref.is_null (local.get $cur)))
+                    (local.set $cur (struct.get $node $next (local.get $cur)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (if (i32.eqz (ref.is_null (local.get $cur)))
+                  (then (struct.set $node $next (local.get $cur) (ref.null $node)))
+                )
+              )
+
+              (func (export "churn") (param $n i32)
+                (local $i i32)
+                (block $done
+                  (loop $lp
+                    (br_if $done (i32.ge_s (local.get $i) (local.get $n)))
+                    (global.set $scratch (struct.new $node (local.get $i) (ref.null $node)))
+                    (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                    (br $lp)
+                  )
+                )
+                (global.set $scratch (ref.null $node))
+              )
+            )
+            "#,
+        ),
+    )
+    .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let inst = Instance::new(&mut store, &module, &[]).unwrap();
+    let build = inst.get_typed_func::<i32, ()>(&mut store, "build").unwrap();
+    let get_nth = inst.get_func(&mut store, "get_nth").unwrap();
+    let node_id = inst.get_func(&mut store, "node_id").unwrap();
+    let cut_after = inst
+        .get_typed_func::<i32, ()>(&mut store, "cut_after")
+        .unwrap();
+    let churn = inst.get_typed_func::<i32, ()>(&mut store, "churn").unwrap();
+
+    build.call(&mut store, 48).unwrap();
+
+    // Attach a WeakAnyRef to node 35 (owned by node 0, which stays rooted in `$root`).
+    let weak_n35 = {
+        let mut scope = RootScope::new(&mut store);
+        let mut n0_out = [Val::I32(0)];
+        get_nth
+            .call(&mut scope, &[Val::I32(0)], &mut n0_out)
+            .unwrap();
+        let mut n35_out = [Val::I32(0)];
+        get_nth
+            .call(&mut scope, &[Val::I32(35)], &mut n35_out)
+            .unwrap();
+        let n0_r = n0_out[0].unwrap_anyref().unwrap();
+        let n35_r = n35_out[0].unwrap_anyref().unwrap();
+        WeakAnyRef::new(&mut scope, &n0_r, &n35_r).unwrap()
+    };
+
+    // Promote the entire chain into Old Space.
+    store.gc(None).unwrap();
+
+    // Start incremental marking: slice 1 marks only the prefix (`n0..n3`), leaving `n34` and `n35` WHITE!
+    assert!(
+        !store.gc_incremental_step(4).unwrap(),
+        "48-node chain must span multiple incremental slices"
+    );
+
+    // Pure guest Wasm overwrites `n34.next = null` (deleting the sole remaining edge to `n35`).
+    // Under true Yuasa SATB, `n35` WAS reachable at mark-start and MUST survive THIS cycle!
+    cut_after.call(&mut store, 34).unwrap();
+
+    // Also trigger Minor GC mid-mark to exercise backup-page scanning alongside Nursery evacuation.
+    churn.call(&mut store, 60_000).unwrap();
+
+    // Complete THIS incremental mark + remark + sweep cycle.
+    while !store.gc_incremental_step(8).unwrap() {}
+
+    {
+        let mut scope = RootScope::new(&mut store);
+        let upgraded = weak_n35
+            .upgrade(&mut scope)
+            .unwrap()
+            .expect("Yuasa SATB deletion barrier must preserve pre-existing Old target `n35` for the active cycle!");
+        let mut id_out = [Val::I32(0)];
+        node_id
+            .call(&mut scope, &[Val::AnyRef(Some(upgraded))], &mut id_out)
+            .unwrap();
+        assert_eq!(id_out[0].unwrap_i32(), 35);
+    }
+
+    // A subsequent full Major GC starts AFTER `n34.next` was cleared, so `n35` is now reclaimed!
+    store.gc(None).unwrap();
+    {
+        let mut scope = RootScope::new(&mut store);
+        assert!(
+            weak_n35.upgrade(&mut scope).unwrap().is_none(),
+            "floating SATB garbage `n35` must be collected on the next Major GC cycle"
+        );
+    }
+}
+
+#[test]
+fn dynamic_func_call_async_supports_many_args_multivalue_gc_and_errors() {
+    let mut cfg = Config::new();
+    cfg.wasm_gc(true);
+    let engine = Engine::new(&cfg).unwrap();
+
+    let module = Module::new(
+        &engine,
+        wasm(
+            r#"
+            (module
+              (type $box (struct (field (mut i32))))
+              (import "env" "pause_add" (func $pause_add (param i64) (result i64)))
+
+              ;; 10 arguments (>6!) and 2 results, invoking an async host import.
+              (func (export "sum10")
+                (param $a0 i32) (param $a1 i64) (param $a2 i32) (param $a3 i64) (param $a4 f64)
+                (param $a5 i32) (param $a6 i64) (param $a7 i32) (param $a8 i64) (param $a9 i32)
+                (result i64 i32)
+                (local $sum i64)
+                (local.set $sum
+                  (i64.add
+                    (i64.add
+                      (i64.add (i64.extend_i32_s (local.get $a0)) (local.get $a1))
+                      (i64.add (i64.extend_i32_s (local.get $a2)) (local.get $a3)))
+                    (i64.add
+                      (i64.trunc_f64_s (local.get $a4))
+                      (i64.add
+                        (i64.add (i64.extend_i32_s (local.get $a5)) (local.get $a6))
+                        (i64.add
+                          (i64.extend_i32_s (local.get $a7))
+                          (i64.add (local.get $a8) (i64.extend_i32_s (local.get $a9))))))))
+                (call $pause_add (local.get $sum))
+                (i32.add (local.get $a0) (local.get $a9))
+              )
+
+              (func (export "make_box") (param i32) (result (ref $box))
+                (struct.new $box (local.get 0))
+              )
+
+              (func (export "read_box_async")
+                (param $b (ref $box)) (param $k i32)
+                (result i32)
+                (drop (call $pause_add (i64.extend_i32_s (local.get $k))))
+                (i32.add (struct.get $box 0 (local.get $b)) (local.get $k))
+              )
+            )
+            "#,
+        ),
+    )
+    .unwrap();
+
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap_async("env", "pause_add", |_caller: Caller<'_, ()>, v: i64| {
+            Box::new(YieldN {
+                remaining: 2,
+                value: Some(v + 1_000),
+            })
+        })
+        .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let sum10 = inst.get_func(&mut store, "sum10").unwrap();
+    let make_box = inst.get_func(&mut store, "make_box").unwrap();
+    let read_box_async = inst.get_func(&mut store, "read_box_async").unwrap();
+
+    // 1. Call 10-arg multi-value function via `&mut store`!
+    let params = [
+        Val::I32(1),
+        Val::I64(20),
+        Val::I32(3),
+        Val::I64(40),
+        Val::F64(5.0_f64.to_bits()),
+        Val::I32(6),
+        Val::I64(70),
+        Val::I32(8),
+        Val::I64(90),
+        Val::I32(10),
+    ];
+    let mut results = [Val::I32(0), Val::I32(0)];
+    let (res, polls) = block_on_manual(sum10.call_async(&mut store, &params, &mut results));
+    res.expect("10-arg dynamic Func::call_async must succeed");
+    assert_eq!(polls, 2);
+    // 1+20+3+40+5+6+70+8+90+10 = 253 -> + 1000 = 1253; a0 + a9 = 11.
+    assert_eq!(results[0].unwrap_i64(), 1_253);
+    assert_eq!(results[1].unwrap_i32(), 11);
+
+    // 2. Call via `store.as_context_mut()` as well!
+    let mut results2 = [Val::I32(0), Val::I32(0)];
+    let (res2, polls2) =
+        block_on_manual(sum10.call_async(store.as_context_mut(), &params, &mut results2));
+    res2.expect("dynamic Func::call_async with StoreContextMut must succeed");
+    assert_eq!(polls2, 2);
+    assert_eq!(results2[0].unwrap_i64(), 1_253);
+    assert_eq!(results2[1].unwrap_i32(), 11);
+
+    // 3. GC reference argument held across pre-poll `CallAsync::gc()` survives relocation!
+    {
+        let mut scope = RootScope::new(&mut store);
+        let mut box_out = [Val::I32(0)];
+        make_box
+            .call(&mut scope, &[Val::I32(77)], &mut box_out)
+            .unwrap();
+        let box_val = box_out[0];
+        let mut async_out = [Val::I32(0)];
+        let mut fut = read_box_async.call_async(
+            scope.as_context_mut(),
+            &[box_val, Val::I32(23)],
+            &mut async_out,
+        );
+        // Trigger Major GC BEFORE the first poll while `box_val` sits encoded in `CallAsync`!
+        fut.gc().unwrap();
+        let (res3, polls3) = block_on_manual(fut);
+        res3.unwrap();
+        assert_eq!(polls3, 2);
+        assert_eq!(async_out[0].unwrap_i32(), 100);
+    }
+
+    // 4. Error paths: wrong param arity, wrong result arity, wrong Store!
+    let mut short_res = [Val::I32(0)];
+    let (err_res_len, polls_err1) =
+        block_on_manual(sum10.call_async(&mut store, &params, &mut short_res));
+    assert_eq!(polls_err1, 0);
+    assert!(err_res_len.is_err());
+
+    let (err_param_len, polls_err2) =
+        block_on_manual(sum10.call_async(&mut store, &params[..3], &mut results));
+    assert_eq!(polls_err2, 0);
+    assert!(err_param_len.is_err());
+
+    let mut other_store = Store::new(&engine, ());
+    let (err_store, polls_err3) =
+        block_on_manual(sum10.call_async(&mut other_store, &params, &mut results));
+    assert_eq!(polls_err3, 0);
+    assert!(err_store.is_err());
 }

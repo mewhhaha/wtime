@@ -1,6 +1,6 @@
 //! Struct, array, and exception allocation and access.
 
-use super::values::{read_gc_storage, write_gc_storage};
+use super::values::{init_gc_storage, read_gc_storage, write_gc_storage};
 use super::{
     AnyRef, ArrayRef, ArrayRefPre, EqRef, ExnRef, ExnRefPre, Rooted, StoreExnBox, StructRef,
     StructRefPre, Val, gc_alloc_object, gc_bump_alloc, page_extent,
@@ -402,7 +402,7 @@ impl StructRef {
         // collection during allocation can move references safely.
         for (&(off, sk, ty), val) in pre.fields.iter().zip(fields) {
             let encoded = val.encode(inner, ty.unpacked())?;
-            unsafe { write_gc_storage(inner, ptr, (ptr + u64::from(off)) as *mut u8, sk, encoded) };
+            unsafe { init_gc_storage(inner, ptr, (ptr + u64::from(off)) as *mut u8, sk, encoded) };
         }
         Ok(Rooted::from_abi_word(inner, ptr, false, false))
     }
@@ -476,7 +476,7 @@ impl ArrayRef {
                 let encoded = init.encode(inner, ty)?;
                 for i in 0..len {
                     let off = 8u64 + u64::from(i) * elem_sz;
-                    unsafe { write_gc_storage(inner, ptr, (ptr + off) as *mut u8, elem, encoded) };
+                    unsafe { init_gc_storage(inner, ptr, (ptr + off) as *mut u8, elem, encoded) };
                 }
             }
         }
@@ -526,8 +526,18 @@ impl ArrayRef {
         }
         for (i, val) in elems.iter().enumerate() {
             let off = 8u64 + (i as u64) * elem_sz;
-            let encoded = val.encode(inner, ty)?;
-            unsafe { write_gc_storage(inner, ptr, (ptr + off) as *mut u8, elem, encoded) };
+            let encoded = match val.encode(inner, ty) {
+                Ok(v) => v,
+                Err(err) => {
+                    // Leave no uninitialized reference slots in a live heap object on error.
+                    let rem_bytes = (data_bytes as usize).saturating_sub(i * (elem_sz as usize));
+                    if rem_bytes > 0 {
+                        unsafe { std::ptr::write_bytes((ptr + off) as *mut u8, 0, rem_bytes) };
+                    }
+                    return Err(err);
+                }
+            };
+            unsafe { init_gc_storage(inner, ptr, (ptr + off) as *mut u8, elem, encoded) };
         }
         Ok(Rooted::from_abi_word(inner, ptr, false, false))
     }

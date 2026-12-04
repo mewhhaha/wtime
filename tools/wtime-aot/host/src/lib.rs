@@ -33,7 +33,7 @@ pub use error::{
 };
 pub use fiber::CallAsync;
 pub use gc::{
-    AnyRef, ArrayRef, ArrayRefPre, EqRef, ExnRef, ExnRefPre, ExternRef, GcEphemeron,
+    AnyRef, ArrayRef, ArrayRefPre, ContRef, EqRef, ExnRef, ExnRefPre, ExternRef, GcEphemeron,
     GcEphemeronUpdate, GcRefType, I31, OwnedRooted, RawGcEphemerons, RootScope, Rooted, RootedRef,
     StructRef, StructRefPre, Val, ValRaw, WeakAnyRef,
 };

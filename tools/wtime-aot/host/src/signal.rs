@@ -417,6 +417,17 @@ pub(crate) fn ensure_thread_altstack() {
     }
 }
 
+/// Ensures the current Windows OS fiber reserves at least `64 KiB` of guaranteed recovery
+/// stack space for Vectored Exception Handling on stack overflow.
+///
+/// Unlike [`ensure_thread_altstack`], this is never cached per OS thread because Windows
+/// tracks `GuaranteedStackBytes` independently for each OS fiber stack.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn ensure_fiber_stack_guarantee() {
+    crate::os_windows::ensure_thread_stack_guarantee(64 * 1024);
+}
+
 /// Returns `true` if the current OS thread currently has a live `ActiveWasmFrame` in TLS.
 #[doc(hidden)]
 #[inline]
@@ -693,6 +704,20 @@ static INTERRUPT_SLOTS: [InterruptRangeSlot; MAX_INTERRUPT_RANGES] =
 /// Maximum number of concurrent Stores with active hardware write-watch during incremental GC.
 const MAX_GC_WRITE_WATCH_SLOTS: usize = 256;
 
+/// Pre-allocated async-signal-safe backup storage owned by `GcHeap` for the duration of an
+/// armed incremental GC write-watch window.
+///
+/// On the first write to each watched Old-gen page (via either a guest signal/VEH fault or host
+/// `unprotect_gc_write_watch_range`), the pre-write page bytes are copied once into `backup_buf`
+/// so STW Remark can trace overwritten Old-to-Old references under true Yuasa SATB semantics.
+pub(crate) struct GcWriteWatchBackup {
+    pub(crate) page_saved_bitmap_ptr: *const AtomicU64,
+    pub(crate) page_saved_bitmap_len: usize,
+    pub(crate) backup_buf_ptr: *mut u8,
+    pub(crate) saved_page_addrs_ptr: *const AtomicUsize,
+    pub(crate) backup_capacity: usize,
+}
+
 /// Signal-safe entry representing one active `PROT_READ`/`PAGE_READONLY` Old-gen write-watch
 /// window used during incremental tri-color Major GC marking.
 struct GcWriteWatchSlot {
@@ -701,6 +726,13 @@ struct GcWriteWatchSlot {
     card_start: AtomicUsize,
     card_len: AtomicUsize,
     page_size: AtomicUsize,
+    page_saved_bitmap_ptr: AtomicUsize,
+    page_saved_bitmap_len: AtomicUsize,
+    backup_buf_ptr: AtomicUsize,
+    saved_page_addrs_ptr: AtomicUsize,
+    backup_capacity: AtomicUsize,
+    saved_count: AtomicUsize,
+    overflowed: AtomicBool,
     armed: AtomicBool,
 }
 
@@ -712,6 +744,13 @@ impl GcWriteWatchSlot {
             card_start: AtomicUsize::new(0),
             card_len: AtomicUsize::new(0),
             page_size: AtomicUsize::new(4096),
+            page_saved_bitmap_ptr: AtomicUsize::new(0),
+            page_saved_bitmap_len: AtomicUsize::new(0),
+            backup_buf_ptr: AtomicUsize::new(0),
+            saved_page_addrs_ptr: AtomicUsize::new(0),
+            backup_capacity: AtomicUsize::new(0),
+            saved_count: AtomicUsize::new(0),
+            overflowed: AtomicBool::new(false),
             armed: AtomicBool::new(false),
         }
     }
@@ -723,14 +762,82 @@ static GC_WRITE_WATCH_SLOTS: [GcWriteWatchSlot; MAX_GC_WRITE_WATCH_SLOTS] =
 /// Fast-path counter checked in `trap_signal_handler` / `wtime_veh_handler` (`0` = zero scan cost).
 static GC_WRITE_WATCH_ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Arms a page-level read-only write-watch over active Old Space `[old_start, old_start + old_len)`
-/// so Wasm guest Old-to-Old mutations dirty the faulting page's 512-byte cards and restore RW on
-/// first write. Returns `None` if all slots are busy (caller falls back to scanning all cards).
-pub(crate) unsafe fn arm_gc_write_watch(
+/// Async-signal-safe, lock-free pre-write page snapshot helper.
+///
+/// Atomically claims the page's bit in `page_saved_bitmap`; on the first write to `page_base`,
+/// copies the intact pre-write `page_sz` bytes into `backup_buf` BEFORE RW permissions are
+/// restored. If the bounded backup buffer is full, records `overflowed = true`.
+#[inline]
+unsafe fn backup_write_watch_page(
+    slot: &GcWriteWatchSlot,
+    old_start: usize,
+    page_sz: usize,
+    page_base: usize,
+) {
+    let page_idx = (page_base - old_start) / page_sz;
+    let bitmap_ptr = slot.page_saved_bitmap_ptr.load(Ordering::Acquire) as *const AtomicU64;
+    let bitmap_len = slot.page_saved_bitmap_len.load(Ordering::Acquire);
+    let word_idx = page_idx >> 6;
+    if bitmap_ptr.is_null() || word_idx >= bitmap_len {
+        slot.overflowed.store(true, Ordering::Release);
+        return;
+    }
+    let bit_mask = 1u64 << (page_idx & 63);
+    let prev = unsafe { &*bitmap_ptr.add(word_idx) }.fetch_or(bit_mask, Ordering::AcqRel);
+    if (prev & bit_mask) != 0 {
+        return;
+    }
+    let cap = slot.backup_capacity.load(Ordering::Acquire);
+    let idx = slot.saved_count.fetch_add(1, Ordering::AcqRel);
+    if idx >= cap {
+        slot.overflowed.store(true, Ordering::Release);
+        return;
+    }
+    let buf_ptr = slot.backup_buf_ptr.load(Ordering::Acquire) as *mut u8;
+    let addrs_ptr = slot.saved_page_addrs_ptr.load(Ordering::Acquire) as *const AtomicUsize;
+    if buf_ptr.is_null() || addrs_ptr.is_null() {
+        slot.overflowed.store(true, Ordering::Release);
+        return;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(page_base as *const u8, buf_ptr.add(idx * page_sz), page_sz);
+        (&*addrs_ptr.add(idx)).store(page_base, Ordering::Release);
+    }
+}
+
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "macos"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ),
+    all(target_os = "windows", target_arch = "x86_64")
+))]
+#[inline]
+fn mark_overlapping_gc_write_watch_overflowed(start: usize, len: usize) {
+    if GC_WRITE_WATCH_ACTIVE_COUNT.load(Ordering::Acquire) == 0 || start == 0 || len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    for slot in &GC_WRITE_WATCH_SLOTS {
+        if !slot.armed.load(Ordering::Acquire) {
+            continue;
+        }
+        let ws = slot.old_start.load(Ordering::Acquire);
+        let wl = slot.old_len.load(Ordering::Acquire);
+        if ws != 0 && wl != 0 && start < ws.saturating_add(wl) && end > ws {
+            slot.overflowed.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Arms a global `GC_WRITE_WATCH_SLOTS` entry over `[old_start, old_start + old_len)`.
+/// Callers must hold the Store's `InterruptState::mu` so interrupt protection changes cannot race.
+unsafe fn arm_gc_write_watch_slot(
     old_start: usize,
     old_len: usize,
     card_start: usize,
     card_len: usize,
+    backup: GcWriteWatchBackup,
 ) -> Option<usize> {
     if old_start == 0 || old_len == 0 {
         return None;
@@ -748,6 +855,18 @@ pub(crate) unsafe fn arm_gc_write_watch(
             slot.card_start.store(card_start, Ordering::Relaxed);
             slot.card_len.store(card_len, Ordering::Relaxed);
             slot.page_size.store(page_sz, Ordering::Relaxed);
+            slot.page_saved_bitmap_ptr
+                .store(backup.page_saved_bitmap_ptr as usize, Ordering::Relaxed);
+            slot.page_saved_bitmap_len
+                .store(backup.page_saved_bitmap_len, Ordering::Relaxed);
+            slot.backup_buf_ptr
+                .store(backup.backup_buf_ptr as usize, Ordering::Relaxed);
+            slot.saved_page_addrs_ptr
+                .store(backup.saved_page_addrs_ptr as usize, Ordering::Relaxed);
+            slot.backup_capacity
+                .store(backup.backup_capacity, Ordering::Relaxed);
+            slot.saved_count.store(0, Ordering::Relaxed);
+            slot.overflowed.store(false, Ordering::Relaxed);
             GC_WRITE_WATCH_ACTIVE_COUNT.fetch_add(1, Ordering::AcqRel);
             slot.armed.store(true, Ordering::Release);
 
@@ -766,6 +885,13 @@ pub(crate) unsafe fn arm_gc_write_watch(
                 slot.armed.store(false, Ordering::Release);
                 GC_WRITE_WATCH_ACTIVE_COUNT.fetch_sub(1, Ordering::AcqRel);
                 slot.old_start.store(0, Ordering::Release);
+                slot.page_saved_bitmap_ptr.store(0, Ordering::Release);
+                slot.page_saved_bitmap_len.store(0, Ordering::Release);
+                slot.backup_buf_ptr.store(0, Ordering::Release);
+                slot.saved_page_addrs_ptr.store(0, Ordering::Release);
+                slot.backup_capacity.store(0, Ordering::Release);
+                slot.saved_count.store(0, Ordering::Release);
+                slot.overflowed.store(false, Ordering::Release);
                 slot.old_len.store(0, Ordering::Release);
                 return None;
             }
@@ -775,8 +901,13 @@ pub(crate) unsafe fn arm_gc_write_watch(
     None
 }
 
-/// Disarms `slot_idx` and restores RW permissions on `[old_start, old_start + old_len)`.
-pub(crate) unsafe fn disarm_gc_write_watch(slot_idx: usize, old_start: usize, old_len: usize) {
+/// Disarms `slot_idx`, restores RW permissions on `[old_start, old_start + old_len)`, and returns
+/// `(saved_page_count, overflowed)`.
+unsafe fn disarm_gc_write_watch_slot(
+    slot_idx: usize,
+    old_start: usize,
+    old_len: usize,
+) -> (usize, bool) {
     if let Some(slot) = GC_WRITE_WATCH_SLOTS.get(slot_idx)
         && slot.armed.swap(false, Ordering::AcqRel)
     {
@@ -795,16 +926,43 @@ pub(crate) unsafe fn disarm_gc_write_watch(slot_idx: usize, old_start: usize, ol
                 let _ = crate::os_windows::protect_rw(old_start as *mut std::ffi::c_void, old_len);
             }
         }
+        let cap = slot.backup_capacity.load(Ordering::Acquire);
+        let saved_count = slot.saved_count.load(Ordering::Acquire).min(cap);
+        let overflowed = slot.overflowed.load(Ordering::Acquire);
         slot.old_start.store(0, Ordering::Release);
         slot.card_start.store(0, Ordering::Release);
         slot.card_len.store(0, Ordering::Release);
+        slot.page_saved_bitmap_ptr.store(0, Ordering::Release);
+        slot.page_saved_bitmap_len.store(0, Ordering::Release);
+        slot.backup_buf_ptr.store(0, Ordering::Release);
+        slot.saved_page_addrs_ptr.store(0, Ordering::Release);
+        slot.backup_capacity.store(0, Ordering::Release);
+        slot.saved_count.store(0, Ordering::Release);
+        slot.overflowed.store(false, Ordering::Release);
         slot.old_len.store(0, Ordering::Release);
+        return (saved_count, overflowed);
     }
+    (0, false)
 }
 
-/// Restores RW permissions on the pages overlapping `[addr, addr + byte_len)` inside an armed
-/// write-watch window and marks their covering 512-byte cards dirty.
+/// Returns `(saved_page_count, overflowed)` for an active GC write-watch slot.
+pub(crate) fn gc_write_watch_saved_progress(slot_idx: usize) -> (usize, bool) {
+    if let Some(slot) = GC_WRITE_WATCH_SLOTS.get(slot_idx)
+        && slot.armed.load(Ordering::Acquire)
+    {
+        let cap = slot.backup_capacity.load(Ordering::Acquire);
+        let saved_count = slot.saved_count.load(Ordering::Acquire).min(cap);
+        let overflowed = slot.overflowed.load(Ordering::Acquire);
+        return (saved_count, overflowed);
+    }
+    (0, false)
+}
+
+/// Snapshots any not-yet-backed-up pages overlapping `[addr, addr + byte_len)` inside an armed
+/// write-watch window, restores RW permissions on those pages, and marks their covering 512-byte
+/// cards dirty.
 pub(crate) unsafe fn unprotect_gc_write_watch_range(
+    slot_idx: usize,
     old_start: usize,
     old_len: usize,
     card_start: usize,
@@ -829,6 +987,15 @@ pub(crate) unsafe fn unprotect_gc_write_watch_range(
     if p_end <= p_start {
         return;
     }
+    if let Some(slot) = GC_WRITE_WATCH_SLOTS.get(slot_idx)
+        && slot.armed.load(Ordering::Acquire)
+    {
+        let mut page_base = p_start;
+        while page_base < p_end {
+            unsafe { backup_write_watch_page(slot, old_start, page_sz, page_base) };
+            page_base += page_sz;
+        }
+    }
     let first_card = (p_start - old_start) >> 9;
     let end_card = ((p_end - old_start) >> 9).min(card_len);
     for ci in first_card..end_card {
@@ -850,8 +1017,9 @@ pub(crate) unsafe fn unprotect_gc_write_watch_range(
     }
 }
 
-/// Signal/VEH helper: if `fault_addr` falls inside any armed `GC_WRITE_WATCH_SLOTS` entry, marks
-/// the faulting page's 512-byte cards dirty, restores RW on that single page, and returns `true`.
+/// Signal/VEH helper: if `fault_addr` falls inside any armed `GC_WRITE_WATCH_SLOTS` entry,
+/// snapshots the faulting page's pre-write bytes (once per page), marks its 512-byte cards dirty,
+/// restores RW on that single page, and returns `true`.
 #[cfg(any(
     all(
         any(target_os = "linux", target_os = "macos"),
@@ -873,6 +1041,9 @@ unsafe fn handle_gc_write_watch_fault(fault_addr: usize) -> bool {
         if s != 0 && len != 0 && fault_addr >= s && fault_addr < s.saturating_add(len) {
             let page_sz = slot.page_size.load(Ordering::Relaxed);
             let page_base = fault_addr & !(page_sz - 1);
+            // Snapshot exact pre-write bytes BEFORE restoring RW permissions so Yuasa SATB
+            // Remark sees every reference that existed in Old Space at mark start.
+            unsafe { backup_write_watch_page(slot, s, page_sz, page_base) };
             let first_card = (page_base - s) >> 9;
             let num_cards = page_sz >> 9;
             let card_start = slot.card_start.load(Ordering::Acquire);
@@ -928,9 +1099,17 @@ fn free_interrupt_slot(idx: usize) {
     }
 }
 
+struct InterruptProtectedState {
+    regions: Vec<InterruptRegion>,
+    /// Active incremental GC Old-gen write-watch range `(old_start, old_len)` registered on this
+    /// Store, serialized under `InterruptState::mu` against `interrupt()` / `cancel()` /
+    /// `restore_all_rw()` so cancelling an interrupt cannot silently disable GC write-watch.
+    gc_write_watch: Option<(usize, usize)>,
+}
+
 /// Internal shared state behind `InterruptHandle`.
 pub(crate) struct InterruptState {
-    mu: Mutex<Vec<InterruptRegion>>,
+    mu: Mutex<InterruptProtectedState>,
     interrupt_code: AtomicU32,
     manual_interrupted: AtomicBool,
     epoch_interrupted: AtomicBool,
@@ -938,10 +1117,10 @@ pub(crate) struct InterruptState {
     /// been restored via `cancel()` or `restore_all_rw()`. Lets `restore_all_rw()` skip locking
     /// and `mprotect` completely on the hot GC path when no interrupt has fired.
     any_protected: AtomicBool,
-    /// Monotonic counter incremented each time `interrupt()` protects Store regions, so incremental
-    /// GC marking can conservatively fall back to full card rescanning if an interrupt altered page
-    /// protections mid-mark.
-    interrupt_arm_count: AtomicU64,
+    /// Monotonic counter incremented on EVERY interrupt protection transition (`interrupt()`,
+    /// `cancel()`, and `restore_all_rw()` when protected), so incremental GC marking observes
+    /// both arming and cancellation races and falls back to full card rescanning at Remark.
+    prot_change_count: AtomicU64,
 }
 
 struct InterruptRegion {
@@ -953,8 +1132,8 @@ struct InterruptRegion {
 
 impl Drop for InterruptState {
     fn drop(&mut self) {
-        let regions = self.mu.get_mut().unwrap_or_else(|e| e.into_inner());
-        for r in regions.drain(..) {
+        let state = self.mu.get_mut().unwrap_or_else(|e| e.into_inner());
+        for r in state.regions.drain(..) {
             free_interrupt_slot(r.slot_idx);
         }
     }
@@ -971,12 +1150,15 @@ impl InterruptHandle {
         ensure_signal_handlers_installed();
         Self {
             state: Arc::new(InterruptState {
-                mu: Mutex::new(Vec::new()),
+                mu: Mutex::new(InterruptProtectedState {
+                    regions: Vec::new(),
+                    gc_write_watch: None,
+                }),
                 interrupt_code: AtomicU32::new(0),
                 manual_interrupted: AtomicBool::new(false),
                 epoch_interrupted: AtomicBool::new(false),
                 any_protected: AtomicBool::new(false),
-                interrupt_arm_count: AtomicU64::new(0),
+                prot_change_count: AtomicU64::new(0),
             }),
         }
     }
@@ -988,8 +1170,8 @@ impl InterruptHandle {
 
     /// Registers or updates an interruptible committed RW memory range `[base, base + rw_len)`.
     pub(crate) fn set_region(&self, base: usize, rw_len: usize) {
-        let mut regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = regions.iter_mut().find(|r| r.base == base) {
+        let mut guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = guard.regions.iter_mut().find(|r| r.base == base) {
             r.rw_len = rw_len;
             INTERRUPT_SLOTS[r.slot_idx]
                 .len
@@ -1001,7 +1183,7 @@ impl InterruptHandle {
         let Some(slot_idx) = alloc_interrupt_slot(base, rw_len) else {
             return;
         };
-        regions.push(InterruptRegion {
+        guard.regions.push(InterruptRegion {
             base,
             rw_len,
             slot_idx,
@@ -1010,62 +1192,19 @@ impl InterruptHandle {
 
     /// Unregisters a memory range before `munmap`.
     pub(crate) fn remove_region(&self, base: usize) {
-        let mut regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = regions.iter().position(|r| r.base == base) {
-            let r = regions.swap_remove(pos);
+        let mut guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.regions.iter().position(|r| r.base == base) {
+            let r = guard.regions.swap_remove(pos);
             free_interrupt_slot(r.slot_idx);
         }
     }
 
-    /// Preempts Wasm code executing in the target `Store` by removing access to its GC heap and
-    /// private linear memories. Safe to call repeatedly from any thread.
-    pub fn interrupt(&self) {
-        let regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.state.manual_interrupted.store(true, Ordering::Relaxed);
-        self.state
-            .interrupt_code
-            .store(TRAP_INTERRUPT_CODE, Ordering::Release);
-        self.state.any_protected.store(true, Ordering::Release);
-        self.state
-            .interrupt_arm_count
-            .fetch_add(1, Ordering::AcqRel);
-        for r in regions.iter() {
-            if r.base == 0 || r.rw_len == 0 {
-                continue;
-            }
-            let slot = &INTERRUPT_SLOTS[r.slot_idx];
-            slot.start.store(r.base, Ordering::Relaxed);
-            slot.len.store(r.rw_len, Ordering::Relaxed);
-            slot.armed.store(true, Ordering::Release);
-            // SAFETY: `[r.base, r.base + r.rw_len)` is a live committed RW region owned by the Store.
-            #[cfg(unix)]
-            unsafe {
-                let _ = libc::mprotect(r.base as *mut libc::c_void, r.rw_len, libc::PROT_NONE);
-            }
-            #[cfg(windows)]
-            unsafe {
-                let _ =
-                    crate::os_windows::protect_noaccess(r.base as *mut std::ffi::c_void, r.rw_len);
-            }
-        }
-    }
-
-    /// Withdraws any pending manual interrupt and restores RW access to all protected Store regions.
-    pub fn cancel(&self) {
-        let regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
-        self.state
-            .manual_interrupted
-            .store(false, Ordering::Relaxed);
-        let code = if self.state.epoch_interrupted.load(Ordering::Relaxed) {
-            TRAP_INTERRUPT_CODE
-        } else {
-            0
-        };
-        self.state.interrupt_code.store(code, Ordering::Release);
-        if !self.state.any_protected.load(Ordering::Acquire) {
-            return;
-        }
-        for r in regions.iter() {
+    /// Restores RW permissions on all protected regions while holding `mu`, then re-applies
+    /// `PROT_READ` to any active GC write-watch range so interrupt cancellation never silently
+    /// disables incremental GC write tracking.
+    fn restore_regions_under_lock(&self, guard: &InterruptProtectedState) {
+        self.state.prot_change_count.fetch_add(1, Ordering::AcqRel);
+        for r in guard.regions.iter() {
             if r.base == 0 || r.rw_len == 0 {
                 continue;
             }
@@ -1087,6 +1226,70 @@ impl InterruptHandle {
             }
         }
         self.state.any_protected.store(false, Ordering::Release);
+        if let Some((ww_start, ww_len)) = guard.gc_write_watch
+            && ww_start != 0
+            && ww_len != 0
+        {
+            #[cfg(unix)]
+            unsafe {
+                let _ = libc::mprotect(ww_start as *mut libc::c_void, ww_len, libc::PROT_READ);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ =
+                    crate::os_windows::protect_readonly(ww_start as *mut std::ffi::c_void, ww_len);
+            }
+        }
+    }
+
+    /// Preempts Wasm code executing in the target `Store` by removing access to its GC heap and
+    /// private linear memories. Safe to call repeatedly from any thread.
+    pub fn interrupt(&self) {
+        let guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.state.manual_interrupted.store(true, Ordering::Relaxed);
+        self.state
+            .interrupt_code
+            .store(TRAP_INTERRUPT_CODE, Ordering::Release);
+        self.state.any_protected.store(true, Ordering::Release);
+        self.state.prot_change_count.fetch_add(1, Ordering::AcqRel);
+        for r in guard.regions.iter() {
+            if r.base == 0 || r.rw_len == 0 {
+                continue;
+            }
+            let slot = &INTERRUPT_SLOTS[r.slot_idx];
+            slot.start.store(r.base, Ordering::Relaxed);
+            slot.len.store(r.rw_len, Ordering::Relaxed);
+            slot.armed.store(true, Ordering::Release);
+            // SAFETY: `[r.base, r.base + r.rw_len)` is a live committed RW region owned by the Store.
+            #[cfg(unix)]
+            unsafe {
+                let _ = libc::mprotect(r.base as *mut libc::c_void, r.rw_len, libc::PROT_NONE);
+            }
+            #[cfg(windows)]
+            unsafe {
+                let _ =
+                    crate::os_windows::protect_noaccess(r.base as *mut std::ffi::c_void, r.rw_len);
+            }
+        }
+    }
+
+    /// Withdraws any pending manual interrupt and restores RW access to all protected Store regions
+    /// (preserving any active incremental GC write-watch read-only protection).
+    pub fn cancel(&self) {
+        let guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.state
+            .manual_interrupted
+            .store(false, Ordering::Relaxed);
+        let code = if self.state.epoch_interrupted.load(Ordering::Relaxed) {
+            TRAP_INTERRUPT_CODE
+        } else {
+            0
+        };
+        self.state.interrupt_code.store(code, Ordering::Release);
+        if !self.state.any_protected.load(Ordering::Acquire) {
+            return;
+        }
+        self.restore_regions_under_lock(&guard);
     }
 
     /// Arms epoch-driven interruption on the Store's polled interrupt word without syscalls.
@@ -1110,37 +1313,61 @@ impl InterruptHandle {
         self.state.interrupt_code.store(code, Ordering::Release);
     }
 
-    /// Restores RW permissions on all regions after trapping or before host GC/memory operations.
+    /// Restores RW permissions on all regions after trapping or before host GC/memory operations
+    /// (preserving any active incremental GC write-watch read-only protection).
     #[inline]
     pub(crate) fn restore_all_rw(&self) {
         if !self.state.any_protected.load(Ordering::Acquire) && !self.is_interrupted() {
             return;
         }
-        let regions = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
         if !self.state.any_protected.load(Ordering::Acquire) {
             return;
         }
-        for r in regions.iter() {
-            if r.base == 0 || r.rw_len == 0 {
-                continue;
-            }
-            INTERRUPT_SLOTS[r.slot_idx]
-                .armed
-                .store(false, Ordering::Release);
-            #[cfg(unix)]
-            unsafe {
-                let _ = libc::mprotect(
-                    r.base as *mut libc::c_void,
-                    r.rw_len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                );
-            }
-            #[cfg(windows)]
-            unsafe {
-                let _ = crate::os_windows::protect_rw(r.base as *mut std::ffi::c_void, r.rw_len);
-            }
+        self.restore_regions_under_lock(&guard);
+    }
+
+    /// Atomically clears any pending interrupt `PROT_NONE`, samples the protection-change baseline
+    /// counter, and arms hardware GC write-watch on `[old_start, old_start + old_len)` under
+    /// `InterruptState::mu`.
+    ///
+    /// Returns `(Some(slot_idx), baseline)` on success, or `(None, baseline)` when write-watch
+    /// could not be armed (caller falls back to conservative full-card rescanning).
+    pub(crate) unsafe fn arm_gc_write_watch(
+        &self,
+        old_start: usize,
+        old_len: usize,
+        card_start: usize,
+        card_len: usize,
+        backup: GcWriteWatchBackup,
+    ) -> (Option<usize>, u64) {
+        let mut guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if self.state.any_protected.load(Ordering::Acquire) {
+            self.restore_regions_under_lock(&guard);
         }
-        self.state.any_protected.store(false, Ordering::Release);
+        let baseline = self.state.prot_change_count.load(Ordering::Acquire);
+        let slot_idx =
+            unsafe { arm_gc_write_watch_slot(old_start, old_len, card_start, card_len, backup) };
+        if slot_idx.is_some() {
+            guard.gc_write_watch = Some((old_start, old_len));
+        }
+        (slot_idx, baseline)
+    }
+
+    /// Disarms hardware GC write-watch under `InterruptState::mu`, restores RW permissions on
+    /// `[old_start, old_start + old_len)`, and returns `(saved_page_count, overflowed, prot_count)`.
+    pub(crate) unsafe fn disarm_gc_write_watch(
+        &self,
+        slot_idx: usize,
+        old_start: usize,
+        old_len: usize,
+    ) -> (usize, bool, u64) {
+        let mut guard = self.state.mu.lock().unwrap_or_else(|e| e.into_inner());
+        guard.gc_write_watch = None;
+        let (saved_count, overflowed) =
+            unsafe { disarm_gc_write_watch_slot(slot_idx, old_start, old_len) };
+        let prot_count = self.state.prot_change_count.load(Ordering::Acquire);
+        (saved_count, overflowed, prot_count)
     }
 
     #[inline]
@@ -1149,8 +1376,8 @@ impl InterruptHandle {
     }
 
     #[inline]
-    pub(crate) fn arm_count(&self) -> u64 {
-        self.state.interrupt_arm_count.load(Ordering::Acquire)
+    pub(crate) fn prot_change_count(&self) -> u64 {
+        self.state.prot_change_count.load(Ordering::Acquire)
     }
 }
 
@@ -1548,6 +1775,7 @@ unsafe extern "C" fn trap_signal_handler(
             if s != 0 && len != 0 && fault_addr >= s && fault_addr < s.saturating_add(len) {
                 // Always restore RW permissions immediately so the page isn't stuck PROT_NONE.
                 slot.armed.store(false, Ordering::Release);
+                mark_overlapping_gc_write_watch_overflowed(s, len);
                 unsafe {
                     let _ = libc::mprotect(
                         s as *mut libc::c_void,
@@ -1716,6 +1944,7 @@ unsafe extern "system" fn wtime_veh_handler(
             let len = slot.len.load(Ordering::Acquire);
             if s != 0 && len != 0 && fault_addr >= s && fault_addr < s.saturating_add(len) {
                 slot.armed.store(false, Ordering::Release);
+                mark_overlapping_gc_write_watch_overflowed(s, len);
                 unsafe {
                     let _ = protect_rw(s as *mut std::ffi::c_void, len);
                 }
@@ -1840,6 +2069,7 @@ mod tests {
                 .mu
                 .lock()
                 .unwrap()
+                .regions
                 .iter()
                 .all(|r| r.base != last)
         );

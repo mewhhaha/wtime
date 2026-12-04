@@ -1,6 +1,8 @@
 //! GC value conversions and object field storage.
 
-use super::{AnyRef, ArrayRef, EqRef, ExnRef, ExternRef, I31, Rooted, StructRef, Val, ValRaw};
+use super::{
+    AnyRef, ArrayRef, ContRef, EqRef, ExnRef, ExternRef, I31, Rooted, StructRef, Val, ValRaw,
+};
 
 use crate::error::{Error, Result};
 use crate::store::StoreInner;
@@ -142,6 +144,11 @@ impl From<crate::instance::Func> for Val {
         Self::FuncRef(Some(f))
     }
 }
+impl From<ContRef> for Val {
+    fn from(c: ContRef) -> Self {
+        Self::ContRef(Some(c))
+    }
+}
 
 pub(crate) fn host_type_to_wasm(store: &StoreInner, ty: &ValType) -> Result<WV> {
     if let ValType::Ref(rt) = ty {
@@ -261,6 +268,13 @@ impl Val {
             _ => panic!("Val is not FuncRef"),
         }
     }
+    /// Unwraps a [`Val::ContRef`], panicking if this value is not a continuation reference.
+    pub fn unwrap_contref(&self) -> Option<ContRef> {
+        match *self {
+            Self::ContRef(c) => c,
+            _ => panic!("Val is not ContRef"),
+        }
+    }
     pub fn i32(&self) -> Option<i32> {
         match *self {
             Self::I32(v) => Some(v),
@@ -297,6 +311,13 @@ impl Val {
             _ => None,
         }
     }
+    /// Returns the inner optional [`ContRef`] if this value is [`Val::ContRef`].
+    pub fn contref(&self) -> Option<Option<ContRef>> {
+        match *self {
+            Self::ContRef(c) => Some(c),
+            _ => None,
+        }
+    }
 
     pub(crate) fn encode(self, store: &StoreInner, ty: WV) -> Result<[u64; 2]> {
         let mismatch = || Error::msg("host value does not match the Wasm type");
@@ -325,16 +346,16 @@ impl Val {
                         (word, if word == 0 { WH::NoExn } else { WH::Exn })
                     }
                     Self::ContRef(None) => (0, WH::NoCont),
-                    Self::ContRef(Some(handle)) => {
-                        let Some(cid) = store.conts.cont_type_of(handle) else {
-                            return Err(mismatch());
-                        };
-                        let heap = if cid == u32::MAX {
+                    Self::ContRef(Some(cr)) => {
+                        if cr.store_id != store.id {
+                            return Err(Error::msg("ContRef belongs to another Store"));
+                        }
+                        let heap = if cr.cont_cid == u32::MAX {
                             WH::Cont
                         } else {
-                            WH::ExactDefined(TypeIdx(cid))
+                            WH::ExactDefined(TypeIdx(cr.cont_cid))
                         };
-                        (handle, heap)
+                        (cr.handle, heap)
                     }
                     Self::AnyRef(r) => {
                         let word = r.map(|r| r.read_abi_word(store)).transpose()?.unwrap_or(0);
@@ -409,7 +430,19 @@ impl Val {
                     } else {
                         Some(Rooted::from_abi_word(store, w, false, true))
                     })),
-                    WH::Cont | WH::NoCont => Ok(Self::ContRef(if w == 0 { None } else { Some(w) })),
+                    WH::Cont | WH::NoCont => Ok(Self::ContRef(if w == 0 {
+                        None
+                    } else {
+                        let cont_cid = store
+                            .conts
+                            .cont_type_of_including_consumed(w)
+                            .unwrap_or(u32::MAX);
+                        Some(ContRef {
+                            store_id: store.id,
+                            handle: w,
+                            cont_cid,
+                        })
+                    })),
                     WH::Defined(idx) | WH::ExactDefined(idx) => {
                         match store.ensure_type_info(idx.0).composite {
                             CanonComposite::Func { .. } => Ok(Self::FuncRef(if w == 0 {
@@ -420,9 +453,20 @@ impl Val {
                                     w as *const crate::abi::StoreFuncRef,
                                 ))
                             })),
-                            CanonComposite::Cont { .. } => {
-                                Ok(Self::ContRef(if w == 0 { None } else { Some(w) }))
-                            }
+                            CanonComposite::Cont { .. } => Ok(Self::ContRef(if w == 0 {
+                                None
+                            } else {
+                                let cont_cid = store
+                                    .conts
+                                    .cont_type_of_including_consumed(w)
+                                    .filter(|&cid| cid != u32::MAX)
+                                    .unwrap_or(idx.0);
+                                Some(ContRef {
+                                    store_id: store.id,
+                                    handle: w,
+                                    cont_cid,
+                                })
+                            })),
                             _ => Ok(Self::AnyRef(if w == 0 {
                                 None
                             } else {
@@ -460,6 +504,40 @@ pub(super) unsafe fn read_gc_storage(
         }
     };
     Val::from_abi_words(store, ty.unpacked(), &words)
+}
+
+/// Writes an initial field/element value into a freshly allocated GC object without reading
+/// uninitialized or recycled storage bytes into the SATB deletion buffer.
+pub(super) unsafe fn init_gc_storage(
+    store: &mut StoreInner,
+    obj_ptr: u64,
+    ptr: *mut u8,
+    sk: GcStorageKind,
+    [lo, hi]: [u64; 2],
+) {
+    if store.gc.mark_phase_active && obj_ptr != 0 && obj_ptr < store.gc.nursery_base() {
+        let field_len = (sk.byte_size() as usize).max(8);
+        store.gc.prepare_old_write_for_incremental(obj_ptr, 8);
+        store
+            .gc
+            .prepare_old_write_for_incremental(ptr as u64, field_len);
+    }
+    unsafe {
+        match sk {
+            GcStorageKind::I8 => ptr.write(lo as u8),
+            GcStorageKind::I16 => ptr.cast::<u16>().write(lo as u16),
+            GcStorageKind::I32 | GcStorageKind::F32 => ptr.cast::<u32>().write(lo as u32),
+            GcStorageKind::V128 => {
+                ptr.cast::<u128>()
+                    .write_unaligned(u128::from(lo) | (u128::from(hi) << 64));
+            }
+            GcStorageKind::GcRef | GcStorageKind::ExternRef => {
+                ptr.cast::<u64>().write(lo);
+                store.gc.write_barrier(obj_ptr, lo);
+            }
+            _ => ptr.cast::<u64>().write(lo),
+        }
+    }
 }
 
 pub(super) unsafe fn write_gc_storage(

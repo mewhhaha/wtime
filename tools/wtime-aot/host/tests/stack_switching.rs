@@ -2,10 +2,10 @@
 //! `compact-import-section` modules through `wtime-aot-host`.
 
 use wtime_aot_host::{
-    AsContextMut, Config, ContType, Engine, ExnRef, FuncType, Global, GlobalType, HeapType,
-    InstanceAllocationStrategy, Linker, Memory, MemoryType, Module, ModuleVersionStrategy,
-    Mutability, OptLevel, PoolConcurrencyLimitError, PoolingAllocationConfig, RefType, Store, Trap,
-    Val, ValType,
+    AsContextMut, Config, ContRef, ContType, Engine, EqRef, ExnRef, FuncType, Global, GlobalType,
+    HeapType, InstanceAllocationStrategy, Linker, Memory, MemoryType, Module,
+    ModuleVersionStrategy, Mutability, OptLevel, PoolConcurrencyLimitError,
+    PoolingAllocationConfig, RefType, RootScope, Rooted, Store, Trap, Val, ValType,
 };
 
 fn default_engine(opt: OptLevel) -> Engine {
@@ -1426,4 +1426,818 @@ fn cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw() {
         .get_typed_func::<i32, i32>(&mut store, "throw_gc_box")
         .unwrap();
     assert_eq!(throw_gc_box.call(&mut store, 999).unwrap(), 999);
+}
+
+// =========================================================================
+// 9. Remediation regression tests (Findings 1, 2, 7, 8)
+// =========================================================================
+
+#[test]
+fn sync_host_callback_blocks_outer_suspend_switch_and_allows_nested_delimited_resume() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $f1 (func (param i32) (result i32)))
+          (type $c1 (cont $f1))
+          (type $f_peer (func (param (ref null $c0)) (result i32)))
+          (type $c_peer (cont $f_peer))
+
+          (import "env" "reenter_suspend" (func $reenter_suspend (result i32)))
+          (import "env" "reenter_switch" (func $reenter_switch (result i32)))
+          (import "env" "reenter_nested" (func $reenter_nested (result i32)))
+          (import "env" "reenter_other_store" (func $reenter_other_store (result i32)))
+
+          (tag $outer (param i32) (result i32))
+          (tag $inner (param i32) (result i32))
+          (tag $sw (result i32))
+
+          (elem declare func $peer $inner_ok $inner_leak $w_susp $w_sw $w_nested $w_xstore)
+
+          (func $peer (type $f_peer) (param $back (ref null $c0)) (result i32)
+            (i32.add (i32.const 100) (resume $c0 (local.get $back)))
+          )
+
+          (func $inner_ok (type $f0) (result i32)
+            (i32.add (i32.const 3) (suspend $inner (i32.const 20)))
+          )
+
+          (func $inner_leak (type $f0) (result i32)
+            (suspend $outer (i32.const 99))
+          )
+
+          (func (export "do_suspend_outer") (result i32)
+            (suspend $outer (i32.const 11))
+          )
+
+          (func (export "do_switch_outer") (result i32)
+            (switch $c_peer $sw (cont.new $c_peer (ref.func $peer)))
+            (i32.const 0)
+          )
+
+          (func (export "do_nested_ok") (result i32)
+            (local $k (ref null $c1))
+            (local $v i32)
+            (block $on_inner (result i32 (ref $c1))
+              (return
+                (resume $c0 (on $inner $on_inner)
+                  (cont.new $c0 (ref.func $inner_ok))))
+            )
+            (local.set $k)
+            (local.set $v)
+            (resume $c1 (i32.add (local.get $v) (i32.const 100)) (local.get $k))
+          )
+
+          (func (export "do_nested_outer_leak") (result i32)
+            (block $on_inner (result i32 (ref $c1))
+              (return
+                (resume $c0 (on $inner $on_inner)
+                  (cont.new $c0 (ref.func $inner_leak))))
+            )
+            (drop)
+            (drop)
+            (i32.const -1)
+          )
+
+          (func $w_susp (type $f0) (result i32)
+            (local $host_res i32)
+            (local.set $host_res (call $reenter_suspend))
+            ;; After the sync host callback returns, outer continuation context MUST be restored!
+            (i32.add (local.get $host_res) (suspend $outer (i32.const 5)))
+          )
+
+          (func $w_sw (type $f0) (result i32)
+            (local $host_res i32)
+            (local.set $host_res (call $reenter_switch))
+            ;; After the sync host callback returns, outer switch handler MUST still work!
+            (switch $c_peer $sw (cont.new $c_peer (ref.func $peer)))
+            (i32.add (local.get $host_res) (i32.const 7))
+          )
+
+          (func $w_nested (type $f0) (result i32)
+            (local $host_res i32)
+            (local.set $host_res (call $reenter_nested))
+            (i32.add (local.get $host_res) (suspend $outer (i32.const 9)))
+          )
+
+          (func $w_xstore (type $f0) (result i32)
+            (local $host_res i32)
+            (local.set $host_res (call $reenter_other_store))
+            (i32.add (local.get $host_res) (suspend $outer (i32.const 4)))
+          )
+
+          (func (export "run_suspend_across_host") (result i32)
+            (local $k (ref null $c1))
+            (local $v i32)
+            (block $on_outer (result i32 (ref $c1))
+              (return
+                (resume $c0 (on $outer $on_outer)
+                  (cont.new $c0 (ref.func $w_susp))))
+            )
+            (local.set $k)
+            (local.set $v)
+            (resume $c1 (i32.mul (local.get $v) (i32.const 10)) (local.get $k))
+          )
+
+          (func (export "run_switch_across_host") (result i32)
+            (resume $c0 (on $sw switch) (cont.new $c0 (ref.func $w_sw)))
+          )
+
+          (func (export "run_nested_in_host") (result i32)
+            (local $k (ref null $c1))
+            (local $v i32)
+            (block $on_outer (result i32 (ref $c1))
+              (return
+                (resume $c0 (on $outer $on_outer)
+                  (cont.new $c0 (ref.func $w_nested))))
+            )
+            (local.set $k)
+            (local.set $v)
+            (resume $c1 (i32.add (local.get $v) (i32.const 1)) (local.get $k))
+          )
+
+          (func (export "run_cross_store_in_host") (result i32)
+            (local $k (ref null $c1))
+            (local $v i32)
+            (block $on_outer (result i32 (ref $c1))
+              (return
+                (resume $c0 (on $outer $on_outer)
+                  (cont.new $c0 (ref.func $w_xstore))))
+            )
+            (local.set $k)
+            (local.set $v)
+            (resume $c1 (i32.add (local.get $v) (i32.const 2)) (local.get $k))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    // Helper module for cross-Store re-entry with no imports.
+    let other_wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $f1 (func (param i32) (result i32)))
+          (type $c1 (cont $f1))
+          (tag $t (param i32) (result i32))
+          (elem declare func $inner)
+          (func $inner (type $f0) (result i32) (i32.add (i32.const 1) (suspend $t (i32.const 40))))
+          (func (export "suspend_raw") (result i32) (suspend $t (i32.const 1)))
+          (func (export "nested_ok") (result i32)
+            (local $k (ref null $c1))
+            (local $v i32)
+            (block $on_t (result i32 (ref $c1))
+              (return (resume $c0 (on $t $on_t) (cont.new $c0 (ref.func $inner))))
+            )
+            (local.set $k)
+            (local.set $v)
+            (resume $c1 (i32.add (local.get $v) (i32.const 2)) (local.get $k))
+          )
+        )
+        "#,
+    )
+    .expect("parse other wat");
+
+    struct HostState {
+        do_suspend_outer: Option<wtime_aot_host::Func>,
+        do_switch_outer: Option<wtime_aot_host::Func>,
+        do_nested_ok: Option<wtime_aot_host::Func>,
+        do_nested_outer_leak: Option<wtime_aot_host::Func>,
+        other: Option<(Store<()>, wtime_aot_host::Func, wtime_aot_host::Func)>,
+    }
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let other_module = Module::new(&engine, &other_wasm).expect("compile other");
+
+    let mut other_store = Store::new(&engine, ());
+    let other_inst = Linker::new(&engine)
+        .instantiate(&mut other_store, &other_module)
+        .expect("instantiate other");
+    let other_suspend = other_inst
+        .get_func(&mut other_store, "suspend_raw")
+        .unwrap();
+    let other_nested = other_inst.get_func(&mut other_store, "nested_ok").unwrap();
+
+    let mut store = Store::new(
+        &engine,
+        HostState {
+            do_suspend_outer: None,
+            do_switch_outer: None,
+            do_nested_ok: None,
+            do_nested_outer_leak: None,
+            other: Some((other_store, other_suspend, other_nested)),
+        },
+    );
+
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap(
+            "env",
+            "reenter_suspend",
+            |mut caller: wtime_aot_host::Caller<'_, HostState>| -> i32 {
+                let f = caller.data().do_suspend_outer.unwrap();
+                let mut out = [Val::I32(0)];
+                let err = f
+                    .call(&mut caller, &[], &mut out)
+                    .expect_err("suspend across synchronous host callback must trap");
+                assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::UnhandledTag));
+                70
+            },
+        )
+        .unwrap()
+        .func_wrap(
+            "env",
+            "reenter_switch",
+            |mut caller: wtime_aot_host::Caller<'_, HostState>| -> i32 {
+                let f = caller.data().do_switch_outer.unwrap();
+                let mut out = [Val::I32(0)];
+                let err = f
+                    .call(&mut caller, &[], &mut out)
+                    .expect_err("switch across synchronous host callback must trap");
+                assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::UnhandledTag));
+                30
+            },
+        )
+        .unwrap()
+        .func_wrap(
+            "env",
+            "reenter_nested",
+            |mut caller: wtime_aot_host::Caller<'_, HostState>| -> i32 {
+                let ok_fn = caller.data().do_nested_ok.unwrap();
+                let leak_fn = caller.data().do_nested_outer_leak.unwrap();
+                let mut out = [Val::I32(0)];
+                ok_fn
+                    .call(&mut caller, &[], &mut out)
+                    .expect("nested delimited resume+suspend inside host callback must succeed");
+                assert_eq!(out[0].unwrap_i32(), 123);
+
+                let err = leak_fn.call(&mut caller, &[], &mut out).expect_err(
+                    "nested resume must NOT bubble unhandled tag past sync host callback",
+                );
+                assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::UnhandledTag));
+                200
+            },
+        )
+        .unwrap()
+        .func_wrap(
+            "env",
+            "reenter_other_store",
+            |mut caller: wtime_aot_host::Caller<'_, HostState>| -> i32 {
+                let (other_store, other_suspend, other_nested) =
+                    caller.data_mut().other.as_mut().unwrap();
+                let mut out = [Val::I32(0)];
+                let err = other_suspend
+                    .call(&mut *other_store, &[], &mut out)
+                    .expect_err("cross-Store suspend must trap unhandled tag");
+                assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::UnhandledTag));
+
+                other_nested
+                    .call(&mut *other_store, &[], &mut out)
+                    .expect("cross-Store delimited resume+suspend must succeed");
+                out[0].unwrap_i32()
+            },
+        )
+        .unwrap();
+
+    let inst = linker
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+    store.data_mut().do_suspend_outer =
+        Some(inst.get_func(&mut store, "do_suspend_outer").unwrap());
+    store.data_mut().do_switch_outer = Some(inst.get_func(&mut store, "do_switch_outer").unwrap());
+    store.data_mut().do_nested_ok = Some(inst.get_func(&mut store, "do_nested_ok").unwrap());
+    store.data_mut().do_nested_outer_leak =
+        Some(inst.get_func(&mut store, "do_nested_outer_leak").unwrap());
+
+    let run_susp = inst
+        .get_typed_func::<(), i32>(&mut store, "run_suspend_across_host")
+        .unwrap();
+    assert_eq!(run_susp.call(&mut store, ()).unwrap(), 70 + 50);
+
+    let run_sw = inst
+        .get_typed_func::<(), i32>(&mut store, "run_switch_across_host")
+        .unwrap();
+    // $w_sw returns 30 + 7 = 37; $peer returns 100 + 37 = 137.
+    assert_eq!(run_sw.call(&mut store, ()).unwrap(), 137);
+
+    let run_nested = inst
+        .get_typed_func::<(), i32>(&mut store, "run_nested_in_host")
+        .unwrap();
+    assert_eq!(run_nested.call(&mut store, ()).unwrap(), 200 + 10);
+
+    let run_xstore = inst
+        .get_typed_func::<(), i32>(&mut store, "run_cross_store_in_host")
+        .unwrap();
+    // other_nested returns 43; outer suspend sends 4 -> handler returns 6 -> total 49.
+    assert_eq!(run_xstore.call(&mut store, ()).unwrap(), 43 + 6);
+}
+
+#[test]
+fn restore_snapshot_rejects_store_with_live_continuations_without_corrupting_state() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $box (struct (field (mut i32))))
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+
+          (tag $pause)
+          (global $saved (mut (ref null $c0)) (ref.null $c0))
+          (global $counter (mut i32) (i32.const 10))
+          (elem declare func $worker)
+
+          (func $worker (type $f0) (result i32)
+            (suspend $pause)
+            (i32.const 42)
+          )
+
+          (func (export "set_counter") (param i32)
+            (global.set $counter (local.get 0))
+          )
+          (func (export "get_counter") (result i32)
+            (global.get $counter)
+          )
+          (func (export "make_box") (param i32) (result (ref $box))
+            (struct.new $box (local.get 0))
+          )
+          (func (export "read_box") (param (ref $box)) (result i32)
+            (struct.get $box 0 (local.get 0))
+          )
+          (func (export "park_cont") (result i32)
+            (block $on_pause (result (ref $c0))
+              (return
+                (resume $c0 (on $pause $on_pause)
+                  (cont.new $c0 (ref.func $worker))))
+            )
+            (global.set $saved)
+            (i32.const 1)
+          )
+          (func (export "resume_cont") (result i32)
+            (local $k (ref null $c0))
+            (local.set $k (global.get $saved))
+            (global.set $saved (ref.null $c0))
+            (resume $c0 (local.get $k))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+
+    // Capture a clean snapshot from `src` with counter = 999.
+    let mut src = Store::new(&engine, ());
+    let src_inst = Linker::new(&engine)
+        .instantiate(&mut src, &module)
+        .expect("instantiate src");
+    src_inst
+        .get_typed_func::<i32, ()>(&mut src, "set_counter")
+        .unwrap()
+        .call(&mut src, 999)
+        .unwrap();
+    let snap = src
+        .capture_snapshot::<Rooted<EqRef>>(&[])
+        .expect("capture clean snapshot");
+
+    // On `dst`, create a live GC root AND park a live continuation.
+    let mut dst = Store::new(&engine, ());
+    let dst_inst = Linker::new(&engine)
+        .instantiate(&mut dst, &module)
+        .expect("instantiate dst");
+    let make_box = dst_inst.get_func(&mut dst, "make_box").unwrap();
+    let read_box = dst_inst.get_func(&mut dst, "read_box").unwrap();
+    let park_cont = dst_inst
+        .get_typed_func::<(), i32>(&mut dst, "park_cont")
+        .unwrap();
+    let resume_cont = dst_inst
+        .get_typed_func::<(), i32>(&mut dst, "resume_cont")
+        .unwrap();
+    let get_counter = dst_inst
+        .get_typed_func::<(), i32>(&mut dst, "get_counter")
+        .unwrap();
+
+    {
+        let mut box_out = [Val::I32(0)];
+        make_box
+            .call(&mut dst, &[Val::I32(77)], &mut box_out)
+            .unwrap();
+        let boxed_val = box_out[0];
+        assert_eq!(park_cont.call(&mut dst, ()).unwrap(), 1);
+
+        // Restoring over a Store with live continuations MUST fail cleanly BEFORE mutating state or expiring roots!
+        let err = dst
+            .restore_snapshot(&snap)
+            .expect_err("restore_snapshot must reject destination Store with live continuations");
+        assert!(
+            err.to_string().contains("continuation"),
+            "unexpected restore error: {err}"
+        );
+
+        // Existing GC root must remain valid (not expired) and globals untouched!
+        let mut read_out = [Val::I32(0)];
+        read_box
+            .call(&mut dst, &[boxed_val], &mut read_out)
+            .expect("live Rooted handle must remain valid after rejected restore");
+        assert_eq!(read_out[0].unwrap_i32(), 77);
+        assert_eq!(get_counter.call(&mut dst, ()).unwrap(), 10);
+
+        // The live continuation must still resume cleanly to completion!
+        assert_eq!(resume_cont.call(&mut dst, ()).unwrap(), 42);
+    }
+
+    // Once the live continuation has completed, restoring the snapshot succeeds!
+    dst.restore_snapshot(&snap)
+        .expect("restore_snapshot should succeed after live continuations complete");
+    assert_eq!(get_counter.call(&mut dst, ()).unwrap(), 999);
+}
+
+#[test]
+fn host_contref_rejects_cross_store_and_allows_consumed_passthrough() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $holder (struct (field (mut (ref null $c0)))))
+
+          (global $g (export "g") (mut (ref null $c0)) (ref.null $c0))
+          (table $t (export "t") 2 (ref null $c0))
+          (elem declare func $work)
+
+          (func $work (type $f0) (result i32)
+            (i32.const 42)
+          )
+          (func (export "make_cont") (result (ref $c0))
+            (cont.new $c0 (ref.func $work))
+          )
+          (func (export "id_cont") (param (ref null $c0)) (result (ref null $c0))
+            (local.get 0)
+          )
+          (func (export "run_cont") (param (ref null $c0)) (result i32)
+            (resume $c0 (local.get 0))
+          )
+          (func (export "make_holder") (result (ref $holder))
+            (struct.new $holder (ref.null $c0))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+
+    let mut store_a = Store::new(&engine, ());
+    let inst_a = Linker::new(&engine)
+        .instantiate(&mut store_a, &module)
+        .expect("instantiate a");
+    let make_cont_a = inst_a.get_func(&mut store_a, "make_cont").unwrap();
+    let id_cont_a = inst_a.get_func(&mut store_a, "id_cont").unwrap();
+    let run_cont_a = inst_a.get_func(&mut store_a, "run_cont").unwrap();
+    let make_holder_a = inst_a.get_func(&mut store_a, "make_holder").unwrap();
+    let g_a = inst_a.get_global(&mut store_a, "g").unwrap();
+    let t_a = inst_a.get_table(&mut store_a, "t").unwrap();
+
+    let mut store_b = Store::new(&engine, ());
+    let inst_b = Linker::new(&engine)
+        .instantiate(&mut store_b, &module)
+        .expect("instantiate b");
+    let id_cont_b = inst_b.get_func(&mut store_b, "id_cont").unwrap();
+    let make_holder_b = inst_b.get_func(&mut store_b, "make_holder").unwrap();
+    let g_b = inst_b.get_global(&mut store_b, "g").unwrap();
+    let t_b = inst_b.get_table(&mut store_b, "t").unwrap();
+
+    // 1. Extract an opaque `ContRef` from Store A.
+    let mut out = [Val::I32(0)];
+    make_cont_a.call(&mut store_a, &[], &mut out).unwrap();
+    let cr_a: ContRef = out[0]
+        .contref()
+        .expect("Val::ContRef")
+        .expect("non-null ContRef");
+    assert_ne!(cr_a.raw_handle(), 0);
+
+    // 2. Store B MUST reject `cr_a` everywhere (Global::set, Table::set, Func::call, StructRef::set_field).
+    assert!(
+        g_b.set(&mut store_b, Val::from(cr_a)).is_err(),
+        "cross-Store ContRef must be rejected by Global::set"
+    );
+    assert!(
+        t_b.set(&mut store_b, 0, Val::from(cr_a)).is_err(),
+        "cross-Store ContRef must be rejected by Table::set"
+    );
+    assert!(
+        id_cont_b
+            .call(&mut store_b, &[Val::from(cr_a)], &mut out)
+            .is_err(),
+        "cross-Store ContRef must be rejected by Func::call"
+    );
+    {
+        let mut scope_b = RootScope::new(&mut store_b);
+        make_holder_b.call(&mut scope_b, &[], &mut out).unwrap();
+        let holder_b = out[0]
+            .unwrap_anyref()
+            .unwrap()
+            .as_struct(&scope_b)
+            .unwrap()
+            .unwrap();
+        assert!(
+            holder_b
+                .set_field(&mut scope_b, 0, Val::from(cr_a))
+                .is_err(),
+            "cross-Store ContRef must be rejected by StructRef::set_field"
+        );
+    }
+
+    // 3. Consume `cr_a` in Store A by resuming it.
+    run_cont_a
+        .call(&mut store_a, &[Val::from(cr_a)], &mut out)
+        .unwrap();
+    assert_eq!(out[0].unwrap_i32(), 42);
+
+    // 4. Passing an ALREADY-CONSUMED `ContRef` back into Store A as a typed value MUST succeed
+    //    (Wasm semantics only trap on consuming instructions `cont.bind`/`resume`/`switch`, not on value pass-through!).
+    g_a.set(&mut store_a, Val::from(cr_a))
+        .expect("consumed ContRef must pass typed Global::set");
+    assert_eq!(g_a.get(&mut store_a).unwrap_contref(), Some(cr_a));
+
+    t_a.set(&mut store_a, 0, Val::from(cr_a))
+        .expect("consumed ContRef must pass typed Table::set");
+    assert_eq!(
+        t_a.get(&mut store_a, 0).unwrap().unwrap_contref(),
+        Some(cr_a)
+    );
+
+    id_cont_a
+        .call(&mut store_a, &[Val::from(cr_a)], &mut out)
+        .expect("consumed ContRef must pass typed Func::call");
+    assert_eq!(out[0].unwrap_contref(), Some(cr_a));
+
+    {
+        let mut scope_a = RootScope::new(&mut store_a);
+        make_holder_a.call(&mut scope_a, &[], &mut out).unwrap();
+        let holder_a = out[0]
+            .unwrap_anyref()
+            .unwrap()
+            .as_struct(&scope_a)
+            .unwrap()
+            .unwrap();
+        holder_a
+            .set_field(&mut scope_a, 0, Val::from(cr_a))
+            .expect("consumed ContRef must pass typed StructRef::set_field");
+        assert_eq!(
+            holder_a.field(&mut scope_a, 0).unwrap().unwrap_contref(),
+            Some(cr_a)
+        );
+    }
+
+    // 5. Actually resuming the consumed `ContRef` traps with `Trap::ContinuationAlreadyConsumed`.
+    let err = run_cont_a
+        .call(&mut store_a, &[Val::from(cr_a)], &mut out)
+        .expect_err("resuming consumed ContRef must trap");
+    assert_eq!(
+        err.downcast_ref::<Trap>(),
+        Some(&Trap::ContinuationAlreadyConsumed)
+    );
+}
+
+#[test]
+fn discarded_continuations_are_reclaimed_by_top_level_gc_while_reachable_ones_survive() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $f_take_c (func (param (ref $c0)) (result i32)))
+          (type $c_take_c (cont $f_take_c))
+          (type $box (struct (field (mut (ref null $c0)))))
+
+          (tag $pause)
+          (global $g_cont (mut (ref null $c0)) (ref.null $c0))
+          (global $g_bound (mut (ref null $c0)) (ref.null $c0))
+          (table $t_cont 2 (ref null $c0))
+          (elem declare func $w101 $w202 $w303 $w404 $w_discard $outer_runner)
+
+          (func $w_discard (type $f0) (result i32)
+            (suspend $pause)
+            (i32.const 999)
+          )
+          (func $w101 (type $f0) (result i32)
+            (suspend $pause)
+            (i32.const 101)
+          )
+          (func $w202 (type $f0) (result i32)
+            (suspend $pause)
+            (i32.const 202)
+          )
+          (func $w303 (type $f0) (result i32)
+            (suspend $pause)
+            (i32.const 303)
+          )
+          (func $w404 (type $f0) (result i32)
+            (suspend $pause)
+            (i32.const 404)
+          )
+          (func $outer_runner (type $f_take_c) (param $inner (ref $c0)) (result i32)
+            (resume $c0 (local.get $inner))
+          )
+
+          ;; Suspends a continuation and discards the returned `contref` immediately!
+          (func (export "park_and_discard") (result i32)
+            (block $on_pause (result (ref $c0))
+              (return
+                (resume $c0 (on $pause $on_pause)
+                  (cont.new $c0 (ref.func $w_discard))))
+            )
+            (drop)
+            (i32.const 1)
+          )
+
+          (func (export "park_into_global")
+            (block $on_pause (result (ref $c0))
+              (drop
+                (resume $c0 (on $pause $on_pause)
+                  (cont.new $c0 (ref.func $w101))))
+              (return)
+            )
+            (global.set $g_cont)
+          )
+
+          (func (export "park_into_table")
+            (local $k (ref null $c0))
+            (block $on_pause (result (ref $c0))
+              (drop
+                (resume $c0 (on $pause $on_pause)
+                  (cont.new $c0 (ref.func $w202))))
+              (return)
+            )
+            (local.set $k)
+            (table.set $t_cont (i32.const 0) (local.get $k))
+          )
+
+          (func (export "park_into_struct") (result (ref $box))
+            (block $on_pause (result (ref $c0))
+              (drop
+                (resume $c0 (on $pause $on_pause)
+                  (cont.new $c0 (ref.func $w303))))
+              (unreachable)
+            )
+            (struct.new $box)
+          )
+
+          (func (export "park_bound_in_cont")
+            (local $inner (ref null $c0))
+            (block $on_pause (result (ref $c0))
+              (drop
+                (resume $c0 (on $pause $on_pause)
+                  (cont.new $c0 (ref.func $w404))))
+              (return)
+            )
+            (local.set $inner)
+            (global.set $g_bound
+              (cont.bind $c_take_c $c0
+                (ref.as_non_null (local.get $inner))
+                (cont.new $c_take_c (ref.func $outer_runner))))
+          )
+
+          (func (export "resume_global") (result i32)
+            (local $k (ref null $c0))
+            (local.set $k (global.get $g_cont))
+            (global.set $g_cont (ref.null $c0))
+            (resume $c0 (local.get $k))
+          )
+
+          (func (export "resume_table") (result i32)
+            (local $k (ref null $c0))
+            (local.set $k (table.get $t_cont (i32.const 0)))
+            (table.set $t_cont (i32.const 0) (ref.null $c0))
+            (resume $c0 (local.get $k))
+          )
+
+          (func (export "resume_from_struct") (param $b (ref $box)) (result i32)
+            (local $k (ref null $c0))
+            (local.set $k (struct.get $box 0 (local.get $b)))
+            (struct.set $box 0 (local.get $b) (ref.null $c0))
+            (resume $c0 (local.get $k))
+          )
+
+          (func (export "resume_bound_outer") (result i32)
+            (local $k (ref null $c0))
+            (local.set $k (global.get $g_bound))
+            (global.set $g_bound (ref.null $c0))
+            (resume $c0 (local.get $k))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    // Part A: With `total_stacks(2)`, repeatedly parking and discarding continuations MUST
+    // reclaim fiber stacks on top-level `store.gc(None)` and allow snapshot capture afterwards!
+    {
+        let mut pool_cfg = PoolingAllocationConfig::new();
+        pool_cfg.total_stacks(2).async_stack_keep_resident(0);
+        let mut cfg = Config::new();
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+            .async_stack_size(256 * 1024);
+        let engine = Engine::new(&cfg).expect("pooled engine");
+        let module = Module::new(&engine, &wasm).expect("compile");
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .expect("instantiate");
+        let park_and_discard = inst
+            .get_typed_func::<(), i32>(&mut store, "park_and_discard")
+            .unwrap();
+
+        for iter in 0..8 {
+            assert_eq!(
+                park_and_discard.call(&mut store, ()).unwrap(),
+                1,
+                "discarded continuation stacks must be reclaimed by GC (iter {iter})"
+            );
+            store.gc(None).unwrap();
+        }
+        // Zero live continuations remain -> snapshot capture succeeds!
+        let _snap = store
+            .capture_snapshot::<Rooted<EqRef>>(&[])
+            .expect("snapshot must succeed once all discarded continuations are reclaimed");
+    }
+
+    // Part B: Reachable continuations (global, table, host-rooted GC struct, and bound inside
+    // another continuation) MUST all survive multiple top-level GCs while discarded ones are freed!
+    {
+        let mut pool_cfg = PoolingAllocationConfig::new();
+        pool_cfg.total_stacks(6).async_stack_keep_resident(0);
+        let mut cfg = Config::new();
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+            .async_stack_size(256 * 1024);
+        let engine = Engine::new(&cfg).expect("pooled engine");
+        let module = Module::new(&engine, &wasm).expect("compile");
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .expect("instantiate");
+
+        let park_and_discard = inst
+            .get_typed_func::<(), i32>(&mut store, "park_and_discard")
+            .unwrap();
+        let park_into_global = inst
+            .get_typed_func::<(), ()>(&mut store, "park_into_global")
+            .unwrap();
+        let park_into_table = inst
+            .get_typed_func::<(), ()>(&mut store, "park_into_table")
+            .unwrap();
+        let park_into_struct = inst.get_func(&mut store, "park_into_struct").unwrap();
+        let park_bound_in_cont = inst
+            .get_typed_func::<(), ()>(&mut store, "park_bound_in_cont")
+            .unwrap();
+        let resume_global = inst
+            .get_typed_func::<(), i32>(&mut store, "resume_global")
+            .unwrap();
+        let resume_table = inst
+            .get_typed_func::<(), i32>(&mut store, "resume_table")
+            .unwrap();
+        let resume_from_struct = inst.get_func(&mut store, "resume_from_struct").unwrap();
+        let resume_bound_outer = inst
+            .get_typed_func::<(), i32>(&mut store, "resume_bound_outer")
+            .unwrap();
+
+        let mut scope = RootScope::new(&mut store);
+        // Occupy 4 stacks with reachable continuations + 2 stacks with discarded continuations = 6/6.
+        park_into_global.call(&mut scope, ()).unwrap();
+        park_into_table.call(&mut scope, ()).unwrap();
+        let mut box_out = [Val::I32(0)];
+        park_into_struct
+            .call(&mut scope, &[], &mut box_out)
+            .unwrap();
+        let rooted_box = box_out[0];
+        park_bound_in_cont.call(&mut scope, ()).unwrap();
+        assert_eq!(park_and_discard.call(&mut scope, ()).unwrap(), 1);
+        assert_eq!(park_and_discard.call(&mut scope, ()).unwrap(), 1);
+
+        // Run top-level GC twice: the 2 discarded continuations MUST be reclaimed (freeing 2 stacks)
+        // while the 4 reachable continuations MUST remain alive!
+        scope.as_context_mut().gc(None).unwrap();
+        scope.as_context_mut().gc(None).unwrap();
+
+        // Proves at least 2 stacks were freed (total_stacks is 6 and 4 reachable are still parked).
+        assert_eq!(park_and_discard.call(&mut scope, ()).unwrap(), 1);
+        assert_eq!(park_and_discard.call(&mut scope, ()).unwrap(), 1);
+        scope.as_context_mut().gc(None).unwrap();
+
+        // Every reachable continuation resumes cleanly with its exact value!
+        assert_eq!(resume_global.call(&mut scope, ()).unwrap(), 101);
+        assert_eq!(resume_table.call(&mut scope, ()).unwrap(), 202);
+        let mut s_res = [Val::I32(0)];
+        resume_from_struct
+            .call(&mut scope, &[rooted_box], &mut s_res)
+            .unwrap();
+        assert_eq!(s_res[0].unwrap_i32(), 303);
+        assert_eq!(resume_bound_outer.call(&mut scope, ()).unwrap(), 404);
+    }
 }

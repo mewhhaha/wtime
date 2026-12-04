@@ -12,6 +12,7 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 use wtime_aot::x64::module::GcStorageKind;
 
@@ -26,7 +27,9 @@ pub(crate) use values::{heap_family, host_type_to_wasm, ref_type_matches};
 mod weak;
 
 use collect::{collect_major_mark_sweep, collect_minor_gc};
-pub(crate) use collect::{compact_for_snapshot, incremental_mark_step};
+pub(crate) use collect::{
+    compact_for_snapshot, incremental_mark_step, reclaim_unreachable_continuations,
+};
 
 /// Generational GC arena layout (16 GiB object address space + 26 MiB card table):
 /// - `OLD_A`:      `[arena_base + 0 GiB + 64,    arena_base + 6.5 GiB)` (6.5 GiB Old semi-space A)
@@ -273,8 +276,28 @@ pub(crate) struct GcHeap {
     /// Conservative fallback flag forcing STW Remark to rescan all Old cards if write-watch slots
     /// were exhausted or an `InterruptHandle` altered Old Space protections mid-mark.
     pub(crate) inc_dirty_all_cards: bool,
-    /// Snapshot of `InterruptHandle::arm_count()` captured when the incremental mark cycle started.
-    pub(crate) inc_interrupt_arm_count: u64,
+    /// Snapshot of `InterruptHandle::prot_change_count()` captured under lock when the incremental
+    /// mark cycle started.
+    pub(crate) inc_prot_change_count: u64,
+    /// Active Old Space bump pointer captured at `start_incremental_mark`; objects at addresses
+    /// `>= inc_initial_old_alloc` did not exist in the mark-start snapshot.
+    pub(crate) inc_initial_old_alloc: u64,
+    /// `extern_arena.len()` captured at `start_incremental_mark` for conservative overflow fallback.
+    pub(crate) inc_initial_extern_len: usize,
+    /// Addresses inside `[old_base .. inc_initial_old_alloc)` allocated out of `old_free_lists`
+    /// AFTER `start_incremental_mark` (must be skipped when replaying mark-start page backups).
+    pub(crate) inc_newly_allocated_old: HashSet<u64>,
+    /// Host OS page size captured for the active incremental SATB page-backup buffer.
+    pub(crate) inc_backup_page_sz: usize,
+    /// Atomic 1-bit-per-page bitmap recording which watched Old pages have been snapshotted once.
+    pub(crate) inc_page_saved_bitmap: Vec<AtomicU64>,
+    /// Pre-allocated pre-write Old page backup storage (`backup_capacity * inc_backup_page_sz`).
+    pub(crate) inc_backup_buf: Vec<u8>,
+    /// Pre-allocated page base address table paired 1:1 with slots in `inc_backup_buf`.
+    pub(crate) inc_saved_page_addrs: Vec<AtomicUsize>,
+    /// Lowest backup slot index whose recorded Nursery pointers are still valid (advanced across
+    /// Minor GCs after evacuating any pre-write Nursery references from earlier backup pages).
+    pub(crate) inc_backup_nursery_valid_from: usize,
     /// Total incremental marking slices completed across the lifetime of this Store.
     pub(crate) inc_slices_completed: u64,
     /// Total Old-gen objects scanned during incremental marking slices.
@@ -420,6 +443,9 @@ unsafe fn gc_alloc_old_direct(
                     *dirty_slot = end_dirty;
                 }
                 if store.gc.mark_phase_active {
+                    if ptr < store.gc.inc_initial_old_alloc {
+                        store.gc.inc_newly_allocated_old.insert(ptr);
+                    }
                     store.gc.prepare_old_write_for_incremental(ptr, size_usize);
                     store.gc.mark_old_for_incremental(ptr, size_usize);
                 }
@@ -610,6 +636,22 @@ pub struct RawGcEphemerons<'a> {
 // Dynamic `Val` Enum + GC Storage Helpers
 // =========================================================================
 
+/// Opaque handle to a WebAssembly `stack-switching` continuation belonging to a specific [`crate::Store`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ContRef {
+    pub(crate) store_id: u64,
+    pub(crate) handle: u64,
+    pub(crate) cont_cid: u32,
+}
+
+impl ContRef {
+    /// Returns the underlying Store-local generational continuation handle word.
+    #[inline]
+    pub const fn raw_handle(&self) -> u64 {
+        self.handle
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Val {
     I32(i32),
@@ -621,5 +663,5 @@ pub enum Val {
     ExternRef(Option<Rooted<ExternRef>>),
     AnyRef(Option<Rooted<AnyRef>>),
     ExnRef(Option<Rooted<ExnRef>>),
-    ContRef(Option<u64>),
+    ContRef(Option<ContRef>),
 }

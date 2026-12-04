@@ -1622,9 +1622,11 @@ fn store_host_call_impl(
     };
 
     let _mpk_escape = crate::mpk::PkeyHostEscapeGuard::enter(store.mpk_pkey());
+    let _cont_boundary = crate::cont::ContBoundaryGuard::enter();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         (&*cb_ptr)(store as *mut StoreInner, user_data, args_ptr, rets_ptr)
     }));
+    drop(_cont_boundary);
     drop(_mpk_escape);
 
     let store = unsafe { &mut *(store_ptr as *mut StoreInner) };
@@ -1745,6 +1747,7 @@ impl<T> Store<T> {
     }
 
     pub fn gc(&mut self, _why: Option<&str>) -> Result<()> {
+        crate::gc::reclaim_unreachable_continuations(&mut self.inner);
         unsafe { collect_store_gc(&mut self.inner, 0, 0, true).map_err(Error::from) }
     }
 
@@ -2064,6 +2067,7 @@ impl<'a, T> StoreContextMut<'a, T> {
     }
 
     pub fn gc(&mut self, _why: Option<&str>) -> Result<()> {
+        crate::gc::reclaim_unreachable_continuations(self.inner);
         unsafe { collect_store_gc(self.inner, 0, 0, true).map_err(Error::from) }
     }
 

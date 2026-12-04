@@ -612,6 +612,210 @@ struct Waiter {
     cv: Condvar,
 }
 
+#[derive(Default)]
+struct SnapshotRwState {
+    readers: usize,
+    writer: bool,
+    writers_waiting: usize,
+}
+
+/// Owned, reader-reentrant read/write lock serializing `StoreSnapshot` capture/restore
+/// (exclusive writer) against concurrent guest Wasm execution and safe `SharedMemory` operations
+/// (shared readers) so snapshot copies never race with atomic accesses of incompatible widths.
+pub(crate) struct SnapshotRwLock {
+    state: Mutex<SnapshotRwState>,
+    cv: Condvar,
+}
+
+thread_local! {
+    static HELD_SHARED_READ_LOCKS: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+impl SnapshotRwLock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SnapshotRwState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[inline]
+    fn addr(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    fn is_read_held_by_current_thread(&self) -> bool {
+        let addr = self.addr();
+        HELD_SHARED_READ_LOCKS.with(|cell| cell.borrow().iter().any(|(a, _)| *a == addr))
+    }
+
+    fn lock_read(&self) {
+        let addr = self.addr();
+        let already_held = HELD_SHARED_READ_LOCKS.with(|cell| {
+            let mut held = cell.borrow_mut();
+            if let Some((_, depth)) = held.iter_mut().find(|(a, _)| *a == addr) {
+                *depth += 1;
+                true
+            } else {
+                false
+            }
+        });
+        if already_held {
+            return;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while st.writer || st.writers_waiting > 0 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.readers += 1;
+        drop(st);
+        HELD_SHARED_READ_LOCKS.with(|cell| {
+            cell.borrow_mut().push((addr, 1));
+        });
+    }
+
+    fn unlock_read(&self) {
+        let addr = self.addr();
+        let release_lock = HELD_SHARED_READ_LOCKS.with(|cell| {
+            let mut held = cell.borrow_mut();
+            if let Some(pos) = held.iter().position(|(a, _)| *a == addr) {
+                if held[pos].1 > 1 {
+                    held[pos].1 -= 1;
+                    return false;
+                }
+                held.swap_remove(pos);
+                true
+            } else {
+                false
+            }
+        });
+        if release_lock {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.readers = st.readers.saturating_sub(1);
+            if st.readers == 0 {
+                self.cv.notify_all();
+            }
+        }
+    }
+
+    fn lock_write(&self) -> Result<()> {
+        if self.is_read_held_by_current_thread() {
+            return Err(Error::msg(
+                "cannot capture or restore StoreSnapshot while a SharedMemory is actively accessed on the same thread",
+            ));
+        }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.writers_waiting += 1;
+        while st.writer || st.readers > 0 {
+            st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.writers_waiting -= 1;
+        st.writer = true;
+        Ok(())
+    }
+
+    fn unlock_write(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.writer = false;
+        self.cv.notify_all();
+    }
+}
+
+struct SnapshotReadGuard<'a>(&'a SnapshotRwLock);
+
+impl<'a> SnapshotReadGuard<'a> {
+    #[inline]
+    fn enter(lock: &'a SnapshotRwLock) -> Self {
+        lock.lock_read();
+        Self(lock)
+    }
+}
+
+impl Drop for SnapshotReadGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.unlock_read();
+    }
+}
+
+/// Owned shared read guards over a Store's deduplicated, address-ordered `SharedMemoryInner`s.
+/// Zero allocation and zero synchronization overhead when `shared_memories.is_empty()`.
+pub(crate) struct SharedMemoryReadGuards(Vec<Arc<SharedMemoryInner>>);
+
+impl SharedMemoryReadGuards {
+    #[inline]
+    pub(crate) fn acquire(shared_memories: &[Arc<SharedMemoryInner>]) -> Self {
+        if shared_memories.is_empty() {
+            return Self(Vec::new());
+        }
+        Self::acquire_slow(shared_memories)
+    }
+
+    #[cold]
+    fn acquire_slow(shared_memories: &[Arc<SharedMemoryInner>]) -> Self {
+        let mut sorted: Vec<Arc<SharedMemoryInner>> = shared_memories.to_vec();
+        sorted.sort_unstable_by_key(|sm| Arc::as_ptr(sm) as usize);
+        sorted.dedup_by_key(|sm| Arc::as_ptr(sm) as usize);
+        for sm in &sorted {
+            sm.snapshot_rwlock.lock_read();
+        }
+        Self(sorted)
+    }
+}
+
+impl Drop for SharedMemoryReadGuards {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            for sm in self.0.iter().rev() {
+                sm.snapshot_rwlock.unlock_read();
+            }
+        }
+    }
+}
+
+/// Owned exclusive write guards over a Store's deduplicated, address-ordered `SharedMemoryInner`s
+/// used during `StoreSnapshot` capture and restore.
+pub(crate) struct SharedMemoryWriteGuards(Vec<Arc<SharedMemoryInner>>);
+
+impl SharedMemoryWriteGuards {
+    pub(crate) fn acquire(shared_memories: &[Arc<SharedMemoryInner>]) -> Result<Self> {
+        if shared_memories.is_empty() {
+            return Ok(Self(Vec::new()));
+        }
+        let mut sorted: Vec<Arc<SharedMemoryInner>> = shared_memories.to_vec();
+        sorted.sort_unstable_by_key(|sm| Arc::as_ptr(sm) as usize);
+        sorted.dedup_by_key(|sm| Arc::as_ptr(sm) as usize);
+        for sm in &sorted {
+            if sm.snapshot_rwlock.is_read_held_by_current_thread() {
+                return Err(Error::msg(
+                    "cannot capture or restore StoreSnapshot while a SharedMemory is actively accessed on the same thread",
+                ));
+            }
+        }
+        let mut acquired: Vec<Arc<SharedMemoryInner>> = Vec::with_capacity(sorted.len());
+        for sm in sorted {
+            if let Err(err) = sm.snapshot_rwlock.lock_write() {
+                for prev in acquired.iter().rev() {
+                    prev.snapshot_rwlock.unlock_write();
+                }
+                return Err(err);
+            }
+            acquired.push(sm);
+        }
+        Ok(Self(acquired))
+    }
+}
+
+impl Drop for SharedMemoryWriteGuards {
+    fn drop(&mut self) {
+        for sm in self.0.iter().rev() {
+            sm.snapshot_rwlock.unlock_write();
+        }
+    }
+}
+
 type NotifyHostWait = dyn Fn() -> bool + Send + Sync;
 
 enum QueuedWaiter {
@@ -653,6 +857,7 @@ pub(crate) struct SharedMemoryInner {
     reserve_bytes: usize,
     committed_bytes: AtomicUsize,
     grow_mu: Mutex<()>,
+    pub(crate) snapshot_rwlock: SnapshotRwLock,
     generation: AtomicU64,
     wait_queues: Mutex<HashMap<usize, VecDeque<QueuedWaiter>>>,
     _pool_permit: Option<PoolMemoryPermit>,
@@ -789,6 +994,7 @@ impl SharedMemoryInner {
             reserve_bytes,
             committed_bytes: AtomicUsize::new(init_commit),
             grow_mu: Mutex::new(()),
+            snapshot_rwlock: SnapshotRwLock::new(),
             generation: AtomicU64::new(0),
             wait_queues: Mutex::new(HashMap::new()),
             _pool_permit: pool_permit,
@@ -808,6 +1014,17 @@ impl SharedMemoryInner {
     }
 
     pub(crate) fn grow_with_limit(&self, delta_pages: u64, limit_bytes: usize) -> Result<u64> {
+        let _snap_guard = SnapshotReadGuard::enter(&self.snapshot_rwlock);
+        self.grow_with_limit_unlocked(delta_pages, limit_bytes)
+    }
+
+    /// Grows this shared memory when the caller ALREADY holds an exclusive `snapshot_rwlock`
+    /// write guard (e.g. during `StoreSnapshot` restore).
+    pub(crate) fn grow_with_limit_unlocked(
+        &self,
+        delta_pages: u64,
+        limit_bytes: usize,
+    ) -> Result<u64> {
         let _guard = self.grow_mu.lock().unwrap_or_else(|e| e.into_inner());
         let page_bytes = self.ty.page_size();
         let cur_bytes = self.desc.len_bytes.load(Ordering::Acquire);
@@ -891,6 +1108,7 @@ impl SharedMemoryInner {
             cv: Condvar::new(),
         });
         {
+            let _snap_guard = SnapshotReadGuard::enter(&self.snapshot_rwlock);
             let mut queues = self.wait_queues.lock().unwrap_or_else(|e| e.into_inner());
             let matches = if is_64 {
                 // SAFETY: Alignment & bounds checked by compiled Wasm before calling helper.
@@ -1369,6 +1587,7 @@ impl SharedMemory {
                 "shared wait address is unaligned or out of bounds",
             ));
         }
+        let _snap_guard = SnapshotReadGuard::enter(&self.inner.snapshot_rwlock);
         let ptr = unsafe { self.inner.desc.base.add(addr as usize) };
         let mut queues = self
             .inner

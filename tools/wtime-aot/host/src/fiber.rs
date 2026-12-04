@@ -315,54 +315,130 @@ impl Drop for WinOsFiber {
     }
 }
 
-/// RAII guard ensuring the current Windows OS thread is converted to a fiber before calling
-/// `SwitchToFiber`, and converting it back on drop iff this guard performed the conversion.
+/// Per-thread refcounted state for Windows thread-to-fiber conversion (`ConvertThreadToFiberEx` /
+/// `ConvertFiberToThread`), ensuring overlapping `CallAsync` futures and `ContFiber` switches
+/// on the same OS thread never revert the thread back to a non-fiber while another lease is live.
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WinThreadFiberLeaseState {
+    host_fiber: usize,
+    active_leases: usize,
+    converted_by_us: bool,
+}
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+impl WinThreadFiberLeaseState {
+    const EMPTY: Self = Self {
+        host_fiber: 0,
+        active_leases: 0,
+        converted_by_us: false,
+    };
+
+    fn acquire<E>(
+        &mut self,
+        is_already_fiber: impl FnOnce() -> bool,
+        get_current: impl FnOnce() -> std::result::Result<usize, E>,
+        convert_to_fiber: impl FnOnce() -> std::result::Result<usize, E>,
+    ) -> std::result::Result<usize, E> {
+        if self.active_leases > 0 {
+            self.active_leases = self
+                .active_leases
+                .checked_add(1)
+                .expect("WinThreadFiberLeaseState refcount overflow");
+            return Ok(self.host_fiber);
+        }
+        if is_already_fiber() {
+            let cur = get_current()?;
+            self.host_fiber = cur;
+            self.active_leases = 1;
+            self.converted_by_us = false;
+            Ok(cur)
+        } else {
+            let host = convert_to_fiber()?;
+            self.host_fiber = host;
+            self.active_leases = 1;
+            self.converted_by_us = true;
+            Ok(host)
+        }
+    }
+
+    fn release(&mut self, convert_to_thread: impl FnOnce()) {
+        debug_assert!(self.active_leases > 0);
+        self.active_leases = self.active_leases.saturating_sub(1);
+        if self.active_leases == 0 {
+            let should_revert = self.converted_by_us;
+            self.host_fiber = 0;
+            self.converted_by_us = false;
+            if should_revert {
+                convert_to_thread();
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+thread_local! {
+    static WIN_THREAD_FIBER_LEASE: Cell<WinThreadFiberLeaseState> =
+        const { Cell::new(WinThreadFiberLeaseState::EMPTY) };
+}
+
+/// Refcounted thread-affine lease ensuring the current Windows OS thread remains converted to a
+/// Win32 fiber across the entire lifetime of one or more overlapping `SwitchToFiber` callers
+/// (`CallAsync` polls + pending yields + `Drop` unwinds, and `ContFiber` switches).
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 pub(crate) struct WinThreadFiberGuard {
     pub(crate) host_fiber: *mut std::ffi::c_void,
-    converted_here: bool,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 impl WinThreadFiberGuard {
     pub(crate) fn ensure() -> Result<Self> {
-        if unsafe { crate::os_windows::IsThreadAFiber() != 0 } {
-            let cur = unsafe { crate::os_windows::get_current_fiber() };
-            if cur.is_null() {
-                return Err(Error::msg(
-                    "Windows thread reported IsThreadAFiber but GetCurrentFiber returned null",
-                ));
-            }
+        WIN_THREAD_FIBER_LEASE.with(|cell| {
+            let mut state = cell.get();
+            let host = state.acquire(
+                || unsafe { crate::os_windows::IsThreadAFiber() != 0 },
+                || {
+                    let cur = unsafe { crate::os_windows::get_current_fiber() };
+                    if cur.is_null() {
+                        Err(Error::msg(
+                            "Windows thread reported IsThreadAFiber but GetCurrentFiber returned null",
+                        ))
+                    } else {
+                        Ok(cur as usize)
+                    }
+                },
+                || {
+                    let host = unsafe {
+                        crate::os_windows::ConvertThreadToFiberEx(
+                            std::ptr::null_mut(),
+                            crate::os_windows::FIBER_FLAG_FLOAT_SWITCH,
+                        )
+                    };
+                    if host.is_null() {
+                        Err(Error::msg("ConvertThreadToFiberEx failed"))
+                    } else {
+                        Ok(host as usize)
+                    }
+                },
+            )?;
+            cell.set(state);
             Ok(Self {
-                host_fiber: cur,
-                converted_here: false,
+                host_fiber: host as *mut std::ffi::c_void,
             })
-        } else {
-            let host = unsafe {
-                crate::os_windows::ConvertThreadToFiberEx(
-                    std::ptr::null_mut(),
-                    crate::os_windows::FIBER_FLAG_FLOAT_SWITCH,
-                )
-            };
-            if host.is_null() {
-                return Err(Error::msg("ConvertThreadToFiberEx failed"));
-            }
-            Ok(Self {
-                host_fiber: host,
-                converted_here: true,
-            })
-        }
+        })
     }
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 impl Drop for WinThreadFiberGuard {
     fn drop(&mut self) {
-        if self.converted_here {
-            unsafe {
+        WIN_THREAD_FIBER_LEASE.with(|cell| {
+            let mut state = cell.get();
+            state.release(|| unsafe {
                 let _ = crate::os_windows::ConvertFiberToThread();
-            }
-        }
+            });
+            cell.set(state);
+        });
     }
 }
 
@@ -705,26 +781,35 @@ pub(crate) fn on_pop_active_frame(frame: *mut ActiveWasmFrame) {
 /// RAII guard tracking execution inside a synchronous Rust host callback on the active fiber.
 /// While `sync_host_callback_depth > 0`, fiber suspension is strictly forbidden so synchronous
 /// host stack frames (which may hold `!Send` guards or assume non-suspending Rust semantics)
-/// can never be suspended or unwound mid-call.
-pub(crate) struct SyncHostCallbackGuard(Option<*mut FiberControl>);
+/// can never be suspended or unwound mid-call. Also delimits Wasm stack-switching continuations
+/// by saving and clearing `ACTIVE_CONT_FIBER` across the Rust callback boundary.
+pub(crate) struct SyncHostCallbackGuard {
+    fiber_ctrl: Option<*mut FiberControl>,
+    prev_cont_fiber: *mut crate::cont::ContFiber,
+}
 
 impl SyncHostCallbackGuard {
     #[inline]
     pub(crate) fn enter() -> Self {
-        let ctrl = current_fiber_control();
-        if let Some(ptr) = ctrl {
+        let fiber_ctrl = current_fiber_control();
+        if let Some(ptr) = fiber_ctrl {
             unsafe {
                 (*ptr).sync_host_callback_depth = (*ptr).sync_host_callback_depth.saturating_add(1);
             }
         }
-        Self(ctrl)
+        let prev_cont_fiber = crate::cont::replace_active_cont_fiber(std::ptr::null_mut());
+        Self {
+            fiber_ctrl,
+            prev_cont_fiber,
+        }
     }
 }
 
 impl Drop for SyncHostCallbackGuard {
     #[inline]
     fn drop(&mut self) {
-        if let Some(ptr) = self.0 {
+        crate::cont::set_active_cont_fiber(self.prev_cont_fiber);
+        if let Some(ptr) = self.fiber_ctrl {
             unsafe {
                 (*ptr).sync_host_callback_depth = (*ptr).sync_host_callback_depth.saturating_sub(1);
             }
@@ -1039,6 +1124,7 @@ extern "C" fn fiber_call_entry(state_ptr: *mut FiberRunState) -> ! {
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 unsafe extern "system" fn win_os_fiber_entry(param: *mut std::ffi::c_void) {
+    crate::signal::ensure_fiber_stack_guarantee();
     let state_ptr = param.cast::<FiberRunState>();
     let state = unsafe { &mut *state_ptr };
     let max_wasm_stack = unsafe { (*state.store_ptr).engine.config().max_wasm_stack };
@@ -1071,7 +1157,7 @@ fn noop_waker() -> Waker {
     unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
 }
 
-/// Future returned by [`crate::TypedFunc::call_async`].
+/// Future returned by [`crate::TypedFunc::call_async`] and [`crate::Func::call_async`].
 ///
 /// Runs the target Wasm function on a managed, guard-page-protected guest fiber (pooled when
 /// `PoolingAllocationConfig::total_stacks` is enabled), cooperatively yielding `Poll::Pending`
@@ -1087,11 +1173,17 @@ pub struct CallAsync<'a, Results> {
     stack: Option<PooledFiberStack>,
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     win_os_fiber: Option<WinOsFiber>,
+    /// Retained thread-affine Windows fiber conversion lease kept alive across pending polls so
+    /// `Drop` can ALWAYS unwind a suspended CET guest fiber without a fallible re-conversion.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    win_thread_fiber: Option<WinThreadFiberGuard>,
     run_state: Option<Box<FiberRunState>>,
     /// Traced reference arguments `(arg_word_idx, host_root_slot, generation)` kept rooted in
     /// `StoreInner::gc.host_roots` until the first poll consumes `run_state.args`, so calling
     /// `CallAsync::gc()` before the first poll relocates young references safely.
     rooted_args: Vec<(usize, u32, u32)>,
+    /// Optional dynamic result buffer used by [`crate::Func::call_async`] (`Results = ()`).
+    dynamic_results: Option<(&'a mut [crate::gc::Val], Vec<wtime_types::ValType>)>,
     started: bool,
     completed: bool,
     _marker: PhantomData<Results>,
@@ -1158,6 +1250,25 @@ fn root_traced_call_args(
 }
 
 impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
+    pub(crate) fn with_error(store: &'a mut StoreInner, err: Error) -> Self {
+        Self {
+            store,
+            init_err: Some(err),
+            stack: None,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            win_os_fiber: None,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            win_thread_fiber: None,
+            run_state: None,
+            rooted_args: Vec::new(),
+            dynamic_results: None,
+            started: false,
+            completed: false,
+            _marker: PhantomData,
+            _not_send: PhantomData,
+        }
+    }
+
     pub(crate) fn new(
         store: &'a mut StoreInner,
         fr: StoreFuncRef,
@@ -1167,20 +1278,31 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
         params_need_rooting: bool,
         pre_err: Option<Error>,
     ) -> Self {
+        Self::new_inner(
+            store,
+            fr,
+            cached_tramp,
+            args,
+            rets_words,
+            params_need_rooting,
+            pre_err,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        store: &'a mut StoreInner,
+        fr: StoreFuncRef,
+        cached_tramp: Option<WtStoreExportTrampFn>,
+        args: Vec<u64>,
+        rets_words: usize,
+        params_need_rooting: bool,
+        pre_err: Option<Error>,
+        dynamic_results: Option<(&'a mut [crate::gc::Val], Vec<wtime_types::ValType>)>,
+    ) -> Self {
         if let Some(err) = pre_err {
-            return Self {
-                store,
-                init_err: Some(err),
-                stack: None,
-                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                win_os_fiber: None,
-                run_state: None,
-                rooted_args: Vec::new(),
-                started: false,
-                completed: false,
-                _marker: PhantomData,
-                _not_send: PhantomData,
-            };
+            return Self::with_error(store, err);
         }
 
         // When Windows CET user-mode shadow stacks are active, run guest fibers on native Win32
@@ -1191,18 +1313,7 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                 if let Err(err) =
                     EnginePool::try_acquire(&pool.active_stacks, pool.max_stacks, "stacks")
                 {
-                    return Self {
-                        store,
-                        init_err: Some(err),
-                        stack: None,
-                        win_os_fiber: None,
-                        run_state: None,
-                        rooted_args: Vec::new(),
-                        started: false,
-                        completed: false,
-                        _marker: PhantomData,
-                        _not_send: PhantomData,
-                    };
+                    return Self::with_error(store, err);
                 }
                 Some(Arc::clone(pool))
             } else {
@@ -1263,20 +1374,10 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                 for (_, slot, gen_id) in rooted_args {
                     store.gc.free_host_root(slot, gen_id);
                 }
-                return Self {
+                return Self::with_error(
                     store,
-                    init_err: Some(Error::msg(
-                        "CreateFiberEx failed while creating Windows CET guest fiber",
-                    )),
-                    stack: None,
-                    win_os_fiber: None,
-                    run_state: None,
-                    rooted_args: Vec::new(),
-                    started: false,
-                    completed: false,
-                    _marker: PhantomData,
-                    _not_send: PhantomData,
-                };
+                    Error::msg("CreateFiberEx failed while creating Windows CET guest fiber"),
+                );
             }
             run_state.ctrl.win_guest_fiber = guest_fiber;
             return Self {
@@ -1284,8 +1385,10 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
                 init_err: None,
                 stack: None,
                 win_os_fiber: Some(WinOsFiber { guest_fiber, pool }),
+                win_thread_fiber: None,
                 run_state: Some(run_state),
                 rooted_args,
+                dynamic_results,
                 started: false,
                 completed: false,
                 _marker: PhantomData,
@@ -1295,21 +1398,7 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
 
         let mut stack = match store.engine.acquire_fiber_stack() {
             Ok(s) => s,
-            Err(err) => {
-                return Self {
-                    store,
-                    init_err: Some(err),
-                    stack: None,
-                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-                    win_os_fiber: None,
-                    run_state: None,
-                    rooted_args: Vec::new(),
-                    started: false,
-                    completed: false,
-                    _marker: PhantomData,
-                    _not_send: PhantomData,
-                };
-            }
+            Err(err) => return Self::with_error(store, err),
         };
 
         let rooted_args = if params_need_rooting && !args.is_empty() {
@@ -1371,8 +1460,11 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
             stack: Some(stack),
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
             win_os_fiber: None,
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            win_thread_fiber: None,
             run_state: Some(run_state),
             rooted_args,
+            dynamic_results,
             started: false,
             completed: false,
             _marker: PhantomData,
@@ -1384,6 +1476,32 @@ impl<'a, Results: crate::instance::WasmResults> CallAsync<'a, Results> {
     /// (relocating both pre-poll reference arguments and live WasmGC roots on the suspended fiber).
     pub fn gc(&mut self) -> Result<()> {
         unsafe { crate::gc::collect_store_gc(self.store, 0, 0, true).map_err(Error::from) }
+    }
+}
+
+impl<'a> CallAsync<'a, ()> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_dynamic(
+        store: &'a mut StoreInner,
+        fr: StoreFuncRef,
+        cached_tramp: Option<WtStoreExportTrampFn>,
+        args: Vec<u64>,
+        rets_words: usize,
+        params_need_rooting: bool,
+        pre_err: Option<Error>,
+        results: &'a mut [crate::gc::Val],
+        result_types: Vec<wtime_types::ValType>,
+    ) -> Self {
+        Self::new_inner(
+            store,
+            fr,
+            cached_tramp,
+            args,
+            rets_words,
+            params_need_rooting,
+            pre_err,
+            Some((results, result_types)),
+        )
     }
 }
 
@@ -1465,29 +1583,36 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
             };
 
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            let _win_thread_fiber = if run_state.ctrl.win_os_fiber_mode {
-                match WinThreadFiberGuard::ensure() {
-                    Ok(g) => {
-                        run_state.ctrl.win_host_fiber = g.host_fiber;
-                        Some(g)
-                    }
-                    Err(err) => {
-                        this.completed = true;
-                        this.release_rooted_args();
-                        this.stack.take();
-                        this.win_os_fiber.take();
-                        this.run_state.take();
-                        return Poll::Ready(Err(err));
+            if run_state.ctrl.win_os_fiber_mode {
+                if this.win_thread_fiber.is_none() {
+                    match WinThreadFiberGuard::ensure() {
+                        Ok(g) => {
+                            this.win_thread_fiber = Some(g);
+                        }
+                        Err(err) => {
+                            this.completed = true;
+                            this.release_rooted_args();
+                            this.stack.take();
+                            this.win_os_fiber.take();
+                            this.run_state.take();
+                            return Poll::Ready(Err(err));
+                        }
                     }
                 }
-            } else {
-                None
-            };
+                run_state.ctrl.win_host_fiber = this
+                    .win_thread_fiber
+                    .as_ref()
+                    .expect("retained Windows thread fiber lease")
+                    .host_fiber;
+            }
 
             this.started = true;
             run_state.ctrl.poll_cx = (cx as *mut Context<'_>).cast::<Context<'static>>();
+            let _shared_mem_guards =
+                crate::memory::SharedMemoryReadGuards::acquire(&this.store.shared_memories);
             let ctrl_ptr = std::ptr::addr_of_mut!(run_state.ctrl);
             let prev_fiber = ACTIVE_FIBER.with(|slot| slot.replace(ctrl_ptr));
+            let _cont_boundary = crate::cont::ContBoundaryGuard::enter();
             let saved_host_pkru = if crate::mpk::any_pool_created() {
                 let cur = unsafe { crate::mpk::read_pkru() };
                 run_state.ctrl.host_pkru = cur;
@@ -1512,11 +1637,11 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
             unsafe {
                 wtime_fiber_switch(&mut run_state.ctrl.host_sp, run_state.ctrl.fiber_sp);
             }
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            drop(_win_thread_fiber);
             if let Some(host_pkru) = saved_host_pkru {
                 unsafe { crate::mpk::write_pkru(host_pkru) };
             }
+            drop(_cont_boundary);
+            drop(_shared_mem_guards);
             ACTIVE_FIBER.with(|slot| slot.set(prev_fiber));
             run_state.ctrl.poll_cx = std::ptr::null_mut();
 
@@ -1532,10 +1657,13 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
             }
 
             this.completed = true;
-            // Release fiber stack / OS fiber BEFORE reading results / resuming panics.
+            // Release fiber stack / OS fiber BEFORE dropping the thread fiber lease or reading results.
             this.stack.take();
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            this.win_os_fiber.take();
+            {
+                this.win_os_fiber.take();
+                this.win_thread_fiber.take();
+            }
             let mut finished_state = this.run_state.take().expect("run_state present");
             match finished_state
                 .outcome
@@ -1543,12 +1671,34 @@ impl<Results: crate::instance::WasmResults> Future for CallAsync<'_, Results> {
                 .expect("finished fiber stored outcome")
             {
                 Ok(Ok(())) => {
-                    let mut rc = 0usize;
-                    Poll::Ready(Results::read_flat(
-                        this.store,
-                        &finished_state.rets,
-                        &mut rc,
-                    ))
+                    if let Some((out_vals, wresults)) = this.dynamic_results.take() {
+                        let mut cursor = 0usize;
+                        for (slot, &vt) in out_vals.iter_mut().zip(&wresults) {
+                            let n = if vt == wtime_types::ValType::V128 {
+                                2
+                            } else {
+                                1
+                            };
+                            match crate::gc::Val::from_abi_words(
+                                this.store,
+                                vt,
+                                &finished_state.rets[cursor..cursor + n],
+                            ) {
+                                Ok(v) => *slot = v,
+                                Err(err) => return Poll::Ready(Err(err)),
+                            }
+                            cursor += n;
+                        }
+                        let mut rc = 0usize;
+                        Poll::Ready(Results::read_flat(this.store, &[], &mut rc))
+                    } else {
+                        let mut rc = 0usize;
+                        Poll::Ready(Results::read_flat(
+                            this.store,
+                            &finished_state.rets,
+                            &mut rc,
+                        ))
+                    }
                 }
                 Ok(Err(err)) => Poll::Ready(Err(err)),
                 Err(panic_payload) => std::panic::resume_unwind(panic_payload),
@@ -1576,8 +1726,11 @@ impl<Results> Drop for CallAsync<'_, Results> {
             run_state.ctrl.aborting = true;
             let waker = noop_waker();
             let mut cx = Context::from_waker(&waker);
+            let _shared_mem_guards =
+                crate::memory::SharedMemoryReadGuards::acquire(&self.store.shared_memories);
             let ctrl_ptr = std::ptr::addr_of_mut!(run_state.ctrl);
             let prev_fiber = ACTIVE_FIBER.with(|slot| slot.replace(ctrl_ptr));
+            let _cont_boundary = crate::cont::ContBoundaryGuard::enter();
             let saved_host_pkru = if crate::mpk::any_pool_created() {
                 let cur = unsafe { crate::mpk::read_pkru() };
                 run_state.ctrl.host_pkru = cur;
@@ -1586,19 +1739,20 @@ impl<Results> Drop for CallAsync<'_, Results> {
                 None
             };
             #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            let _win_thread_fiber = if run_state.ctrl.win_os_fiber_mode {
-                WinThreadFiberGuard::ensure().ok().inspect(|g| {
+            if run_state.ctrl.win_os_fiber_mode {
+                if self.win_thread_fiber.is_none() {
+                    self.win_thread_fiber = WinThreadFiberGuard::ensure().ok();
+                }
+                if let Some(ref g) = self.win_thread_fiber {
                     run_state.ctrl.win_host_fiber = g.host_fiber;
-                })
-            } else {
-                None
-            };
+                }
+            }
             let mut spins = 0usize;
             while !run_state.ctrl.finished && spins < 1024 {
                 run_state.ctrl.poll_cx = (&mut cx as *mut Context<'_>).cast::<Context<'static>>();
                 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
                 if run_state.ctrl.win_os_fiber_mode {
-                    if _win_thread_fiber.is_none() {
+                    if self.win_thread_fiber.is_none() {
                         break;
                     }
                     unsafe {
@@ -1619,19 +1773,37 @@ impl<Results> Drop for CallAsync<'_, Results> {
                 run_state.ctrl.poll_cx = std::ptr::null_mut();
                 spins += 1;
             }
-            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-            drop(_win_thread_fiber);
             if let Some(host_pkru) = saved_host_pkru {
                 unsafe { crate::mpk::write_pkru(host_pkru) };
             }
+            drop(_cont_boundary);
+            drop(_shared_mem_guards);
             ACTIVE_FIBER.with(|slot| slot.set(prev_fiber));
         }
         self.release_rooted_args();
-        // Dropping `self.stack` / `self.win_os_fiber` frees/returns the fiber stack before `run_state`.
-        self.stack.take();
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        self.win_os_fiber.take();
-        self.run_state.take();
+        let unwound_cleanly = !self.started
+            || self.completed
+            || self.run_state.as_ref().is_none_or(|rs| rs.ctrl.finished);
+        if unwound_cleanly {
+            // Dropping `self.stack` / `self.win_os_fiber` frees/returns the fiber stack before `run_state`.
+            self.stack.take();
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            {
+                self.win_os_fiber.take();
+                self.win_thread_fiber.take();
+            }
+            self.run_state.take();
+        } else {
+            // Never free a fiber stack while `StoreState::gc_stack_chain` / `ActiveWasmFrame` may
+            // still point into it.
+            std::mem::forget(self.stack.take());
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            {
+                std::mem::forget(self.win_os_fiber.take());
+                self.win_thread_fiber.take();
+            }
+            std::mem::forget(self.run_state.take());
+        }
     }
 }
 
@@ -1664,5 +1836,60 @@ mod tests {
                 "floor {floor:#x} must stay <= hi ({hi:#x}) for req={req_stack} max={max_wasm}"
             );
         }
+    }
+
+    #[test]
+    fn win_thread_fiber_lease_refcounts_overlapping_acquisitions_without_premature_revert() {
+        let mut state = WinThreadFiberLeaseState::EMPTY;
+        let mut convert_calls = 0usize;
+        let mut revert_calls = 0usize;
+
+        // First lease converts OS thread to fiber.
+        let f1 = state
+            .acquire::<()>(
+                || false,
+                || unreachable!(),
+                || {
+                    convert_calls += 1;
+                    Ok(0x1000)
+                },
+            )
+            .unwrap();
+        assert_eq!(f1, 0x1000);
+        assert_eq!(convert_calls, 1);
+
+        // Second overlapping lease reuses the existing fiber without syscalls.
+        let f2 = state
+            .acquire::<()>(|| unreachable!(), || unreachable!(), || unreachable!())
+            .unwrap();
+        assert_eq!(f2, 0x1000);
+        assert_eq!(convert_calls, 1);
+
+        // Releasing first lease (FIFO or LIFO) MUST NOT revert the thread while second is live.
+        state.release(|| revert_calls += 1);
+        assert_eq!(revert_calls, 0);
+        assert_eq!(state.active_leases, 1);
+
+        // Releasing final lease reverts thread to non-fiber cleanly.
+        state.release(|| revert_calls += 1);
+        assert_eq!(revert_calls, 1);
+        assert_eq!(state, WinThreadFiberLeaseState::EMPTY);
+
+        // Pre-existing fiber thread: never converts and never reverts on final release.
+        let f3 = state
+            .acquire::<()>(|| true, || Ok(0x2000), || unreachable!())
+            .unwrap();
+        assert_eq!(f3, 0x2000);
+        state.release(|| revert_calls += 1);
+        assert_eq!(revert_calls, 1);
+        assert_eq!(state, WinThreadFiberLeaseState::EMPTY);
+
+        // Failed conversion leaves state clean.
+        assert!(
+            state
+                .acquire::<&str>(|| false, || unreachable!(), || Err("oom"))
+                .is_err()
+        );
+        assert_eq!(state, WinThreadFiberLeaseState::EMPTY);
     }
 }

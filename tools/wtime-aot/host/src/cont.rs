@@ -61,9 +61,52 @@ thread_local! {
 }
 
 #[inline]
-fn current_cont_fiber() -> Option<*mut ContFiber> {
+pub(crate) fn current_cont_fiber() -> Option<*mut ContFiber> {
     let ptr = ACTIVE_CONT_FIBER.with(Cell::get);
     if ptr.is_null() { None } else { Some(ptr) }
+}
+
+#[inline]
+fn current_cont_fiber_for_store(store_ptr: *mut StoreInner) -> Option<*mut ContFiber> {
+    let ptr = current_cont_fiber()?;
+    if unsafe { (*ptr).store_ptr } == store_ptr {
+        Some(ptr)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn replace_active_cont_fiber(ptr: *mut ContFiber) -> *mut ContFiber {
+    ACTIVE_CONT_FIBER.with(|slot| slot.replace(ptr))
+}
+
+#[inline]
+pub(crate) fn set_active_cont_fiber(ptr: *mut ContFiber) {
+    ACTIVE_CONT_FIBER.with(|slot| slot.set(ptr));
+}
+
+/// RAII delimiter blocking Wasm `suspend`/`switch` from bubbling across a Rust host callback
+/// boundary onto an enclosing continuation fiber.
+///
+/// Saves and clears thread-local `ACTIVE_CONT_FIBER` on entry and restores it on drop, so:
+/// - Re-entering Wasm inside a host callback cannot capture or detach the outer continuation;
+/// - A fresh nested `resume` started inside the callback still works within its own delimited
+///   prompt chain without seeing the outer prompt chain.
+pub(crate) struct ContBoundaryGuard(*mut ContFiber);
+
+impl ContBoundaryGuard {
+    #[inline]
+    pub(crate) fn enter() -> Self {
+        Self(replace_active_cont_fiber(std::ptr::null_mut()))
+    }
+}
+
+impl Drop for ContBoundaryGuard {
+    #[inline]
+    fn drop(&mut self) {
+        set_active_cont_fiber(self.0);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -195,6 +238,7 @@ pub(crate) struct ContSlot {
     pub(crate) cont_cid: u32,
     pub(crate) bound_words: Vec<u64>,
     pub(crate) bound_traced_indices: Vec<usize>,
+    pub(crate) bound_cont_indices: Vec<usize>,
     pub(crate) body: ContBody,
 }
 
@@ -205,6 +249,7 @@ pub(crate) enum ContRoot {
 }
 struct ContSlotEntry {
     generation: u32,
+    last_cont_cid: u32,
     slot: Option<ContSlot>,
 }
 
@@ -232,9 +277,21 @@ impl ContArena {
         self.live_count > 0
     }
 
+    /// Returns the canonical continuation type ID for `handle` when the slot's generation still
+    /// matches (including after the continuation has been consumed, before the slot is reused).
     #[inline]
-    pub(crate) fn cont_type_of(&self, handle: u64) -> Option<u32> {
-        self.get(handle).map(|s| s.cont_cid)
+    pub(crate) fn cont_type_of_including_consumed(&self, handle: u64) -> Option<u32> {
+        let (idx, gen_id) = Self::decode_handle(handle)?;
+        let entry = self.slots.get(idx)?;
+        if entry.generation != gen_id {
+            return None;
+        }
+        Some(
+            entry
+                .slot
+                .as_ref()
+                .map_or(entry.last_cont_cid, |s| s.cont_cid),
+        )
     }
 
     #[inline]
@@ -249,6 +306,11 @@ impl ContArena {
             return None;
         }
         Some((idx, gen_id))
+    }
+
+    #[inline]
+    fn encode_handle(idx: usize, gen_id: u32) -> u64 {
+        ((gen_id as u64) << 32) | ((idx as u64) + 1)
     }
 
     #[inline]
@@ -268,16 +330,26 @@ impl ContArena {
 
     pub(crate) fn insert(&mut self, slot: ContSlot) -> u64 {
         let is_suspended = matches!(slot.body, ContBody::Suspended(_));
-        let (idx, gen_id) = if let Some(idx) = self.free_indices.pop() {
+        let cont_cid = slot.cont_cid;
+        let mut reuse_idx = None;
+        while let Some(idx) = self.free_indices.pop() {
+            if self.slots[idx].generation < u32::MAX {
+                reuse_idx = Some(idx);
+                break;
+            }
+        }
+        let (idx, gen_id) = if let Some(idx) = reuse_idx {
             let entry = &mut self.slots[idx];
-            let next_gen = entry.generation.wrapping_add(1);
-            entry.generation = if next_gen == 0 { 1 } else { next_gen };
+            entry.generation += 1;
+            entry.last_cont_cid = cont_cid;
             entry.slot = Some(slot);
             (idx, entry.generation)
         } else {
             let idx = self.slots.len();
+            assert!(idx < u32::MAX as usize, "ContArena slot table overflow");
             self.slots.push(ContSlotEntry {
                 generation: 1,
+                last_cont_cid: cont_cid,
                 slot: Some(slot),
             });
             (idx, 1)
@@ -286,7 +358,7 @@ impl ContArena {
         if is_suspended {
             self.live_suspended_fibers += 1;
         }
-        ((gen_id as u64) << 32) | ((idx as u64) + 1)
+        Self::encode_handle(idx, gen_id)
     }
 
     pub(crate) fn take(&mut self, handle: u64) -> Option<ContSlot> {
@@ -300,8 +372,46 @@ impl ContArena {
         if matches!(slot.body, ContBody::Suspended(_)) {
             self.live_suspended_fibers = self.live_suspended_fibers.saturating_sub(1);
         }
-        self.free_indices.push(idx);
+        if entry.generation < u32::MAX {
+            self.free_indices.push(idx);
+        }
         Some(slot)
+    }
+
+    /// Removes every live continuation whose handle is not in `live_handles`, returning
+    /// `(reclaimed_total, dead_suspended_fibers)` for cooperative unwind.
+    #[allow(clippy::vec_box)]
+    pub(crate) fn take_unreachable(
+        &mut self,
+        live_handles: &std::collections::HashSet<u64>,
+    ) -> (usize, Vec<Box<ContFiber>>) {
+        if self.live_count == 0 {
+            return (0, Vec::new());
+        }
+        let mut reclaimed = 0usize;
+        let mut dead_suspended = Vec::new();
+        for (idx, entry) in self.slots.iter_mut().enumerate() {
+            if entry.slot.is_none() {
+                continue;
+            }
+            let handle = Self::encode_handle(idx, entry.generation);
+            if live_handles.contains(&handle) {
+                continue;
+            }
+            let Some(slot) = entry.slot.take() else {
+                continue;
+            };
+            reclaimed += 1;
+            self.live_count = self.live_count.saturating_sub(1);
+            if let ContBody::Suspended(fiber) = slot.body {
+                self.live_suspended_fibers = self.live_suspended_fibers.saturating_sub(1);
+                dead_suspended.push(fiber);
+            }
+            if entry.generation < u32::MAX {
+                self.free_indices.push(idx);
+            }
+        }
+        (reclaimed, dead_suspended)
     }
 
     /// Traces all GC/Extern roots in live continuations' `bound_words` and all suspended
@@ -381,6 +491,34 @@ unsafe fn trace_suspended_fiber_chain(
             chain_ptr = node.prev_chain;
         }
         fiber_ptr = fiber.bubbled_child;
+    }
+}
+
+/// Visits every suspended Wasm stack segment belonging to `fiber_ptr` (and any captured bubbled
+/// child fibers), yielding `(paused_ret_rsp, stop_rsp, stack_lo, stack_hi)`.
+pub(crate) unsafe fn visit_suspended_fiber_segments(
+    mut fiber_ptr: *const ContFiber,
+    mut visit: impl FnMut(u64, u64, usize, usize),
+) {
+    while !fiber_ptr.is_null() {
+        let fiber = unsafe { &*fiber_ptr };
+        if !fiber.is_suspended {
+            break;
+        }
+        let lo = fiber.ctrl.stack_lo;
+        let hi = fiber.ctrl.stack_hi;
+        if fiber.paused_ret_rsp != 0 && fiber.saved_walk_stop_rsp != 0 {
+            visit(fiber.paused_ret_rsp, fiber.saved_walk_stop_rsp, lo, hi);
+        }
+        let mut chain_ptr = fiber.detached_chain_head;
+        while chain_ptr != 0 {
+            let node = unsafe { *(chain_ptr as *const GcStackChainNode) };
+            if node.outer_paused_ret_rsp != 0 && node.outer_stop_rsp != 0 {
+                visit(node.outer_paused_ret_rsp, node.outer_stop_rsp, lo, hi);
+            }
+            chain_ptr = node.prev_chain;
+        }
+        fiber_ptr = fiber.bubbled_child.cast_const();
     }
 }
 
@@ -508,6 +646,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
                 false
             };
             let _mpk_escape = crate::mpk::PkeyHostEscapeGuard::enter(inner.mpk_pkey());
+            let _cont_boundary = ContBoundaryGuard::enter();
             let res = unsafe {
                 (&*cb_ptr)(
                     inner as *mut StoreInner,
@@ -516,6 +655,7 @@ fn run_cont_fiber_body(fiber_ptr: *mut ContFiber) {
                     rets.as_mut_ptr(),
                 )
             };
+            drop(_cont_boundary);
             drop(_mpk_escape);
             let inner = unsafe { &mut *store_ptr };
             if fuel_was_active {
@@ -717,6 +857,7 @@ extern "C" fn cont_fiber_entry(fiber_ptr: *mut ContFiber) -> ! {
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 unsafe extern "system" fn win_cont_fiber_entry(param: *mut std::ffi::c_void) {
+    crate::signal::ensure_fiber_stack_guarantee();
     let fiber_ptr = param.cast::<ContFiber>();
     let f = unsafe { &mut *fiber_ptr };
     let max_wasm_stack = unsafe { (*f.store_ptr).engine.config().max_wasm_stack };
@@ -976,6 +1117,10 @@ fn switch_into_child(
         }
     }
 
+    let _shared_mem_guards = {
+        let store = unsafe { &*store_ptr };
+        crate::memory::SharedMemoryReadGuards::acquire(&store.shared_memories)
+    };
     let child_ptr = child as *mut ContFiber;
     let child_ctrl_ptr = std::ptr::addr_of_mut!(child.ctrl);
     let prev_active_fiber = replace_active_fiber(child_ctrl_ptr);
@@ -985,6 +1130,7 @@ fn switch_into_child(
 
     ACTIVE_CONT_FIBER.with(|slot| slot.set(prev_active_cont));
     set_active_fiber(prev_active_fiber);
+    drop(_shared_mem_guards);
 
     // Re-borrow `store` cleanly after returning from the child fiber.
     {
@@ -1059,7 +1205,8 @@ fn suspend_current_cont_fiber(
     bubbled_child: *mut ContFiber,
     exit: FiberExit,
 ) -> ResumeMsg {
-    let fiber_ptr = current_cont_fiber().expect("suspend_current_cont_fiber outside cont fiber");
+    let fiber_ptr = current_cont_fiber_for_store(store_ptr)
+        .expect("suspend_current_cont_fiber outside matching Store cont fiber");
     let root_frame = {
         let store = unsafe { &mut *store_ptr };
         let fiber = unsafe { &mut *fiber_ptr };
@@ -1149,7 +1296,7 @@ fn suspend_current_cont_fiber(
 
 /// Cooperatively unwinds a suspended continuation fiber (and any nested bubbled child fibers) so
 /// every `ActiveWasmFrame`, `Drop` guard, and `PooledFiberStack` / `WinOsFiber` cleans up cleanly.
-fn abort_cont_fiber(store_ptr: *mut StoreInner, fiber: &mut ContFiber) {
+pub(crate) fn abort_cont_fiber(store_ptr: *mut StoreInner, fiber: &mut ContFiber) {
     if fiber.ctrl.finished {
         return;
     }
@@ -1281,6 +1428,20 @@ fn is_traced_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
                     )
                 })
             }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_cont_val_type(infos: &[CanonTypeInfo], vt: WValType) -> bool {
+    match vt {
+        WValType::Ref(rt) => match rt.heap {
+            WHeapType::Cont | WHeapType::NoCont => true,
+            WHeapType::Defined(idx) | WHeapType::ExactDefined(idx) => infos
+                .get(idx.0 as usize)
+                .is_some_and(|info| matches!(info.composite, CanonComposite::Cont { .. })),
             _ => false,
         },
         _ => false,
@@ -1488,6 +1649,7 @@ fn handle_cont_new(
         cont_cid,
         bound_words: Vec::new(),
         bound_traced_indices: Vec::new(),
+        bound_cont_indices: Vec::new(),
         body: ContBody::Start {
             func_ref: fr,
             rets_words,
@@ -1553,6 +1715,8 @@ fn handle_cont_bind(
     for &vt in prefix_params {
         if is_traced_val_type(&store.types_snapshot, vt) {
             slot.bound_traced_indices.push(base_word + rel_word);
+        } else if is_cont_val_type(&store.types_snapshot, vt) {
+            slot.bound_cont_indices.push(base_word + rel_word);
         }
         rel_word += val_type_words(vt);
     }
@@ -1735,7 +1899,7 @@ fn handle_cont_resume(
     };
 
     let mut prompt = ActivePrompt {
-        parent: current_cont_fiber()
+        parent: current_cont_fiber_for_store(store_ptr)
             .map(|f| unsafe { (*f).parent_prompt })
             .unwrap_or(std::ptr::null()),
         handlers_ptr: handlers.as_ptr(),
@@ -1809,6 +1973,7 @@ fn handle_cont_resume(
                         cont_cid: suspended_cont_cid,
                         bound_words: Vec::new(),
                         bound_traced_indices: Vec::new(),
+                        bound_cont_indices: Vec::new(),
                         body: ContBody::Suspended(active_child),
                     });
                     let n = payload_words.len();
@@ -1822,7 +1987,7 @@ fn handle_cont_resume(
                 }
 
                 // Not handled here: bubble up to enclosing prompt (or trap if outermost).
-                if current_cont_fiber().is_none() {
+                if current_cont_fiber_for_store(store_ptr).is_none() {
                     abort_cont_fiber(store_ptr, active_child.as_mut());
                     drop(active_child);
                     let store = unsafe { &mut *store_ptr };
@@ -1838,7 +2003,7 @@ fn handle_cont_resume(
                         payload_words,
                     },
                 );
-                if let Some(cur_f) = current_cont_fiber() {
+                if let Some(cur_f) = current_cont_fiber_for_store(store_ptr) {
                     prompt.parent = unsafe { (*cur_f).parent_prompt };
                 }
                 match msg {
@@ -1894,6 +2059,7 @@ fn handle_cont_resume(
                             cont_cid: out_cont_cid,
                             bound_words: Vec::new(),
                             bound_traced_indices: Vec::new(),
+                            bound_cont_indices: Vec::new(),
                             body: ContBody::Suspended(active_child),
                         });
                         switch_args.push(k_self);
@@ -1917,7 +2083,7 @@ fn handle_cont_resume(
                 }
 
                 // Not handled here: bubble `switch` up to enclosing prompt!
-                if current_cont_fiber().is_none() {
+                if current_cont_fiber_for_store(store_ptr).is_none() {
                     abort_cont_fiber(store_ptr, active_child.as_mut());
                     drop(active_child);
                     let store = unsafe { &mut *store_ptr };
@@ -1935,7 +2101,7 @@ fn handle_cont_resume(
                         switch_args,
                     },
                 );
-                if let Some(cur_f) = current_cont_fiber() {
+                if let Some(cur_f) = current_cont_fiber_for_store(store_ptr) {
                     prompt.parent = unsafe { (*cur_f).parent_prompt };
                 }
                 match msg {
@@ -1961,7 +2127,7 @@ fn handle_cont_suspend(
 ) -> u64 {
     let (result_words, payload_words) = {
         let store = unsafe { &mut *store_ptr };
-        let Some(cur_fiber) = current_cont_fiber() else {
+        let Some(cur_fiber) = current_cont_fiber_for_store(store_ptr) else {
             return trap_with_trap(store, Trap::UnhandledTag, caller_ret_rsp);
         };
         let parent_prompt = unsafe { (*cur_fiber).parent_prompt };
@@ -2032,7 +2198,7 @@ fn handle_cont_switch(
         if !store.conts.is_live(target_handle) {
             return trap_with_trap(store, Trap::ContinuationAlreadyConsumed, caller_ret_rsp);
         }
-        let Some(cur_fiber) = current_cont_fiber() else {
+        let Some(cur_fiber) = current_cont_fiber_for_store(store_ptr) else {
             return trap_with_trap(store, Trap::UnhandledTag, caller_ret_rsp);
         };
         let parent_prompt = unsafe { (*cur_fiber).parent_prompt };
@@ -2099,5 +2265,56 @@ fn handle_cont_switch(
             u64::from(INTERNAL_EXN_SIGNAL)
         }
         ResumeMsg::Abort => u64::from(TRAP_CONT_ABORT),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_slot(cid: u32) -> ContSlot {
+        ContSlot {
+            cont_cid: cid,
+            bound_words: Vec::new(),
+            bound_traced_indices: Vec::new(),
+            bound_cont_indices: Vec::new(),
+            body: ContBody::Start {
+                func_ref: StoreFuncRef {
+                    code_ptr: std::ptr::null(),
+                    ctx_ptr: std::ptr::null_mut(),
+                    canon_type_id: 0,
+                    host_func_id: u32::MAX,
+                },
+                rets_words: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn cont_arena_retires_slot_at_u32_max_generation_instead_of_wrapping() {
+        let mut arena = ContArena::new();
+        let h1 = arena.insert(dummy_slot(7));
+        assert_eq!(h1, ContArena::encode_handle(0, 1));
+        assert!(arena.is_live(h1));
+
+        // Simulate a heavily recycled slot reaching generation `u32::MAX`.
+        arena.slots[0].generation = u32::MAX;
+        let max_handle = ContArena::encode_handle(0, u32::MAX);
+        assert!(arena.is_live(max_handle));
+        assert!(!arena.is_live(h1));
+
+        // Consuming the `u32::MAX` slot must retire it (never pushing back to `free_indices`).
+        let taken = arena.take(max_handle);
+        assert!(taken.is_some());
+        assert!(!arena.is_live(max_handle));
+        assert!(arena.free_indices.is_empty());
+        assert_eq!(arena.cont_type_of_including_consumed(max_handle), Some(7));
+
+        // Next allocation MUST open a fresh slot (index 1), never resurrecting generation 1 on slot 0.
+        let h_next = arena.insert(dummy_slot(9));
+        assert_eq!(h_next, ContArena::encode_handle(1, 1));
+        assert!(arena.is_live(h_next));
+        assert!(!arena.is_live(h1));
+        assert!(!arena.is_live(max_handle));
     }
 }

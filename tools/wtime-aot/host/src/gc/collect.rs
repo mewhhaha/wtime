@@ -16,6 +16,7 @@ use crate::types::{CanonComposite, CanonTypeInfo};
 use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use wtime_aot::x64::module::{
     GC_HDR_KIND_ARRAY, GC_HDR_KIND_INTERNAL_EXTERN, GC_HDR_KIND_STRUCT, GcStorageKind,
@@ -119,10 +120,14 @@ struct Collector<'a> {
     /// Optional scan worklist for objects promoted into free-list holes (below `to_scan`).
     scan_worklist: Option<&'a mut Vec<u64>>,
     /// Active Old-gen hardware write-watch view when incremental marking is in progress.
-    write_watch: Option<(usize, usize, usize, usize)>,
+    write_watch: Option<(usize, usize, usize, usize, usize)>,
     /// When incremental marking is active during Minor GC, records `(new_ptr, obj_bytes, is_weak)`
     /// for every promoted Young object so it is immediately marked black/gray-at-birth.
     inc_promoted: Option<&'a mut Vec<(u64, usize, bool)>>,
+    /// When incremental marking is active during Minor GC, tracks free-list addresses allocated
+    /// inside `[old_base .. inc_initial_old_alloc)` so SATB page backups skip them.
+    inc_newly_allocated_old: Option<&'a mut HashSet<u64>>,
+    inc_initial_old_alloc: u64,
     /// Total live bytes evacuated into `to_old` during this collection.
     promoted_bytes: usize,
     /// `Some(...)` on Compacting Major GC (tracks live host `ExternRef` slots); `None` on Minor GC.
@@ -192,6 +197,11 @@ impl<'a> Collector<'a> {
             None
         };
         let new_ptr = if let Some(p) = from_free_list {
+            if let Some(newly) = self.inc_newly_allocated_old.as_deref_mut()
+                && p < self.inc_initial_old_alloc
+            {
+                newly.insert(p);
+            }
             if let Some(wl) = self.scan_worklist.as_deref_mut() {
                 wl.push(p);
             }
@@ -205,9 +215,10 @@ impl<'a> Collector<'a> {
             self.to_alloc += obj_bytes;
             p
         };
-        if let Some((old_start, old_len, card_start, card_len)) = self.write_watch {
+        if let Some((slot_idx, old_start, old_len, card_start, card_len)) = self.write_watch {
             unsafe {
                 crate::signal::unprotect_gc_write_watch_range(
+                    slot_idx,
                     old_start,
                     old_len,
                     card_start,
@@ -618,7 +629,9 @@ pub(super) unsafe fn collect_minor_gc(
     let mut scan_worklist = std::mem::take(&mut store.gc.gc_scan_worklist);
     scan_worklist.clear();
     let inc_mark_active = store.gc.mark_phase_active;
+    let inc_initial_old_alloc = store.gc.inc_initial_old_alloc;
     let write_watch = store.gc.active_write_watch_view();
+    let mut inc_newly_allocated_old = std::mem::take(&mut store.gc.inc_newly_allocated_old);
     let mut inc_promoted: Vec<(u64, usize, bool)> = Vec::new();
     let mut inc_dirty_cards_local: Vec<usize> = Vec::new();
 
@@ -637,6 +650,8 @@ pub(super) unsafe fn collect_minor_gc(
         scan_worklist: Some(&mut scan_worklist),
         write_watch,
         inc_promoted: inc_mark_active.then_some(&mut inc_promoted),
+        inc_newly_allocated_old: inc_mark_active.then_some(&mut inc_newly_allocated_old),
+        inc_initial_old_alloc,
         promoted_bytes: 0,
         extern_live: None,
         from_weak_tables: &young_weak_tables,
@@ -748,6 +763,63 @@ pub(super) unsafe fn collect_minor_gc(
 
     // 3. Drain Cheney BFS for newly promoted Young objects `[old_alloc_before .. to_alloc)`.
     unsafe { col.scan_to_completion() };
+
+    // 3b. If incremental marking is active with pre-write SATB page backups, evacuate any Young
+    //     Nursery pointers recorded in newly backed-up Old pages BEFORE Nursery is reset so SATB
+    //     Remark never sees a stale Nursery address.
+    if inc_mark_active
+        && let Some(slot_idx) = store.gc.inc_write_watch_slot
+        && store.gc.inc_backup_page_sz > 0
+        && !store.gc.inc_backup_buf.is_empty()
+    {
+        let page_sz = store.gc.inc_backup_page_sz;
+        let mut cursor = store.gc.inc_backup_nursery_valid_from;
+        loop {
+            let (saved_count, _) = crate::signal::gc_write_watch_saved_progress(slot_idx);
+            if cursor >= saved_count {
+                break;
+            }
+            for bi in cursor..saved_count {
+                let page_base = store.gc.inc_saved_page_addrs[bi].load(Ordering::Acquire);
+                if page_base == 0 {
+                    continue;
+                }
+                let page_bytes = &store.gc.inc_backup_buf[bi * page_sz..(bi + 1) * page_sz];
+                let mut young_words = Vec::new();
+                {
+                    let newly_ref = col
+                        .inc_newly_allocated_old
+                        .as_deref()
+                        .expect("inc_newly_allocated_old active");
+                    unsafe {
+                        visit_backup_page_snapshot_fields(
+                            col.infos,
+                            col.to_card_first_obj,
+                            old_space_start,
+                            old_base,
+                            inc_initial_old_alloc,
+                            newly_ref,
+                            col.live_weak_table_set,
+                            page_base,
+                            page_bytes,
+                            |_| true,
+                            |w| {
+                                if w != 0 && (w & 1) == 0 && col.in_from(w) {
+                                    young_words.push(w);
+                                }
+                            },
+                        );
+                    }
+                }
+                for w in young_words {
+                    let _ = unsafe { col.evacuate(w) };
+                }
+                unsafe { col.scan_to_completion() };
+            }
+            cursor = saved_count;
+        }
+        store.gc.inc_backup_nursery_valid_from = cursor;
+    }
 
     // 4. Ephemeron + WeakMap fixed-point loop (Old pointers are assumed live in Minor GC).
     let scan_ephemerons = store.gc.ephemerons_may_have_young && !store.gc.ephemerons.is_empty();
@@ -909,6 +981,7 @@ pub(super) unsafe fn collect_minor_gc(
     let _ = col;
     drop(types_snap);
 
+    store.gc.inc_newly_allocated_old = inc_newly_allocated_old;
     store.gc.old_card_first_obj = card_first_obj;
     store.gc.old_free_lists = old_free_lists;
     scan_worklist.clear();
@@ -1102,6 +1175,8 @@ unsafe fn collect_major_copying(
         scan_worklist: None,
         write_watch: None,
         inc_promoted: None,
+        inc_newly_allocated_old: None,
+        inc_initial_old_alloc: 0,
         promoted_bytes: 0,
         extern_live: Some(&mut extern_live),
         from_weak_tables: &prev_old_weak_table_set,
@@ -1914,30 +1989,76 @@ unsafe fn start_incremental_mark(store: &mut StoreInner, gc_call_ret_rsp: u64) {
         .resize(store.gc.extern_arena.len(), false);
     store.gc.inc_mark_old_is_b = old_is_b;
     store.gc.inc_dirty_all_cards = false;
-    store.gc.inc_interrupt_arm_count = store.interrupt.arm_count();
+    store.gc.inc_initial_old_alloc = old_alloc;
+    store.gc.inc_initial_extern_len = store.gc.extern_arena.len();
+    store.gc.inc_newly_allocated_old.clear();
+    store.gc.inc_backup_nursery_valid_from = 0;
 
-    // Arm hardware page write-watch over active committed Old Space prefix `[old_space_start .. used)`.
+    // Arm hardware page write-watch + pre-allocated SATB pre-write page backup buffer over
+    // active committed Old Space prefix `[old_space_start .. used)`.
     let used_aligned = if old_alloc > old_base {
         page_extent((old_alloc as usize) - old_space_start).min(*store.gc.old_commit_mut(old_is_b))
     } else {
         0
     };
     if used_aligned > 0 {
+        let page_sz = crate::memory::host_page_size().max(4096);
+        let watched_pages = used_aligned / page_sz;
+        let bitmap_words = watched_pages.div_ceil(64);
+        const MAX_SATB_BACKUP_BYTES: usize = 1024 * 1024;
+        let max_backup_pages = (MAX_SATB_BACKUP_BYTES / page_sz).max(16);
+        let backup_cap = watched_pages.min(max_backup_pages);
+
+        store.gc.inc_backup_page_sz = page_sz;
+        store.gc.inc_page_saved_bitmap.clear();
+        store
+            .gc
+            .inc_page_saved_bitmap
+            .resize_with(bitmap_words, || AtomicU64::new(0));
+        store.gc.inc_backup_buf = vec![0u8; backup_cap.saturating_mul(page_sz)];
+        store.gc.inc_saved_page_addrs.clear();
+        store
+            .gc
+            .inc_saved_page_addrs
+            .resize_with(backup_cap, || AtomicUsize::new(0));
+
+        let backup = crate::signal::GcWriteWatchBackup {
+            page_saved_bitmap_ptr: store.gc.inc_page_saved_bitmap.as_ptr(),
+            page_saved_bitmap_len: store.gc.inc_page_saved_bitmap.len(),
+            backup_buf_ptr: store.gc.inc_backup_buf.as_mut_ptr(),
+            saved_page_addrs_ptr: store.gc.inc_saved_page_addrs.as_ptr(),
+            backup_capacity: backup_cap,
+        };
         let card_start = store.gc.card_table_start(old_is_b);
         let card_len = *store.gc.old_card_commit_mut(old_is_b);
-        if let Some(slot_idx) = unsafe {
-            crate::signal::arm_gc_write_watch(old_space_start, used_aligned, card_start, card_len)
-        } {
+        let (slot_opt, baseline) = unsafe {
+            store.interrupt.arm_gc_write_watch(
+                old_space_start,
+                used_aligned,
+                card_start,
+                card_len,
+                backup,
+            )
+        };
+        store.gc.inc_prot_change_count = baseline;
+        if let Some(slot_idx) = slot_opt {
             store.gc.inc_write_watch_slot = Some(slot_idx);
             store.gc.inc_write_watch_len = used_aligned;
         } else {
             store.gc.inc_write_watch_slot = None;
             store.gc.inc_write_watch_len = 0;
             store.gc.inc_dirty_all_cards = true;
+            store.gc.inc_page_saved_bitmap.clear();
+            store.gc.inc_backup_buf = Vec::new();
+            store.gc.inc_saved_page_addrs.clear();
         }
     } else {
         store.gc.inc_write_watch_slot = None;
         store.gc.inc_write_watch_len = 0;
+        store.gc.inc_prot_change_count = store.interrupt.prot_change_count();
+        store.gc.inc_page_saved_bitmap.clear();
+        store.gc.inc_backup_buf = Vec::new();
+        store.gc.inc_saved_page_addrs.clear();
     }
 
     store.gc.mark_phase_active = true;
@@ -2076,6 +2197,167 @@ pub(crate) unsafe fn incremental_mark_step(
     Ok(true)
 }
 
+/// Visits every mark-start Old object `p < inc_initial_old_alloc` overlapping
+/// `[page_base .. page_base + page_bytes.len())` (skipping free blocks, WeakMap tables, and
+/// objects allocated into free-list holes after `start_incremental_mark`), invoking
+/// `visit_word(old_word)` for each traced `GcRef`/`ExternRef` field whose address lies inside the
+/// backed-up page.
+#[allow(clippy::too_many_arguments)]
+unsafe fn visit_backup_page_snapshot_fields(
+    infos: &[CanonTypeInfo],
+    card_first_obj: &[u16],
+    old_space_start: usize,
+    old_base: u64,
+    inc_initial_old_alloc: u64,
+    inc_newly_allocated_old: &HashSet<u64>,
+    weak_table_set: &HashSet<u64>,
+    page_base: usize,
+    page_bytes: &[u8],
+    mut should_scan_obj: impl FnMut(u64) -> bool,
+    mut visit_word: impl FnMut(u64),
+) {
+    let page_sz = page_bytes.len();
+    let page_end = page_base.saturating_add(page_sz);
+    let limit = inc_initial_old_alloc.min(page_end as u64);
+    if (page_base as u64) >= inc_initial_old_alloc || limit <= old_base {
+        return;
+    }
+    let first_card = page_base.saturating_sub(old_space_start) >> CARD_SHIFT;
+    let mut start_p: Option<u64> = None;
+
+    if first_card > 0 && (page_base as u64) > old_base {
+        let mut prev_c = first_card;
+        while prev_c > 0 {
+            prev_c -= 1;
+            let off = card_first_obj.get(prev_c).copied().unwrap_or(u16::MAX);
+            if off != u16::MAX {
+                let mut p = (old_space_start + (prev_c << CARD_SHIFT)) as u64 + u64::from(off);
+                while p < page_base as u64 && p < inc_initial_old_alloc {
+                    let hdr = unsafe { *(p as *const u64) };
+                    let sz = unsafe { object_or_free_size(infos, p, hdr) };
+                    let end = p + sz;
+                    if end > page_base as u64 {
+                        start_p = Some(p);
+                        break;
+                    }
+                    p = end;
+                }
+                break;
+            }
+        }
+    }
+
+    let mut cur = match start_p {
+        Some(p) => p,
+        None => {
+            let mut found = None;
+            let last_card = (limit as usize - 1).saturating_sub(old_space_start) >> CARD_SHIFT;
+            for ci in first_card..=last_card {
+                let off = card_first_obj.get(ci).copied().unwrap_or(u16::MAX);
+                if off != u16::MAX {
+                    let p = (old_space_start + (ci << CARD_SHIFT)) as u64 + u64::from(off);
+                    if p < limit {
+                        found = Some(p);
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some(p) => p,
+                None => return,
+            }
+        }
+    };
+
+    let read_backup_word = |field_addr: u64| -> Option<u64> {
+        let addr = field_addr as usize;
+        if addr >= page_base && addr.saturating_add(8) <= page_end {
+            let rel = addr - page_base;
+            Some(u64::from_ne_bytes(
+                page_bytes[rel..rel + 8].try_into().unwrap(),
+            ))
+        } else {
+            None
+        }
+    };
+
+    while cur < limit {
+        let hdr = unsafe { *(cur as *const u64) };
+        let kind = (hdr as u32) & 6;
+        let sz = unsafe { object_or_free_size(infos, cur, hdr) };
+        let next = cur + sz;
+        if kind != GC_HDR_KIND_FREE
+            && !inc_newly_allocated_old.contains(&cur)
+            && next > page_base as u64
+            && should_scan_obj(cur)
+        {
+            match kind {
+                GC_HDR_KIND_STRUCT => {
+                    let cid = (hdr as u32) >> 3;
+                    if let CanonComposite::Struct {
+                        gc_ref_mask,
+                        ext_ref_mask,
+                        refs_inline,
+                        gc_ref_offs,
+                        ext_ref_offs,
+                        ..
+                    } = &infos[cid as usize].composite
+                    {
+                        if *refs_inline {
+                            let mut mask = *gc_ref_mask | *ext_ref_mask;
+                            while mask != 0 {
+                                let slot = mask.trailing_zeros();
+                                mask &= mask - 1;
+                                if let Some(w) = read_backup_word(cur + 8 + u64::from(slot) * 8) {
+                                    visit_word(w);
+                                }
+                            }
+                        } else {
+                            for &off in gc_ref_offs {
+                                if let Some(w) = read_backup_word(cur + u64::from(off)) {
+                                    visit_word(w);
+                                }
+                            }
+                            for &off in ext_ref_offs {
+                                if let Some(w) = read_backup_word(cur + u64::from(off)) {
+                                    visit_word(w);
+                                }
+                            }
+                        }
+                    }
+                }
+                GC_HDR_KIND_ARRAY => {
+                    let cid = (hdr as u32) >> 3;
+                    let len = unsafe { *((cur + 4) as *const u32) } as u64;
+                    if let CanonComposite::Array { elem, .. } = &infos[cid as usize].composite
+                        && matches!(elem, GcStorageKind::GcRef | GcStorageKind::ExternRef)
+                        && (weak_table_set.is_empty() || !weak_table_set.contains(&cur))
+                    {
+                        let elems_start = cur + 8;
+                        let start_i = (page_base as u64)
+                            .saturating_sub(elems_start)
+                            .div_ceil(8)
+                            .min(len);
+                        let end_i = ((page_end as u64).saturating_sub(elems_start) / 8).min(len);
+                        for i in start_i..end_i {
+                            if let Some(w) = read_backup_word(elems_start + i * 8) {
+                                visit_word(w);
+                            }
+                        }
+                    }
+                }
+                GC_HDR_KIND_INTERNAL_EXTERN => {
+                    if let Some(w) = read_backup_word(cur + 8) {
+                        visit_word(w);
+                    }
+                }
+                _ => {}
+            }
+        }
+        cur = next;
+    }
+}
+
 /// Rescans every marked Old-gen object starting in or straddling into dirty card `card_idx`
 /// during incremental GC's final STW Remark phase.
 unsafe fn remark_scan_dirty_old_card(
@@ -2154,16 +2436,26 @@ unsafe fn collect_major_mark_sweep_inner(
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
     // Disarm any active hardware write-watch first so Old Space pages are writable for Remark/Sweep.
     let mut interrupt_changed = false;
+    let mut satb_saved_pages = 0usize;
+    let mut satb_overflowed = false;
     if resume_incremental {
         if let Some(slot_idx) = store.gc.inc_write_watch_slot.take() {
             let old_start = store.gc.old_space_start(store.gc.inc_mark_old_is_b);
             let old_len = store.gc.inc_write_watch_len;
-            unsafe {
-                crate::signal::disarm_gc_write_watch(slot_idx, old_start, old_len);
-            }
+            let (saved, overflowed, final_prot) = unsafe {
+                store
+                    .interrupt
+                    .disarm_gc_write_watch(slot_idx, old_start, old_len)
+            };
+            satb_saved_pages = saved;
+            satb_overflowed = overflowed;
+            interrupt_changed = final_prot != store.gc.inc_prot_change_count;
+        } else {
+            interrupt_changed =
+                store.interrupt.prot_change_count() != store.gc.inc_prot_change_count;
         }
         store.gc.inc_write_watch_len = 0;
-        interrupt_changed = store.interrupt.arm_count() != store.gc.inc_interrupt_arm_count;
+        store.interrupt.restore_all_rw();
     }
 
     let old_is_b = store.gc.old_active_is_b;
@@ -2226,13 +2518,56 @@ unsafe fn collect_major_mark_sweep_inner(
     } else {
         Vec::new()
     };
-    let dirty_all_cards = if resume_incremental {
-        let flag = store.gc.inc_dirty_all_cards || interrupt_changed;
+    let (
+        dirty_all_cards,
+        satb_conservative_all,
+        inc_initial_old_alloc,
+        inc_initial_extern_len,
+        inc_newly_allocated_old,
+        inc_backup_page_sz,
+        inc_backup_buf,
+        inc_saved_page_addrs,
+        inc_backup_nursery_valid_from,
+    ) = if resume_incremental {
+        let fallback_no_watch = store.gc.inc_dirty_all_cards;
+        let dirty_flag = fallback_no_watch || interrupt_changed;
+        let satb_conservative = fallback_no_watch || satb_overflowed;
+        let init_alloc = store.gc.inc_initial_old_alloc;
+        let init_ext = store.gc.inc_initial_extern_len;
+        let newly_alloc = std::mem::take(&mut store.gc.inc_newly_allocated_old);
+        let page_sz = store.gc.inc_backup_page_sz;
+        let backup_buf = std::mem::take(&mut store.gc.inc_backup_buf);
+        let saved_addrs = std::mem::take(&mut store.gc.inc_saved_page_addrs);
+        let nursery_valid_from = store.gc.inc_backup_nursery_valid_from;
+        store.gc.inc_page_saved_bitmap.clear();
         store.gc.inc_dirty_all_cards = false;
+        store.gc.inc_initial_old_alloc = 0;
+        store.gc.inc_initial_extern_len = 0;
+        store.gc.inc_backup_nursery_valid_from = 0;
         store.gc.mark_phase_active = false;
-        flag
+        (
+            dirty_flag,
+            satb_conservative,
+            init_alloc,
+            init_ext,
+            newly_alloc,
+            page_sz,
+            backup_buf,
+            saved_addrs,
+            nursery_valid_from,
+        )
     } else {
-        false
+        (
+            false,
+            false,
+            0,
+            0,
+            HashSet::new(),
+            0,
+            Vec::new(),
+            Vec::new(),
+            0,
+        )
     };
 
     // Collect every card currently dirty in `card_table` for STW Remark before clearing cards.
@@ -2345,6 +2680,106 @@ unsafe fn collect_major_mark_sweep_inner(
 
     // ---- 2. Drain strong mark worklist ----
     unsafe { col.drain_worklist() };
+
+    // ---- 2b. Incremental Yuasa SATB Guest Deletion Barrier Replay ----
+    // Replay pre-write Old page snapshots for every marked mark-start Old object whose page was
+    // written during the incremental mark phase, preserving snapshot-at-the-beginning reachability
+    // for Old-to-Old edges overwritten by guest Wasm stores.
+    if resume_incremental {
+        if satb_conservative_all {
+            let limit = inc_initial_old_alloc.min(col.old_alloc);
+            let mut cur = old_base;
+            while cur < limit {
+                let hdr = unsafe { *(cur as *const u64) };
+                let sz = unsafe { object_or_free_size(col.infos, cur, hdr) };
+                if ((hdr as u32) & 6) != GC_HDR_KIND_FREE && !inc_newly_allocated_old.contains(&cur)
+                {
+                    let _ = unsafe { col.mark_or_evacuate(cur) };
+                }
+                cur += sz;
+            }
+            for (idx, slot) in store
+                .gc
+                .extern_arena
+                .iter()
+                .enumerate()
+                .take(inc_initial_extern_len)
+            {
+                if slot.data.is_some()
+                    && let Some(flag) = col.extern_live.get_mut(idx)
+                {
+                    *flag = true;
+                }
+            }
+            unsafe { col.drain_worklist() };
+        } else if satb_saved_pages > 0 && inc_backup_page_sz > 0 && !inc_backup_buf.is_empty() {
+            let max_slots = satb_saved_pages
+                .min(inc_saved_page_addrs.len())
+                .min(inc_backup_buf.len() / inc_backup_page_sz);
+            let mut scanned_backup_objs: HashSet<(usize, u64)> = HashSet::new();
+            let mut discovered_words: Vec<(u64, bool)> = Vec::new();
+            loop {
+                discovered_words.clear();
+                for (bi, addr_slot) in inc_saved_page_addrs.iter().enumerate().take(max_slots) {
+                    let page_base = addr_slot.load(Ordering::Acquire);
+                    if page_base == 0 {
+                        continue;
+                    }
+                    let page_bytes =
+                        &inc_backup_buf[bi * inc_backup_page_sz..(bi + 1) * inc_backup_page_sz];
+                    let allow_nursery = bi >= inc_backup_nursery_valid_from;
+                    unsafe {
+                        visit_backup_page_snapshot_fields(
+                            col.infos,
+                            col.scratch_card_first_obj,
+                            old_space_start,
+                            old_base,
+                            inc_initial_old_alloc,
+                            &inc_newly_allocated_old,
+                            col.prev_old_weak_tables,
+                            page_base,
+                            page_bytes,
+                            |p| col.is_old_marked(p) && scanned_backup_objs.insert((bi, p)),
+                            |w| {
+                                if w != 0 && (w & 1) == 0 {
+                                    discovered_words.push((w, allow_nursery));
+                                }
+                            },
+                        );
+                    }
+                }
+                let mut marked_any = false;
+                for &(w, allow_nursery) in &discovered_words {
+                    if col.in_old(w) {
+                        let hdr = unsafe { *(w as *const u64) };
+                        if ((hdr as u32) & 6) != GC_HDR_KIND_FREE
+                            && !inc_newly_allocated_old.contains(&w)
+                        {
+                            if !col.is_old_marked(w) {
+                                marked_any = true;
+                            }
+                            let _ = unsafe { col.mark_or_evacuate(w) };
+                        }
+                    } else if allow_nursery && col.in_nursery(w) {
+                        if unsafe { col.is_alive(w).is_none() } {
+                            marked_any = true;
+                        }
+                        let _ = unsafe { col.mark_or_evacuate(w) };
+                    } else {
+                        col.mark_extern_word(w);
+                    }
+                }
+                if marked_any {
+                    unsafe { col.drain_worklist() };
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    drop(inc_backup_buf);
+    drop(inc_saved_page_addrs);
+    drop(inc_newly_allocated_old);
 
     // ---- 3. Ephemeron + WeakMap Table Fixed-Point Loop ----
     for e in &mut store.gc.ephemerons {
@@ -2731,6 +3166,452 @@ unsafe fn collect_major_mark_sweep_inner(
     Ok(())
 }
 
+#[inline]
+fn is_cont_heap_type(infos: &[CanonTypeInfo], heap: wtime_types::HeapType) -> bool {
+    match heap {
+        wtime_types::HeapType::Cont | wtime_types::HeapType::NoCont => true,
+        wtime_types::HeapType::Defined(idx) | wtime_types::HeapType::ExactDefined(idx) => infos
+            .get(idx.0 as usize)
+            .is_some_and(|info| matches!(info.composite, CanonComposite::Cont { .. })),
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_cont_val_type(infos: &[CanonTypeInfo], vt: wtime_types::ValType) -> bool {
+    matches!(vt, wtime_types::ValType::Ref(rt) if is_cont_heap_type(infos, rt.heap))
+}
+
+#[inline]
+fn is_cont_storage_type(infos: &[CanonTypeInfo], st: wtime_types::StorageType) -> bool {
+    matches!(st, wtime_types::StorageType::Val(vt) if is_cont_val_type(infos, vt))
+}
+
+#[inline]
+fn is_local_cont_val_type(
+    infos: &[CanonTypeInfo],
+    local_to_global: &[u32],
+    vt: wtime_types::ValType,
+) -> bool {
+    match vt {
+        wtime_types::ValType::Ref(rt) => match rt.heap {
+            wtime_types::HeapType::Cont | wtime_types::HeapType::NoCont => true,
+            wtime_types::HeapType::Defined(idx) | wtime_types::HeapType::ExactDefined(idx) => {
+                local_to_global
+                    .get(idx.0 as usize)
+                    .and_then(|&cid| infos.get(cid as usize))
+                    .is_some_and(|info| matches!(info.composite, CanonComposite::Cont { .. }))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+struct ContLivenessTracer<'a> {
+    infos: &'a [CanonTypeInfo],
+    old_base: u64,
+    old_alloc: u64,
+    nursery_base: u64,
+    nursery_end: u64,
+    old_weak_table_set: &'a HashSet<u64>,
+    young_weak_tables: &'a HashSet<u64>,
+    visited_gc: HashSet<u64>,
+    gc_worklist: Vec<u64>,
+    live_weak_tables: Vec<u64>,
+    live_weak_table_set: HashSet<u64>,
+    live_conts: HashSet<u64>,
+    cont_worklist: Vec<u64>,
+}
+
+impl ContLivenessTracer<'_> {
+    #[inline]
+    fn in_old(&self, ptr: u64) -> bool {
+        (ptr & 7) == 0 && ptr >= self.old_base && ptr < self.old_alloc
+    }
+
+    #[inline]
+    fn in_nursery(&self, ptr: u64) -> bool {
+        (ptr & 7) == 0 && ptr >= self.nursery_base && ptr < self.nursery_end
+    }
+
+    fn mark_gc_word(&mut self, v: u64) -> bool {
+        if v == 0 || (v & 1) != 0 {
+            return false;
+        }
+        if self.in_old(v) {
+            let hdr = unsafe { *(v as *const u64) };
+            if ((hdr as u32) & 6) == GC_HDR_KIND_FREE {
+                return false;
+            }
+            if self.visited_gc.insert(v) {
+                self.gc_worklist.push(v);
+                if !self.old_weak_table_set.is_empty()
+                    && self.old_weak_table_set.contains(&v)
+                    && self.live_weak_table_set.insert(v)
+                {
+                    self.live_weak_tables.push(v);
+                }
+                return true;
+            }
+        } else if self.in_nursery(v) && self.visited_gc.insert(v) {
+            self.gc_worklist.push(v);
+            if !self.young_weak_tables.is_empty()
+                && self.young_weak_tables.contains(&v)
+                && self.live_weak_table_set.insert(v)
+            {
+                self.live_weak_tables.push(v);
+            }
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn mark_cont_word(&mut self, conts: &crate::cont::ContArena, v: u64) -> bool {
+        if v != 0 && conts.is_live(v) && self.live_conts.insert(v) {
+            self.cont_worklist.push(v);
+            return true;
+        }
+        false
+    }
+
+    unsafe fn scan_gc_object(&mut self, obj: u64, conts: &crate::cont::ContArena) {
+        let hdr = unsafe { *(obj as *const u64) };
+        match (hdr as u32) & 6 {
+            GC_HDR_KIND_STRUCT => {
+                let cid = (hdr as u32) >> 3;
+                if let CanonComposite::Struct {
+                    fields,
+                    gc_ref_mask,
+                    refs_inline,
+                    gc_ref_offs,
+                    ..
+                } = &self.infos[cid as usize].composite
+                {
+                    if *refs_inline {
+                        let mut mask = *gc_ref_mask;
+                        while mask != 0 {
+                            let slot = mask.trailing_zeros();
+                            mask &= mask - 1;
+                            let v = unsafe { *((obj + 8 + u64::from(slot) * 8) as *const u64) };
+                            self.mark_gc_word(v);
+                        }
+                    } else {
+                        for &off in gc_ref_offs {
+                            let v = unsafe { *((obj + u64::from(off)) as *const u64) };
+                            self.mark_gc_word(v);
+                        }
+                    }
+                    for f in fields {
+                        if f.storage == GcStorageKind::OtherRef
+                            && is_cont_storage_type(self.infos, f.wasm_storage)
+                        {
+                            let v = unsafe { *((obj + u64::from(f.offset)) as *const u64) };
+                            self.mark_cont_word(conts, v);
+                        }
+                    }
+                }
+            }
+            GC_HDR_KIND_ARRAY => {
+                let cid = (hdr as u32) >> 3;
+                let len = unsafe { *((obj + 4) as *const u32) } as u64;
+                if let CanonComposite::Array {
+                    elem, wasm_storage, ..
+                } = &self.infos[cid as usize].composite
+                {
+                    let is_weak = !self.live_weak_table_set.is_empty()
+                        && self.live_weak_table_set.contains(&obj);
+                    if !is_weak {
+                        match *elem {
+                            GcStorageKind::GcRef => {
+                                for i in 0..len {
+                                    let v = unsafe { *((obj + 8 + i * 8) as *const u64) };
+                                    self.mark_gc_word(v);
+                                }
+                            }
+                            GcStorageKind::OtherRef
+                                if is_cont_storage_type(self.infos, *wasm_storage) =>
+                            {
+                                for i in 0..len {
+                                    let v = unsafe { *((obj + 8 + i * 8) as *const u64) };
+                                    self.mark_cont_word(conts, v);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl GcTracer for ContLivenessTracer<'_> {
+    #[inline]
+    unsafe fn trace_slot(&mut self, slot: *mut u64) {
+        let v = unsafe { *slot };
+        self.mark_gc_word(v);
+    }
+
+    #[inline]
+    fn nursery_range(&self) -> (u64, u64) {
+        (self.nursery_base, self.nursery_end)
+    }
+
+    #[inline]
+    unsafe fn evacuate_nursery_word(&mut self, ptr: u64) -> u64 {
+        self.mark_gc_word(ptr);
+        ptr
+    }
+}
+
+/// Reclaims unreachable stack-switching continuations (and cooperatively unwinds their suspended
+/// fiber stacks) when invoked at top-level with zero active Wasm stack frames.
+///
+/// Compiled Wasm safepoints classify `contref` as `OtherRef` (not traced on active Wasm frames),
+/// so sweeping is strictly gated to top-level host calls (`Store::gc` / `StoreContextMut::gc`)
+/// where every live continuation must be reachable from Store globals, tables, GC structs/arrays,
+/// exceptions, or transitively from another reachable continuation.
+pub(crate) fn reclaim_unreachable_continuations(store: &mut StoreInner) -> usize {
+    if store.conts.is_empty()
+        || store.active_entry_instance.is_some()
+        || store.state.gc_stack_chain != 0
+        || store.state.gc_walk_stop_rsp != 0
+        || crate::fiber::current_fiber_control().is_some()
+        || crate::cont::current_cont_fiber().is_some()
+    {
+        return 0;
+    }
+
+    store.drain_dropped_owned_roots();
+    store.interrupt.restore_all_rw();
+    store.sync_type_descs();
+    store.sync_pinned_code_ranges();
+
+    let types_snap = Arc::clone(&store.types_snapshot);
+    let old_base = store.gc.active_old_base();
+    let old_alloc = store.gc.old_alloc_ptr;
+    let nursery_base = store.gc.nursery_base();
+    let nursery_end = store.state.gc_alloc_ptr;
+
+    let live_conts = {
+        let mut tracer = ContLivenessTracer {
+            infos: &types_snap,
+            old_base,
+            old_alloc,
+            nursery_base,
+            nursery_end,
+            old_weak_table_set: &store.gc.old_weak_table_set,
+            young_weak_tables: &store.gc.young_weak_tables,
+            visited_gc: HashSet::new(),
+            gc_worklist: Vec::new(),
+            live_weak_tables: Vec::new(),
+            live_weak_table_set: HashSet::new(),
+            live_conts: HashSet::new(),
+            cont_worklist: Vec::new(),
+        };
+
+        // 1. Seed from all non-continuation Store roots (globals, elem buffers, tables, host roots, exceptions).
+        for inst in &store.instances {
+            let ctx_ptr = inst.ctx_buf.as_ptr();
+            let local_to_global = &inst.module.inner.local_type_to_global_canon;
+            for &(_gi, vt, _mutable, off, is_traced) in &inst.module.inner.meta.defined_globals {
+                if off < 0 {
+                    continue;
+                }
+                let word = unsafe { *(ctx_ptr.offset(off as isize).cast::<u64>()) };
+                if is_traced {
+                    tracer.mark_gc_word(word);
+                } else if is_local_cont_val_type(&types_snap, local_to_global, vt) {
+                    tracer.mark_cont_word(&store.conts, word);
+                }
+            }
+            if !inst.elem_buf.is_null() {
+                let elem_dropped_base = inst
+                    .module
+                    .inner
+                    .meta
+                    .elem_dropped_off
+                    .map(|off| unsafe { ctx_ptr.offset(off as isize) });
+                for &(seg_idx, byte_off, count) in &inst.module.inner.meta.passive_gc_elem_ranges {
+                    let dropped =
+                        elem_dropped_base.is_some_and(|p| unsafe { *p.add(seg_idx as usize) != 0 });
+                    if dropped {
+                        continue;
+                    }
+                    let base = unsafe { inst.elem_buf.offset(byte_off as isize).cast::<u64>() };
+                    for i in 0..count {
+                        let word = unsafe { *base.add(i as usize) };
+                        tracer.mark_gc_word(word);
+                    }
+                }
+            }
+        }
+
+        for g in &store.standalone_globals {
+            if g.is_traced {
+                tracer.mark_gc_word(g.cell[0]);
+            } else if is_cont_val_type(&types_snap, g._ty.content().to_wasm()) {
+                tracer.mark_cont_word(&store.conts, g.cell[0]);
+            }
+        }
+
+        for tbl in &store.tables {
+            if tbl.desc.cur_len == 0 || tbl.desc.ptr.is_null() {
+                continue;
+            }
+            let slice =
+                unsafe { std::slice::from_raw_parts(tbl.desc.ptr, tbl.desc.cur_len as usize) };
+            if tbl.is_traced {
+                for &w in slice {
+                    tracer.mark_gc_word(w);
+                }
+            } else if is_cont_heap_type(&types_snap, tbl.ty.element().to_wasm().heap) {
+                for &w in slice {
+                    tracer.mark_cont_word(&store.conts, w);
+                }
+            }
+        }
+
+        for slot in &store.gc.host_roots {
+            if slot.alive && !slot.is_exn {
+                tracer.mark_gc_word(slot.value);
+            }
+        }
+
+        for exn in &store.gc.exn_objects {
+            for &(foff, _is_ext) in &exn.traced_fields {
+                let word = unsafe { *(exn.ptr.offset(foff as isize).cast::<u64>()) };
+                tracer.mark_gc_word(word);
+            }
+            if let Some(tag_info) = store
+                .tags
+                .iter()
+                .find(|t| t.global_tag_id == exn.global_tag_id)
+            {
+                for (&(_, foff, _), pty) in tag_info.fields.iter().zip(&tag_info.param_types) {
+                    if is_cont_val_type(&types_snap, pty.to_wasm()) {
+                        let word = unsafe { *(exn.ptr.offset(foff as isize).cast::<u64>()) };
+                        tracer.mark_cont_word(&store.conts, word);
+                    }
+                }
+            }
+        }
+
+        // 2. Fixed-point over GC objects, reachable continuations (bound args + suspended stacks),
+        //    and ephemerons/WeakMaps.
+        let mut pc_cache = [SafepointPcCacheEntry {
+            ret_pc: 0,
+            range_idx: 0,
+            entry_idx: 0,
+        }; 64];
+        let mut activated_ephemerons = vec![false; store.gc.ephemerons.len()];
+        loop {
+            let mut progressed = false;
+            while let Some(obj) = tracer.gc_worklist.pop() {
+                progressed = true;
+                unsafe { tracer.scan_gc_object(obj, &store.conts) };
+            }
+            while let Some(handle) = tracer.cont_worklist.pop() {
+                progressed = true;
+                let Some(slot) = store.conts.get(handle) else {
+                    continue;
+                };
+                for &wi in &slot.bound_traced_indices {
+                    if let Some(&w) = slot.bound_words.get(wi) {
+                        tracer.mark_gc_word(w);
+                    }
+                }
+                for &wi in &slot.bound_cont_indices {
+                    if let Some(&w) = slot.bound_words.get(wi) {
+                        tracer.mark_cont_word(&store.conts, w);
+                    }
+                }
+                if let crate::cont::ContBody::Suspended(ref fiber) = slot.body {
+                    unsafe {
+                        crate::cont::visit_suspended_fiber_segments(
+                            fiber.as_ref() as *const crate::cont::ContFiber,
+                            |paused_ret_rsp, stop_rsp, stack_lo, stack_hi| {
+                                tracer.walk_stack_segment(
+                                    &store.pinned_code_ranges,
+                                    &mut pc_cache,
+                                    paused_ret_rsp,
+                                    stop_rsp,
+                                );
+                                // Conservatively scan the active suspended stack frame slice for
+                                // `contref` locals/saved registers (unlisted in SafepointsV3).
+                                let scan_lo = if stack_lo != 0 {
+                                    paused_ret_rsp.saturating_sub(64).max(stack_lo as u64)
+                                } else {
+                                    paused_ret_rsp
+                                };
+                                let scan_hi = if stack_hi != 0 {
+                                    stop_rsp.min(stack_hi as u64)
+                                } else {
+                                    stop_rsp
+                                };
+                                let mut p = (scan_lo + 7) & !7;
+                                while p.saturating_add(8) <= scan_hi {
+                                    let w = *(p as *const u64);
+                                    tracer.mark_cont_word(&store.conts, w);
+                                    p += 8;
+                                }
+                            },
+                        );
+                    }
+                }
+            }
+            for (i, e) in store.gc.ephemerons.iter().enumerate() {
+                if !e.live || activated_ephemerons[i] {
+                    continue;
+                }
+                if tracer.visited_gc.contains(&e.owner) && tracer.visited_gc.contains(&e.key) {
+                    activated_ephemerons[i] = true;
+                    if e.value != 0 && (e.value & 1) == 0 && tracer.mark_gc_word(e.value) {
+                        progressed = true;
+                    }
+                }
+            }
+            let mut ti = 0usize;
+            while ti < tracer.live_weak_tables.len() {
+                let arr_ptr = tracer.live_weak_tables[ti];
+                ti += 1;
+                let len = unsafe { *((arr_ptr + 4) as *const u32) } as usize;
+                for p in 0..(len / 2) {
+                    let k = unsafe { *((arr_ptr + 8 + (p * 16) as u64) as *const u64) };
+                    if k == 0 {
+                        continue;
+                    }
+                    let key_live = (k & 1) != 0 || tracer.visited_gc.contains(&k);
+                    if key_live {
+                        let v = unsafe { *((arr_ptr + 8 + (p * 16 + 8) as u64) as *const u64) };
+                        if v != 0 && (v & 1) == 0 && tracer.mark_gc_word(v) {
+                            progressed = true;
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        tracer.live_conts
+    };
+
+    let (reclaimed, dead_suspended) = store.conts.take_unreachable(&live_conts);
+    if reclaimed > 0 {
+        store.gc.abort_incremental_mark();
+    }
+    let store_ptr = store as *mut StoreInner;
+    for mut fiber in dead_suspended {
+        crate::cont::abort_cont_fiber(store_ptr, &mut fiber);
+        drop(fiber);
+    }
+    reclaimed
+}
+
 #[cfg(test)]
 mod gc_nextgen_tests {
     use crate::{
@@ -2945,5 +3826,145 @@ mod gc_nextgen_tests {
             .unwrap()
             .unwrap();
         assert_eq!(a_tbl.get(&mut scope, 127).unwrap().i32(), Some(44));
+    }
+
+    #[test]
+    fn host_init_allocations_do_not_push_recycled_old_bytes_into_satb_buffer() {
+        let mut cfg = Config::new();
+        cfg.collector(Collector::Copying)
+            .wasm_gc(true)
+            .gc_heap_initial_size(512 * 1024)
+            .incremental_gc_marking(false);
+        let engine = Engine::new(&cfg).unwrap();
+        let mut store = Store::new(&engine, ());
+
+        let i64_arr_ty = ArrayType::new(
+            &engine,
+            FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+        );
+        let i64_arr_pre = ArrayRefPre::new(&store, i64_arr_ty);
+        let ref_arr_ty = ArrayType::new(
+            &engine,
+            FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+        );
+        let ref_arr_pre = ArrayRefPre::new(&store, ref_arr_ty);
+        let node_ty = StructType::new(
+            &engine,
+            [
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+            ],
+        )
+        .unwrap();
+        let node_pre = StructRefPre::new(&store, node_ty);
+
+        // 1. Place a live Old struct containing an invalid header bit-pattern (`kind == 4`) inside
+        //    its payload at `+8`, so any bogus Old-aligned SATB pointer pointing to `anchor + 8`
+        //    would immediately crash STW Remark if mistakenly pushed into `satb_buffer`.
+        let anchor = StructRef::new(
+            &mut store,
+            &node_pre,
+            &[Val::I64(0xdead_beef_0000_0004u64 as i64), Val::AnyRef(None)],
+        )
+        .unwrap()
+        .to_owned_rooted(&mut store)
+        .unwrap();
+        // Extra Old chain so `gc_incremental_step(1)` leaves `mark_phase_active == true`.
+        let mut keep = Vec::new();
+        for i in 0..32 {
+            let n = StructRef::new(&mut store, &node_pre, &[Val::I64(i), Val::AnyRef(None)])
+                .unwrap()
+                .to_owned_rooted(&mut store)
+                .unwrap();
+            keep.push(n);
+        }
+        store.gc(None).unwrap();
+
+        let bogus_interior_old_ptr = {
+            let mut scope = RootScope::new(&mut store);
+            let a = anchor.to_rooted(&mut scope);
+            let raw = a.read_abi_word(&scope.store.inner).unwrap();
+            raw + 8
+        };
+        assert_eq!(bogus_interior_old_ptr & 7, 0);
+
+        // 2. Allocate two large (>= 32 KiB) Old-space i64 arrays filled with `bogus_interior_old_ptr`,
+        //    plus a trailing live Old sentinel so sweeping turns both i64 arrays into interior
+        //    free-list holes (still holding `bogus_interior_old_ptr` bytes in Old Space!).
+        {
+            let mut scope = RootScope::new(&mut store);
+            let _poison1 = ArrayRef::new(
+                &mut scope,
+                &i64_arr_pre,
+                &Val::I64(bogus_interior_old_ptr as i64),
+                5 * 1024, // 40 KiB > LARGE_OBJECT_THRESHOLD
+            )
+            .unwrap();
+            let _poison2 = ArrayRef::new(
+                &mut scope,
+                &i64_arr_pre,
+                &Val::I64(bogus_interior_old_ptr as i64),
+                5 * 1024,
+            )
+            .unwrap();
+        }
+        let tail_sentinel = ArrayRef::new(&mut store, &i64_arr_pre, &Val::I64(1), 5 * 1024)
+            .unwrap()
+            .to_owned_rooted(&mut store)
+            .unwrap();
+        store.gc(None).unwrap();
+        assert!(
+            store.gc_old_free_bytes() >= 64 * 1024,
+            "expected recycled Old free-list blocks holding stale bytes"
+        );
+
+        // 3. Start incremental marking (pausing mid-mark).
+        assert!(
+            !store.gc_incremental_step(1).unwrap(),
+            "incremental mark must remain active"
+        );
+        assert!(store.inner.gc.mark_phase_active);
+
+        // 4. Allocate `ArrayRef::new` (non-zero init), `ArrayRef::new_fixed`, and `StructRef::new`
+        //    into recycled Old Space during active incremental marking.
+        let mut scope = RootScope::new(&mut store);
+        let anchor_val: Val = anchor.to_rooted(&mut scope).to_anyref().into();
+        let arr_init = ArrayRef::new(&mut scope, &ref_arr_pre, &anchor_val, 4 * 1024 + 16).unwrap();
+        let fixed_elems = vec![anchor_val; 4 * 1024 + 16];
+        let arr_fixed = ArrayRef::new_fixed(&mut scope, &ref_arr_pre, &fixed_elems).unwrap();
+        let s_new = StructRef::new(&mut scope, &node_pre, &[Val::I64(77), anchor_val]).unwrap();
+
+        assert!(
+            scope.store.inner.gc.satb_buffer.is_empty(),
+            "fresh host allocations must never push recycled Old storage into satb_buffer"
+        );
+        let arr_init = arr_init.to_owned_rooted(&mut scope).unwrap();
+        let arr_fixed = arr_fixed.to_owned_rooted(&mut scope).unwrap();
+        let s_new = s_new.to_owned_rooted(&mut scope).unwrap();
+        drop(scope);
+
+        // 5. Complete STW Remark + Sweep cleanly without crashing on `bogus_interior_old_ptr`.
+        while !store.gc_incremental_step(64).unwrap() {}
+        assert!(!store.inner.gc.mark_phase_active);
+
+        // 6. Verify all allocated objects remain valid and intact.
+        let mut scope = RootScope::new(&mut store);
+        assert_eq!(
+            arr_init.to_rooted(&mut scope).len(&scope).unwrap(),
+            4 * 1024 + 16
+        );
+        assert_eq!(
+            arr_fixed.to_rooted(&mut scope).len(&scope).unwrap(),
+            4 * 1024 + 16
+        );
+        assert_eq!(
+            s_new
+                .to_rooted(&mut scope)
+                .field(&mut scope, 0)
+                .unwrap()
+                .i64(),
+            Some(77)
+        );
+        let _ = (keep, tail_sentinel);
     }
 }

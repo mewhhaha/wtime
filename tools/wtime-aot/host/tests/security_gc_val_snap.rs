@@ -766,3 +766,142 @@ fn numeric_caller_callbacks_pop_temporary_root_scopes() {
         "all temporary ExternRefs created in numeric Caller callbacks must be reclaimed"
     );
 }
+
+#[test]
+fn shared_memory_restore_rejects_larger_destination_without_mutating_roots_or_bytes() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let mut config = Config::new();
+    config.wasm_threads(true).wasm_gc(true);
+    let engine = Engine::new(&config).unwrap();
+    let module = module(
+        &engine,
+        r#"(module
+            (import "env" "shared" (memory 1 4 shared))
+            (func (export "write") (param i32 i32)
+                (i32.atomic.store (local.get 0) (local.get 1)))
+            (func (export "read") (param i32) (result i32)
+                (i32.atomic.load (local.get 0)))
+            (func (export "grow") (param i32) (result i32)
+                (memory.grow (local.get 0))))"#,
+    );
+
+    // 1. Capture a 1-page snapshot from `src`.
+    let sm_src = SharedMemory::new(&engine, MemoryType::shared(1, 4)).unwrap();
+    let mut src = Store::new(&engine, ());
+    let src_inst =
+        Instance::new(&mut src, &module, &[Extern::SharedMemory(sm_src.clone())]).unwrap();
+    src_inst
+        .get_typed_func::<(i32, i32), ()>(&mut src, "write")
+        .unwrap()
+        .call(&mut src, (0, 0x1111_2222))
+        .unwrap();
+    let snap_1p = src.capture_snapshot::<Rooted<EqRef>>(&[]).unwrap();
+
+    // 2. Destination has a 2-page SharedMemory with distinct sentinels and a live Rooted value.
+    let sm_dst = SharedMemory::new(&engine, MemoryType::shared(1, 4)).unwrap();
+    let mut dst = Store::new(&engine, ());
+    let dst_inst =
+        Instance::new(&mut dst, &module, &[Extern::SharedMemory(sm_dst.clone())]).unwrap();
+    let dst_write = dst_inst
+        .get_typed_func::<(i32, i32), ()>(&mut dst, "write")
+        .unwrap();
+    let dst_read = dst_inst
+        .get_typed_func::<i32, i32>(&mut dst, "read")
+        .unwrap();
+    let dst_grow = dst_inst
+        .get_typed_func::<i32, i32>(&mut dst, "grow")
+        .unwrap();
+
+    assert_eq!(dst_grow.call(&mut dst, 1).unwrap(), 1);
+    assert_eq!(sm_dst.size(), 2);
+    dst_write.call(&mut dst, (0, 0x3333_4444)).unwrap();
+    dst_write.call(&mut dst, (65_536, 0x5555_6666)).unwrap();
+
+    let live_root = AnyRef::from_i31(&mut dst, I31::new_i32(42).unwrap());
+
+    // 3. Restoring a 1-page snapshot into a 2-page SharedMemory MUST fail cleanly without
+    //    expiring live roots or modifying destination memory!
+    let err = dst
+        .restore_snapshot(&snap_1p)
+        .expect_err("restore_snapshot must reject larger destination SharedMemory");
+    assert!(
+        err.to_string().contains("larger") || err.to_string().contains("cannot shrink"),
+        "unexpected error for larger destination SharedMemory: {err}"
+    );
+    assert_eq!(sm_dst.size(), 2);
+    assert_eq!(live_root.as_i31(&dst).unwrap().unwrap().get_i32(), 42);
+    assert_eq!(dst_read.call(&mut dst, 0).unwrap(), 0x3333_4444);
+    assert_eq!(dst_read.call(&mut dst, 65_536).unwrap(), 0x5555_6666);
+
+    // 4. Verify atomic word in page 1 was untouched.
+    let page1_word = unsafe {
+        AtomicU32::from_ptr(sm_dst.data_ptr().add(65_536).cast::<u32>()).load(Ordering::Acquire)
+    };
+    assert_eq!(page1_word, 0x5555_6666);
+}
+
+#[test]
+fn shared_memory_concurrent_guest_atomics_and_snapshot_capture_restore_are_synchronized() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let mut config = Config::new();
+    config.wasm_threads(true);
+    let engine = Engine::new(&config).unwrap();
+    let module = module(
+        &engine,
+        r#"(module
+            (import "env" "shared" (memory 1 2 shared))
+            (func (export "bump") (param $iters i32) (result i32)
+                (local $i i32)
+                (local $last i32)
+                (loop $lp
+                    (if (i32.lt_s (local.get $i) (local.get $iters))
+                        (then
+                            (local.set $last (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+                            (i32.atomic.store (i32.const 64) (local.get $last))
+                            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                            (br $lp))))
+                (i32.atomic.load (i32.const 0)))
+        )"#,
+    );
+
+    let shared = SharedMemory::new(&engine, MemoryType::shared(1, 2)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let engine_w = engine.clone();
+    let module_w = module.clone();
+    let shared_w = shared.clone();
+    let stop_w = Arc::clone(&stop);
+
+    let worker = std::thread::spawn(move || {
+        let mut store = Store::new(&engine_w, ());
+        let inst = Instance::new(&mut store, &module_w, &[Extern::SharedMemory(shared_w)]).unwrap();
+        let bump = inst.get_typed_func::<i32, i32>(&mut store, "bump").unwrap();
+        let mut calls = 0u32;
+        while !stop_w.load(Ordering::Acquire) || calls < 16 {
+            let v = bump.call(&mut store, 64).unwrap();
+            assert!(v >= 0);
+            calls = calls.saturating_add(1);
+        }
+    });
+
+    let mut snap_store = Store::new(&engine, ());
+    let _snap_inst = Instance::new(
+        &mut snap_store,
+        &module,
+        &[Extern::SharedMemory(shared.clone())],
+    )
+    .unwrap();
+
+    for _ in 0..24 {
+        let snap = snap_store.capture_snapshot::<Rooted<EqRef>>(&[]).unwrap();
+        snap_store.restore_snapshot(&snap).unwrap();
+    }
+
+    stop.store(true, Ordering::Release);
+    worker.join().unwrap();
+}
