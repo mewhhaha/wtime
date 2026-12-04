@@ -37,6 +37,7 @@ struct CliOptions {
     fuel: Option<u64>,
     epoch_ms: Option<u64>,
     net_policy: WasiNetPolicy,
+    tls_ca_certs: Vec<PathBuf>,
     module: PathBuf,
     guest_args: Vec<String>,
 }
@@ -48,6 +49,7 @@ struct ServeOptions {
     envs: Vec<(String, String)>,
     spectre: bool,
     net_policy: WasiNetPolicy,
+    tls_ca_certs: Vec<PathBuf>,
     component: PathBuf,
 }
 
@@ -80,6 +82,7 @@ Options:
   --epoch-ms N            Interrupt guest execution after N milliseconds via epoch deadline
   --allow-net             Allow outbound WASI Preview 2 sockets and HTTP to all hosts
   --allow-loopback        Allow WASI Preview 2 sockets and HTTP strictly to loopback
+  --tls-ca-cert PATH      Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
   -h, --help              Print this help message
   -V, --version           Print version information
 
@@ -87,6 +90,7 @@ Serve Options (`wtime-run serve`):
   --addr HOST:PORT        Bind HTTP/1.1 listener address (default: 127.0.0.1:8080)
   --allow-net             Allow outbound sockets/HTTP from the HTTP handler component
   --allow-loopback        Allow loopback-only outbound sockets/HTTP from the handler
+  --tls-ca-cert PATH      Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
 ";
 
 fn os_to_utf8(context: &str, raw: OsString) -> Result<String, String> {
@@ -214,6 +218,7 @@ where
     let mut envs = Vec::new();
     let mut spectre = false;
     let mut net_policy = WasiNetPolicy::DenyAll;
+    let mut tls_ca_certs = Vec::new();
     let mut component: Option<PathBuf> = None;
 
     while let Some(arg) = iter.next() {
@@ -240,6 +245,20 @@ where
         }
         if arg == OsStr::new("--allow-loopback") {
             net_policy = WasiNetPolicy::AllowLoopbackOnly;
+            continue;
+        }
+        if arg == OsStr::new("--tls-ca-cert") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --tls-ca-cert".to_owned())?;
+            tls_ca_certs.push(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--tls-ca-cert=") {
+            if val.is_empty() {
+                return Err("empty value for --tls-ca-cert".to_owned());
+            }
+            tls_ca_certs.push(PathBuf::from(val));
             continue;
         }
         if arg == OsStr::new("--spectre") {
@@ -303,6 +322,7 @@ where
         envs,
         spectre,
         net_policy,
+        tls_ca_certs,
         component,
     }))
 }
@@ -324,6 +344,7 @@ where
     let mut fuel = None;
     let mut epoch_ms = None;
     let mut net_policy = WasiNetPolicy::DenyAll;
+    let mut tls_ca_certs = Vec::new();
     let mut module: Option<PathBuf> = None;
     let mut guest_args = Vec::new();
 
@@ -365,6 +386,20 @@ where
         }
         if arg == OsStr::new("--allow-loopback") {
             net_policy = WasiNetPolicy::AllowLoopbackOnly;
+            continue;
+        }
+        if arg == OsStr::new("--tls-ca-cert") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --tls-ca-cert".to_owned())?;
+            tls_ca_certs.push(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--tls-ca-cert=") {
+            if val.is_empty() {
+                return Err("empty value for --tls-ca-cert".to_owned());
+            }
+            tls_ca_certs.push(PathBuf::from(val));
             continue;
         }
         if arg == OsStr::new("--dir") {
@@ -445,6 +480,7 @@ where
         fuel,
         epoch_ms,
         net_policy,
+        tls_ca_certs,
         module,
         guest_args,
     }))
@@ -585,9 +621,15 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
             let component = NativeComponent::from_binary(&engine, &wasm_bytes)
                 .map_err(|e| format!("failed to compile `{}`: {e}", opts.module.display()))?;
             let mut linker = NativeComponentLinker::new(&engine);
-            let wasi_cfg = WasiP2Config::new()
+            let mut wasi_cfg = WasiP2Config::new()
                 .with_net_policy(opts.net_policy)
                 .with_host_terminal_detection(true);
+            for path in &opts.tls_ca_certs {
+                let pem = fs::read(path).map_err(|e| {
+                    format!("failed to read --tls-ca-cert `{}`: {e}", path.display())
+                })?;
+                wasi_cfg.allow_tls_root_ca_pem(pem);
+            }
             add_wasi_p2_with_config_to_linker(&mut linker, wasi_cfg, |ctx: &mut WasiHostCtx| ctx)
                 .map_err(|e| format!("failed to register WASI Preview 2 imports: {e}"))?;
             let instance = linker
@@ -629,6 +671,12 @@ fn build_serve_wasi_ctx(
 fn serve_cli(opts: ServeOptions) -> Result<(), String> {
     // Validate and open every configured `--dir`/`--ro-dir` upfront before starting the listener.
     let _ = build_serve_wasi_ctx(&opts.envs, &opts.mounts)?;
+    let mut wasi_cfg = WasiP2Config::new().with_net_policy(opts.net_policy);
+    for path in &opts.tls_ca_certs {
+        let pem = fs::read(path)
+            .map_err(|e| format!("failed to read --tls-ca-cert `{}`: {e}", path.display()))?;
+        wasi_cfg.allow_tls_root_ca_pem(pem);
+    }
 
     let wasm_bytes = fs::read(&opts.component)
         .map_err(|e| format!("failed to read `{}`: {e}", opts.component.display()))?;
@@ -656,7 +704,7 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
     let mounts = opts.mounts;
     let envs = opts.envs;
     let server_cfg = HttpServerConfig {
-        wasi_config: WasiP2Config::new().with_net_policy(opts.net_policy),
+        wasi_config: wasi_cfg,
         ..HttpServerConfig::default()
     };
     serve_wasi_http_fallible(&engine, &component, listener, server_cfg, move || {
@@ -754,6 +802,23 @@ mod tests {
         assert_eq!(opts.epoch_ms, Some(250));
         assert_eq!(opts.module, PathBuf::from("app.wasm"));
         assert_eq!(opts.guest_args, s(&["--guest-flag", "hello"]));
+
+        let tls_action = parse_args(s(&[
+            "--allow-loopback",
+            "--tls-ca-cert",
+            "/tmp/ca1.pem",
+            "--tls-ca-cert=/tmp/ca2.pem",
+            "app.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Run(tls_opts) = tls_action else {
+            panic!("expected Run");
+        };
+        assert_eq!(tls_opts.net_policy, WasiNetPolicy::AllowLoopbackOnly);
+        assert_eq!(
+            tls_opts.tls_ca_certs,
+            vec![PathBuf::from("/tmp/ca1.pem"), PathBuf::from("/tmp/ca2.pem")]
+        );
     }
 
     #[test]
@@ -923,6 +988,7 @@ mod tests {
             envs: Vec::new(),
             spectre: false,
             net_policy: WasiNetPolicy::DenyAll,
+            tls_ca_certs: Vec::new(),
         })
         .unwrap_err();
         assert!(
@@ -941,6 +1007,7 @@ mod tests {
             envs: Vec::new(),
             spectre: false,
             net_policy: WasiNetPolicy::DenyAll,
+            tls_ca_certs: Vec::new(),
         })
         .unwrap_err();
         assert!(

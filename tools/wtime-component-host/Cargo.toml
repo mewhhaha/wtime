@@ -14,8 +14,26 @@ description = "Native AOT WebAssembly Component Model and WASI Preview 2 host ru
 name = "wtime-run"
 path = "src/main.rs"
 
+[features]
+default = []
+tls = [
+    "dep:ring",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:rustls-pemfile",
+    "dep:webpki-roots",
+]
+
 [dependencies]
 wtime-types = { path = "../../crates/wtime-types" }
 wtime-aot-host = { path = "../wtime-aot/host" }
 wtime-wasi-host = { path = "../wtime-wasi-host" }
 wtime-component = { path = "../wtime-component" }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1", optional = true }
+rustls-pemfile = { version = "2", optional = true }
+webpki-roots = { version = "1", optional = true }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem"] }

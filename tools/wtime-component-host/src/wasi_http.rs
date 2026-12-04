@@ -16,11 +16,16 @@
 //!   (`max_http_header_bytes`, default 64 KiB), body size (`max_http_body_bytes`, default 16 MiB),
 //!   in-flight outbound requests (`max_inflight_http_requests`), and connect/I/O timeouts.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::task::Waker;
+use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -29,16 +34,19 @@ use wtime_component::{
     ComponentError, ComponentFuncType, ComponentType, ComponentVal, ResourceHandle, ResourceTypeId,
     ValType, VariantCase, WasiP2Types, fresh_resource_type_id,
 };
-use wtime_wasi_host::WasiHostCtx;
+use wtime_wasi_host::{ReactorInterest, WasiHostCtx};
 
-use crate::async_rt::ComponentCallAsync;
+use crate::async_rt::{
+    AsyncComponentRuntime, ComponentCallAsync, ReactorIoGuard, register_current_tcp_listener,
+    register_current_tcp_stream, schedule_poll_deadline,
+};
 use crate::instance::{NativeComponent, NativeComponentInstance};
 use crate::linker::NativeComponentLinker;
 use crate::resource::{NativeResourceDestructor, component_err};
 use crate::wasi_net::{WasiNetPolicy, WasiP2Config};
 use crate::wasi_p2::{
     MemoryInputStreamBuffer, MemoryOutputStreamBuffer, WasiInputStream, WasiOutputStream,
-    WasiPollable, add_wasi_p2_with_config_to_linker,
+    WasiPollable, add_wasi_p2_with_config_async_to_linker,
 };
 
 type HeaderList = Vec<(String, Vec<u8>)>;
@@ -118,12 +126,20 @@ pub struct HttpServerConfig {
     /// Optional request cap after which [`serve_wasi_http`] returns cleanly (`None` = run until
     /// `shutdown` is signalled).
     pub max_requests: Option<usize>,
-    /// Read timeout per accepted TCP client connection.
+    /// Read timeout per incoming HTTP request.
     pub read_timeout: Duration,
-    /// Write timeout per accepted TCP client connection.
+    /// Write timeout per outgoing HTTP response.
     pub write_timeout: Duration,
     /// Optional cooperative shutdown flag polled by the accept loop.
     pub shutdown: Option<Arc<AtomicBool>>,
+    /// Maximum simultaneous active TCP connections handled by [`serve_wasi_http`] (default: `64`).
+    pub max_concurrent_connections: usize,
+    /// Idle timeout between sequential HTTP/1.1 Keep-Alive requests on an open TCP connection
+    /// before the server closes the connection cleanly (default: `2s`).
+    pub keep_alive_timeout: Duration,
+    /// Maximum sequential HTTP/1.1 Keep-Alive requests served on a single TCP connection before
+    /// sending `Connection: close` (default: `100`).
+    pub max_requests_per_connection: usize,
 }
 
 impl Default for HttpServerConfig {
@@ -134,6 +150,9 @@ impl Default for HttpServerConfig {
             read_timeout: Duration::from_secs(15),
             write_timeout: Duration::from_secs(15),
             shutdown: None,
+            max_concurrent_connections: 64,
+            keep_alive_timeout: Duration::from_secs(2),
+            max_requests_per_connection: 100,
         }
     }
 }
@@ -590,18 +609,54 @@ fn split_crlf_lines(head_without_term: &[u8]) -> std::result::Result<Vec<&[u8]>,
     Ok(lines)
 }
 
-/// Parses a strict HTTP/1.1 response from `reader`, skipping intermediate `1xx` informational
-/// responses (while rejecting `101 Switching Protocols`) until a final `200..=599` status arrives.
-pub(crate) fn parse_http1_response<R: Read>(
+fn connection_header_tokens(headers: &[(String, Vec<u8>)]) -> (bool, bool) {
+    let mut has_close = false;
+    let mut has_keep_alive = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("connection")
+            && let Ok(s) = std::str::from_utf8(v)
+        {
+            for token in s.split(',') {
+                let tok = token.trim();
+                if tok.eq_ignore_ascii_case("close") {
+                    has_close = true;
+                } else if tok.eq_ignore_ascii_case("keep-alive") {
+                    has_keep_alive = true;
+                }
+            }
+        }
+    }
+    (has_close, has_keep_alive)
+}
+
+fn is_keep_alive_version(version: &str, has_close: bool, has_keep_alive: bool) -> bool {
+    if has_close {
+        false
+    } else if version == "HTTP/1.1" {
+        true
+    } else if version == "HTTP/1.0" {
+        has_keep_alive
+    } else {
+        false
+    }
+}
+
+struct ParsedHttpResponse {
+    response: HttpResponse,
+    trailers: Option<HeaderList>,
+    keep_alive: bool,
+}
+
+fn parse_http1_response_detailed<R: Read>(
     reader: R,
     request_method_is_head: bool,
     max_headers: usize,
     max_header_bytes: usize,
     max_body_bytes: usize,
-) -> HttpResponseOutcome {
+) -> std::result::Result<ParsedHttpResponse, HttpErrorCode> {
     let mut br = BoundedReader::new(reader);
     let mut info_count = 0usize;
-    let (status, headers, framing) = loop {
+    let (version, status, headers, framing) = loop {
         let head = br.read_head(max_header_bytes)?;
         let head_body = &head[..head.len() - 4];
         let lines = split_crlf_lines(head_body)?;
@@ -639,21 +694,24 @@ pub(crate) fn parse_http1_response<R: Read>(
             }
             continue;
         }
-        break (status, headers, framing);
+        break (version.to_owned(), status, headers, framing);
     };
 
     let no_body_status = request_method_is_head || status == 204 || status == 304;
+    let mut explicit_framing = no_body_status;
     let (body, trailers) = if no_body_status {
         (Vec::new(), None)
     } else {
         match framing {
             BodyFraming::Chunked => {
+                explicit_framing = true;
                 let (b, tr) =
                     br.read_chunked_bounded(max_body_bytes, max_headers, max_header_bytes)?;
                 let tr_opt = if tr.is_empty() { None } else { Some(tr) };
                 (b, tr_opt)
             }
             BodyFraming::ContentLength(len) => {
+                explicit_framing = true;
                 if len > max_body_bytes {
                     return Err(HttpErrorCode::HttpResponseBodySize(Some(
                         max_body_bytes as u64,
@@ -665,18 +723,44 @@ pub(crate) fn parse_http1_response<R: Read>(
         }
     };
 
-    Ok((
-        HttpResponse {
+    let (has_close, has_keep_alive) = connection_header_tokens(&headers);
+    let keep_alive = explicit_framing
+        && br.available().is_empty()
+        && is_keep_alive_version(&version, has_close, has_keep_alive);
+
+    Ok(ParsedHttpResponse {
+        response: HttpResponse {
             status,
             headers,
             body,
         },
         trailers,
-    ))
+        keep_alive,
+    })
 }
 
-/// Parses a strict HTTP/1.1 request and optional chunked trailers from `reader` (used by
-/// [`serve_wasi_http`]).
+/// Parses a strict HTTP/1.1 response from `reader`, skipping intermediate `1xx` informational
+/// responses (while rejecting `101 Switching Protocols`) until a final `200..=599` status arrives.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_http1_response<R: Read>(
+    reader: R,
+    request_method_is_head: bool,
+    max_headers: usize,
+    max_header_bytes: usize,
+    max_body_bytes: usize,
+) -> HttpResponseOutcome {
+    let parsed = parse_http1_response_detailed(
+        reader,
+        request_method_is_head,
+        max_headers,
+        max_header_bytes,
+        max_body_bytes,
+    )?;
+    Ok((parsed.response, parsed.trailers))
+}
+
+/// Parses a strict HTTP/1.1 request and optional chunked trailers from `reader`.
+#[allow(dead_code)]
 pub(crate) fn parse_http1_request<R: Read>(
     reader: R,
     max_headers: usize,
@@ -816,7 +900,7 @@ pub(crate) fn serialize_http1_request(
         let _ = write!(&mut out, "content-length: {}\r\n", body.len());
     }
     if !has_connection {
-        out.extend_from_slice(b"connection: close\r\n");
+        out.extend_from_slice(b"connection: keep-alive\r\n");
     }
     out.extend_from_slice(b"\r\n");
     if let Some(tr) = send_trailers {
@@ -830,10 +914,20 @@ pub(crate) fn serialize_http1_request(
 
 /// Serializes an HTTP/1.1 response, enforcing RFC 9110/9112 body and framing rules (`1xx`, `204`,
 /// `304`, `HEAD`), header syntax safety, and optional chunked trailers.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn serialize_http1_response(
     request_method: &str,
     resp: &HttpResponse,
     trailers: Option<&[(String, Vec<u8>)]>,
+) -> std::result::Result<Vec<u8>, HttpErrorCode> {
+    serialize_http1_response_with_keep_alive(request_method, resp, trailers, false)
+}
+
+pub(crate) fn serialize_http1_response_with_keep_alive(
+    request_method: &str,
+    resp: &HttpResponse,
+    trailers: Option<&[(String, Vec<u8>)]>,
+    keep_alive: bool,
 ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
     if !(100..=599).contains(&resp.status) {
         return Err(HttpErrorCode::HttpProtocolError);
@@ -842,11 +936,11 @@ pub(crate) fn serialize_http1_response(
     let is_1xx = (100..200).contains(&resp.status);
     let is_204 = resp.status == 204;
     let is_304 = resp.status == 304;
+    let effective_keep_alive = keep_alive && !is_1xx;
 
     let reason = status_reason(resp.status);
     let mut out = Vec::with_capacity(128 + resp.body.len());
     let _ = write!(&mut out, "HTTP/1.1 {} {reason}\r\n", resp.status);
-    let mut has_connection = false;
     let mut explicit_content_length: Option<&[u8]> = None;
     for (k, v) in &resp.headers {
         if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
@@ -858,11 +952,8 @@ pub(crate) fn serialize_http1_response(
             }
             continue;
         }
-        if k.eq_ignore_ascii_case("transfer-encoding") {
+        if k.eq_ignore_ascii_case("transfer-encoding") || k.eq_ignore_ascii_case("connection") {
             continue;
-        }
-        if k.eq_ignore_ascii_case("connection") {
-            has_connection = true;
         }
         out.extend_from_slice(k.as_bytes());
         out.extend_from_slice(b": ");
@@ -870,13 +961,17 @@ pub(crate) fn serialize_http1_response(
         out.extend_from_slice(b"\r\n");
     }
 
+    let conn_hdr: &[u8] = if effective_keep_alive {
+        b"connection: keep-alive\r\n"
+    } else {
+        b"connection: close\r\n"
+    };
+
     let send_trailers = trailers.filter(|t| !t.is_empty());
     if is_1xx || is_204 {
         // RFC 9110 §15.2 / §15.3.5: 1xx and 204 MUST NOT contain Content-Length,
         // Transfer-Encoding, or message body bytes.
-        if !has_connection {
-            out.extend_from_slice(b"connection: close\r\n");
-        }
+        out.extend_from_slice(conn_hdr);
         out.extend_from_slice(b"\r\n");
     } else if is_304 {
         // RFC 9110 §15.4.5: 304 MUST NOT contain a message body; preserve explicit Content-Length
@@ -886,9 +981,7 @@ pub(crate) fn serialize_http1_response(
             out.extend_from_slice(cl);
             out.extend_from_slice(b"\r\n");
         }
-        if !has_connection {
-            out.extend_from_slice(b"connection: close\r\n");
-        }
+        out.extend_from_slice(conn_hdr);
         out.extend_from_slice(b"\r\n");
     } else if is_head {
         // RFC 9110 §9.3.2: HEAD MUST NOT transmit a response body, while Content-Length may reflect
@@ -900,23 +993,17 @@ pub(crate) fn serialize_http1_response(
         } else {
             let _ = write!(&mut out, "content-length: {}\r\n", resp.body.len());
         }
-        if !has_connection {
-            out.extend_from_slice(b"connection: close\r\n");
-        }
+        out.extend_from_slice(conn_hdr);
         out.extend_from_slice(b"\r\n");
     } else if let Some(tr) = send_trailers {
         out.extend_from_slice(b"transfer-encoding: chunked\r\n");
-        if !has_connection {
-            out.extend_from_slice(b"connection: close\r\n");
-        }
+        out.extend_from_slice(conn_hdr);
         out.extend_from_slice(b"\r\n");
         let chunked = encode_http_chunked_with_trailers(&resp.body, tr)?;
         out.extend_from_slice(&chunked);
     } else {
         let _ = write!(&mut out, "content-length: {}\r\n", resp.body.len());
-        if !has_connection {
-            out.extend_from_slice(b"connection: close\r\n");
-        }
+        out.extend_from_slice(conn_hdr);
         out.extend_from_slice(b"\r\n");
         out.extend_from_slice(&resp.body);
     }
@@ -1123,6 +1210,11 @@ pub(crate) enum HttpErrorCode {
     ConnectionWriteTimeout,
     ConnectionLimitReached,
     TlsProtocolError,
+    TlsCertificateError,
+    TlsAlertReceived {
+        alert_id: Option<u8>,
+        alert_message: Option<String>,
+    },
     HttpRequestDenied,
     HttpRequestBodySize(Option<u64>),
     HttpRequestMethodInvalid,
@@ -1136,6 +1228,7 @@ pub(crate) enum HttpErrorCode {
     HttpResponseTimeout,
     HttpUpgradeFailed,
     HttpProtocolError,
+    ConfigurationError,
     InternalError(Option<String>),
 }
 
@@ -1152,6 +1245,8 @@ impl HttpErrorCode {
             Self::ConnectionWriteTimeout => HttpErrorCodeKind::ConnectionWriteTimeout,
             Self::ConnectionLimitReached => HttpErrorCodeKind::ConnectionLimitReached,
             Self::TlsProtocolError => HttpErrorCodeKind::TlsProtocolError,
+            Self::TlsCertificateError => HttpErrorCodeKind::TlsCertificateError,
+            Self::TlsAlertReceived { .. } => HttpErrorCodeKind::TlsAlertReceived,
             Self::HttpRequestDenied => HttpErrorCodeKind::HttpRequestDenied,
             Self::HttpRequestBodySize(_) => HttpErrorCodeKind::HttpRequestBodySize,
             Self::HttpRequestMethodInvalid => HttpErrorCodeKind::HttpRequestMethodInvalid,
@@ -1169,6 +1264,7 @@ impl HttpErrorCode {
             Self::HttpResponseTimeout => HttpErrorCodeKind::HttpResponseTimeout,
             Self::HttpUpgradeFailed => HttpErrorCodeKind::HttpUpgradeFailed,
             Self::HttpProtocolError => HttpErrorCodeKind::HttpProtocolError,
+            Self::ConfigurationError => HttpErrorCodeKind::ConfigurationError,
             Self::InternalError(_) => HttpErrorCodeKind::InternalError,
         }
     }
@@ -1176,6 +1272,25 @@ impl HttpErrorCode {
     pub(crate) fn to_val(&self) -> ComponentVal {
         let kind = self.kind();
         let payload = match self {
+            Self::TlsAlertReceived {
+                alert_id,
+                alert_message,
+            } => Some(ComponentVal::Record(vec![
+                (
+                    "alert-id".into(),
+                    match alert_id {
+                        Some(id) => ComponentVal::some(ComponentVal::U8(*id)),
+                        None => ComponentVal::none(),
+                    },
+                ),
+                (
+                    "alert-message".into(),
+                    match alert_message {
+                        Some(msg) => ComponentVal::some(ComponentVal::String(msg.clone())),
+                        None => ComponentVal::none(),
+                    },
+                ),
+            ])),
             Self::HttpRequestBodySize(n) | Self::HttpResponseBodySize(n) => Some(match n {
                 Some(v) => ComponentVal::some(ComponentVal::U64(*v)),
                 None => ComponentVal::none(),
@@ -1196,7 +1311,26 @@ impl HttpErrorCode {
     }
 }
 
+#[cfg(feature = "tls")]
+fn map_rustls_error(err: &rustls::Error) -> HttpErrorCode {
+    match err {
+        rustls::Error::InvalidCertificate(_) => HttpErrorCode::TlsCertificateError,
+        rustls::Error::AlertReceived(alert) => HttpErrorCode::TlsAlertReceived {
+            alert_id: Some(u8::from(*alert)),
+            alert_message: Some(format!("{alert:?}")),
+        },
+        _ => HttpErrorCode::TlsProtocolError,
+    }
+}
+
 fn io_err_to_http_error(err: io::Error) -> HttpErrorCode {
+    #[cfg(feature = "tls")]
+    if let Some(tls_err) = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+    {
+        return map_rustls_error(tls_err);
+    }
     match err.kind() {
         io::ErrorKind::ConnectionRefused => HttpErrorCode::ConnectionRefused,
         io::ErrorKind::ConnectionReset
@@ -1581,6 +1715,7 @@ struct HttpOutgoingRequest {
     path_with_query: Option<String>,
     headers: HttpFields,
     body_buf: Arc<Mutex<MemoryOutputStreamBuffer>>,
+    body_notify: Arc<Condvar>,
     body_taken: bool,
 }
 
@@ -1593,6 +1728,7 @@ struct HttpOutgoingResponse {
 
 struct HttpOutgoingBody {
     buf: Arc<Mutex<MemoryOutputStreamBuffer>>,
+    notify: Arc<Condvar>,
     stream_taken: bool,
 }
 
@@ -1602,6 +1738,7 @@ impl Drop for HttpOutgoingBody {
         if !g.finished {
             g.aborted = true;
             g.closed = true;
+            self.notify.notify_all();
         }
     }
 }
@@ -1692,24 +1829,321 @@ impl HttpFutureState {
 }
 
 // -----------------------------------------------------------------------------
-// Outbound HTTP/1.1 Execution (Policy-Enforced)
+// Outbound HTTP/1.1 Keep-Alive Pool, Optional TLS 1.3/1.2, & Policy Execution
 // -----------------------------------------------------------------------------
 
-/// Wraps a `TcpStream` so `first_byte_timeout` governs waiting for the initial response byte and
-/// `between_bytes_timeout` governs all subsequent reads (remaining headers, body, trailers).
-struct FirstByteTimeoutReader {
-    stream: TcpStream,
+const DEFAULT_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const DEFAULT_POOL_MAX_IDLE_PER_ORIGIN: usize = 8;
+const DEFAULT_POOL_MAX_IDLE_TOTAL: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolOriginKey {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl PoolOriginKey {
+    fn new(scheme: &str, host: &str, port: u16) -> Self {
+        Self {
+            scheme: scheme.to_ascii_lowercase(),
+            host: host.to_ascii_lowercase(),
+            port,
+        }
+    }
+}
+
+enum HttpClientTransport {
+    Plain(TcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+}
+
+impl HttpClientTransport {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(timeout),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.sock.set_read_timeout(timeout),
+        }
+    }
+
+    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_write_timeout(timeout),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.sock.set_write_timeout(timeout),
+        }
+    }
+
+    /// Probes the transport in non-blocking mode to verify the peer has not closed the connection
+    /// (EOF / `close_notify`) and has sent no unexpected unread plaintext bytes.
+    ///
+    /// For TLS 1.3 connections, this also drains post-handshake non-application records (such as
+    /// `NewSessionTicket`) cleanly so healthy persistent TLS connections remain reusable.
+    fn is_clean_for_reuse(&mut self) -> bool {
+        match self {
+            Self::Plain(s) => {
+                if s.set_nonblocking(true).is_err() {
+                    return false;
+                }
+                let mut probe = [0u8; 1];
+                let clean =
+                    matches!(s.peek(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+                let _ = s.set_nonblocking(false);
+                clean
+            }
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => {
+                if tls.conn.is_handshaking() {
+                    return false;
+                }
+                if tls.sock.set_nonblocking(true).is_err() {
+                    return false;
+                }
+                let mut probe = [0u8; 1];
+                let clean = matches!(
+                    tls.read(&mut probe),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                );
+                let _ = tls.sock.set_nonblocking(false);
+                clean
+            }
+        }
+    }
+}
+
+impl Read for HttpClientTransport {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for HttpClientTransport {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+struct PooledHttpConn {
+    transport: HttpClientTransport,
+    last_used: Instant,
+}
+
+struct HttpConnectionPool {
+    idle: Mutex<HashMap<PoolOriginKey, VecDeque<PooledHttpConn>>>,
+    idle_ttl: Duration,
+    max_per_origin: usize,
+    max_total: usize,
+}
+
+impl HttpConnectionPool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            idle: Mutex::new(HashMap::new()),
+            idle_ttl: DEFAULT_POOL_IDLE_TTL,
+            max_per_origin: DEFAULT_POOL_MAX_IDLE_PER_ORIGIN,
+            max_total: DEFAULT_POOL_MAX_IDLE_TOTAL,
+        })
+    }
+
+    fn evict_expired_locked(
+        map: &mut HashMap<PoolOriginKey, VecDeque<PooledHttpConn>>,
+        ttl: Duration,
+    ) {
+        let now = Instant::now();
+        map.retain(|_, q| {
+            while let Some(front) = q.front() {
+                if now.saturating_duration_since(front.last_used) >= ttl {
+                    q.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !q.is_empty()
+        });
+    }
+
+    fn take(&self, key: &PoolOriginKey) -> Option<HttpClientTransport> {
+        loop {
+            let candidate = {
+                let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+                Self::evict_expired_locked(&mut map, self.idle_ttl);
+                let conn = map.get_mut(key).and_then(VecDeque::pop_back);
+                if map.get(key).is_some_and(VecDeque::is_empty) {
+                    map.remove(key);
+                }
+                conn
+            };
+            let mut entry = candidate?;
+            if entry.last_used.elapsed() < self.idle_ttl && entry.transport.is_clean_for_reuse() {
+                return Some(entry.transport);
+            }
+        }
+    }
+
+    fn put(&self, key: PoolOriginKey, mut transport: HttpClientTransport) {
+        if !transport.is_clean_for_reuse() {
+            return;
+        }
+        let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        Self::evict_expired_locked(&mut map, self.idle_ttl);
+        let total: usize = map.values().map(VecDeque::len).sum();
+        if total >= self.max_total {
+            // Evict the oldest idle connection globally.
+            let oldest_key = map
+                .iter()
+                .filter_map(|(k, q)| q.front().map(|c| (k.clone(), c.last_used)))
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k);
+            if let Some(evict_k) = oldest_key
+                && let Some(q) = map.get_mut(&evict_k)
+            {
+                q.pop_front();
+                if q.is_empty() {
+                    map.remove(&evict_k);
+                }
+            }
+        }
+        let q = map.entry(key).or_default();
+        while q.len() >= self.max_per_origin {
+            q.pop_front();
+        }
+        q.push_back(PooledHttpConn {
+            transport,
+            last_used: Instant::now(),
+        });
+    }
+}
+
+#[cfg(feature = "tls")]
+#[derive(Clone)]
+struct SharedTlsClientConfig {
+    inner: std::result::Result<Arc<rustls::ClientConfig>, HttpErrorCode>,
+}
+
+#[cfg(feature = "tls")]
+impl SharedTlsClientConfig {
+    fn from_wasi_config(config: &WasiP2Config) -> Self {
+        Self {
+            inner: build_tls_client_config(
+                config.tls_use_webpki_roots,
+                &config.extra_tls_root_ca_pems,
+            ),
+        }
+    }
+
+    fn get(&self) -> std::result::Result<Arc<rustls::ClientConfig>, HttpErrorCode> {
+        self.inner.clone()
+    }
+}
+
+#[cfg(not(feature = "tls"))]
+#[derive(Clone)]
+struct SharedTlsClientConfig;
+
+#[cfg(not(feature = "tls"))]
+impl SharedTlsClientConfig {
+    fn from_wasi_config(_config: &WasiP2Config) -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "tls")]
+fn build_tls_client_config(
+    use_webpki_roots: bool,
+    extra_ca_pems: &[Vec<u8>],
+) -> std::result::Result<Arc<rustls::ClientConfig>, HttpErrorCode> {
+    let mut roots = rustls::RootCertStore::empty();
+    if use_webpki_roots {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    for pem in extra_ca_pems {
+        let mut cursor = io::Cursor::new(pem.as_slice());
+        let mut found_any = false;
+        for cert in rustls_pemfile::certs(&mut cursor) {
+            let der = cert.map_err(|_| HttpErrorCode::ConfigurationError)?;
+            roots
+                .add(der)
+                .map_err(|_| HttpErrorCode::ConfigurationError)?;
+            found_any = true;
+        }
+        if !found_any {
+            return Err(HttpErrorCode::ConfigurationError);
+        }
+    }
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| HttpErrorCode::TlsProtocolError)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(Arc::new(cfg))
+}
+
+#[cfg(feature = "tls")]
+fn map_tls_handshake_io_error(err: io::Error) -> HttpErrorCode {
+    if let Some(tls_err) = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+    {
+        return map_rustls_error(tls_err);
+    }
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => HttpErrorCode::ConnectionTimeout,
+        io::ErrorKind::ConnectionRefused => HttpErrorCode::ConnectionRefused,
+        _ => HttpErrorCode::TlsProtocolError,
+    }
+}
+
+/// Wraps a borrowed [`HttpClientTransport`] so `first_byte_timeout` governs waiting for the
+/// initial response byte and `between_bytes_timeout` governs all subsequent reads (remaining
+/// headers, body, trailers).
+struct FirstByteTimeoutReader<'a> {
+    transport: &'a mut HttpClientTransport,
+    first_byte_deadline: Instant,
     between_bytes_timeout: Duration,
     got_first_byte: bool,
 }
 
-impl Read for FirstByteTimeoutReader {
+impl Read for FirstByteTimeoutReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.stream.read(buf)?;
+        if !self.got_first_byte {
+            let now = Instant::now();
+            if now >= self.first_byte_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "first byte timeout expired",
+                ));
+            }
+            let rem = self.first_byte_deadline.saturating_duration_since(now);
+            let _ = self
+                .transport
+                .set_read_timeout(Some(clamp_socket_timeout(rem)));
+        }
+        let n = self.transport.read(buf)?;
         if !self.got_first_byte && n > 0 {
             self.got_first_byte = true;
             let _ = self
-                .stream
+                .transport
                 .set_read_timeout(Some(clamp_socket_timeout(self.between_bytes_timeout)));
         }
         Ok(n)
@@ -1727,6 +2161,119 @@ fn clamp_socket_timeout(d: Duration) -> Duration {
     }
 }
 
+fn is_idempotent_http_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
+        || method.eq_ignore_ascii_case("OPTIONS")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("DELETE")
+        || method.eq_ignore_ascii_case("TRACE")
+}
+
+fn connect_outbound_transport(
+    is_https: bool,
+    host: &str,
+    port: u16,
+    policy: &WasiNetPolicy,
+    connect_timeout: Duration,
+    tls_cfg: &SharedTlsClientConfig,
+) -> std::result::Result<HttpClientTransport, HttpErrorCode> {
+    #[cfg(not(feature = "tls"))]
+    {
+        let _ = tls_cfg;
+        if is_https {
+            return Err(HttpErrorCode::TlsProtocolError);
+        }
+    }
+
+    let connect_start = Instant::now();
+    let connect_deadline = connect_start + connect_timeout;
+
+    // Resolve destination addresses and validate every resolved IP against policy (DNS-rebinding protection).
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| HttpErrorCode::DestinationNotFound)?
+        .collect();
+    if addrs.is_empty() {
+        return Err(HttpErrorCode::DestinationNotFound);
+    }
+    let mut allowed_addrs = Vec::new();
+    for addr in addrs {
+        if matches!(policy, WasiNetPolicy::AllowLoopbackOnly)
+            && !WasiNetPolicy::is_loopback_ip(addr.ip())
+        {
+            continue;
+        }
+        allowed_addrs.push(addr);
+    }
+    if allowed_addrs.is_empty() {
+        return Err(HttpErrorCode::DestinationIpProhibited);
+    }
+
+    let mut last_err = HttpErrorCode::ConnectionRefused;
+    let mut connected = None;
+    for addr in allowed_addrs {
+        let now = Instant::now();
+        if now >= connect_deadline {
+            last_err = HttpErrorCode::ConnectionTimeout;
+            break;
+        }
+        let rem = connect_deadline.saturating_duration_since(now);
+        match TcpStream::connect_timeout(&addr, rem) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                connected = Some(s);
+                break;
+            }
+            Err(e) => {
+                last_err = match e.kind() {
+                    io::ErrorKind::TimedOut => HttpErrorCode::ConnectionTimeout,
+                    io::ErrorKind::ConnectionRefused => HttpErrorCode::ConnectionRefused,
+                    _ => HttpErrorCode::InternalError(Some(e.to_string())),
+                };
+            }
+        }
+    }
+    let tcp = connected.ok_or(last_err)?;
+
+    if !is_https {
+        return Ok(HttpClientTransport::Plain(tcp));
+    }
+
+    #[cfg(feature = "tls")]
+    {
+        let mut tcp = tcp;
+        let client_cfg = tls_cfg.get()?;
+        let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
+            .map_err(|_| HttpErrorCode::TlsProtocolError)?;
+        let mut conn = rustls::ClientConnection::new(client_cfg, server_name)
+            .map_err(|e| map_rustls_error(&e))?;
+
+        while conn.is_handshaking() {
+            let now = Instant::now();
+            if now >= connect_deadline {
+                return Err(HttpErrorCode::ConnectionTimeout);
+            }
+            let rem = clamp_socket_timeout(connect_deadline.saturating_duration_since(now));
+            let _ = tcp.set_read_timeout(Some(rem));
+            let _ = tcp.set_write_timeout(Some(rem));
+            match conn.complete_io(&mut tcp) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(map_tls_handshake_io_error(e)),
+            }
+        }
+        Ok(HttpClientTransport::Tls(Box::new(
+            rustls::StreamOwned::new(conn, tcp),
+        )))
+    }
+    #[cfg(not(feature = "tls"))]
+    {
+        drop(tcp);
+        Err(HttpErrorCode::TlsProtocolError)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_outbound_http_request(
     method: String,
@@ -1735,8 +2282,11 @@ fn spawn_outbound_http_request(
     path_with_query: String,
     headers: Vec<(String, Vec<u8>)>,
     body_buf: Arc<Mutex<MemoryOutputStreamBuffer>>,
+    body_notify: Arc<Condvar>,
     body_taken: bool,
     policy: WasiNetPolicy,
+    pool: Arc<HttpConnectionPool>,
+    tls_cfg: SharedTlsClientConfig,
     connect_timeout: Duration,
     first_byte_timeout: Duration,
     between_bytes_timeout: Duration,
@@ -1762,8 +2312,11 @@ fn spawn_outbound_http_request(
             &path_with_query,
             &headers,
             &body_buf,
+            &body_notify,
             body_taken,
             &policy,
+            &pool,
+            &tls_cfg,
             connect_timeout,
             first_byte_timeout,
             between_bytes_timeout,
@@ -1788,8 +2341,11 @@ fn execute_outbound_http_sync(
     path_with_query: &str,
     headers: &[(String, Vec<u8>)],
     body_buf: &Arc<Mutex<MemoryOutputStreamBuffer>>,
+    body_notify: &Arc<Condvar>,
     body_taken: bool,
     policy: &WasiNetPolicy,
+    pool: &HttpConnectionPool,
+    tls_cfg: &SharedTlsClientConfig,
     connect_timeout: Duration,
     first_byte_timeout: Duration,
     between_bytes_timeout: Duration,
@@ -1798,10 +2354,17 @@ fn execute_outbound_http_sync(
     max_header_bytes: usize,
     max_body_bytes: usize,
 ) -> HttpResponseOutcome {
-    let default_port = if scheme.eq_ignore_ascii_case("http") {
-        80
+    let (is_https, default_port) = if scheme.eq_ignore_ascii_case("http") {
+        (false, 80u16)
     } else if scheme.eq_ignore_ascii_case("https") {
-        return Err(HttpErrorCode::TlsProtocolError);
+        #[cfg(feature = "tls")]
+        {
+            (true, 443u16)
+        }
+        #[cfg(not(feature = "tls"))]
+        {
+            return Err(HttpErrorCode::TlsProtocolError);
+        }
     } else {
         return Err(HttpErrorCode::HttpProtocolError);
     };
@@ -1812,22 +2375,27 @@ fn execute_outbound_http_sync(
     }
 
     // If caller took `outgoing-body`, NEVER transmit a partial unfinished body on timeout or drop:
-    // wait until `outgoing-body.finish` completes, or fail explicitly on abort/timeout.
+    // wait on the condition variable until `outgoing-body.finish` completes, or fail explicitly on
+    // abort/timeout.
     let (body, req_trailers) = if body_taken {
         let deadline = Instant::now() + write_timeout;
+        let mut guard = body_buf.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let guard = body_buf.lock().unwrap_or_else(|e| e.into_inner());
             if guard.finished {
                 break (guard.data.clone(), guard.trailers.clone());
             }
             if guard.aborted {
                 return Err(HttpErrorCode::ConnectionTerminated);
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(HttpErrorCode::ConnectionWriteTimeout);
             }
-            drop(guard);
-            thread::sleep(Duration::from_millis(1));
+            let rem = deadline.saturating_duration_since(now);
+            let (next_guard, _) = body_notify
+                .wait_timeout(guard, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
         }
     } else {
         let guard = body_buf.lock().unwrap_or_else(|e| e.into_inner());
@@ -1840,6 +2408,9 @@ fn execute_outbound_http_sync(
         )));
     }
 
+    let (req_has_close, _) = connection_header_tokens(headers);
+    let req_wants_keep_alive = !req_has_close;
+
     let wire = serialize_http1_request(
         method,
         path_with_query,
@@ -1849,68 +2420,100 @@ fn execute_outbound_http_sync(
         req_trailers.as_deref(),
     )?;
 
-    // Resolve destination addresses and validate every resolved IP against policy (DNS-rebinding protection).
-    let addrs: Vec<std::net::SocketAddr> = (host.as_str(), port)
-        .to_socket_addrs()
-        .map_err(|_| HttpErrorCode::DestinationNotFound)?
-        .collect();
-    if addrs.is_empty() {
-        return Err(HttpErrorCode::DestinationNotFound);
-    }
-    let mut allowed_addrs = Vec::new();
-    for addr in addrs {
-        if matches!(policy, WasiNetPolicy::AllowLoopbackOnly)
-            && !WasiNetPolicy::is_loopback_ip(addr.ip())
-        {
-            continue;
-        }
-        allowed_addrs.push(addr);
-    }
-    if allowed_addrs.is_empty() {
-        return Err(HttpErrorCode::DestinationIpProhibited);
-    }
+    let origin_key = PoolOriginKey::new(if is_https { "https" } else { "http" }, &host, port);
+    let mut tried_fresh = false;
 
-    let mut last_err = HttpErrorCode::ConnectionRefused;
-    let mut connected = None;
-    for addr in allowed_addrs {
-        match TcpStream::connect_timeout(&addr, connect_timeout) {
-            Ok(s) => {
-                connected = Some(s);
-                break;
+    loop {
+        let (mut transport, reused) = if !tried_fresh && let Some(pooled) = pool.take(&origin_key) {
+            (pooled, true)
+        } else {
+            tried_fresh = true;
+            let fresh = connect_outbound_transport(
+                is_https,
+                &host,
+                port,
+                policy,
+                connect_timeout,
+                tls_cfg,
+            )?;
+            (fresh, false)
+        };
+
+        let _ = transport.set_write_timeout(Some(clamp_socket_timeout(write_timeout)));
+        if let Err(e) = transport.write_all(&wire).and_then(|()| transport.flush()) {
+            let err = match e.kind() {
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                    HttpErrorCode::ConnectionWriteTimeout
+                }
+                _ => {
+                    #[cfg(feature = "tls")]
+                    if let Some(tls_err) =
+                        e.get_ref().and_then(|r| r.downcast_ref::<rustls::Error>())
+                    {
+                        map_rustls_error(tls_err)
+                    } else {
+                        HttpErrorCode::ConnectionTerminated
+                    }
+                    #[cfg(not(feature = "tls"))]
+                    {
+                        HttpErrorCode::ConnectionTerminated
+                    }
+                }
+            };
+            if reused
+                && !tried_fresh
+                && is_idempotent_http_method(method)
+                && matches!(err, HttpErrorCode::ConnectionTerminated)
+            {
+                tried_fresh = true;
+                continue;
             }
-            Err(e) => {
-                last_err = match e.kind() {
-                    io::ErrorKind::TimedOut => HttpErrorCode::ConnectionTimeout,
-                    io::ErrorKind::ConnectionRefused => HttpErrorCode::ConnectionRefused,
-                    _ => HttpErrorCode::InternalError(Some(e.to_string())),
-                };
+            return Err(err);
+        }
+
+        let first_byte_deadline = Instant::now() + first_byte_timeout;
+        let _ = transport.set_read_timeout(Some(clamp_socket_timeout(first_byte_timeout)));
+        let (parse_res, got_first_byte) = {
+            let mut reader = FirstByteTimeoutReader {
+                transport: &mut transport,
+                first_byte_deadline,
+                between_bytes_timeout,
+                got_first_byte: false,
+            };
+            let res = parse_http1_response_detailed(
+                &mut reader,
+                method.eq_ignore_ascii_case("HEAD"),
+                max_headers,
+                max_header_bytes,
+                max_body_bytes,
+            );
+            (res, reader.got_first_byte)
+        };
+
+        match parse_res {
+            Ok(parsed) => {
+                if req_wants_keep_alive && parsed.keep_alive {
+                    pool.put(origin_key, transport);
+                }
+                return Ok((parsed.response, parsed.trailers));
+            }
+            Err(err) => {
+                if reused
+                    && !tried_fresh
+                    && !got_first_byte
+                    && is_idempotent_http_method(method)
+                    && matches!(
+                        err,
+                        HttpErrorCode::ConnectionTerminated | HttpErrorCode::HttpResponseIncomplete
+                    )
+                {
+                    tried_fresh = true;
+                    continue;
+                }
+                return Err(err);
             }
         }
     }
-    let mut stream = connected.ok_or(last_err)?;
-    let _ = stream.set_write_timeout(Some(clamp_socket_timeout(write_timeout)));
-    stream.write_all(&wire).map_err(|e| match e.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
-            HttpErrorCode::ConnectionWriteTimeout
-        }
-        _ => HttpErrorCode::ConnectionTerminated,
-    })?;
-    let _ = stream.flush();
-
-    let _ = stream.set_read_timeout(Some(clamp_socket_timeout(first_byte_timeout)));
-    let reader = FirstByteTimeoutReader {
-        stream,
-        between_bytes_timeout,
-        got_first_byte: false,
-    };
-
-    parse_http1_response(
-        reader,
-        method.eq_ignore_ascii_case("HEAD"),
-        max_headers,
-        max_header_bytes,
-        max_body_bytes,
-    )
 }
 
 // -----------------------------------------------------------------------------
@@ -2015,6 +2618,8 @@ pub(crate) fn register_wasi_http<T: 'static>(
     let connect_timeout = config.connect_timeout;
     let io_timeout = config.io_timeout;
     let policy = config.net_policy.clone();
+    let pool = HttpConnectionPool::new();
+    let tls_cfg = SharedTlsClientConfig::from_wasi_config(config);
     let inflight = Arc::new(AtomicUsize::new(0));
     let max_inflight = config.max_inflight_http_requests;
 
@@ -2497,6 +3102,7 @@ pub(crate) fn register_wasi_http<T: 'static>(
                             body_buf: Arc::new(Mutex::new(MemoryOutputStreamBuffer::new(
                                 max_body_bytes,
                             ))),
+                            body_notify: Arc::new(Condvar::new()),
                             body_taken: false,
                         },
                     )
@@ -2520,10 +3126,12 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     }
                     req.body_taken = true;
                     let buf = Arc::clone(&req.body_buf);
+                    let notify = Arc::clone(&req.body_notify);
                     let bh = res.new_host_own(
                         out_body_ty,
                         HttpOutgoingBody {
                             buf,
+                            notify,
                             stream_taken: false,
                         },
                     )?;
@@ -3200,6 +3808,7 @@ pub(crate) fn register_wasi_http<T: 'static>(
                         out_body_ty,
                         HttpOutgoingBody {
                             buf,
+                            notify: Arc::new(Condvar::new()),
                             stream_taken: false,
                         },
                     )?;
@@ -3275,15 +3884,16 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     _ => None,
                 };
                 ctx.with_resources(|res| {
-                    let buf = Arc::clone(
-                        &res.get_payload::<HttpOutgoingBody>(out_body_ty, h.table_id)?
-                            .buf,
-                    );
+                    let (buf, notify) = {
+                        let ob = res.get_payload::<HttpOutgoingBody>(out_body_ty, h.table_id)?;
+                        (Arc::clone(&ob.buf), Arc::clone(&ob.notify))
+                    };
                     {
                         let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
                         g.trailers = trailers;
                         g.finished = true;
                         g.closed = true;
+                        notify.notify_all();
                     }
                     let _ = res.drop_handle(out_body_ty, h.table_id)?;
                     Ok(())
@@ -3431,22 +4041,30 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     _ => (None, None, None),
                 };
 
-                let (method, scheme, authority, path_with_query, headers, body_buf, body_taken) =
-                    ctx.with_resources(|res| {
-                        let r =
-                            res.get_payload::<HttpOutgoingRequest>(out_req_ty, req_h.table_id)?;
-                        let tuple = (
-                            r.method.clone(),
-                            r.scheme.clone().unwrap_or_else(|| "http".into()),
-                            r.authority.clone(),
-                            r.path_with_query.clone().unwrap_or_else(|| "/".into()),
-                            r.headers.entries.clone(),
-                            Arc::clone(&r.body_buf),
-                            r.body_taken,
-                        );
-                        let _ = res.drop_handle(out_req_ty, req_h.table_id)?;
-                        Ok(tuple)
-                    })?;
+                let (
+                    method,
+                    scheme,
+                    authority,
+                    path_with_query,
+                    headers,
+                    body_buf,
+                    body_notify,
+                    body_taken,
+                ) = ctx.with_resources(|res| {
+                    let r = res.get_payload::<HttpOutgoingRequest>(out_req_ty, req_h.table_id)?;
+                    let tuple = (
+                        r.method.clone(),
+                        r.scheme.clone().unwrap_or_else(|| "http".into()),
+                        r.authority.clone(),
+                        r.path_with_query.clone().unwrap_or_else(|| "/".into()),
+                        r.headers.entries.clone(),
+                        Arc::clone(&r.body_buf),
+                        Arc::clone(&r.body_notify),
+                        r.body_taken,
+                    );
+                    let _ = res.drop_handle(out_req_ty, req_h.table_id)?;
+                    Ok(tuple)
+                })?;
 
                 let Some(authority) = authority else {
                     return Ok(Some(ComponentVal::err(Some(
@@ -3454,11 +4072,18 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     ))));
                 };
                 let default_port = if scheme.eq_ignore_ascii_case("https") {
-                    return Ok(Some(ComponentVal::err(Some(
-                        HttpErrorCode::TlsProtocolError.to_val(),
-                    ))));
+                    #[cfg(feature = "tls")]
+                    {
+                        443u16
+                    }
+                    #[cfg(not(feature = "tls"))]
+                    {
+                        return Ok(Some(ComponentVal::err(Some(
+                            HttpErrorCode::TlsProtocolError.to_val(),
+                        ))));
+                    }
                 } else if scheme.eq_ignore_ascii_case("http") {
-                    80
+                    80u16
                 } else {
                     return Ok(Some(ComponentVal::err(Some(
                         HttpErrorCode::HttpProtocolError.to_val(),
@@ -3510,8 +4135,11 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     path_with_query,
                     headers,
                     body_buf,
+                    body_notify,
                     body_taken,
                     policy.clone(),
+                    Arc::clone(&pool),
+                    tls_cfg.clone(),
                     eff_connect,
                     eff_first_byte,
                     eff_between_bytes,
@@ -3701,8 +4329,9 @@ pub fn run_wasi_http_incoming_handler_async<'a, T: Send + 'static>(
     })
 }
 
-/// Runs a zero-dependency HTTP/1.1 server on `listener`, dispatching each incoming HTTP request
-/// to a fresh [`NativeComponentInstance`] of `component` via [`run_wasi_http_incoming_handler`].
+/// Runs a non-blocking, OS-reactor-driven HTTP/1.1 Keep-Alive server on `listener`, multiplexing
+/// incoming connections and component `wasi:http/incoming-handler@0.2.0::handle` fibers on a
+/// single [`AsyncComponentRuntime`] thread.
 pub fn serve_wasi_http<F>(
     engine: &Engine,
     component: &NativeComponent,
@@ -3714,6 +4343,610 @@ where
     F: Fn() -> WasiHostCtx,
 {
     serve_wasi_http_fallible(engine, component, listener, config, || Ok(make_ctx()))
+}
+
+struct ServerControl {
+    max_requests: Option<usize>,
+    max_concurrent: usize,
+    shutdown: Option<Arc<AtomicBool>>,
+    handled: Cell<usize>,
+    active_connections: Cell<usize>,
+    accept_waker: RefCell<Option<Waker>>,
+    idle_wakers: RefCell<Vec<Waker>>,
+}
+
+impl ServerControl {
+    fn new(config: &HttpServerConfig) -> Rc<Self> {
+        Rc::new(Self {
+            max_requests: config.max_requests,
+            max_concurrent: config.max_concurrent_connections.max(1),
+            shutdown: config.shutdown.clone(),
+            handled: Cell::new(0),
+            active_connections: Cell::new(0),
+            accept_waker: RefCell::new(None),
+            idle_wakers: RefCell::new(Vec::new()),
+        })
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn reached_max_requests(&self) -> bool {
+        self.max_requests
+            .is_some_and(|max| self.handled.get() >= max)
+    }
+
+    fn should_stop_accepting(&self) -> bool {
+        self.reached_max_requests() || self.is_shutdown()
+    }
+
+    /// Attempts to claim one request slot toward `max_requests`.
+    /// Returns `(claimed, reached_cap_now)`.
+    fn try_claim_request(&self) -> (bool, bool) {
+        if let Some(max) = self.max_requests {
+            let cur = self.handled.get();
+            if cur >= max {
+                return (false, true);
+            }
+            let next = cur + 1;
+            self.handled.set(next);
+            let reached = next >= max;
+            if reached {
+                self.notify_stop();
+            }
+            (true, reached)
+        } else {
+            self.handled.set(self.handled.get().saturating_add(1));
+            (true, false)
+        }
+    }
+
+    fn notify_stop(&self) {
+        if let Some(w) = self.accept_waker.borrow_mut().take() {
+            w.wake();
+        }
+        let wakers = std::mem::take(&mut *self.idle_wakers.borrow_mut());
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    fn wake_accept(&self) {
+        if let Some(w) = self.accept_waker.borrow_mut().take() {
+            w.wake();
+        }
+    }
+
+    fn register_idle_waker(&self, waker: &Waker) {
+        self.idle_wakers.borrow_mut().push(waker.clone());
+    }
+}
+
+struct ActiveConnGuard {
+    ctrl: Rc<ServerControl>,
+}
+
+impl ActiveConnGuard {
+    fn new(ctrl: Rc<ServerControl>) -> Self {
+        ctrl.active_connections
+            .set(ctrl.active_connections.get().saturating_add(1));
+        Self { ctrl }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.ctrl
+            .active_connections
+            .set(self.ctrl.active_connections.get().saturating_sub(1));
+        self.ctrl.wake_accept();
+    }
+}
+
+struct AsyncAcceptFuture<'a> {
+    listener: &'a TcpListener,
+    ctrl: &'a Rc<ServerControl>,
+    io_guard: Option<ReactorIoGuard>,
+}
+
+impl Future for AsyncAcceptFuture<'_> {
+    type Output = std::result::Result<Option<TcpStream>, io::Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.io_guard = None;
+        if self.ctrl.should_stop_accepting() {
+            self.ctrl.notify_stop();
+            return Poll::Ready(Ok(None));
+        }
+        if self.ctrl.active_connections.get() >= self.ctrl.max_concurrent {
+            *self.ctrl.accept_waker.borrow_mut() = Some(cx.waker().clone());
+            if self.ctrl.shutdown.is_some() {
+                schedule_poll_deadline(cx, Instant::now() + Duration::from_millis(25));
+            }
+            return Poll::Pending;
+        }
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _peer)) => return Poll::Ready(Ok(Some(stream))),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    *self.ctrl.accept_waker.borrow_mut() = Some(cx.waker().clone());
+                    if let Some(Ok(guard)) =
+                        register_current_tcp_listener(self.listener, ReactorInterest::READABLE)
+                    {
+                        self.io_guard = Some(guard);
+                    } else {
+                        schedule_poll_deadline(cx, Instant::now() + Duration::from_millis(5));
+                    }
+                    if self.ctrl.shutdown.is_some() {
+                        schedule_poll_deadline(cx, Instant::now() + Duration::from_millis(25));
+                    }
+                    return Poll::Pending;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+struct AsyncDrainConnectionsFuture<'a> {
+    ctrl: &'a Rc<ServerControl>,
+}
+
+impl Future for AsyncDrainConnectionsFuture<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.ctrl.active_connections.get() == 0 {
+            return Poll::Ready(());
+        }
+        *self.ctrl.accept_waker.borrow_mut() = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+struct AsyncReadMoreFuture<'a> {
+    stream: &'a mut TcpStream,
+    buf: &'a mut Vec<u8>,
+    max_extra: usize,
+    deadline: Instant,
+    idle_ctrl: Option<&'a Rc<ServerControl>>,
+    io_guard: Option<ReactorIoGuard>,
+}
+
+impl Future for AsyncReadMoreFuture<'_> {
+    type Output = io::Result<usize>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.io_guard = None;
+        if let Some(ctrl) = self.idle_ctrl
+            && ctrl.should_stop_accepting()
+        {
+            return Poll::Ready(Ok(0));
+        }
+        let mut tmp = [0u8; 4096];
+        let want = tmp.len().min(self.max_extra.max(1));
+        loop {
+            match self.stream.read(&mut tmp[..want]) {
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    return Poll::Ready(Ok(n));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= self.deadline {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "http connection read timed out",
+                        )));
+                    }
+                    if let Some(ctrl) = self.idle_ctrl {
+                        if ctrl.should_stop_accepting() {
+                            return Poll::Ready(Ok(0));
+                        }
+                        ctrl.register_idle_waker(cx.waker());
+                    }
+                    if let Some(Ok(guard)) =
+                        register_current_tcp_stream(self.stream, ReactorInterest::READABLE)
+                    {
+                        self.io_guard = Some(guard);
+                    }
+                    let mut wake_at = self.deadline;
+                    if let Some(ctrl) = self.idle_ctrl
+                        && ctrl.shutdown.is_some()
+                    {
+                        wake_at = wake_at.min(now + Duration::from_millis(25));
+                    }
+                    schedule_poll_deadline(cx, wake_at);
+                    return Poll::Pending;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+struct AsyncWriteAllFuture<'a> {
+    stream: &'a mut TcpStream,
+    data: &'a [u8],
+    written: usize,
+    deadline: Instant,
+    io_guard: Option<ReactorIoGuard>,
+}
+
+impl Future for AsyncWriteAllFuture<'_> {
+    type Output = io::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.io_guard = None;
+        while self.written < self.data.len() {
+            let remaining = &self.data[self.written..];
+            match self.stream.write(remaining) {
+                Ok(0) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "http write returned 0 bytes",
+                    )));
+                }
+                Ok(n) => {
+                    self.written += n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let now = Instant::now();
+                    if now >= self.deadline {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "http connection write timed out",
+                        )));
+                    }
+                    if let Some(Ok(guard)) =
+                        register_current_tcp_stream(self.stream, ReactorInterest::WRITABLE)
+                    {
+                        self.io_guard = Some(guard);
+                    }
+                    schedule_poll_deadline(cx, self.deadline);
+                    return Poll::Pending;
+                }
+                Err(e) => return Poll::Ready(Err(e)),
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+enum ReadRequestOutcome {
+    ClosedCleanly,
+    Request {
+        req: HttpRequest,
+        trailers: Option<HeaderList>,
+        client_keep_alive: bool,
+    },
+    Malformed,
+}
+
+struct AsyncTcpConn {
+    stream: TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl AsyncTcpConn {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    fn available(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+    }
+
+    async fn fill_more(
+        &mut self,
+        max_extra: usize,
+        deadline: Instant,
+        idle_ctrl: Option<&Rc<ServerControl>>,
+    ) -> io::Result<usize> {
+        AsyncReadMoreFuture {
+            stream: &mut self.stream,
+            buf: &mut self.buf,
+            max_extra,
+            deadline,
+            idle_ctrl,
+            io_guard: None,
+        }
+        .await
+    }
+
+    async fn write_all(&mut self, data: &[u8], timeout: Duration) -> io::Result<()> {
+        AsyncWriteAllFuture {
+            stream: &mut self.stream,
+            data,
+            written: 0,
+            deadline: Instant::now() + timeout,
+            io_guard: None,
+        }
+        .await
+    }
+
+    async fn read_head(
+        &mut self,
+        max_bytes: usize,
+        deadline: Instant,
+    ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
+        loop {
+            if let Some(idx) = find_double_crlf(self.available()) {
+                let end = idx + 4;
+                let head = self.available()[..end].to_vec();
+                self.consume(end);
+                return Ok(head);
+            }
+            if self.available().len() > max_bytes {
+                return Err(HttpErrorCode::HttpResponseHeaderSectionSize(Some(
+                    max_bytes as u32,
+                )));
+            }
+            let remaining = max_bytes.saturating_sub(self.available().len()) + 4;
+            let n = self
+                .fill_more(remaining, deadline, None)
+                .await
+                .map_err(io_err_to_http_error)?;
+            if n == 0 {
+                return Err(HttpErrorCode::HttpResponseIncomplete);
+            }
+            if self.available().len() > max_bytes + 4 {
+                return Err(HttpErrorCode::HttpResponseHeaderSectionSize(Some(
+                    max_bytes as u32,
+                )));
+            }
+        }
+    }
+
+    async fn read_crlf_line(
+        &mut self,
+        max_len: usize,
+        deadline: Instant,
+    ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
+        loop {
+            if let Some(idx) = find_crlf(self.available()) {
+                if idx > max_len {
+                    return Err(HttpErrorCode::HttpProtocolError);
+                }
+                let line = self.available()[..idx].to_vec();
+                self.consume(idx + 2);
+                return Ok(line);
+            }
+            if self.available().len() > max_len + 2 {
+                return Err(HttpErrorCode::HttpProtocolError);
+            }
+            let n = self
+                .fill_more(max_len + 2, deadline, None)
+                .await
+                .map_err(io_err_to_http_error)?;
+            if n == 0 {
+                return Err(HttpErrorCode::HttpResponseIncomplete);
+            }
+        }
+    }
+
+    async fn read_exact_bounded(
+        &mut self,
+        len: usize,
+        deadline: Instant,
+    ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
+        let mut out = Vec::with_capacity(len.min(64 * 1024));
+        while out.len() < len {
+            let avail = self.available();
+            if !avail.is_empty() {
+                let take = avail.len().min(len - out.len());
+                out.extend_from_slice(&avail[..take]);
+                self.consume(take);
+                continue;
+            }
+            let n = self
+                .fill_more(len - out.len(), deadline, None)
+                .await
+                .map_err(io_err_to_http_error)?;
+            if n == 0 {
+                return Err(HttpErrorCode::HttpResponseIncomplete);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn read_chunked_bounded(
+        &mut self,
+        max_body_bytes: usize,
+        max_headers: usize,
+        max_header_bytes: usize,
+        deadline: Instant,
+    ) -> std::result::Result<(Vec<u8>, HeaderList), HttpErrorCode> {
+        let mut body = Vec::new();
+        loop {
+            let size_line = self.read_crlf_line(1024, deadline).await?;
+            let size_str =
+                std::str::from_utf8(&size_line).map_err(|_| HttpErrorCode::HttpProtocolError)?;
+            let hex_part = size_str
+                .split_once(';')
+                .map(|(h, _)| h)
+                .unwrap_or(size_str)
+                .trim();
+            if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(HttpErrorCode::HttpProtocolError);
+            }
+            let chunk_size = usize::from_str_radix(hex_part, 16)
+                .map_err(|_| HttpErrorCode::HttpProtocolError)?;
+            if chunk_size == 0 {
+                let mut trailers = Vec::new();
+                let mut trailer_bytes = 0usize;
+                loop {
+                    let line = self.read_crlf_line(max_header_bytes, deadline).await?;
+                    if line.is_empty() {
+                        break;
+                    }
+                    trailer_bytes = trailer_bytes.saturating_add(line.len());
+                    if trailers.len() >= max_headers || trailer_bytes > max_header_bytes {
+                        return Err(HttpErrorCode::HttpResponseTrailerSectionSize(Some(
+                            max_header_bytes as u32,
+                        )));
+                    }
+                    let (k, v) = parse_header_line(&line)?;
+                    trailers.push((k, v));
+                }
+                return Ok((body, trailers));
+            }
+            if body.len().saturating_add(chunk_size) > max_body_bytes {
+                return Err(HttpErrorCode::HttpRequestBodySize(Some(
+                    max_body_bytes as u64,
+                )));
+            }
+            let chunk = self.read_exact_bounded(chunk_size, deadline).await?;
+            let crlf = self.read_exact_bounded(2, deadline).await?;
+            if crlf != b"\r\n" {
+                return Err(HttpErrorCode::HttpProtocolError);
+            }
+            body.extend_from_slice(&chunk);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_next_request(
+        &mut self,
+        is_keep_alive_wait: bool,
+        idle_timeout: Duration,
+        read_timeout: Duration,
+        max_headers: usize,
+        max_header_bytes: usize,
+        max_body_bytes: usize,
+        ctrl: &Rc<ServerControl>,
+    ) -> ReadRequestOutcome {
+        if self.available().is_empty() {
+            let wait = if is_keep_alive_wait {
+                idle_timeout
+            } else {
+                read_timeout
+            };
+            match self
+                .fill_more(max_header_bytes + 4, Instant::now() + wait, Some(ctrl))
+                .await
+            {
+                Ok(0) | Err(_) => return ReadRequestOutcome::ClosedCleanly,
+                Ok(_) => {}
+            }
+        }
+
+        let deadline = Instant::now() + read_timeout;
+        let Ok(head) = self.read_head(max_header_bytes, deadline).await else {
+            return ReadRequestOutcome::Malformed;
+        };
+        let head_body = &head[..head.len() - 4];
+        let Ok(lines) = split_crlf_lines(head_body) else {
+            return ReadRequestOutcome::Malformed;
+        };
+        let Some((&req_line, header_lines)) = lines.split_first() else {
+            return ReadRequestOutcome::Malformed;
+        };
+        let Ok(req_str) = std::str::from_utf8(req_line) else {
+            return ReadRequestOutcome::Malformed;
+        };
+        let mut parts = req_str.split(' ');
+        let Some(method) = parts.next() else {
+            return ReadRequestOutcome::Malformed;
+        };
+        let Some(target) = parts.next() else {
+            return ReadRequestOutcome::Malformed;
+        };
+        let Some(version) = parts.next() else {
+            return ReadRequestOutcome::Malformed;
+        };
+        if parts.next().is_some()
+            || !is_valid_http_header_name(method)
+            || !is_valid_request_target(target)
+            || (version != "HTTP/1.1" && version != "HTTP/1.0")
+        {
+            return ReadRequestOutcome::Malformed;
+        }
+
+        let Ok((headers, framing)) =
+            parse_headers_and_framing(header_lines, max_headers, max_header_bytes)
+        else {
+            return ReadRequestOutcome::Malformed;
+        };
+
+        // RFC 9112 §3.2: HTTP/1.1 requires exactly one valid Host header.
+        let mut host_iter = headers.iter().filter(|(k, _)| k == "host");
+        let first_host = host_iter.next();
+        if host_iter.next().is_some() {
+            return ReadRequestOutcome::Malformed;
+        }
+        let authority = match first_host {
+            Some((_, raw_val)) => {
+                let Ok(host_str) = std::str::from_utf8(raw_val) else {
+                    return ReadRequestOutcome::Malformed;
+                };
+                if parse_authority(host_str, 80).is_err() {
+                    return ReadRequestOutcome::Malformed;
+                }
+                host_str.to_owned()
+            }
+            None if version == "HTTP/1.1" => return ReadRequestOutcome::Malformed,
+            None => "localhost".to_owned(),
+        };
+
+        let (has_close, has_keep_alive) = connection_header_tokens(&headers);
+        let client_keep_alive = is_keep_alive_version(version, has_close, has_keep_alive);
+
+        let (body, trailers) = match framing {
+            BodyFraming::Chunked => {
+                let Ok((b, tr)) = self
+                    .read_chunked_bounded(max_body_bytes, max_headers, max_header_bytes, deadline)
+                    .await
+                else {
+                    return ReadRequestOutcome::Malformed;
+                };
+                let tr_opt = if tr.is_empty() { None } else { Some(tr) };
+                (b, tr_opt)
+            }
+            BodyFraming::ContentLength(len) => {
+                if len > max_body_bytes {
+                    return ReadRequestOutcome::Malformed;
+                }
+                let Ok(b) = self.read_exact_bounded(len, deadline).await else {
+                    return ReadRequestOutcome::Malformed;
+                };
+                (b, None)
+            }
+            BodyFraming::None => (Vec::new(), None),
+        };
+
+        ReadRequestOutcome::Request {
+            req: HttpRequest {
+                method: method.to_owned(),
+                scheme: "http".into(),
+                authority,
+                path_with_query: target.to_owned(),
+                headers,
+                body,
+            },
+            trailers,
+            client_keep_alive,
+        }
+    }
 }
 
 /// Fallible variant of [`serve_wasi_http`] whose `make_ctx` closure may return `Err` (for example,
@@ -3730,111 +4963,203 @@ where
     F: Fn() -> Result<WasiHostCtx>,
 {
     let mut linker: NativeComponentLinker<WasiHostCtx> = NativeComponentLinker::new(engine);
-    add_wasi_p2_with_config_to_linker(&mut linker, config.wasi_config.clone(), |ctx| ctx)?;
+    let wasi_cfg = config.wasi_config.clone().with_async_io(true);
+    add_wasi_p2_with_config_async_to_linker(&mut linker, wasi_cfg, |ctx| ctx)?;
 
-    if config.shutdown.is_some() {
-        let _ = listener.set_nonblocking(true);
-    }
+    listener.set_nonblocking(true).map_err(|e| {
+        component_err(ComponentError::canon(format!(
+            "failed to set HTTP listener non-blocking: {e}"
+        )))
+    })?;
 
-    let mut handled = 0usize;
-    loop {
-        if let Some(max) = config.max_requests
-            && handled >= max
-        {
-            return Ok(());
-        }
-        if let Some(ref flag) = config.shutdown
-            && flag.load(Ordering::Acquire)
-        {
-            return Ok(());
-        }
+    let ctrl = ServerControl::new(&config);
+    let rt = AsyncComponentRuntime::new();
+    let config_ref = &config;
+    let linker_ref = &linker;
+    let make_ctx_ref = &make_ctx;
 
-        let stream = match listener.accept() {
-            Ok((s, _peer)) => s,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(5));
-                continue;
+    rt.run_local_set(|spawner| {
+        let ctrl_root = Rc::clone(&ctrl);
+        Box::pin(async move {
+            let mut accept_err: Option<io::Error> = None;
+            loop {
+                match (AsyncAcceptFuture {
+                    listener: &listener,
+                    ctrl: &ctrl_root,
+                    io_guard: None,
+                })
+                .await
+                {
+                    Ok(Some(stream)) => {
+                        let _ = stream.set_nonblocking(true);
+                        let _ = stream.set_nodelay(true);
+                        let conn_ctrl = Rc::clone(&ctrl_root);
+                        let conn_guard = ActiveConnGuard::new(Rc::clone(&conn_ctrl));
+                        spawner.spawn(async move {
+                            let _guard = conn_guard;
+                            drive_http_connection_async(
+                                engine,
+                                component,
+                                linker_ref,
+                                stream,
+                                config_ref,
+                                make_ctx_ref,
+                                conn_ctrl,
+                            )
+                            .await;
+                        });
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        accept_err = Some(e);
+                        ctrl_root.notify_stop();
+                        break;
+                    }
+                }
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => {
+
+            // Wait for all active connections to finish writing in-flight responses cleanly.
+            AsyncDrainConnectionsFuture { ctrl: &ctrl_root }.await;
+
+            if let Some(e) = accept_err {
                 return Err(component_err(ComponentError::canon(format!(
                     "HTTP listener accept failed: {e}"
                 ))));
             }
-        };
-
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_read_timeout(Some(config.read_timeout));
-        let _ = stream.set_write_timeout(Some(config.write_timeout));
-
-        handle_http_connection(engine, component, &linker, stream, &config, &make_ctx);
-        handled += 1;
-    }
+            Ok(())
+        })
+    })
 }
 
-fn handle_http_connection<F>(
+async fn drive_http_connection_async<F>(
     engine: &Engine,
     component: &NativeComponent,
     linker: &NativeComponentLinker<WasiHostCtx>,
-    mut stream: TcpStream,
+    stream: TcpStream,
     config: &HttpServerConfig,
     make_ctx: &F,
+    ctrl: Rc<ServerControl>,
 ) where
     F: Fn() -> Result<WasiHostCtx>,
 {
-    let reader = match stream.try_clone() {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    let (req, req_trailers) = match parse_http1_request(
-        reader,
-        config.wasi_config.max_http_headers,
-        config.wasi_config.max_http_header_bytes,
-        config.wasi_config.max_http_body_bytes,
-    ) {
-        Ok(r) => r,
-        Err(_) => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 400 Bad Request\r\ncontent-length: 11\r\nconnection: close\r\n\r\nBad Request",
-            );
-            let _ = stream.flush();
-            return;
+    let mut conn = AsyncTcpConn::new(stream);
+    let max_per_conn = config.max_requests_per_connection.max(1);
+    let mut reqs_on_conn = 0usize;
+
+    loop {
+        if ctrl.should_stop_accepting() && conn.available().is_empty() {
+            break;
         }
-    };
+        let outcome = conn
+            .read_next_request(
+                reqs_on_conn > 0,
+                config.keep_alive_timeout,
+                config.read_timeout,
+                config.wasi_config.max_http_headers,
+                config.wasi_config.max_http_header_bytes,
+                config.wasi_config.max_http_body_bytes,
+                &ctrl,
+            )
+            .await;
 
-    let req_method = req.method.clone();
-    let (resp, resp_trailers) = match make_ctx().and_then(|ctx| {
-        let mut store = Store::new(engine, ctx);
-        let inst = linker.instantiate(&mut store, component)?;
-        let (req_h, out_h, slot) = prepare_incoming_handler_call_with_options(
-            &inst,
-            req,
-            req_trailers,
-            config.wasi_config.max_http_headers,
-            config.wasi_config.max_http_header_bytes,
-        )?;
-        inst.call_interface(
-            &mut store,
-            WASI_HTTP_INCOMING_HANDLER,
-            "handle",
-            &[ComponentVal::Own(req_h), ComponentVal::Own(out_h)],
-        )?;
-        finalize_incoming_handler_response_with_trailers(&slot)
-    }) {
-        Ok(r) => r,
-        Err(e) => (
-            HttpResponse {
-                status: 500,
-                headers: vec![("content-type".into(), b"text/plain".to_vec())],
-                body: format!("component error: {e}").into_bytes(),
-            },
-            None,
-        ),
-    };
+        let (req, req_trailers, client_keep_alive) = match outcome {
+            ReadRequestOutcome::ClosedCleanly => break,
+            ReadRequestOutcome::Malformed => {
+                let (claimed, _) = ctrl.try_claim_request();
+                if claimed {
+                    let _ = conn
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\ncontent-length: 11\r\nconnection: close\r\n\r\nBad Request",
+                            config.write_timeout,
+                        )
+                        .await;
+                }
+                break;
+            }
+            ReadRequestOutcome::Request {
+                req,
+                trailers,
+                client_keep_alive,
+            } => (req, trailers, client_keep_alive),
+        };
 
-    if let Ok(wire) = serialize_http1_response(&req_method, &resp, resp_trailers.as_deref()) {
-        let _ = stream.write_all(&wire);
-        let _ = stream.flush();
+        let (claimed, reached_cap) = ctrl.try_claim_request();
+        if !claimed {
+            break;
+        }
+
+        let req_method = req.method.clone();
+        let (resp, resp_trailers) = match make_ctx() {
+            Ok(ctx) => {
+                let mut store = Store::new(engine, ctx);
+                let call_res = match linker.instantiate(&mut store, component) {
+                    Ok(inst) => match prepare_incoming_handler_call_with_options(
+                        &inst,
+                        req,
+                        req_trailers,
+                        config.wasi_config.max_http_headers,
+                        config.wasi_config.max_http_header_bytes,
+                    ) {
+                        Ok((req_h, out_h, slot)) => match inst
+                            .call_interface_async(
+                                &mut store,
+                                WASI_HTTP_INCOMING_HANDLER,
+                                "handle",
+                                &[ComponentVal::Own(req_h), ComponentVal::Own(out_h)],
+                            )
+                            .await
+                        {
+                            Ok(_) => finalize_incoming_handler_response_with_trailers(&slot),
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+                match call_res {
+                    Ok(r) => r,
+                    Err(e) => (
+                        HttpResponse {
+                            status: 500,
+                            headers: vec![("content-type".into(), b"text/plain".to_vec())],
+                            body: format!("component error: {e}").into_bytes(),
+                        },
+                        None,
+                    ),
+                }
+            }
+            Err(e) => (
+                HttpResponse {
+                    status: 500,
+                    headers: vec![("content-type".into(), b"text/plain".to_vec())],
+                    body: format!("component error: {e}").into_bytes(),
+                },
+                None,
+            ),
+        };
+
+        reqs_on_conn += 1;
+        let (resp_has_close, _) = connection_header_tokens(&resp.headers);
+        let keep_alive = client_keep_alive
+            && !resp_has_close
+            && !reached_cap
+            && !ctrl.is_shutdown()
+            && reqs_on_conn < max_per_conn;
+
+        let Ok(wire) = serialize_http1_response_with_keep_alive(
+            &req_method,
+            &resp,
+            resp_trailers.as_deref(),
+            keep_alive,
+        ) else {
+            break;
+        };
+        if conn.write_all(&wire, config.write_timeout).await.is_err() {
+            break;
+        }
+        if !keep_alive {
+            break;
+        }
     }
 }
 
@@ -3978,6 +5303,20 @@ mod tests {
                 HttpErrorCode::ConnectionWriteTimeout,
                 10,
                 "connection-write-timeout",
+            ),
+            (HttpErrorCode::TlsProtocolError, 12, "TLS-protocol-error"),
+            (
+                HttpErrorCode::TlsCertificateError,
+                13,
+                "TLS-certificate-error",
+            ),
+            (
+                HttpErrorCode::TlsAlertReceived {
+                    alert_id: Some(40),
+                    alert_message: Some("HandshakeFailure".into()),
+                },
+                14,
+                "TLS-alert-received",
             ),
             (HttpErrorCode::HttpRequestDenied, 15, "HTTP-request-denied"),
             (

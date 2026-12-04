@@ -27,7 +27,7 @@ use std::io::IsTerminal;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use wtime_aot_host::{
@@ -39,12 +39,14 @@ use wtime_component::{
     ResourceTypeId, ValType, VariantCase, WasiP2Types, fresh_resource_type_id,
 };
 use wtime_wasi_host::{
-    ClockId, DirPerms, DirReadCursor, DirReadEntry, Errno, FilePerms, WASI_SNAPSHOT_PREVIEW1,
-    WasiExit, WasiHostCtx, add_to_linker as add_wasi_p1_to_linker, fdflags, fstflags, lookupflags,
-    poll, rights,
+    ClockId, DirPerms, DirReadCursor, DirReadEntry, Errno, FilePerms, OsReactor, ReactorInterest,
+    ReactorToken, ReactorWaker, WASI_SNAPSHOT_PREVIEW1, WasiExit, WasiHostCtx,
+    add_to_linker as add_wasi_p1_to_linker, fdflags, fstflags, lookupflags, poll, rights,
 };
 
-use crate::async_rt::{ComponentCallAsync, NativeAsyncHostCallContext, schedule_poll_deadline};
+use crate::async_rt::{
+    ComponentCallAsync, NativeAsyncHostCallContext, ReactorIoGuard, schedule_poll_deadline,
+};
 use crate::instance::NativeComponentInstance;
 use crate::linker::{NativeComponentLinker, NativeHostCallContext};
 use crate::resource::{NativeResourceDestructor, component_err};
@@ -1636,30 +1638,85 @@ impl BridgeHandles {
                     p.wait_blocking();
                     return Ok(());
                 }
-                while !arc.lock().unwrap_or_else(|e| e.into_inner()).is_ready() {
-                    std::thread::sleep(Duration::from_millis(1));
+                let reactor = OsReactor::new().map_err(|_| Errno::Io)?;
+                let token = ReactorToken(1);
+                let mut registered = false;
+                let mut events = Vec::with_capacity(4);
+                loop {
+                    {
+                        let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_ready() {
+                            break;
+                        }
+                        if !registered {
+                            if guard.register_in_reactor(&reactor, token).unwrap_or(false) {
+                                registered = true;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = reactor.poll(&mut events, Some(Duration::from_millis(50)));
+                }
+                if registered {
+                    let _ = reactor.deregister_token(token);
                 }
                 return Ok(());
             }
             WasiPollable::TcpRead(stream) => {
                 while !stream.is_read_ready() {
-                    std::thread::sleep(Duration::from_millis(1));
+                    if stream
+                        .wait_io_blocking(
+                            ReactorInterest::READABLE,
+                            Some(Duration::from_millis(50)),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 return Ok(());
             }
             WasiPollable::TcpWrite(stream) => {
                 while !stream.is_write_ready() {
-                    std::thread::sleep(Duration::from_millis(1));
+                    if stream
+                        .wait_io_blocking(
+                            ReactorInterest::WRITABLE,
+                            Some(Duration::from_millis(50)),
+                        )
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 return Ok(());
             }
             WasiPollable::UdpIncoming { socket, generation } => {
-                while !socket
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .is_incoming_ready(*generation)
-                {
-                    std::thread::sleep(Duration::from_millis(1));
+                let reactor = OsReactor::new().map_err(|_| Errno::Io)?;
+                let token = ReactorToken(1);
+                let mut registered = false;
+                let mut events = Vec::with_capacity(4);
+                loop {
+                    {
+                        let guard = socket.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_incoming_ready(*generation) {
+                            break;
+                        }
+                        if !registered {
+                            if guard
+                                .register_in_reactor(*generation, &reactor, token)
+                                .unwrap_or(false)
+                            {
+                                registered = true;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let _ = reactor.poll(&mut events, Some(Duration::from_millis(50)));
+                }
+                if registered {
+                    let _ = reactor.deregister_token(token);
                 }
                 return Ok(());
             }
@@ -1698,6 +1755,23 @@ impl BridgeHandles {
             )
         });
         if !all_p1 {
+            struct LocalReactorWaker(ReactorWaker);
+            impl Wake for LocalReactorWaker {
+                fn wake(self: Arc<Self>) {
+                    let _ = self.0.wake();
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    let _ = self.0.wake();
+                }
+            }
+
+            let reactor = OsReactor::new().map_err(|e| {
+                component_err(ComponentError::canon(format!(
+                    "failed to create OS reactor for poll: {e}"
+                )))
+            })?;
+            let waker = Waker::from(Arc::new(LocalReactorWaker(reactor.waker())));
+            let mut events = Vec::with_capacity(specs.len().clamp(4, 64));
             let mut monotonic_probe: Option<(u64, Instant)> = None;
             loop {
                 let mut ready = Vec::new();
@@ -1713,6 +1787,66 @@ impl BridgeHandles {
                     let _ = self.poll_block_single(store, get_ctx, &specs[0]);
                     continue;
                 }
+
+                let mut registered_tokens = Vec::new();
+                let mut has_untracked_fd = false;
+                for (idx, spec) in specs.iter().enumerate() {
+                    let token = ReactorToken((idx as u64) + 1);
+                    match spec {
+                        WasiPollable::Immediate => {
+                            waker.wake_by_ref();
+                        }
+                        WasiPollable::MonotonicDeadline { .. } => {}
+                        WasiPollable::FdRead { .. } | WasiPollable::FdWrite { .. } => {
+                            has_untracked_fd = true;
+                        }
+                        WasiPollable::HttpFuture(state) => state.register_waker(&waker),
+                        WasiPollable::ResolveStream(state) => state.register_waker(&waker),
+                        WasiPollable::TcpSocket(arc) => {
+                            let guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(p) = guard.pending_connect() {
+                                drop(guard);
+                                p.register_waker(&waker);
+                            } else if guard.register_in_reactor(&reactor, token).unwrap_or(false) {
+                                registered_tokens.push(token);
+                            } else {
+                                waker.wake_by_ref();
+                            }
+                        }
+                        WasiPollable::TcpRead(stream) => {
+                            if stream
+                                .register_in_reactor(&reactor, token, ReactorInterest::READABLE)
+                                .is_ok()
+                            {
+                                registered_tokens.push(token);
+                            } else {
+                                waker.wake_by_ref();
+                            }
+                        }
+                        WasiPollable::TcpWrite(stream) => {
+                            if stream
+                                .register_in_reactor(&reactor, token, ReactorInterest::WRITABLE)
+                                .is_ok()
+                            {
+                                registered_tokens.push(token);
+                            } else {
+                                waker.wake_by_ref();
+                            }
+                        }
+                        WasiPollable::UdpIncoming { socket, generation } => {
+                            let guard = socket.lock().unwrap_or_else(|e| e.into_inner());
+                            if guard
+                                .register_in_reactor(*generation, &reactor, token)
+                                .unwrap_or(false)
+                            {
+                                registered_tokens.push(token);
+                            } else {
+                                waker.wake_by_ref();
+                            }
+                        }
+                    }
+                }
+
                 let earliest_monotonic = specs
                     .iter()
                     .filter_map(|s| match s {
@@ -1720,28 +1854,52 @@ impl BridgeHandles {
                         _ => None,
                     })
                     .min();
+                let mut wait = if has_untracked_fd {
+                    Some(Duration::from_millis(2))
+                } else {
+                    Some(Duration::from_millis(50))
+                };
                 if let Some(target_ns) = earliest_monotonic {
                     let now_ns = self.clock_time(store, get_ctx, ClockId::Monotonic)?;
                     let now_inst = Instant::now();
+                    let rem = Duration::from_nanos(target_ns.saturating_sub(now_ns));
                     match monotonic_probe {
-                        None => monotonic_probe = Some((now_ns, now_inst)),
+                        None => {
+                            monotonic_probe = Some((now_ns, now_inst));
+                            wait = Some(rem.min(Duration::from_millis(2)));
+                        }
                         Some((prev_ns, started)) => {
                             if now_ns > prev_ns {
                                 monotonic_probe = Some((now_ns, now_inst));
+                                wait = Some(match wait {
+                                    Some(w) if has_untracked_fd => w.min(rem),
+                                    _ => rem,
+                                });
                             } else if now_inst.saturating_duration_since(started)
                                 >= Duration::from_millis(2)
                             {
+                                for tok in registered_tokens.drain(..) {
+                                    let _ = reactor.deregister_token(tok);
+                                }
                                 let _ = self.poll_block_single(
                                     store,
                                     get_ctx,
                                     &WasiPollable::MonotonicDeadline { when_ns: target_ns },
                                 );
                                 continue;
+                            } else {
+                                let probe_rem = (started + Duration::from_millis(2))
+                                    .saturating_duration_since(now_inst);
+                                wait = Some(rem.min(probe_rem));
                             }
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(1));
+
+                let _ = reactor.poll(&mut events, wait);
+                for tok in registered_tokens {
+                    let _ = reactor.deregister_token(tok);
+                }
             }
         }
 
@@ -2410,6 +2568,7 @@ struct AsyncPollWaitFuture<'a, T: Send + 'static> {
     fac: Arc<BridgeFactory<T>>,
     specs: Vec<WasiPollable>,
     monotonic_probe: Option<(u64, Instant)>,
+    io_guards: Vec<ReactorIoGuard>,
 }
 
 impl<T: Send + 'static> Unpin for AsyncPollWaitFuture<'_, T> {}
@@ -2418,6 +2577,7 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
     type Output = Result<(NativeAsyncHostCallContext<'a, T>, Vec<u32>)>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.io_guards.clear();
         let Some(mut ctx) = self.ctx.take() else {
             return Poll::Ready(Err(component_err(ComponentError::canon(
                 "async WASI poll future polled after completion",
@@ -2517,14 +2677,16 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
             0
         };
 
-        for spec in &self.specs {
+        let this = self.get_mut();
+        let monotonic_probe = this.monotonic_probe;
+        for spec in &this.specs {
             match spec {
                 WasiPollable::Immediate => cx.waker().wake_by_ref(),
                 WasiPollable::MonotonicDeadline { when_ns } => {
                     let rem_ns = when_ns.saturating_sub(now_ns);
                     let wait_deadline = if clock_advancing {
                         now_inst + Duration::from_nanos(rem_ns)
-                    } else if let Some((_, started_at)) = self.monotonic_probe {
+                    } else if let Some((_, started_at)) = monotonic_probe {
                         let probe_cap = started_at + Duration::from_millis(2);
                         let target = now_inst + Duration::from_nanos(rem_ns);
                         if target < probe_cap && rem_ns > 0 {
@@ -2546,27 +2708,65 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                 WasiPollable::HttpFuture(state) => state.register_waker(cx.waker()),
                 WasiPollable::ResolveStream(state) => state.register_waker(cx.waker()),
                 WasiPollable::TcpSocket(arc) => {
-                    let pending = arc
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pending_connect();
-                    if let Some(p) = pending {
+                    let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(p) = guard.pending_connect() {
+                        drop(guard);
                         p.register_waker(cx.waker());
+                    } else if let Some(Ok(io_guard)) = guard.register_with_current_reactor() {
+                        this.io_guards.push(io_guard);
+                        if guard.is_ready() {
+                            cx.waker().wake_by_ref();
+                        }
+                    } else {
+                        drop(guard);
+                        schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                    }
+                }
+                WasiPollable::TcpRead(stream) => {
+                    if let Some(Ok(io_guard)) =
+                        stream.register_with_current_reactor(ReactorInterest::READABLE)
+                    {
+                        this.io_guards.push(io_guard);
+                        if stream.is_read_ready() {
+                            cx.waker().wake_by_ref();
+                        }
                     } else {
                         schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
                     }
                 }
-                WasiPollable::FdRead { .. }
-                | WasiPollable::FdWrite { .. }
-                | WasiPollable::TcpRead(_)
-                | WasiPollable::TcpWrite(_)
-                | WasiPollable::UdpIncoming { .. } => {
+                WasiPollable::TcpWrite(stream) => {
+                    if let Some(Ok(io_guard)) =
+                        stream.register_with_current_reactor(ReactorInterest::WRITABLE)
+                    {
+                        this.io_guards.push(io_guard);
+                        if stream.is_write_ready() {
+                            cx.waker().wake_by_ref();
+                        }
+                    } else {
+                        schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                    }
+                }
+                WasiPollable::UdpIncoming { socket, generation } => {
+                    let guard = socket.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(Ok(io_guard)) =
+                        guard.register_incoming_with_current_reactor(*generation)
+                    {
+                        this.io_guards.push(io_guard);
+                        if guard.is_incoming_ready(*generation) {
+                            cx.waker().wake_by_ref();
+                        }
+                    } else {
+                        drop(guard);
+                        schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                    }
+                }
+                WasiPollable::FdRead { .. } | WasiPollable::FdWrite { .. } => {
                     schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
                 }
             }
         }
 
-        self.ctx = Some(ctx);
+        this.ctx = Some(ctx);
         Poll::Pending
     }
 }
@@ -2623,6 +2823,7 @@ fn register_io_poll_async<T: Send + 'static>(
                         fac,
                         specs: vec![spec],
                         monotonic_probe: None,
+                        io_guards: Vec::new(),
                     }
                     .await?;
                     Ok((ctx, None))
@@ -2673,6 +2874,7 @@ fn register_io_poll_async<T: Send + 'static>(
                         fac,
                         specs,
                         monotonic_probe: None,
+                        io_guards: Vec::new(),
                     }
                     .await?;
                     Ok((
@@ -2778,6 +2980,7 @@ fn register_io_streams_inner<T: Send + 'static>(
                             fac: Arc::clone(&fac),
                             specs: vec![WasiPollable::TcpRead(stream)],
                             monotonic_probe: None,
+                            io_guards: Vec::new(),
                         }
                         .await?;
                         ctx = next_ctx;
@@ -3449,10 +3652,12 @@ fn input_stream_read_bytes<T: 'static>(
                         if !bytes.is_empty() || !blocking {
                             return Ok(Ok(bytes));
                         }
-                        if start.elapsed() >= io_timeout {
+                        let elapsed = start.elapsed();
+                        if elapsed >= io_timeout {
                             return Ok(Err(make_stream_failed(ctx, err_ty, Errno::TimedOut)?));
                         }
-                        std::thread::sleep(Duration::from_millis(1));
+                        let wait = io_timeout.saturating_sub(elapsed);
+                        let _ = stream.wait_io_blocking(ReactorInterest::READABLE, Some(wait));
                     }
                     Err(_) => return Ok(Err(make_stream_failed(ctx, err_ty, Errno::Io)?)),
                 }

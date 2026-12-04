@@ -10,11 +10,15 @@
 //! and yields the thread to other runnable components.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::future::Future;
+use std::io;
 use std::marker::PhantomData;
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::pin::Pin;
-use std::sync::{Arc, Condvar, Mutex};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
@@ -27,6 +31,7 @@ use wtime_component::{
     ResourceTable,
 };
 use wtime_types::ValType as CoreValType;
+use wtime_wasi_host::{OsReactor, ReactorEvent, ReactorInterest, ReactorToken, ReactorWaker};
 
 use crate::canon::{
     MayLeaveGuard, NativeCanonOptions, OwnTransferJournal, PreallocGuestGuard, check_aligned_range,
@@ -76,84 +81,443 @@ impl<R> Future for ComponentCallAsync<'_, R> {
 }
 
 // -----------------------------------------------------------------------------
-// Cooperative Single-Threaded Reactor & `AsyncComponentRuntime`
+// Cooperative Single-Threaded OS Reactor & `AsyncComponentRuntime`
 // -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum IoHandleKey {
+    #[cfg(unix)]
+    Fd(std::os::fd::RawFd),
+    #[cfg(windows)]
+    Socket(std::os::windows::io::RawSocket),
+    #[cfg(not(any(unix, windows)))]
+    Unsupported(u64),
+}
+
+impl IoHandleKey {
+    fn from_tcp_stream(stream: &TcpStream) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            Self::Fd(stream.as_raw_fd())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            Self::Socket(stream.as_raw_socket())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = stream;
+            Self::Unsupported(0)
+        }
+    }
+
+    fn from_tcp_listener(listener: &TcpListener) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            Self::Fd(listener.as_raw_fd())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            Self::Socket(listener.as_raw_socket())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = listener;
+            Self::Unsupported(0)
+        }
+    }
+
+    fn from_udp_socket(socket: &UdpSocket) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            Self::Fd(socket.as_raw_fd())
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            Self::Socket(socket.as_raw_socket())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = socket;
+            Self::Unsupported(0)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IoWaiterEntry {
+    waiter_id: u64,
+    task_id: usize,
+    generation: u64,
+}
+
+struct HandleWaiters {
+    token: ReactorToken,
+    waiters: Vec<IoWaiterEntry>,
+    registered_interest: ReactorInterest,
+}
 
 struct ReactorState {
     ready: VecDeque<usize>,
     queued: Vec<bool>,
-    deadlines: Vec<Option<Instant>>,
+    alive: Vec<bool>,
+    generations: Vec<u64>,
+    free_ids: Vec<usize>,
+    /// Binary-heap timer wheel: `Reverse((deadline, seq, task_id, generation))`.
+    timers: BinaryHeap<Reverse<(Instant, u64, usize, u64)>>,
+    next_timer_seq: u64,
+    /// Active OS reactor registrations keyed by OS handle.
+    by_handle: HashMap<IoHandleKey, HandleWaiters>,
+    /// Reverse lookup from `ReactorToken` to `IoHandleKey`.
+    by_token: HashMap<ReactorToken, IoHandleKey>,
+    next_token: u64,
+    next_waiter_id: u64,
 }
 
 struct ReactorHub {
+    reactor: OsReactor,
+    waker: ReactorWaker,
     state: Mutex<ReactorState>,
-    cvar: Condvar,
 }
 
 impl ReactorHub {
-    fn new(num_tasks: usize) -> Arc<Self> {
-        let mut ready = VecDeque::with_capacity(num_tasks);
-        for i in 0..num_tasks {
+    fn new(initial_tasks: usize) -> Arc<Self> {
+        let reactor = OsReactor::new().expect("failed to initialize cross-platform OS reactor");
+        let waker = reactor.waker();
+        let mut ready = VecDeque::with_capacity(initial_tasks);
+        for i in 0..initial_tasks {
             ready.push_back(i);
         }
         Arc::new(Self {
+            reactor,
+            waker,
             state: Mutex::new(ReactorState {
                 ready,
-                queued: vec![true; num_tasks],
-                deadlines: vec![None; num_tasks],
+                queued: vec![true; initial_tasks],
+                alive: vec![true; initial_tasks],
+                generations: vec![0; initial_tasks],
+                free_ids: Vec::new(),
+                timers: BinaryHeap::new(),
+                next_timer_seq: 0,
+                by_handle: HashMap::new(),
+                by_token: HashMap::new(),
+                next_token: 1,
+                next_waiter_id: 1,
             }),
-            cvar: Condvar::new(),
         })
     }
 
-    fn mark_ready(&self, task_id: usize) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = guard.queued.get_mut(task_id)
-            && !*slot
-        {
-            *slot = true;
-            guard.ready.push_back(task_id);
-        }
-        self.cvar.notify_one();
+    fn alloc_task(&self) -> (usize, u64) {
+        let (task_id, generation) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = guard.free_ids.pop() {
+                let generation = guard.generations[id];
+                guard.alive[id] = true;
+                guard.queued[id] = true;
+                guard.ready.push_back(id);
+                (id, generation)
+            } else {
+                let id = guard.queued.len();
+                guard.queued.push(true);
+                guard.alive.push(true);
+                guard.generations.push(0);
+                guard.ready.push_back(id);
+                (id, 0)
+            }
+        };
+        let _ = self.waker.wake();
+        (task_id, generation)
     }
 
-    fn register_deadline(&self, task_id: usize, deadline: Instant) {
+    fn mark_completed(&self, task_id: usize, recycle: bool) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = guard.deadlines.get_mut(task_id) {
-            *slot = Some(match *slot {
-                Some(prev) => prev.min(deadline),
-                None => deadline,
+        if let Some(alive) = guard.alive.get_mut(task_id) {
+            *alive = false;
+        }
+        if let Some(generation) = guard.generations.get_mut(task_id) {
+            *generation = generation.wrapping_add(1);
+        }
+        if recycle {
+            guard.free_ids.push(task_id);
+        }
+    }
+
+    fn mark_ready(&self, task_id: usize, generation: u64) {
+        let should_wake = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.alive.get(task_id).copied().unwrap_or(false)
+                && guard.generations.get(task_id).copied() == Some(generation)
+                && !guard.queued[task_id]
+            {
+                guard.queued[task_id] = true;
+                guard.ready.push_back(task_id);
+                true
+            } else {
+                false
+            }
+        };
+        if should_wake {
+            let _ = self.waker.wake();
+        }
+    }
+
+    fn register_deadline(&self, task_id: usize, generation: u64, deadline: Instant) {
+        let now = Instant::now();
+        if deadline <= now {
+            self.mark_ready(task_id, generation);
+            return;
+        }
+        let should_wake = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.alive.get(task_id).copied().unwrap_or(false)
+                || guard.generations.get(task_id).copied() != Some(generation)
+            {
+                return;
+            }
+            let earlier_than_head = guard
+                .timers
+                .peek()
+                .is_none_or(|Reverse((head, _, _, _))| deadline < *head);
+            let seq = guard.next_timer_seq;
+            guard.next_timer_seq = seq.wrapping_add(1);
+            guard
+                .timers
+                .push(Reverse((deadline, seq, task_id, generation)));
+            earlier_than_head
+        };
+        if should_wake {
+            let _ = self.waker.wake();
+        }
+    }
+
+    fn register_io<FReg, FRereg>(
+        self: &Arc<Self>,
+        key: IoHandleKey,
+        task_id: usize,
+        generation: u64,
+        interest: ReactorInterest,
+        register_fn: FReg,
+        reregister_fn: FRereg,
+    ) -> io::Result<ReactorIoGuard>
+    where
+        FReg: Fn(&OsReactor, ReactorToken, ReactorInterest) -> io::Result<()>,
+        FRereg: Fn(&OsReactor, ReactorToken, ReactorInterest) -> io::Result<()>,
+    {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let waiter_id = guard.next_waiter_id;
+        guard.next_waiter_id = waiter_id.wrapping_add(1);
+
+        if let Some(entry) = guard.by_handle.get_mut(&key) {
+            let combined = entry.registered_interest | interest;
+            if combined != entry.registered_interest {
+                reregister_fn(&self.reactor, entry.token, combined)?;
+                entry.registered_interest = combined;
+            }
+            entry.waiters.push(IoWaiterEntry {
+                waiter_id,
+                task_id,
+                generation,
             });
+            let token = entry.token;
+            return Ok(ReactorIoGuard {
+                hub: Arc::clone(self),
+                key,
+                token,
+                waiter_id,
+            });
+        }
+
+        let token = loop {
+            let raw = guard.next_token;
+            guard.next_token = raw.wrapping_add(1);
+            if raw == u64::MAX {
+                continue;
+            }
+            let tok = ReactorToken(raw);
+            if !guard.by_token.contains_key(&tok) {
+                break tok;
+            }
+        };
+
+        if let Err(err) = register_fn(&self.reactor, token, interest) {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                reregister_fn(&self.reactor, token, interest)?;
+            } else {
+                return Err(err);
+            }
+        }
+
+        guard.by_token.insert(token, key);
+        guard.by_handle.insert(
+            key,
+            HandleWaiters {
+                token,
+                waiters: vec![IoWaiterEntry {
+                    waiter_id,
+                    task_id,
+                    generation,
+                }],
+                registered_interest: interest,
+            },
+        );
+
+        Ok(ReactorIoGuard {
+            hub: Arc::clone(self),
+            key,
+            token,
+            waiter_id,
+        })
+    }
+
+    fn deregister_waiter(&self, key: IoHandleKey, token: ReactorToken, waiter_id: u64) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let remove_entry = if let Some(entry) = guard.by_handle.get_mut(&key) {
+            if entry.token != token {
+                false
+            } else {
+                entry.waiters.retain(|w| w.waiter_id != waiter_id);
+                entry.waiters.is_empty()
+            }
+        } else {
+            false
+        };
+        if remove_entry {
+            guard.by_handle.remove(&key);
+            guard.by_token.remove(&token);
+            let _ = self.reactor.deregister_token(token);
+        }
+    }
+
+    fn drain_ready_and_expired(&self, batch: &mut Vec<(usize, u64)>) {
+        batch.clear();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        while let Some(&Reverse((deadline, _, task_id, generation))) = guard.timers.peek() {
+            if deadline > now {
+                break;
+            }
+            let _ = guard.timers.pop();
+            if guard.alive.get(task_id).copied().unwrap_or(false)
+                && guard.generations.get(task_id).copied() == Some(generation)
+                && !guard.queued[task_id]
+            {
+                guard.queued[task_id] = true;
+                guard.ready.push_back(task_id);
+            }
+        }
+        while let Some(id) = guard.ready.pop_front() {
+            guard.queued[id] = false;
+            if guard.alive.get(id).copied().unwrap_or(false) {
+                let generation = guard.generations[id];
+                batch.push((id, generation));
+            }
+        }
+    }
+
+    /// Computes how long to park in `OsReactor::poll`, or returns `None` when runnable tasks or
+    /// expired timers are already pending.
+    fn next_poll_timeout(&self, fallback: Duration) -> Option<Option<Duration>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.ready.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        while let Some(&Reverse((deadline, _, task_id, generation))) = guard.timers.peek() {
+            if !guard.alive.get(task_id).copied().unwrap_or(false)
+                || guard.generations.get(task_id).copied() != Some(generation)
+            {
+                let _ = guard.timers.pop();
+                continue;
+            }
+            if deadline <= now {
+                return None;
+            }
+            return Some(Some(deadline.saturating_duration_since(now)));
+        }
+        Some(Some(fallback))
+    }
+
+    fn dispatch_io_events(&self, events: &[ReactorEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for ev in events {
+            let Some(key) = guard.by_token.remove(&ev.token) else {
+                let _ = self.reactor.deregister_token(ev.token);
+                continue;
+            };
+            let _ = self.reactor.deregister_token(ev.token);
+            if let Some(entry) = guard.by_handle.remove(&key) {
+                for w in entry.waiters {
+                    if guard.alive.get(w.task_id).copied().unwrap_or(false)
+                        && guard.generations.get(w.task_id).copied() == Some(w.generation)
+                        && !guard.queued[w.task_id]
+                    {
+                        guard.queued[w.task_id] = true;
+                        guard.ready.push_back(w.task_id);
+                    }
+                }
+            }
         }
     }
 }
 
+/// RAII guard deregistering an OS socket interest from the active [`AsyncComponentRuntime`]
+/// [`OsReactor`] when dropped or cancelled so tokens never leak.
+pub(crate) struct ReactorIoGuard {
+    hub: Arc<ReactorHub>,
+    key: IoHandleKey,
+    token: ReactorToken,
+    waiter_id: u64,
+}
+
+impl Drop for ReactorIoGuard {
+    fn drop(&mut self) {
+        self.hub
+            .deregister_waiter(self.key, self.token, self.waiter_id);
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ReactorIoGuard>();
+};
+
 struct TaskWaker {
     task_id: usize,
+    generation: u64,
     hub: Arc<ReactorHub>,
 }
 
 impl Wake for TaskWaker {
     fn wake(self: Arc<Self>) {
-        self.hub.mark_ready(self.task_id);
+        self.hub.mark_ready(self.task_id, self.generation);
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.hub.mark_ready(self.task_id);
+        self.hub.mark_ready(self.task_id, self.generation);
     }
 }
 
 thread_local! {
-    static ACTIVE_REACTOR: RefCell<Option<(Arc<ReactorHub>, usize)>> = const { RefCell::new(None) };
+    static ACTIVE_REACTOR: RefCell<Option<(Arc<ReactorHub>, usize, u64)>> = const { RefCell::new(None) };
 }
 
 struct ReactorScopeGuard {
-    prev: Option<(Arc<ReactorHub>, usize)>,
+    prev: Option<(Arc<ReactorHub>, usize, u64)>,
 }
 
 impl ReactorScopeGuard {
-    fn enter(hub: Arc<ReactorHub>, task_id: usize) -> Self {
-        let prev = ACTIVE_REACTOR.with(|cell| cell.borrow_mut().replace((hub, task_id)));
+    fn enter(hub: Arc<ReactorHub>, task_id: usize, generation: u64) -> Self {
+        let prev =
+            ACTIVE_REACTOR.with(|cell| cell.borrow_mut().replace((hub, task_id, generation)));
         Self { prev }
     }
 }
@@ -168,14 +532,14 @@ impl Drop for ReactorScopeGuard {
 }
 
 /// Registers an interest deadline on the currently active single-threaded
-/// [`AsyncComponentRuntime`] reactor, if one is driving this thread.
+/// [`AsyncComponentRuntime`] reactor's binary-heap timer wheel, if one is driving this thread.
 ///
-/// Returns `true` when registered with [`AsyncComponentRuntime`] (no extra timer thread needed),
+/// Returns `true` when registered with [`AsyncComponentRuntime`] (zero spawned timer threads),
 /// or `false` when polled by an external async executor.
 pub(crate) fn register_reactor_deadline(deadline: Instant) -> bool {
     ACTIVE_REACTOR.with(|cell| {
-        if let Some((hub, task_id)) = cell.borrow().as_ref() {
-            hub.register_deadline(*task_id, deadline);
+        if let Some((hub, task_id, generation)) = cell.borrow().as_ref() {
+            hub.register_deadline(*task_id, *generation, deadline);
             true
         } else {
             false
@@ -183,8 +547,9 @@ pub(crate) fn register_reactor_deadline(deadline: Instant) -> bool {
     })
 }
 
-/// Schedules a wakeup for `cx` at `deadline` (using [`AsyncComponentRuntime`]'s timer reactor
-/// when active, or falling back to a brief non-blocking re-poll wake on external executors).
+/// Schedules a wakeup for `cx` at `deadline` using [`AsyncComponentRuntime`]'s binary-heap timer
+/// wheel when active (zero spawned threads), or falling back to a detached timer wake only when
+/// polled outside [`AsyncComponentRuntime`].
 pub(crate) fn schedule_poll_deadline(cx: &Context<'_>, deadline: Instant) {
     if !register_reactor_deadline(deadline) {
         let now = Instant::now();
@@ -201,15 +566,114 @@ pub(crate) fn schedule_poll_deadline(cx: &Context<'_>, deadline: Instant) {
     }
 }
 
+/// Registers `stream` with the currently active [`AsyncComponentRuntime`]'s [`OsReactor`] for
+/// kernel readiness notifications, returning `None` if called outside [`AsyncComponentRuntime`].
+pub(crate) fn register_current_tcp_stream(
+    stream: &TcpStream,
+    interest: ReactorInterest,
+) -> Option<io::Result<ReactorIoGuard>> {
+    ACTIVE_REACTOR.with(|cell| {
+        let borrow = cell.borrow();
+        let (hub, task_id, generation) = borrow.as_ref()?;
+        let key = IoHandleKey::from_tcp_stream(stream);
+        Some(hub.register_io(
+            key,
+            *task_id,
+            *generation,
+            interest,
+            |r, tok, i| r.register_tcp_stream(stream, tok, i),
+            |r, tok, i| r.reregister_tcp_stream(stream, tok, i),
+        ))
+    })
+}
+
+/// Registers `listener` with the currently active [`AsyncComponentRuntime`]'s [`OsReactor`] for
+/// incoming connection readiness notifications, returning `None` if called outside
+/// [`AsyncComponentRuntime`].
+pub(crate) fn register_current_tcp_listener(
+    listener: &TcpListener,
+    interest: ReactorInterest,
+) -> Option<io::Result<ReactorIoGuard>> {
+    ACTIVE_REACTOR.with(|cell| {
+        let borrow = cell.borrow();
+        let (hub, task_id, generation) = borrow.as_ref()?;
+        let key = IoHandleKey::from_tcp_listener(listener);
+        Some(hub.register_io(
+            key,
+            *task_id,
+            *generation,
+            interest,
+            |r, tok, i| r.register_tcp_listener(listener, tok, i),
+            |r, tok, i| r.reregister_tcp_listener(listener, tok, i),
+        ))
+    })
+}
+
+/// Registers `socket` with the currently active [`AsyncComponentRuntime`]'s [`OsReactor`] for
+/// UDP readiness notifications, returning `None` if called outside [`AsyncComponentRuntime`].
+pub(crate) fn register_current_udp_socket(
+    socket: &UdpSocket,
+    interest: ReactorInterest,
+) -> Option<io::Result<ReactorIoGuard>> {
+    ACTIVE_REACTOR.with(|cell| {
+        let borrow = cell.borrow();
+        let (hub, task_id, generation) = borrow.as_ref()?;
+        let key = IoHandleKey::from_udp_socket(socket);
+        Some(hub.register_io(
+            key,
+            *task_id,
+            *generation,
+            interest,
+            |r, tok, i| r.register_udp_socket(socket, tok, i),
+            |r, tok, i| r.reregister_udp_socket(socket, tok, i),
+        ))
+    })
+}
+
+type LocalSpawnQueue<'a> = Rc<RefCell<Vec<(usize, u64, Pin<Box<dyn Future<Output = ()> + 'a>>)>>>;
+type LocalTaskSlot<'a> = Option<(u64, Pin<Box<dyn Future<Output = ()> + 'a>>, Waker)>;
+
+/// Handle allowing `!Send` futures running inside [`AsyncComponentRuntime::run_local_set`] to
+/// spawn additional concurrent tasks onto the same OS reactor thread.
+pub(crate) struct LocalSpawner<'a> {
+    hub: Arc<ReactorHub>,
+    pending: LocalSpawnQueue<'a>,
+}
+
+impl<'a> Clone for LocalSpawner<'a> {
+    fn clone(&self) -> Self {
+        Self {
+            hub: Arc::clone(&self.hub),
+            pending: Rc::clone(&self.pending),
+        }
+    }
+}
+
+impl<'a> LocalSpawner<'a> {
+    pub(crate) fn spawn(&self, fut: impl Future<Output = ()> + 'a) {
+        let (task_id, generation) = self.hub.alloc_task();
+        self.pending
+            .borrow_mut()
+            .push((task_id, generation, Box::pin(fut)));
+    }
+}
+
 /// Zero-dependency cooperative single-threaded async executor for native AOT WebAssembly
-/// components.
+/// components, backed by [`OsReactor`] (`epoll` / `kqueue` / `WSAPoll`) and a binary-heap timer
+/// wheel.
 ///
 /// Polls one or more `!Send` [`ComponentCallAsync`] futures concurrently on the calling OS thread,
-/// multiplexing timers, nonblocking socket readiness, outbound HTTP responses, and fuel-yield
-/// slices without blocking runnable components behind waiting ones.
-#[derive(Clone, Debug, Default)]
+/// multiplexing timers, kernel-driven nonblocking socket readiness, outbound HTTP responses, and
+/// fuel-yield slices without blocking runnable components behind waiting ones.
+#[derive(Clone, Debug)]
 pub struct AsyncComponentRuntime {
     fallback_park_slice: Duration,
+}
+
+impl Default for AsyncComponentRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AsyncComponentRuntime {
@@ -248,6 +712,7 @@ impl AsyncComponentRuntime {
             .map(|task_id| {
                 Waker::from(Arc::new(TaskWaker {
                     task_id,
+                    generation: 0,
                     hub: Arc::clone(&hub),
                 }))
             })
@@ -255,65 +720,29 @@ impl AsyncComponentRuntime {
 
         let mut remaining = n;
         let mut batch = Vec::with_capacity(n);
+        let mut io_events = Vec::with_capacity(64);
 
         while remaining > 0 {
-            batch.clear();
-            {
-                let mut guard = hub.state.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                for (id, slot) in slots.iter().enumerate() {
-                    if let Some(t) = guard.deadlines[id]
-                        && t <= now
-                    {
-                        guard.deadlines[id] = None;
-                        if !guard.queued[id] && slot.is_some() {
-                            guard.queued[id] = true;
-                            guard.ready.push_back(id);
-                        }
-                    }
-                }
-                while let Some(id) = guard.ready.pop_front() {
-                    guard.queued[id] = false;
-                    guard.deadlines[id] = None;
-                    batch.push(id);
-                }
-            }
+            hub.drain_ready_and_expired(&mut batch);
 
             if batch.is_empty() {
-                let guard = hub.state.lock().unwrap_or_else(|e| e.into_inner());
-                let now = Instant::now();
-                let mut earliest: Option<Instant> = None;
-                for (id, dl) in guard.deadlines.iter().enumerate() {
-                    if slots[id].is_some()
-                        && let Some(t) = *dl
-                    {
-                        earliest = Some(match earliest {
-                            Some(prev) => prev.min(t),
-                            None => t,
-                        });
-                    }
+                if let Some(wait) = hub.next_poll_timeout(self.fallback_park_slice) {
+                    let _ = hub.reactor.poll(&mut io_events, wait);
+                    hub.dispatch_io_events(&io_events);
                 }
-                if !guard.ready.is_empty() {
-                    continue;
-                }
-                let wait = match earliest {
-                    Some(t) if t <= now => continue,
-                    Some(t) => t.saturating_duration_since(now),
-                    None => self.fallback_park_slice,
-                };
-                let _ = hub.cvar.wait_timeout(guard, wait);
                 continue;
             }
 
-            for task_id in batch.iter().copied() {
+            for (task_id, generation) in batch.iter().copied() {
                 let Some(mut fut) = slots[task_id].take() else {
                     continue;
                 };
                 let mut cx = Context::from_waker(&wakers[task_id]);
-                let _guard = ReactorScopeGuard::enter(Arc::clone(&hub), task_id);
+                let _guard = ReactorScopeGuard::enter(Arc::clone(&hub), task_id, generation);
                 match fut.as_mut().poll(&mut cx) {
                     Poll::Ready(out) => {
                         results[task_id] = Some(out);
+                        hub.mark_completed(task_id, false);
                         remaining -= 1;
                     }
                     Poll::Pending => {
@@ -327,6 +756,99 @@ impl AsyncComponentRuntime {
             .into_iter()
             .map(|r| r.expect("all concurrent futures completed"))
             .collect()
+    }
+
+    /// Drives a root future together with dynamically spawned `!Send` background tasks on a single
+    /// OS thread backed by [`OsReactor`], returning once the root future resolves.
+    pub(crate) fn run_local_set<'a, R>(
+        &self,
+        build_root: impl FnOnce(LocalSpawner<'a>) -> Pin<Box<dyn Future<Output = R> + 'a>>,
+    ) -> R {
+        let hub = ReactorHub::new(1);
+        let pending: LocalSpawnQueue<'a> = Rc::new(RefCell::new(Vec::new()));
+        let spawner = LocalSpawner {
+            hub: Arc::clone(&hub),
+            pending: Rc::clone(&pending),
+        };
+        let mut root_fut = Some(build_root(spawner));
+        let root_waker = Waker::from(Arc::new(TaskWaker {
+            task_id: 0,
+            generation: 0,
+            hub: Arc::clone(&hub),
+        }));
+
+        let mut bg_slots: Vec<LocalTaskSlot<'a>> = vec![None];
+        let mut batch = Vec::with_capacity(64);
+        let mut io_events = Vec::with_capacity(64);
+
+        let drain_spawns = |pending: &LocalSpawnQueue<'a>,
+                            bg_slots: &mut Vec<LocalTaskSlot<'a>>,
+                            hub: &Arc<ReactorHub>| {
+            let mut q = pending.borrow_mut();
+            for (task_id, generation, fut) in q.drain(..) {
+                if bg_slots.len() <= task_id {
+                    bg_slots.resize_with(task_id + 1, || None);
+                }
+                let waker = Waker::from(Arc::new(TaskWaker {
+                    task_id,
+                    generation,
+                    hub: Arc::clone(hub),
+                }));
+                bg_slots[task_id] = Some((generation, fut, waker));
+            }
+        };
+
+        loop {
+            drain_spawns(&pending, &mut bg_slots, &hub);
+            hub.drain_ready_and_expired(&mut batch);
+
+            if batch.is_empty() {
+                if let Some(wait) = hub.next_poll_timeout(self.fallback_park_slice) {
+                    let _ = hub.reactor.poll(&mut io_events, wait);
+                    hub.dispatch_io_events(&io_events);
+                }
+                continue;
+            }
+
+            for (task_id, generation) in batch.iter().copied() {
+                if task_id == 0 {
+                    let Some(mut fut) = root_fut.take() else {
+                        continue;
+                    };
+                    let mut cx = Context::from_waker(&root_waker);
+                    let _guard = ReactorScopeGuard::enter(Arc::clone(&hub), 0, 0);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(out) => {
+                            hub.mark_completed(0, false);
+                            drop(bg_slots);
+                            return out;
+                        }
+                        Poll::Pending => {
+                            root_fut = Some(fut);
+                        }
+                    }
+                } else if let Some(slot) = bg_slots.get_mut(task_id) {
+                    let Some((slot_gen, mut fut, waker)) = slot.take() else {
+                        continue;
+                    };
+                    if slot_gen != generation {
+                        *slot = Some((slot_gen, fut, waker));
+                        continue;
+                    }
+                    let mut cx = Context::from_waker(&waker);
+                    let _guard = ReactorScopeGuard::enter(Arc::clone(&hub), task_id, generation);
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(()) => {
+                            hub.mark_completed(task_id, true);
+                        }
+                        Poll::Pending => {
+                            bg_slots[task_id] = Some((slot_gen, fut, waker));
+                        }
+                    }
+                }
+                drain_spawns(&pending, &mut bg_slots, &hub);
+            }
+        }
     }
 }
 

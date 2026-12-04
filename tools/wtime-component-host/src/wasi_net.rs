@@ -31,7 +31,12 @@ use wtime_component::{
     ComponentError, ComponentFuncType, ComponentType, ComponentVal, ResourceHandle, ResourceTypeId,
     ValType, VariantCase, WasiP2Types, fresh_resource_type_id,
 };
+use wtime_wasi_host::{OsReactor, ReactorInterest, ReactorToken};
 
+use crate::async_rt::{
+    ReactorIoGuard, register_current_tcp_listener, register_current_tcp_stream,
+    register_current_udp_socket,
+};
 use crate::linker::NativeComponentLinker;
 use crate::resource::{NativeResourceDestructor, component_err};
 use crate::wasi_p2::{WasiInputStream, WasiOutputStream, WasiPollable};
@@ -203,6 +208,13 @@ pub struct WasiP2Config {
     /// operations are registered as cooperative async host imports so guest fibers suspend cleanly
     /// instead of blocking the OS thread.
     pub async_io: bool,
+    /// Additional PEM-encoded root CA certificates trusted for outbound HTTPS requests (used when
+    /// the optional `tls` Cargo feature is enabled).
+    pub extra_tls_root_ca_pems: Vec<Vec<u8>>,
+    /// Whether outbound HTTPS trusts the bundled Mozilla `webpki-roots` CA store in addition to
+    /// [`Self::extra_tls_root_ca_pems`] (default: `true`, used when the optional `tls` feature is
+    /// enabled).
+    pub tls_use_webpki_roots: bool,
 }
 
 impl Default for WasiP2Config {
@@ -221,6 +233,8 @@ impl Default for WasiP2Config {
             terminal_stdout: None,
             terminal_stderr: None,
             async_io: false,
+            extra_tls_root_ca_pems: Vec::new(),
+            tls_use_webpki_roots: true,
         }
     }
 }
@@ -302,6 +316,32 @@ impl WasiP2Config {
     /// streams.
     pub fn with_async_io(mut self, async_io: bool) -> Self {
         self.async_io = async_io;
+        self
+    }
+
+    /// Appends a PEM-encoded root CA certificate to trust for outbound HTTPS connections (when
+    /// built with `--features tls`).
+    pub fn allow_tls_root_ca_pem(&mut self, pem: impl Into<Vec<u8>>) -> &mut Self {
+        self.extra_tls_root_ca_pems.push(pem.into());
+        self
+    }
+
+    /// Consuming builder variant of [`Self::allow_tls_root_ca_pem`].
+    pub fn with_tls_root_ca_pem(mut self, pem: impl Into<Vec<u8>>) -> Self {
+        self.extra_tls_root_ca_pems.push(pem.into());
+        self
+    }
+
+    /// Enables or disables trusting the bundled Mozilla `webpki-roots` CA store for outbound
+    /// HTTPS connections (default: `true`, when built with `--features tls`).
+    pub fn tls_use_webpki_roots(&mut self, enabled: bool) -> &mut Self {
+        self.tls_use_webpki_roots = enabled;
+        self
+    }
+
+    /// Consuming builder variant of [`Self::tls_use_webpki_roots`].
+    pub fn with_tls_use_webpki_roots(mut self, enabled: bool) -> Self {
+        self.tls_use_webpki_roots = enabled;
         self
     }
 }
@@ -552,10 +592,62 @@ impl SharedTcpStream {
         Ok(())
     }
 
+    pub(crate) fn register_with_current_reactor(
+        &self,
+        interest: ReactorInterest,
+    ) -> Option<io::Result<ReactorIoGuard>> {
+        let guard = self.stream.lock().ok()?;
+        register_current_tcp_stream(&guard, interest)
+    }
+
+    pub(crate) fn register_in_reactor(
+        &self,
+        reactor: &OsReactor,
+        token: ReactorToken,
+        interest: ReactorInterest,
+    ) -> io::Result<()> {
+        let guard = self
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
+        match reactor.register_tcp_stream(&guard, token, interest) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                reactor.reregister_tcp_stream(&guard, token, ReactorInterest::BOTH)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(crate) fn wait_io_blocking(
+        &self,
+        interest: ReactorInterest,
+        timeout: Option<Duration>,
+    ) -> io::Result<bool> {
+        let reactor = OsReactor::new()?;
+        let token = ReactorToken(1);
+        {
+            let guard = self
+                .stream
+                .lock()
+                .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
+            reactor.register_tcp_stream(&guard, token, interest)?;
+        }
+        let mut events = Vec::with_capacity(4);
+        let res = reactor.poll(&mut events, timeout);
+        let _ = reactor.deregister_token(token);
+        Ok(res? > 0)
+    }
+
     pub(crate) fn flush_blocking(&self, timeout: Duration) -> io::Result<()> {
         let start = std::time::Instant::now();
+        let mut reactor: Option<OsReactor> = None;
+        let token = ReactorToken(1);
         loop {
             if self.write_closed.load(Ordering::Acquire) {
+                if let Some(r) = &reactor {
+                    let _ = r.deregister_token(token);
+                }
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
             }
             let remaining = {
@@ -569,23 +661,51 @@ impl SharedTcpStream {
                 self.drain_out_locked(&mut out)?
             };
             if remaining == 0 {
+                if let Some(r) = &reactor {
+                    let _ = r.deregister_token(token);
+                }
                 return Ok(());
             }
-            if start.elapsed() >= timeout {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                if let Some(r) = &reactor {
+                    let _ = r.deregister_token(token);
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "tcp flush timed out",
                 ));
             }
-            thread::sleep(Duration::from_millis(1));
+            let wait = timeout.saturating_sub(elapsed);
+            let r = match reactor.as_ref() {
+                Some(r) => r,
+                None => {
+                    let new_r = OsReactor::new()?;
+                    {
+                        let guard = self
+                            .stream
+                            .lock()
+                            .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
+                        new_r.register_tcp_stream(&guard, token, ReactorInterest::WRITABLE)?;
+                    }
+                    reactor.insert(new_r)
+                }
+            };
+            let mut events = Vec::with_capacity(4);
+            let _ = r.poll(&mut events, Some(wait));
         }
     }
 
     pub(crate) fn write_all_blocking(&self, mut data: &[u8], timeout: Duration) -> io::Result<()> {
         let start = std::time::Instant::now();
         self.flush_blocking(timeout)?;
+        let mut reactor: Option<OsReactor> = None;
+        let token = ReactorToken(1);
         while !data.is_empty() {
             if self.write_closed.load(Ordering::Acquire) {
+                if let Some(r) = &reactor {
+                    let _ = r.deregister_token(token);
+                }
                 return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
             }
             let n = {
@@ -596,6 +716,10 @@ impl SharedTcpStream {
                 match guard.write(data) {
                     Ok(0) => {
                         self.write_closed.store(true, Ordering::Release);
+                        drop(guard);
+                        if let Some(r) = &reactor {
+                            let _ = r.deregister_token(token);
+                        }
                         return Err(io::Error::new(
                             io::ErrorKind::WriteZero,
                             "tcp write returned 0",
@@ -611,6 +735,10 @@ impl SharedTcpStream {
                         ) {
                             self.write_closed.store(true, Ordering::Release);
                         }
+                        drop(guard);
+                        if let Some(r) = &reactor {
+                            let _ = r.deregister_token(token);
+                        }
                         return Err(e);
                     }
                 }
@@ -618,14 +746,37 @@ impl SharedTcpStream {
             if let Some(n) = n {
                 data = &data[n..];
             } else {
-                if start.elapsed() >= timeout {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    if let Some(r) = &reactor {
+                        let _ = r.deregister_token(token);
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "tcp write timed out",
                     ));
                 }
-                thread::sleep(Duration::from_millis(1));
+                let wait = timeout.saturating_sub(elapsed);
+                let r = match reactor.as_ref() {
+                    Some(r) => r,
+                    None => {
+                        let new_r = OsReactor::new()?;
+                        {
+                            let guard = self
+                                .stream
+                                .lock()
+                                .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
+                            new_r.register_tcp_stream(&guard, token, ReactorInterest::WRITABLE)?;
+                        }
+                        reactor.insert(new_r)
+                    }
+                };
+                let mut events = Vec::with_capacity(4);
+                let _ = r.poll(&mut events, Some(wait));
             }
+        }
+        if let Some(r) = &reactor {
+            let _ = r.deregister_token(token);
         }
         Ok(())
     }
@@ -838,6 +989,29 @@ impl TcpSocketState {
             _ => None,
         }
     }
+
+    pub(crate) fn register_with_current_reactor(&self) -> Option<io::Result<ReactorIoGuard>> {
+        match &self.state {
+            TcpState::Listening { listener, .. } => {
+                register_current_tcp_listener(listener, ReactorInterest::READABLE)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn register_in_reactor(
+        &self,
+        reactor: &OsReactor,
+        token: ReactorToken,
+    ) -> io::Result<bool> {
+        match &self.state {
+            TcpState::Listening { listener, .. } => {
+                reactor.register_tcp_listener(listener, token, ReactorInterest::READABLE)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -906,6 +1080,43 @@ impl UdpSocketState {
                 }
             }
             _ => true,
+        }
+    }
+
+    pub(crate) fn register_incoming_with_current_reactor(
+        &self,
+        generation: u64,
+    ) -> Option<io::Result<ReactorIoGuard>> {
+        if self.stream_generation != generation {
+            return None;
+        }
+        match &self.state {
+            UdpState::Bound {
+                socket: Some(socket),
+                ..
+            } => register_current_udp_socket(socket, ReactorInterest::READABLE),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn register_in_reactor(
+        &self,
+        generation: u64,
+        reactor: &OsReactor,
+        token: ReactorToken,
+    ) -> io::Result<bool> {
+        if self.stream_generation != generation {
+            return Ok(false);
+        }
+        match &self.state {
+            UdpState::Bound {
+                socket: Some(socket),
+                ..
+            } => {
+                reactor.register_udp_socket(socket, token, ReactorInterest::READABLE)?;
+                Ok(true)
+            }
+            _ => Ok(false),
         }
     }
 }
