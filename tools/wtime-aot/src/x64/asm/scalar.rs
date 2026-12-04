@@ -660,6 +660,15 @@ impl Asm {
         });
     }
 
+    pub fn movzx_rr16(&mut self, dst: Gp, src: Gp) {
+        self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
+            asm.rex(false, dst.hi(), 0, src.hi(), false);
+            asm.emit_u8(0x0f);
+            asm.emit_u8(0xb7);
+            asm.modrm_reg(dst.lo(), src.lo());
+        });
+    }
+
     pub fn movsx_rr8(&mut self, is64: bool, dst: Gp, src: Gp) {
         self.outline_gp(dst != Gp::Rsp && src != Gp::Rsp, |asm| {
             asm.rex(is64, dst.hi(), 0, src.hi(), src.id() >= 4);

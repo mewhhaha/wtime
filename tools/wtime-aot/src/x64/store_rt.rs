@@ -1731,7 +1731,6 @@ pub(super) fn emit_store_gc_try_bump(use_vex: bool) -> Result<Asm, String> {
     let miss = a.new_label();
     let cursor = Mem::base_disp(Gp::R11, gc_rt::GC_OFF_ALLOC_PTR);
     a.mov_rm(true, Gp::R11, Mem::base_disp(Gp::R15, OFF_STORE_PTR));
-    a.movq_xr(Xmm::Xmm14, Gp::R10);
     a.add_rm(true, Gp::R10, cursor);
     a.jcc(Cond::B, overflow);
     a.cmp_rm(
@@ -1746,9 +1745,13 @@ pub(super) fn emit_store_gc_try_bump(use_vex: bool) -> Result<Asm, String> {
     a.emit_u8(0xf8); // clc
     a.ret();
     a.bind(overflow);
-    a.xor_rr(false, Gp::R11, Gp::R11); // ZF=1 (the capacity miss retains ZF=0).
+    a.sub_rm(true, Gp::R10, cursor); // recover the request even after wrapping
+    a.xor_rr(false, Gp::R11, Gp::R11); // ZF=1
+    a.emit_u8(0xf9); // stc
+    a.ret();
     a.bind(miss);
-    a.movq_rx(Gp::R10, Xmm::Xmm14);
+    a.sub_rm(true, Gp::R10, cursor);
+    a.test_rr(true, Gp::R11, Gp::R11); // non-null Store pointer, ZF=0
     a.emit_u8(0xf9); // stc
     a.ret();
     a.finish_labels()?;

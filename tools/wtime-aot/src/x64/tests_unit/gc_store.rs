@@ -1974,3 +1974,103 @@ fn declarative_cont_elem_segment_sets_uses_continuations_and_ct01() {
     );
     let _ = STORE_CONT_SUPPORT_BIT;
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn x64_gc_array_helpers_preserve_exact_payloads_and_probe_contract() {
+    use crate::x64::gc_rt::{
+        emit_helper_gc_array_copy, emit_helper_gc_array_fill, emit_helper_gc_array_fill_raw,
+    };
+
+    let cc = match crate::cgen::detect_cc_with_deadline("native", None, None) {
+        Ok(cc) => cc,
+        Err(e) if std::env::var_os("WTIME_AOT_REQUIRE_NATIVE_TESTS").is_some_and(|v| v == "1") => {
+            panic!("native GC array helpers require a C compiler: {e}");
+        }
+        Err(_) => return,
+    };
+    let root = crate::build::create_fresh_test_root("wtime-x64-gc-array-helpers");
+    let mut asm = String::from(
+        r#".text
+.globl raw_fill, fill, copy, probe
+raw_fill:
+    movdqu (%r8), %xmm15
+    jmp raw_fill_helper
+fill:
+    movdqu (%r9), %xmm15
+    sub $8, %rsp
+    call fill_helper
+    add $8, %rsp
+    mov %r11d, %eax
+    ret
+copy:
+    sub $8, %rsp
+    call copy_helper
+    add $8, %rsp
+    mov %r11d, %eax
+    ret
+probe:
+    push %r15
+    mov %rdi, %r15
+    mov %rsi, %r10
+    call probe_helper
+    setc %al
+    setz %r8b
+    mov %r10, (%rdx)
+    movq %xmm14, (%rcx)
+    movzbl %r8b, %r8d
+    movzbl %al, %eax
+    lea (%rax,%r8,2), %eax
+    pop %r15
+    ret
+"#,
+    );
+    for (name, helper) in [
+        ("raw_fill_helper", emit_helper_gc_array_fill_raw()),
+        ("fill_helper", emit_helper_gc_array_fill()),
+        ("copy_helper", emit_helper_gc_array_copy()),
+        (
+            "probe_helper",
+            crate::x64::store_rt::emit_store_gc_try_bump(false),
+        ),
+    ] {
+        use std::fmt::Write as _;
+        writeln!(asm, "{name}:").unwrap();
+        let helper = helper.unwrap();
+        assert!(helper.relocs.is_empty());
+        for bytes in helper.code.chunks(16) {
+            asm.push_str("    .byte ");
+            for (i, byte) in bytes.iter().enumerate() {
+                if i != 0 {
+                    asm.push(',');
+                }
+                write!(asm, "{byte}").unwrap();
+            }
+            asm.push('\n');
+        }
+    }
+    asm.push_str(".section .note.GNU-stack,\"\",@progbits\n");
+    let source = root.0.join("array_helpers.c");
+    let wrapper = root.0.join("array_helpers.S");
+    let bin = root.0.join("array_helpers");
+    std::fs::write(&source, include_str!("gc_array_helpers.c")).unwrap();
+    std::fs::write(&wrapper, asm).unwrap();
+    let output = std::process::Command::new(cc.cc_path)
+        .arg(&source)
+        .arg(&wrapper)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = std::process::Command::new(bin).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

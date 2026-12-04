@@ -1907,7 +1907,7 @@ fn generational_minor_gc_write_barriers_preserve_old_to_young_edges() {
         .get_typed_func::<i32, i32>(&mut store, "live_regs_across_gc")
         .unwrap();
 
-    // Allocate parents and promote them into Old Space via Major GC.
+    // Allocate parents and promote them into Old Space via Minor GC.
     let old_parent = mk_node
         .call(&mut store, 1)
         .unwrap()
@@ -1938,9 +1938,13 @@ fn generational_minor_gc_write_barriers_preserve_old_to_young_edges() {
         .unwrap()
         .to_owned_rooted(&mut store)
         .unwrap();
-    store.gc(None).unwrap();
-
+    let nursery_parent_raw = old_parent.to_raw(&mut store).unwrap();
+    let minor_before = store.gc_minor_count();
     let major_before = store.gc_major_count();
+    churn.call(&mut store, 16_000).unwrap();
+    assert!(store.gc_minor_count() > minor_before);
+    assert_eq!(store.gc_major_count(), major_before);
+    assert_ne!(old_parent.to_raw(&mut store).unwrap(), nursery_parent_raw);
     let old_parent_raw = old_parent.to_raw(&mut store).unwrap();
     let old_arr_raw = old_arr.to_raw(&mut store).unwrap();
 

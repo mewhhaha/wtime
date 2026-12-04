@@ -1604,6 +1604,45 @@ pub fn emit_helper_gc_collect(module: &X64Module, layout: &CtxLayout) -> Result<
     Ok(a)
 }
 
+/// Fill packed i16 or i32 elements. Rdi points to the first element, Rsi holds
+/// the nonzero u32 element count, and Rdx holds the value.
+fn emit_packed_array_fill(a: &mut Asm, elem_sz: u8, done: Label) {
+    if elem_sz == 2 {
+        a.movzx_rr16(Gp::Rax, Gp::Rdx);
+        a.mov_ri64(Gp::R9, 0x0001_0001_0001_0001);
+        a.imul_rr(true, Gp::Rax, Gp::R9);
+    } else {
+        a.mov_rr(false, Gp::Rax, Gp::Rdx);
+        a.mov_rr(true, Gp::R9, Gp::Rax);
+        a.shl_imm(true, Gp::R9, 32);
+        a.or_rr(true, Gp::Rax, Gp::R9);
+    }
+    a.mov_rr(false, Gp::Rcx, Gp::Rsi);
+    a.shr_imm(false, Gp::Rcx, if elem_sz == 2 { 2 } else { 1 });
+    let tail = a.new_label();
+    a.jcc(Cond::E, tail);
+    a.rep_stosq();
+    a.bind(tail);
+
+    // Check the low bits of the original count. Never write into object padding.
+    if elem_sz == 2 {
+        let last_word = a.new_label();
+        a.test_ri(false, Gp::Rsi, 2);
+        a.jcc(Cond::E, last_word);
+        a.mov_mr(false, Mem::base(Gp::Rdi), Gp::Rax);
+        a.add_ri(true, Gp::Rdi, 4);
+        a.bind(last_word);
+        a.test_ri(false, Gp::Rsi, 1);
+        a.jcc(Cond::E, done);
+        a.mov_mr16(Mem::base(Gp::Rdi), Gp::Rax);
+    } else {
+        a.test_ri(false, Gp::Rsi, 1);
+        a.jcc(Cond::E, done);
+        a.mov_mr(false, Mem::base(Gp::Rdi), Gp::Rax);
+    }
+    a.jmp(done);
+}
+
 /// Emits `HELPER_GC_ARRAY_FILL_RAW`: fills `[obj_ptr + 8 .. + 8 + len * elem_sz]` with `fill`.
 ///
 /// Inputs: `Rdi = obj_ptr`, `Rsi = len: u32`, `Rdx = fill_u64` (or `Xmm15` for `elem_sz == 16`),
@@ -1639,27 +1678,11 @@ pub fn emit_helper_gc_array_fill_raw() -> Result<Asm, String> {
     a.rep_stosb();
     a.jmp(lbl_done);
 
-    // elem_sz == 2
     a.bind(lbl_sz2);
-    let lp2 = a.new_label();
-    a.xor_rr(false, Gp::Rcx, Gp::Rcx);
-    a.bind(lp2);
-    a.mov_mr16(Mem::indexed(Gp::Rdi, Gp::Rcx, 2, 0), Gp::Rdx);
-    a.add_ri(true, Gp::Rcx, 1);
-    a.cmp_rr(true, Gp::Rcx, Gp::Rsi);
-    a.jcc(Cond::B, lp2);
-    a.jmp(lbl_done);
+    emit_packed_array_fill(&mut a, 2, lbl_done);
 
-    // elem_sz == 4
     a.bind(lbl_sz4);
-    let lp4 = a.new_label();
-    a.xor_rr(false, Gp::Rcx, Gp::Rcx);
-    a.bind(lp4);
-    a.mov_mr(false, Mem::indexed(Gp::Rdi, Gp::Rcx, 4, 0), Gp::Rdx);
-    a.add_ri(true, Gp::Rcx, 1);
-    a.cmp_rr(true, Gp::Rcx, Gp::Rsi);
-    a.jcc(Cond::B, lp4);
-    a.jmp(lbl_done);
+    emit_packed_array_fill(&mut a, 4, lbl_done);
 
     // elem_sz == 8
     a.bind(lbl_sz8);
@@ -1690,6 +1713,7 @@ pub fn emit_helper_gc_array_fill_raw() -> Result<Asm, String> {
 /// Emits `HELPER_GC_ARRAY_FILL` (`array.fill`):
 /// Inputs: `Rdi = arr_ptr`, `Rsi = dst_off: u32`, `Rdx = fill_u64` (or `Xmm15`), `Rcx = len: u32`,
 /// `R8 = elem_sz: u32`. Returns `R11d = 0 | TRAP_OOB | TRAP_INDIRECT_CALL`.
+/// Clobbers caller-saved GP only and preserves all XMM registers.
 pub fn emit_helper_gc_array_fill() -> Result<Asm, String> {
     let mut a = Asm::with_capacity(224);
     let lbl_null = a.new_label();
@@ -1730,27 +1754,13 @@ pub fn emit_helper_gc_array_fill() -> Result<Asm, String> {
     a.rep_stosb();
     a.jmp(lbl_ok);
 
-    // elem_sz == 2
     a.bind(lbl_sz2);
-    let lp2 = a.new_label();
-    a.xor_rr(false, Gp::R9, Gp::R9);
-    a.bind(lp2);
-    a.mov_mr16(Mem::indexed(Gp::Rdi, Gp::R9, 2, 0), Gp::Rdx);
-    a.add_ri(true, Gp::R9, 1);
-    a.cmp_rr(true, Gp::R9, Gp::Rcx);
-    a.jcc(Cond::B, lp2);
-    a.jmp(lbl_ok);
+    a.mov_rr(false, Gp::Rsi, Gp::Rcx);
+    emit_packed_array_fill(&mut a, 2, lbl_ok);
 
-    // elem_sz == 4
     a.bind(lbl_sz4);
-    let lp4 = a.new_label();
-    a.xor_rr(false, Gp::R9, Gp::R9);
-    a.bind(lp4);
-    a.mov_mr(false, Mem::indexed(Gp::Rdi, Gp::R9, 4, 0), Gp::Rdx);
-    a.add_ri(true, Gp::R9, 1);
-    a.cmp_rr(true, Gp::R9, Gp::Rcx);
-    a.jcc(Cond::B, lp4);
-    a.jmp(lbl_ok);
+    a.mov_rr(false, Gp::Rsi, Gp::Rcx);
+    emit_packed_array_fill(&mut a, 4, lbl_ok);
 
     // elem_sz == 8
     a.bind(lbl_sz8);
@@ -1791,6 +1801,9 @@ pub fn emit_helper_gc_array_copy() -> Result<Asm, String> {
     let lbl_null = a.new_label();
     let lbl_oob = a.new_label();
     let lbl_ok = a.new_label();
+    let lbl_fwd = a.new_label();
+    let lbl_fwd_bytes = a.new_label();
+    let lbl_fwd_bulk = a.new_label();
     let lbl_bwd = a.new_label();
     let lbl_bwd_q = a.new_label();
     let lbl_bwd_b = a.new_label();
@@ -1827,16 +1840,46 @@ pub fn emit_helper_gc_array_copy() -> Result<Asm, String> {
     a.mov_rr(true, Gp::Rcx, Gp::R8);
     a.imul_rr(true, Gp::Rcx, Gp::R9); // byte_len
 
-    a.cmp_rr(true, Gp::Rdi, Gp::Rsi);
+    // Subtraction flags distinguish identical ranges and destinations below
+    // the source. Compare only a positive gap against the copy length.
+    a.mov_rr(true, Gp::Rax, Gp::Rdi);
+    a.sub_rr(true, Gp::Rax, Gp::Rsi);
     a.jcc(Cond::E, lbl_ok);
-    a.jcc(Cond::A, lbl_bwd);
+    a.jcc(Cond::B, lbl_fwd);
+    a.cmp_rr(true, Gp::Rax, Gp::Rcx);
+    a.jcc(Cond::B, lbl_bwd);
 
-    // Forward copy: qwords + tail bytes.
-    a.mov_rr(true, Gp::Rdx, Gp::Rcx);
+    a.bind(lbl_fwd);
+    a.cmp_ri(true, Gp::Rcx, 32);
+    a.jcc(Cond::A, lbl_fwd_bulk);
+    a.cmp_ri(true, Gp::Rcx, 16);
+    a.jcc(Cond::B, lbl_fwd_bytes);
+    // Copy the first and last 16 bytes without REP startup. Read both spans
+    // before writing, so even a short forward overlap is safe.
+    a.mov_rm(true, Gp::Rax, Mem::base(Gp::Rsi));
+    a.mov_rm(true, Gp::Rdx, Mem::base_disp(Gp::Rsi, 8));
+    a.mov_rm(true, Gp::R8, Mem::indexed(Gp::Rsi, Gp::Rcx, 1, -16));
+    a.mov_rm(true, Gp::R9, Mem::indexed(Gp::Rsi, Gp::Rcx, 1, -8));
+    a.mov_mr(true, Mem::base(Gp::Rdi), Gp::Rax);
+    a.mov_mr(true, Mem::base_disp(Gp::Rdi, 8), Gp::Rdx);
+    a.mov_mr(true, Mem::indexed(Gp::Rdi, Gp::Rcx, 1, -16), Gp::R8);
+    a.mov_mr(true, Mem::indexed(Gp::Rdi, Gp::Rcx, 1, -8), Gp::R9);
+    a.jmp(lbl_ok);
+
+    a.bind(lbl_fwd_bulk);
+    // On Zen 4, MOVSB has a low setup cost for short copies, but its
+    // throughput drops just above 64 bytes. Avoid a second REP for the
+    // medium-sized copies that consist entirely of qwords.
+    a.lea(true, Gp::Rax, Mem::base_disp(Gp::Rcx, -65));
+    a.cmp_ri(true, Gp::Rax, 63);
+    a.jcc(Cond::A, lbl_fwd_bytes);
+    a.test_ri(false, Gp::Rcx, 7);
+    a.jcc(Cond::Ne, lbl_fwd_bytes);
     a.shr_imm(true, Gp::Rcx, 3);
     a.rep_movsq();
-    a.mov_rr(true, Gp::Rcx, Gp::Rdx);
-    a.and_ri(true, Gp::Rcx, 7);
+    a.jmp(lbl_ok);
+
+    a.bind(lbl_fwd_bytes);
     a.rep_movsb();
     a.jmp(lbl_ok);
 
