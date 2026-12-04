@@ -2,6 +2,110 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.4.0] - 2026-12-04
+
+Full-stack native AOT `stack-switching`, live `WTPGO2` instrumentation, AArch64
+host/compiler parity, zero-dependency Windows WASI + CET fiber + incremental
+SATB GC runtime, WASI Preview 2 HTTP/Sockets + cooperative async reactor +
+typed Component ABI, and full WasmGC/EH/Atomics safe-Rust `register-executor`
+with multi-tier differential fuzzing. Core crates (`wtime-types`,
+`wtime-decode`, `wtime-validate`, `wtime-runtime`) and `wtime-cli` remain
+`#![forbid(unsafe_code)]` with zero external production dependencies.
+
+### Ahead-of-Time Compiler (`tools/wtime-aot`) & `wtime-aot-host`
+- **Native AOT `stack-switching` (`0xe0..=0xe6`) & `compact-import-section`**:
+  - Full x86-64 and AArch64 `StoreCdylib` codegen (`CT01` metadata marker,
+    `STORE_CONT_SUPPORT_BIT`, `StoreState` ABI extended to 248 bytes with
+    `STORE_OFF_CONT_OP_FN = 240`, `Config::wasm_stack_switching`,
+    `CanonComposite::Cont`, opaque `ContRef` with Store isolation).
+  - Fiber-backed continuation runtime (`tools/wtime-aot/host/src/cont.rs`)
+    supporting all 7 instructions (`cont.new`, `cont.bind`, `resume`,
+    `resume_throw`, `resume_throw_ref`, `suspend`, `switch`), precise GC root
+    relocation across active/suspended fibers and cross-module continuation-only
+    frames (`uses_gc == false`), sync host-callback boundary enforcement,
+    top-level reclamation of unreachable continuations, pooling limits,
+    snapshot rejection while continuations are live, and cooperative unwind on
+    `Store::drop`.
+- **Live `WTPGO2` `--pgo-gen`, AArch64 Host Parity, & x64 Codegen Optimizations**:
+  - Live `WTPGO2` `--pgo-gen` instrumentation on both x86-64 and AArch64
+    capturing 3-slot polymorphic inline-cache targets and conditional branch
+    edge frequencies (measured **3.25×** speedup on polymorphic `StoreCdylib`
+    dispatch).
+  - Resident in-RAM `A64AotSession` / `WtimeAotSession::compile_aarch64` and
+    AArch64 `CrossModuleInline` parity wired into `EngineInner`.
+  - x86-64 GC-LICM hoisting for invariant non-null/descriptor checks and
+    register-allocator GP copy + XMM coalescing.
+  - Signature-independent `Func::call_async` supporting arbitrary arities,
+    multi-value results, and GC-rooted arguments across pre-poll GC.
+- **Incremental Tri-Color SATB Major GC Marking (`Config::incremental_gc_marking`, `Store::gc_incremental_step`)**:
+  - Opt-in hardware Old-page write-watch + lock-free pre-write Yuasa SATB
+    deletion backup + cooperative STW Remark (`2.8 µs` median slice vs
+    `181.0 µs` STW mark pause on 20k live Old-Gen structs — **65.82×** smaller
+    mark pause), synchronized with `InterruptHandle` protection transitions and
+    Minor GC Nursery evacuation.
+- **Windows x86-64 CET OS Fibers & `SharedMemory` Snapshot Safety**:
+  - Automatic Windows OS fiber execution (`ConvertThreadToFiberEx` /
+    `CreateFiberEx` / `SwitchToFiber`) under Intel CET user-mode shadow stacks
+    with refcounted thread-fiber leases, per-fiber `SetThreadStackGuarantee`,
+    and CET-safe trap unwinding (`RtlUnwindEx` / `wtime_win_cet_catch`).
+  - Address-ordered reader-reentrant / writer-preferring `SnapshotRwLock` for
+    concurrent `SharedMemory` guest atomics vs snapshot capture/restore.
+
+### Native Windows `wtime-wasi-host` & Unified `wtime-run` (`tools/wtime-wasi-host`, `tools/wtime-component-host`)
+- **Zero-dependency native Windows x86-64 `wtime-wasi-host` (`src/os_fs_windows.rs`, `clock.rs`, `random.rs`, `preview1.rs`)**:
+  - Handle-anchored NT filesystem sandbox (`NtCreateFile` with `RootDirectory`
+    and `FILE_OPEN_REPARSE_POINT`, `SetFileInformationByHandle` disposition,
+    `NtSetInformationFile` rename/hardlink, `FSCTL_SET_REPARSE_POINT` symlink),
+    kernel handle-stack confinement honoring `FileCaseSensitiveInfo` and
+    `FileIdInfo`, non-cancelling `..` resolution, atomic `OVERLAPPED` EOF
+    append, `FilePipeLocalInformation` pipe writability polling, bounded
+    streaming `fd_readdir`, `ProcessCpuTime`/`ThreadCpuTime` clocks, dynamic
+    `SYNC`/`DSYNC` `fdflags`, and superscript DOS-device filtering.
+- **Typed Component ABI (`TypedComponentFunc<P, R>`) & Direct Composed Flat Bypass**:
+  - Zero-allocation `TypedComponentFunc<P, R>` (`16.2 ns/call` on scalar
+    `add(s32, s32) -> s32`, **17.76×** faster than dynamic `ComponentVal`;
+    `116.1 ns/call` on 68-byte string echo, **4.77×** faster) and direct
+    core-to-core flat scalar adapter bypass (`1.27 ns/call`) with strict
+    component exception boundaries and `may_leave` enforcement.
+- **Full WASI Preview 2 (`0.2.0`) HTTP, Sockets, & Cooperative Single-Threaded Async Reactor**:
+  - `wasi:sockets@0.2.0` (`instance-network`, `ip-name-lookup`, `tcp`,
+    `tcp-create-socket`, `udp`, `udp-create-socket`, default-deny network
+    policy with explicit loopback/CIDR/DNS/quota allowlists, buffered
+    nonblocking TCP output, UDP reassociation & `check-send` permits).
+  - `wasi:http@0.2.0` (`types`, `outgoing-handler`, `incoming-handler`,
+    RFC 9110/9112 framing, `1xx` informational handling, request/response
+    chunked trailers, independent connect/first-byte/between-bytes timeouts,
+    strict `Host` validation, `serve_wasi_http`, and `wtime-run serve`).
+  - `wasi:cli/terminal-*`, per-Store isolated `wasi:random/insecure*`, and
+    zero-dependency cooperative `AsyncComponentRuntime` wired directly to
+    `wtime-aot-host::Func::call_async` (zero synchronous fallback for any
+    signature) with transactional `own<R>` async cancellation rollback.
+- **Multi-OS CI & 13-Asset Release Matrix**:
+  - Added Windows `wtime-wasi-host`, `wtime-component-host`, and `wtime-run`
+    CI checks plus `wtime-run` release packaging across Linux x86-64, Linux
+    ARM64, macOS Apple Silicon, and Windows x86-64 (12 archives +
+    `SHA256SUMS.txt`).
+
+### Safe-Rust `register-executor` & Multi-Tier Differential Fuzzing (`crates/wtime-runtime`, `tools/checks/fuzz_tiers.py`)
+- **Complete inline WasmGC, Exception Handling, & Shared Atomics fast paths (`#![forbid(unsafe_code)]`, `size_of::<RegOp>() == 12`)**:
+  - Inline WasmGC allocations, bulk array ops, casts, and `custom_descriptors`
+    (`0xfb00..=0xfb26`), inline `try_table` / `throw` / `throw_ref` with fast
+    exception unwinding, and all 67 shared/`memory64` atomics (`0xfe00..=0xfe4e`)
+    with full parity to `Decoded` (`7.94×` hot compute inside `try_table`,
+    `2.66×` shared atomics, `2.06×` descriptor alloc+cast).
+- **Deterministic Multi-Tier Differential Fuzzer**:
+  - Added `crates/wtime-runtime/tests/multi_tier_fuzz.rs`,
+    `tools/checks/fuzz_tiers.py`, and `tools/checks/tests/test_fuzz_tiers.py`
+    fuzzing `Decoded`, `Register`, and `Compact` tiers across 6 feature
+    families in CI.
+
+### Audit & Hardening
+- Completed dual `gpt-6-sol` + `gpt-6.2-astra` (Daybreak `xhigh`) code reviews
+  across the entire `v0.3.0..v0.4.0` diff and remediated all 51 verified
+  findings (4 in `wtime-aot`, 4 in `wtime-runtime`, 12 in `wtime-aot-host`,
+  9 in `wtime-wasi-host`, and 22 in `wtime-component-host`) with dedicated
+  regression suites.
+
 ## [0.3.0] - 2026-12-03
 
 Native cross-platform AOT expansion, Component Model + WASI Preview 2 native

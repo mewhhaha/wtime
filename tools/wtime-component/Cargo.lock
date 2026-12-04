@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "wtime-component"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "wtime-decode",
  "wtime-runtime",
@@ -15,14 +15,14 @@ dependencies = [
 
 [[package]]
 name = "wtime-decode"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "wtime-types",
 ]
 
 [[package]]
 name = "wtime-runtime"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "wtime-types",
  "wtime-validate",
@@ -30,11 +30,11 @@ dependencies = [
 
 [[package]]
 name = "wtime-types"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "wtime-validate"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "wtime-decode",
  "wtime-types",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "wtime-wasi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "wtime-runtime",
  "wtime-types",
