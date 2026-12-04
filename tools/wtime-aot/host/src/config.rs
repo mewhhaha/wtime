@@ -530,6 +530,7 @@ pub struct Config {
     pub(crate) epoch_interruption: bool,
     pub(crate) spectre_mitigations: bool,
     pub(crate) memory_protection_keys: Enabled,
+    pub(crate) target_cpu: Option<String>,
 }
 
 impl Default for Config {
@@ -587,7 +588,22 @@ impl Config {
             epoch_interruption: false,
             spectre_mitigations: false,
             memory_protection_keys: Enabled::No,
+            target_cpu: None,
         }
+    }
+
+    /// Selects the target CPU ISA profile used when compiling native code on x86-64
+    /// (for example `"native"`, `"x86-64-v2"`, `"generic"`, `"x86-64-v3"`, or `"x86-64-v4"`).
+    ///
+    /// When unset, [`Engine::new`] falls back to the `WTIME_TARGET_CPU` environment variable
+    /// and otherwise compiles for the host CPU (`"native"`). Artifacts compiled for a baseline
+    /// ISA (such as `"x86-64-v3"`) can be deserialized on any x86-64 host that supports that
+    /// baseline or a superset (such as AVX-512 hosts).
+    pub fn target_cpu(&mut self, cpu: impl Into<String>) -> Result<&mut Self> {
+        let cpu = cpu.into();
+        crate::module::validate_target_cpu_syntax(&cpu)?;
+        self.target_cpu = Some(cpu);
+        Ok(self)
     }
 
     /// Sets the native AOT optimization level (`OptLevel::None`, `OptLevel::Speed`, or
@@ -1066,6 +1082,9 @@ pub(crate) struct EpochStoreEntry {
 pub(crate) struct EngineInner {
     pub(crate) id: u64,
     pub(crate) config: Config,
+    /// Resolved compile-time optional ISA feature mask (from `Config::target_cpu`,
+    /// `WTIME_TARGET_CPU`, or native host feature detection).
+    pub(crate) compile_isa_mask: u32,
     pub(crate) types: RwLock<CanonicalTypeRegistry>,
     /// Lock-free-to-read per-Store snapshot of `CanonicalTypeRegistry::infos` updated on type writes.
     pub(crate) types_snapshot: RwLock<Arc<[CanonTypeInfo]>>,
@@ -1180,6 +1199,8 @@ impl Engine {
             Enabled::Yes => Some(crate::mpk::MpkPool::new(max_mpk_keys, true)?),
             Enabled::Auto => crate::mpk::MpkPool::new(max_mpk_keys, false).ok(),
         };
+        let compile_isa_mask =
+            crate::module::resolve_compile_isa_mask(config.target_cpu.as_deref())?;
         let id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(target_arch = "x86_64")]
         let aot_session = config
@@ -1193,6 +1214,7 @@ impl Engine {
             inner: Arc::new(EngineInner {
                 id,
                 config,
+                compile_isa_mask,
                 types: RwLock::new(CanonicalTypeRegistry::new()),
                 types_snapshot: RwLock::new(Arc::from([])),
                 types_version: AtomicU64::new(0),
@@ -1462,10 +1484,6 @@ impl Engine {
         #[cfg(not(target_os = "linux"))]
         std::env::consts::OS.as_bytes().hash(&mut h);
         std::env::consts::ARCH.as_bytes().hash(&mut h);
-        #[cfg(target_arch = "x86_64")]
-        if crate::module::host_has_avx512() {
-            b"x64-avx512-v1".hash(&mut h);
-        }
         wtime_aot::x64::store_rt::STORE_ABI_VERSION.hash(&mut h);
         let c = &self.inner.config;
         c.collector.map(|v| v as u8).hash(&mut h);
@@ -1539,7 +1557,11 @@ impl Engine {
             &[],
             &crate::NativeOutlinePlan::default(),
         )?;
-        Ok(crate::module::serialize_so_bytes(self, &so_bytes))
+        Ok(crate::module::serialize_so_bytes(
+            self,
+            &so_bytes,
+            self.inner.compile_isa_mask,
+        ))
     }
 
     pub fn pooling_allocator_metrics(&self) -> Option<PoolingAllocatorMetrics> {

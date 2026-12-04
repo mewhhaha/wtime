@@ -53,6 +53,20 @@ const SERIALIZED_MAGIC_V1: [u8; 8] = *b"WTMS0001";
 /// Page-aligned precompiled artifact envelope magic (`"WTMS0002"`, raw ELF64 `.so` at offset `0`
 /// followed by a compact trailer so embedded/file-backed images map zero-copy via `mmap`).
 const SERIALIZED_MAGIC_V2: [u8; 8] = *b"WTMS0002";
+/// Page-aligned precompiled artifact envelope magic (`"WTMS0003"`, raw ELF64 `.so` at offset `0`
+/// followed by `ver`, `required_isa: u32`, `ver_len: u32`, `so_len: u64`, magic) so baseline-ISA
+/// artifacts load on any host supporting a superset of `required_isa` while rejecting missing CPU
+/// features before execution.
+const SERIALIZED_MAGIC_V3: [u8; 8] = *b"WTMS0003";
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) const X64_ISA_ABM_BMI1: u32 = 1 << 0;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const X64_ISA_BMI2: u32 = 1 << 1;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const X64_ISA_AVX2: u32 = 1 << 2;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const X64_ISA_AVX512: u32 = 1 << 3;
 
 pub(crate) enum SoMapping {
     Mmap {
@@ -155,6 +169,8 @@ pub(crate) struct ModuleInner {
     /// Retained raw ELF64 `.so` image for in-memory compiled modules (`None` for file-backed
     /// deserialized modules, which read from `LoadedSo::backing` on demand in `Module::serialize`).
     so_bytes: Option<OwnedElf>,
+    /// Optional target ISA bitmask required to execute this module's native code.
+    required_isa: u32,
     pub(crate) meta: StoreModuleMeta,
     pub(crate) tail_arg_slots: usize,
     /// Maps module-local `type_idx` -> global `Engine` canonical type ID.
@@ -319,8 +335,10 @@ impl Module {
             ));
         }
         let so_bytes = compile_wasm_so(engine, wasm_bytes, policy, defined_order, outline)?;
-        // SAFETY: the trusted compiler just produced this image for this Engine.
-        unsafe { Self::from_so_bytes(engine, so_bytes) }
+        check_host_supports_isa(engine.inner.compile_isa_mask)?;
+        // SAFETY: the trusted compiler just produced this image for this Engine and host ISA
+        // compatibility was checked above.
+        unsafe { Self::from_so_bytes_with_isa(engine, so_bytes, engine.inner.compile_isa_mask) }
     }
 
     /// Compile and return exact linked file ranges for profiling. An absent
@@ -358,8 +376,15 @@ impl Module {
                 startup,
             )
             .map_err(|e| Error::msg(format!("wtime-aot x64 layout failed: {e}")))?;
-            // SAFETY: the trusted compiler just produced this image for this Engine.
-            Ok((unsafe { Self::from_so_bytes(engine, bytes)? }, ranges))
+            check_host_supports_isa(engine.inner.compile_isa_mask)?;
+            // SAFETY: the trusted compiler just produced this image for this Engine and host ISA
+            // compatibility was checked above.
+            Ok((
+                unsafe {
+                    Self::from_so_bytes_with_isa(engine, bytes, engine.inner.compile_isa_mask)?
+                },
+                ranges,
+            ))
         }
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
         {
@@ -373,8 +398,14 @@ impl Module {
                     startup,
                 )
                 .map_err(|e| Error::msg(format!("wtime-aot aarch64 layout failed: {e}")))?;
+            check_host_supports_isa(engine.inner.compile_isa_mask)?;
             // SAFETY: the trusted compiler just produced this image for this Engine.
-            Ok((unsafe { Self::from_so_bytes(engine, bytes)? }, ranges))
+            Ok((
+                unsafe {
+                    Self::from_so_bytes_with_isa(engine, bytes, engine.inner.compile_isa_mask)?
+                },
+                ranges,
+            ))
         }
         #[cfg(not(any(
             all(
@@ -404,11 +435,24 @@ impl Module {
     /// }
     /// ```
     pub unsafe fn from_so_bytes(engine: &Engine, so_bytes: Vec<u8>) -> Result<Self> {
-        let so = load_so_from_slice(engine, &so_bytes, None, None)?;
-        Self::from_loaded_so(engine, so, Some(so_bytes.into()))
+        unsafe { Self::from_so_bytes_with_isa(engine, so_bytes, host_isa_mask()) }
     }
 
-    fn from_loaded_so(engine: &Engine, so: LoadedSo, so_bytes: Option<OwnedElf>) -> Result<Self> {
+    unsafe fn from_so_bytes_with_isa(
+        engine: &Engine,
+        so_bytes: Vec<u8>,
+        required_isa: u32,
+    ) -> Result<Self> {
+        let so = load_so_from_slice(engine, &so_bytes, None, None)?;
+        Self::from_loaded_so(engine, so, Some(so_bytes.into()), required_isa)
+    }
+
+    fn from_loaded_so(
+        engine: &Engine,
+        so: LoadedSo,
+        so_bytes: Option<OwnedElf>,
+        required_isa: u32,
+    ) -> Result<Self> {
         // SAFETY: `metadata_ptr..metadata_ptr + metadata_len` lives inside the loaded ELF `.rodata`.
         let meta_slice =
             unsafe { std::slice::from_raw_parts(so.desc.metadata_ptr, so.desc.metadata_len) };
@@ -570,6 +614,7 @@ impl Module {
             engine: engine.clone(),
             so,
             so_bytes,
+            required_isa,
             meta,
             local_type_to_global_canon,
             local_canon_to_global,
@@ -600,12 +645,17 @@ impl Module {
             return Ok(serialize_so_bytes(
                 &self.inner.engine,
                 &bytes.bytes[bytes.range.clone()],
+                self.inner.required_isa,
             ));
         }
         if let Some((file, offset, len)) = self.inner.so.backing() {
             let mut buf = vec![0u8; *len];
             file_read_exact_at(file, &mut buf, *offset)?;
-            return Ok(serialize_so_bytes(&self.inner.engine, &buf));
+            return Ok(serialize_so_bytes(
+                &self.inner.engine,
+                &buf,
+                self.inner.required_isa,
+            ));
         }
         Err(Error::msg(
             "cannot serialize module: backing image unavailable",
@@ -629,10 +679,10 @@ impl Module {
                 Self::deserialize_open_file_range(engine, exe_file, file_offset, bytes.len())
             };
         }
-        let (so_rel_off, so_len) = parse_serialized_envelope_slice(engine, bytes)?;
+        let (so_rel_off, so_len, required_isa) = parse_serialized_envelope_slice(engine, bytes)?;
         let so_slice = &bytes[so_rel_off..so_rel_off + so_len];
         let so = load_so_from_slice(engine, so_slice, None, Some(bytes.len()))?;
-        Self::from_loaded_so(engine, so, Some(so_slice.to_vec().into()))
+        Self::from_loaded_so(engine, so, Some(so_slice.to_vec().into()), required_isa)
     }
 
     /// Deserializes a subrange of an immutable owned artifact. The module retains
@@ -648,7 +698,7 @@ impl Module {
         let artifact = bytes
             .get(range.clone())
             .ok_or_else(|| Error::msg("invalid module range"))?;
-        let (offset, len) = parse_serialized_envelope_slice(engine, artifact)?;
+        let (offset, len, required_isa) = parse_serialized_envelope_slice(engine, artifact)?;
         let so = load_so_from_slice(
             engine,
             &artifact[offset..offset + len],
@@ -663,6 +713,7 @@ impl Module {
                 bytes,
                 range: start..start + len,
             }),
+            required_isa,
         )
     }
 
@@ -720,17 +771,18 @@ impl Module {
                 "deserialize_open_file_range range exceeds file size",
             ));
         }
-        let (so_rel_off, so_len) = parse_serialized_envelope_file(engine, &file, offset, len)?;
+        let (so_rel_off, so_len, required_isa) =
+            parse_serialized_envelope_file(engine, &file, offset, len)?;
         let so_file_offset = offset
             .checked_add(so_rel_off as u64)
             .ok_or_else(|| Error::msg("serialized module payload offset overflow"))?;
         // Zero-copy direct `mmap` path when the ELF payload starts on a host page boundary
-        // (always true for `WTMS0002`, where `so_rel_off == 0`).
+        // (always true for `WTMS0002` / `WTMS0003`, where `so_rel_off == 0`).
         #[cfg(target_os = "linux")]
         if so_file_offset.is_multiple_of(page_size as u64) {
             let so =
                 load_so_mmap_file(engine, Arc::clone(&file), so_file_offset, so_len, Some(len))?;
-            return Self::from_loaded_so(engine, so, None);
+            return Self::from_loaded_so(engine, so, None, required_isa);
         }
         // Fallback (e.g. legacy `WTMS0001` whose payload starts after a variable-length header):
         // map via temporary buffer without retaining `so_bytes` because `file` backs `serialize()`.
@@ -742,7 +794,7 @@ impl Module {
             Some((file, so_file_offset, so_len)),
             Some(len),
         )?;
-        Self::from_loaded_so(engine, so, None)
+        Self::from_loaded_so(engine, so, None, required_isa)
     }
 
     pub fn engine(&self) -> &Engine {
@@ -1417,19 +1469,120 @@ pub(crate) fn host_has_avx512() -> bool {
         && std::is_x86_feature_detected!("avx512dq")
 }
 
+#[inline]
+pub(crate) fn host_isa_mask() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut mask = 0u32;
+        if std::is_x86_feature_detected!("lzcnt") && std::is_x86_feature_detected!("bmi1") {
+            mask |= X64_ISA_ABM_BMI1;
+        }
+        if std::is_x86_feature_detected!("bmi2") {
+            mask |= X64_ISA_BMI2;
+        }
+        if std::is_x86_feature_detected!("avx2") {
+            mask |= X64_ISA_AVX2;
+        }
+        if host_has_avx512() {
+            mask |= X64_ISA_AVX512;
+        }
+        mask
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
+pub(crate) fn validate_target_cpu_syntax(cpu: &str) -> Result<Option<&'static str>> {
+    let cpu = cpu.trim();
+    if cpu.is_empty() || cpu == "native" {
+        return Ok(None);
+    }
+    if cpu == "portable" {
+        return Ok(Some("x64-v2"));
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        wtime_aot::x64::parse_x64_target_cpu_syntax(cpu).map_err(Error::msg)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        match cpu {
+            "generic" => Ok(Some("generic")),
+            other => Err(Error::msg(format!(
+                "unsupported target_cpu {other:?} on `{}` (expected native, generic, or portable)",
+                std::env::consts::ARCH
+            ))),
+        }
+    }
+}
+
+pub(crate) fn resolve_compile_isa_mask(target_cpu: Option<&str>) -> Result<u32> {
+    let env_cpu;
+    let selected = match target_cpu {
+        Some(cpu) => Some(cpu),
+        None => match std::env::var("WTIME_TARGET_CPU") {
+            Ok(v) if !v.trim().is_empty() => {
+                env_cpu = v;
+                Some(env_cpu.as_str())
+            }
+            _ => None,
+        },
+    };
+    let Some(cpu) = selected else {
+        return Ok(host_isa_mask());
+    };
+    let profile = validate_target_cpu_syntax(cpu)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        Ok(match profile {
+            None => host_isa_mask(),
+            Some("x64-v2") => 0,
+            Some("x64-v3") => X64_ISA_ABM_BMI1 | X64_ISA_BMI2 | X64_ISA_AVX2,
+            Some("x64-v4") => X64_ISA_ABM_BMI1 | X64_ISA_BMI2 | X64_ISA_AVX2 | X64_ISA_AVX512,
+            Some(other) => {
+                return Err(Error::msg(format!(
+                    "unsupported resolved x86-64 ISA profile {other:?}"
+                )));
+            }
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = profile;
+        Ok(0)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn target_isa_from_mask(mask: u32) -> TargetIsa {
+    TargetIsa {
+        has_abm_bmi1: (mask & X64_ISA_ABM_BMI1) != 0,
+        has_bmi2: (mask & X64_ISA_BMI2) != 0,
+        has_avx2: (mask & X64_ISA_AVX2) != 0,
+        has_avx512: (mask & X64_ISA_AVX512) != 0,
+    }
+}
+
+fn check_host_supports_isa(required_isa: u32) -> Result<()> {
+    let host_isa = host_isa_mask();
+    if (required_isa & !host_isa) != 0 {
+        return Err(Error::msg(format!(
+            "serialized module requires unsupported host CPU features (required=0x{required_isa:x}, host=0x{host_isa:x})"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "x86_64")]
 fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64CompileOptions {
     let cfg = engine.config();
     let max_gc_bytes = cfg
         .gc_heap_reservation
         .min(crate::gc::SEMI_SPACE_RESERVE_BYTES as u64);
-    let isa = TargetIsa {
-        has_abm_bmi1: std::is_x86_feature_detected!("lzcnt")
-            && std::is_x86_feature_detected!("bmi1"),
-        has_bmi2: std::is_x86_feature_detected!("bmi2"),
-        has_avx2: std::is_x86_feature_detected!("avx2"),
-        has_avx512: host_has_avx512(),
-    };
+    let isa = target_isa_from_mask(engine.inner.compile_isa_mask);
     let inc_cache_dir = cfg
         .cache
         .as_ref()
@@ -1567,23 +1720,45 @@ pub(crate) fn compile_wasm_so(
     }
 }
 
-pub(crate) fn serialize_so_bytes(engine: &Engine, so_bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn serialize_so_bytes(engine: &Engine, so_bytes: &[u8], required_isa: u32) -> Vec<u8> {
     let ver = engine_version_bytes(engine);
-    let mut out = Vec::with_capacity(so_bytes.len() + ver.len() + 20);
+    let mut out = Vec::with_capacity(so_bytes.len() + ver.len() + 24);
     out.extend_from_slice(so_bytes);
     out.extend_from_slice(&ver);
+    out.extend_from_slice(&required_isa.to_le_bytes());
     out.extend_from_slice(&(ver.len() as u32).to_le_bytes());
     out.extend_from_slice(&(so_bytes.len() as u64).to_le_bytes());
-    out.extend_from_slice(&SERIALIZED_MAGIC_V2);
+    out.extend_from_slice(&SERIALIZED_MAGIC_V3);
     out
 }
 
-fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usize, usize)> {
+fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usize, usize, u32)> {
     const MAX_VER_LEN: usize = 1024;
     if bytes.len() < 20 {
         return Err(Error::msg("invalid serialized wtime-aot-host module magic"));
     }
     let expected_ver = engine_version_bytes(engine);
+    if bytes.len() >= 24 && bytes[bytes.len() - 8..] == SERIALIZED_MAGIC_V3 {
+        let tail = &bytes[bytes.len() - 24..];
+        let required_isa = u32::from_le_bytes(tail[0..4].try_into().unwrap());
+        let ver_len = u32::from_le_bytes(tail[4..8].try_into().unwrap()) as usize;
+        let so_len = u64::from_le_bytes(tail[8..16].try_into().unwrap()) as usize;
+        if ver_len > MAX_VER_LEN {
+            return Err(Error::msg("corrupt serialized module version length"));
+        }
+        let total = so_len
+            .checked_add(ver_len)
+            .and_then(|v| v.checked_add(24))
+            .ok_or_else(|| Error::msg("corrupt serialized module trailer"))?;
+        if total != bytes.len() {
+            return Err(Error::msg("serialized module payload length mismatch"));
+        }
+        if &bytes[so_len..so_len + ver_len] != expected_ver.as_slice() {
+            return Err(Error::msg("serialized module version mismatch with Engine"));
+        }
+        check_host_supports_isa(required_isa)?;
+        return Ok((0, so_len, required_isa));
+    }
     let tail = &bytes[bytes.len() - 20..];
     if tail[12..20] == SERIALIZED_MAGIC_V2 {
         let ver_len = u32::from_le_bytes(tail[0..4].try_into().unwrap()) as usize;
@@ -1601,7 +1776,7 @@ fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usi
         if &bytes[so_len..so_len + ver_len] != expected_ver.as_slice() {
             return Err(Error::msg("serialized module version mismatch with Engine"));
         }
-        return Ok((0, so_len));
+        return Ok((0, so_len, 0));
     }
     if bytes[..8] == SERIALIZED_MAGIC_V1 {
         let ver_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -1623,7 +1798,7 @@ fn parse_serialized_envelope_slice(engine: &Engine, bytes: &[u8]) -> Result<(usi
         if bytes.len() != hdr_end.saturating_add(so_len) {
             return Err(Error::msg("serialized module payload length mismatch"));
         }
-        return Ok((hdr_end, so_len));
+        return Ok((hdr_end, so_len, 0));
     }
     Err(Error::msg("invalid serialized wtime-aot-host module magic"))
 }
@@ -1633,12 +1808,38 @@ fn parse_serialized_envelope_file(
     file: &File,
     offset: u64,
     len: usize,
-) -> Result<(usize, usize)> {
+) -> Result<(usize, usize, u32)> {
     const MAX_VER_LEN: usize = 1024;
     if len < 20 {
         return Err(Error::msg("invalid serialized wtime-aot-host module magic"));
     }
     let expected_ver = engine_version_bytes(engine);
+    if len >= 24 {
+        let mut tail24 = [0u8; 24];
+        file_read_exact_at(file, &mut tail24, offset + (len - 24) as u64)?;
+        if tail24[16..24] == SERIALIZED_MAGIC_V3 {
+            let required_isa = u32::from_le_bytes(tail24[0..4].try_into().unwrap());
+            let ver_len = u32::from_le_bytes(tail24[4..8].try_into().unwrap()) as usize;
+            let so_len = u64::from_le_bytes(tail24[8..16].try_into().unwrap()) as usize;
+            if ver_len > MAX_VER_LEN {
+                return Err(Error::msg("corrupt serialized module version length"));
+            }
+            let total = so_len
+                .checked_add(ver_len)
+                .and_then(|v| v.checked_add(24))
+                .ok_or_else(|| Error::msg("corrupt serialized module trailer"))?;
+            if total != len {
+                return Err(Error::msg("serialized module payload length mismatch"));
+            }
+            let mut ver = vec![0u8; ver_len];
+            file_read_exact_at(file, &mut ver, offset + so_len as u64)?;
+            if ver.as_slice() != expected_ver.as_slice() {
+                return Err(Error::msg("serialized module version mismatch with Engine"));
+            }
+            check_host_supports_isa(required_isa)?;
+            return Ok((0, so_len, required_isa));
+        }
+    }
     let mut tail = [0u8; 20];
     file_read_exact_at(file, &mut tail, offset + (len - 20) as u64)?;
     if tail[12..20] == SERIALIZED_MAGIC_V2 {
@@ -1659,7 +1860,7 @@ fn parse_serialized_envelope_file(
         if ver.as_slice() != expected_ver.as_slice() {
             return Err(Error::msg("serialized module version mismatch with Engine"));
         }
-        return Ok((0, so_len));
+        return Ok((0, so_len, 0));
     }
     let mut head = [0u8; 12];
     file_read_exact_at(file, &mut head, offset)?;
@@ -1685,7 +1886,7 @@ fn parse_serialized_envelope_file(
         if len != hdr_end.saturating_add(so_len) {
             return Err(Error::msg("serialized module payload length mismatch"));
         }
-        return Ok((hdr_end, so_len));
+        return Ok((hdr_end, so_len, 0));
     }
     Err(Error::msg("invalid serialized wtime-aot-host module magic"))
 }
@@ -2871,5 +3072,95 @@ mod tests {
         assert_eq!(out, "a_b_c_d_e_f λ");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portable_isa_envelope_roundtrip_and_subset_check() {
+        let engine_native = Engine::default();
+        let mut cfg_v2 = crate::Config::new();
+        cfg_v2.target_cpu("x86-64-v2").expect("valid x86-64-v2");
+        let engine_v2 = Engine::new(&cfg_v2).expect("v2 engine");
+        assert_eq!(
+            engine_v2.precompile_compatibility_hash(),
+            engine_native.precompile_compatibility_hash(),
+            "target_cpu must not diverge precompile_compatibility_hash"
+        );
+        assert_eq!(engine_v2.inner.compile_isa_mask, 0);
+
+        let mut bad_cfg = crate::Config::new();
+        assert!(bad_cfg.target_cpu("not-a-real-cpu").is_err());
+
+        // Minimal Wasm module exporting `(func (export "add") (param i32 i32) (result i32) ...)`
+        let wasm: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f,
+            0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, b'a', b'd', b'd',
+            0x00, 0x00, 0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+        ];
+
+        // Precompile for x86-64-v2 and load on the default (potentially AVX-512) native Engine.
+        let v2_bytes = engine_v2
+            .precompile_module(wasm)
+            .expect("precompile x86-64-v2");
+        let (_, _, parsed_v2_isa) =
+            parse_serialized_envelope_slice(&engine_native, &v2_bytes).expect("parse v2 envelope");
+        assert_eq!(parsed_v2_isa, 0);
+        let loaded_v2 = unsafe { Module::deserialize(&engine_native, &v2_bytes) }
+            .expect("native engine must load x86-64-v2 artifact");
+        assert_eq!(loaded_v2.inner.required_isa, 0);
+        let reserialized = loaded_v2.serialize().expect("re-serialize v2 module");
+        let (_, _, re_isa) = parse_serialized_envelope_slice(&engine_native, &reserialized)
+            .expect("parse re-serialized envelope");
+        assert_eq!(re_isa, 0, "Module::serialize must preserve required_isa");
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut cfg_v3 = crate::Config::new();
+            cfg_v3.target_cpu("x86-64-v3").expect("valid x86-64-v3");
+            let engine_v3 = Engine::new(&cfg_v3).expect("v3 engine");
+            let expected_v3 = X64_ISA_ABM_BMI1 | X64_ISA_BMI2 | X64_ISA_AVX2;
+            assert_eq!(engine_v3.inner.compile_isa_mask, expected_v3);
+            let v3_bytes = engine_v3
+                .precompile_module(wasm)
+                .expect("precompile x86-64-v3");
+            if (expected_v3 & !host_isa_mask()) == 0 {
+                let loaded_v3 = unsafe { Module::deserialize(&engine_native, &v3_bytes) }
+                    .expect("v3+ host must load x86-64-v3 artifact");
+                assert_eq!(loaded_v3.inner.required_isa, expected_v3);
+                let mut store = crate::Store::new(&engine_native, ());
+                let inst = crate::Instance::new(&mut store, &loaded_v3, &[]).expect("instantiate");
+                let add = inst
+                    .get_typed_func::<(i32, i32), i32>(&mut store, "add")
+                    .expect("add export");
+                assert_eq!(add.call(&mut store, (19, 23)).expect("call add"), 42);
+            }
+        }
+
+        // Patching required_isa to an unsupported feature bit must fail cleanly on both slice and file paths.
+        let mut unsupported = v2_bytes.clone();
+        let isa_off = unsupported.len() - 24;
+        unsupported[isa_off..isa_off + 4].copy_from_slice(&(1u32 << 31).to_le_bytes());
+        let err = unsafe { Module::deserialize(&engine_native, &unsupported) }
+            .expect_err("unsupported ISA bit must be rejected");
+        assert!(
+            err.to_string().contains("unsupported host CPU features"),
+            "unexpected error: {err}"
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "wtime_isa_test_{}_{}.wtms",
+            std::process::id(),
+            NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&tmp, &unsupported).expect("write temp artifact");
+        let file = std::fs::File::open(&tmp).expect("open temp artifact");
+        let file_err = unsafe { Module::deserialize_open_file(&engine_native, file) }
+            .expect_err("file deserialize must reject unsupported ISA bit");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            file_err
+                .to_string()
+                .contains("unsupported host CPU features"),
+            "unexpected file error: {file_err}"
+        );
     }
 }
