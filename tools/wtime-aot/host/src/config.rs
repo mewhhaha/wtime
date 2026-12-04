@@ -1274,6 +1274,12 @@ impl Engine {
         self.inner.config.spectre_mitigations
     }
 
+    /// Returns the resolved compile-time optional ISA feature bitmask for this `Engine`
+    /// (so external native-module compilation caches can key by the exact target ISA profile).
+    pub fn compile_isa_mask(&self) -> u32 {
+        self.inner.compile_isa_mask
+    }
+
     /// Returns the number of defined functions reused from the resident in-RAM incremental
     /// compilation session on the most recent `Module::new` build (`0` when disabled or cold).
     pub fn last_incremental_reused_funcs(&self) -> usize {
