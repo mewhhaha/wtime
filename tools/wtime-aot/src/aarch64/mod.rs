@@ -3294,13 +3294,25 @@ fn compile_wasm_to_aarch64_detailed(
     let debug_fn_inputs: Vec<DebugFnInput<'_>> = if opts.debug_info {
         let mut inputs = Vec::with_capacity(n_defs);
         for (di, a) in fn_asms.iter().enumerate() {
+            let wasm_body_off = fn_wasm_body_offs.get(di).copied().unwrap_or(1);
             inputs.push(DebugFnInput {
                 wasm_func_idx: (n_imports + di) as u32,
-                wasm_body_off: fn_wasm_body_offs.get(di).copied().unwrap_or(1),
+                wasm_body_off,
                 text_off: func_offs[n_imports + di] as u64,
                 code_len: a.code.len() as u32,
                 info: a.debug_info.as_ref(),
             });
+            if let Some(cold) = startup_code.get(di).and_then(|c| c.cold.as_ref())
+                && !cold.asm.code.is_empty()
+            {
+                inputs.push(DebugFnInput {
+                    wasm_func_idx: (n_imports + di) as u32,
+                    wasm_body_off,
+                    text_off: cold_placement[di].text as u64,
+                    code_len: cold.asm.code.len() as u32,
+                    info: cold.asm.debug_info.as_ref(),
+                });
+            }
         }
         inputs
     } else {

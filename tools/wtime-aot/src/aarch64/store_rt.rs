@@ -8,7 +8,7 @@ use wtime_types::ValType;
 
 use super::asm::{A64Asm, A64RelocTarget, Cond, Label, Reg, VReg};
 use super::lower::{
-    CTX_REG, MEM_BASE_REG, MEM_LEN_REG, SFP1, SGP1, SGP2, SGP3, emit_load_off, emit_store_off,
+    CTX_REG, MEM_BASE_REG, MEM_LEN_REG, SFP1, SFP2, SGP1, SGP2, SGP3, emit_load_off, emit_store_off,
 };
 use super::regalloc::{A64AbiSlot, layout_args, layout_rets};
 use crate::x64::asm::SafepointRecord;
@@ -779,57 +779,158 @@ fn emit_a64_store_extra_mem_grow() -> Result<A64Asm, String> {
     Ok(a)
 }
 
-/// Emits an overlap-safe byte copy from `src` (`X1`) to `dst` (`X0`) of length `len` (`X2` > 0),
-/// using 64-bit chunks with 1-byte tails. Clobbers `X0..X4`.
+/// Emits an overlap-safe NEON vectorized byte copy from `src` (`X1`) to `dst` (`X0`) of length
+/// `len` (`X2` > 0).
+///
+/// Routes backward ONLY when `dst > src && (dst - src) < byte_len`, so non-overlapping copies
+/// (including fresh nursery allocations with `dst > src`) take the fast forward 32-byte
+/// `ldp q30, q31` / `stp q30, q31` loop + exact 16/8/4/2/1-byte tails.
+///
+/// Clobbers caller-saved GP `X0..X4` and dedicated unallocated NEON scratch `SFP1` (`V30`) /
+/// `SFP2` (`V31`); preserves ALL callee-saved GP (`X19..X30`) and ALL allocatable FP/NEON
+/// registers (`V0..V29`, including `V8..V15`).
 fn emit_a64_memmove_x0_x1_x2(a: &mut A64Asm, lbl_done: Label) {
-    let lbl_bwd = a.new_label();
+    let lbl_fwd = a.new_label();
+    let lbl_fwd32 = a.new_label();
+    let lbl_fwd16 = a.new_label();
     let lbl_fwd8 = a.new_label();
-    let lbl_fwd1_chk = a.new_label();
+    let lbl_fwd4 = a.new_label();
+    let lbl_fwd2 = a.new_label();
     let lbl_fwd1 = a.new_label();
+    let lbl_bwd = a.new_label();
+    let lbl_bwd32 = a.new_label();
+    let lbl_bwd16 = a.new_label();
     let lbl_bwd8 = a.new_label();
+    let lbl_bwd4 = a.new_label();
+    let lbl_bwd2 = a.new_label();
     let lbl_bwd1 = a.new_label();
 
-    a.cmp_r(true, Reg::X0, Reg::X1);
+    // `X3 = dst - src`: Eq => identical range; Lo (borrow) => dst < src (forward safe);
+    // otherwise dst > src, so copy backward only when `(dst - src) < byte_len`.
+    a.subs_r(true, Reg::X3, Reg::X0, Reg::X1);
     a.b_cond(Cond::Eq, lbl_done);
-    a.b_cond(Cond::Hi, lbl_bwd);
+    a.b_cond(Cond::Lo, lbl_fwd);
+    a.cmp_r(true, Reg::X3, Reg::X2);
+    a.b_cond(Cond::Lo, lbl_bwd);
 
-    // Forward copy
-    a.cmp_imm(true, Reg::X2, 8);
-    a.b_cond(Cond::Lo, lbl_fwd1_chk);
+    // ---- Fast forward copy: 32B NEON `ldp/stp q30, q31` + exact 16/8/4/2/1B tails ----
+    a.bind(lbl_fwd);
+    a.cmp_imm(true, Reg::X2, 32);
+    a.b_cond(Cond::Lo, lbl_fwd16);
+    a.bind(lbl_fwd32);
+    a.ldp_q_post(SFP1, SFP2, Reg::X1, 32);
+    a.stp_q_post(SFP1, SFP2, Reg::X0, 32);
+    a.sub_imm(true, Reg::X2, Reg::X2, 32);
+    a.cmp_imm(true, Reg::X2, 32);
+    a.b_cond(Cond::Hs, lbl_fwd32);
+
+    a.bind(lbl_fwd16);
+    a.cbz(true, Reg::X2, lbl_done);
+    a.cmp_imm(true, Reg::X2, 16);
+    a.b_cond(Cond::Lo, lbl_fwd8);
+    a.ldr_q_uimm(SFP1, Reg::X1, 0);
+    a.str_q_uimm(SFP1, Reg::X0, 0);
+    a.add_imm(true, Reg::X1, Reg::X1, 16);
+    a.add_imm(true, Reg::X0, Reg::X0, 16);
+    a.sub_imm(true, Reg::X2, Reg::X2, 16);
+
     a.bind(lbl_fwd8);
+    a.cbz(true, Reg::X2, lbl_done);
+    a.cmp_imm(true, Reg::X2, 8);
+    a.b_cond(Cond::Lo, lbl_fwd4);
     a.ldr_uimm(true, Reg::X4, Reg::X1, 0);
     a.str_uimm(true, Reg::X4, Reg::X0, 0);
     a.add_imm(true, Reg::X1, Reg::X1, 8);
     a.add_imm(true, Reg::X0, Reg::X0, 8);
     a.sub_imm(true, Reg::X2, Reg::X2, 8);
-    a.cmp_imm(true, Reg::X2, 8);
-    a.b_cond(Cond::Hs, lbl_fwd8);
-    a.bind(lbl_fwd1_chk);
+
+    a.bind(lbl_fwd4);
     a.cbz(true, Reg::X2, lbl_done);
+    a.cmp_imm(true, Reg::X2, 4);
+    a.b_cond(Cond::Lo, lbl_fwd2);
+    a.ldr_uimm(false, Reg::X4, Reg::X1, 0);
+    a.str_uimm(false, Reg::X4, Reg::X0, 0);
+    a.add_imm(true, Reg::X1, Reg::X1, 4);
+    a.add_imm(true, Reg::X0, Reg::X0, 4);
+    a.sub_imm(true, Reg::X2, Reg::X2, 4);
+
+    a.bind(lbl_fwd2);
+    a.cbz(true, Reg::X2, lbl_done);
+    a.cmp_imm(true, Reg::X2, 2);
+    a.b_cond(Cond::Lo, lbl_fwd1);
+    a.ldrh_uimm(Reg::X4, Reg::X1, 0);
+    a.strh_uimm(Reg::X4, Reg::X0, 0);
+    a.add_imm(true, Reg::X1, Reg::X1, 2);
+    a.add_imm(true, Reg::X0, Reg::X0, 2);
+    a.sub_imm(true, Reg::X2, Reg::X2, 2);
+
     a.bind(lbl_fwd1);
+    a.cbz(true, Reg::X2, lbl_done);
     a.ldrb_uimm(Reg::X4, Reg::X1, 0);
     a.strb_uimm(Reg::X4, Reg::X0, 0);
-    a.add_imm(true, Reg::X1, Reg::X1, 1);
-    a.add_imm(true, Reg::X0, Reg::X0, 1);
-    a.subs_imm(true, Reg::X2, Reg::X2, 1);
-    a.b_cond(Cond::Ne, lbl_fwd1);
     a.b(lbl_done);
 
-    // Backward copy
+    // ---- Backward overlapping copy (`dst > src && dst - src < byte_len`) ----
+    // Each chunk is loaded completely into registers before storing, so even 1-byte overlaps are exact.
     a.bind(lbl_bwd);
+    a.add_r(true, Reg::X0, Reg::X0, Reg::X2);
+    a.add_r(true, Reg::X1, Reg::X1, Reg::X2);
+
+    a.cmp_imm(true, Reg::X2, 32);
+    a.b_cond(Cond::Lo, lbl_bwd16);
+    a.bind(lbl_bwd32);
+    a.ldp_q_pre(SFP1, SFP2, Reg::X1, -32);
+    a.stp_q_pre(SFP1, SFP2, Reg::X0, -32);
+    a.sub_imm(true, Reg::X2, Reg::X2, 32);
+    a.cmp_imm(true, Reg::X2, 32);
+    a.b_cond(Cond::Hs, lbl_bwd32);
+
+    a.bind(lbl_bwd16);
+    a.cbz(true, Reg::X2, lbl_done);
+    a.cmp_imm(true, Reg::X2, 16);
+    a.b_cond(Cond::Lo, lbl_bwd8);
+    a.sub_imm(true, Reg::X1, Reg::X1, 16);
+    a.sub_imm(true, Reg::X0, Reg::X0, 16);
+    a.ldr_q_uimm(SFP1, Reg::X1, 0);
+    a.str_q_uimm(SFP1, Reg::X0, 0);
+    a.sub_imm(true, Reg::X2, Reg::X2, 16);
+
     a.bind(lbl_bwd8);
+    a.cbz(true, Reg::X2, lbl_done);
     a.cmp_imm(true, Reg::X2, 8);
-    a.b_cond(Cond::Lo, lbl_bwd1);
+    a.b_cond(Cond::Lo, lbl_bwd4);
+    a.sub_imm(true, Reg::X1, Reg::X1, 8);
+    a.sub_imm(true, Reg::X0, Reg::X0, 8);
+    a.ldr_uimm(true, Reg::X4, Reg::X1, 0);
+    a.str_uimm(true, Reg::X4, Reg::X0, 0);
     a.sub_imm(true, Reg::X2, Reg::X2, 8);
-    a.ldr_reg(true, Reg::X4, Reg::X1, Reg::X2, false);
-    a.str_reg(true, Reg::X4, Reg::X0, Reg::X2, false);
-    a.b(lbl_bwd8);
+
+    a.bind(lbl_bwd4);
+    a.cbz(true, Reg::X2, lbl_done);
+    a.cmp_imm(true, Reg::X2, 4);
+    a.b_cond(Cond::Lo, lbl_bwd2);
+    a.sub_imm(true, Reg::X1, Reg::X1, 4);
+    a.sub_imm(true, Reg::X0, Reg::X0, 4);
+    a.ldr_uimm(false, Reg::X4, Reg::X1, 0);
+    a.str_uimm(false, Reg::X4, Reg::X0, 0);
+    a.sub_imm(true, Reg::X2, Reg::X2, 4);
+
+    a.bind(lbl_bwd2);
+    a.cbz(true, Reg::X2, lbl_done);
+    a.cmp_imm(true, Reg::X2, 2);
+    a.b_cond(Cond::Lo, lbl_bwd1);
+    a.sub_imm(true, Reg::X1, Reg::X1, 2);
+    a.sub_imm(true, Reg::X0, Reg::X0, 2);
+    a.ldrh_uimm(Reg::X4, Reg::X1, 0);
+    a.strh_uimm(Reg::X4, Reg::X0, 0);
+    a.sub_imm(true, Reg::X2, Reg::X2, 2);
+
     a.bind(lbl_bwd1);
     a.cbz(true, Reg::X2, lbl_done);
-    a.sub_imm(true, Reg::X2, Reg::X2, 1);
-    a.ldrb_reg(Reg::X4, Reg::X1, Reg::X2, false);
-    a.strb_reg(Reg::X4, Reg::X0, Reg::X2, false);
-    a.b(lbl_bwd1);
+    a.sub_imm(true, Reg::X1, Reg::X1, 1);
+    a.sub_imm(true, Reg::X0, Reg::X0, 1);
+    a.ldrb_uimm(Reg::X4, Reg::X1, 0);
+    a.strb_uimm(Reg::X4, Reg::X0, 0);
 }
 
 /// `HELPER_MEM_COPY`: `X0 = dst, X1 = src, X2 = len` on memory 0 -> `W16 = 0 | TRAP_OOB`.
@@ -1282,12 +1383,78 @@ fn emit_a64_store_table_init(layout: &CtxLayout, tables: &RuntimeTables) -> Resu
     Ok(a)
 }
 
+/// Fills `byte_len` (> 0) bytes starting at `dst` with the repeated 128-bit pattern in `SFP1`
+/// (`V30`), using 32-byte `stp q30, q30, [dst], #32` stores followed by exact 16/8/4/2/1-byte
+/// tails. Never writes past `dst + byte_len`, preserves all callee-saved registers (`X19..X30`)
+/// and all allocatable FP/NEON registers (`V0..V29`, including `V8..V15`).
+fn emit_a64_neon_fill_bytes(
+    a: &mut A64Asm,
+    dst: Reg,
+    byte_len: Reg,
+    scratch: Reg,
+    lbl_done: Label,
+) {
+    let lbl_lp32 = a.new_label();
+    let lbl_tail16 = a.new_label();
+    let lbl_tail8 = a.new_label();
+    let lbl_tail4 = a.new_label();
+    let lbl_tail2 = a.new_label();
+    let lbl_tail1 = a.new_label();
+
+    a.cmp_imm(true, byte_len, 32);
+    a.b_cond(Cond::Lo, lbl_tail16);
+    a.bind(lbl_lp32);
+    a.stp_q_post(SFP1, SFP1, dst, 32);
+    a.sub_imm(true, byte_len, byte_len, 32);
+    a.cmp_imm(true, byte_len, 32);
+    a.b_cond(Cond::Hs, lbl_lp32);
+
+    a.bind(lbl_tail16);
+    a.cbz(true, byte_len, lbl_done);
+    a.cmp_imm(true, byte_len, 16);
+    a.b_cond(Cond::Lo, lbl_tail8);
+    a.str_q_uimm(SFP1, dst, 0);
+    a.add_imm(true, dst, dst, 16);
+    a.sub_imm(true, byte_len, byte_len, 16);
+
+    a.bind(lbl_tail8);
+    a.cbz(true, byte_len, lbl_done);
+    a.cmp_imm(true, byte_len, 8);
+    a.b_cond(Cond::Lo, lbl_tail4);
+    a.str_d_uimm(SFP1, dst, 0);
+    a.add_imm(true, dst, dst, 8);
+    a.sub_imm(true, byte_len, byte_len, 8);
+
+    a.bind(lbl_tail4);
+    a.cbz(true, byte_len, lbl_done);
+    a.cmp_imm(true, byte_len, 4);
+    a.b_cond(Cond::Lo, lbl_tail2);
+    a.str_s_uimm(SFP1, dst, 0);
+    a.add_imm(true, dst, dst, 4);
+    a.sub_imm(true, byte_len, byte_len, 4);
+
+    a.bind(lbl_tail2);
+    a.cbz(true, byte_len, lbl_done);
+    a.cmp_imm(true, byte_len, 2);
+    a.b_cond(Cond::Lo, lbl_tail1);
+    a.umov(1, scratch, SFP1, 0);
+    a.strh_uimm(scratch, dst, 0);
+    a.add_imm(true, dst, dst, 2);
+    a.sub_imm(true, byte_len, byte_len, 2);
+
+    a.bind(lbl_tail1);
+    a.cbz(true, byte_len, lbl_done);
+    a.umov(0, scratch, SFP1, 0);
+    a.strb_uimm(scratch, dst, 0);
+}
+
 /// `HELPER_GC_ARRAY_FILL_RAW`:
 /// Inputs: `X0 = arr_ptr`, `W1 = len`, `X2 = fill_u64` (or `SFP1 = V30` if `elem_sz == 16`), `W3 = elem_sz`.
-/// Returns `X0 = arr_ptr`.
-fn emit_a64_gc_array_fill_raw() -> Result<A64Asm, String> {
+/// Returns `X0 = arr_ptr`. Preserves all `X19..X30` and `V0..V29`.
+pub(in crate::aarch64) fn emit_a64_gc_array_fill_raw() -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_done = a.new_label();
+    let lbl_fill = a.new_label();
     let lbl_sz2 = a.new_label();
     let lbl_sz4 = a.new_label();
     let lbl_sz8 = a.new_label();
@@ -1306,53 +1473,35 @@ fn emit_a64_gc_array_fill_raw() -> Result<A64Asm, String> {
     a.cmp_imm(false, Reg::X3, 2);
     a.b_cond(Cond::Eq, lbl_sz2);
 
-    // elem_sz == 1
-    let lp1 = a.new_label();
-    a.bind(lp1);
-    a.strb_uimm(Reg::X2, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 1);
-    a.subs_imm(true, Reg::X1, Reg::X1, 1);
-    a.b_cond(Cond::Ne, lp1);
-    a.b(lbl_done);
+    // elem_sz == 1: `dup v30.16b, w2`
+    a.dup_gp_128(0, SFP1, Reg::X2);
+    a.mov_r(true, Reg::X10, Reg::X1);
+    a.b(lbl_fill);
 
-    // elem_sz == 2
+    // elem_sz == 2: `dup v30.8h, w2`
     a.bind(lbl_sz2);
-    let lp2 = a.new_label();
-    a.bind(lp2);
-    a.strh_uimm(Reg::X2, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 2);
-    a.subs_imm(true, Reg::X1, Reg::X1, 1);
-    a.b_cond(Cond::Ne, lp2);
-    a.b(lbl_done);
+    a.dup_gp_128(1, SFP1, Reg::X2);
+    a.lsl_imm(true, Reg::X10, Reg::X1, 1);
+    a.b(lbl_fill);
 
-    // elem_sz == 4
+    // elem_sz == 4: `dup v30.4s, w2`
     a.bind(lbl_sz4);
-    let lp4 = a.new_label();
-    a.bind(lp4);
-    a.str_uimm(false, Reg::X2, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 4);
-    a.subs_imm(true, Reg::X1, Reg::X1, 1);
-    a.b_cond(Cond::Ne, lp4);
-    a.b(lbl_done);
+    a.dup_gp_128(2, SFP1, Reg::X2);
+    a.lsl_imm(true, Reg::X10, Reg::X1, 2);
+    a.b(lbl_fill);
 
-    // elem_sz == 8
+    // elem_sz == 8: `dup v30.2d, x2`
     a.bind(lbl_sz8);
-    let lp8 = a.new_label();
-    a.bind(lp8);
-    a.str_uimm(true, Reg::X2, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 8);
-    a.subs_imm(true, Reg::X1, Reg::X1, 1);
-    a.b_cond(Cond::Ne, lp8);
-    a.b(lbl_done);
+    a.dup_gp_128(3, SFP1, Reg::X2);
+    a.lsl_imm(true, Reg::X10, Reg::X1, 3);
+    a.b(lbl_fill);
 
-    // elem_sz == 16 (`SFP1 = V30`)
+    // elem_sz == 16: pattern is already in `SFP1 = V30`
     a.bind(lbl_sz16);
-    let lp16 = a.new_label();
-    a.bind(lp16);
-    a.str_q_uimm(SFP1, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 16);
-    a.subs_imm(true, Reg::X1, Reg::X1, 1);
-    a.b_cond(Cond::Ne, lp16);
+    a.lsl_imm(true, Reg::X10, Reg::X1, 4);
+
+    a.bind(lbl_fill);
+    emit_a64_neon_fill_bytes(&mut a, Reg::X9, Reg::X10, Reg::X11, lbl_done);
 
     a.bind(lbl_done);
     a.mov_r(true, Reg::X0, Reg::X8);
@@ -1364,11 +1513,13 @@ fn emit_a64_gc_array_fill_raw() -> Result<A64Asm, String> {
 /// `HELPER_GC_ARRAY_FILL`:
 /// Inputs: `X0 = arr_ptr`, `W1 = dst_off`, `X2 = val` (or `SFP1 = V30` if `elem_sz == 16`),
 /// `W3 = len`, `W4 = elem_sz`. Returns `W16 = 0 | TRAP_OOB | TRAP_INDIRECT_CALL`.
-fn emit_a64_gc_array_fill() -> Result<A64Asm, String> {
+/// Preserves all `X19..X30` and `V0..V29`.
+pub(in crate::aarch64) fn emit_a64_gc_array_fill() -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_null = a.new_label();
     let lbl_oob = a.new_label();
     let lbl_ok = a.new_label();
+    let lbl_fill = a.new_label();
     let lbl_sz2 = a.new_label();
     let lbl_sz4 = a.new_label();
     let lbl_sz8 = a.new_label();
@@ -1396,53 +1547,35 @@ fn emit_a64_gc_array_fill() -> Result<A64Asm, String> {
     a.cmp_imm(false, Reg::X4, 2);
     a.b_cond(Cond::Eq, lbl_sz2);
 
-    // elem_sz == 1
-    let lp1 = a.new_label();
-    a.bind(lp1);
-    a.strb_uimm(Reg::X2, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 1);
-    a.subs_imm(true, Reg::X3, Reg::X3, 1);
-    a.b_cond(Cond::Ne, lp1);
-    a.b(lbl_ok);
+    // elem_sz == 1: `dup v30.16b, w2`
+    a.dup_gp_128(0, SFP1, Reg::X2);
+    a.mov_r(true, Reg::X10, Reg::X3);
+    a.b(lbl_fill);
 
-    // elem_sz == 2
+    // elem_sz == 2: `dup v30.8h, w2`
     a.bind(lbl_sz2);
-    let lp2 = a.new_label();
-    a.bind(lp2);
-    a.strh_uimm(Reg::X2, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 2);
-    a.subs_imm(true, Reg::X3, Reg::X3, 1);
-    a.b_cond(Cond::Ne, lp2);
-    a.b(lbl_ok);
+    a.dup_gp_128(1, SFP1, Reg::X2);
+    a.lsl_imm(true, Reg::X10, Reg::X3, 1);
+    a.b(lbl_fill);
 
-    // elem_sz == 4
+    // elem_sz == 4: `dup v30.4s, w2`
     a.bind(lbl_sz4);
-    let lp4 = a.new_label();
-    a.bind(lp4);
-    a.str_uimm(false, Reg::X2, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 4);
-    a.subs_imm(true, Reg::X3, Reg::X3, 1);
-    a.b_cond(Cond::Ne, lp4);
-    a.b(lbl_ok);
+    a.dup_gp_128(2, SFP1, Reg::X2);
+    a.lsl_imm(true, Reg::X10, Reg::X3, 2);
+    a.b(lbl_fill);
 
-    // elem_sz == 8
+    // elem_sz == 8: `dup v30.2d, x2`
     a.bind(lbl_sz8);
-    let lp8 = a.new_label();
-    a.bind(lp8);
-    a.str_uimm(true, Reg::X2, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 8);
-    a.subs_imm(true, Reg::X3, Reg::X3, 1);
-    a.b_cond(Cond::Ne, lp8);
-    a.b(lbl_ok);
+    a.dup_gp_128(3, SFP1, Reg::X2);
+    a.lsl_imm(true, Reg::X10, Reg::X3, 3);
+    a.b(lbl_fill);
 
-    // elem_sz == 16
+    // elem_sz == 16: pattern is already in `SFP1 = V30`
     a.bind(lbl_sz16);
-    let lp16 = a.new_label();
-    a.bind(lp16);
-    a.str_q_uimm(SFP1, Reg::X9, 0);
-    a.add_imm(true, Reg::X9, Reg::X9, 16);
-    a.subs_imm(true, Reg::X3, Reg::X3, 1);
-    a.b_cond(Cond::Ne, lp16);
+    a.lsl_imm(true, Reg::X10, Reg::X3, 4);
+
+    a.bind(lbl_fill);
+    emit_a64_neon_fill_bytes(&mut a, Reg::X9, Reg::X10, Reg::X11, lbl_ok);
 
     a.bind(lbl_ok);
     a.movz(false, SGP1, 0, 0);
@@ -1460,7 +1593,7 @@ fn emit_a64_gc_array_fill() -> Result<A64Asm, String> {
 /// `HELPER_GC_ARRAY_COPY`:
 /// Inputs: `X0 = dst_arr`, `W1 = dst_off`, `X2 = src_arr`, `W3 = src_off`, `W4 = len`, `W5 = elem_sz`.
 /// Returns `W16 = 0 | TRAP_OOB | TRAP_INDIRECT_CALL`.
-fn emit_a64_gc_array_copy() -> Result<A64Asm, String> {
+pub(in crate::aarch64) fn emit_a64_gc_array_copy() -> Result<A64Asm, String> {
     let mut a = A64Asm::new();
     let lbl_null = a.new_label();
     let lbl_oob = a.new_label();

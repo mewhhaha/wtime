@@ -5,6 +5,7 @@
 //! Hardened applications need the `com.apple.security.cs.allow-jit` entitlement.
 
 pub mod abi;
+mod cache;
 pub mod config;
 pub(crate) mod cont;
 pub mod error;

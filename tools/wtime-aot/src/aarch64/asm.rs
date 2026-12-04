@@ -1641,6 +1641,14 @@ impl A64Asm {
         self.ldp_stp(true, false, 0b011, vt1.0, vt2.0, rn, off);
     }
 
+    pub fn stp_q_post(&mut self, vt1: VReg, vt2: VReg, rn: Reg, off: i32) {
+        self.ldp_stp(true, false, 0b001, vt1.0, vt2.0, rn, off);
+    }
+
+    pub fn ldp_q_pre(&mut self, vt1: VReg, vt2: VReg, rn: Reg, off: i32) {
+        self.ldp_stp(true, true, 0b011, vt1.0, vt2.0, rn, off);
+    }
+
     pub fn ldp_q_post(&mut self, vt1: VReg, vt2: VReg, rn: Reg, off: i32) {
         self.ldp_stp(true, true, 0b001, vt1.0, vt2.0, rn, off);
     }
@@ -1790,6 +1798,10 @@ impl A64Asm {
     /// `addv bd, vn.8b`: unsigned sum of 8 bytes into `B0` of `vd`!
     pub fn addv_8b(&mut self, vd: VReg, vn: VReg) {
         self.emit(0x0e31_b800 | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
+    /// `addv rd, vn.<T>` across-lanes unsigned sum (`size`: `0`=16b, `1`=8h, `2`=4s).
+    pub fn addv_128(&mut self, size: u8, vd: VReg, vn: VReg) {
+        self.emit(0x4e31_b800 | (((size & 3) as u32) << 22) | ((vn.0 as u32) << 5) | vd.0 as u32);
     }
     /// `uaddlp vd.<T>, vn.<2T>` (`size`: `0`=16b->8h, `1`=8h->4s, `2`=4s->2d).
     pub fn uaddlp_128(&mut self, size: u8, vd: VReg, vn: VReg) {
@@ -1957,10 +1969,34 @@ impl A64Asm {
     pub fn movi_zero_16b(&mut self, vd: VReg) {
         self.emit(0x4f00_0400 | vd.0 as u32);
     }
+    /// `movi vd.16b, #imm8` (splat 8-bit immediate across all 16 lanes of `vd`).
+    pub fn movi_16b_imm(&mut self, vd: VReg, imm: u8) {
+        let abc = u32::from(imm >> 5) & 7;
+        let defgh = u32::from(imm) & 0x1f;
+        self.emit(0x4f00_e400 | (abc << 16) | (defgh << 5) | vd.0 as u32);
+    }
 
     /// `tbl vd.16b, {vn.16b}, vm.16b`: 16-byte table lookup (indices >= 16 yield 0).
     pub fn tbl_16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
         self.emit(0x4e00_0000 | ((vm.0 as u32) << 16) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
+
+    /// `tbl vd.16b, {vn.16b, v(n+1).16b}, vm.16b`: 32-byte two-register table lookup (indices >= 32 yield 0).
+    pub fn tbl2_16b(&mut self, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit(0x4e00_2000 | ((vm.0 as u32) << 16) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
+
+    /// `rev64 vd.<T>, vn.<T>` (`size`: `0`=16b, `1`=8h, `2`=4s): reverse elements within 64-bit dwords.
+    pub fn rev64_128(&mut self, size: u8, vd: VReg, vn: VReg) {
+        self.emit(0x4e20_0800 | (((size & 3) as u32) << 22) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
+    /// `rev32 vd.<T>, vn.<T>` (`size`: `0`=16b, `1`=8h): reverse elements within 32-bit words.
+    pub fn rev32_128(&mut self, size: u8, vd: VReg, vn: VReg) {
+        self.emit(0x6e20_0800 | (((size & 3) as u32) << 22) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
+    /// `rev16 vd.16b, vn.16b`: reverse bytes within 16-bit halfwords.
+    pub fn rev16_128(&mut self, vd: VReg, vn: VReg) {
+        self.emit(0x4e20_1800 | ((vn.0 as u32) << 5) | vd.0 as u32);
     }
 
     /// AdvSIMD 128-bit permute (`zip1`, `zip2`, `uzp1`, `uzp2`, `trn1`, `trn2`; `size`: 0=16b, 1=8h, 2=4s, 3=2d).
@@ -2041,6 +2077,14 @@ impl A64Asm {
     pub fn uminv_128(&mut self, size: u8, vd: VReg, vn: VReg) {
         self.emit(0x6e31_a800 | (((size & 3) as u32) << 22) | ((vn.0 as u32) << 5) | vd.0 as u32);
     }
+    /// `umaxv rd, vn.<T>` across-lanes unsigned max (`size`: `0`=16b, `1`=8h, `2`=4s).
+    pub fn umaxv_128(&mut self, size: u8, vd: VReg, vn: VReg) {
+        self.emit(0x6e30_a800 | (((size & 3) as u32) << 22) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
+    /// `cmeq vd.<T>, vn.<T>, #0` (`size`: `0`=16b, `1`=8h, `2`=4s, `3`=2d).
+    pub fn cmeq_zero_v128(&mut self, size: u8, vd: VReg, vn: VReg) {
+        self.emit(0x4e20_9800 | (((size & 3) as u32) << 22) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
 
     /// `abs vd.<T>, vn.<T>` (`size`: `0`=16b, `1`=8h, `2`=4s, `3`=2d).
     pub fn abs_v128(&mut self, size: u8, vd: VReg, vn: VReg) {
@@ -2114,6 +2158,11 @@ impl A64Asm {
         self.neon_3same(0x6e20_4400, size, vd, vn, vm);
     }
 
+    /// `shl vd.<T>, vn.<T>, #shift` (`size`: `0`=16b, `1`=8h, `2`=4s, `3`=2d; `0 <= shift < 8<<size`).
+    pub fn shl_imm_v128(&mut self, size: u8, vd: VReg, vn: VReg, shift: u8) {
+        let enc = (8u32 << size) + u32::from(shift);
+        self.emit(0x4f00_5400 | (enc << 16) | ((vn.0 as u32) << 5) | vd.0 as u32);
+    }
     /// `sshr vd.<T>, vn.<T>, #shift` (`size`: `0`=16b, `1`=8h, `2`=4s, `3`=2d; `1 <= shift <= 8<<size`).
     pub fn sshr_imm_v128(&mut self, size: u8, vd: VReg, vn: VReg, shift: u8) {
         let enc = (16u32 << size) - u32::from(shift);
@@ -2160,7 +2209,7 @@ impl A64Asm {
         );
     }
 
-    /// `sqxtn` / `sqxtn2` (signed saturating narrow, `size`: `0`=8h->8b, `1`=4s->4h).
+    /// `sqxtn` / `sqxtn2` (signed saturating narrow, `size`: `0`=8h->8b, `1`=4s->4h, `2`=2d->2s).
     pub fn sqxtn_128(&mut self, high: bool, size: u8, vd: VReg, vn: VReg) {
         self.emit(
             0x0e21_4800
@@ -2171,10 +2220,43 @@ impl A64Asm {
         );
     }
 
-    /// `sqxtun` / `sqxtun2` (signed-to-unsigned saturating narrow, `size`: `0`=8h->8b, `1`=4s->4h).
+    /// `uqxtn` / `uqxtn2` (unsigned saturating narrow, `size`: `0`=8h->8b, `1`=4s->4h, `2`=2d->2s).
+    pub fn uqxtn_128(&mut self, high: bool, size: u8, vd: VReg, vn: VReg) {
+        self.emit(
+            0x2e21_4800
+                | (u32::from(high) << 30)
+                | (((size & 3) as u32) << 22)
+                | ((vn.0 as u32) << 5)
+                | vd.0 as u32,
+        );
+    }
+
+    /// `sqxtun` / `sqxtun2` (signed-to-unsigned saturating narrow, `size`: `0`=8h->8b, `1`=4s->4h, `2`=2d->2s).
     pub fn sqxtun_128(&mut self, high: bool, size: u8, vd: VReg, vn: VReg) {
         self.emit(
             0x2e21_2800
+                | (u32::from(high) << 30)
+                | (((size & 3) as u32) << 22)
+                | ((vn.0 as u32) << 5)
+                | vd.0 as u32,
+        );
+    }
+
+    /// `xtn` / `xtn2` (extract narrow low half of each lane, `size`: `0`=8h->8b, `1`=4s->4h, `2`=2d->2s).
+    pub fn xtn_128(&mut self, high: bool, size: u8, vd: VReg, vn: VReg) {
+        self.emit(
+            0x0e21_2800
+                | (u32::from(high) << 30)
+                | (((size & 3) as u32) << 22)
+                | ((vn.0 as u32) << 5)
+                | vd.0 as u32,
+        );
+    }
+
+    /// `shll` / `shll2` (shift left long by element size: `size`: `0`=8b->8h #8, `1`=4h->4s #16, `2`=2s->2d #32).
+    pub fn shll_128(&mut self, high: bool, size: u8, vd: VReg, vn: VReg) {
+        self.emit(
+            0x2e21_3800
                 | (u32::from(high) << 30)
                 | (((size & 3) as u32) << 22)
                 | ((vn.0 as u32) << 5)
@@ -2188,6 +2270,18 @@ impl A64Asm {
             0x0e20_c000
                 | (u32::from(high) << 30)
                 | (u32::from(unsigned) << 29)
+                | (((size & 3) as u32) << 22)
+                | ((vm.0 as u32) << 16)
+                | ((vn.0 as u32) << 5)
+                | vd.0 as u32,
+        );
+    }
+
+    /// `umlal` / `umlal2` (unsigned multiply-accumulate long, `size`: `0`=8b->8h, `1`=4h->4s, `2`=2s->2d).
+    pub fn umlal_128(&mut self, high: bool, size: u8, vd: VReg, vn: VReg, vm: VReg) {
+        self.emit(
+            0x2e20_8000
+                | (u32::from(high) << 30)
                 | (((size & 3) as u32) << 22)
                 | ((vm.0 as u32) << 16)
                 | ((vn.0 as u32) << 5)

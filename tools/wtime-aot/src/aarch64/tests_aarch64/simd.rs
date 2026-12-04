@@ -1458,3 +1458,266 @@ fn aarch64_neon_blur3_axpy_and_bytesum_vectorized_encodings_and_parity() {
     ];
     assert_aarch64_image_matches_oracle("a64_neon_blur3_axpy_bytesum", &wasm, &calls, 0, &img);
 }
+
+#[test]
+fn aarch64_expanded_neon_encodings_and_simd_relaxed_parity() {
+    use crate::aarch64::asm::{A64Asm, Reg, VReg};
+    use crate::x64::tests_unit::{
+        code_sec, enc_body, export_sec, func_sec, leb_u32, section, type_sec, wasm_module,
+    };
+
+    // 1. Bit-exact ARMv8-A NEON encoding verification against ARMv8-A ARM bitfields.
+    let mut a = A64Asm::new();
+    a.stp_q_post(VReg::V30, VReg::V30, Reg::X9, 32); // 0xac81_793e
+    a.ldp_q_pre(VReg::V30, VReg::V31, Reg::X1, -32); // 0xadff_7c3e
+    a.tbl2_16b(VReg::V0, VReg::V1, VReg::V2); // 0x4e02_2020
+    a.rev64_128(2, VReg::V0, VReg::V1); // 0x4ea0_0820
+    a.rev32_128(0, VReg::V0, VReg::V1); // 0x6e20_0820
+    a.rev16_128(VReg::V0, VReg::V1); // 0x4e20_1820
+    a.shl_imm_v128(2, VReg::V0, VReg::V1, 3); // 0x4f23_5420
+    a.uqxtn_128(false, 2, VReg::V0, VReg::V1); // 0x2ea1_4820
+    a.sqxtn_128(false, 2, VReg::V0, VReg::V1); // 0x0ea1_4820
+    a.xtn_128(false, 2, VReg::V0, VReg::V1); // 0x0ea1_2820
+    a.shll_128(false, 2, VReg::V0, VReg::V1); // 0x2ea1_3820
+    a.umlal_128(false, 2, VReg::V0, VReg::V1, VReg::V2); // 0x2ea2_8020
+    a.addv_128(1, VReg::V30, VReg::V30); // 0x4e71_bbde
+    a.addv_128(2, VReg::V30, VReg::V30); // 0x4eb1_bbde
+    a.umaxv_128(2, VReg::V31, VReg::V0); // 0x6eb0_a81f
+    a.cmeq_zero_v128(3, VReg::V31, VReg::V0); // 0x4ee0_981f
+    a.movi_16b_imm(VReg::V0, 0xff); // 0x4f07_e7e0
+    a.finish().unwrap();
+
+    let expected: [u32; 17] = [
+        0xac81_793e,
+        0xadff_7c3e,
+        0x4e02_2020,
+        0x4ea0_0820,
+        0x6e20_0820,
+        0x4e20_1820,
+        0x4f23_5420,
+        0x2ea1_4820,
+        0x0ea1_4820,
+        0x0ea1_2820,
+        0x2ea1_3820,
+        0x2ea2_8020,
+        0x4e71_bbde,
+        0x4eb1_bbde,
+        0x6eb0_a81f,
+        0x4ee0_981f,
+        0x4f07_e7e0,
+    ];
+    let got: Vec<u32> = a
+        .code
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    assert_eq!(got.as_slice(), &expected);
+
+    // 2. End-to-end Wasm module exercising EVERY expanded NEON lowering:
+    //    - 2-reg `tbl2_16b` arbitrary shuffle + `rev16`/`rev32`/`rev64` shuffles
+    //    - Pure-NEON `i32x4.trunc_sat_f64x2_{s,u}_zero` (NaN, ±Inf, >i32::MAX, <i32::MIN, >u32::MAX, -0.5)
+    //    - Pure-NEON `i64x2.mul` (full 64-bit corner values & self-square `a * a`)
+    //    - Single-instruction constant shifts (`shl`/`shr_s`/`shr_u` across 8/16/32/64-bit lanes)
+    //    - `umaxv`/`addv`/`cmeq #0` for `v128.any_true`, `i64x2.all_true`, `i16x8`/`i32x4.bitmask`
+    //    - `movi_16b_imm` uniform-byte v128 constant (`[0xa5; 16]`)
+    //    - Direct 3-insn `i32x4.dot_i16x8_s`
+    let mut f = Vec::new();
+    // Load two v128 inputs from mem[p0 * 32] and mem[p0 * 32 + 16] into locals 1, 2
+    let load_pair = |b: &mut Vec<u8>| {
+        b.extend_from_slice(&[0x20, 0, 0x41, 5, 0x74, 0xfd, 0x00, 0, 0, 0x21, 1]);
+        b.extend_from_slice(&[0x20, 0, 0x41, 5, 0x74, 0xfd, 0x00, 0, 16, 0x21, 2]);
+    };
+    load_pair(&mut f);
+    // (a) Arbitrary 2-input shuffle -> triggers `tbl2_16b`
+    f.extend_from_slice(&[
+        0x20, 1, 0x20, 2, 0xfd, 0x0d, 31, 0, 17, 2, 29, 5, 19, 7, 23, 11, 25, 13, 21, 3, 16, 15,
+    ]);
+    // (b) `rev16.16b`, `rev32.16b`, `rev64.16b`, `rev64.4s`
+    f.extend_from_slice(&[
+        0x20, 1, 0xfd, 0x0d, 1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14,
+    ]);
+    f.extend_from_slice(&[
+        0x20, 1, 0xfd, 0x0d, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12,
+    ]);
+    f.extend_from_slice(&[
+        0x20, 1, 0xfd, 0x0d, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8,
+    ]);
+    f.extend_from_slice(&[
+        0x20, 1, 0xfd, 0x0d, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11,
+    ]);
+    // (c) `i64x2.mul(a, b)` + `i64x2.mul(a, a)` (self-square!) -> pure NEON rev64/mul/xtn/addp/shll/umlal
+    f.extend_from_slice(&[0x20, 1, 0x20, 2, 0xfd, 0xd5, 0x01]);
+    f.extend_from_slice(&[0xfd, 0x51]); // xor accumulate
+    f.extend_from_slice(&[0x20, 1, 0x20, 1, 0xfd, 0xd5, 0x01]);
+    f.extend_from_slice(&[0xfd, 0x51]);
+    // (d) Constant shifts across all 4 lane widths -> single-insn `shl`/`sshr`/`ushr`
+    f.extend_from_slice(&[0x41, 3, 0xfd, 0x6b]); // i8x16.shl #3
+    f.extend_from_slice(&[0x41, 5, 0xfd, 0x8c, 0x01]); // i16x8.shr_s #5
+    f.extend_from_slice(&[0x41, 7, 0xfd, 0xad, 0x01]); // i32x4.shr_u #7
+    f.extend_from_slice(&[0x41, 11, 0xfd, 0xcb, 0x01]); // i64x2.shl #11
+    f.extend_from_slice(&[0x41, 0, 0xfd, 0xcc, 0x01]); // i64x2.shr_s #0
+    // (e) Uniform-byte v128.const `[0xa5; 16]` -> `movi v*.16b, #0xa5`
+    f.extend_from_slice(&[0xfd, 0x0c]);
+    f.extend_from_slice(&[0xa5u8; 16]);
+    f.extend_from_slice(&[0xfd, 0x51]); // xor
+    // (f) `i32x4.dot_i16x8_s`
+    f.extend_from_slice(&[0x20, 1, 0x20, 2, 0xfd, 0xba, 0x01]);
+    f.extend_from_slice(&[0xfd, 0x51]);
+    // (g) `i32x4.trunc_sat_f64x2_s_zero` and `i32x4.trunc_sat_f64x2_u_zero`
+    f.extend_from_slice(&[0x20, 1, 0xfd, 0xfc, 0x01]);
+    f.extend_from_slice(&[0xfd, 0x51]);
+    f.extend_from_slice(&[0x20, 2, 0xfd, 0xfd, 0x01]);
+    f.extend_from_slice(&[0xfd, 0x51]);
+    // Save final v128 into local 3 and combine with `any_true`, `i64x2.all_true`, `i16x8.bitmask`, `i32x4.bitmask`
+    f.extend_from_slice(&[0x22, 3]);
+    f.extend_from_slice(&[0xfd, 0x53]); // any_true
+    f.extend_from_slice(&[0x20, 3, 0xfd, 0xc3, 0x01, 0x41, 1, 0x74, 0x72]); // | (i64x2.all_true << 1)
+    f.extend_from_slice(&[0x20, 3, 0xfd, 0x84, 0x01, 0x41, 2, 0x74, 0x72]); // | (i16x8.bitmask << 2)
+    f.extend_from_slice(&[0x20, 3, 0xfd, 0xa4, 0x01, 0x41, 10, 0x74, 0x72]); // | (i32x4.bitmask << 10)
+    f.extend_from_slice(&[0x20, 3, 0xfd, 0x1b, 0, 0x73]); // ^ lane0
+    f.extend_from_slice(&[0x20, 3, 0xfd, 0x1b, 1, 0x73]); // ^ lane1
+    f.extend_from_slice(&[0x20, 3, 0xfd, 0x1b, 2, 0x73]); // ^ lane2
+    f.extend_from_slice(&[0x20, 3, 0xfd, 0x1b, 3, 0x73]); // ^ lane3
+
+    // Build data segment with rich edge-case vectors (including f64 NaN, ±Inf, ±2^31, 2^32, -0.5, 0, huge u64s)
+    let mut init_data = Vec::new();
+    let cases: [([u8; 16], [u8; 16]); 5] = [
+        ([0u8; 16], [0u8; 16]),
+        (
+            [0xff; 16],
+            [
+                0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 1, 2, 3, 4, 5, 6, 7, 8,
+            ],
+        ),
+        (
+            {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&f64::NAN.to_le_bytes());
+                b[8..16].copy_from_slice(&f64::INFINITY.to_le_bytes());
+                b
+            },
+            {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&f64::NEG_INFINITY.to_le_bytes());
+                b[8..16].copy_from_slice(&(-0.5f64).to_le_bytes());
+                b
+            },
+        ),
+        (
+            {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&2_147_483_647.9f64.to_le_bytes());
+                b[8..16].copy_from_slice(&(-2_147_483_648.9f64).to_le_bytes());
+                b
+            },
+            {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&4_294_967_295.9f64.to_le_bytes());
+                b[8..16].copy_from_slice(&4_294_967_296.0f64.to_le_bytes());
+                b
+            },
+        ),
+        (
+            {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&1e20f64.to_le_bytes());
+                b[8..16].copy_from_slice(&(-1e20f64).to_le_bytes());
+                b
+            },
+            {
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&0x8000_0001_ffff_ffffu64.to_le_bytes());
+                b[8..16].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+                b
+            },
+        ),
+    ];
+    for (v0, v1) in &cases {
+        init_data.extend_from_slice(v0);
+        init_data.extend_from_slice(v1);
+    }
+    let mut dsec = vec![1, 0, 0x41, 0, 0x0b];
+    leb_u32(&mut dsec, init_data.len() as u32);
+    dsec.extend_from_slice(&init_data);
+
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        func_sec(&[0]),
+        section(5, &[1, 1, 1, 1]),
+        export_sec(&[("test_neon", 0, 0), ("memory", 2, 0)]),
+        code_sec(&[enc_body(&[(3, 0x7b)], &f)]),
+        section(11, &dsec),
+    ]);
+
+    let img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            optimize: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_disasm_aarch64("a64_expanded_neon_lowering", &img.elf);
+
+    // Structurally verify key new NEON instructions are actually emitted in `.text`!
+    let words: Vec<u32> = img
+        .text
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+    assert!(
+        words.iter().any(|&w| (w & 0xffe0_fc00) == 0x4e00_2000),
+        "expected 2-reg NEON `tbl` (`tbl2_16b`) in .text"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xff3f_fc00) == 0x4e20_1800),
+        "expected NEON `rev16.16b` in .text"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xff3f_fc00) == 0x6e20_0800),
+        "expected NEON `rev32` in .text"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xff3f_fc00) == 0x4e20_0800),
+        "expected NEON `rev64` in .text"
+    );
+    assert!(
+        words
+            .iter()
+            .any(|&w| (w & 0xff80_fc00) == 0x4f00_5400 && ((w >> 19) & 15) != 0),
+        "expected NEON immediate `shl` in .text"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xffff_fc00) == 0x2ea1_4800),
+        "expected NEON `uqxtn.2s, .2d` for trunc_sat_f64x2_u_zero"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xffff_fc00) == 0x0ea1_4800),
+        "expected NEON `sqxtn.2s, .2d` for trunc_sat_f64x2_s_zero"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xfff8_fc00) == 0x4f00_e400),
+        "expected NEON `movi v*.16b, #imm8` for uniform-byte v128.const"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xff3f_fc00) == 0x4e31_b800),
+        "expected NEON `addv` for i16x8/i32x4.bitmask"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xff3f_fc00) == 0x6e30_a800),
+        "expected NEON `umaxv` for v128.any_true / i64x2.all_true"
+    );
+    assert!(
+        words.iter().any(|&w| (w & 0xff20_fc00) == 0x2e20_8000),
+        "expected NEON `umlal.2d` for pure-NEON i64x2.mul"
+    );
+
+    let calls: Vec<(&str, Value)> = (0..cases.len() as i32)
+        .map(|i| ("test_neon", Value::I32(i)))
+        .collect();
+    assert_aarch64_image_matches_oracle("a64_expanded_neon_lowering", &wasm, &calls, 0, &img);
+}

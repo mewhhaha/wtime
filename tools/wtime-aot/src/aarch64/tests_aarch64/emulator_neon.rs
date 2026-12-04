@@ -8,6 +8,11 @@ impl A64Vm {
         if (insn & 0xffff_ffe0) == 0x4f00_0400 {
             // MOVI Vd.16B, #0
             self.v[rd] = [0; 16];
+        } else if (insn & 0xfff8_fc00) == 0x4f00_e400 {
+            // MOVI Vd.16B, #imm8
+            let abc = ((insn >> 16) & 7) as u8;
+            let defgh = ((insn >> 5) & 0x1f) as u8;
+            self.v[rd] = [(abc << 5) | defgh; 16];
         } else if (insn & 0xbfff_fc00) == 0x0e20_5800 {
             // CNT Vd.8B / 16B
             let q = ((insn >> 30) & 1) != 0;
@@ -23,13 +28,110 @@ impl A64Vm {
             let sum: u8 = self.v[rn][0..8].iter().fold(0u8, |a, &b| a.wrapping_add(b));
             self.v[rd] = [0; 16];
             self.v[rd][0] = sum;
-        } else if (insn & 0xffe0_fc00) == 0x4e00_0000 {
-            // TBL Vd.16B, {Vn.16B}, Vm.16B
-            let tbl = self.v[rn];
+        } else if (insn & 0xff3f_fc00) == 0x4e31_b800 {
+            // ADDV Vd, Vn.<T> (128-bit)
+            let size = (insn >> 22) & 3;
+            let src = self.v[rn];
+            let mut out = [0u8; 16];
+            match size {
+                0 => out[0] = src.iter().fold(0u8, |a, &b| a.wrapping_add(b)),
+                1 => {
+                    let s = (0..8).fold(0u16, |acc, i| {
+                        acc.wrapping_add(u16::from_le_bytes(
+                            src[2 * i..2 * i + 2].try_into().unwrap(),
+                        ))
+                    });
+                    out[0..2].copy_from_slice(&s.to_le_bytes());
+                }
+                2 => {
+                    let s = (0..4).fold(0u32, |acc, i| {
+                        acc.wrapping_add(u32::from_le_bytes(
+                            src[4 * i..4 * i + 4].try_into().unwrap(),
+                        ))
+                    });
+                    out[0..4].copy_from_slice(&s.to_le_bytes());
+                }
+                _ => return Err(format!("A64Vm: bad addv size {size}")),
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xff3f_fc00) == 0x6e30_a800 {
+            // UMAXV Vd, Vn.<T> (128-bit)
+            let size = (insn >> 22) & 3;
+            let src = self.v[rn];
+            let mut out = [0u8; 16];
+            match size {
+                0 => out[0] = *src.iter().max().unwrap(),
+                1 => {
+                    let m = (0..8)
+                        .map(|i| u16::from_le_bytes(src[2 * i..2 * i + 2].try_into().unwrap()))
+                        .max()
+                        .unwrap();
+                    out[0..2].copy_from_slice(&m.to_le_bytes());
+                }
+                2 => {
+                    let m = (0..4)
+                        .map(|i| u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap()))
+                        .max()
+                        .unwrap();
+                    out[0..4].copy_from_slice(&m.to_le_bytes());
+                }
+                _ => return Err(format!("A64Vm: bad umaxv size {size}")),
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xff3f_fc00) == 0x4e20_9800 {
+            // CMEQ Vd.<T>, Vn.<T>, #0 (128-bit)
+            let size = (insn >> 22) & 3;
+            let src = self.v[rn];
+            let mut out = [0u8; 16];
+            let elem = 1usize << size;
+            for i in 0..(16 / elem) {
+                let is_zero = src[i * elem..(i + 1) * elem].iter().all(|&b| b == 0);
+                if is_zero {
+                    out[i * elem..(i + 1) * elem].fill(0xff);
+                }
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xdf3f_ec00) == 0x4e20_0800 {
+            // REV64 (U=0, bit12=0), REV32 (U=1, bit12=0), REV16 (U=0, bit12=1) 128-bit
+            let u = ((insn >> 29) & 1) != 0;
+            let bit12 = ((insn >> 12) & 1) != 0;
+            let size = (insn >> 22) & 3;
+            let elem = 1usize << size;
+            let container = match (u, bit12) {
+                (false, false) => 8usize, // REV64
+                (true, false) => 4usize,  // REV32
+                (false, true) => 2usize,  // REV16
+                _ => return Err(format!("A64Vm: invalid rev encoding {insn:#010x}")),
+            };
+            let src = self.v[rn];
+            let mut out = [0u8; 16];
+            let elems_per = container / elem;
+            for c in 0..(16 / container) {
+                let cbase = c * container;
+                for e in 0..elems_per {
+                    let src_e = elems_per - 1 - e;
+                    out[cbase + e * elem..cbase + (e + 1) * elem]
+                        .copy_from_slice(&src[cbase + src_e * elem..cbase + (src_e + 1) * elem]);
+                }
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xffe0_9c00) == 0x4e00_0000 {
+            // TBL Vd.16B, {Vn.16B [, ...]}, Vm.16B (1-reg len=0, 2-reg len=1)
+            let len = ((insn >> 13) & 3) as usize;
+            let nregs = len + 1;
+            let mut tbl = [[0u8; 16]; 4];
+            for (k, slot) in tbl.iter_mut().enumerate().take(nregs) {
+                *slot = self.v[(rn + k) & 31];
+            }
             let idx = self.v[rm];
             let mut out = [0u8; 16];
+            let limit = (nregs * 16) as u8;
             for i in 0..16 {
-                out[i] = if idx[i] < 16 { tbl[idx[i] as usize] } else { 0 };
+                out[i] = if idx[i] < limit {
+                    tbl[(idx[i] >> 4) as usize][(idx[i] & 15) as usize]
+                } else {
+                    0
+                };
             }
             self.v[rd] = out;
         } else if (insn & 0xff20_8c00) == 0x4e00_0800
@@ -651,6 +753,49 @@ impl A64Vm {
                 }
             }
             self.v[rd] = out;
+        } else if (insn & 0xff80_fc00) == 0x4f00_5400 && ((insn >> 19) & 15) != 0 {
+            // SHL Vd.<T>, Vn.<T>, #shift (Q=1)
+            let enc = (insn >> 16) & 0x7f;
+            let immh = enc >> 3;
+            let (size, base_w) = if (immh & 8) != 0 {
+                (3, 64)
+            } else if (immh & 4) != 0 {
+                (2, 32)
+            } else if (immh & 2) != 0 {
+                (1, 16)
+            } else {
+                (0, 8)
+            };
+            let shift = enc - base_w;
+            let src = self.v[rn];
+            let mut out = [0u8; 16];
+            match size {
+                0 => {
+                    for i in 0..16 {
+                        out[i] = src[i].wrapping_shl(shift);
+                    }
+                }
+                1 => {
+                    for i in 0..8 {
+                        let x = u16::from_le_bytes(src[2 * i..2 * i + 2].try_into().unwrap());
+                        out[2 * i..2 * i + 2].copy_from_slice(&x.wrapping_shl(shift).to_le_bytes());
+                    }
+                }
+                2 => {
+                    for i in 0..4 {
+                        let x = u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap());
+                        out[4 * i..4 * i + 4].copy_from_slice(&x.wrapping_shl(shift).to_le_bytes());
+                    }
+                }
+                3 => {
+                    for i in 0..2 {
+                        let x = u64::from_le_bytes(src[8 * i..8 * i + 8].try_into().unwrap());
+                        out[8 * i..8 * i + 8].copy_from_slice(&x.wrapping_shl(shift).to_le_bytes());
+                    }
+                }
+                _ => unreachable!(),
+            }
+            self.v[rd] = out;
         } else if (insn & 0xdf80_fc00) == 0x4f00_0400 && ((insn >> 19) & 15) != 0 {
             // SSHR (U=0) / USHR (U=1) Vd.<T>, Vn.<T>, #shift (Q=1)
             let unsigned = ((insn >> 29) & 1) != 0;
@@ -848,10 +993,11 @@ impl A64Vm {
                 _ => return Err(format!("A64Vm: bad xtl immh {immh}")),
             }
             self.v[rd] = out;
-        } else if (insn & 0xbf3f_fc00) == 0x0e21_4800 || (insn & 0xbf3f_fc00) == 0x2e21_2800 {
-            // SQXTN / SQXTN2 / SQXTUN / SQXTUN2
+        } else if (insn & 0x9f3f_fc00) == 0x0e21_4800 || (insn & 0xbf3f_fc00) == 0x2e21_2800 {
+            // SQXTN (U=0,0x4800) / UQXTN (U=1,0x4800) / SQXTUN (U=1,0x2800) + Q=1 variants
             let high = ((insn >> 30) & 1) != 0;
-            let unsigned = ((insn >> 29) & 1) != 0;
+            let u = ((insn >> 29) & 1) != 0;
+            let is_sqxtun = (insn & 0x0000_f000) == 0x0000_2000;
             let size = (insn >> 22) & 3;
             let src = self.v[rn];
             let mut out = if high { self.v[rd] } else { [0u8; 16] };
@@ -859,26 +1005,138 @@ impl A64Vm {
             match size {
                 0 => {
                     for i in 0..8 {
-                        let x = i16::from_le_bytes(src[2 * i..2 * i + 2].try_into().unwrap());
-                        out[base + i] = if unsigned {
-                            x.clamp(0, 255) as u8
+                        let raw = u16::from_le_bytes(src[2 * i..2 * i + 2].try_into().unwrap());
+                        out[base + i] = if is_sqxtun {
+                            (raw as i16).clamp(0, 255) as u8
+                        } else if u {
+                            raw.min(255) as u8
                         } else {
-                            x.clamp(-128, 127) as i8 as u8
+                            (raw as i16).clamp(-128, 127) as i8 as u8
                         };
                     }
                 }
                 1 => {
                     for i in 0..4 {
-                        let x = i32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap());
-                        let h: u16 = if unsigned {
-                            x.clamp(0, 65535) as u16
+                        let raw = u32::from_le_bytes(src[4 * i..4 * i + 4].try_into().unwrap());
+                        let h: u16 = if is_sqxtun {
+                            (raw as i32).clamp(0, 65535) as u16
+                        } else if u {
+                            raw.min(65535) as u16
                         } else {
-                            x.clamp(-32768, 32767) as i16 as u16
+                            (raw as i32).clamp(-32768, 32767) as i16 as u16
                         };
                         out[base + 2 * i..base + 2 * i + 2].copy_from_slice(&h.to_le_bytes());
                     }
                 }
-                _ => return Err(format!("A64Vm: bad sqxt*n size {size}")),
+                2 => {
+                    for i in 0..2 {
+                        let raw = u64::from_le_bytes(src[8 * i..8 * i + 8].try_into().unwrap());
+                        let w: u32 = if is_sqxtun {
+                            (raw as i64).clamp(0, i64::from(u32::MAX)) as u32
+                        } else if u {
+                            raw.min(u64::from(u32::MAX)) as u32
+                        } else {
+                            (raw as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+                                as u32
+                        };
+                        out[base + 4 * i..base + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                _ => return Err(format!("A64Vm: bad sqxt*n/uqxtn size {size}")),
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xbf3f_fc00) == 0x0e21_2800 {
+            // XTN / XTN2 (extract narrow low half of each lane)
+            let high = ((insn >> 30) & 1) != 0;
+            let size = (insn >> 22) & 3;
+            let src = self.v[rn];
+            let mut out = if high { self.v[rd] } else { [0u8; 16] };
+            let base = if high { 8 } else { 0 };
+            let narrow_bytes = 1usize << size;
+            let wide_bytes = narrow_bytes * 2;
+            let n = 16 / wide_bytes;
+            for i in 0..n {
+                out[base + i * narrow_bytes..base + (i + 1) * narrow_bytes]
+                    .copy_from_slice(&src[i * wide_bytes..i * wide_bytes + narrow_bytes]);
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xbf3f_fc00) == 0x2e21_3800 {
+            // SHLL / SHLL2 (shift left long by element width: 8/16/32)
+            let high = ((insn >> 30) & 1) != 0;
+            let size = (insn >> 22) & 3;
+            let src = self.v[rn];
+            let base = if high { 8 } else { 0 };
+            let mut out = [0u8; 16];
+            match size {
+                0 => {
+                    for i in 0..8 {
+                        let r = u16::from(src[base + i]) << 8;
+                        out[2 * i..2 * i + 2].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                1 => {
+                    for i in 0..4 {
+                        let h = u16::from_le_bytes(
+                            src[base + 2 * i..base + 2 * i + 2].try_into().unwrap(),
+                        );
+                        let r = u32::from(h) << 16;
+                        out[4 * i..4 * i + 4].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                2 => {
+                    for i in 0..2 {
+                        let w = u32::from_le_bytes(
+                            src[base + 4 * i..base + 4 * i + 4].try_into().unwrap(),
+                        );
+                        let r = u64::from(w) << 32;
+                        out[8 * i..8 * i + 8].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                _ => return Err(format!("A64Vm: bad shll size {size}")),
+            }
+            self.v[rd] = out;
+        } else if (insn & 0xbf20_fc00) == 0x2e20_8000 {
+            // UMLAL / UMLAL2 (unsigned multiply-accumulate long)
+            let high = ((insn >> 30) & 1) != 0;
+            let size = (insn >> 22) & 3;
+            let (a, b, acc) = (self.v[rn], self.v[rm], self.v[rd]);
+            let base = if high { 8 } else { 0 };
+            let mut out = [0u8; 16];
+            match size {
+                0 => {
+                    for i in 0..8 {
+                        let cur = u16::from_le_bytes(acc[2 * i..2 * i + 2].try_into().unwrap());
+                        let r = cur.wrapping_add(u16::from(a[base + i]) * u16::from(b[base + i]));
+                        out[2 * i..2 * i + 2].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                1 => {
+                    for i in 0..4 {
+                        let cur = u32::from_le_bytes(acc[4 * i..4 * i + 4].try_into().unwrap());
+                        let x = u16::from_le_bytes(
+                            a[base + 2 * i..base + 2 * i + 2].try_into().unwrap(),
+                        );
+                        let y = u16::from_le_bytes(
+                            b[base + 2 * i..base + 2 * i + 2].try_into().unwrap(),
+                        );
+                        let r = cur.wrapping_add(u32::from(x) * u32::from(y));
+                        out[4 * i..4 * i + 4].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                2 => {
+                    for i in 0..2 {
+                        let cur = u64::from_le_bytes(acc[8 * i..8 * i + 8].try_into().unwrap());
+                        let x = u32::from_le_bytes(
+                            a[base + 4 * i..base + 4 * i + 4].try_into().unwrap(),
+                        );
+                        let y = u32::from_le_bytes(
+                            b[base + 4 * i..base + 4 * i + 4].try_into().unwrap(),
+                        );
+                        let r = cur.wrapping_add(u64::from(x) * u64::from(y));
+                        out[8 * i..8 * i + 8].copy_from_slice(&r.to_le_bytes());
+                    }
+                }
+                _ => return Err(format!("A64Vm: bad umlal size {size}")),
             }
             self.v[rd] = out;
         } else if (insn & 0x9f20_fc00) == 0x0e20_c000 {

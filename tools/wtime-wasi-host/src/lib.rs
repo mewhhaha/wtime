@@ -65,6 +65,7 @@ mod preview1;
 mod random;
 mod state;
 mod stdio;
+mod threads;
 mod types;
 
 use std::error::Error as StdError;
@@ -80,6 +81,11 @@ pub use os_fs::DirReadEntry;
 pub use os_reactor::{OsReactor, ReactorEvent, ReactorInterest, ReactorToken, ReactorWaker};
 pub use random::RandomSource;
 pub use stdio::{DEFAULT_MAX_PIPE_BYTES, MemoryPipe, StdinStream, StdoutStream};
+pub use threads::{
+    DEFAULT_MAX_WASI_THREADS, WASI_THREAD_SPAWN, WASI_THREAD_START, WASI_THREADS_MODULE,
+    WasiThreadError, WasiThreadsConfig, WasiThreadsCtx, add_wasi_threads_to_linker,
+    add_wasi_threads_to_linker_with_store_factory,
+};
 pub use types::{
     ClockId, DirPerms, Errno, FilePerms, FileType, WASI_SNAPSHOT_PREVIEW1, fdflags, fstflags,
     lookupflags, oflags, poll, rights, whence,
@@ -410,6 +416,12 @@ impl DirReadCursor {
 /// WASI Preview 1 host state stored inside a [`wtime_aot_host::Store`].
 pub struct WasiHostCtx {
     pub(crate) state: WasiState,
+}
+
+impl Default for WasiHostCtx {
+    fn default() -> Self {
+        WasiHostCtxBuilder::new().build()
+    }
 }
 
 impl WasiHostCtx {

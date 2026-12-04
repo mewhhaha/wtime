@@ -137,6 +137,33 @@ pub fn emit_a64_v128_shuffle(asm: &mut A64Asm, d: VReg, a: VReg, b: VReg, lanes:
             return;
         }
     }
+    // Fast path 4: single-instruction NEON `REV16`/`REV32`/`REV64` intra-element reversals (zero rodata!)
+    for (base, src) in [(0u8, a), (16u8, b)] {
+        if (0..16u8).all(|i| lanes[i as usize] == base + (i ^ 1)) {
+            asm.rev16_128(d, src);
+            return;
+        }
+        if (0..16u8).all(|i| lanes[i as usize] == base + (i ^ 3)) {
+            asm.rev32_128(0, d, src);
+            return;
+        }
+        if (0..16u8).all(|i| lanes[i as usize] == base + (i ^ 2)) {
+            asm.rev32_128(1, d, src);
+            return;
+        }
+        if (0..16u8).all(|i| lanes[i as usize] == base + (i ^ 7)) {
+            asm.rev64_128(0, d, src);
+            return;
+        }
+        if (0..16u8).all(|i| lanes[i as usize] == base + (i ^ 6)) {
+            asm.rev64_128(1, d, src);
+            return;
+        }
+        if (0..16u8).all(|i| lanes[i as usize] == base + (i ^ 4)) {
+            asm.rev64_128(2, d, src);
+            return;
+        }
+    }
 
     let mut mask_a = [0xffu8; 16];
     let mut mask_b = [0xffu8; 16];
@@ -164,8 +191,63 @@ pub fn emit_a64_v128_shuffle(asm: &mut A64Asm, d: VReg, a: VReg, b: VReg, lanes:
         asm.tbl_16b(d, b, mask_reg);
         return;
     }
-    // Both inputs used: preserve `b` in GP scratch (`X16:X17`) and `tbl_a` in `[CTX+OFF_SCRATCH_V128]`
-    // so this is 100% alias-safe even when `d == a`, `d == b`, or `d == SFP1`.
+    if a == b {
+        let mask_single: [u8; 16] = std::array::from_fn(|i| lanes[i] & 15);
+        let mask_reg = if a == SFP2 { SFP1 } else { SFP2 };
+        load_v128_const(asm, mask_reg, mask_single);
+        asm.tbl_16b(d, a, mask_reg);
+        return;
+    }
+    // Fast path 5: single 2-register NEON `TBL Vd.16B, {Vn.16B, V(n+1).16B}, Vm.16B` (1 rodata load, zero spills!).
+    if b.0 == ((a.0 + 1) & 31) {
+        let mask_reg = if a != SFP2 && b != SFP2 {
+            Some(SFP2)
+        } else if a != SFP1 && b != SFP1 {
+            Some(SFP1)
+        } else if d != SFP1 && d != SFP2 {
+            Some(d)
+        } else {
+            None
+        };
+        if let Some(mr) = mask_reg {
+            load_v128_const(asm, mr, *lanes);
+            asm.tbl2_16b(d, a, mr);
+            return;
+        }
+    }
+    if a.0 == ((b.0 + 1) & 31) {
+        let mask_reg = if a != SFP2 && b != SFP2 {
+            Some(SFP2)
+        } else if a != SFP1 && b != SFP1 {
+            Some(SFP1)
+        } else if d != SFP1 && d != SFP2 {
+            Some(d)
+        } else {
+            None
+        };
+        if let Some(mr) = mask_reg {
+            let flipped: [u8; 16] = std::array::from_fn(|i| lanes[i] ^ 16);
+            load_v128_const(asm, mr, flipped);
+            asm.tbl2_16b(d, b, mr);
+            return;
+        }
+    }
+    if d != SFP1 && d != SFP2 {
+        // Place `(a, b)` into consecutive scratch pair `(SFP1=V30, SFP2=V31)`, load mask into `d`,
+        // then run single 2-register `tbl2_16b(d, V30, d)` (zero CTX spills, zero GP<->FP crossings).
+        if b == SFP1 {
+            asm.mov_16b(SFP2, b);
+            asm.mov_16b(SFP1, a);
+        } else {
+            asm.mov_16b(SFP1, a);
+            asm.mov_16b(SFP2, b);
+        }
+        load_v128_const(asm, d, *lanes);
+        asm.tbl2_16b(d, SFP1, d);
+        return;
+    }
+    // Spilled destination (`d == SFP1 || d == SFP2`): preserve `b` in GP scratch (`X16:X17`)
+    // and `tbl_a` in `[CTX+OFF_SCRATCH_V128]` so every alias combination is exact.
     asm.umov(3, SGP1, b, 0);
     asm.umov(3, SGP2, b, 1);
     load_v128_const(asm, SFP2, mask_a);
@@ -183,11 +265,10 @@ pub fn emit_a64_v128_shuffle(asm: &mut A64Asm, d: VReg, a: VReg, b: VReg, lanes:
 pub fn emit_a64_v128_to_i32(asm: &mut A64Asm, op: u16, d: Reg, a: VReg) -> Result<(), String> {
     match op {
         0xfd53 => {
-            // v128.any_true
-            asm.umov(3, SGP1, a, 0);
-            asm.umov(3, SGP2, a, 1);
-            asm.orr_r(true, SGP1, SGP1, SGP2);
-            asm.cmp_imm(true, SGP1, 0);
+            // v128.any_true: across-lanes `umaxv s31, va.4s` (1 FP->GP crossing instead of 2)
+            asm.umaxv_128(2, SFP2, a);
+            asm.umov(2, SGP1, SFP2, 0);
+            asm.cmp_imm(false, SGP1, 0);
             asm.cset(false, d, Cond::Ne);
         }
         0xfd63 => {
@@ -212,14 +293,12 @@ pub fn emit_a64_v128_to_i32(asm: &mut A64Asm, op: u16, d: Reg, a: VReg) -> Resul
             asm.cset(false, d, Cond::Ne);
         }
         0xfdc3 => {
-            // i64x2.all_true
-            asm.umov(3, SGP1, a, 0);
-            asm.umov(3, SGP2, a, 1);
-            asm.cmp_imm(true, SGP1, 0);
-            asm.cset(false, SGP1, Cond::Ne);
-            asm.cmp_imm(true, SGP2, 0);
-            asm.cset(false, SGP2, Cond::Ne);
-            asm.and_r(false, d, SGP1, SGP2);
+            // i64x2.all_true: `cmeq.2d #0` + `umaxv.4s` (1 FP->GP crossing instead of 2)
+            asm.cmeq_zero_v128(3, SFP2, a);
+            asm.umaxv_128(2, SFP2, SFP2);
+            asm.umov(2, SGP1, SFP2, 0);
+            asm.cmp_imm(false, SGP1, 0);
+            asm.cset(false, d, Cond::Eq);
         }
         0xfd64 => {
             // i8x16.bitmask: sign bits -> weighted [1,2,4,8,16,32,64,128]x2 -> 3x addp.16b -> umov.h[0]
@@ -236,7 +315,7 @@ pub fn emit_a64_v128_to_i32(asm: &mut A64Asm, op: u16, d: Reg, a: VReg) -> Resul
             asm.umov(1, d, SFP1, 0);
         }
         0xfd84 => {
-            // i16x8.bitmask: sign bits -> weighted [1,2,4,8,16,32,64,128] u16 -> 3x addp.8h -> umov.h[0]
+            // i16x8.bitmask: sign bits -> weighted [1..128] u16 -> single `addv h30, v30.8h` -> umov.h[0]
             asm.sshr_imm_v128(1, SFP1, a, 15);
             let mut w = [0u8; 16];
             for i in 0..8 {
@@ -244,13 +323,11 @@ pub fn emit_a64_v128_to_i32(asm: &mut A64Asm, op: u16, d: Reg, a: VReg) -> Resul
             }
             load_v128_const(asm, SFP2, w);
             asm.and_16b(SFP1, SFP1, SFP2);
-            asm.addp_v128(1, SFP1, SFP1, SFP1);
-            asm.addp_v128(1, SFP1, SFP1, SFP1);
-            asm.addp_v128(1, SFP1, SFP1, SFP1);
+            asm.addv_128(1, SFP1, SFP1);
             asm.umov(1, d, SFP1, 0);
         }
         0xfda4 => {
-            // i32x4.bitmask
+            // i32x4.bitmask: sign bits -> weighted [1,2,4,8] u32 -> single `addv s30, v30.4s` -> umov.s[0]
             asm.sshr_imm_v128(2, SFP1, a, 31);
             let mut w = [0u8; 16];
             for i in 0..4 {
@@ -258,8 +335,7 @@ pub fn emit_a64_v128_to_i32(asm: &mut A64Asm, op: u16, d: Reg, a: VReg) -> Resul
             }
             load_v128_const(asm, SFP2, w);
             asm.and_16b(SFP1, SFP1, SFP2);
-            asm.addp_v128(2, SFP1, SFP1, SFP1);
-            asm.addp_v128(2, SFP1, SFP1, SFP1);
+            asm.addv_128(2, SFP1, SFP1);
             asm.umov(2, d, SFP1, 0);
         }
         0xfdc4 => {
@@ -329,23 +405,17 @@ pub fn emit_a64_v128_un(asm: &mut A64Asm, op: u16, d: VReg, a: VReg) -> Result<(
         0xfdf9 => asm.fcvtzu_v128(false, d, a), // i32x4.trunc_sat_f32x4_u (exact 1 insn!)
         0xfdfa => asm.scvtf_v128(false, d, a),
         0xfdfb => asm.ucvtf_v128(false, d, a),
-        0xfdfc | 0xfdfd => {
-            // i32x4.trunc_sat_f64x2_{s,u}_zero: exact scalar 32-bit saturating fcvtzs/fcvtzu per lane!
-            let unsigned = op == 0xfdfd;
-            if unsigned {
-                asm.fcvtzu(false, true, SGP1, a);
-            } else {
-                asm.fcvtzs(false, true, SGP1, a);
-            }
-            asm.ins_elt(3, SFP2, 0, a, 1);
-            if unsigned {
-                asm.fcvtzu(false, true, SGP2, SFP2);
-            } else {
-                asm.fcvtzs(false, true, SGP2, SFP2);
-            }
-            asm.movi_zero_16b(d);
-            asm.ins_gp(2, d, 0, SGP1);
-            asm.ins_gp(2, d, 1, SGP2);
+        0xfdfc => {
+            // i32x4.trunc_sat_f64x2_s_zero (and relaxed 0xfa03):
+            // 2-instruction pure NEON: `fcvtzs.2d` (saturating f64->i64) + `sqxtn.2s` (saturating i64->i32, zeroes upper 64b!).
+            asm.fcvtzs_v128(true, d, a);
+            asm.sqxtn_128(false, 2, d, d);
+        }
+        0xfdfd => {
+            // i32x4.trunc_sat_f64x2_u_zero (and relaxed 0xfa04):
+            // 2-instruction pure NEON: `fcvtzu.2d` (saturating f64->u64) + `uqxtn.2s` (saturating u64->u32, zeroes upper 64b!).
+            asm.fcvtzu_v128(true, d, a);
+            asm.uqxtn_128(false, 2, d, d);
         }
         0xfdfe => {
             // f64x2.convert_low_i32x4_s
@@ -507,13 +577,19 @@ pub fn emit_a64_v128_bin(
         0xfdb9 => asm.umax_v128(2, d, a, b),
         0xfdba => {
             // i32x4.dot_i16x8_s: smull.4s(lo) + smull2.4s(hi) -> addp.4s (100% alias-safe!).
-            asm.mov_16b(SFP2, b);
-            asm.mov_16b(SFP1, a);
-            if d != SFP1 {
+            if d != a && d != b && d != SFP2 {
+                asm.mull_128(false, false, 1, d, a, b);
+                asm.mull_128(false, true, 1, SFP2, a, b);
+                asm.addp_v128(2, d, d, SFP2);
+            } else if d != SFP1 {
+                asm.mov_16b(SFP2, b);
+                asm.mov_16b(SFP1, a);
                 asm.mull_128(false, false, 1, d, SFP1, SFP2);
                 asm.mull_128(false, true, 1, SFP2, SFP1, SFP2);
                 asm.addp_v128(2, d, d, SFP2);
             } else {
+                asm.mov_16b(SFP2, b);
+                asm.mov_16b(SFP1, a);
                 asm.str_q_uimm(SFP1, CTX_REG, OFF_SCRATCH_V128 as u32);
                 asm.mull_128(false, false, 1, SFP1, SFP1, SFP2);
                 asm.umov(3, SGP1, SFP1, 0);
@@ -534,15 +610,38 @@ pub fn emit_a64_v128_bin(
         0xfdce => asm.add_v128(3, d, a, b),
         0xfdd1 => asm.sub_v128(3, d, a, b),
         0xfdd5 => {
-            // i64x2.mul: 2 scalar 64-bit multiplies (100% alias-safe even if `d == a` or `d == b`!).
-            asm.umov(3, SGP1, a, 0);
-            asm.umov(3, SGP2, b, 0);
-            asm.mul(true, SGP3, SGP1, SGP2);
-            asm.umov(3, SGP1, a, 1);
-            asm.umov(3, SGP2, b, 1);
-            asm.mul(true, SGP1, SGP1, SGP2);
-            asm.ins_gp(3, d, 0, SGP3);
-            asm.ins_gp(3, d, 1, SGP1);
+            // i64x2.mul: pure-NEON 6-7 insn vector 64-bit multiply when register-resident
+            // (`a_lo*b_lo + ((a_lo*b_hi + a_hi*b_lo) << 32)` via rev64.4s + mul.4s + addp.4s + shll.2d + umlal.2d),
+            // falling back to 2 scalar 64-bit multiplies when any operand/dest is in scratch SFP1/SFP2.
+            if d != SFP1 && d != SFP2 && a != SFP1 && a != SFP2 && b != SFP1 && b != SFP2 {
+                if a == b {
+                    asm.rev64_128(2, SFP1, a);
+                    asm.mul_v128(2, SFP1, SFP1, a);
+                    asm.xtn_128(false, 2, SFP2, a);
+                    asm.addp_v128(2, d, SFP1, SFP1);
+                    asm.shll_128(false, 2, d, d);
+                    asm.umlal_128(false, 2, d, SFP2, SFP2);
+                } else {
+                    // Commutative: ensure `d != rhs` so `rhs` stays live until `xtn(rhs)`.
+                    let (lhs, rhs) = if d == b { (b, a) } else { (a, b) };
+                    asm.rev64_128(2, SFP1, rhs);
+                    asm.mul_v128(2, SFP1, SFP1, lhs);
+                    asm.xtn_128(false, 2, SFP2, lhs);
+                    asm.addp_v128(2, d, SFP1, SFP1);
+                    asm.shll_128(false, 2, d, d);
+                    asm.xtn_128(false, 2, SFP1, rhs);
+                    asm.umlal_128(false, 2, d, SFP2, SFP1);
+                }
+            } else {
+                asm.umov(3, SGP1, a, 0);
+                asm.umov(3, SGP2, b, 0);
+                asm.mul(true, SGP3, SGP1, SGP2);
+                asm.umov(3, SGP1, a, 1);
+                asm.umov(3, SGP2, b, 1);
+                asm.mul(true, SGP1, SGP1, SGP2);
+                asm.ins_gp(3, d, 0, SGP3);
+                asm.ins_gp(3, d, 1, SGP1);
+            }
         }
         0xfdd6 => asm.cmeq_v128(3, d, a, b),
         0xfdd7 => {
@@ -634,6 +733,43 @@ pub fn emit_a64_v128_bin(
         }
 
         _ => return Err(format!("aarch64: unsupported V128Bin opcode {op:#x}")),
+    }
+    Ok(())
+}
+
+/// Emits all 12 `(V128, const I32) -> V128` SIMD shifts via single-instruction NEON
+/// `SHL` / `SSHR` / `USHR` immediate (zero GP->NEON crossings!).
+pub fn emit_a64_v128_shift_imm(
+    asm: &mut A64Asm,
+    op: u16,
+    d: VReg,
+    v: VReg,
+    shift_const: i32,
+) -> Result<(), String> {
+    let (size, mask, is_right, is_signed) = match op {
+        0xfd6b => (0u8, 7u32, false, false),
+        0xfd6c => (0, 7, true, true),
+        0xfd6d => (0, 7, true, false),
+        0xfd8b => (1, 15, false, false),
+        0xfd8c => (1, 15, true, true),
+        0xfd8d => (1, 15, true, false),
+        0xfdab => (2, 31, false, false),
+        0xfdac => (2, 31, true, true),
+        0xfdad => (2, 31, true, false),
+        0xfdcb => (3, 63, false, false),
+        0xfdcc => (3, 63, true, true),
+        0xfdcd => (3, 63, true, false),
+        _ => return Err(format!("aarch64: unsupported V128Shift opcode {op:#x}")),
+    };
+    let amt = ((shift_const as u32) & mask) as u8;
+    if amt == 0 {
+        asm.mov_16b(d, v);
+    } else if !is_right {
+        asm.shl_imm_v128(size, d, v, amt);
+    } else if is_signed {
+        asm.sshr_imm_v128(size, d, v, amt);
+    } else {
+        asm.ushr_imm_v128(size, d, v, amt);
     }
     Ok(())
 }

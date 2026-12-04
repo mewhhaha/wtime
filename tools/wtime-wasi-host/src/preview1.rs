@@ -3,13 +3,16 @@
 
 use std::io::SeekFrom;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 #[cfg(not(windows))]
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
-use wtime_aot_host::{Caller, Error, Extern, Linker, Memory, Result as HostResult, Trap};
+use wtime_aot_host::{
+    Caller, Error, Extern, Linker, Memory, Result as HostResult, SharedMemory, Trap,
+};
 
 use crate::clock::WasiClock;
 use crate::os_fs::{FileStat, OpenPathOptions, OpenedPath};
@@ -57,22 +60,81 @@ fn map_mem_err(err: Error) -> WasiError {
     }
 }
 
+enum GuestMemory {
+    Private(Memory),
+    Shared(SharedMemory),
+}
+
+impl GuestMemory {
+    fn data_size<T>(&self, caller: &Caller<'_, T>) -> usize {
+        match self {
+            Self::Private(mem) => mem.data_size(caller),
+            Self::Shared(sm) => sm.data_size(),
+        }
+    }
+
+    fn read<T>(&self, caller: &Caller<'_, T>, offset: usize, dst: &mut [u8]) -> WasiResult<()> {
+        match self {
+            Self::Private(mem) => mem.read(caller, offset, dst).map_err(map_mem_err),
+            Self::Shared(sm) => {
+                let data = sm.data();
+                let end = offset
+                    .checked_add(dst.len())
+                    .filter(|&e| e <= data.len())
+                    .ok_or(Errno::Fault)?;
+                for (out, cell) in dst.iter_mut().zip(&data[offset..end]) {
+                    // SAFETY: `cell.get()` points to an aligned committed shared-memory byte;
+                    // atomic relaxed byte loads avoid Rust data races with concurrent guest threads.
+                    *out = unsafe { AtomicU8::from_ptr(cell.get()) }.load(Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn write<T>(&self, caller: &mut Caller<'_, T>, offset: usize, src: &[u8]) -> WasiResult<()> {
+        match self {
+            Self::Private(mem) => mem.write(caller, offset, src).map_err(map_mem_err),
+            Self::Shared(sm) => {
+                let data = sm.data();
+                let end = offset
+                    .checked_add(src.len())
+                    .filter(|&e| e <= data.len())
+                    .ok_or(Errno::Fault)?;
+                for (&b, cell) in src.iter().zip(&data[offset..end]) {
+                    // SAFETY: `cell.get()` points to an aligned committed shared-memory byte;
+                    // atomic relaxed byte stores avoid Rust data races with concurrent guest threads.
+                    unsafe { AtomicU8::from_ptr(cell.get()) }.store(b, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 fn resolve_memory<T>(
     caller: &mut Caller<'_, T>,
     get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
-) -> WasiResult<Memory> {
-    if let Some(Extern::Memory(mem)) = caller.get_export("memory") {
-        return Ok(mem);
+) -> WasiResult<GuestMemory> {
+    match caller.get_export("memory") {
+        Some(Extern::Memory(mem)) => return Ok(GuestMemory::Private(mem)),
+        Some(Extern::SharedMemory(sm)) => return Ok(GuestMemory::Shared(sm)),
+        _ => {}
     }
     if let Some(mem) = get_ctx(caller.data_mut()).state.memory {
-        return Ok(mem);
+        return Ok(GuestMemory::Private(mem));
     }
     Err(WasiError::Host(Error::msg(
         "WASI guest module does not export linear memory 'memory'",
     )))
 }
 
-fn check_mem_range<T>(caller: &Caller<'_, T>, mem: Memory, ptr: u32, len: u32) -> WasiResult<()> {
+fn check_mem_range<T>(
+    caller: &Caller<'_, T>,
+    mem: &GuestMemory,
+    ptr: u32,
+    len: u32,
+) -> WasiResult<()> {
     let size = mem.data_size(caller);
     let start = ptr as usize;
     let end = start.checked_add(len as usize).ok_or(Errno::Fault)?;
@@ -82,37 +144,56 @@ fn check_mem_range<T>(caller: &Caller<'_, T>, mem: Memory, ptr: u32, len: u32) -
     Ok(())
 }
 
-fn read_mem<T>(caller: &Caller<'_, T>, mem: Memory, ptr: u32, len: usize) -> WasiResult<Vec<u8>> {
+fn read_mem<T>(
+    caller: &Caller<'_, T>,
+    mem: &GuestMemory,
+    ptr: u32,
+    len: usize,
+) -> WasiResult<Vec<u8>> {
     let mut buf = vec![0u8; len];
-    mem.read(caller, ptr as usize, &mut buf)
-        .map_err(map_mem_err)?;
+    mem.read(caller, ptr as usize, &mut buf)?;
     Ok(buf)
 }
 
 fn read_mem_into<T>(
     caller: &Caller<'_, T>,
-    mem: Memory,
+    mem: &GuestMemory,
     ptr: u32,
     dst: &mut [u8],
 ) -> WasiResult<()> {
-    mem.read(caller, ptr as usize, dst).map_err(map_mem_err)
+    mem.read(caller, ptr as usize, dst)
 }
 
-fn write_mem<T>(caller: &mut Caller<'_, T>, mem: Memory, ptr: u32, bytes: &[u8]) -> WasiResult<()> {
-    mem.write(caller, ptr as usize, bytes).map_err(map_mem_err)
+fn write_mem<T>(
+    caller: &mut Caller<'_, T>,
+    mem: &GuestMemory,
+    ptr: u32,
+    bytes: &[u8],
+) -> WasiResult<()> {
+    mem.write(caller, ptr as usize, bytes)
 }
 
-fn write_u32<T>(caller: &mut Caller<'_, T>, mem: Memory, ptr: u32, value: u32) -> WasiResult<()> {
+fn write_u32<T>(
+    caller: &mut Caller<'_, T>,
+    mem: &GuestMemory,
+    ptr: u32,
+    value: u32,
+) -> WasiResult<()> {
     write_mem(caller, mem, ptr, &value.to_le_bytes())
 }
 
-fn write_u64<T>(caller: &mut Caller<'_, T>, mem: Memory, ptr: u32, value: u64) -> WasiResult<()> {
+fn write_u64<T>(
+    caller: &mut Caller<'_, T>,
+    mem: &GuestMemory,
+    ptr: u32,
+    value: u64,
+) -> WasiResult<()> {
     write_mem(caller, mem, ptr, &value.to_le_bytes())
 }
 
 fn read_iovecs<T>(
     caller: &Caller<'_, T>,
-    mem: Memory,
+    mem: &GuestMemory,
     iovs_ptr: u32,
     iovs_len: u32,
 ) -> WasiResult<Vec<(u32, u32)>> {
@@ -131,7 +212,7 @@ fn read_iovecs<T>(
 
 fn read_guest_path<T>(
     caller: &Caller<'_, T>,
-    mem: Memory,
+    mem: &GuestMemory,
     ptr: u32,
     len: u32,
 ) -> WasiResult<String> {
@@ -997,7 +1078,7 @@ pub fn register_all<T: 'static>(
 
 fn write_string_table_sizes<T>(
     caller: &mut Caller<'_, T>,
-    mem: Memory,
+    mem: &GuestMemory,
     items: &[Vec<u8>],
     count_ptr: u32,
     buf_size_ptr: u32,
@@ -1017,7 +1098,7 @@ fn write_string_table_sizes<T>(
 
 fn write_string_table<T>(
     caller: &mut Caller<'_, T>,
-    mem: Memory,
+    mem: &GuestMemory,
     items: &[Vec<u8>],
     ptrs_base: u32,
     buf_base: u32,
@@ -1044,7 +1125,7 @@ fn args_sizes_get<T>(
     argc_ptr: u32,
     buf_size_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let items = get_ctx(caller.data_mut()).state.args.clone();
     write_string_table_sizes(caller, mem, &items, argc_ptr, buf_size_ptr)
 }
@@ -1055,7 +1136,7 @@ fn args_get<T>(
     argv_ptr: u32,
     argv_buf_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let items = get_ctx(caller.data_mut()).state.args.clone();
     write_string_table(caller, mem, &items, argv_ptr, argv_buf_ptr)
 }
@@ -1066,7 +1147,7 @@ fn environ_sizes_get<T>(
     count_ptr: u32,
     buf_size_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let items = get_ctx(caller.data_mut()).state.envs.clone();
     write_string_table_sizes(caller, mem, &items, count_ptr, buf_size_ptr)
 }
@@ -1077,7 +1158,7 @@ fn environ_get<T>(
     env_ptr: u32,
     env_buf_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let items = get_ctx(caller.data_mut()).state.envs.clone();
     write_string_table(caller, mem, &items, env_ptr, env_buf_ptr)
 }
@@ -1093,7 +1174,7 @@ fn clock_res_get<T>(
     out_ptr: u32,
 ) -> WasiResult<()> {
     let clock_id = ClockId::from_raw(clock_id_raw).ok_or(Errno::Inval)?;
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let res = get_ctx(caller.data_mut())
         .state
         .clock
@@ -1109,7 +1190,7 @@ fn clock_time_get<T>(
     out_ptr: u32,
 ) -> WasiResult<()> {
     let clock_id = ClockId::from_raw(clock_id_raw).ok_or(Errno::Inval)?;
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let now = get_ctx(caller.data_mut()).state.clock.now_ns(clock_id);
     write_u64(caller, mem, out_ptr, now)
 }
@@ -1120,7 +1201,7 @@ fn random_get<T>(
     buf_ptr: u32,
     buf_len: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     check_mem_range(caller, mem, buf_ptr, buf_len)?;
     if buf_len == 0 {
         return Ok(());
@@ -1153,7 +1234,7 @@ fn fd_read<T>(
     iovs_len: u32,
     nread_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let iovs = read_iovecs(caller, mem, iovs_ptr, iovs_len)?;
     for &(ptr, len) in &iovs {
         check_mem_range(caller, mem, ptr, len)?;
@@ -1212,7 +1293,7 @@ fn fd_write<T>(
     iovs_len: u32,
     nwritten_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let iovs = read_iovecs(caller, mem, iovs_ptr, iovs_len)?;
     for &(ptr, len) in &iovs {
         check_mem_range(caller, mem, ptr, len)?;
@@ -1323,7 +1404,7 @@ fn fd_pread<T>(
     mut file_offset: u64,
     nread_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let iovs = read_iovecs(caller, mem, iovs_ptr, iovs_len)?;
     for &(ptr, len) in &iovs {
         check_mem_range(caller, mem, ptr, len)?;
@@ -1385,7 +1466,7 @@ fn fd_pwrite<T>(
     mut file_offset: u64,
     nwritten_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let iovs = read_iovecs(caller, mem, iovs_ptr, iovs_len)?;
     for &(ptr, len) in &iovs {
         check_mem_range(caller, mem, ptr, len)?;
@@ -1457,7 +1538,7 @@ fn fd_seek<T>(
         _ => return Err(Errno::Inval.into()),
     };
 
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let new_pos = {
         let state = &mut get_ctx(caller.data_mut()).state;
         let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
@@ -1481,7 +1562,7 @@ fn fd_tell<T>(
     fd: u32,
     offset_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let pos = {
         let state = &mut get_ctx(caller.data_mut()).state;
         let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
@@ -1518,7 +1599,7 @@ fn fd_fdstat_get<T>(
     fd: u32,
     stat_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let buf = {
         let state = &get_ctx(caller.data_mut()).state;
         let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
@@ -1574,7 +1655,7 @@ fn fd_filestat_get<T>(
     fd: u32,
     buf_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let stat = {
         let state = &get_ctx(caller.data_mut()).state;
         let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
@@ -1643,7 +1724,7 @@ fn fd_prestat_get<T>(
     fd: u32,
     buf_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let name_len = {
         let state = &get_ctx(caller.data_mut()).state;
         match state.fds.get(&fd) {
@@ -1667,7 +1748,7 @@ fn fd_prestat_dir_name<T>(
     path_ptr: u32,
     path_len: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let name = {
         let state = &get_ctx(caller.data_mut()).state;
         match state.fds.get(&fd) {
@@ -1693,7 +1774,7 @@ fn fd_readdir<T>(
     cookie: u64,
     bufused_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     check_mem_range(caller, mem, buf_ptr, buf_len)?;
 
     let cap = buf_len as usize;
@@ -1987,7 +2068,7 @@ fn path_open<T>(
         return Err(Errno::Inval.into());
     }
 
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
 
     let want_creat = (oflags & oflags::CREAT) != 0;
@@ -2094,7 +2175,7 @@ fn path_filestat_get<T>(
     path_len: u32,
     buf_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
     let follow = (flags & lookupflags::SYMLINK_FOLLOW) != 0;
 
@@ -2119,7 +2200,7 @@ fn path_filestat_set_times<T>(
     raw_fst_flags: u32,
 ) -> WasiResult<()> {
     let fst_flags = u16::try_from(raw_fst_flags).map_err(|_| Errno::Inval)?;
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
     let follow = (lookup_flags & lookupflags::SYMLINK_FOLLOW) != 0;
 
@@ -2138,7 +2219,7 @@ fn path_create_directory<T>(
     path_ptr: u32,
     path_len: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
     let state = &get_ctx(caller.data_mut()).state;
     let dir = require_dir(state, fd, rights::PATH_CREATE_DIRECTORY, true)?;
@@ -2153,7 +2234,7 @@ fn path_remove_directory<T>(
     path_ptr: u32,
     path_len: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
     let state = &get_ctx(caller.data_mut()).state;
     let dir = require_dir(state, fd, rights::PATH_REMOVE_DIRECTORY, true)?;
@@ -2168,7 +2249,7 @@ fn path_unlink_file<T>(
     path_ptr: u32,
     path_len: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
     let state = &get_ctx(caller.data_mut()).state;
     let dir = require_dir(state, fd, rights::PATH_UNLINK_FILE, true)?;
@@ -2187,7 +2268,7 @@ fn path_rename<T>(
     new_ptr: u32,
     new_len: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let old_path = read_guest_path(caller, mem, old_ptr, old_len)?;
     let new_path = read_guest_path(caller, mem, new_ptr, new_len)?;
     let state = &get_ctx(caller.data_mut()).state;
@@ -2211,7 +2292,7 @@ fn path_link<T>(
     new_ptr: u32,
     new_len: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let old_path = read_guest_path(caller, mem, old_ptr, old_len)?;
     let new_path = read_guest_path(caller, mem, new_ptr, new_len)?;
     let follow = (old_flags & lookupflags::SYMLINK_FOLLOW) != 0;
@@ -2235,7 +2316,7 @@ fn path_readlink<T>(
     buf_len: u32,
     bufused_ptr: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     check_mem_range(caller, mem, buf_ptr, buf_len)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
 
@@ -2259,7 +2340,7 @@ fn path_symlink<T>(
     new_ptr: u32,
     new_len: u32,
 ) -> WasiResult<()> {
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let old_path = read_guest_path(caller, mem, old_ptr, old_len)?;
     let new_path = read_guest_path(caller, mem, new_ptr, new_len)?;
     let state = &get_ctx(caller.data_mut()).state;
@@ -2453,7 +2534,7 @@ fn poll_oneoff<T>(
         return Err(Errno::Inval.into());
     }
 
-    let mem = resolve_memory(caller, get_ctx)?;
+    let mem = &resolve_memory(caller, get_ctx)?;
     let in_bytes_len = nsubscriptions.checked_mul(48).ok_or(Errno::Fault)?;
     let out_bytes_len = nsubscriptions.checked_mul(32).ok_or(Errno::Fault)?;
     check_mem_range(caller, mem, in_ptr, in_bytes_len)?;

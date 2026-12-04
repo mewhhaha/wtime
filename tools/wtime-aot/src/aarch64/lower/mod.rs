@@ -121,6 +121,9 @@ struct LowerA64<'a> {
     /// Lazily populated map of SSA `Val`s whose AArch64 defining write guarantees bits `32..63 == 0`,
     /// allowing redundant `uxtw` on `I32WrapI64`/`I64ExtendI32U` to be elided.
     val_upper32_zero: Option<Vec<bool>>,
+    /// Lazily populated map of SSA `Val`s defined by `Op::ConstI32(c)` for direct immediate
+    /// NEON shift lowering (`SHL`/`SSHR`/`USHR` imm).
+    val_const_i32: Option<Vec<Option<i32>>>,
     /// Intra-block live integer NZCV flags for redundant `cmp` elision across adjacent
     /// `Op::CmpSelect` / `Term::CmpBranch` instructions.
     live_flags: Option<A64LiveFlags>,

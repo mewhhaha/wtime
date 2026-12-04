@@ -525,6 +525,7 @@ pub struct Config {
     pub(crate) profiler_perf_map: bool,
     pub(crate) profiler_jitdump: bool,
     pub(crate) resident_incremental_cache: bool,
+    pub(crate) artifact_cache_dir: Option<std::path::PathBuf>,
     pub(crate) cache: Option<Cache>,
     pub(crate) consume_fuel: bool,
     pub(crate) epoch_interruption: bool,
@@ -582,6 +583,7 @@ impl Config {
             profiler_perf_map: false,
             profiler_jitdump: false,
             resident_incremental_cache: false,
+            artifact_cache_dir: None,
             cache: None,
             consume_fuel: false,
             epoch_interruption: false,
@@ -865,6 +867,24 @@ impl Config {
         }
         self.module_version = strategy;
         Ok(self)
+    }
+
+    /// Configures an opt-in hardened on-disk precompiled native artifact cache directory
+    /// (default `None`).
+    ///
+    /// When set, [`crate::Module::new`] computes a deterministic SHA-256 cache key over the full
+    /// Engine configuration fingerprint, ABI version, target triple, and Wasm module bytes,
+    /// hardens the directory (`0o700` owner-only permissions on Unix, rejecting symlinks),
+    /// verifies embedded SHA-256 integrity headers on cache hits, and atomically publishes
+    /// read-only (`0o444`) `.wtaot` artifacts on misses.
+    pub fn artifact_cache_dir(&mut self, dir: impl Into<std::path::PathBuf>) -> &mut Self {
+        self.artifact_cache_dir = Some(dir.into());
+        self
+    }
+
+    /// Returns the configured on-disk precompiled artifact cache directory, if any.
+    pub fn get_artifact_cache_dir(&self) -> Option<&Path> {
+        self.artifact_cache_dir.as_deref()
     }
 
     pub fn cache(&mut self, cache: Option<Cache>) -> &mut Self {

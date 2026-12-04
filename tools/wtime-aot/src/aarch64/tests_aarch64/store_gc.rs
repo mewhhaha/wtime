@@ -3256,3 +3256,374 @@ fn a64_cont_only_module_emits_unwindable_safepoints_and_traces_externref() {
         "AArch64 cont-only safepoint at cont.new must trace live externref (slots={sp_slots:?})"
     );
 }
+
+#[test]
+fn aarch64_neon_gc_array_fill_and_copy_bulk_ops_and_register_preservation() {
+    use crate::aarch64::compile_wasm_to_aarch64_for_test;
+    use crate::aarch64::store_rt::{
+        emit_a64_gc_array_copy, emit_a64_gc_array_fill, emit_a64_gc_array_fill_raw,
+    };
+    use crate::x64::tests_unit::{export_sec, func_sec, leb_u32, section, wasm_module};
+    use crate::x64::{TRAP_INDIRECT_CALL, TRAP_OOB};
+
+    let fill_raw = emit_a64_gc_array_fill_raw().unwrap();
+    let fill = emit_a64_gc_array_fill().unwrap();
+    let copy = emit_a64_gc_array_copy().unwrap();
+
+    // Structural encoding checks: verify NEON `dup v30.*` + `stp q30, q30, [x9], #32` in fills
+    // and `subs x3, x0, x1` + `ldp q30, q31, [x1], #32` / `stp q30, q31, [x0], #32` in copy.
+    let to_words = |bytes: &[u8]| -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect()
+    };
+    let fill_raw_words = to_words(&fill_raw.code);
+    let fill_words = to_words(&fill.code);
+    let copy_words = to_words(&copy.code);
+
+    // `stp q30, q30, [x9], #32` == 0xac81_793e
+    assert!(
+        fill_raw_words.contains(&0xac81_793e),
+        "emit_a64_gc_array_fill_raw must emit 32B NEON `stp q30, q30, [x9], #32`"
+    );
+    assert!(
+        fill_words.contains(&0xac81_793e),
+        "emit_a64_gc_array_fill must emit 32B NEON `stp q30, q30, [x9], #32`"
+    );
+    // `dup v30.16b/8h/4s/2d, x2`: 0x4e00_0c00 | (1<<size << 16) | (2 << 5) | 30
+    for sz in 0u32..=3 {
+        let dup_insn = 0x4e00_0c00 | ((1u32 << sz) << 16) | (2 << 5) | 30;
+        assert!(
+            fill_raw_words.contains(&dup_insn),
+            "fill_raw missing dup_gp_128(size={sz})"
+        );
+        assert!(
+            fill_words.contains(&dup_insn),
+            "fill missing dup_gp_128(size={sz})"
+        );
+    }
+    // `subs x3, x0, x1` == 0xeb01_0003, `ldp q30, q31, [x1], #32` == 0xacc1_7c3e,
+    // `stp q30, q31, [x0], #32` == 0xac81_7c1e, `ldp q30, q31, [x1, #-32]!` == 0xadff_7c3e
+    assert!(
+        copy_words.contains(&0xeb01_0003),
+        "array.copy must emit `subs x3, x0, x1` for exact overlap distance check"
+    );
+    assert!(
+        copy_words.contains(&0xacc1_7c3e) && copy_words.contains(&0xac81_7c1e),
+        "array.copy must emit fast forward 32B NEON `ldp/stp q30, q31`"
+    );
+    assert!(
+        copy_words.contains(&0xadff_7c3e),
+        "array.copy must emit backward overlapping 32B NEON `ldp q30, q31, [x1, #-32]!`"
+    );
+
+    // Helper to execute a standalone AArch64 helper function inside A64Vm and verify
+    // ALL callee-saved GP (x19..x30) and ALL allocatable FP/NEON (v0..v29) are preserved!
+    const RET_SENTINEL: u64 = 0xdead_beef_0000_0000;
+    let init_canary_regs = |vm: &mut A64Vm| -> ([u64; 12], [[u8; 16]; 30]) {
+        let mut gp_saved = [0u64; 12];
+        for (i, slot) in gp_saved.iter_mut().enumerate() {
+            let v = 0x9100_0000_0000_0000u64 ^ ((i as u64 + 1) * 0x0123_4567_89ab_cdef);
+            vm.x[19 + i] = v;
+            *slot = v;
+        }
+        vm.x[30] = RET_SENTINEL;
+        gp_saved[11] = RET_SENTINEL;
+        let mut fp_saved = [[0u8; 16]; 30];
+        for (r, slot) in fp_saved.iter_mut().enumerate() {
+            for (b, dst) in slot.iter_mut().enumerate() {
+                *dst = ((r as u8).wrapping_mul(17))
+                    .wrapping_add(b as u8)
+                    .wrapping_add(3);
+            }
+            vm.v[r] = *slot;
+        }
+        (gp_saved, fp_saved)
+    };
+    let assert_canaries = |vm: &A64Vm, gp_saved: &[u64; 12], fp_saved: &[[u8; 16]; 30]| {
+        for (i, &exp) in gp_saved.iter().enumerate() {
+            assert_eq!(
+                vm.x[19 + i],
+                exp,
+                "helper clobbered callee-saved GP x{}",
+                19 + i
+            );
+        }
+        for (r, exp) in fp_saved.iter().enumerate() {
+            assert_eq!(
+                &vm.v[r], exp,
+                "helper clobbered allocatable FP/NEON register v{r}"
+            );
+        }
+    };
+    let run_helper = |vm: &mut A64Vm, entry: u64| {
+        vm.pc = entry;
+        for _ in 0..200_000 {
+            if vm.pc == RET_SENTINEL {
+                return;
+            }
+            vm.step().unwrap();
+        }
+        panic!("A64Vm helper timed out");
+    };
+
+    // Compile a StoreCdylib GC module with i8/i16/i32/i64 array.fill + array.copy first so we both
+    // verify StoreCdylib compilation/disassembly AND initialize an A64Vm instance.
+    let mut rec = vec![5]; // 5 types: 4 array types + 1 func
+    for storage in [0x78u8, 0x77, 0x7f, 0x7e] {
+        // (array (mut i8/i16/i32/i64))
+        rec.extend_from_slice(&[0x5e, storage, 0x01]);
+    }
+    rec.extend_from_slice(&[0x60, 0x01, 0x7f, 0x01, 0x7f]); // (func (param i32) (result i32))
+    let mut body = Vec::new();
+    body.extend_from_slice(&[0x41, 42, 0x20, 0, 0xfb, 0x06, 1]); // array.new 1
+    body.extend_from_slice(&[0x22, 1]); // local.tee 1
+    body.extend_from_slice(&[0x41, 0, 0x41, 99, 0x20, 0, 0xfb, 0x10, 1]); // array.fill 1
+    body.extend_from_slice(&[0x20, 0, 0xfb, 0x07, 1]); // array.new_default 1
+    body.extend_from_slice(&[0x22, 2]); // local.tee 2
+    body.extend_from_slice(&[0x41, 0, 0x20, 1, 0x41, 0, 0x20, 0, 0xfb, 0x11, 1, 1]); // array.copy 1 1
+    body.extend_from_slice(&[0x20, 2, 0x41, 0, 0xfb, 0x0d, 1]); // array.get_u 1
+    let mut locals = vec![1u8, 2u8, 0x63, 0x01]; // 2 locals of `(ref null 1)`
+    locals.extend_from_slice(&body);
+    locals.push(0x0b);
+    let mut code = vec![1u8];
+    leb_u32(&mut code, locals.len() as u32);
+    code.extend_from_slice(&locals);
+    let wasm = wasm_module(&[
+        section(1, &rec),
+        func_sec(&[4]),
+        export_sec(&[("test_bulk", 0, 0)]),
+        section(10, &code),
+    ]);
+    let img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            ..Default::default()
+        },
+    )
+    .expect("AArch64 StoreCdylib compile for vectorized GC array bulk ops failed");
+    verify_disasm_aarch64("gc_array_bulk_neon", &img.elf);
+
+    let mut vm = A64Vm::new(&img);
+    let raw_pc = vm.alloc_seg(fill_raw.code.len().max(64));
+    vm.write_bytes(raw_pc, &fill_raw.code).unwrap();
+    let fill_pc = vm.alloc_seg(fill.code.len().max(64));
+    vm.write_bytes(fill_pc, &fill.code).unwrap();
+    let copy_pc = vm.alloc_seg(copy.code.len().max(64));
+    vm.write_bytes(copy_pc, &copy.code).unwrap();
+
+    // 1. Exhaustive `HELPER_GC_ARRAY_FILL_RAW` and `HELPER_GC_ARRAY_FILL` across elem_sz 1/2/4/8/16.
+    let buf = vm.alloc_seg(4096);
+    for &elem_sz in &[1u32, 2, 4, 8, 16] {
+        let val_u64: u64 = 0xfedc_ba98_7654_3210;
+        let val_v128: [u8; 16] = [
+            0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
+            0xcd, 0xef,
+        ];
+        let elem_bytes: &[u8] = if elem_sz == 16 {
+            &val_v128
+        } else {
+            &val_u64.to_le_bytes()[..elem_sz as usize]
+        };
+        let max_len = if elem_sz == 16 { 11 } else { 67 };
+        for len in 0u32..=max_len {
+            let total_bytes = 8 + (len as usize) * (elem_sz as usize);
+            let guard = 64usize;
+            let init_mem = vec![0xA5u8; total_bytes + guard];
+            vm.write_bytes(buf, &init_mem).unwrap();
+            vm.write_bytes(buf, &0x1234_5678u32.to_le_bytes()).unwrap();
+            vm.write_bytes(buf + 4, &len.to_le_bytes()).unwrap();
+
+            let (gp_c, fp_c) = init_canary_regs(&mut vm);
+            vm.x[0] = buf;
+            vm.x[1] = u64::from(len);
+            vm.x[2] = val_u64;
+            vm.x[3] = u64::from(elem_sz);
+            if elem_sz == 16 {
+                vm.v[30] = val_v128;
+            }
+            run_helper(&mut vm, raw_pc);
+            assert_eq!(vm.x[0], buf, "fill_raw must return arr_ptr in X0");
+            assert_canaries(&vm, &gp_c, &fp_c);
+
+            let got = vm.read_bytes(buf, total_bytes + guard).unwrap();
+            assert_eq!(&got[0..4], &0x1234_5678u32.to_le_bytes());
+            assert_eq!(&got[4..8], &len.to_le_bytes());
+            for i in 0..len as usize {
+                let s = 8 + i * elem_sz as usize;
+                assert_eq!(
+                    &got[s..s + elem_sz as usize],
+                    elem_bytes,
+                    "fill_raw elem mismatch elem_sz={elem_sz} len={len} i={i}"
+                );
+            }
+            assert!(
+                got[total_bytes..].iter().all(|&b| b == 0xA5),
+                "fill_raw overwrote past array end! elem_sz={elem_sz} len={len}"
+            );
+        }
+
+        // `HELPER_GC_ARRAY_FILL` with non-zero offsets & sentinel bytes before/after slice!
+        let arr_len = if elem_sz == 16 { 12u32 } else { 75u32 };
+        let total_bytes = 8 + (arr_len as usize) * (elem_sz as usize);
+        for &dst_off in &[0u32, 1, 3, 5] {
+            for &fill_len in &[0u32, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 65] {
+                if dst_off + fill_len > arr_len {
+                    continue;
+                }
+                let mut init_mem = vec![0x5Au8; total_bytes + 64];
+                init_mem[0..4].copy_from_slice(&0xCAFE_BABEu32.to_le_bytes());
+                init_mem[4..8].copy_from_slice(&arr_len.to_le_bytes());
+                vm.write_bytes(buf, &init_mem).unwrap();
+
+                let (gp_c, fp_c) = init_canary_regs(&mut vm);
+                vm.x[0] = buf;
+                vm.x[1] = u64::from(dst_off);
+                vm.x[2] = val_u64;
+                vm.x[3] = u64::from(fill_len);
+                vm.x[4] = u64::from(elem_sz);
+                if elem_sz == 16 {
+                    vm.v[30] = val_v128;
+                }
+                run_helper(&mut vm, fill_pc);
+                assert_eq!(vm.x[16] as u32, 0);
+                assert_canaries(&vm, &gp_c, &fp_c);
+
+                let got = vm.read_bytes(buf, total_bytes + 64).unwrap();
+                let mut expected = init_mem.clone();
+                for i in dst_off as usize..(dst_off + fill_len) as usize {
+                    let s = 8 + i * elem_sz as usize;
+                    expected[s..s + elem_sz as usize].copy_from_slice(elem_bytes);
+                }
+                assert_eq!(
+                    got, expected,
+                    "array.fill mismatch elem_sz={elem_sz} dst_off={dst_off} fill_len={fill_len}"
+                );
+            }
+        }
+        // OOB and null trap checks for `HELPER_GC_ARRAY_FILL`.
+        let (gp_c, fp_c) = init_canary_regs(&mut vm);
+        vm.x[0] = 0;
+        vm.x[1] = 0;
+        vm.x[2] = val_u64;
+        vm.x[3] = 1;
+        vm.x[4] = u64::from(elem_sz);
+        run_helper(&mut vm, fill_pc);
+        assert_eq!(vm.x[16] as u32, u32::from(TRAP_INDIRECT_CALL));
+        assert_canaries(&vm, &gp_c, &fp_c);
+
+        let (gp_c, fp_c) = init_canary_regs(&mut vm);
+        vm.x[0] = buf;
+        vm.x[1] = u64::from(arr_len);
+        vm.x[2] = val_u64;
+        vm.x[3] = 1;
+        vm.x[4] = u64::from(elem_sz);
+        run_helper(&mut vm, fill_pc);
+        assert_eq!(vm.x[16] as u32, u32::from(TRAP_OOB));
+        assert_canaries(&vm, &gp_c, &fp_c);
+    }
+
+    // 2. Exhaustive `HELPER_GC_ARRAY_COPY` overlap + non-overlap matrix across elem_sz 1/2/4/8/16.
+    let copy_arena = vm.alloc_seg(8192);
+    for &elem_sz in &[1u32, 2, 4, 8, 16] {
+        let n_elems = if elem_sz == 16 { 16usize } else { 80usize };
+        let byte_cap = n_elems * elem_sz as usize;
+        // (a) Same-array overlap matrix (dst_off < src_off, dst_off == src_off, dst_off > src_off
+        // both overlapping and non-overlapping!).
+        let lengths: &[usize] = if elem_sz == 16 {
+            &[0, 1, 2, 3, 4, 5, 7]
+        } else {
+            &[0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65]
+        };
+        for &len in lengths {
+            let pairs: &[(usize, usize)] = &[
+                (0, 0),
+                (1, 0),
+                (0, 1),
+                (3, 1),
+                (1, 3),
+                (len, 0),     // exact touching non-overlap dst > src
+                (len + 1, 0), // disjoint dst > src
+                (0, len),     // exact touching non-overlap dst < src
+            ];
+            for &(dst_off, src_off) in pairs {
+                if dst_off + len > n_elems || src_off + len > n_elems {
+                    continue;
+                }
+                let mut mem = vec![0u8; 8 + byte_cap + 64];
+                mem[0..4].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+                mem[4..8].copy_from_slice(&(n_elems as u32).to_le_bytes());
+                for (i, b) in mem[8..8 + byte_cap].iter_mut().enumerate() {
+                    *b = ((i * 73 + 19) & 0xff) as u8;
+                }
+                mem[8 + byte_cap..].fill(0xCC);
+                vm.write_bytes(copy_arena, &mem).unwrap();
+
+                let mut expected = mem.clone();
+                let b_len = len * elem_sz as usize;
+                let s_start = 8 + src_off * elem_sz as usize;
+                let d_start = 8 + dst_off * elem_sz as usize;
+                expected.copy_within(s_start..s_start + b_len, d_start);
+
+                let (gp_c, fp_c) = init_canary_regs(&mut vm);
+                vm.x[0] = copy_arena;
+                vm.x[1] = dst_off as u64;
+                vm.x[2] = copy_arena;
+                vm.x[3] = src_off as u64;
+                vm.x[4] = len as u64;
+                vm.x[5] = u64::from(elem_sz);
+                run_helper(&mut vm, copy_pc);
+                assert_eq!(vm.x[16] as u32, 0);
+                assert_canaries(&vm, &gp_c, &fp_c);
+
+                let got = vm.read_bytes(copy_arena, mem.len()).unwrap();
+                assert_eq!(
+                    got, expected,
+                    "array.copy overlap mismatch elem_sz={elem_sz} dst={dst_off} src={src_off} len={len}"
+                );
+            }
+        }
+
+        // (b) Distinct nursery-allocated arrays where `dst_arr > src_arr` (must route to fast forward!).
+        let src_arr = copy_arena;
+        let dst_arr = copy_arena + 4096;
+        for &len in lengths {
+            if len > n_elems {
+                continue;
+            }
+            let mut src_mem = vec![0u8; 8 + byte_cap + 32];
+            src_mem[4..8].copy_from_slice(&(n_elems as u32).to_le_bytes());
+            for (i, b) in src_mem[8..8 + byte_cap].iter_mut().enumerate() {
+                *b = ((i * 37 + 11) & 0xff) as u8;
+            }
+            let mut dst_mem = vec![0xE7u8; 8 + byte_cap + 32];
+            dst_mem[4..8].copy_from_slice(&(n_elems as u32).to_le_bytes());
+            vm.write_bytes(src_arr, &src_mem).unwrap();
+            vm.write_bytes(dst_arr, &dst_mem).unwrap();
+
+            let (gp_c, fp_c) = init_canary_regs(&mut vm);
+            vm.x[0] = dst_arr;
+            vm.x[1] = 0;
+            vm.x[2] = src_arr;
+            vm.x[3] = 0;
+            vm.x[4] = len as u64;
+            vm.x[5] = u64::from(elem_sz);
+            run_helper(&mut vm, copy_pc);
+            assert_eq!(vm.x[16] as u32, 0);
+            assert_canaries(&vm, &gp_c, &fp_c);
+
+            let mut expected = dst_mem.clone();
+            let b_len = len * elem_sz as usize;
+            expected[8..8 + b_len].copy_from_slice(&src_mem[8..8 + b_len]);
+            let got = vm.read_bytes(dst_arr, dst_mem.len()).unwrap();
+            assert_eq!(
+                got, expected,
+                "disjoint nursery array.copy mismatch elem_sz={elem_sz} len={len}"
+            );
+        }
+    }
+}

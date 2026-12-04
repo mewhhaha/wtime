@@ -3,10 +3,10 @@
 use super::moves::{MoveLoc, emit_parallel_moves};
 use super::{CTX_REG, LowerA64, MEM_BASE_REG, SFP1, SFP2, SGP1, SGP2, SGP3, emit_load_off};
 use crate::aarch64::asm::{A64Asm, A64RelocTarget, Cond, Reg, VReg};
-use crate::aarch64::regalloc::A64Loc;
+use crate::aarch64::regalloc::{A64Loc, A64RematConst};
 use crate::aarch64::simd_lower::{
-    emit_a64_v128_bin, emit_a64_v128_shift, emit_a64_v128_shuffle, emit_a64_v128_to_i32,
-    emit_a64_v128_un,
+    emit_a64_v128_bin, emit_a64_v128_shift, emit_a64_v128_shift_imm, emit_a64_v128_shuffle,
+    emit_a64_v128_to_i32, emit_a64_v128_un,
 };
 use crate::x64::ir::{
     ByteMaskCombine, FloatBinOp, Op, SimdLaneKind, SimdSplatKind, Ty, Val, ValRange, VecElemKind,
@@ -15,6 +15,21 @@ use crate::x64::ir::{
 use crate::x64::{OFF_SCRATCH_TMP, OFF_SCRATCH_V128};
 
 impl<'a> LowerA64<'a> {
+    fn const_i32_val(&mut self, v: Val) -> Option<i32> {
+        let table = self.val_const_i32.get_or_insert_with(|| {
+            let mut tbl = vec![None; self.ir.val_tys.len()];
+            for bb in &self.ir.blocks {
+                for inst in &bb.insts {
+                    if let (Some(res), Op::ConstI32(c)) = (inst.res, inst.op) {
+                        tbl[res.0 as usize] = Some(c);
+                    }
+                }
+            }
+            tbl
+        });
+        table.get(v.0 as usize).copied().flatten()
+    }
+
     /// Emits `Op::SimdOuterLoop` on ARMv8-A 4-wide NEON using caller-saved `X0..X4` and
     /// `V0..V7, V16..V23` (zero callee-saved registers touched; 100% `A64Vm`-compatible).
     fn emit_simd_outer_loop(&mut self, desc_idx: u32, args: ValRange, res: Val) {
@@ -307,6 +322,8 @@ impl<'a> LowerA64<'a> {
                 let bytes = self.ir.v128_consts[idx as usize];
                 if bytes == [0u8; 16] {
                     self.asm.movi_zero_16b(d);
+                } else if bytes.iter().all(|&b| b == bytes[0]) {
+                    self.asm.movi_16b_imm(d, bytes[0]);
                 } else {
                     let loff = self.asm.intern_v128(bytes);
                     self.asm.adr_reloc(SGP1, A64RelocTarget::LocalRodata(loff));
@@ -1467,9 +1484,17 @@ impl<'a> LowerA64<'a> {
             Op::V128Shift { op: sop, v, shift } => {
                 let r = res.unwrap();
                 let vr = self.fp_read(v, SFP1);
-                let sr = self.gp_read(shift, SGP1);
                 let d = self.fp_write_reg(r);
-                emit_a64_v128_shift(&mut self.asm, sop, d, vr, sr)?;
+                let const_shift = match self.loc(shift) {
+                    A64Loc::Remat(A64RematConst::I32(c)) => Some(c),
+                    _ => self.const_i32_val(shift),
+                };
+                if let Some(c) = const_shift {
+                    emit_a64_v128_shift_imm(&mut self.asm, sop, d, vr, c)?;
+                } else {
+                    let sr = self.gp_read(shift, SGP1);
+                    emit_a64_v128_shift(&mut self.asm, sop, d, vr, sr)?;
+                }
                 self.fp_commit(r, d);
             }
             _ => unreachable!("expected simd IR op"),

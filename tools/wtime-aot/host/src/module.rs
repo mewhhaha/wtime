@@ -318,6 +318,17 @@ impl Module {
                 "cannot compile Wasm module: compiler is disabled on this Engine",
             ));
         }
+        if outline.is_empty()
+            && let Some(cache_dir) = engine.config().artifact_cache_dir.as_deref()
+        {
+            return crate::cache::load_or_compile(
+                engine,
+                cache_dir,
+                wasm_bytes,
+                policy,
+                defined_order,
+            );
+        }
         let so_bytes = compile_wasm_so(engine, wasm_bytes, policy, defined_order, outline)?;
         // SAFETY: the trusted compiler just produced this image for this Engine.
         unsafe { Self::from_so_bytes(engine, so_bytes) }
@@ -1363,15 +1374,14 @@ fn read_elf_gnu_build_id(file: &File) -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn host_cache_salt() -> [u8; 32] {
+pub(crate) fn host_cache_salt() -> [u8; 32] {
     static SALT: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
     *SALT.get_or_init(|| {
         let mut h = wtime_aot::sha256::Sha256::new();
         h.update(b"WTIME-AOT-HOST-INC-V1\0");
         h.update(&STORE_ABI_VERSION.to_le_bytes());
         h.update(env!("CARGO_PKG_VERSION").as_bytes());
-        #[cfg(unix)]
+        #[cfg(all(unix, any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let exe_file = File::open("/proc/self/exe").ok().or_else(|| {
                 std::env::current_exe()

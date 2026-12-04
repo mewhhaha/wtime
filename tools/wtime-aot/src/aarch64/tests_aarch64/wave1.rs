@@ -481,3 +481,459 @@ fn aarch64_store_consume_fuel_emulated_traps_and_zero_overhead() {
     );
     assert_eq!(rem5, i64::MIN);
 }
+
+#[test]
+fn aarch64_store_cdylib_eh_frame_structural_parser_and_cold_split_verification() {
+    use crate::aarch64::compile_wasm_to_aarch64_so_with_startup_layout_and_outline;
+    use crate::x64::{NativeOutlinePlan, NativeStartupFunction, NativeStartupPlan};
+
+    fn find_section_slice<'a>(
+        elf: &'a [u8],
+        target: &[u8],
+    ) -> (u32, u64, u64, u64, usize, &'a [u8]) {
+        let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let e_shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+        let e_shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+        let e_shstrndx = u16::from_le_bytes(elf[62..64].try_into().unwrap()) as usize;
+        let str_sh = e_shoff + e_shstrndx * e_shentsize;
+        let str_off =
+            u64::from_le_bytes(elf[str_sh + 24..str_sh + 32].try_into().unwrap()) as usize;
+        let str_sz = u64::from_le_bytes(elf[str_sh + 32..str_sh + 40].try_into().unwrap()) as usize;
+        let shstr = &elf[str_off..str_off + str_sz];
+        for i in 0..e_shnum {
+            let off = e_shoff + i * e_shentsize;
+            let sh_name = u32::from_le_bytes(elf[off..off + 4].try_into().unwrap()) as usize;
+            let sh_type = u32::from_le_bytes(elf[off + 4..off + 8].try_into().unwrap());
+            let sh_flags = u64::from_le_bytes(elf[off + 8..off + 16].try_into().unwrap());
+            let sh_addr = u64::from_le_bytes(elf[off + 16..off + 24].try_into().unwrap());
+            let sh_off = u64::from_le_bytes(elf[off + 24..off + 32].try_into().unwrap()) as usize;
+            let sh_size = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap()) as usize;
+            let sh_align = u64::from_le_bytes(elf[off + 48..off + 56].try_into().unwrap());
+            let end = shstr[sh_name..]
+                .iter()
+                .position(|&b| b == 0)
+                .map_or(shstr.len(), |p| sh_name + p);
+            if &shstr[sh_name..end] == target {
+                return (
+                    sh_type,
+                    sh_flags,
+                    sh_addr,
+                    sh_align,
+                    sh_off,
+                    &elf[sh_off..sh_off + sh_size],
+                );
+            }
+        }
+        panic!("section {:?} not found", String::from_utf8_lossy(target));
+    }
+
+    fn read_uleb128(buf: &[u8], pos: &mut usize) -> u64 {
+        let mut res = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = buf[*pos];
+            *pos += 1;
+            res |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return res;
+            }
+            shift += 7;
+            assert!(shift < 64, "ULEB128 overflow");
+        }
+    }
+
+    fn read_sleb128(buf: &[u8], pos: &mut usize) -> i64 {
+        let mut res = 0i64;
+        let mut shift = 0u32;
+        loop {
+            let b = buf[*pos];
+            *pos += 1;
+            res |= i64::from(b & 0x7f) << shift;
+            shift += 7;
+            if (b & 0x80) == 0 {
+                if shift < 64 && (b & 0x40) != 0 {
+                    res |= !0i64 << shift;
+                }
+                return res;
+            }
+            assert!(shift < 64, "SLEB128 overflow");
+        }
+    }
+
+    #[derive(Debug)]
+    struct ParsedFde {
+        pc_begin: u64,
+        pc_range: u32,
+        max_cfa_offset: u64,
+        used_fp_cfa: bool,
+        saved_regs: Vec<(u64, i64)>, // (dwarf_reg, cfa_signed_offset)
+    }
+
+    fn parse_and_verify_a64_eh_frame(elf: &[u8]) -> Vec<ParsedFde> {
+        let (eh_ty, eh_flags, eh_addr, eh_align, _, eh) = find_section_slice(elf, b".eh_frame");
+        let (_, _, text_addr, _, _, text) = find_section_slice(elf, b".text");
+        assert_eq!(eh_ty, 1, ".eh_frame must be SHT_PROGBITS");
+        assert_ne!(eh_flags & 2, 0, ".eh_frame must have SHF_ALLOC");
+        assert_eq!(eh_align, 8, ".eh_frame must be 8-byte aligned");
+        assert!(eh.len() >= 16);
+
+        // Verify .eh_frame falls inside PT_LOAD 0 (read-only mapped segment).
+        let e_phoff = u64::from_le_bytes(elf[32..40].try_into().unwrap()) as usize;
+        let p0_vaddr = u64::from_le_bytes(elf[e_phoff + 16..e_phoff + 24].try_into().unwrap());
+        let p0_memsz = u64::from_le_bytes(elf[e_phoff + 40..e_phoff + 48].try_into().unwrap());
+        assert!(
+            eh_addr >= p0_vaddr && eh_addr + eh.len() as u64 <= p0_vaddr + p0_memsz,
+            ".eh_frame must be mapped inside PT_LOAD 0"
+        );
+
+        let mut pos = 0usize;
+        // ---- Parse CIE at offset 0 ----
+        let cie_len = u32::from_le_bytes(eh[pos..pos + 4].try_into().unwrap()) as usize;
+        assert!(cie_len > 0 && cie_len != u32::MAX as usize);
+        assert_eq!((cie_len + 4) % 8, 0, "CIE record must be 8-byte aligned");
+        let cie_end = pos + 4 + cie_len;
+        pos += 4;
+        let cie_id = u32::from_le_bytes(eh[pos..pos + 4].try_into().unwrap());
+        assert_eq!(cie_id, 0, "first record in .eh_frame must be CIE (id == 0)");
+        pos += 4;
+        assert_eq!(eh[pos], 1, "CIE version must be 1");
+        pos += 1;
+        let aug_end = eh[pos..cie_end]
+            .iter()
+            .position(|&b| b == 0)
+            .expect("CIE augmentation NUL");
+        assert_eq!(
+            &eh[pos..pos + aug_end],
+            b"zR",
+            "CIE augmentation must be zR"
+        );
+        pos += aug_end + 1;
+        let code_align = read_uleb128(eh, &mut pos);
+        let data_align = read_sleb128(eh, &mut pos);
+        let ra_reg = read_uleb128(eh, &mut pos);
+        assert_eq!(code_align, 4, "AArch64 CIE code_align must be 4");
+        assert_eq!(data_align, -8, "AArch64 CIE data_align must be -8");
+        assert_eq!(
+            ra_reg, 30,
+            "AArch64 CIE return address reg must be 30 (x30/LR)"
+        );
+        let aug_len = read_uleb128(eh, &mut pos) as usize;
+        assert_eq!(aug_len, 1);
+        assert_eq!(
+            eh[pos], 0x1b,
+            "CIE FDE encoding must be DW_EH_PE_pcrel | DW_EH_PE_sdata4 (0x1b)"
+        );
+        pos += aug_len;
+
+        // Execute CIE initial CFA instructions: must establish CFA = r31 (sp) + 0.
+        let mut init_cfa_reg = None;
+        let mut init_cfa_off = None;
+        while pos < cie_end {
+            match eh[pos] {
+                0x00 => pos += 1, // DW_CFA_nop
+                0x0c => {
+                    pos += 1;
+                    init_cfa_reg = Some(read_uleb128(eh, &mut pos));
+                    init_cfa_off = Some(read_uleb128(eh, &mut pos));
+                }
+                op => panic!("unexpected CIE initial CFA opcode {op:#x}"),
+            }
+        }
+        assert_eq!(
+            init_cfa_reg,
+            Some(31),
+            "CIE initial CFA reg must be 31 (sp)"
+        );
+        assert_eq!(init_cfa_off, Some(0), "CIE initial CFA offset must be 0");
+
+        // ---- Parse every FDE until exact 4-byte zero terminator ----
+        let mut fdes = Vec::new();
+        let mut prev_end_pc = 0u64;
+        loop {
+            assert!(
+                pos + 4 <= eh.len(),
+                ".eh_frame truncated before zero terminator"
+            );
+            let fde_len = u32::from_le_bytes(eh[pos..pos + 4].try_into().unwrap()) as usize;
+            if fde_len == 0 {
+                pos += 4;
+                break;
+            }
+            assert_eq!((fde_len + 4) % 8, 0, "FDE record must be 8-byte aligned");
+            let fde_end = pos + 4 + fde_len;
+            assert!(fde_end <= eh.len(), "FDE exceeds .eh_frame bounds");
+            pos += 4;
+
+            let cie_ptr_off = pos;
+            let cie_ptr = u32::from_le_bytes(eh[pos..pos + 4].try_into().unwrap()) as usize;
+            assert_eq!(
+                cie_ptr, cie_ptr_off,
+                "FDE CIE pointer must resolve back to CIE at offset 0"
+            );
+            pos += 4;
+
+            let pc_field_va = eh_addr + pos as u64;
+            let rel = i32::from_le_bytes(eh[pos..pos + 4].try_into().unwrap());
+            let pc_begin = (i128::from(pc_field_va) + i128::from(rel)) as u64;
+            pos += 4;
+            let pc_range = u32::from_le_bytes(eh[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            assert!(
+                pc_range > 0 && pc_range % 4 == 0,
+                "FDE range must be >0 and 4B aligned"
+            );
+            assert!(
+                pc_begin >= text_addr
+                    && pc_begin + u64::from(pc_range) <= text_addr + text.len() as u64,
+                "FDE range [{pc_begin:#x}..{:#x}) outside .text [{text_addr:#x}..{:#x})",
+                pc_begin + u64::from(pc_range),
+                text_addr + text.len() as u64
+            );
+            assert!(
+                pc_begin >= prev_end_pc,
+                "FDEs must be sorted and non-overlapping (prev_end={prev_end_pc:#x}, cur={pc_begin:#x})"
+            );
+            prev_end_pc = pc_begin + u64::from(pc_range);
+
+            let fde_aug_len = read_uleb128(eh, &mut pos) as usize;
+            assert_eq!(fde_aug_len, 0);
+
+            let mut cur_pc_off = 0u64;
+            let mut max_cfa_offset = 0u64;
+            let mut used_fp_cfa = false;
+            let mut saved_regs = Vec::new();
+            while pos < fde_end {
+                let op = eh[pos];
+                pos += 1;
+                match op & 0xc0 {
+                    0x40 => cur_pc_off += u64::from(op & 0x3f) * code_align, // DW_CFA_advance_loc
+                    0x80 => {
+                        // DW_CFA_offset
+                        let reg = u64::from(op & 0x3f);
+                        let fact = read_uleb128(eh, &mut pos) as i64;
+                        saved_regs.push((reg, fact * data_align));
+                    }
+                    0x00 => match op {
+                        0x00 => {} // DW_CFA_nop
+                        0x02 => {
+                            let d = u64::from(eh[pos]);
+                            pos += 1;
+                            cur_pc_off += d * code_align;
+                        }
+                        0x03 => {
+                            let d =
+                                u64::from(u16::from_le_bytes(eh[pos..pos + 2].try_into().unwrap()));
+                            pos += 2;
+                            cur_pc_off += d * code_align;
+                        }
+                        0x04 => {
+                            let d =
+                                u64::from(u32::from_le_bytes(eh[pos..pos + 4].try_into().unwrap()));
+                            pos += 4;
+                            cur_pc_off += d * code_align;
+                        }
+                        0x05 => {
+                            // DW_CFA_offset_extended (used for d8..d15 = regs 72..79!)
+                            let reg = read_uleb128(eh, &mut pos);
+                            let fact = read_uleb128(eh, &mut pos) as i64;
+                            saved_regs.push((reg, fact * data_align));
+                        }
+                        0x0c => {
+                            // DW_CFA_def_cfa
+                            let reg = read_uleb128(eh, &mut pos);
+                            let off = read_uleb128(eh, &mut pos);
+                            if reg == 29 {
+                                used_fp_cfa = true;
+                            }
+                            max_cfa_offset = max_cfa_offset.max(off);
+                        }
+                        0x0e => {
+                            // DW_CFA_def_cfa_offset
+                            let off = read_uleb128(eh, &mut pos);
+                            max_cfa_offset = max_cfa_offset.max(off);
+                        }
+                        other => panic!("unexpected FDE CFA opcode {other:#x}"),
+                    },
+                    _ => panic!("unexpected high-bit FDE CFA opcode {op:#x}"),
+                }
+                assert!(
+                    cur_pc_off <= u64::from(pc_range),
+                    "FDE CFA advance {cur_pc_off} exceeded pc_range {pc_range}"
+                );
+            }
+            fdes.push(ParsedFde {
+                pc_begin,
+                pc_range,
+                max_cfa_offset,
+                used_fp_cfa,
+                saved_regs,
+            });
+        }
+        assert_eq!(
+            pos,
+            eh.len(),
+            ".eh_frame must end immediately after 4-byte zero terminator"
+        );
+        fdes
+    }
+
+    // Build a StoreCdylib Wasm module with an imported function `env::ext` (never inlined!)
+    // and 3 distinct defined function shapes:
+    //  f1 (leaf): `x + 1` (zero frame)
+    //  f2 (callee-saved GP + FP across calls + branchy for cold-split): holds 4 live i64 + 4 live f64
+    //     values across calls to `env::ext` so the allocator MUST save x29, x30, x19..x23, and d8..d15!
+    //  f3 (large frame > 512 bytes): holds 40 live v128 locals across a call to `env::ext` -> >640B CFA!
+    let f0 = vec![0x20, 0, 0x41, 1, 0x6a];
+
+    // f1(i32) -> i32: computes 4 live i64s and 4 live f64s, branches (cold path if p0 == 999),
+    // calls imported func 0 (`env::ext`), and combines all live values after the call!
+    let mut f1 = Vec::new();
+    for k in 0..4u8 {
+        f1.extend_from_slice(&[0x20, 0, 0xac, 0x42, k + 3, 0x7c, 0x21, 1 + k]);
+    }
+    for k in 0..4u8 {
+        f1.extend_from_slice(&[0x20, 0, 0xb7, 0x44]);
+        f1.extend_from_slice(&((k as f64) + 1.5).to_le_bytes());
+        f1.extend_from_slice(&[0xa0, 0x21, 5 + k]);
+    }
+    f1.extend_from_slice(&[0x20, 0, 0x41]);
+    leb_i32(&mut f1, 999);
+    f1.extend_from_slice(&[0x46, 0x04, 0x40]); // if p0 == 999
+    f1.extend_from_slice(&[0x20, 0, 0x10, 0, 0x1a]); // call env::ext; drop
+    f1.push(0x0b); // end if
+    f1.extend_from_slice(&[0x20, 0, 0x10, 0, 0x21, 0]);
+    f1.extend_from_slice(&[0x20, 0]);
+    for k in 0..4u8 {
+        f1.extend_from_slice(&[0x20, 1 + k, 0xa7, 0x6a]);
+    }
+    for k in 0..4u8 {
+        f1.extend_from_slice(&[0x20, 5 + k, 0xbd, 0xa7, 0x6a]);
+    }
+
+    // f2(i32) -> i32: 40 live v128 locals across a call to `env::ext` -> forces frame_size > 640 bytes!
+    let mut f2 = Vec::new();
+    for k in 0..40u8 {
+        f2.extend_from_slice(&[0x20, 0, 0x41, k, 0x6a, 0xfd, 0x11, 0x21, 1 + k]);
+    }
+    f2.extend_from_slice(&[0x20, 0, 0x10, 0]); // call env::ext
+    for k in 0..40u8 {
+        f2.extend_from_slice(&[0x20, 1 + k, 0xfd, 0x1b, 0, 0x6a]);
+    }
+
+    // Import section: 1 import `(import "env" "ext" (func (type 0)))`
+    let imp_sec = vec![1, 3, b'e', b'n', b'v', 3, b'e', b'x', b't', 0x00, 0x00];
+    let wasm = wasm_module(&[
+        type_sec(&[(&[0x7f], &[0x7f])]),
+        section(2, &imp_sec),
+        func_sec(&[0, 0, 0]),
+        export_sec(&[("f0", 0, 1), ("f1", 0, 2), ("f2", 0, 3)]),
+        code_sec(&[
+            enc_body(&[], &f0),
+            enc_body(&[(4, 0x7e), (4, 0x7c)], &f1),
+            enc_body(&[(40, 0x7b)], &f2),
+        ]),
+    ]);
+
+    // 1. Standard StoreCdylib with debug_info = true
+    let elf = compile_wasm_to_aarch64_so(
+        &wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            debug_info: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    verify_disasm_aarch64("store_eh_frame_struct", &elf);
+    verify_readelf_dwarf_a64("store_eh_frame_struct", &elf, 3);
+    let fdes = parse_and_verify_a64_eh_frame(&elf);
+    assert_eq!(fdes.len(), 3, "expected exactly 3 FDEs for 3 defined funcs");
+
+    // Verify FP/LR (regs 29/30), callee-saved GP (19..=28), callee-saved FP (d8..d15 = 72..=79),
+    // and large-frame CFA > 512 are all accurately recorded!
+    let has_fp_lr = fdes.iter().any(|f| {
+        f.used_fp_cfa
+            && f.saved_regs.iter().any(|&(r, off)| r == 29 && off < 0)
+            && f.saved_regs.iter().any(|&(r, off)| r == 30 && off < 0)
+    });
+    assert!(
+        has_fp_lr,
+        "FDEs must record x29/x30 saves and FP-based CFA: {fdes:?}"
+    );
+    let has_callee_gp = fdes.iter().any(|f| {
+        f.saved_regs
+            .iter()
+            .any(|&(r, off)| (19..=28).contains(&r) && off < 0)
+    });
+    assert!(
+        has_callee_gp,
+        "FDEs must record callee-saved GP x19..x28: {fdes:?}"
+    );
+    let has_callee_fp = fdes.iter().any(|f| {
+        f.saved_regs
+            .iter()
+            .any(|&(r, off)| (72..=79).contains(&r) && off < 0)
+    });
+    assert!(
+        has_callee_fp,
+        "FDEs must record callee-saved FP d8..d15 (DWARF regs 72..79): {fdes:?}"
+    );
+    let has_large_frame = fdes.iter().any(|f| f.max_cfa_offset > 512);
+    assert!(
+        has_large_frame,
+        "large-frame function FDE must record CFA offset > 512: {fdes:?}"
+    );
+
+    // 2. Startup-split StoreCdylib with debug_info = true: verify cold fragments ALSO receive valid FDEs!
+    let split_opts = A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        debug_info: true,
+        ..Default::default()
+    };
+    let (_, base_layout) = compile_wasm_to_aarch64_so_with_startup_layout_and_outline(
+        &wasm,
+        &split_opts,
+        &[],
+        &NativeOutlinePlan::default(),
+        None,
+    )
+    .unwrap();
+    let plan = NativeStartupPlan::new(
+        crate::sha256::digest(&wasm),
+        vec![NativeStartupFunction {
+            defined_ordinal: 1,
+            block_count: base_layout.functions[1].blocks.len() as u32,
+            hot_blocks: vec![0],
+        }],
+        false,
+    )
+    .unwrap();
+    let (split_elf, layout) = compile_wasm_to_aarch64_so_with_startup_layout_and_outline(
+        &wasm,
+        &split_opts,
+        &[],
+        &NativeOutlinePlan::default(),
+        Some(&plan),
+    )
+    .unwrap();
+    verify_readelf_dwarf_a64("store_eh_frame_split", &split_elf, 4);
+    let split_fdes = parse_and_verify_a64_eh_frame(&split_elf);
+    let cold_range = layout.functions[1]
+        .cold
+        .clone()
+        .expect("startup plan must produce a cold fragment for f1");
+    let (_, _, split_text_va, _, split_text_off, _) = find_section_slice(&split_elf, b".text");
+    let expected_cold_va = split_text_va + (cold_range.start - split_text_off) as u64;
+    let expected_cold_len = (cold_range.end - cold_range.start) as u32;
+    assert!(
+        split_fdes
+            .iter()
+            .any(|f| f.pc_begin == expected_cold_va && f.pc_range == expected_cold_len),
+        "split StoreCdylib .eh_frame must emit an exact FDE for cold fragment [{expected_cold_va:#x}..+{expected_cold_len}): {split_fdes:?}"
+    );
+    assert!(
+        split_fdes.len() >= 4,
+        "split StoreCdylib .eh_frame must emit FDEs for both entry and cold fragments, got {}",
+        split_fdes.len()
+    );
+}

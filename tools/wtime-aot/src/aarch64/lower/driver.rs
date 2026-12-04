@@ -412,6 +412,7 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         cur_inst: 0,
         elided_gc_null_checks: elided_gc_null_checks(ir, budget)?,
         val_upper32_zero: None,
+        val_const_i32: None,
         live_flags: None,
     };
 
@@ -963,21 +964,48 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
     l.finish_restore_ctx_stub();
     // The prologue trap runs before the frame exists; explicit Trap(CALL_STACK)
     // instructions still need the regular framed trap epilogue.
+    let mut cold_stack_trap_off: Option<u32> = None;
     if let Some(lbl) = l.stack_check_trap {
         l.asm.bind(lbl);
-        if layout.debug_info && !split {
-            dbg_actions.push(UnwindAction::DefCfa {
-                code_off: l.asm.pos() as u32,
-                dwarf_reg: 31,
-                cfa_offset: 0,
-            });
+        if layout.debug_info {
+            let pos = l.asm.pos() as u32;
+            if split {
+                cold_stack_trap_off = Some(pos);
+            } else {
+                dbg_actions.push(UnwindAction::DefCfa {
+                    code_off: pos,
+                    dwarf_reg: 31,
+                    cfa_offset: 0,
+                });
+            }
         }
         l.asm.mov_imm32(SGP1, u32::from(TRAP_CALL_STACK));
         l.asm.ret();
     }
 
-    let (mut asm, cold) = l.asm.finish()?;
+    let (mut asm, mut cold) = l.asm.finish()?;
     if layout.debug_info {
+        if let Some(ref mut cold_code) = cold {
+            let mut cold_actions: Vec<UnwindAction> = dbg_actions
+                .iter()
+                .copied()
+                .map(|mut act| {
+                    *act.code_off_mut() = 0;
+                    act
+                })
+                .collect();
+            if let Some(pos) = cold_stack_trap_off {
+                cold_actions.push(UnwindAction::DefCfa {
+                    code_off: pos,
+                    dwarf_reg: 31,
+                    cfa_offset: 0,
+                });
+            }
+            cold_code.asm.debug_info = Some(FnDebugInfo {
+                unwind_actions: cold_actions,
+                prologue_end_off: 0,
+            });
+        }
         asm.debug_info = Some(FnDebugInfo {
             unwind_actions: dbg_actions,
             prologue_end_off,
