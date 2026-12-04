@@ -2499,7 +2499,6 @@ where
     }
 
     // 2. Prepare destination `OLD_A` and copy + rebase the compacted GC heap.
-    store.gc.abort_incremental_mark();
     let heap_cap = store.gc.heap_cap;
     let nursery_init = store.gc.nursery_init_cap.min(heap_cap);
     let target_old_cap = ((live_bytes
@@ -2512,6 +2511,9 @@ where
     if !store.gc.ensure_old_committed(false, target_old_cap) {
         return Err(Error::from(GcHeapOutOfMemory::new((), live_bytes as u64)));
     }
+    // Past the last fallible allocation/commit step: now it is safe to abort any active
+    // incremental marking/sweeping state before overwriting `OLD_A`.
+    store.gc.abort_incremental_mark();
     // Zero only the potentially dirty `OLD_A` cards and release `OLD_B` so restored Store starts clean.
     if !pristine {
         store.gc.clear_old_a_dirty_cards();

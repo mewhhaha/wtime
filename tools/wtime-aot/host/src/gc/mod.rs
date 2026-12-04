@@ -96,6 +96,10 @@ pub(crate) struct OldFreeLists {
     pub(crate) bins: [Vec<(u64, usize)>; FREE_LIST_BINS],
     pub(crate) non_empty_mask: u32,
     pub(crate) total_free_bytes: usize,
+    /// Optional free block immediately preceding `inc_sweep_cursor` so the next incremental
+    /// sweep slice can coalesce adjacent dead runs and trim contiguous dead suffixes in O(1).
+    pub(crate) sweep_tail_start: u64,
+    pub(crate) sweep_tail_end: u64,
 }
 
 pub(crate) fn page_extent(bytes: usize) -> usize {
@@ -279,6 +283,9 @@ pub(crate) struct GcHeap {
     /// Lowest 512-byte card index whose pre-sweep `old_card_first_obj` entry has not yet been
     /// reset and rebuilt by the incremental sweeper.
     pub(crate) inc_sweep_card_cleared_upto: usize,
+    /// Highest page-aligned Old Space address already reclaimed via `reset_private_pages` during
+    /// the current incremental sweep cycle (avoids redundant resets when coalescing across slices).
+    pub(crate) inc_sweep_reset_upto: usize,
     /// Total incremental sweep slices completed across the lifetime of this Store.
     pub(crate) inc_sweep_slices_completed: u64,
     /// Tri-color gray worklist of marked Old-gen objects awaiting field scanning.
@@ -325,6 +332,9 @@ pub(crate) struct GcHeap {
     pub(crate) inc_slices_completed: u64,
     /// Total Old-gen objects scanned during incremental marking slices.
     pub(crate) inc_objects_marked: u64,
+    /// Test-only fault-injection hook forcing the next `ensure_old_committed` call to fail.
+    #[cfg(test)]
+    pub(crate) fail_next_old_commit: bool,
 }
 
 // =========================================================================

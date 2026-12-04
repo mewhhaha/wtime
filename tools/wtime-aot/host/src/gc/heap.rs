@@ -22,6 +22,8 @@ impl OldFreeLists {
             bins: std::array::from_fn(|_| Vec::new()),
             non_empty_mask: 0,
             total_free_bytes: 0,
+            sweep_tail_start: 0,
+            sweep_tail_end: 0,
         }
     }
 
@@ -46,6 +48,55 @@ impl OldFreeLists {
         }
         self.non_empty_mask = 0;
         self.total_free_bytes = 0;
+        self.sweep_tail_start = 0;
+        self.sweep_tail_end = 0;
+    }
+
+    #[inline]
+    pub(crate) fn set_sweep_tail(&mut self, start: u64, end: u64) {
+        self.sweep_tail_start = start;
+        self.sweep_tail_end = end;
+    }
+
+    #[inline]
+    pub(crate) fn clear_sweep_tail(&mut self) {
+        self.sweep_tail_start = 0;
+        self.sweep_tail_end = 0;
+    }
+
+    #[inline]
+    pub(crate) fn take_sweep_tail_ending_at(&mut self, end: u64) -> Option<u64> {
+        let start = self.sweep_tail_start;
+        let cur_end = self.sweep_tail_end;
+        self.sweep_tail_start = 0;
+        self.sweep_tail_end = 0;
+        if start != 0 && cur_end == end {
+            Some(start)
+        } else {
+            None
+        }
+    }
+
+    /// Removes the exact free block `(ptr, size_bytes)` from its size-class bin if present.
+    pub(crate) fn remove_block(&mut self, ptr: u64, size_bytes: usize) -> bool {
+        let b = Self::bin_for_size(size_bytes);
+        let bin = &mut self.bins[b];
+        if let Some(pos) = bin
+            .iter()
+            .rposition(|&(p, sz)| p == ptr && sz == size_bytes)
+        {
+            bin.swap_remove(pos);
+            if bin.is_empty() {
+                self.non_empty_mask &= !(1u32 << b);
+            }
+            self.total_free_bytes -= size_bytes;
+            if self.sweep_tail_start == ptr && self.sweep_tail_end == ptr + size_bytes as u64 {
+                self.clear_sweep_tail();
+            }
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -121,6 +172,9 @@ impl OldFreeLists {
                     self.non_empty_mask &= !(1u32 << b);
                 }
                 self.total_free_bytes -= block_size;
+                let is_sweep_tail = self.sweep_tail_start != 0
+                    && ptr == self.sweep_tail_start
+                    && ptr + block_size as u64 == self.sweep_tail_end;
                 let rem = block_size - size_bytes;
                 if rem >= 8 {
                     let rem_ptr = ptr + size_bytes as u64;
@@ -140,6 +194,11 @@ impl OldFreeLists {
                     }
                     self.push(rem_ptr, rem);
                     record_card_first_obj_min(card_first_obj, old_space_start, rem_ptr);
+                    if is_sweep_tail {
+                        self.sweep_tail_start = rem_ptr;
+                    }
+                } else if is_sweep_tail {
+                    self.clear_sweep_tail();
                 }
                 return Some(ptr);
             }
@@ -345,6 +404,7 @@ impl GcHeap {
             inc_sweep_cursor: 0,
             inc_sweep_end: 0,
             inc_sweep_card_cleared_upto: 0,
+            inc_sweep_reset_upto: 0,
             inc_sweep_slices_completed: 0,
             inc_mark_stack: Vec::new(),
             satb_buffer: Vec::new(),
@@ -366,6 +426,8 @@ impl GcHeap {
             inc_backup_nursery_valid_from: 0,
             inc_slices_completed: 0,
             inc_objects_marked: 0,
+            #[cfg(test)]
+            fail_next_old_commit: false,
         })
     }
 
@@ -487,6 +549,11 @@ impl GcHeap {
 
     /// Commits RW pages in Old Space `is_b` and its matching card table to cover `cap` bytes.
     pub(crate) fn ensure_old_committed(&mut self, is_b: bool, cap: usize) -> bool {
+        #[cfg(test)]
+        if self.fail_next_old_commit {
+            self.fail_next_old_commit = false;
+            return false;
+        }
         let space_start = self.old_space_start(is_b);
         let commit_needed = page_extent(SPACE_START_PAD + cap);
         let prev_commit = *self.old_commit_mut(is_b);
@@ -723,6 +790,8 @@ impl GcHeap {
         self.inc_sweep_cursor = 0;
         self.inc_sweep_end = 0;
         self.inc_sweep_card_cleared_upto = 0;
+        self.inc_sweep_reset_upto = 0;
+        self.old_free_lists.clear_sweep_tail();
         self.inc_mark_stack.clear();
         self.satb_buffer.clear();
         self.inc_dirty_cards.clear();

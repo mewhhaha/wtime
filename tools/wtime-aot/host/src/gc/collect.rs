@@ -1652,6 +1652,7 @@ impl<'a> MarkSweepCollector<'a> {
                 );
                 *(ptr as *mut u64) = new_ptr | 1;
             }
+            record_card_first_obj_min(self.scratch_card_first_obj, self.old_space_start, new_ptr);
             let newly = self.set_old_marked(new_ptr);
             debug_assert!(newly, "evacuated nursery object landed on marked slot");
             self.worklist.push(new_ptr);
@@ -2185,6 +2186,7 @@ fn clear_sweep_cards_through(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn flush_sweep_free_run(
     old_free_lists: &mut OldFreeLists,
     card_first_obj: &mut Vec<u16>,
@@ -2193,6 +2195,7 @@ fn flush_sweep_free_run(
     free_run_start: u64,
     free_run_bytes: u64,
     old_live_bytes: &mut usize,
+    reset_upto: &mut usize,
 ) {
     old_free_lists.push(free_run_start, free_run_bytes as usize);
     record_card_first_obj_min(card_first_obj, old_space_start, free_run_start);
@@ -2200,7 +2203,7 @@ fn flush_sweep_free_run(
     // Reclaim interior OS pages of large dead holes (>= 64 KiB) without touching
     // either the 8-byte free header or the adjacent live object.
     if free_run_bytes >= 64 * 1024 {
-        let p_start = page_extent((free_run_start + 8) as usize);
+        let p_start = page_extent((free_run_start + 8) as usize).max(*reset_upto);
         let p_end = ((free_run_start + free_run_bytes) as usize) & !(host_page - 1);
         if p_end > p_start {
             unsafe {
@@ -2209,6 +2212,7 @@ fn flush_sweep_free_run(
                     p_end - p_start,
                 );
             }
+            *reset_upto = p_end;
         }
     }
 }
@@ -2225,6 +2229,7 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
     store.sync_type_descs();
     let types_snap = Arc::clone(&store.types_snapshot);
 
+    let budget = max_objects.max(1);
     let old_is_b = store.gc.inc_mark_old_is_b;
     debug_assert_eq!(old_is_b, store.gc.old_active_is_b);
     let old_space_start = store.gc.old_space_start(old_is_b);
@@ -2234,26 +2239,46 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
 
     let mut cur = store.gc.inc_sweep_cursor;
     let mut cleared_upto = store.gc.inc_sweep_card_cleared_upto;
+    let mut reset_upto = store.gc.inc_sweep_reset_upto;
     let mut old_live_bytes = store.gc.old_live_bytes;
     let mut old_free_lists = std::mem::replace(&mut store.gc.old_free_lists, OldFreeLists::new());
     let mut card_first_obj = std::mem::take(&mut store.gc.old_card_first_obj);
     let mark_bits = std::mem::take(&mut store.gc.old_mark_bits);
 
+    // Clear any temporary unswept-boundary placeholder recorded on `cur`'s card when the
+    // previous slice paused mid-card with no swept or inter-slice-allocated header before `cur`.
+    if cur < sweep_end {
+        let start_card = ((cur as usize) - old_space_start) >> CARD_SHIFT;
+        let start_rel = (((cur as usize) - old_space_start) & (CARD_BYTES - 1)) as u16;
+        if start_card < cleared_upto
+            && start_card < card_first_obj.len()
+            && card_first_obj[start_card] == start_rel
+        {
+            card_first_obj[start_card] = u16::MAX;
+        }
+    }
+
+    let mut prev_tail_free_start = old_free_lists.take_sweep_tail_ending_at(cur);
     let mut free_run_start: u64 = 0;
     let mut free_run_bytes: u64 = 0;
     let mut swept_objs = 0usize;
 
-    while cur < sweep_end && swept_objs < max_objects {
+    while cur < sweep_end && swept_objs < budget {
         let hdr = unsafe { *(cur as *const u64) };
         let obj_bytes = unsafe { object_or_free_size(&types_snap, cur, hdr) };
         let bit = ((cur - old_base) >> 3) as usize;
         let marked = ((hdr as u32) & 6) != GC_HDR_KIND_FREE
             && (mark_bits[bit >> 6] & (1u64 << (bit & 63))) != 0;
 
-        let obj_card = ((cur as usize) - old_space_start) >> CARD_SHIFT;
-        clear_sweep_cards_through(&mut card_first_obj, &mut cleared_upto, obj_card);
+        // Clear/finalize card metadata across the ENTIRE swept byte span `[cur .. cur + obj_bytes)`
+        // before publishing any dead hole, so inter-slice split allocations on interior cards are
+        // never wiped out by a subsequent slice.
+        let obj_end = cur + obj_bytes;
+        let end_card = (((obj_end as usize) - 1) - old_space_start) >> CARD_SHIFT;
+        clear_sweep_cards_through(&mut card_first_obj, &mut cleared_upto, end_card);
 
         if marked {
+            prev_tail_free_start = None;
             if free_run_bytes > 0 {
                 flush_sweep_free_run(
                     &mut old_free_lists,
@@ -2263,24 +2288,38 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
                     free_run_start,
                     free_run_bytes,
                     &mut old_live_bytes,
+                    &mut reset_upto,
                 );
                 free_run_bytes = 0;
             }
             record_card_first_obj_min(&mut card_first_obj, old_space_start, cur);
         } else {
             if free_run_bytes == 0 {
-                free_run_start = cur;
+                if let Some(tail_start) = prev_tail_free_start.take() {
+                    let tail_bytes = cur - tail_start;
+                    let removed = old_free_lists.remove_block(tail_start, tail_bytes as usize);
+                    debug_assert!(
+                        removed,
+                        "tracked sweep tail block missing from old_free_lists"
+                    );
+                    old_live_bytes += tail_bytes as usize;
+                    free_run_start = tail_start;
+                    free_run_bytes = tail_bytes;
+                } else {
+                    free_run_start = cur;
+                }
             }
             free_run_bytes += obj_bytes;
         }
-        cur += obj_bytes;
+        cur = obj_end;
         swept_objs += 1;
     }
 
     let finished = cur >= sweep_end;
     if !finished {
         // Flush any open dead run at the pause boundary so `[old_base .. cur)` consists solely of
-        // valid live headers and coalesced free blocks, and ensure `cur`'s card starts at `<= cur`.
+        // valid live headers and coalesced free blocks, track the trailing free block for O(1)
+        // cross-slice coalescing, and preserve any unswept header on `cur`'s boundary card.
         if free_run_bytes > 0 {
             flush_sweep_free_run(
                 &mut old_free_lists,
@@ -2290,7 +2329,11 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
                 free_run_start,
                 free_run_bytes,
                 &mut old_live_bytes,
+                &mut reset_upto,
             );
+            old_free_lists.set_sweep_tail(free_run_start, cur);
+        } else {
+            old_free_lists.clear_sweep_tail();
         }
         let next_card = ((cur as usize) - old_space_start) >> CARD_SHIFT;
         if next_card < cleared_upto {
@@ -2304,6 +2347,7 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
         store.gc.old_live_bytes = old_live_bytes;
         store.gc.inc_sweep_cursor = cur;
         store.gc.inc_sweep_card_cleared_upto = cleared_upto;
+        store.gc.inc_sweep_reset_upto = reset_upto;
         store.gc.inc_slices_completed = store.gc.inc_slices_completed.saturating_add(1);
         store.gc.inc_sweep_slices_completed = store.gc.inc_sweep_slices_completed.saturating_add(1);
         store.state.gc_alloc_limit = store.gc.nursery_limit();
@@ -2316,6 +2360,7 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
 
     // Reached `sweep_end`: either trim trailing dead run (if nothing bumped above `sweep_end`
     // during incremental sweeping) or push it to `old_free_lists`.
+    old_free_lists.clear_sweep_tail();
     let bumped_above_sweep = store.gc.old_alloc_ptr > sweep_end;
     if free_run_bytes > 0 {
         if !bumped_above_sweep {
@@ -2346,6 +2391,7 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
                 free_run_start,
                 free_run_bytes,
                 &mut old_live_bytes,
+                &mut reset_upto,
             );
         }
     }
@@ -2363,6 +2409,7 @@ unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> 
     store.gc.inc_sweep_cursor = 0;
     store.gc.inc_sweep_end = 0;
     store.gc.inc_sweep_card_cleared_upto = 0;
+    store.gc.inc_sweep_reset_upto = 0;
     store.gc.inc_phase = IncrementalPhase::Idle;
     store.gc.mark_phase_active = false;
     store.gc.inc_slices_completed = store.gc.inc_slices_completed.saturating_add(1);
@@ -3271,6 +3318,7 @@ unsafe fn collect_major_mark_sweep_inner(
         store.gc.inc_sweep_cursor = old_base;
         store.gc.inc_sweep_end = old_end_after_mark;
         store.gc.inc_sweep_card_cleared_upto = 0;
+        store.gc.inc_sweep_reset_upto = 0;
 
         // Clear dirty cards covering the active Old Space prefix (Nursery is now empty!).
         let active_card_commit = *store.gc.old_card_commit_mut(old_is_b);
@@ -4587,5 +4635,647 @@ mod gc_nextgen_tests {
                 Some(10_000 + idx as i64)
             );
         }
+    }
+
+    /// Finding 1 regression: STW Remark bump-promotions MUST record the promoted object in
+    /// `scratch_card_first_obj` before publishing the card map for deferred sweeping.
+    #[test]
+    fn remark_bump_promoted_parent_on_fresh_card_survives_minor_gc_child_write() {
+        use super::super::{CARD_BYTES, CARD_SHIFT, IncrementalPhase};
+
+        let mut cfg = Config::new();
+        cfg.collector(Collector::Copying)
+            .wasm_gc(true)
+            .gc_heap_initial_size(256 * 1024)
+            .incremental_gc_marking(false);
+        let engine = Engine::new(&cfg).unwrap();
+        let mut store = Store::new(&engine, ());
+
+        let node_ty = StructType::new(
+            &engine,
+            [
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+            ],
+        )
+        .unwrap();
+        let node_pre = StructRefPre::new(&store, node_ty);
+        let i8_arr_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I8));
+        let i8_arr_pre = ArrayRefPre::new(&store, i8_arr_ty);
+
+        // 1. Place enough live Old objects to end EXACTLY at a 512-byte card boundary so the next
+        //    bump-promoted object lands at offset 0 of a brand-new previously empty card!
+        let mut anchors = Vec::new();
+        // First anchor occupies +64..+512 (448 bytes total = 8B header + 440 i8 elements).
+        let pad = ArrayRef::new(&mut store, &i8_arr_pre, &Val::I32(1), 440)
+            .unwrap()
+            .to_owned_rooted(&mut store)
+            .unwrap();
+        anchors.push(pad);
+        // Add 16 live structs (on cards 1..) to guarantee multi-slice marking, plus pad to card edge.
+        let mut live_structs = Vec::new();
+        for i in 0..16i64 {
+            live_structs.push(
+                StructRef::new(&mut store, &node_pre, &[Val::I64(i), Val::AnyRef(None)])
+                    .unwrap()
+                    .to_owned_rooted(&mut store)
+                    .unwrap(),
+            );
+        }
+        store.gc(None).unwrap();
+        let old_space_start = store
+            .inner
+            .gc
+            .old_space_start(store.inner.gc.old_active_is_b);
+        let rem = (store.inner.gc.old_alloc_ptr as usize - old_space_start) & (CARD_BYTES - 1);
+        if rem != 0 {
+            let need = CARD_BYTES - rem;
+            assert!(need >= 8);
+            let filler = ArrayRef::new(&mut store, &i8_arr_pre, &Val::I32(2), (need - 8) as u32)
+                .unwrap()
+                .to_owned_rooted(&mut store)
+                .unwrap();
+            anchors.push(filler);
+            store.gc(None).unwrap();
+        }
+        assert_eq!(
+            (store.inner.gc.old_alloc_ptr as usize - old_space_start) & (CARD_BYTES - 1),
+            0,
+            "old_alloc_ptr must sit right at a fresh 512-byte card boundary"
+        );
+        let fresh_card = (store.inner.gc.old_alloc_ptr as usize - old_space_start) >> CARD_SHIFT;
+        assert_eq!(
+            store
+                .inner
+                .gc
+                .old_card_first_obj
+                .get(fresh_card)
+                .copied()
+                .unwrap_or(u16::MAX),
+            u16::MAX,
+            "fresh card must initially have no recorded first object"
+        );
+
+        // 2. Start incremental marking, allocate a Nursery `parent` struct while marking is active,
+        //    then finish marking into STW Remark -> `IncrementalPhase::Sweeping`!
+        assert!(!store.gc_incremental_step(2).unwrap());
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Marking);
+
+        let parent = StructRef::new(&mut store, &node_pre, &[Val::I64(4242), Val::AnyRef(None)])
+            .unwrap()
+            .to_owned_rooted(&mut store)
+            .unwrap();
+        let parent_young_ptr = {
+            let mut scope = RootScope::new(&mut store);
+            parent
+                .to_rooted(&mut scope)
+                .read_abi_word(&scope.store.inner)
+                .unwrap()
+        };
+        assert!(
+            parent_young_ptr >= store.inner.gc.nursery_base(),
+            "parent must reside in Young Nursery before Remark"
+        );
+
+        while store.inner.gc.inc_phase != IncrementalPhase::Sweeping {
+            assert!(!store.gc_incremental_step(4).unwrap());
+        }
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Sweeping);
+
+        // Verify `parent` was bump-promoted onto `fresh_card` AND recorded in `old_card_first_obj`!
+        let parent_old_ptr = {
+            let mut scope = RootScope::new(&mut store);
+            parent
+                .to_rooted(&mut scope)
+                .read_abi_word(&scope.store.inner)
+                .unwrap()
+        };
+        let parent_card = ((parent_old_ptr as usize) - old_space_start) >> CARD_SHIFT;
+        assert_eq!(parent_card, fresh_card);
+        assert_eq!(
+            store.inner.gc.old_card_first_obj[fresh_card], 0,
+            "Remark bump-promoted parent on fresh card MUST be recorded in old_card_first_obj"
+        );
+
+        // 3. Before sweeping reaches `fresh_card`, write a Young Nursery `child` into `parent`
+        //    (dirtying `fresh_card`), drop direct root to `child`, and trigger Minor GC!
+        {
+            let mut scope = RootScope::new(&mut store);
+            let child = StructRef::new(
+                &mut scope,
+                &node_pre,
+                &[Val::I64(99_999), Val::AnyRef(None)],
+            )
+            .unwrap();
+            parent
+                .to_rooted(&mut scope)
+                .set_field(&mut scope, 1, child.to_anyref().into())
+                .unwrap();
+        }
+        let minor_before = store.gc_minor_count();
+        for i in 0..8_000i64 {
+            let mut scope = RootScope::new(&mut store);
+            let _ =
+                StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)]).unwrap();
+        }
+        assert!(store.gc_minor_count() > minor_before);
+
+        // 4. Finish incremental sweeping + run a full GC and verify `child` survived intact!
+        while store.gc_incremental_active() {
+            let _ = store.gc_incremental_step(4).unwrap();
+        }
+        store.gc(None).unwrap();
+        let mut scope = RootScope::new(&mut store);
+        let child_ref = parent
+            .to_rooted(&mut scope)
+            .field(&mut scope, 1)
+            .unwrap()
+            .unwrap_anyref()
+            .unwrap()
+            .as_struct(&scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(child_ref.field(&mut scope, 0).unwrap().i64(), Some(99_999));
+        let _ = (anchors, live_structs);
+    }
+
+    /// Finding 2 regression: Sweeping a multi-card dead array MUST finalize `old_card_first_obj`
+    /// across its entire swept byte range before publishing the hole, so an inter-slice split
+    /// allocation on an interior card is NOT wiped out when the next sweep slice runs.
+    #[test]
+    fn incremental_sweep_finalizes_multi_card_dead_array_before_split_allocation() {
+        use super::super::{CARD_BYTES, CARD_SHIFT, IncrementalPhase};
+
+        let mut cfg = Config::new();
+        cfg.collector(Collector::Copying)
+            .wasm_gc(true)
+            .gc_heap_initial_size(256 * 1024)
+            .incremental_gc_marking(false);
+        let engine = Engine::new(&cfg).unwrap();
+        let mut store = Store::new(&engine, ());
+
+        let node_ty = StructType::new(
+            &engine,
+            [
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+            ],
+        )
+        .unwrap();
+        let node_pre = StructRefPre::new(&store, node_ty);
+        let i8_arr_ty = ArrayType::new(&engine, FieldType::new(Mutability::Var, StorageType::I8));
+        let i8_arr_pre = ArrayRefPre::new(&store, i8_arr_ty);
+
+        // 1. Allocate a multi-card dead array `big_dead` (8 KiB = 16 cards) at the front of Old
+        //    Space, followed by live structs so sweeping spans multiple slices.
+        //    Allocate inside a `RootScope` so dropping `big_dead` actually unroots it!
+        let (big_dead, tail_live) = {
+            let mut scope = RootScope::new(&mut store);
+            let big_dead = ArrayRef::new(&mut scope, &i8_arr_pre, &Val::I32(0x5a), 8 * 1024 - 8)
+                .unwrap()
+                .to_owned_rooted(&mut scope)
+                .unwrap();
+            let mut tail_live = Vec::new();
+            for i in 0..24i64 {
+                tail_live.push(
+                    StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)])
+                        .unwrap()
+                        .to_owned_rooted(&mut scope)
+                        .unwrap(),
+                );
+            }
+            (big_dead, tail_live)
+        };
+        store.gc(None).unwrap();
+        let old_space_start = store
+            .inner
+            .gc
+            .old_space_start(store.inner.gc.old_active_is_b);
+        let big_dead_ptr = {
+            let mut scope = RootScope::new(&mut store);
+            big_dead
+                .to_rooted(&mut scope)
+                .read_abi_word(&scope.store.inner)
+                .unwrap()
+        };
+        let big_dead_end = big_dead_ptr + 8 * 1024;
+        drop(big_dead);
+
+        // 2. Drive marking into `IncrementalPhase::Sweeping`.
+        while store.inner.gc.inc_phase != IncrementalPhase::Sweeping {
+            assert!(!store.gc_incremental_step(4).unwrap());
+        }
+        assert_eq!(store.inner.gc.inc_sweep_cursor, big_dead_ptr);
+
+        // 3. Sweep ONLY `big_dead` in a single 1-object slice!
+        assert!(!store.gc_incremental_step(1).unwrap());
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Sweeping);
+        assert_eq!(store.inner.gc.inc_sweep_cursor, big_dead_end);
+        assert_eq!(store.gc_old_free_bytes(), 8 * 1024);
+
+        // 4. Split the freed 8 KiB hole via two Minor GC promotions: first promote a 2 KiB spacer
+        //    array into `[big_dead_ptr .. big_dead_ptr + 2048)` leaving the remainder `[+2048..]`
+        //    in `old_free_lists`, then promote a live `holder` struct which lands deterministically
+        //    on interior card 4 (`big_dead_ptr + 2048`)!
+        let spacer = {
+            let mut scope = RootScope::new(&mut store);
+            ArrayRef::new(&mut scope, &i8_arr_pre, &Val::I32(7), 2048 - 8)
+                .unwrap()
+                .to_owned_rooted(&mut scope)
+                .unwrap()
+        };
+        let minor_before = store.gc_minor_count();
+        for i in 0..8_000i64 {
+            let mut scope = RootScope::new(&mut store);
+            let _ =
+                StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)]).unwrap();
+        }
+        assert!(store.gc_minor_count() > minor_before);
+        let holder = {
+            let mut scope = RootScope::new(&mut store);
+            StructRef::new(&mut scope, &node_pre, &[Val::I64(777), Val::AnyRef(None)])
+                .unwrap()
+                .to_owned_rooted(&mut scope)
+                .unwrap()
+        };
+        let minor_before_holder = store.gc_minor_count();
+        for i in 0..8_000i64 {
+            let mut scope = RootScope::new(&mut store);
+            let _ =
+                StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)]).unwrap();
+        }
+        assert!(store.gc_minor_count() > minor_before_holder);
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Sweeping);
+
+        let holder_ptr = {
+            let mut scope = RootScope::new(&mut store);
+            holder
+                .to_rooted(&mut scope)
+                .read_abi_word(&scope.store.inner)
+                .unwrap()
+        };
+        assert!(
+            holder_ptr >= big_dead_ptr + CARD_BYTES as u64
+                && holder_ptr < big_dead_end - CARD_BYTES as u64,
+            "holder ({holder_ptr:#x}) must land on an interior card inside [{big_dead_ptr:#x}..{big_dead_end:#x})"
+        );
+        let holder_card = ((holder_ptr as usize) - old_space_start) >> CARD_SHIFT;
+        assert_ne!(store.inner.gc.old_card_first_obj[holder_card], u16::MAX);
+
+        // 5. Resume and finish sweeping! The next slice MUST NOT clear `holder_card`.
+        while store.gc_incremental_active() {
+            let _ = store.gc_incremental_step(4).unwrap();
+        }
+        assert_ne!(
+            store.inner.gc.old_card_first_obj[holder_card],
+            u16::MAX,
+            "resuming sweep erased interior card metadata for live split-allocated object!"
+        );
+
+        // 6. Mutate `holder` to point to a fresh Young Nursery child, drop direct root, and run
+        //    Minor GC + Major GC to verify `holder`'s child is traced via `holder_card`!
+        {
+            let mut scope = RootScope::new(&mut store);
+            let child = StructRef::new(
+                &mut scope,
+                &node_pre,
+                &[Val::I64(88_888), Val::AnyRef(None)],
+            )
+            .unwrap();
+            holder
+                .to_rooted(&mut scope)
+                .set_field(&mut scope, 1, child.to_anyref().into())
+                .unwrap();
+        }
+        let minor_before2 = store.gc_minor_count();
+        for i in 0..8_000i64 {
+            let mut scope = RootScope::new(&mut store);
+            let _ =
+                StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)]).unwrap();
+        }
+        assert!(store.gc_minor_count() > minor_before2);
+        store.gc(None).unwrap();
+
+        let mut scope = RootScope::new(&mut store);
+        let child_ref = holder
+            .to_rooted(&mut scope)
+            .field(&mut scope, 1)
+            .unwrap()
+            .unwrap_anyref()
+            .unwrap()
+            .as_struct(&scope)
+            .unwrap()
+            .unwrap();
+        assert_eq!(child_ref.field(&mut scope, 0).unwrap().i64(), Some(88_888));
+        let _ = (spacer, tail_live);
+    }
+
+    /// Finding 3 regression: If `restore_snapshot` fails during destination Old-space commit,
+    /// the original live heap MUST retain its active `IncrementalPhase::Sweeping` state and
+    /// sweep bounds so subsequent Minor GCs never scan unswept dead Old objects!
+    #[test]
+    fn failed_snapshot_restore_old_commit_preserves_incremental_sweep_state() {
+        use super::super::IncrementalPhase;
+
+        let mut cfg = Config::new();
+        cfg.collector(Collector::Copying)
+            .wasm_gc(true)
+            .gc_heap_initial_size(256 * 1024)
+            .incremental_gc_marking(false);
+        let engine = Engine::new(&cfg).unwrap();
+
+        let node_ty = StructType::new(
+            &engine,
+            [
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+            ],
+        )
+        .unwrap();
+        let i64_arr_ty = ArrayType::new(
+            &engine,
+            FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+        );
+
+        // 1. Capture a valid snapshot from a clean source Store.
+        let snap = {
+            let mut src = Store::new(&engine, ());
+            let pre = StructRefPre::new(&src, node_ty.clone());
+            let obj = StructRef::new(&mut src, &pre, &[Val::I64(1), Val::AnyRef(None)])
+                .unwrap()
+                .to_owned_rooted(&mut src)
+                .unwrap();
+            let eq = {
+                let mut scope = RootScope::new(&mut src);
+                obj.to_rooted(&mut scope)
+                    .to_eqref()
+                    .to_owned_rooted(&mut scope)
+                    .unwrap()
+            };
+            src.capture_snapshot(&[&eq]).unwrap()
+        };
+
+        // 2. Build a destination Store mid-`IncrementalPhase::Sweeping` with unswept dead Old
+        //    objects sharing 512-byte cards with live Old objects AND holding stale Nursery ptrs.
+        let mut dest = Store::new(&engine, ());
+        let node_pre = StructRefPre::new(&dest, node_ty);
+        let i64_arr_pre = ArrayRefPre::new(&dest, i64_arr_ty);
+        let mut live_nodes = Vec::new();
+        let mut dead_nodes = Vec::new();
+        {
+            let mut scope = RootScope::new(&mut dest);
+            for i in 0..60i64 {
+                let n = StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)])
+                    .unwrap()
+                    .to_owned_rooted(&mut scope)
+                    .unwrap();
+                if i % 3 == 0 {
+                    live_nodes.push(n);
+                } else {
+                    dead_nodes.push(n);
+                }
+            }
+        }
+        dest.gc(None).unwrap();
+        {
+            let mut scope = RootScope::new(&mut dest);
+            for d in &dead_nodes {
+                let young = StructRef::new(
+                    &mut scope,
+                    &node_pre,
+                    &[Val::I64(0xdead), Val::AnyRef(None)],
+                )
+                .unwrap();
+                d.to_rooted(&mut scope)
+                    .set_field(&mut scope, 1, young.to_anyref().into())
+                    .unwrap();
+            }
+        }
+        drop(dead_nodes);
+
+        while dest.inner.gc.inc_phase != IncrementalPhase::Sweeping {
+            assert!(!dest.gc_incremental_step(4).unwrap());
+        }
+        assert!(!dest.gc_incremental_step(4).unwrap());
+        let saved_cursor = dest.inner.gc.inc_sweep_cursor;
+        let saved_end = dest.inner.gc.inc_sweep_end;
+        assert!(saved_cursor < saved_end);
+
+        // 3. Inject an Old-space commit failure in `restore_snapshot`!
+        dest.inner.gc.fail_next_old_commit = true;
+        let err = dest.restore_snapshot(&snap).unwrap_err();
+        assert!(
+            err.downcast_ref::<crate::GcHeapOutOfMemory>().is_some(),
+            "expected GcHeapOutOfMemory on Old-space commit failure, got: {err}"
+        );
+        // Incremental sweeping state and bounds MUST remain completely intact!
+        assert_eq!(dest.inner.gc.inc_phase, IncrementalPhase::Sweeping);
+        assert_eq!(dest.inner.gc.inc_sweep_cursor, saved_cursor);
+        assert_eq!(dest.inner.gc.inc_sweep_end, saved_end);
+
+        // 4. Poison Nursery, dirty shared cards on live Old objects with fresh Young children,
+        //    and trigger Minor GC! Unswept dead Old objects MUST still be filtered out safely.
+        {
+            let mut scope = RootScope::new(&mut dest);
+            for _ in 0..8 {
+                let _ = ArrayRef::new(
+                    &mut scope,
+                    &i64_arr_pre,
+                    &Val::I64(0xdead_beef_0000_0004u64 as i64),
+                    128,
+                )
+                .unwrap();
+            }
+            for (idx, live) in live_nodes.iter().enumerate() {
+                let fresh = StructRef::new(
+                    &mut scope,
+                    &node_pre,
+                    &[Val::I64(50_000 + idx as i64), Val::AnyRef(None)],
+                )
+                .unwrap();
+                live.to_rooted(&mut scope)
+                    .set_field(&mut scope, 1, fresh.to_anyref().into())
+                    .unwrap();
+            }
+        }
+        let minor_before = dest.gc_minor_count();
+        for i in 0..8_000i64 {
+            let mut scope = RootScope::new(&mut dest);
+            let _ =
+                StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)]).unwrap();
+        }
+        assert!(dest.gc_minor_count() > minor_before);
+
+        while dest.gc_incremental_active() {
+            let _ = dest.gc_incremental_step(4).unwrap();
+        }
+        assert_eq!(dest.inner.gc.inc_phase, IncrementalPhase::Idle);
+
+        let mut scope = RootScope::new(&mut dest);
+        for (idx, live) in live_nodes.iter().enumerate() {
+            let child = live
+                .to_rooted(&mut scope)
+                .field(&mut scope, 1)
+                .unwrap()
+                .unwrap_anyref()
+                .unwrap()
+                .as_struct(&scope)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                child.field(&mut scope, 0).unwrap().i64(),
+                Some(50_000 + idx as i64)
+            );
+        }
+    }
+
+    /// Finding 4 regression: `gc_incremental_step(1)` MUST coalesce contiguous interior dead runs
+    /// into a single free block AND trim contiguous dead suffixes completely back to `old_alloc_ptr`.
+    #[test]
+    fn incremental_sweep_step_1_coalesces_interior_runs_and_trims_contiguous_dead_suffix() {
+        use super::super::IncrementalPhase;
+
+        let mut cfg = Config::new();
+        cfg.collector(Collector::Copying)
+            .wasm_gc(true)
+            .gc_heap_initial_size(256 * 1024)
+            .incremental_gc_marking(false);
+        let engine = Engine::new(&cfg).unwrap();
+        let mut store = Store::new(&engine, ());
+
+        let node_ty = StructType::new(
+            &engine,
+            [
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+            ],
+        )
+        .unwrap();
+        let node_pre = StructRefPre::new(&store, node_ty);
+
+        // Layout in Old Space after promotion:
+        //   [anchor (live)] [20 dead interior structs] [mid (live)] [30 dead suffix structs]
+        let (anchor, dead_interior, mid, dead_suffix) = {
+            let mut scope = RootScope::new(&mut store);
+            let anchor = StructRef::new(&mut scope, &node_pre, &[Val::I64(111), Val::AnyRef(None)])
+                .unwrap()
+                .to_owned_rooted(&mut scope)
+                .unwrap();
+            let mut dead_interior = Vec::new();
+            for i in 0..20i64 {
+                dead_interior.push(
+                    StructRef::new(
+                        &mut scope,
+                        &node_pre,
+                        &[Val::I64(1000 + i), Val::AnyRef(None)],
+                    )
+                    .unwrap()
+                    .to_owned_rooted(&mut scope)
+                    .unwrap(),
+                );
+            }
+            let mid = StructRef::new(&mut scope, &node_pre, &[Val::I64(222), Val::AnyRef(None)])
+                .unwrap()
+                .to_owned_rooted(&mut scope)
+                .unwrap();
+            let mut dead_suffix = Vec::new();
+            for i in 0..30i64 {
+                dead_suffix.push(
+                    StructRef::new(
+                        &mut scope,
+                        &node_pre,
+                        &[Val::I64(2000 + i), Val::AnyRef(None)],
+                    )
+                    .unwrap()
+                    .to_owned_rooted(&mut scope)
+                    .unwrap(),
+                );
+            }
+            (anchor, dead_interior, mid, dead_suffix)
+        };
+        store.gc(None).unwrap();
+
+        let old_base = store.inner.gc.active_old_base();
+        let (anchor_ptr, mid_ptr) = {
+            let mut scope = RootScope::new(&mut store);
+            let a = anchor
+                .to_rooted(&mut scope)
+                .read_abi_word(&scope.store.inner)
+                .unwrap();
+            let m = mid
+                .to_rooted(&mut scope)
+                .read_abi_word(&scope.store.inner)
+                .unwrap();
+            (a, m)
+        };
+        // Struct { i64, anyref } = 8B hdr + 8B i64 + 8B ref = 24 bytes each.
+        let obj_size = 24u64;
+        assert_eq!(anchor_ptr, old_base);
+        assert_eq!(mid_ptr, old_base + 21 * obj_size);
+        let expected_trimmed_alloc = mid_ptr + obj_size;
+        assert_eq!(store.inner.gc.old_alloc_ptr, old_base + 52 * obj_size);
+
+        drop(dead_interior);
+        drop(dead_suffix);
+
+        // Drive marking into `IncrementalPhase::Sweeping`.
+        while store.inner.gc.inc_phase != IncrementalPhase::Sweeping {
+            let _ = store.gc_incremental_step(1).unwrap();
+        }
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Sweeping);
+
+        // Sweep the ENTIRE Old heap strictly 1 object per slice!
+        let mut sweep_slices = 0usize;
+        while store.gc_incremental_active() {
+            let _ = store.gc_incremental_step(1).unwrap();
+            sweep_slices += 1;
+            assert!(sweep_slices <= 64);
+        }
+        assert_eq!(sweep_slices, 52);
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Idle);
+
+        // 1. ALL 30 contiguous dead suffix objects must be trimmed cleanly back to `old_alloc_ptr`!
+        assert_eq!(
+            store.inner.gc.old_alloc_ptr, expected_trimmed_alloc,
+            "1-object-budget incremental sweep failed to trim entire contiguous dead suffix!"
+        );
+        // 2. ALL 20 contiguous interior dead objects must coalesce into ONE single free block!
+        let total_blocks: usize = store
+            .inner
+            .gc
+            .old_free_lists
+            .bins
+            .iter()
+            .map(Vec::len)
+            .sum();
+        assert_eq!(
+            total_blocks, 1,
+            "20 contiguous interior dead objects must coalesce into 1 free block, got {total_blocks}"
+        );
+        assert_eq!(store.gc_old_free_bytes(), (20 * obj_size) as usize);
+        assert_eq!(store.gc_old_live_bytes(), (2 * obj_size) as usize);
+        assert_eq!(
+            store.gc_old_live_bytes() + store.gc_old_free_bytes(),
+            (store.inner.gc.old_alloc_ptr - old_base) as usize
+        );
+
+        // 3. Verify live objects survive subsequent GC cleanly!
+        store.gc(None).unwrap();
+        let mut scope = RootScope::new(&mut store);
+        assert_eq!(
+            anchor
+                .to_rooted(&mut scope)
+                .field(&mut scope, 0)
+                .unwrap()
+                .i64(),
+            Some(111)
+        );
+        assert_eq!(
+            mid.to_rooted(&mut scope)
+                .field(&mut scope, 0)
+                .unwrap()
+                .i64(),
+            Some(222)
+        );
     }
 }

@@ -721,7 +721,7 @@ def gen_indirect_cont_module(rng: random.Random) -> bytes:
         b"\x20\x00\x41\x11\x6a\x20\x01" + gc_op(0x02) + b"\x00\x01" + i64_const(0x1234) + b"\x85"
         + gc_op(0x00) + b"\x00\x21\x03"
         + b"\x20\x01" + gc_op(0x02) + b"\x00\x01\x20\x00\xac\x7c\x20\x01\xe2\x00\x21\x02"
-        + i32_const(250) + b"\x21\x04\x03\x40\x20\x04\x42\x09" + gc_op(0x00)
+        + i32_const(5500) + b"\x21\x04\x03\x40\x20\x04\x42\x09" + gc_op(0x00)
         + b"\x00\x1a\x20\x04\x41\x01\x6b\x22\x04\x0d\x00\x0b"
         + b"\x02\x7f\x1f\x40\x01\x00\x01\x00\x20\x02" + gc_op(0x02) + b"\x00\x01\x20\x03\xd4\xe2\x00"
         + gc_op(0x02) + b"\x00\x01\x20\x03" + gc_op(0x02) + b"\x00\x01\x7c\x0f\x0b\x00\x0b"
@@ -822,33 +822,79 @@ def parse_families(spec: str | None) -> tuple[str, ...]:
     return tuple(chosen)
 
 
+LIBTEST_BATCH_ARGS = [
+    "--ignored",
+    "--exact",
+    "aot_diff_fuzz_batch_driver",
+    "--nocapture",
+]
+
+
+def runner_cmd_for(runner: Path) -> list[str]:
+    return [str(runner), *LIBTEST_BATCH_ARGS]
+
+
+def cargo_target_dir(default: Path) -> Path:
+    raw = os.environ.get("CARGO_TARGET_DIR")
+    if not raw:
+        return default
+    path = Path(raw)
+    return path if path.is_absolute() else (ROOT / path)
+
+
 def default_tier_runner_path() -> Path:
-    suffix = ".exe" if sys.platform == "win32" else ""
-    for profile in ("debug", "release"):
-        cand = ROOT / "target" / profile / "examples" / f"tier_runner{suffix}"
+    env_path = os.environ.get("WTIME_TIER_RUNNER")
+    if env_path:
+        cand = Path(env_path)
         if cand.is_file():
             return cand
-    return ROOT / "target" / "debug" / "examples" / f"tier_runner{suffix}"
+    suffix = ".exe" if sys.platform == "win32" else ""
+    target_dir = cargo_target_dir(ROOT / "target")
+    for profile in ("debug", "release"):
+        cand = target_dir / profile / "examples" / f"tier_runner{suffix}"
+        if cand.is_file():
+            return cand
+    return target_dir / "debug" / "examples" / f"tier_runner{suffix}"
 
 
 def build_tier_runner() -> Path:
-    cmd = [
-        "cargo",
-        "build",
-        "--locked",
-        "-p",
-        "wtime-runtime",
-        "--example",
-        "tier_runner",
-        "--features",
-        "experimental-executors",
-    ]
-    subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-    return default_tier_runner_path()
+    proc = subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "-p",
+            "wtime-runtime",
+            "--example",
+            "tier_runner",
+            "--features",
+            "register-executor",
+            "--message-format=json",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for line in proc.stdout.splitlines():
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if (
+            msg.get("reason") == "compiler-artifact"
+            and msg.get("target", {}).get("name") == "tier_runner"
+            and msg.get("executable")
+        ):
+            return Path(msg["executable"])
+    found = default_tier_runner_path()
+    if found.is_file():
+        return found
+    raise RuntimeError("failed to locate compiled tier_runner executable")
 
 
 def find_built_aot_test_binary() -> Path | None:
-    deps_dir = ROOT / "tools" / "wtime-aot" / "host" / "target" / "debug" / "deps"
+    deps_dir = cargo_target_dir(ROOT / "tools" / "wtime-aot" / "host" / "target") / "debug" / "deps"
     if not deps_dir.is_dir():
         return None
     suffix = ".exe" if sys.platform == "win32" else ""
@@ -907,12 +953,12 @@ def save_mismatch(directory: Path, data: bytes, metadata: dict) -> dict:
     return record
 
 
-def run_batch(
+def _run_batch_with_status(
     runner_cmd: list[str],
     jobs: list[tuple[str, Path, bool]],
     timeout: float = 60.0,
     tier_runner: Path | None = None,
-) -> list[dict]:
+) -> tuple[list[dict], dict | None]:
     with tempfile.TemporaryDirectory(prefix="wtime-fuzz-aot-io-") as io_tmp:
         io_dir = Path(io_tmp)
         batch_path = io_dir / "batch.tsv"
@@ -934,34 +980,69 @@ def run_batch(
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            return [{"status": "timeout"} for _ in jobs]
-        if proc.returncode < 0:
-            return [
-                {"status": "signal", "signal": -proc.returncode, "stderr": proc.stderr[-2000:]}
-                for _ in jobs
-            ]
-        raw_out = out_path.read_text() if out_path.is_file() else proc.stdout
+            return ([{"status": "timeout"} for _ in jobs], None)
+
+        if out_path.is_file():
+            raw_out = out_path.read_text()
+        elif proc.returncode == 0:
+            raw_out = proc.stdout
+        else:
+            raw_out = ""
         lines = [ln for ln in raw_out.splitlines() if ln.strip()]
-        if len(lines) != len(jobs):
-            return [
-                {
-                    "status": "protocol-error",
-                    "returncode": proc.returncode,
-                    "expected_lines": len(jobs),
-                    "got_lines": len(lines),
-                    "stderr": proc.stderr[-2000:],
-                }
-            ]
-        results = []
-        for ln in lines:
+        parsed: list[dict] = []
+        for ln in lines[: len(jobs)]:
             try:
                 obj = json.loads(ln)
                 if not isinstance(obj, dict) or "status" not in obj:
                     raise ValueError("missing status")
-                results.append(obj)
+                parsed.append(obj)
             except (ValueError, TypeError):
-                results.append({"status": "protocol-error", "raw": ln[:500]})
-        return results
+                parsed.append({"status": "protocol-error", "raw": ln[:500]})
+
+        batch_error: dict | None = None
+        if proc.returncode != 0:
+            if proc.returncode < 0:
+                batch_error = {
+                    "status": "signal",
+                    "signal": -proc.returncode,
+                    "returncode": proc.returncode,
+                    "completed_rows": len(parsed),
+                    "expected_rows": len(jobs),
+                    "stderr": proc.stderr[-2000:],
+                }
+            else:
+                batch_error = {
+                    "status": "exit-error",
+                    "returncode": proc.returncode,
+                    "completed_rows": len(parsed),
+                    "expected_rows": len(jobs),
+                    "stderr": proc.stderr[-2000:],
+                }
+        elif len(lines) != len(jobs):
+            batch_error = {
+                "status": "protocol-error",
+                "returncode": proc.returncode,
+                "expected_lines": len(jobs),
+                "got_lines": len(lines),
+                "stderr": proc.stderr[-2000:],
+            }
+        return (parsed, batch_error)
+
+
+def run_batch(
+    runner_cmd: list[str],
+    jobs: list[tuple[str, Path, bool]],
+    timeout: float = 60.0,
+    tier_runner: Path | None = None,
+) -> list[dict]:
+    parsed, batch_error = _run_batch_with_status(
+        runner_cmd, jobs, timeout=timeout, tier_runner=tier_runner
+    )
+    if batch_error is None:
+        return parsed
+    if len(parsed) < len(jobs):
+        return parsed + [batch_error] * (len(jobs) - len(parsed))
+    return parsed + [batch_error]
 
 
 def fuzz(
@@ -998,13 +1079,10 @@ def fuzz(
                 idx += 1
                 jobs.append((family, wasm_path, family in GC_STRESS_FAMILIES))
                 meta.append((r, family, data))
-        results = run_batch(runner_cmd, jobs, timeout=timeout, tier_runner=tier_runner)
-        if len(results) != len(jobs):
-            report["cases"] = len(jobs)
-            report["protocol_errors"] = len(jobs)
-            report["failures"].append({"error": results[0] if results else "empty response"})
-            return report
-        for (r, family, data), res in zip(meta, results):
+        parsed, batch_error = _run_batch_with_status(
+            runner_cmd, jobs, timeout=timeout, tier_runner=tier_runner
+        )
+        for (r, family, data), res in zip(meta, parsed):
             report["cases"] += 1
             status = res.get("status")
             if status == "ok":
@@ -1027,26 +1105,36 @@ def fuzz(
                 if out_dir is not None:
                     rec = save_mismatch(out_dir, data, rec)
                 report["failures"].append(rec)
+
+        if len(parsed) < len(jobs):
+            err_entry = batch_error or {
+                "status": "protocol-error",
+                "expected_lines": len(jobs),
+                "got_lines": len(parsed),
+            }
+            for r, family, data in meta[len(parsed) :]:
+                report["cases"] += 1
+                report["protocol_errors"] += 1
+                rec = {"round": r, "family": family, "result": err_entry}
+                if out_dir is not None:
+                    rec = save_mismatch(out_dir, data, rec)
+                report["failures"].append(rec)
+        elif batch_error is not None:
+            report["protocol_errors"] += 1
+            report["failures"].append({"error": batch_error})
     return report
 
 
 def default_runner_cmd(force_build: bool = False) -> tuple[list[str], Path]:
-    tier_runner = default_tier_runner_path()
-    if force_build or not tier_runner.is_file():
+    env_tier = os.environ.get("WTIME_TIER_RUNNER")
+    if not force_build and env_tier and Path(env_tier).is_file():
+        tier_runner = Path(env_tier)
+    else:
         tier_runner = build_tier_runner()
     aot_bin = None if force_build else find_built_aot_test_binary()
     if aot_bin is None:
         aot_bin = build_aot_test_binary()
-    return (
-        [
-            str(aot_bin),
-            "--ignored",
-            "--exact",
-            "aot_diff_fuzz_batch_driver",
-            "--nocapture",
-        ],
-        tier_runner,
-    )
+    return (runner_cmd_for(aot_bin), tier_runner)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1074,8 +1162,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     if args.runner is not None:
-        runner_cmd = [str(args.runner)]
-        tier_runner = default_tier_runner_path()
+        runner_cmd = runner_cmd_for(args.runner)
+        cand_tier = default_tier_runner_path()
+        tier_runner = cand_tier if cand_tier.is_file() else None
     else:
         runner_cmd, tier_runner = default_runner_cmd(force_build=args.build)
 

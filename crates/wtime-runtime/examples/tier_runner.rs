@@ -12,8 +12,8 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 use wtime_runtime::{
-    Config, Engine, ExecutionPolicy, External, FeatureSet, Linker, RefValue, RunOutcome, Store,
-    Value,
+    Config, Engine, ExecutionPolicy, External, ExternalType, FeatureSet, Instance, Linker, Module,
+    RefValue, RunOutcome, Store, Value,
 };
 
 fn json_escape(s: &str) -> String {
@@ -61,6 +61,9 @@ fn format_value(v: &Value) -> String {
     }
 }
 
+type MemoryHash = (String, usize, u64);
+type GlobalVal = (String, String);
+
 #[derive(Debug, PartialEq, Eq)]
 struct TierResult {
     kind: &'static str,
@@ -69,12 +72,94 @@ struct TierResult {
     trap_code: Option<String>,
     message: Option<String>,
     backtrace: Vec<String>,
+    memories: Vec<MemoryHash>,
+    globals: Vec<GlobalVal>,
+}
+
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn capture_exported_state(
+    store: &Store,
+    module: &Module,
+    instance: Instance,
+) -> (Vec<MemoryHash>, Vec<GlobalVal>) {
+    const CHUNK: usize = 1024 * 1024;
+    let mut memories = Vec::new();
+    let mut globals = Vec::new();
+    for (name, _, _) in module.exports() {
+        let Ok(ext) = instance.export(store, name) else {
+            continue;
+        };
+        match ext {
+            External::Memory(m) => {
+                let Ok(ExternalType::Memory(ty)) = store.external_type(External::Memory(m)) else {
+                    continue;
+                };
+                let byte_len = ty
+                    .limits
+                    .min
+                    .checked_shl(u32::from(ty.page_size_log2))
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0);
+                let mut hash = 0xcbf2_9ce4_8422_2325u64;
+                let mut off = 0usize;
+                while off < byte_len {
+                    let take = (byte_len - off).min(CHUNK);
+                    if let Ok(chunk) = store.read_memory(m, off as u64, take) {
+                        hash = fnv1a64_update(hash, &chunk);
+                    } else {
+                        break;
+                    }
+                    off += take;
+                }
+                memories.push((name.to_string(), byte_len, hash));
+            }
+            External::Global(g) => {
+                if let Ok(val) = store.get_global(g) {
+                    globals.push((name.to_string(), format_value(&val)));
+                }
+            }
+            _ => {}
+        }
+    }
+    memories.sort_by(|a, b| a.0.cmp(&b.0));
+    globals.sort_by(|a, b| a.0.cmp(&b.0));
+    (memories, globals)
 }
 
 impl TierResult {
     fn to_json(&self) -> String {
         let vals: Vec<String> = self.values.iter().map(|v| json_escape(v)).collect();
         let bt: Vec<String> = self.backtrace.iter().map(|b| json_escape(b)).collect();
+        let mems: Vec<String> = self
+            .memories
+            .iter()
+            .map(|(name, len, hash)| {
+                format!(
+                    "{{\"name\":{},\"len\":{},\"hash\":\"{:#018x}\"}}",
+                    json_escape(name),
+                    len,
+                    hash
+                )
+            })
+            .collect();
+        let globs: Vec<String> = self
+            .globals
+            .iter()
+            .map(|(name, val)| {
+                format!(
+                    "{{\"name\":{},\"value\":{}}}",
+                    json_escape(name),
+                    json_escape(val)
+                )
+            })
+            .collect();
         let err_kind = self
             .err_kind
             .as_deref()
@@ -88,13 +173,15 @@ impl TierResult {
             .as_deref()
             .map_or_else(|| "null".to_string(), json_escape);
         format!(
-            "{{\"kind\":{},\"values\":[{}],\"err_kind\":{},\"trap_code\":{},\"message\":{},\"backtrace\":[{}]}}",
+            "{{\"kind\":{},\"values\":[{}],\"err_kind\":{},\"trap_code\":{},\"message\":{},\"backtrace\":[{}],\"memories\":[{}],\"globals\":[{}]}}",
             json_escape(self.kind),
             vals.join(","),
             err_kind,
             trap_code,
             msg,
             bt.join(","),
+            mems.join(","),
+            globs.join(","),
         )
     }
 }
@@ -115,6 +202,8 @@ fn run_tier(policy: ExecutionPolicy, bytes: &[u8], export: &str, fuel: Option<u6
                 trap_code: e.trap_code.map(|t| format!("{t:?}")),
                 message: Some(e.message),
                 backtrace: Vec::new(),
+                memories: Vec::new(),
+                globals: Vec::new(),
             };
         }
     };
@@ -128,6 +217,8 @@ fn run_tier(policy: ExecutionPolicy, bytes: &[u8], export: &str, fuel: Option<u6
                 trap_code: e.trap_code.map(|t| format!("{t:?}")),
                 message: Some(e.message),
                 backtrace: Vec::new(),
+                memories: Vec::new(),
+                globals: Vec::new(),
             };
         }
     };
@@ -151,6 +242,8 @@ fn run_tier(policy: ExecutionPolicy, bytes: &[u8], export: &str, fuel: Option<u6
                 trap_code: e.trap_code.map(|t| format!("{t:?}")),
                 message: Some(e.message),
                 backtrace: bt,
+                memories: Vec::new(),
+                globals: Vec::new(),
             };
         }
     };
@@ -164,10 +257,14 @@ fn run_tier(policy: ExecutionPolicy, bytes: &[u8], export: &str, fuel: Option<u6
                 trap_code: None,
                 message: Some(format!("missing exported function `{export}`")),
                 backtrace: Vec::new(),
+                memories: Vec::new(),
+                globals: Vec::new(),
             };
         }
     };
-    match store.invoke(func, &[]) {
+    let outcome = store.invoke(func, &[]);
+    let (memories, globals) = capture_exported_state(&store, &module, instance);
+    match outcome {
         Ok(RunOutcome::Returned(vals)) => TierResult {
             kind: "returned",
             values: vals.iter().map(format_value).collect(),
@@ -175,6 +272,8 @@ fn run_tier(policy: ExecutionPolicy, bytes: &[u8], export: &str, fuel: Option<u6
             trap_code: None,
             message: None,
             backtrace: Vec::new(),
+            memories,
+            globals,
         },
         Ok(RunOutcome::Exception(ex)) => {
             let payload = store
@@ -188,6 +287,8 @@ fn run_tier(policy: ExecutionPolicy, bytes: &[u8], export: &str, fuel: Option<u6
                 trap_code: None,
                 message: None,
                 backtrace: Vec::new(),
+                memories,
+                globals,
             }
         }
         Ok(RunOutcome::Suspended { .. }) => TierResult {
@@ -197,6 +298,8 @@ fn run_tier(policy: ExecutionPolicy, bytes: &[u8], export: &str, fuel: Option<u6
             trap_code: None,
             message: None,
             backtrace: Vec::new(),
+            memories,
+            globals,
         },
         Err(e) => {
             let bt = e
@@ -215,6 +318,8 @@ fn run_tier(policy: ExecutionPolicy, bytes: &[u8], export: &str, fuel: Option<u6
                 trap_code: e.trap_code.map(|t| format!("{t:?}")),
                 message: Some(e.message),
                 backtrace: bt,
+                memories,
+                globals,
             }
         }
     }

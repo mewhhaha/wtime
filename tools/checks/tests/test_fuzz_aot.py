@@ -158,6 +158,143 @@ class FuzzAotTests(unittest.TestCase):
             self.assertEqual(parsed["compile_errors"], 0)
             self.assertEqual(parsed["failures"], [])
 
+    def test_runner_override_passes_libtest_batch_args(self):
+        with tempfile.TemporaryDirectory() as d:
+            args_file = Path(d) / "recorded_args.json"
+            script = Path(d) / "record_args.py"
+            script.write_text(
+                "import os, sys, json\n"
+                f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+                "rows = [ln.strip().split('\\t') for ln in open(os.environ['WTIME_AOT_FUZZ_BATCH']) if ln.strip()]\n"
+                "with open(os.environ['WTIME_AOT_FUZZ_JSON_OUT'], 'w') as f:\n"
+                "  for fam, _, _ in rows:\n"
+                "    f.write(json.dumps({'status':'ok','family':fam}) + '\\n')\n"
+            )
+            wrapper = Path(d) / "fake_libtest_bin.sh"
+            wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} -B {script} "$@"\n')
+            wrapper.chmod(0o755)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = fuzz_aot.main(
+                    [
+                        "--seed",
+                        "501",
+                        "--rounds",
+                        "1",
+                        "--families",
+                        "scalar",
+                        "--runner",
+                        str(wrapper),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            recorded = json.loads(args_file.read_text())
+            self.assertEqual(
+                recorded,
+                ["--ignored", "--exact", "aot_diff_fuzz_batch_driver", "--nocapture"],
+            )
+
+    def test_positive_nonzero_exit_fails_and_retains_completed_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Subcase A: Runner writes ALL ok rows, then exits with positive non-zero code 2.
+            all_ok_then_exit = Path(d) / "ok_then_exit.py"
+            all_ok_then_exit.write_text(
+                "import os, sys, json\n"
+                "rows = [ln.strip().split('\\t') for ln in open(os.environ['WTIME_AOT_FUZZ_BATCH']) if ln.strip()]\n"
+                "with open(os.environ['WTIME_AOT_FUZZ_JSON_OUT'], 'w') as f:\n"
+                "  for fam, _, _ in rows:\n"
+                "    f.write(json.dumps({'status':'ok','family':fam}) + '\\n')\n"
+                "sys.stderr.write('teardown crash\\n')\n"
+                "sys.exit(2)\n"
+            )
+            wrapper_a = Path(d) / "ok_then_exit.sh"
+            wrapper_a.write_text(f'#!/bin/sh\nexec {sys.executable} -B {all_ok_then_exit} "$@"\n')
+            wrapper_a.chmod(0o755)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = fuzz_aot.main(
+                    [
+                        "--seed",
+                        "502",
+                        "--rounds",
+                        "1",
+                        "--families",
+                        "scalar,simd",
+                        "--runner",
+                        str(wrapper_a),
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            report_a = json.loads(buf.getvalue())
+            self.assertEqual(report_a["cases"], 2)
+            self.assertEqual(report_a["ok"], 2)
+            self.assertEqual(report_a["protocol_errors"], 1)
+            self.assertEqual(report_a["failures"][0]["error"]["status"], "exit-error")
+            self.assertEqual(report_a["failures"][0]["error"]["returncode"], 2)
+
+            # Subcase B: Runner completes 2 of 3 rows (ok + mismatch), then exits with code 101.
+            partial_runner = [
+                sys.executable,
+                "-B",
+                "-c",
+                (
+                    "import os, sys, json\n"
+                    "rows = [ln.strip().split('\\t') for ln in open(os.environ['WTIME_AOT_FUZZ_BATCH']) if ln.strip()]\n"
+                    "with open(os.environ['WTIME_AOT_FUZZ_JSON_OUT'], 'w') as f:\n"
+                    "  f.write(json.dumps({'status':'ok','family':rows[0][0]}) + '\\n')\n"
+                    "  f.write(json.dumps({'status':'mismatch','family':rows[1][0],'error':'trap mismatch'}) + '\\n')\n"
+                    "sys.stderr.write('panicked on row 2\\n')\n"
+                    "sys.exit(101)\n"
+                ),
+            ]
+            out_dir = Path(d) / "repros"
+            report_b = fuzz_aot.fuzz(
+                seed=503,
+                rounds=1,
+                runner_cmd=partial_runner,
+                out_dir=out_dir,
+                families=("scalar", "simd", "atomics"),
+            )
+            self.assertEqual(report_b["cases"], 3)
+            self.assertEqual(report_b["ok"], 1)
+            self.assertEqual(report_b["mismatches"], 1)
+            self.assertEqual(report_b["protocol_errors"], 1)
+            self.assertEqual(len(report_b["failures"]), 2)
+            self.assertEqual(report_b["failures"][0]["result"]["status"], "mismatch")
+            self.assertTrue(Path(report_b["failures"][0]["wasm"]).is_file())
+            self.assertEqual(report_b["failures"][1]["result"]["status"], "exit-error")
+            self.assertEqual(report_b["failures"][1]["result"]["returncode"], 101)
+
+    def test_cargo_target_dir_respected_for_tier_runner_and_aot_binary(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as d:
+            custom_target = Path(d) / "custom-target"
+            suffix = ".exe" if sys.platform == "win32" else ""
+            tr = custom_target / "debug" / "examples" / f"tier_runner{suffix}"
+            tr.parent.mkdir(parents=True, exist_ok=True)
+            tr.write_text("#!/bin/sh\n")
+            tr.chmod(0o755)
+            aot = custom_target / "debug" / "deps" / f"aot_diff_fuzz-deadbeef{suffix}"
+            aot.parent.mkdir(parents=True, exist_ok=True)
+            aot.write_text("#!/bin/sh\n")
+            aot.chmod(0o755)
+
+            old_target = os.environ.get("CARGO_TARGET_DIR")
+            old_tr = os.environ.get("WTIME_TIER_RUNNER")
+            try:
+                os.environ["CARGO_TARGET_DIR"] = str(custom_target)
+                os.environ.pop("WTIME_TIER_RUNNER", None)
+                self.assertEqual(fuzz_aot.default_tier_runner_path(), tr)
+                self.assertEqual(fuzz_aot.find_built_aot_test_binary(), aot)
+            finally:
+                if old_target is None:
+                    os.environ.pop("CARGO_TARGET_DIR", None)
+                else:
+                    os.environ["CARGO_TARGET_DIR"] = old_target
+                if old_tr is not None:
+                    os.environ["WTIME_TIER_RUNNER"] = old_tr
+
     def test_live_aot_fuzz_if_built(self):
         aot_bin = fuzz_aot.find_built_aot_test_binary()
         tier_runner = fuzz_aot.default_tier_runner_path()

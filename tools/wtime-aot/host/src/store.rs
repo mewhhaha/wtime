@@ -1775,9 +1775,14 @@ impl<T> Store<T> {
         self.inner.gc.heap_capacity()
     }
 
-    /// Returns the total number of incremental tri-color GC marking slices completed on this Store.
+    /// Returns the total number of incremental tri-color GC marking/sweeping slices completed on this Store.
     pub fn gc_incremental_slices(&self) -> u64 {
         self.inner.gc.inc_slices_completed
+    }
+
+    /// Returns the total number of incremental Old-gen sweep slices completed on this Store.
+    pub fn gc_incremental_sweep_slices(&self) -> u64 {
+        self.inner.gc.inc_sweep_slices_completed
     }
 
     /// Returns the exact number of live bytes currently held in Old Space.
@@ -2004,9 +2009,14 @@ impl<'a, T> StoreContext<'a, T> {
         self.inner.gc.heap_capacity()
     }
 
-    /// Returns the total number of incremental tri-color GC marking slices completed on this Store.
+    /// Returns the total number of incremental tri-color GC marking/sweeping slices completed on this Store.
     pub fn gc_incremental_slices(&self) -> u64 {
         self.inner.gc.inc_slices_completed
+    }
+
+    /// Returns the total number of incremental Old-gen sweep slices completed on this Store.
+    pub fn gc_incremental_sweep_slices(&self) -> u64 {
+        self.inner.gc.inc_sweep_slices_completed
     }
 
     /// Returns the exact number of live bytes currently held in Old Space.
@@ -2081,9 +2091,14 @@ impl<'a, T> StoreContextMut<'a, T> {
         self.inner.gc.heap_capacity()
     }
 
-    /// Returns the total number of incremental tri-color GC marking slices completed on this Store.
+    /// Returns the total number of incremental tri-color GC marking/sweeping slices completed on this Store.
     pub fn gc_incremental_slices(&self) -> u64 {
         self.inner.gc.inc_slices_completed
+    }
+
+    /// Returns the total number of incremental Old-gen sweep slices completed on this Store.
+    pub fn gc_incremental_sweep_slices(&self) -> u64 {
+        self.inner.gc.inc_sweep_slices_completed
     }
 
     /// Returns the exact number of live bytes currently held in Old Space.

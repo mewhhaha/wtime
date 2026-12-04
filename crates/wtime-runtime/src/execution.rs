@@ -1688,6 +1688,39 @@ impl Store {
         }
         Ok(())
     }
+    /// Computes the effective upper bound for a table (`u32::MAX` for 32-bit tables,
+    /// `u64::MAX` for 64-bit tables, clamped by any declared maximum) and grows it if permitted
+    /// by store limits and host allocation capacity. Returns the previous length on success or
+    /// `u64::MAX` (`-1`) on failure.
+    pub(crate) fn table_grow_inner(&mut self, tab_idx: usize, init: Value, delta: u64) -> u64 {
+        let remaining_table = self
+            .engine
+            .config
+            .limits
+            .max_store_table_elements
+            .saturating_sub(self.table_usage());
+        let t = &mut self.tabs[tab_idx];
+        let arch_max = if t.ty.index_type == IndexType::I64 {
+            u64::MAX
+        } else {
+            u64::from(u32::MAX)
+        };
+        let effective_max = t.ty.limits.max.unwrap_or(arch_max).min(arch_max);
+        let old = t.values.len() as u64;
+        if let Some(new) = old.checked_add(delta).filter(|&new| {
+            new <= effective_max
+                && new <= self.engine.config.limits.max_table_elements
+                && new.saturating_sub(old) <= remaining_table
+        }) && let Ok(new) = usize::try_from(new)
+            && t.values.try_reserve(new - t.values.len()).is_ok()
+        {
+            t.values.resize(new, init);
+            old
+        } else {
+            u64::MAX
+        }
+    }
+
     pub(super) fn bulk(&mut self, ii: usize, op: &Instruction, s: &mut Vec<Value>) -> Result<()> {
         let (a, b) = match op.immediate {
             Immediate::Pair(a, b) => (a as usize, b as usize),
@@ -1702,28 +1735,12 @@ impl Store {
                 self.instances[ii].elems[a] = None;
             }
             0xfc0f => {
-                let remaining_table = self
-                    .engine
-                    .config
-                    .limits
-                    .max_store_table_elements
-                    .saturating_sub(self.table_usage());
                 let n = address(pop(s)?)?;
                 let v = pop(s)?;
-                let t = &mut self.tabs[self.instances[ii].tabs[a].0.index];
-                let old = t.values.len() as u64;
-                let mut result = u64::MAX;
-                if let Some(new) = old.checked_add(n).filter(|n| {
-                    *n <= t.ty.limits.max.unwrap_or(u64::MAX)
-                        && *n <= self.engine.config.limits.max_table_elements
-                        && n.saturating_sub(old) <= remaining_table
-                }) && let Ok(new) = usize::try_from(new)
-                    && t.values.try_reserve(new - t.values.len()).is_ok()
-                {
-                    t.values.resize(new, v);
-                    result = old
-                }
-                s.push(if t.ty.index_type == IndexType::I64 {
+                let tab_idx = self.instances[ii].tabs[a].0.index;
+                let is64 = self.tabs[tab_idx].ty.index_type == IndexType::I64;
+                let result = self.table_grow_inner(tab_idx, v, n);
+                s.push(if is64 {
                     Value::I64(result as i64)
                 } else {
                     Value::I32(result as i32)

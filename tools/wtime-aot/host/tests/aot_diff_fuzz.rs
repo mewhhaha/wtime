@@ -22,8 +22,9 @@ use std::sync::{Arc, OnceLock};
 use wtime_aot::aarch64::{A64CompileOptions, compile_wasm_to_aarch64_so};
 use wtime_aot::x64::module::X64Target;
 use wtime_aot_host::{
-    CiSiteProfile, Collector, Config, Engine, ExternType, Instance, Module, OptLevel, PgoProfile,
-    Store, Val, pgo_module_hash_lo,
+    CiSiteProfile, Collector, Config, Engine, ExternType, FieldType, Instance, Module, Mutability,
+    OptLevel, PgoProfile, RootScope, StorageType, Store, StructRef, StructRefPre, StructType, Trap,
+    Val, ValType, pgo_module_hash_lo,
 };
 
 // =========================================================================
@@ -1606,7 +1607,9 @@ fn gen_indirect_cont_module(rng: &mut Rng) -> Vec<u8> {
     emit_gc(&mut f4, 0x02);
     f4.extend_from_slice(&[0, 1, 0x20, 0, 0xac, 0x7c, 0x20, 1, 0xe2, 0, 0x21, 2]);
     // GC allocation churn INSIDE the continuation between suspend 1 and suspend 2!
-    emit_i32(&mut f4, 300);
+    // Allocate enough temporary `$box` structs (5500 * 24B = 132 KiB) to guarantee multiple Minor
+    // GCs fire while suspended continuation roots are live, advancing incremental marking + sweep.
+    emit_i32(&mut f4, 5500);
     f4.extend_from_slice(&[0x21, 4, 0x03, 0x40, 0x20, 4, 0x42, 9]);
     emit_gc(&mut f4, 0x00);
     f4.extend_from_slice(&[0, 0x1a, 0x20, 4, 0x41, 1, 0x6b, 0x22, 4, 0x0d, 0, 0x0b]);
@@ -1808,16 +1811,34 @@ enum ScalarVal {
     I64(i64),
     F32(u32),
     F64(u64),
+    V128(u128),
+    I31(i32),
+    RefNull,
+    RefGc,
+    RefFunc,
+    RefExn,
+    RefExtern,
     Other(String),
 }
 
 impl ScalarVal {
-    fn from_host(v: Val) -> Self {
+    fn from_host(store: &Store<()>, v: Val) -> Self {
         match v {
             Val::I32(n) => Self::I32(n),
             Val::I64(n) => Self::I64(n),
             Val::F32(b) => Self::F32(b),
             Val::F64(b) => Self::F64(b),
+            Val::V128(u) => Self::V128(u),
+            Val::AnyRef(None) | Val::FuncRef(None) | Val::ExnRef(None) | Val::ExternRef(None) => {
+                Self::RefNull
+            }
+            Val::AnyRef(Some(r)) => match r.as_i31(store) {
+                Ok(Some(i31)) => Self::I31(i31.get_i32()),
+                _ => Self::RefGc,
+            },
+            Val::FuncRef(Some(_)) => Self::RefFunc,
+            Val::ExnRef(Some(_)) => Self::RefExn,
+            Val::ExternRef(Some(_)) => Self::RefExtern,
             other => Self::Other(format!("{other:?}")),
         }
     }
@@ -1843,26 +1864,65 @@ impl ScalarVal {
         {
             return Self::F64(b);
         }
+        if let Some(rest) = s.strip_prefix("v128:0x")
+            && rest.len() == 32
+        {
+            let mut bytes = [0u8; 16];
+            let mut ok = true;
+            for i in 0..16 {
+                if let Ok(b) = u8::from_str_radix(&rest[i * 2..i * 2 + 2], 16) {
+                    bytes[i] = b;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Self::V128(u128::from_le_bytes(bytes));
+            }
+        }
+        if let Some(rest) = s.strip_prefix("i31:")
+            && let Ok(n) = rest.parse::<i32>()
+        {
+            return Self::I31(n);
+        }
+        if s.starts_with("null:") {
+            return Self::RefNull;
+        }
+        match s {
+            "gc" | "int_extern" => return Self::RefGc,
+            "func" => return Self::RefFunc,
+            "exn" => return Self::RefExn,
+            "extern" | "ext_gc" => return Self::RefExtern,
+            _ if s.starts_with("ext_i31:") => return Self::RefExtern,
+            _ => {}
+        }
         Self::Other(s.to_string())
     }
 
-    /// Wasm-spec scalar equality: exact bit equality for integers and finite/infinite/zero floats,
-    /// and canonical/arithmetic NaN equivalence when both operands are NaN.
+    /// Wasm-spec scalar equality: exact bit equality for integers, v128, finite/infinite/zero
+    /// floats, and signaling NaNs; arithmetic quiet-NaN equivalence ONLY when BOTH operands have
+    /// the IEEE 754 quiet-NaN bit set (`0x0040_0000` for f32, `0x0008_0000_0000_0000` for f64).
     fn wasm_eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::I32(a), Self::I32(b)) => a == b,
             (Self::I64(a), Self::I64(b)) => a == b,
+            (Self::V128(a), Self::V128(b)) => a == b,
+            (Self::I31(a), Self::I31(b)) => a == b,
+            (Self::RefNull, Self::RefNull)
+            | (Self::RefGc, Self::RefGc)
+            | (Self::RefFunc, Self::RefFunc)
+            | (Self::RefExn, Self::RefExn)
+            | (Self::RefExtern, Self::RefExtern) => true,
             (Self::F32(a), Self::F32(b)) => {
-                let a_nan = (a & 0x7f80_0000) == 0x7f80_0000 && (a & 0x007f_ffff) != 0;
-                let b_nan = (b & 0x7f80_0000) == 0x7f80_0000 && (b & 0x007f_ffff) != 0;
-                if a_nan && b_nan { true } else { a == b }
+                let a_qnan = (a & 0x7fc0_0000) == 0x7fc0_0000;
+                let b_qnan = (b & 0x7fc0_0000) == 0x7fc0_0000;
+                if a_qnan && b_qnan { true } else { a == b }
             }
             (Self::F64(a), Self::F64(b)) => {
-                let a_nan = (a & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000
-                    && (a & 0x000f_ffff_ffff_ffff) != 0;
-                let b_nan = (b & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000
-                    && (b & 0x000f_ffff_ffff_ffff) != 0;
-                if a_nan && b_nan { true } else { a == b }
+                let a_qnan = (a & 0x7ff8_0000_0000_0000) == 0x7ff8_0000_0000_0000;
+                let b_qnan = (b & 0x7ff8_0000_0000_0000) == 0x7ff8_0000_0000_0000;
+                if a_qnan && b_qnan { true } else { a == b }
             }
             (Self::Other(a), Self::Other(b)) => a == b,
             _ => false,
@@ -1870,11 +1930,108 @@ impl ScalarVal {
     }
 }
 
+/// Normalized WebAssembly trap category aligned across `wtime-runtime` `TrapCode` and
+/// `wtime-aot-host` cdylib ABI 8 `Trap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TrapKind {
+    /// `unreachable` or `memory.atomic.wait` on non-shared memory (both emit `TRAP_UNREACHABLE`
+    /// in wtime-aot cdylib ABI 8).
+    UnreachableOrNonSharedWait,
+    MemoryOrArrayOutOfBounds,
+    TableOutOfBounds,
+    IntegerDivisionByZero,
+    IntegerOverflow,
+    InvalidConversionToInteger,
+    UnalignedAtomic,
+    /// Indirect call type mismatch, null reference dereference/call, or `ref.cast` failure
+    /// (all share `TRAP_INDIRECT_CALL` in wtime-aot cdylib ABI 8).
+    NullRefCastOrIndirectCall,
+    StackOverflow,
+    AllocationTooLarge,
+    ContinuationAlreadyConsumed,
+    UnhandledTag,
+    Other,
+}
+
+impl TrapKind {
+    fn from_host_error(err: &wtime_aot_host::Error) -> Self {
+        if let Some(&trap) = err.downcast_ref::<Trap>() {
+            return match trap {
+                Trap::UnreachableCodeReached | Trap::AtomicWaitNonSharedMemory => {
+                    Self::UnreachableOrNonSharedWait
+                }
+                Trap::MemoryOutOfBounds | Trap::ArrayOutOfBounds => Self::MemoryOrArrayOutOfBounds,
+                Trap::TableOutOfBounds => Self::TableOutOfBounds,
+                Trap::IntegerDivisionByZero => Self::IntegerDivisionByZero,
+                Trap::IntegerOverflow => Self::IntegerOverflow,
+                Trap::BadConversionToInteger => Self::InvalidConversionToInteger,
+                Trap::HeapMisaligned => Self::UnalignedAtomic,
+                Trap::BadSignature
+                | Trap::IndirectCallToNull
+                | Trap::NullReference
+                | Trap::CastFailure => Self::NullRefCastOrIndirectCall,
+                Trap::StackOverflow => Self::StackOverflow,
+                Trap::AllocationTooLarge => Self::AllocationTooLarge,
+                Trap::ContinuationAlreadyConsumed => Self::ContinuationAlreadyConsumed,
+                Trap::UnhandledTag => Self::UnhandledTag,
+                _ => Self::Other,
+            };
+        }
+        Self::Other
+    }
+
+    fn from_oracle(
+        err_kind: Option<&str>,
+        trap_code: Option<&str>,
+        msg: Option<&str>,
+    ) -> Option<Self> {
+        if !matches!(err_kind, Some("Trap") | Some("ResourceLimit")) {
+            return None;
+        }
+        if let Some(code) = trap_code {
+            match code {
+                "Unreachable" => return Some(Self::UnreachableOrNonSharedWait),
+                "MemoryOutOfBounds" => return Some(Self::MemoryOrArrayOutOfBounds),
+                "TableOutOfBounds" => return Some(Self::TableOutOfBounds),
+                "IntegerDivisionByZero" => return Some(Self::IntegerDivisionByZero),
+                "IntegerOverflow" => return Some(Self::IntegerOverflow),
+                "InvalidConversionToInteger" => return Some(Self::InvalidConversionToInteger),
+                "UnalignedAtomic" => return Some(Self::UnalignedAtomic),
+                "IndirectCallTypeMismatch" | "NullReference" => {
+                    return Some(Self::NullRefCastOrIndirectCall);
+                }
+                "Other" => {}
+                _ => return Some(Self::Other),
+            }
+        }
+        let lower = msg.unwrap_or_default().to_ascii_lowercase();
+        if lower.contains("atomic wait") && lower.contains("shared memory") {
+            Some(Self::UnreachableOrNonSharedWait)
+        } else if lower.contains("cast") {
+            Some(Self::NullRefCastOrIndirectCall)
+        } else if lower.contains("continuation") && lower.contains("consumed") {
+            Some(Self::ContinuationAlreadyConsumed)
+        } else if lower.contains("unhandled") {
+            Some(Self::UnhandledTag)
+        } else if lower.contains("call stack")
+            || lower.contains("stack overflow")
+            || lower.contains("stack depth")
+        {
+            Some(Self::StackOverflow)
+        } else if lower.contains("allocation") || lower.contains("too large") {
+            Some(Self::AllocationTooLarge)
+        } else {
+            Some(Self::Other)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum ExecOutcome {
     Returned(Vec<ScalarVal>),
-    Exception,
-    Trap(String),
+    Exception(Vec<ScalarVal>),
+    Trap(TrapKind, String),
+    Unexpected(String),
 }
 
 impl ExecOutcome {
@@ -1883,8 +2040,11 @@ impl ExecOutcome {
             (Self::Returned(a), Self::Returned(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.wasm_eq(y))
             }
-            (Self::Exception, Self::Exception) => true,
-            (Self::Trap(_), Self::Trap(_)) => true,
+            (Self::Exception(a), Self::Exception(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.wasm_eq(y))
+            }
+            (Self::Trap(ka, _), Self::Trap(kb, _)) => ka == kb,
+            (Self::Unexpected(_), _) | (_, Self::Unexpected(_)) => false,
             _ => false,
         }
     }
@@ -1892,8 +2052,9 @@ impl ExecOutcome {
     fn summary(&self) -> String {
         match self {
             Self::Returned(vs) => format!("returned({vs:?})"),
-            Self::Exception => "exception".to_string(),
-            Self::Trap(msg) => format!("trap({msg})"),
+            Self::Exception(vs) => format!("exception({vs:?})"),
+            Self::Trap(kind, msg) => format!("trap({kind:?}: {msg})"),
+            Self::Unexpected(msg) => format!("unexpected({msg})"),
         }
     }
 }
@@ -1903,6 +2064,10 @@ struct HostSnapshot {
     outcome: ExecOutcome,
     memory_hashes: Vec<(String, usize, u64)>,
     global_vals: Vec<(String, ScalarVal)>,
+    inc_gc_slices_during_call: u64,
+    inc_gc_sweep_slices_during_call: u64,
+    inc_gc_total_slices: u64,
+    inc_gc_total_sweep_slices: u64,
 }
 
 impl HostSnapshot {
@@ -1921,7 +2086,8 @@ impl HostSnapshot {
 #[derive(Debug)]
 struct OracleBatchEntry {
     status: String,
-    decoded: ExecOutcome,
+    tiers: Vec<String>,
+    decoded: HostSnapshot,
     raw_line: String,
 }
 
@@ -1934,6 +2100,28 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn parse_cargo_artifact_executable(stdout: &str, target_name: &str) -> Option<PathBuf> {
+    let mut found = None;
+    for line in stdout.lines() {
+        if json_extract_str(line, "reason").as_deref() != Some("compiler-artifact") {
+            continue;
+        }
+        let Some(target_obj) = json_extract_object(line, "target") else {
+            continue;
+        };
+        if json_extract_str(target_obj, "name").as_deref() != Some(target_name) {
+            continue;
+        }
+        if let Some(exe) = json_extract_str(line, "executable") {
+            let pb = PathBuf::from(exe);
+            if pb.is_file() {
+                found = Some(pb);
+            }
+        }
+    }
+    found
+}
+
 fn tier_runner_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -1944,18 +2132,7 @@ fn tier_runner_path() -> &'static PathBuf {
             }
         }
         let root = repo_root();
-        let exe_name = format!("tier_runner{}", env::consts::EXE_SUFFIX);
-        for profile in ["debug", "release"] {
-            let cand = root
-                .join("target")
-                .join(profile)
-                .join("examples")
-                .join(&exe_name);
-            if cand.is_file() {
-                return cand;
-            }
-        }
-        let status = Command::new("cargo")
+        let output = Command::new("cargo")
             .args([
                 "build",
                 "--locked",
@@ -1964,89 +2141,304 @@ fn tier_runner_path() -> &'static PathBuf {
                 "--example",
                 "tier_runner",
                 "--features",
-                "experimental-executors",
+                "register-executor",
+                "--message-format=json",
             ])
             .current_dir(&root)
-            .status()
+            .output()
             .expect("spawn cargo build for tier_runner");
-        assert!(status.success(), "building tier_runner failed: {status}");
-        root.join("target")
-            .join("debug")
-            .join("examples")
-            .join(&exe_name)
+        assert!(
+            output.status.success(),
+            "building tier_runner failed (rc={:?}): {}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_cargo_artifact_executable(&stdout, "tier_runner").unwrap_or_else(|| {
+            panic!(
+                "failed to resolve tier_runner executable from cargo --message-format=json output"
+            )
+        })
     })
 }
 
-fn json_extract_str(s: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\":\"");
-    let start = s.find(&needle)? + needle.len();
+fn json_parse_string_at(s: &str, open_quote: usize) -> Option<(String, usize)> {
     let bytes = s.as_bytes();
+    if bytes.get(open_quote) != Some(&b'"') {
+        return None;
+    }
     let mut out = String::new();
-    let mut i = start;
+    let mut i = open_quote + 1;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            out.push(bytes[i + 1] as char);
-            i += 2;
-        } else if bytes[i] == b'"' {
-            return Some(out);
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return None;
+                }
+                match bytes[i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'u' if i + 4 < bytes.len() => {
+                        let hex = &s[i + 1..i + 5];
+                        if let Ok(code) = u32::from_str_radix(hex, 16)
+                            && let Some(ch) = char::from_u32(code)
+                        {
+                            out.push(ch);
+                        }
+                        i += 4;
+                    }
+                    other => out.push(other as char),
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
         }
     }
     None
 }
 
+fn json_find_value_start(s: &str, key: &str) -> Option<usize> {
+    let needle = format!("\"{key}\":");
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if depth <= 1 && s[i..].starts_with(&needle) {
+                    let mut val_start = i + needle.len();
+                    while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                        val_start += 1;
+                    }
+                    return Some(val_start);
+                }
+                let (_, next) = json_parse_string_at(s, i)?;
+                i = next;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn json_slice_balanced(s: &str, start: usize, open: u8, close: u8) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&open) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let (_, next) = json_parse_string_at(s, i)?;
+                i = next;
+            }
+            b if b == open => {
+                depth += 1;
+                i += 1;
+            }
+            b if b == close => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(&s[start..i]);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn json_extract_object<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let start = json_find_value_start(s, key)?;
+    json_slice_balanced(s, start, b'{', b'}')
+}
+
+fn json_extract_array<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let start = json_find_value_start(s, key)?;
+    json_slice_balanced(s, start, b'[', b']')
+}
+
+fn json_extract_str(s: &str, key: &str) -> Option<String> {
+    let start = json_find_value_start(s, key)?;
+    if s.as_bytes().get(start) != Some(&b'"') {
+        return None;
+    }
+    json_parse_string_at(s, start).map(|(v, _)| v)
+}
+
+fn json_extract_usize(s: &str, key: &str) -> Option<usize> {
+    let start = json_find_value_start(s, key)?;
+    let rest = &s[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..end].parse::<usize>().ok()
+}
+
 fn json_extract_str_array(s: &str, key: &str) -> Vec<String> {
-    let needle = format!("\"{key}\":[");
-    let Some(pos) = s.find(&needle) else {
+    let Some(arr) = json_extract_array(s, key) else {
         return Vec::new();
     };
-    let rest = &s[pos + needle.len()..];
-    let Some(end) = rest.find(']') else {
-        return Vec::new();
-    };
-    let inner = &rest[..end];
     let mut vals = Vec::new();
-    let mut cur = inner;
-    while let Some(q1) = cur.find('"') {
-        let after = &cur[q1 + 1..];
-        let Some(q2) = after.find('"') else {
+    let bytes = arr.as_bytes();
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'"' {
+            if let Some((v, next)) = json_parse_string_at(arr, i) {
+                vals.push(v);
+                i = next;
+                continue;
+            }
             break;
-        };
-        vals.push(after[..q2].to_string());
-        cur = &after[q2 + 1..];
+        }
+        i += 1;
     }
     vals
 }
 
+fn json_extract_obj_array<'a>(s: &'a str, key: &str) -> Vec<&'a str> {
+    let Some(arr) = json_extract_array(s, key) else {
+        return Vec::new();
+    };
+    let mut objs = Vec::new();
+    let bytes = arr.as_bytes();
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let Some((_, next)) = json_parse_string_at(arr, i) else {
+                    break;
+                };
+                i = next;
+            }
+            b'{' => {
+                let Some(obj) = json_slice_balanced(arr, i, b'{', b'}') else {
+                    break;
+                };
+                objs.push(obj);
+                i += obj.len();
+            }
+            _ => i += 1,
+        }
+    }
+    objs
+}
+
 fn parse_tier_runner_line(line: &str) -> OracleBatchEntry {
     let status = json_extract_str(line, "status").unwrap_or_else(|| "parse-error".to_string());
-    let decoded_slice = line
-        .find("\"decoded\":")
-        .map(|i| &line[i..])
-        .unwrap_or(line);
-    let kind = json_extract_str(decoded_slice, "kind").unwrap_or_default();
-    let decoded = match kind.as_str() {
+    let tiers = json_extract_str_array(line, "tiers");
+    let decoded_obj = json_extract_object(line, "decoded").unwrap_or("");
+    let kind = json_extract_str(decoded_obj, "kind").unwrap_or_default();
+    let outcome = match kind.as_str() {
         "returned" => {
-            let vals = json_extract_str_array(decoded_slice, "values")
+            let vals = json_extract_str_array(decoded_obj, "values")
                 .into_iter()
                 .map(|s| ScalarVal::from_oracle_str(&s))
                 .collect();
             ExecOutcome::Returned(vals)
         }
-        "exception" => ExecOutcome::Exception,
+        "exception" => {
+            let vals = json_extract_str_array(decoded_obj, "values")
+                .into_iter()
+                .map(|s| ScalarVal::from_oracle_str(&s))
+                .collect();
+            ExecOutcome::Exception(vals)
+        }
+        "error" => {
+            let err_kind = json_extract_str(decoded_obj, "err_kind");
+            let trap_code = json_extract_str(decoded_obj, "trap_code");
+            let msg = json_extract_str(decoded_obj, "message");
+            if let Some(tk) =
+                TrapKind::from_oracle(err_kind.as_deref(), trap_code.as_deref(), msg.as_deref())
+            {
+                ExecOutcome::Trap(tk, msg.unwrap_or_else(|| format!("{tk:?}")))
+            } else {
+                ExecOutcome::Unexpected(format!(
+                    "oracle non-trap error (err_kind={err_kind:?}, trap_code={trap_code:?}, msg={msg:?})"
+                ))
+            }
+        }
         other => {
-            let msg =
-                json_extract_str(decoded_slice, "message").unwrap_or_else(|| other.to_string());
-            ExecOutcome::Trap(msg)
+            let msg = json_extract_str(decoded_obj, "message");
+            ExecOutcome::Unexpected(format!(
+                "unexpected oracle outcome kind `{other}` (msg={msg:?})"
+            ))
         }
     };
+
+    let mut memory_hashes = Vec::new();
+    for obj in json_extract_obj_array(decoded_obj, "memories") {
+        if let (Some(name), Some(len), Some(hash_str)) = (
+            json_extract_str(obj, "name"),
+            json_extract_usize(obj, "len"),
+            json_extract_str(obj, "hash"),
+        ) && let Some(hex) = hash_str.strip_prefix("0x")
+            && let Ok(hash) = u64::from_str_radix(hex, 16)
+        {
+            memory_hashes.push((name, len, hash));
+        }
+    }
+    memory_hashes.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut global_vals = Vec::new();
+    for obj in json_extract_obj_array(decoded_obj, "globals") {
+        if let (Some(name), Some(val_str)) = (
+            json_extract_str(obj, "name"),
+            json_extract_str(obj, "value"),
+        ) {
+            global_vals.push((name, ScalarVal::from_oracle_str(&val_str)));
+        }
+    }
+    global_vals.sort_by(|a, b| a.0.cmp(&b.0));
+
     OracleBatchEntry {
         status,
-        decoded,
+        tiers,
+        decoded: HostSnapshot {
+            outcome,
+            memory_hashes,
+            global_vals,
+            inc_gc_slices_during_call: 0,
+            inc_gc_sweep_slices_during_call: 0,
+            inc_gc_total_slices: 0,
+            inc_gc_total_sweep_slices: 0,
+        },
         raw_line: line.to_string(),
     }
+}
+
+fn verify_oracle_tiers(tiers: &[String], raw_line: &str) -> Result<(), String> {
+    let has_decoded = tiers.iter().any(|t| t == "decoded");
+    let has_register = tiers.iter().any(|t| t == "register");
+    if !has_decoded || !has_register {
+        return Err(format!(
+            "oracle tier_runner must run both `decoded` and `register` tiers, got {tiers:?} (raw: {raw_line})"
+        ));
+    }
+    Ok(())
 }
 
 fn run_oracle_batch(wasm_paths: &[PathBuf]) -> Vec<OracleBatchEntry> {
@@ -2175,32 +2567,147 @@ fn run_aot_host(
     let run = inst
         .get_func(&mut store, "run")
         .ok_or_else(|| "missing export `run`".to_string())?;
+    // When testing incremental GC, seed Old Space with a live 12-node linked list plus 12 dead
+    // sibling structs and kick off an initial incremental mark slice BEFORE invoking guest Wasm
+    // so every Minor GC during guest execution (including inside suspended continuations and
+    // exception catch blocks) drives REAL incremental marking, STW Remark, and incremental sweep
+    // slices while guest roots are live!
+    let mut seeded_chain = None;
+    let mut slices_before_call = 0u64;
+    let mut sweep_slices_before_call = 0u64;
+    if incremental_gc {
+        let node_ty = StructType::new(
+            &engine,
+            [
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+            ],
+        )
+        .map_err(|e| format!("seed StructType: {e}"))?;
+        let node_pre = StructRefPre::new(&store, node_ty);
+        let head = {
+            let mut scope = RootScope::new(&mut store);
+            let mut cur_val = Val::AnyRef(None);
+            let mut dead_keepers = Vec::new();
+            for i in (0..12i64).rev() {
+                let n = StructRef::new(&mut scope, &node_pre, &[Val::I64(i), cur_val])
+                    .map_err(|e| format!("seed live node: {e}"))?;
+                cur_val = n.to_anyref().into();
+                let d = StructRef::new(
+                    &mut scope,
+                    &node_pre,
+                    &[Val::I64(1000 + i), Val::AnyRef(None)],
+                )
+                .map_err(|e| format!("seed dead node: {e}"))?;
+                dead_keepers.push(
+                    d.to_owned_rooted(&mut scope)
+                        .map_err(|e| format!("root dead node: {e}"))?,
+                );
+            }
+            let head = match cur_val {
+                Val::AnyRef(Some(r)) => r
+                    .as_struct(&scope)
+                    .map_err(|e| format!("as_struct: {e}"))?
+                    .ok_or_else(|| "seed head not struct".to_string())?
+                    .to_owned_rooted(&mut scope)
+                    .map_err(|e| format!("root head: {e}"))?,
+                _ => return Err("seed head missing".to_string()),
+            };
+            drop(scope);
+            // Promote both live chain and dead siblings into Old Space, then drop dead siblings.
+            store.gc(None).map_err(|e| format!("seed gc: {e}"))?;
+            drop(dead_keepers);
+            head
+        };
+        let done = store
+            .gc_incremental_step(4)
+            .map_err(|e| format!("initial gc_incremental_step: {e}"))?;
+        if done || !store.gc_incremental_active() {
+            return Err(
+                "expected initial gc_incremental_step(4) to leave marking active".to_string(),
+            );
+        }
+        slices_before_call = store.gc_incremental_slices();
+        sweep_slices_before_call = store.gc_incremental_sweep_slices();
+        seeded_chain = Some(head);
+    }
+
     let res_len = run.ty(&store).results().len();
     let mut results = vec![Val::I32(0); res_len];
     let outcome = match run.call(&mut store, &[], &mut results) {
-        Ok(()) => ExecOutcome::Returned(results.into_iter().map(ScalarVal::from_host).collect()),
+        Ok(()) => ExecOutcome::Returned(
+            results
+                .into_iter()
+                .map(|v| ScalarVal::from_host(&store, v))
+                .collect(),
+        ),
         Err(e) => {
-            if store.take_pending_exception().is_some() {
-                ExecOutcome::Exception
+            if let Some(exn) = store.take_pending_exception() {
+                let tag = exn.tag(&store).map_err(|e| format!("exn.tag: {e}"))?;
+                let n_fields = tag.ty(&store).params().len();
+                let mut payload = Vec::with_capacity(n_fields);
+                for idx in 0..n_fields {
+                    let v = exn
+                        .field(&mut store, idx)
+                        .map_err(|e| format!("exn.field({idx}): {e}"))?;
+                    payload.push(ScalarVal::from_host(&store, v));
+                }
+                ExecOutcome::Exception(payload)
             } else {
-                ExecOutcome::Trap(e.to_string())
+                ExecOutcome::Trap(TrapKind::from_host_error(&e), e.to_string())
             }
         }
     };
 
-    // If incremental GC was enabled, finish any active mark/sweep cycle cleanly to stress-test it!
+    let inc_gc_slices_during_call = store
+        .gc_incremental_slices()
+        .saturating_sub(slices_before_call);
+    let inc_gc_sweep_slices_during_call = store
+        .gc_incremental_sweep_slices()
+        .saturating_sub(sweep_slices_before_call);
+
+    // If incremental GC was enabled, finish any active mark/sweep cycle cleanly and verify the
+    // seeded live chain survived both guest execution and incremental sweep intact!
     if incremental_gc {
         let mut steps = 0usize;
         while store.gc_incremental_active() {
             store
-                .gc_incremental_step(32)
+                .gc_incremental_step(4)
                 .map_err(|e| format!("gc_incremental_step: {e}"))?;
             steps += 1;
             if steps > 10_000 {
                 return Err("incremental GC failed to terminate".to_string());
             }
         }
+        if let Some(head) = seeded_chain {
+            let mut scope = RootScope::new(&mut store);
+            let mut cur = head.to_rooted(&mut scope);
+            for expected in 0..12i64 {
+                let got = cur
+                    .field(&mut scope, 0)
+                    .map_err(|e| format!("verify seed node {expected}: {e}"))?
+                    .i64();
+                if got != Some(expected) {
+                    return Err(format!(
+                        "seeded GC chain corrupted at node {expected}: got {got:?}"
+                    ));
+                }
+                if expected < 11 {
+                    cur = cur
+                        .field(&mut scope, 1)
+                        .map_err(|e| format!("verify seed next {expected}: {e}"))?
+                        .unwrap_anyref()
+                        .ok_or_else(|| format!("missing seed next at {expected}"))?
+                        .as_struct(&scope)
+                        .map_err(|e| format!("as_struct next {expected}: {e}"))?
+                        .ok_or_else(|| format!("seed next not struct at {expected}"))?;
+                }
+            }
+        }
     }
+
+    let inc_gc_total_slices = store.gc_incremental_slices();
+    let inc_gc_total_sweep_slices = store.gc_incremental_sweep_slices();
 
     let mut memory_hashes = Vec::new();
     let mut global_vals = Vec::new();
@@ -2229,14 +2736,20 @@ fn run_aot_host(
             }
         } else if is_glob && let Some(g) = inst.get_global(&mut store, &name) {
             let v = g.get(&mut store);
-            global_vals.push((name, ScalarVal::from_host(v)));
+            global_vals.push((name, ScalarVal::from_host(&store, v)));
         }
     }
+    memory_hashes.sort_by(|a, b| a.0.cmp(&b.0));
+    global_vals.sort_by(|a, b| a.0.cmp(&b.0));
 
     Ok(HostSnapshot {
         outcome,
         memory_hashes,
         global_vals,
+        inc_gc_slices_during_call,
+        inc_gc_sweep_slices_during_call,
+        inc_gc_total_slices,
+        inc_gc_total_sweep_slices,
     })
 }
 
@@ -2269,9 +2782,16 @@ fn evaluate_case(
     oracle: &OracleBatchEntry,
     run_inc_gc: bool,
 ) -> Result<(), String> {
+    verify_oracle_tiers(&oracle.tiers, &oracle.raw_line)?;
     if oracle.status != "ok" {
         return Err(format!(
             "[{label}] oracle (Decoded vs Register) failed: {}",
+            oracle.raw_line
+        ));
+    }
+    if let ExecOutcome::Unexpected(ref reason) = oracle.decoded.outcome {
+        return Err(format!(
+            "[{label}] unexpected oracle outcome: {reason} (raw: {})",
             oracle.raw_line
         ));
     }
@@ -2279,11 +2799,10 @@ fn evaluate_case(
     let pgo = build_pgo_profile_for_wasm(wasm);
 
     let snap_none = run_aot_host(wasm, OptLevel::None, false, None)?;
-    if !snap_none.outcome.matches(&oracle.decoded) {
+    if !snap_none.state_matches(&oracle.decoded) {
         return Err(format!(
-            "[{label}] mismatch Decoded vs AOT(None): decoded={} aot={}",
-            oracle.decoded.summary(),
-            snap_none.outcome.summary()
+            "[{label}] mismatch Decoded vs AOT(None): decoded={:?} aot={:?}",
+            oracle.decoded, snap_none
         ));
     }
 
@@ -2303,6 +2822,21 @@ fn evaluate_case(
 
     if run_inc_gc {
         let snap_inc = run_aot_host(wasm, OptLevel::Speed, true, None)?;
+        if snap_inc.inc_gc_total_slices == 0 || snap_inc.inc_gc_total_sweep_slices == 0 {
+            return Err(format!(
+                "[{label}] incremental GC did not execute mark+sweep slices (total={}, sweep={})",
+                snap_inc.inc_gc_total_slices, snap_inc.inc_gc_total_sweep_slices
+            ));
+        }
+        if label.starts_with("indirect_cont:")
+            && (snap_inc.inc_gc_slices_during_call == 0
+                || snap_inc.inc_gc_sweep_slices_during_call == 0)
+        {
+            return Err(format!(
+                "[{label}] continuation fuzz run did not execute incremental mark+sweep slices during suspended execution (during_call={}, sweep_during_call={})",
+                snap_inc.inc_gc_slices_during_call, snap_inc.inc_gc_sweep_slices_during_call
+            ));
+        }
         if !snap_inc.state_matches(&snap_none) {
             return Err(format!(
                 "[{label}] mismatch AOT(None) vs AOT(IncrementalGC): none={snap_none:?} inc={snap_inc:?}"
@@ -2400,6 +2934,259 @@ fn aot_diff_fuzz_family7_polymorphic_pgo_table64_stack_switching() {
     run_family_suite(Family::IndirectCont, 0x7007, 8);
 }
 
+/// Findings 6, 9, 10 regression: unit tests for quiet-NaN comparator rules, normalized trap
+/// categories, uncaught exception payload matching, unexpected oracle kind rejection, Cargo JSON
+/// artifact resolution, and required oracle tier verification.
+#[test]
+fn aot_diff_fuzz_comparator_quiet_nan_traps_exceptions_and_oracle_tiers() {
+    // Finding 10: Wasm quiet-NaN bit enforcement (sNaN MUST NOT equal qNaN!).
+    assert!(ScalarVal::F32(0x7fc0_0000).wasm_eq(&ScalarVal::F32(0xffc0_0001)));
+    assert!(!ScalarVal::F32(0x7f80_0001).wasm_eq(&ScalarVal::F32(0x7fc0_0000)));
+    assert!(!ScalarVal::F32(0x7f80_0001).wasm_eq(&ScalarVal::F32(0x7f80_0002)));
+    assert!(ScalarVal::F32(0x7f80_0001).wasm_eq(&ScalarVal::F32(0x7f80_0001)));
+    assert!(!ScalarVal::F32(0x0000_0000).wasm_eq(&ScalarVal::F32(0x8000_0000)));
+
+    assert!(ScalarVal::F64(0x7ff8_0000_0000_0000).wasm_eq(&ScalarVal::F64(0xfff8_0000_0000_0007)));
+    assert!(!ScalarVal::F64(0x7ff0_0000_0000_0001).wasm_eq(&ScalarVal::F64(0x7ff8_0000_0000_0000)));
+    assert!(!ScalarVal::F64(0x7ff0_0000_0000_0001).wasm_eq(&ScalarVal::F64(0x7ff0_0000_0000_0002)));
+    assert!(ScalarVal::F64(0x7ff0_0000_0000_0001).wasm_eq(&ScalarVal::F64(0x7ff0_0000_0000_0001)));
+
+    // Finding 6: Normalized trap categories and uncaught exception payload equality.
+    assert!(
+        ExecOutcome::Trap(TrapKind::IntegerDivisionByZero, "div0".into()).matches(
+            &ExecOutcome::Trap(TrapKind::IntegerDivisionByZero, "other".into())
+        )
+    );
+    assert!(
+        !ExecOutcome::Trap(TrapKind::IntegerDivisionByZero, "div0".into()).matches(
+            &ExecOutcome::Trap(TrapKind::MemoryOrArrayOutOfBounds, "oob".into())
+        )
+    );
+    assert!(
+        ExecOutcome::Exception(vec![ScalarVal::I32(42), ScalarVal::RefGc]).matches(
+            &ExecOutcome::Exception(vec![ScalarVal::I32(42), ScalarVal::RefGc])
+        )
+    );
+    assert!(
+        !ExecOutcome::Exception(vec![ScalarVal::I32(42)])
+            .matches(&ExecOutcome::Exception(vec![ScalarVal::I32(99)]))
+    );
+    assert!(
+        !ExecOutcome::Exception(vec![ScalarVal::I32(42)]).matches(&ExecOutcome::Exception(vec![]))
+    );
+
+    // Finding 6: Unexpected oracle outcome kinds MUST NOT be silently treated as Trap!
+    for bad_kind in [
+        "compile-error",
+        "instantiate-error",
+        "missing-export",
+        "suspended",
+    ] {
+        let line = format!(
+            "{{\"status\":\"ok\",\"tiers\":[\"decoded\",\"register\"],\"decoded\":{{\"kind\":\"{bad_kind}\",\"values\":[],\"err_kind\":\"Host\",\"trap_code\":null,\"message\":\"boom\",\"backtrace\":[],\"memories\":[],\"globals\":[]}},\"mismatches\":[]}}"
+        );
+        let entry = parse_tier_runner_line(&line);
+        assert!(
+            matches!(entry.decoded.outcome, ExecOutcome::Unexpected(_)),
+            "oracle kind `{bad_kind}` must parse as Unexpected, got {:?}",
+            entry.decoded.outcome
+        );
+        assert!(
+            !entry
+                .decoded
+                .outcome
+                .matches(&ExecOutcome::Trap(TrapKind::Other, "boom".into()))
+        );
+    }
+
+    // Finding 9: Oracle must report both `decoded` and `register` tiers.
+    assert!(verify_oracle_tiers(&["decoded".into(), "register".into()], "").is_ok());
+    assert!(verify_oracle_tiers(&["decoded".into()], "").is_err());
+    assert!(verify_oracle_tiers(&["register".into()], "").is_err());
+}
+
+/// Findings 6 & 7 end-to-end regression: verifies exported memory hashes, scalar globals,
+/// normalized trap categories (with pre-trap memory/global mutations), and uncaught exception
+/// payloads are compared directly against `Decoded` via `tier_runner`.
+#[test]
+fn aot_diff_fuzz_verifies_memory_globals_traps_and_exception_payloads_against_decoded() {
+    // 1. Module mutating exported memory + globals before returning normally.
+    let mod_return = {
+        let types = vec![1, 0x60, 0, 1, 0x7e];
+        let funcs = vec![1, 0];
+        let mems = vec![1, 0x00, 1];
+        let globals = vec![1, 0x7e, 1, 0x42, 0, 0x0b];
+        let mut exps = vec![3];
+        push_export(&mut exps, "run", 0, 0);
+        push_export(&mut exps, "mem0", 2, 0);
+        push_export(&mut exps, "g_out", 3, 0);
+        let mut body = Vec::new();
+        // mem0[16] = 0x1122334455667788; g_out = 12345; return 12345
+        emit_i32(&mut body, 16);
+        emit_i64(&mut body, 0x1122_3344_5566_7788u64 as i64);
+        body.extend_from_slice(&[0x37, 3, 0]);
+        emit_i64(&mut body, 12_345);
+        body.extend_from_slice(&[0x24, 0]);
+        emit_i64(&mut body, 12_345);
+        let mut code = vec![1];
+        code.extend_from_slice(&func_body(&[], &body));
+        wasm_mod(&[
+            sec(1, &types),
+            sec(3, &funcs),
+            sec(5, &mems),
+            sec(6, &globals),
+            sec(7, &exps),
+            sec(10, &code),
+        ])
+    };
+
+    // 2. Module mutating exported memory + global BEFORE trapping with `IntegerDivisionByZero`.
+    let mod_trap = {
+        let types = vec![1, 0x60, 0, 1, 0x7e];
+        let funcs = vec![1, 0];
+        let mems = vec![1, 0x00, 1];
+        let globals = vec![1, 0x7e, 1, 0x42, 0, 0x0b];
+        let mut exps = vec![3];
+        push_export(&mut exps, "run", 0, 0);
+        push_export(&mut exps, "mem0", 2, 0);
+        push_export(&mut exps, "g_out", 3, 0);
+        let mut body = Vec::new();
+        emit_i32(&mut body, 32);
+        emit_i64(&mut body, 0x55aa_55aa_1234_5678u64 as i64);
+        body.extend_from_slice(&[0x37, 3, 0]);
+        emit_i64(&mut body, 777);
+        body.extend_from_slice(&[0x24, 0]);
+        // i64.div_s(1, 0) -> IntegerDivisionByZero
+        body.extend_from_slice(&[0x42, 1, 0x42, 0, 0x7f]);
+        let mut code = vec![1];
+        code.extend_from_slice(&func_body(&[], &body));
+        wasm_mod(&[
+            sec(1, &types),
+            sec(3, &funcs),
+            sec(5, &mems),
+            sec(6, &globals),
+            sec(7, &exps),
+            sec(10, &code),
+        ])
+    };
+
+    // 3. Module mutating exported global BEFORE throwing an uncaught exception with (i32, i64).
+    let mod_exn = {
+        let types = vec![2, 0x60, 0, 1, 0x7e, 0x60, 2, 0x7f, 0x7e, 0];
+        let funcs = vec![1, 0];
+        let tags = vec![1, 0x00, 1];
+        let globals = vec![1, 0x7e, 1, 0x42, 0, 0x0b];
+        let mut exps = vec![2];
+        push_export(&mut exps, "run", 0, 0);
+        push_export(&mut exps, "g_out", 3, 0);
+        let mut body = Vec::new();
+        emit_i64(&mut body, 555);
+        body.extend_from_slice(&[0x24, 0]);
+        emit_i32(&mut body, -42);
+        emit_i64(&mut body, 987_654_321);
+        body.extend_from_slice(&[0x08, 0, 0x42, 0]);
+        let mut code = vec![1];
+        code.extend_from_slice(&func_body(&[], &body));
+        wasm_mod(&[
+            sec(1, &types),
+            sec(3, &funcs),
+            sec(13, &tags),
+            sec(6, &globals),
+            sec(7, &exps),
+            sec(10, &code),
+        ])
+    };
+
+    let tmp_dir = env::temp_dir().join(format!("wtime-aot-diff-state-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let p_ret = tmp_dir.join("ret.wasm");
+    let p_trap = tmp_dir.join("trap.wasm");
+    let p_exn = tmp_dir.join("exn.wasm");
+    fs::write(&p_ret, &mod_return).unwrap();
+    fs::write(&p_trap, &mod_trap).unwrap();
+    fs::write(&p_exn, &mod_exn).unwrap();
+
+    let mut entries = run_oracle_batch(&[p_ret, p_trap, p_exn]);
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    // 1. Normal return matches Decoded on return value, memory hash, AND global!
+    assert_eq!(entries[0].decoded.memory_hashes.len(), 1);
+    assert_eq!(entries[0].decoded.memory_hashes[0].0, "mem0");
+    assert_eq!(entries[0].decoded.memory_hashes[0].1, 65_536);
+    assert_eq!(
+        entries[0].decoded.global_vals,
+        vec![("g_out".to_string(), ScalarVal::I64(12_345))]
+    );
+    evaluate_case("state_return", &mod_return, &entries[0], false).unwrap();
+
+    // Corrupting oracle memory hash MUST be detected by `evaluate_case`!
+    let mut bad_mem = OracleBatchEntry {
+        status: entries[0].status.clone(),
+        tiers: entries[0].tiers.clone(),
+        decoded: entries[0].decoded.clone(),
+        raw_line: entries[0].raw_line.clone(),
+    };
+    bad_mem.decoded.memory_hashes[0].2 ^= 1;
+    assert!(
+        evaluate_case("state_return_bad_mem", &mod_return, &bad_mem, false).is_err(),
+        "corrupted memory hash vs Decoded must fail evaluate_case"
+    );
+
+    // Corrupting oracle global value MUST be detected by `evaluate_case`!
+    let mut bad_glob = OracleBatchEntry {
+        status: entries[0].status.clone(),
+        tiers: entries[0].tiers.clone(),
+        decoded: entries[0].decoded.clone(),
+        raw_line: entries[0].raw_line.clone(),
+    };
+    bad_glob.decoded.global_vals[0].1 = ScalarVal::I64(99_999);
+    assert!(
+        evaluate_case("state_return_bad_glob", &mod_return, &bad_glob, false).is_err(),
+        "corrupted global value vs Decoded must fail evaluate_case"
+    );
+
+    // 2. Trap matches Decoded on normalized trap category AND pre-trap memory/global state!
+    assert!(matches!(
+        entries[1].decoded.outcome,
+        ExecOutcome::Trap(TrapKind::IntegerDivisionByZero, _)
+    ));
+    assert_eq!(entries[1].decoded.memory_hashes.len(), 1);
+    assert_eq!(
+        entries[1].decoded.global_vals,
+        vec![("g_out".to_string(), ScalarVal::I64(777))]
+    );
+    evaluate_case("state_trap", &mod_trap, &entries[1], false).unwrap();
+
+    // Wrong trap category MUST fail `evaluate_case`!
+    entries[1].decoded.outcome =
+        ExecOutcome::Trap(TrapKind::MemoryOrArrayOutOfBounds, "fake".into());
+    assert!(
+        evaluate_case("state_trap_wrong_code", &mod_trap, &entries[1], false).is_err(),
+        "mismatched trap category vs Decoded must fail evaluate_case"
+    );
+
+    // 3. Uncaught exception matches Decoded on exact payload values AND pre-throw global!
+    assert!(matches!(
+        &entries[2].decoded.outcome,
+        ExecOutcome::Exception(vals)
+            if vals == &[ScalarVal::I32(-42), ScalarVal::I64(987_654_321)]
+    ));
+    assert_eq!(
+        entries[2].decoded.global_vals,
+        vec![("g_out".to_string(), ScalarVal::I64(555))]
+    );
+    evaluate_case("state_exn", &mod_exn, &entries[2], false).unwrap();
+
+    // Wrong uncaught exception payload MUST fail `evaluate_case`!
+    entries[2].decoded.outcome =
+        ExecOutcome::Exception(vec![ScalarVal::I32(-42), ScalarVal::I64(0)]);
+    assert!(
+        evaluate_case("state_exn_wrong_payload", &mod_exn, &entries[2], false).is_err(),
+        "mismatched uncaught exception payload vs Decoded must fail evaluate_case"
+    );
+}
+
 // =========================================================================
 // CLI Batch Driver for `tools/checks/fuzz_aot.py`
 // =========================================================================
@@ -2472,7 +3259,7 @@ fn aot_diff_fuzz_batch_driver() {
                 out_lines.push_str(&format!(
                     "{{\"status\":\"ok\",\"family\":{},\"decoded\":{}}}\n",
                     json_escape(family),
-                    json_escape(&oracle.decoded.summary())
+                    json_escape(&oracle.decoded.outcome.summary())
                 ));
             }
             Err(msg) => {
@@ -2485,7 +3272,7 @@ fn aot_diff_fuzz_batch_driver() {
                     "{{\"status\":{},\"family\":{},\"decoded\":{},\"error\":{}}}\n",
                     json_escape(status),
                     json_escape(family),
-                    json_escape(&oracle.decoded.summary()),
+                    json_escape(&oracle.decoded.outcome.summary()),
                     json_escape(&msg)
                 ));
             }

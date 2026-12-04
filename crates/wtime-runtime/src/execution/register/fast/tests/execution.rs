@@ -6885,3 +6885,134 @@ fn fast_register_table_grow_and_fill_zero_bail_parity() {
         );
     }
 }
+
+/// Finding 5 regression: a 32-bit table with no declared maximum MUST enforce the Wasm `u32::MAX`
+/// upper bound BEFORE attempting reservation in BOTH `Decoded` and `Register` tiers.
+#[test]
+fn table32_grow_enforces_u32_max_bound_in_decoded_and_register() {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    let sec = |out: &mut Vec<u8>, id: u8, payload: &[u8]| {
+        out.push(id);
+        let mut n = payload.len();
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+    };
+    // Type 0: (i32) -> i32, Type 1: () -> i32
+    sec(&mut wasm, 1, &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 0, 1, 0x7f]);
+    // Func 0: grow, Func 1: size
+    sec(&mut wasm, 3, &[2, 0, 1]);
+    // Table 0: funcref, table32 (flags=0x00), min=2, max=None (unbounded!)
+    sec(&mut wasm, 4, &[1, 0x70, 0x00, 2]);
+    // Exports: "grow" -> func 0, "size" -> func 1
+    let mut exps = vec![2];
+    exps.push(4);
+    exps.extend_from_slice(b"grow");
+    exps.extend_from_slice(&[0x00, 0]);
+    exps.push(4);
+    exps.extend_from_slice(b"size");
+    exps.extend_from_slice(&[0x00, 1]);
+    sec(&mut wasm, 7, &exps);
+    // Code:
+    //   f0: ref.null func; local.get 0; table.grow 0; end
+    //   f1: table.size 0; end
+    let f0 = [0x00, 0xd0, 0x70, 0x20, 0x00, 0xfc, 0x0f, 0x00, 0x0b];
+    let f1 = [0x00, 0xfc, 0x10, 0x00, 0x0b];
+    let mut code = vec![2];
+    code.push(f0.len() as u8);
+    code.extend_from_slice(&f0);
+    code.push(f1.len() as u8);
+    code.extend_from_slice(&f1);
+    sec(&mut wasm, 10, &code);
+
+    for policy in [ExecutionPolicy::Decoded, ExecutionPolicy::Register] {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        // Raise host limits above `u32::MAX` so ONLY the table32 `u32::MAX` spec cap blocks growth!
+        cfg.limits.max_table_elements = u64::MAX;
+        cfg.limits.max_store_table_elements = u64::MAX;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..2 {
+                assert!(is_admitted(&m, b), "body {b} must be admitted");
+                let ff = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "table32 grow/size body {b} must not bail"
+                );
+            }
+        }
+        let mut st = Store::new(&eng);
+        let ins = Linker::new(&eng).instantiate(&mut st, &m).unwrap();
+        let f_grow = match ins.export(&st, "grow").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_size = match ins.export(&st, "size").unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+
+        // Initial size is 2.
+        assert_eq!(
+            st.invoke(f_size, &[]).unwrap(),
+            RunOutcome::Returned(vec![Value::I32(2)])
+        );
+        let initial_cap = st.tabs[0].values.capacity();
+
+        // Growing by `u32::MAX` (2 + 4_294_967_295 = 4_294_967_297 > u32::MAX) MUST return -1!
+        assert_eq!(
+            st.invoke(f_grow, &[Value::I32(u32::MAX as i32)]).unwrap(),
+            RunOutcome::Returned(vec![Value::I32(-1)]),
+            "table32 grow by u32::MAX must fail under {policy:?}"
+        );
+        // Growing by `u32::MAX - 1` (2 + 4_294_967_294 = 2^32) MUST also return -1 without wrapping!
+        assert_eq!(
+            st.invoke(f_grow, &[Value::I32((u32::MAX - 1) as i32)])
+                .unwrap(),
+            RunOutcome::Returned(vec![Value::I32(-1)]),
+            "table32 grow to 2^32 must fail under {policy:?}"
+        );
+        assert_eq!(
+            st.invoke(f_size, &[]).unwrap(),
+            RunOutcome::Returned(vec![Value::I32(2)])
+        );
+        assert_eq!(
+            st.tabs[0].values.capacity(),
+            initial_cap,
+            "rejected table32 growth must not attempt host allocation"
+        );
+
+        // Small valid grow succeeds (2 -> 5), then growing by `u32::MAX - 4` (5 + u32::MAX - 4 = 2^32) fails!
+        assert_eq!(
+            st.invoke(f_grow, &[Value::I32(3)]).unwrap(),
+            RunOutcome::Returned(vec![Value::I32(2)])
+        );
+        assert_eq!(
+            st.invoke(f_size, &[]).unwrap(),
+            RunOutcome::Returned(vec![Value::I32(5)])
+        );
+        assert_eq!(
+            st.invoke(f_grow, &[Value::I32((u32::MAX - 4) as i32)])
+                .unwrap(),
+            RunOutcome::Returned(vec![Value::I32(-1)]),
+            "table32 grow past u32::MAX from size 5 must fail under {policy:?}"
+        );
+        assert_eq!(
+            st.invoke(f_size, &[]).unwrap(),
+            RunOutcome::Returned(vec![Value::I32(5)])
+        );
+    }
+}
