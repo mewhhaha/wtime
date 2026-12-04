@@ -6,8 +6,8 @@ use super::gc::{
 };
 use super::moves::{MoveLoc, emit_parallel_moves};
 use super::{
-    CTX_REG, ColdCode, Fragment, FragmentOffset, LowerA64, SFP1, SGP1, SGP2, SGP3, StartupCode,
-    emit_load_off, emit_store_off,
+    CTX_REG, ColdCode, Fragment, FragmentEhRange, FragmentOffset, LowerA64, SFP1, SGP1, SGP2, SGP3,
+    StartupCode, emit_load_off, emit_store_off,
 };
 use crate::aarch64::asm::{A64Asm, Cond, Label, Reg};
 use crate::aarch64::regalloc::{A64AbiSlot, A64AllocResult, A64Loc, layout_args};
@@ -20,6 +20,19 @@ use crate::x64::{
 };
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+
+/// Exact epilogue instruction offsets recorded for DWARF `.eh_frame` CFI transitions.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EpilogueCfi {
+    /// Offset immediately before `ldp x29, x30` / `ldr x29; ldr x30` when `alloc.has_calls`.
+    pub pre_fp_lr_restore: Option<u32>,
+    /// Offset immediately after restoring callee-saved registers and `x29`/`x30`, before `add sp`.
+    pub post_reg_restore: u32,
+    /// Optional intermediate `(code_off, remaining_cfa_offset)` inside a 2-instruction `add sp`.
+    pub mid_sp_restore: Option<(u32, u32)>,
+    /// Offset immediately after `add sp, sp, #frame_size`, right before `ret`.
+    pub post_sp_restore: u32,
+}
 
 #[derive(Clone, Copy)]
 struct FragmentLabel {
@@ -228,6 +241,8 @@ impl FunctionAssembly {
                     asm: self.active,
                     branches,
                     jump_tables,
+                    entry_eh_ranges: Vec::new(),
+                    eh_ranges: Vec::new(),
                 }),
             ))
         } else {
@@ -749,13 +764,14 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         .clone()
         .filter(|&(_, bid)| trap_block_codes[bid as usize].is_none())
         .peekable();
+    let mut entry_epilogue_cfi: Option<EpilogueCfi> = None;
     for (fragment, bid) in order {
         if fragment != l.asm.fragment {
-            let ep = l.epilogue_ok_lbl();
-            l.asm.bind(ep);
-            l.emit_epilogue_body();
             l.flush_gc_stubs()?;
             l.finish_restore_ctx_stub();
+            let ep = l.epilogue_ok_lbl();
+            l.asm.bind(ep);
+            entry_epilogue_cfi = Some(l.emit_epilogue_body());
             l.asm.start_cold();
         }
         if trap_block_codes[bid as usize].is_some() {
@@ -916,9 +932,11 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         l.asm.b(l.bb_labels[target_bb as usize]);
     }
 
-    // 3b. Emit cold out-of-line GC collect stubs, per-function bump helpers, and card-mark stubs
-    //     BEFORE trap stubs so any newly requested `TRAP_ALLOC_FAILED` label gets bound below.
+    // 3b. Emit cold out-of-line GC collect stubs, per-function bump helpers, card-mark stubs,
+    //     and shared context-restore stub BEFORE trap stubs/epilogues so all framed helpers stay
+    //     inside the framed region and any newly requested `TRAP_ALLOC_FAILED` label is bound below.
     l.flush_gc_stubs()?;
+    l.finish_restore_ctx_stub();
 
     // 4. Emit epilogues & cold trap stubs.
     let has_trap_epilogue = l.epilogue_trap.is_some()
@@ -933,8 +951,9 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         && let Some(ep) = l.epilogue_ok
     {
         l.asm.bind(ep);
-        l.emit_epilogue_body();
+        let _ = l.emit_epilogue_body();
     }
+    let mut cold_epilogue_cfi: Option<EpilogueCfi> = None;
     if has_trap_epilogue {
         let ep_trap = l.epilogue_trap_lbl();
         let n_traps = l.trap_stubs.len();
@@ -959,9 +978,11 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
             l.asm.bind(ep);
         }
         l.asm.bind(ep_trap);
-        l.emit_epilogue_body();
+        let ep_cfi = l.emit_epilogue_body();
+        if split {
+            cold_epilogue_cfi = Some(ep_cfi);
+        }
     }
-    l.finish_restore_ctx_stub();
     // The prologue trap runs before the frame exists; explicit Trap(CALL_STACK)
     // instructions still need the regular framed trap epilogue.
     let mut cold_stack_trap_off: Option<u32> = None;
@@ -983,10 +1004,12 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         l.asm.ret();
     }
 
+    let frame_size = l.frame_size;
+    let has_frame_rules = l.frame_size > 0 || l.alloc.has_calls;
     let (mut asm, mut cold) = l.asm.finish()?;
     if layout.debug_info {
         if let Some(ref mut cold_code) = cold {
-            let mut cold_actions: Vec<UnwindAction> = dbg_actions
+            let cold_base_actions: Vec<UnwindAction> = dbg_actions
                 .iter()
                 .copied()
                 .map(|mut act| {
@@ -994,15 +1017,27 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
                     act
                 })
                 .collect();
-            if let Some(pos) = cold_stack_trap_off {
-                cold_actions.push(UnwindAction::DefCfa {
-                    code_off: pos,
-                    dwarf_reg: 31,
-                    cfa_offset: 0,
-                });
-            }
+            let cold_len = cold_code.asm.code.len() as u32;
+            cold_code.eh_ranges = build_fragment_eh_ranges(
+                cold_base_actions.clone(),
+                0,
+                frame_size,
+                has_frame_rules,
+                cold_epilogue_cfi,
+                cold_stack_trap_off,
+                cold_len,
+            );
+            cold_code.entry_eh_ranges = build_fragment_eh_ranges(
+                dbg_actions.clone(),
+                prologue_end_off,
+                frame_size,
+                has_frame_rules,
+                entry_epilogue_cfi,
+                None,
+                asm.code.len() as u32,
+            );
             cold_code.asm.debug_info = Some(FnDebugInfo {
-                unwind_actions: cold_actions,
+                unwind_actions: cold_base_actions,
                 prologue_end_off: 0,
             });
         }
@@ -1020,6 +1055,108 @@ pub(in crate::aarch64) fn lower_ir_to_aarch64_with_startup(
         output.cold = cold;
     }
     Ok(asm)
+}
+
+/// Builds contiguous, non-overlapping `.eh_frame` FDE ranges for an AArch64 fragment so that:
+/// 1. The framed body switches `CFA` to `sp + frame_size` immediately BEFORE `ldp x29, x30`
+///    overwrites caller `x29`.
+/// 2. The post-restore epilogue tail starts a fresh FDE immediately AFTER `ldp x29, x30` and
+///    callee-saved restores (resetting `x29`/`x30`/callee-saved rules to CIE initial in-register
+///    rules) and updates `CFA` from `sp + frame_size` down to `sp + 0` across `add sp` before `ret`.
+/// 3. Any trailing pre-frame stack-limit trap stub (`mov w16, #TRAP_CALL_STACK; ret`) gets its
+///    own FDE with pure CIE entry rules (`CFA = sp + 0`, no saved `x29`/`x30` slot rules).
+fn build_fragment_eh_ranges(
+    mut base_actions: Vec<UnwindAction>,
+    prologue_end_off: u32,
+    frame_size: i32,
+    has_frame_rules: bool,
+    epilogue: Option<EpilogueCfi>,
+    stack_trap_off: Option<u32>,
+    code_len: u32,
+) -> Vec<FragmentEhRange> {
+    if code_len == 0 {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let framed_region_end = stack_trap_off.unwrap_or(code_len).min(code_len);
+
+    if has_frame_rules && let Some(ep) = epilogue {
+        let split_off = ep.post_reg_restore.min(framed_region_end);
+        if split_off > 0 {
+            if let Some(pre_fp_lr) = ep.pre_fp_lr_restore {
+                base_actions.push(UnwindAction::DefCfa {
+                    code_off: pre_fp_lr.min(split_off),
+                    dwarf_reg: 31,
+                    cfa_offset: frame_size as u32,
+                });
+            }
+            ranges.push(FragmentEhRange {
+                start_off: 0,
+                end_off: split_off,
+                info: Some(FnDebugInfo {
+                    unwind_actions: base_actions,
+                    prologue_end_off,
+                }),
+            });
+        }
+        if split_off < framed_region_end {
+            let mut ep_actions = Vec::new();
+            if frame_size > 0 {
+                let fs = frame_size as u32;
+                let tail_len = framed_region_end - split_off;
+                if ep.post_sp_restore > split_off {
+                    ep_actions.push(UnwindAction::DefCfaOffset {
+                        code_off: 0,
+                        cfa_offset: fs,
+                    });
+                    if let Some((mid_off, rem)) = ep.mid_sp_restore
+                        && mid_off > split_off
+                        && mid_off < ep.post_sp_restore
+                    {
+                        ep_actions.push(UnwindAction::DefCfaOffset {
+                            code_off: (mid_off - split_off).min(tail_len),
+                            cfa_offset: rem,
+                        });
+                    }
+                    ep_actions.push(UnwindAction::DefCfaOffset {
+                        code_off: (ep.post_sp_restore - split_off).min(tail_len),
+                        cfa_offset: 0,
+                    });
+                }
+            }
+            let info = (!ep_actions.is_empty()).then_some(FnDebugInfo {
+                unwind_actions: ep_actions,
+                prologue_end_off: 0,
+            });
+            ranges.push(FragmentEhRange {
+                start_off: split_off,
+                end_off: framed_region_end,
+                info,
+            });
+        }
+    } else if framed_region_end > 0 {
+        let info = (!base_actions.is_empty() || prologue_end_off > 0).then_some(FnDebugInfo {
+            unwind_actions: base_actions,
+            prologue_end_off,
+        });
+        ranges.push(FragmentEhRange {
+            start_off: 0,
+            end_off: framed_region_end,
+            info,
+        });
+    }
+
+    if let Some(st_off) = stack_trap_off
+        && st_off < code_len
+    {
+        ranges.push(FragmentEhRange {
+            start_off: st_off,
+            end_off: code_len,
+            info: None,
+        });
+    }
+
+    ranges
 }
 
 /// Picks an unused callee-saved GP register from `X23..=X19` to hold

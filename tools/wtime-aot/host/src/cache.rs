@@ -3,19 +3,28 @@
 //! Security and durability properties:
 //! - Deterministic SHA-256 cache key covering the full Engine configuration fingerprint
 //!   (optimization level, security/Spectre mitigations, guard pages, fuel, epoch interruption,
-//!   PGO profile, cross-module inlines, debug info, incremental GC, stack switching, Wasm
-//!   features, host ISA, and compiler build salt), `STORE_ABI_VERSION`, target triple, context
-//!   restore policy, placement order, and raw Wasm bytes.
-//! - Directory hardening: enforces `0o700` owner-only permissions on Unix, rejects symlinks
-//!   via `O_NOFOLLOW` / `symlink_metadata`, and anchors all file operations to a verified open
-//!   directory descriptor (`openat` / `renameat` / `unlinkat`) on Unix to eliminate TOCTOU races.
+//!   full `WTPGO2` PGO profile including polymorphic targets, edge weights, and `hot_threshold`,
+//!   cross-module inlines, debug info, incremental GC, stack switching, Wasm features, host ISA,
+//!   and compiler build salt), `STORE_ABI_VERSION`, target triple, context restore policy,
+//!   placement order, and raw Wasm bytes.
+//! - Directory hardening on Unix: normalizes trailing path separators and terminal `.` components
+//!   before validation, enforces `0o700` owner-only permissions, rejects symlinks via
+//!   `symlink_metadata` + `O_NOFOLLOW | O_DIRECTORY`, and anchors all file operations to a verified
+//!   open directory descriptor (`openat` / `renameat` / `unlinkat`) to eliminate TOCTOU races.
 //! - Integrity verification: every `.wtaot` artifact carries a 120-byte header with magic
 //!   `"WTAOTC01"`, format version, `STORE_ABI_VERSION`, 32-byte engine config fingerprint,
-//!   32-byte cache key, and 32-byte SHA-256 digest over the serialized `WTMS0002` payload.
+//!   32-byte cache key, and 32-byte SHA-256 digest over the serialized `WTMS0002` payload, with a
+//!   strict 512 MiB cap enforced on both bounded streaming reads and envelope publication.
 //! - Corrupt, tampered, symlinked, or mismatched cache entries are rejected without loading and
 //!   automatically recovered by clean recompilation + atomic read-only (`0o444`) replacement.
+//! - Non-Unix platforms (including Windows): on-disk cache loading and publication are currently
+//!   disabled/bypassed cleanly (lookup returns `Ok(None)` and store is a `Ok(())` no-op) until
+//!   private directory ACL verification, handle-relative reparse-point-free open, and atomic
+//!   replacement are implemented, ensuring `unsafe Module::deserialize` is never called on
+//!   unverified path-opened files and eliminating delete-before-rename windows.
 
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::atomic::AtomicU64;
 
 use sha2::{Digest, Sha256};
@@ -26,15 +35,20 @@ use crate::error::Result;
 use crate::module::{Module, compile_wasm_so, host_cache_salt};
 
 /// On-disk artifact cache envelope magic (`"WTAOTC01"`).
+#[cfg(any(unix, test))]
 const CACHE_MAGIC: [u8; 8] = *b"WTAOTC01";
 /// Current `.wtaot` envelope format version.
+#[cfg(any(unix, test))]
 const CACHE_FORMAT_VERSION: u32 = 1;
 /// Fixed header byte size:
 /// `magic(8) + version(4) + abi(4) + engine_fp(32) + cache_key(32) + payload_sha256(32) + payload_len(8) = 120`.
+#[cfg(any(unix, test))]
 const CACHE_HEADER_LEN: usize = 8 + 4 + 4 + 32 + 32 + 32 + 8;
-/// Defensive upper bound on a cached `.wtaot` file read into memory (512 MiB).
-const MAX_CACHED_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+/// Defensive upper bound on a cached `.wtaot` artifact (512 MiB), enforced on both reads and writes.
+#[cfg(any(unix, test))]
+const MAX_CACHED_ARTIFACT_BYTES: usize = 512 * 1024 * 1024;
 
+#[cfg(unix)]
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn target_triple() -> String {
@@ -46,7 +60,7 @@ fn target_triple() -> String {
 pub(crate) fn engine_config_fingerprint(engine: &Engine) -> [u8; 32] {
     let c = engine.config();
     let mut h = Sha256::new();
-    h.update(b"WTIME-AOT-ARTIFACT-CACHE-FP-V1\0");
+    h.update(b"WTIME-AOT-ARTIFACT-CACHE-FP-V2\0");
     h.update(STORE_ABI_VERSION.to_le_bytes());
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update([0u8]);
@@ -127,13 +141,50 @@ pub(crate) fn engine_config_fingerprint(engine: &Engine) -> [u8; 32] {
         ModuleVersionStrategy::None => h.update([2u8]),
     }
 
-    // Optional PGO profile.
+    // Optional PGO profile (full `WTPGO2` including ranked polymorphic targets, edge weights,
+    // and all codegen-affecting derived thresholds).
     match &c.pgo_profile {
         Some(prof) => {
-            h.update([1u8]);
-            let bytes = prof.to_bytes();
-            h.update((bytes.len() as u64).to_le_bytes());
-            h.update(&bytes);
+            match prof.to_v2_bytes() {
+                Ok(v2_bytes) => {
+                    h.update([1u8]);
+                    h.update((v2_bytes.len() as u64).to_le_bytes());
+                    h.update(&v2_bytes);
+                }
+                Err(_) => {
+                    // Fallback deterministic encoding of every profile field if `to_v2_bytes`
+                    // rejects a manually constructed oversized profile.
+                    h.update([2u8]);
+                    h.update(prof.module_hash_lo.to_le_bytes());
+                    h.update((prof.func_counts.len() as u64).to_le_bytes());
+                    for &cnt in &prof.func_counts {
+                        h.update(cnt.to_le_bytes());
+                    }
+                    h.update((prof.ci_sites.len() as u64).to_le_bytes());
+                    for site in &prof.ci_sites {
+                        h.update(site.total_hits.to_le_bytes());
+                        h.update(site.top_hits.to_le_bytes());
+                        h.update(site.top_target.to_le_bytes());
+                        for &(tf, th) in &site.targets {
+                            h.update(tf.to_le_bytes());
+                            h.update(th.to_le_bytes());
+                        }
+                    }
+                    h.update((prof.edge_counts.len() as u64).to_le_bytes());
+                    for (&(func_bi, src_bb, dst_bb), &cnt) in &prof.edge_counts {
+                        h.update(func_bi.to_le_bytes());
+                        h.update(src_bb.to_le_bytes());
+                        h.update(dst_bb.to_le_bytes());
+                        h.update(cnt.to_le_bytes());
+                    }
+                }
+            }
+            // Include every metadata/threshold field that codegen queries directly.
+            h.update(prof.n_defs.to_le_bytes());
+            h.update(prof.n_ci_sites.to_le_bytes());
+            h.update(prof.total_func_calls.to_le_bytes());
+            h.update(prof.hot_threshold.to_le_bytes());
+            h.update(prof.digest);
         }
         None => h.update([0u8]),
     }
@@ -179,6 +230,7 @@ pub(crate) fn compute_cache_key(
     h.finalize().into()
 }
 
+#[cfg(unix)]
 fn hex_digest(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -189,6 +241,7 @@ fn hex_digest(bytes: &[u8; 32]) -> String {
     out
 }
 
+#[cfg(any(unix, test))]
 fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
     if a.len() != 32 {
         return false;
@@ -200,9 +253,19 @@ fn ct_eq_32(a: &[u8], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-fn encode_cache_envelope(engine_fp: &[u8; 32], cache_key: &[u8; 32], serialized: &[u8]) -> Vec<u8> {
+#[cfg(any(unix, test))]
+fn encode_cache_envelope_with_cap(
+    engine_fp: &[u8; 32],
+    cache_key: &[u8; 32],
+    serialized: &[u8],
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let total_len = CACHE_HEADER_LEN.checked_add(serialized.len())?;
+    if total_len > max_bytes {
+        return None;
+    }
     let payload_sha: [u8; 32] = Sha256::digest(serialized).into();
-    let mut out = Vec::with_capacity(CACHE_HEADER_LEN + serialized.len());
+    let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&CACHE_MAGIC);
     out.extend_from_slice(&CACHE_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&STORE_ABI_VERSION.to_le_bytes());
@@ -211,15 +274,44 @@ fn encode_cache_envelope(engine_fp: &[u8; 32], cache_key: &[u8; 32], serialized:
     out.extend_from_slice(&payload_sha);
     out.extend_from_slice(&(serialized.len() as u64).to_le_bytes());
     out.extend_from_slice(serialized);
-    out
+    Some(out)
 }
 
+#[cfg(unix)]
+fn encode_cache_envelope(
+    engine_fp: &[u8; 32],
+    cache_key: &[u8; 32],
+    serialized: &[u8],
+) -> Option<Vec<u8>> {
+    encode_cache_envelope_with_cap(engine_fp, cache_key, serialized, MAX_CACHED_ARTIFACT_BYTES)
+}
+
+#[cfg(any(unix, test))]
+fn read_bounded_stream<R: std::io::Read>(
+    reader: R,
+    hint_len: usize,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut raw = Vec::with_capacity(hint_len.min(max_bytes));
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() < CACHE_HEADER_LEN || raw.len() > max_bytes {
+        return None;
+    }
+    Some(raw)
+}
+
+#[cfg(any(unix, test))]
 fn verify_cache_envelope<'a>(
     raw: &'a [u8],
     expected_fp: &[u8; 32],
     expected_key: &[u8; 32],
 ) -> Option<&'a [u8]> {
-    if raw.len() < CACHE_HEADER_LEN {
+    if raw.len() < CACHE_HEADER_LEN || raw.len() > MAX_CACHED_ARTIFACT_BYTES {
         return None;
     }
     if raw[0..8] != CACHE_MAGIC {
@@ -251,18 +343,18 @@ fn verify_cache_envelope<'a>(
 
 #[cfg(unix)]
 mod os_impl {
-    use std::ffi::CString;
-    use std::fs::File;
-    use std::io::{Read, Write};
+    use std::ffi::{CString, OsStr};
+    use std::fs::{DirBuilder, File};
+    use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::Ordering;
 
     use super::{
         CACHE_HEADER_LEN, MAX_CACHED_ARTIFACT_BYTES, NEXT_TEMP_SEQ, encode_cache_envelope,
-        hex_digest, verify_cache_envelope,
+        hex_digest, read_bounded_stream, verify_cache_envelope,
     };
     use crate::config::Engine;
     use crate::error::{Error, Result};
@@ -272,8 +364,41 @@ mod os_impl {
         dirfd: OwnedFd,
     }
 
+    /// Strips trailing `/` separators and terminal `.` path components so POSIX symlink
+    /// resolution cannot follow a terminal symlink via `/path/to/symlink/` or `/path/to/symlink/.`
+    /// past `symlink_metadata` and `O_NOFOLLOW | O_DIRECTORY`.
+    pub(super) fn normalize_cache_dir_path(dir: &Path) -> Result<PathBuf> {
+        let mut bytes = dir.as_os_str().as_bytes();
+        if bytes.is_empty() {
+            return Err(Error::msg(
+                "artifact cache directory path must not be empty",
+            ));
+        }
+        if bytes.contains(&0) {
+            return Err(Error::msg(
+                "artifact cache directory path contains NUL byte",
+            ));
+        }
+        loop {
+            let prev_len = bytes.len();
+            while bytes.len() > 1 && bytes.ends_with(b"/") {
+                bytes = &bytes[..bytes.len() - 1];
+            }
+            if bytes.len() > 2 && bytes.ends_with(b"/.") {
+                bytes = &bytes[..bytes.len() - 2];
+            } else if bytes == b"/." {
+                bytes = b"/";
+            }
+            if bytes.len() == prev_len {
+                break;
+            }
+        }
+        Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+
     pub(super) fn open_hardened_dir(dir: &Path) -> Result<CacheDirHandle> {
-        match std::fs::symlink_metadata(dir) {
+        let dir = normalize_cache_dir_path(dir)?;
+        match std::fs::symlink_metadata(&dir) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return Err(Error::msg("artifact cache directory must not be a symlink"));
@@ -283,12 +408,16 @@ mod os_impl {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(dir).map_err(|err| {
-                    Error::msg(format!(
-                        "failed to create artifact cache directory '{}': {err}",
-                        dir.display()
-                    ))
-                })?;
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&dir)
+                    .map_err(|err| {
+                        Error::msg(format!(
+                            "failed to create artifact cache directory '{}': {err}",
+                            dir.display()
+                        ))
+                    })?;
             }
             Err(e) => {
                 return Err(Error::msg(format!(
@@ -300,7 +429,8 @@ mod os_impl {
 
         let c_dir = CString::new(dir.as_os_str().as_bytes())
             .map_err(|_| Error::msg("artifact cache directory path contains NUL byte"))?;
-        // SAFETY: `c_dir` is a valid NUL-terminated path; flags enforce non-symlink directory open.
+        // SAFETY: `c_dir` is a valid NUL-terminated normalized path with no trailing `/` or `.`;
+        // `O_NOFOLLOW | O_DIRECTORY` fails closed with `ELOOP` if the leaf is a symlink.
         let fd = unsafe {
             libc::open(
                 c_dir.as_ptr(),
@@ -355,9 +485,11 @@ mod os_impl {
         engine: &Engine,
         engine_fp: &[u8; 32],
         cache_key: &[u8; 32],
-    ) -> Option<Module> {
+    ) -> Result<Option<Module>> {
         let fname = format!("{}.wtaot", hex_digest(cache_key));
-        let c_name = CString::new(fname).ok()?;
+        let Ok(c_name) = CString::new(fname) else {
+            return Ok(None);
+        };
         // SAFETY: `dirfd` is a verified open directory fd and `c_name` is a NUL-terminated leaf name.
         let fd = unsafe {
             libc::openat(
@@ -367,11 +499,13 @@ mod os_impl {
             )
         };
         if fd < 0 {
-            return None;
+            return Ok(None);
         }
         // SAFETY: `fd >= 0` is a freshly opened owned file descriptor.
-        let mut file = unsafe { File::from_raw_fd(fd) };
-        let meta = file.metadata().ok()?;
+        let file = unsafe { File::from_raw_fd(fd) };
+        let Ok(meta) = file.metadata() else {
+            return Ok(None);
+        };
         // SAFETY: `geteuid` is always safe on Unix.
         let euid = unsafe { libc::geteuid() };
         if !meta.is_file()
@@ -379,19 +513,23 @@ mod os_impl {
             || meta.uid() != euid
             || (meta.mode() & 0o022) != 0
         {
-            return None;
+            return Ok(None);
         }
         let len = meta.len();
-        if len < CACHE_HEADER_LEN as u64 || len > MAX_CACHED_ARTIFACT_BYTES {
-            return None;
+        if len < CACHE_HEADER_LEN as u64 || len > MAX_CACHED_ARTIFACT_BYTES as u64 {
+            return Ok(None);
         }
-        let mut raw = Vec::with_capacity(len as usize);
-        file.read_to_end(&mut raw).ok()?;
-        let payload = verify_cache_envelope(&raw, engine_fp, cache_key)?;
+        let Some(raw) = read_bounded_stream(file, len as usize, MAX_CACHED_ARTIFACT_BYTES) else {
+            return Ok(None);
+        };
+        let Some(payload) = verify_cache_envelope(&raw, engine_fp, cache_key) else {
+            return Ok(None);
+        };
         // SAFETY: `payload` was read from a non-symlink regular file owned by the current EUID
-        // inside a `0o700` owner-only directory, and its exact SHA-256 digest, `STORE_ABI_VERSION`,
-        // `engine_fp`, and `cache_key` all verified before deserialization.
-        unsafe { Module::deserialize(engine, payload) }.ok()
+        // inside a `0o700` owner-only directory, bounded strictly by `MAX_CACHED_ARTIFACT_BYTES`,
+        // and its exact SHA-256 digest, `STORE_ABI_VERSION`, `engine_fp`, and `cache_key` all
+        // verified before deserialization.
+        Ok(unsafe { Module::deserialize(engine, payload) }.ok())
     }
 
     pub(super) fn store_atomic(
@@ -399,13 +537,15 @@ mod os_impl {
         engine_fp: &[u8; 32],
         cache_key: &[u8; 32],
         serialized: &[u8],
-    ) {
-        let envelope = encode_cache_envelope(engine_fp, cache_key, serialized);
+    ) -> Result<()> {
+        let Some(envelope) = encode_cache_envelope(engine_fp, cache_key, serialized) else {
+            return Ok(());
+        };
         let final_name = format!("{}.wtaot", hex_digest(cache_key));
         let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(".tmp-{}-{seq}.wtaot", std::process::id());
         let (Ok(c_final), Ok(c_tmp)) = (CString::new(final_name), CString::new(tmp_name)) else {
-            return;
+            return Ok(());
         };
 
         // SAFETY: `dirfd` is verified; `O_CREAT | O_EXCL | O_NOFOLLOW` creates a fresh private file.
@@ -418,7 +558,7 @@ mod os_impl {
             )
         };
         if fd < 0 {
-            return;
+            return Ok(());
         }
         // SAFETY: `fd >= 0` is a freshly created owned descriptor.
         let mut file = unsafe { File::from_raw_fd(fd) };
@@ -442,7 +582,7 @@ mod os_impl {
                 )
             } == 0
             {
-                return;
+                return Ok(());
             }
         }
         // Clean up temp file on any failure.
@@ -450,150 +590,56 @@ mod os_impl {
         unsafe {
             let _ = libc::unlinkat(handle.dirfd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
+        Ok(())
     }
 }
 
+/// Non-Unix (including Windows) artifact cache stub.
+///
+/// On-disk cache loading and publication are intentionally disabled on non-Unix platforms until
+/// private directory ACL verification, handle-relative reparse-point-free open, and atomic
+/// replacement are implemented. Lookup cleanly returns `Ok(None)` and publication is a `Ok(())`
+/// no-op, ensuring `unsafe Module::deserialize` is never invoked on unverified path-opened files
+/// and avoiding non-atomic delete-before-rename windows.
 #[cfg(not(unix))]
 mod os_impl {
-    use std::fs::{File, OpenOptions};
-    use std::io::{Read, Write};
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::Ordering;
+    use std::path::Path;
 
-    use super::{
-        CACHE_HEADER_LEN, MAX_CACHED_ARTIFACT_BYTES, NEXT_TEMP_SEQ, encode_cache_envelope,
-        hex_digest, verify_cache_envelope,
-    };
     use crate::config::Engine;
-    use crate::error::{Error, Result};
+    use crate::error::Result;
     use crate::module::Module;
 
-    pub(super) struct CacheDirHandle {
-        dir: PathBuf,
-    }
+    pub(super) struct CacheDirHandle;
 
-    pub(super) fn open_hardened_dir(dir: &Path) -> Result<CacheDirHandle> {
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(Error::msg("artifact cache directory must not be a symlink"));
-                }
-                if !meta.is_dir() {
-                    return Err(Error::msg("artifact cache path is not a directory"));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(dir).map_err(|err| {
-                    Error::msg(format!(
-                        "failed to create artifact cache directory '{}': {err}",
-                        dir.display()
-                    ))
-                })?;
-                let meta = std::fs::symlink_metadata(dir).map_err(|err| {
-                    Error::msg(format!(
-                        "failed to verify created artifact cache directory '{}': {err}",
-                        dir.display()
-                    ))
-                })?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(Error::msg(
-                        "artifact cache directory must be a non-symlink directory",
-                    ));
-                }
-            }
-            Err(e) => {
-                return Err(Error::msg(format!(
-                    "failed to inspect artifact cache directory '{}': {e}",
-                    dir.display()
-                )));
-            }
-        }
-        Ok(CacheDirHandle {
-            dir: dir.to_path_buf(),
-        })
+    pub(super) fn open_hardened_dir(_dir: &Path) -> Result<CacheDirHandle> {
+        Ok(CacheDirHandle)
     }
 
     pub(super) fn try_load(
-        handle: &CacheDirHandle,
-        engine: &Engine,
-        engine_fp: &[u8; 32],
-        cache_key: &[u8; 32],
-    ) -> Option<Module> {
-        let path = handle.dir.join(format!("{}.wtaot", hex_digest(cache_key)));
-        let lmeta = std::fs::symlink_metadata(&path).ok()?;
-        if lmeta.file_type().is_symlink() || !lmeta.is_file() {
-            return None;
-        }
-        let mut file = File::open(&path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() {
-            return None;
-        }
-        let len = meta.len();
-        if len < CACHE_HEADER_LEN as u64 || len > MAX_CACHED_ARTIFACT_BYTES {
-            return None;
-        }
-        let mut raw = Vec::with_capacity(len as usize);
-        file.read_to_end(&mut raw).ok()?;
-        let payload = verify_cache_envelope(&raw, engine_fp, cache_key)?;
-        // SAFETY: `payload` passed non-symlink check, exact SHA-256 digest verification,
-        // `STORE_ABI_VERSION`, `engine_fp`, and `cache_key` checks.
-        unsafe { Module::deserialize(engine, payload) }.ok()
+        _handle: &CacheDirHandle,
+        _engine: &Engine,
+        _engine_fp: &[u8; 32],
+        _cache_key: &[u8; 32],
+    ) -> Result<Option<Module>> {
+        Ok(None)
     }
 
     pub(super) fn store_atomic(
-        handle: &CacheDirHandle,
-        engine_fp: &[u8; 32],
-        cache_key: &[u8; 32],
-        serialized: &[u8],
-    ) {
-        let envelope = encode_cache_envelope(engine_fp, cache_key, serialized);
-        let final_path = handle.dir.join(format!("{}.wtaot", hex_digest(cache_key)));
-        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = handle
-            .dir
-            .join(format!(".tmp-{}-{seq}.wtaot", std::process::id()));
-
-        let Ok(mut file) = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        else {
-            return;
-        };
-        let ok = file.write_all(&envelope).is_ok() && file.sync_all().is_ok();
-        if ok && let Ok(mut perms) = file.metadata().map(|m| m.permissions()) {
-            perms.set_readonly(true);
-            let _ = std::fs::set_permissions(&tmp_path, perms);
-        }
-        drop(file);
-
-        if ok {
-            if std::fs::rename(&tmp_path, &final_path).is_ok() {
-                return;
-            }
-            // Windows cannot rename over an existing read-only file; remove corrupt/stale entry and retry.
-            if let Ok(meta) = std::fs::symlink_metadata(&final_path)
-                && !meta.file_type().is_symlink()
-            {
-                let mut perms = meta.permissions();
-                // Safe on Windows (`#[cfg(not(unix))]`): clears read-only attribute solely to
-                // unlink a stale/corrupt cache entry before atomic replacement.
-                #[allow(clippy::permissions_set_readonly_false)]
-                perms.set_readonly(false);
-                let _ = std::fs::set_permissions(&final_path, perms);
-                let _ = std::fs::remove_file(&final_path);
-                if std::fs::rename(&tmp_path, &final_path).is_ok() {
-                    return;
-                }
-            }
-        }
-        let _ = std::fs::remove_file(&tmp_path);
+        _handle: &CacheDirHandle,
+        _engine_fp: &[u8; 32],
+        _cache_key: &[u8; 32],
+        _serialized: &[u8],
+    ) -> Result<()> {
+        Ok(())
     }
 }
 
 /// Looks up a verified precompiled `.wtaot` artifact in `cache_dir`; on miss or rejected corrupt
 /// entry, compiles `wasm_bytes` cleanly and atomically persists the verified read-only artifact.
+///
+/// On non-Unix platforms (including Windows), on-disk cache loading and publication are bypassed
+/// cleanly until private directory ACL verification, handle-relative reparse-point-free open, and
+/// atomic replacement are implemented; every call compiles cleanly in memory.
 pub(crate) fn load_or_compile(
     engine: &Engine,
     cache_dir: &Path,
@@ -605,7 +651,7 @@ pub(crate) fn load_or_compile(
     let engine_fp = engine_config_fingerprint(engine);
     let cache_key = compute_cache_key(&engine_fp, wasm_bytes, policy, defined_order);
 
-    if let Some(module) = os_impl::try_load(&dir_handle, engine, &engine_fp, &cache_key) {
+    if let Some(module) = os_impl::try_load(&dir_handle, engine, &engine_fp, &cache_key)? {
         return Ok(module);
     }
 
@@ -618,8 +664,134 @@ pub(crate) fn load_or_compile(
     )?;
     // SAFETY: the trusted compiler just produced this image for this Engine.
     let module = unsafe { Module::from_so_bytes(engine, so_bytes)? };
+    #[cfg(unix)]
     if let Ok(serialized) = module.serialize() {
-        os_impl::store_atomic(&dir_handle, &engine_fp, &cache_key, &serialized);
+        let _ = os_impl::store_atomic(&dir_handle, &engine_fp, &cache_key, &serialized);
     }
+    #[cfg(not(unix))]
+    let _ = os_impl::store_atomic(&dir_handle, &engine_fp, &cache_key, &[]);
     Ok(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{CiSiteProfile, Config, PgoProfile};
+
+    #[test]
+    fn envelope_publish_and_bounded_read_enforce_exact_cap() {
+        let fp = [0x11u8; 32];
+        let key = [0x22u8; 32];
+        let cap = CACHE_HEADER_LEN + 64;
+
+        let exact_payload = vec![0xabu8; 64];
+        let env = encode_cache_envelope_with_cap(&fp, &key, &exact_payload, cap)
+            .expect("payload fitting exact cap must encode");
+        assert_eq!(env.len(), cap);
+        assert_eq!(
+            verify_cache_envelope(&env, &fp, &key),
+            Some(exact_payload.as_slice())
+        );
+
+        let too_large = vec![0xcdu8; 65];
+        assert!(
+            encode_cache_envelope_with_cap(&fp, &key, &too_large, cap).is_none(),
+            "payload exceeding cap must be rejected before allocating/writing envelope"
+        );
+
+        // Read stream at exact cap succeeds; read stream 1 byte past cap is rejected cleanly.
+        let ok_read = read_bounded_stream(std::io::Cursor::new(env.clone()), 0, cap);
+        assert_eq!(ok_read.as_deref(), Some(env.as_slice()));
+
+        let mut oversized = env;
+        oversized.push(0x00);
+        assert!(
+            read_bounded_stream(std::io::Cursor::new(oversized), 0, cap).is_none(),
+            "streaming read exceeding cap must be rejected"
+        );
+    }
+
+    #[test]
+    fn engine_fingerprint_distinguishes_wtpgo2_edges_secondary_targets_and_hot_threshold() {
+        let base_ci = vec![CiSiteProfile::polymorphic(1000, &[(0, 600), (1, 300)])];
+        let alt_secondary_ci = vec![CiSiteProfile::polymorphic(1000, &[(0, 600), (2, 300)])];
+
+        let p_base = PgoProfile::from_v2(
+            0xdead_beef,
+            vec![500, 100, 100],
+            base_ci.clone(),
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let mut edges = BTreeMap::new();
+        edges.insert((0, 0, 1), 900);
+        edges.insert((0, 0, 2), 100);
+        let p_edges =
+            PgoProfile::from_v2(0xdead_beef, vec![500, 100, 100], base_ci.clone(), edges).unwrap();
+
+        let p_secondary = PgoProfile::from_v2(
+            0xdead_beef,
+            vec![500, 100, 100],
+            alt_secondary_ci,
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let mut p_threshold = p_base.clone();
+        p_threshold.hot_threshold = p_base.hot_threshold.saturating_add(17);
+
+        // Confirm legacy WTPGO1 bytes would have collided on all four profiles!
+        assert_eq!(p_base.to_bytes(), p_edges.to_bytes());
+        assert_eq!(p_base.to_bytes(), p_secondary.to_bytes());
+        assert_eq!(p_base.to_bytes(), p_threshold.to_bytes());
+
+        let fp_for = |prof: PgoProfile| {
+            let mut cfg = Config::new();
+            cfg.pgo_profile(Some(Arc::new(prof)));
+            let eng = Engine::new(&cfg).unwrap();
+            engine_config_fingerprint(&eng)
+        };
+
+        let fp_base = fp_for(p_base);
+        let fp_edges = fp_for(p_edges);
+        let fp_secondary = fp_for(p_secondary);
+        let fp_threshold = fp_for(p_threshold);
+
+        assert_ne!(fp_base, fp_edges, "edge_counts must change fingerprint");
+        assert_ne!(
+            fp_base, fp_secondary,
+            "secondary polymorphic indirect-call target must change fingerprint"
+        );
+        assert_ne!(
+            fp_base, fp_threshold,
+            "hot_threshold must change fingerprint"
+        );
+        assert_ne!(fp_edges, fp_secondary);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_unix_cache_dir_strips_trailing_slashes_and_dots_safely() {
+        use std::path::PathBuf;
+
+        let norm = |p: &str| os_impl::normalize_cache_dir_path(Path::new(p)).unwrap();
+        assert_eq!(norm("/"), PathBuf::from("/"));
+        assert_eq!(norm("///"), PathBuf::from("/"));
+        assert_eq!(norm("/."), PathBuf::from("/"));
+        assert_eq!(norm("///././"), PathBuf::from("/"));
+        assert_eq!(norm("/tmp/symlink/"), PathBuf::from("/tmp/symlink"));
+        assert_eq!(norm("/tmp/symlink///"), PathBuf::from("/tmp/symlink"));
+        assert_eq!(norm("/tmp/symlink/."), PathBuf::from("/tmp/symlink"));
+        assert_eq!(norm("/tmp/symlink/././"), PathBuf::from("/tmp/symlink"));
+        assert_eq!(norm("rel/symlink/"), PathBuf::from("rel/symlink"));
+        assert_eq!(norm("rel/symlink/."), PathBuf::from("rel/symlink"));
+        assert_eq!(norm("."), PathBuf::from("."));
+        assert_eq!(norm("./"), PathBuf::from("."));
+        assert_eq!(norm("./."), PathBuf::from("."));
+        assert!(os_impl::normalize_cache_dir_path(Path::new("")).is_err());
+    }
 }

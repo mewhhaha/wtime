@@ -1433,7 +1433,8 @@ fn store_atomic_wait_impl(
     let Some(sm) = store.find_shared_memory_by_host_ptr(host_ptr) else {
         return -1;
     };
-    sm.atomic_wait(host_ptr, expected, timeout_ns, is_64 != 0)
+    let poll_word = store.interrupt.poll_word();
+    sm.atomic_wait_interruptible(host_ptr, expected, timeout_ns, is_64 != 0, Some(poll_word))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1734,6 +1735,23 @@ impl<T> Store<T> {
         self.inner.interrupt.clone()
     }
 
+    /// Returns clones of all [`SharedMemory`] handles currently referenced by instances in this
+    /// `Store`.
+    pub fn shared_memories(&self) -> Vec<SharedMemory> {
+        self.inner
+            .shared_memories
+            .iter()
+            .map(|inner| SharedMemory {
+                inner: Arc::clone(inner),
+            })
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn store_id(&self) -> u64 {
+        self.inner.id
+    }
+
     /// Registers a private linear memory with this Store's fault-based `InterruptHandle`.
     pub fn interrupt_on_memory(&mut self, memory: &crate::instance::Memory) -> Result<()> {
         if memory.store_id != self.inner.id {
@@ -2005,6 +2023,27 @@ impl<'a, T> StoreContext<'a, T> {
         self.data
     }
 
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.inner.interrupt.clone()
+    }
+
+    /// Returns clones of all [`SharedMemory`] handles currently referenced by instances in this
+    /// `Store`.
+    pub fn shared_memories(&self) -> Vec<SharedMemory> {
+        self.inner
+            .shared_memories
+            .iter()
+            .map(|inner| SharedMemory {
+                inner: Arc::clone(inner),
+            })
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn store_id(&self) -> u64 {
+        self.inner.id
+    }
+
     pub fn gc_heap_capacity(&self) -> usize {
         self.inner.gc.heap_capacity()
     }
@@ -2074,6 +2113,27 @@ impl<'a, T> StoreContextMut<'a, T> {
 
     pub fn data_mut(&mut self) -> &mut T {
         self.data
+    }
+
+    pub fn interrupt_handle(&self) -> InterruptHandle {
+        self.inner.interrupt.clone()
+    }
+
+    /// Returns clones of all [`SharedMemory`] handles currently referenced by instances in this
+    /// `Store`.
+    pub fn shared_memories(&self) -> Vec<SharedMemory> {
+        self.inner
+            .shared_memories
+            .iter()
+            .map(|inner| SharedMemory {
+                inner: Arc::clone(inner),
+            })
+            .collect()
+    }
+
+    #[doc(hidden)]
+    pub fn store_id(&self) -> u64 {
+        self.inner.id
     }
 
     pub fn gc(&mut self, _why: Option<&str>) -> Result<()> {

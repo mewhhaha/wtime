@@ -872,11 +872,17 @@ impl Config {
     /// Configures an opt-in hardened on-disk precompiled native artifact cache directory
     /// (default `None`).
     ///
-    /// When set, [`crate::Module::new`] computes a deterministic SHA-256 cache key over the full
-    /// Engine configuration fingerprint, ABI version, target triple, and Wasm module bytes,
-    /// hardens the directory (`0o700` owner-only permissions on Unix, rejecting symlinks),
-    /// verifies embedded SHA-256 integrity headers on cache hits, and atomically publishes
-    /// read-only (`0o444`) `.wtaot` artifacts on misses.
+    /// On Unix, [`crate::Module::new`] computes a deterministic SHA-256 cache key over the full
+    /// Engine configuration fingerprint (including full `WTPGO2` PGO profiles), ABI version,
+    /// target triple, and Wasm module bytes, hardens the directory (`0o700` owner-only
+    /// permissions, rejecting symlinks including trailing-slash/dot aliases), verifies embedded
+    /// SHA-256 integrity headers on bounded cache hits, and atomically publishes read-only
+    /// (`0o444`) `.wtaot` artifacts on misses.
+    ///
+    /// On non-Unix platforms (including Windows), on-disk cache loading and publication are
+    /// currently disabled/bypassed cleanly (compiling fresh in memory) until private directory
+    /// ACL verification, handle-relative reparse-point-free open, and atomic replacement are
+    /// implemented.
     pub fn artifact_cache_dir(&mut self, dir: impl Into<std::path::PathBuf>) -> &mut Self {
         self.artifact_cache_dir = Some(dir.into());
         self

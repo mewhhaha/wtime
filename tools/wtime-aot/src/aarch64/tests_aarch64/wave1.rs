@@ -566,6 +566,8 @@ fn aarch64_store_cdylib_eh_frame_structural_parser_and_cold_split_verification()
         pc_range: u32,
         max_cfa_offset: u64,
         used_fp_cfa: bool,
+        /// Ordered `(pc_off, cfa_reg, cfa_offset)` transitions emitted by this FDE.
+        cfa_events: Vec<(u64, u64, u64)>,
         saved_regs: Vec<(u64, i64)>, // (dwarf_reg, cfa_signed_offset)
     }
 
@@ -699,8 +701,10 @@ fn aarch64_store_cdylib_eh_frame_structural_parser_and_cold_split_verification()
             assert_eq!(fde_aug_len, 0);
 
             let mut cur_pc_off = 0u64;
+            let mut cur_cfa_reg = 31u64; // CIE initial rule: CFA = r31 (sp) + 0
             let mut max_cfa_offset = 0u64;
             let mut used_fp_cfa = false;
+            let mut cfa_events = Vec::new();
             let mut saved_regs = Vec::new();
             while pos < fde_end {
                 let op = eh[pos];
@@ -742,15 +746,18 @@ fn aarch64_store_cdylib_eh_frame_structural_parser_and_cold_split_verification()
                             // DW_CFA_def_cfa
                             let reg = read_uleb128(eh, &mut pos);
                             let off = read_uleb128(eh, &mut pos);
+                            cur_cfa_reg = reg;
                             if reg == 29 {
                                 used_fp_cfa = true;
                             }
                             max_cfa_offset = max_cfa_offset.max(off);
+                            cfa_events.push((cur_pc_off, reg, off));
                         }
                         0x0e => {
                             // DW_CFA_def_cfa_offset
                             let off = read_uleb128(eh, &mut pos);
                             max_cfa_offset = max_cfa_offset.max(off);
+                            cfa_events.push((cur_pc_off, cur_cfa_reg, off));
                         }
                         other => panic!("unexpected FDE CFA opcode {other:#x}"),
                     },
@@ -766,6 +773,7 @@ fn aarch64_store_cdylib_eh_frame_structural_parser_and_cold_split_verification()
                 pc_range,
                 max_cfa_offset,
                 used_fp_cfa,
+                cfa_events,
                 saved_regs,
             });
         }
@@ -845,9 +853,24 @@ fn aarch64_store_cdylib_eh_frame_structural_parser_and_cold_split_verification()
     )
     .unwrap();
     verify_disasm_aarch64("store_eh_frame_struct", &elf);
-    verify_readelf_dwarf_a64("store_eh_frame_struct", &elf, 3);
+    verify_readelf_dwarf_a64("store_eh_frame_struct", &elf, 5);
     let fdes = parse_and_verify_a64_eh_frame(&elf);
-    assert_eq!(fdes.len(), 3, "expected exactly 3 FDEs for 3 defined funcs");
+    // f0 (leaf, 1 FDE) + f1 (framed + 8B unframed stack-limit stub = 2 FDEs)
+    // + f2 (framed + 8B unframed stack-limit stub = 2 FDEs) = 5 FDEs.
+    assert_eq!(
+        fdes.len(),
+        5,
+        "expected 3 function FDEs + 2 dedicated unframed stack-limit stub FDEs: {fdes:?}"
+    );
+    let unframed_stubs: Vec<&ParsedFde> = fdes
+        .iter()
+        .filter(|f| f.pc_range == 8 && f.saved_regs.is_empty() && f.cfa_events.is_empty())
+        .collect();
+    assert_eq!(
+        unframed_stubs.len(),
+        2,
+        "both framed functions (f1, f2) must emit dedicated 8B unframed stack-limit stub FDEs with pure CIE entry rules (CFA=sp+0, no x29/x30 saves): {fdes:?}"
+    );
 
     // Verify FP/LR (regs 29/30), callee-saved GP (19..=28), callee-saved FP (d8..d15 = 72..=79),
     // and large-frame CFA > 512 are all accurately recorded!
@@ -916,24 +939,140 @@ fn aarch64_store_cdylib_eh_frame_structural_parser_and_cold_split_verification()
         Some(&plan),
     )
     .unwrap();
-    verify_readelf_dwarf_a64("store_eh_frame_split", &split_elf, 4);
+    verify_readelf_dwarf_a64("store_eh_frame_split", &split_elf, 6);
     let split_fdes = parse_and_verify_a64_eh_frame(&split_elf);
     let cold_range = layout.functions[1]
         .cold
         .clone()
         .expect("startup plan must produce a cold fragment for f1");
-    let (_, _, split_text_va, _, split_text_off, _) = find_section_slice(&split_elf, b".text");
+    let (_, _, split_text_va, _, split_text_off, split_text) =
+        find_section_slice(&split_elf, b".text");
     let expected_cold_va = split_text_va + (cold_range.start - split_text_off) as u64;
     let expected_cold_len = (cold_range.end - cold_range.start) as u32;
+    let expected_cold_end = expected_cold_va + u64::from(expected_cold_len);
+
+    // Collect every FDE falling inside the cold fragment [expected_cold_va .. expected_cold_end)
+    // and verify complete, contiguous, gap-free coverage of all three CFI regions:
+    //   1. Framed cold body + trap stubs + pre-`ldp x29, x30` switch to `CFA = sp + frame_size`
+    //   2. Post-`ldp x29, x30` cold epilogue tail (restored `x29`/`x30`/callee rules, `CFA = sp + frame_size`
+    //      stepping down to `CFA = sp + 0` right after `add sp` before `ret`)
+    //   3. Trailing 8-byte pre-frame stack-limit trap stub (`mov w16, #TRAP_CALL_STACK; ret`)
+    //      with pure CIE entry rules (`CFA = sp + 0`, zero saved `x29`/`x30` slot rules!).
+    let cold_fdes: Vec<&ParsedFde> = split_fdes
+        .iter()
+        .filter(|f| {
+            f.pc_begin >= expected_cold_va
+                && f.pc_begin + u64::from(f.pc_range) <= expected_cold_end
+        })
+        .collect();
+    assert_eq!(
+        cold_fdes.len(),
+        3,
+        "split cold fragment [{expected_cold_va:#x}..{expected_cold_end:#x}) must have 3 exact FDEs (framed cold body, post-ldp cold epilogue tail, pre-frame stack-limit stub): {cold_fdes:?}"
+    );
+    assert_eq!(cold_fdes[0].pc_begin, expected_cold_va);
+    assert_eq!(
+        cold_fdes[0].pc_begin + u64::from(cold_fdes[0].pc_range),
+        cold_fdes[1].pc_begin
+    );
+    assert_eq!(
+        cold_fdes[1].pc_begin + u64::from(cold_fdes[1].pc_range),
+        cold_fdes[2].pc_begin
+    );
+    assert_eq!(
+        cold_fdes[2].pc_begin + u64::from(cold_fdes[2].pc_range),
+        expected_cold_end
+    );
+
+    let read_insn_at_va = |va: u64| -> u32 {
+        let off = (va - split_text_va) as usize;
+        u32::from_le_bytes(split_text[off..off + 4].try_into().unwrap())
+    };
+
+    // 1. Framed cold FDE: establishes x29/x30 saves + FP-based CFA, then switches CFA back to
+    //    `r31 (sp) + frame_size` right before `ldp x29, x30, [sp, #...]`!
+    let cold_framed = cold_fdes[0];
+    assert!(cold_framed.used_fp_cfa);
     assert!(
-        split_fdes
+        cold_framed
+            .saved_regs
             .iter()
-            .any(|f| f.pc_begin == expected_cold_va && f.pc_range == expected_cold_len),
-        "split StoreCdylib .eh_frame must emit an exact FDE for cold fragment [{expected_cold_va:#x}..+{expected_cold_len}): {split_fdes:?}"
+            .any(|&(r, off)| r == 29 && off < 0)
     );
     assert!(
-        split_fdes.len() >= 4,
-        "split StoreCdylib .eh_frame must emit FDEs for both entry and cold fragments, got {}",
-        split_fdes.len()
+        cold_framed
+            .saved_regs
+            .iter()
+            .any(|&(r, off)| r == 30 && off < 0)
+    );
+    let (pre_ldp_off, switch_reg, switch_cfa_off) = *cold_framed
+        .cfa_events
+        .last()
+        .expect("framed cold FDE must record pre-ldp CFA switch to sp");
+    assert_eq!(
+        switch_reg, 31,
+        "cold epilogue must switch CFA back to sp (r31) before restoring caller x29: {cold_framed:?}"
+    );
+    assert!(
+        switch_cfa_off > 0 && pre_ldp_off > 0 && pre_ldp_off < u64::from(cold_framed.pc_range),
+        "pre-ldp CFA switch must precede ldp x29, x30 inside framed cold FDE: {cold_framed:?}"
+    );
+    let ldp_insn = read_insn_at_va(cold_framed.pc_begin + pre_ldp_off);
+    // AArch64 `ldp x29, x30, [sp, #imm]` has Rt=29 (bits 0..5), Rn=31 (bits 5..10), Rt2=30 (bits 10..15).
+    assert_eq!(
+        ldp_insn & 0x7fff,
+        29 | (31 << 5) | (30 << 10),
+        "instruction at pre-ldp CFA switch must be `ldp x29, x30, [sp, #...]`, got {ldp_insn:#010x}"
+    );
+
+    // 2. Post-`ldp` cold epilogue tail FDE: zero `SaveReg` rules (x29/x30/callee regs restored to
+    //    CIE initial in-register rules!), CFA = sp + frame_size before `add sp`, CFA = sp + 0 at `ret`!
+    let cold_ep_tail = cold_fdes[1];
+    assert!(
+        cold_ep_tail.saved_regs.is_empty(),
+        "post-ldp cold epilogue FDE must reset x29/x30/callee rules to CIE initial in-register rules: {cold_ep_tail:?}"
+    );
+    assert!(
+        cold_ep_tail.cfa_events.len() >= 2,
+        "post-ldp cold epilogue FDE must record CFA=sp+frame_size -> CFA=sp+0 transitions: {cold_ep_tail:?}"
+    );
+    assert_eq!(
+        cold_ep_tail.cfa_events[0],
+        (0, 31, switch_cfa_off),
+        "post-ldp cold epilogue FDE must start with CFA = sp + frame_size"
+    );
+    let (post_sp_off, ret_cfa_reg, ret_cfa_off) = *cold_ep_tail.cfa_events.last().unwrap();
+    assert_eq!(ret_cfa_reg, 31);
+    assert_eq!(
+        ret_cfa_off, 0,
+        "cold epilogue must update CFA offset to 0 after `add sp` before `ret`"
+    );
+    assert_eq!(
+        post_sp_off + 4,
+        u64::from(cold_ep_tail.pc_range),
+        "CFA=sp+0 transition must land immediately before the 4-byte `ret` instruction"
+    );
+    assert_eq!(
+        read_insn_at_va(cold_ep_tail.pc_begin + post_sp_off),
+        0xd65f_03c0,
+        "final instruction of post-ldp cold epilogue FDE must be AArch64 `ret`"
+    );
+
+    // 3. Pre-frame stack-limit trap stub FDE: exact 8 bytes (`mov w16, #TRAP_CALL_STACK; ret`),
+    //    pure CIE entry rules (`CFA = sp + 0`, zero saved `x29`/`x30` slot rules!).
+    let cold_stack_stub = cold_fdes[2];
+    assert_eq!(cold_stack_stub.pc_range, 8);
+    assert!(
+        cold_stack_stub.saved_regs.is_empty(),
+        "pre-frame stack-limit stub FDE must have NO saved x29/x30 slot rules: {cold_stack_stub:?}"
+    );
+    assert!(
+        cold_stack_stub.cfa_events.is_empty(),
+        "pre-frame stack-limit stub FDE must rely on pure CIE entry rules (CFA = sp + 0): {cold_stack_stub:?}"
+    );
+    assert_eq!(
+        read_insn_at_va(cold_stack_stub.pc_begin + 4),
+        0xd65f_03c0,
+        "second instruction of stack-limit stub must be AArch64 `ret`"
     );
 }

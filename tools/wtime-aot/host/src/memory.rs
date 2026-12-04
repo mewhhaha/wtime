@@ -1,7 +1,7 @@
 //! Private linear memory (`Memory`) and multi-threaded `SharedMemory` with `atomic.wait`/`notify`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1080,17 +1080,82 @@ impl SharedMemoryInner {
         }
         let zero_end = new_bytes_usize.min(prev_committed);
         if zero_end > cur_bytes as usize {
-            unsafe {
-                std::ptr::write_bytes(
-                    self.desc.base.add(cur_bytes as usize),
-                    0,
-                    zero_end - cur_bytes as usize,
-                );
-            }
+            self.zero_range_atomic(cur_bytes as usize, zero_end);
         }
         self.desc.len_bytes.store(new_bytes, Ordering::Release);
         self.generation.fetch_add(1, Ordering::Release);
         Ok(cur_pages)
+    }
+
+    /// Reads an aligned 64-bit word from committed shared memory using uniform 64-bit atomics.
+    ///
+    /// # Safety
+    /// `word_off` must be 8-byte aligned and `word_off + 8 <= committed_bytes`.
+    #[inline]
+    unsafe fn aligned_word(&self, word_off: usize) -> &AtomicU64 {
+        debug_assert_eq!(word_off & 7, 0);
+        unsafe { AtomicU64::from_ptr(self.desc.base.add(word_off).cast::<u64>()) }
+    }
+
+    /// Loads a 32-bit or 64-bit naturally aligned `atomic.wait` word through the containing
+    /// 8-byte aligned `AtomicU64`, ensuring every host-side Rust atomic operation on
+    /// `SharedMemory` uses strictly uniform 64-bit aligned width (preventing mixed-width Rust
+    /// atomic UB with concurrent [`SharedMemory::read_bytes`] / [`SharedMemory::write_bytes`]).
+    ///
+    /// # Safety
+    /// `host_ptr` must lie within committed `[base, base + len_bytes)` and be naturally aligned
+    /// for 8 bytes (`is_64 == true`) or 4 bytes (`is_64 == false`).
+    #[inline]
+    unsafe fn load_wait_word(&self, host_ptr: *const u8, is_64: bool) -> u64 {
+        let byte_off = (host_ptr as usize) - (self.desc.base as usize);
+        let word_off = byte_off & !7;
+        let word = unsafe { self.aligned_word(word_off) }.load(Ordering::SeqCst);
+        if is_64 {
+            debug_assert_eq!(byte_off & 7, 0);
+            word
+        } else {
+            debug_assert_eq!(byte_off & 3, 0);
+            let sub = byte_off & 7;
+            let bytes = word.to_ne_bytes();
+            u64::from(u32::from_ne_bytes([
+                bytes[sub],
+                bytes[sub + 1],
+                bytes[sub + 2],
+                bytes[sub + 3],
+            ]))
+        }
+    }
+
+    fn zero_range_atomic(&self, start: usize, end: usize) {
+        let mut cur = start;
+        while cur < end {
+            let word_off = cur & !7;
+            let sub = cur & 7;
+            let take = (8 - sub).min(end - cur);
+            // SAFETY: `[start, end)` lies within `committed_bytes` which is OS-page aligned
+            // (a multiple of 8 bytes), so `[word_off, word_off + 8)` is committed and 8B aligned.
+            let atom = unsafe { self.aligned_word(word_off) };
+            if sub == 0 && take == 8 {
+                atom.store(0, Ordering::Release);
+            } else {
+                let mut old = atom.load(Ordering::Acquire);
+                loop {
+                    let mut bytes = old.to_ne_bytes();
+                    bytes[sub..sub + take].fill(0);
+                    let new_word = u64::from_ne_bytes(bytes);
+                    match atom.compare_exchange_weak(
+                        old,
+                        new_word,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => old = actual,
+                    }
+                }
+            }
+            cur += take;
+        }
     }
 
     /// Wasm `memory.atomic.wait32` / `memory.atomic.wait64`.
@@ -1102,6 +1167,20 @@ impl SharedMemoryInner {
         timeout_ns: i64,
         is_64: bool,
     ) -> i32 {
+        self.atomic_wait_interruptible(host_ptr, expected, timeout_ns, is_64, None)
+    }
+
+    /// Wasm `memory.atomic.wait32` / `memory.atomic.wait64` that checks an optional Store
+    /// interrupt poll word under `wait_queues` before blocking so concurrent process-wide
+    /// termination / interruption can never miss a wakeup.
+    pub(crate) fn atomic_wait_interruptible(
+        &self,
+        host_ptr: *const u8,
+        expected: u64,
+        timeout_ns: i64,
+        is_64: bool,
+        interrupt_word: Option<*const u32>,
+    ) -> i32 {
         let addr = host_ptr as usize;
         let waiter = Arc::new(Waiter {
             notified: Mutex::new(false),
@@ -1110,12 +1189,16 @@ impl SharedMemoryInner {
         {
             let _snap_guard = SnapshotReadGuard::enter(&self.snapshot_rwlock);
             let mut queues = self.wait_queues.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pw) = interrupt_word
+                && unsafe { AtomicU32::from_ptr(pw.cast_mut()) }.load(Ordering::Acquire) != 0
+            {
+                return 0;
+            }
+            // SAFETY: Alignment & bounds were checked by compiled Wasm or `SharedMemory` wrapper.
+            let actual = unsafe { self.load_wait_word(host_ptr, is_64) };
             let matches = if is_64 {
-                // SAFETY: Alignment & bounds checked by compiled Wasm before calling helper.
-                let actual = unsafe { (*(host_ptr as *const AtomicI64)).load(Ordering::SeqCst) };
-                actual as u64 == expected
+                actual == expected
             } else {
-                let actual = unsafe { (*(host_ptr as *const AtomicI32)).load(Ordering::SeqCst) };
                 (actual as u32) == (expected as u32)
             };
             if !matches {
@@ -1212,6 +1295,32 @@ impl SharedMemoryInner {
             if let Some(notify) = notify {
                 woken += u32::from(notify());
             }
+        }
+        woken
+    }
+
+    /// Wakes every currently blocked `memory.atomic.wait32` / `memory.atomic.wait64` and host
+    /// wait registration across all addresses in this shared memory.
+    pub(crate) fn notify_all_waiters(&self) -> u32 {
+        let mut host_callbacks = Vec::new();
+        let mut woken = 0u32;
+        {
+            let mut queues = self.wait_queues.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, mut queue) in queues.drain() {
+                while let Some(waiter) = queue.pop_front() {
+                    match waiter {
+                        QueuedWaiter::Wasm(w) => {
+                            *w.notified.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                            w.cv.notify_one();
+                            woken = woken.saturating_add(1);
+                        }
+                        QueuedWaiter::Host(notify) => host_callbacks.push(notify),
+                    }
+                }
+            }
+        }
+        for notify in host_callbacks {
+            woken = woken.saturating_add(u32::from(notify()));
         }
         woken
     }
@@ -1549,6 +1658,100 @@ impl SharedMemory {
         }
     }
 
+    /// Reads `dst.len()` bytes from this shared memory starting at `offset` using uniform 8-byte
+    /// aligned `AtomicU64` loads synchronized with `SnapshotReadGuard`.
+    ///
+    /// Because every host-side Rust access to [`SharedMemory`] (including `atomic_wait` and
+    /// `subscribe_wait`) uses strictly uniform 64-bit aligned atomic operations, concurrent host
+    /// reads/writes and Wasm `memory.atomic.wait32`/`wait64` never incur mixed-width Rust atomic
+    /// undefined behavior.
+    pub fn read_bytes(&self, offset: usize, dst: &mut [u8]) -> Result<()> {
+        let _snap_guard = SnapshotReadGuard::enter(&self.inner.snapshot_rwlock);
+        let len = self.inner.desc.len_bytes.load(Ordering::Acquire) as usize;
+        let end = offset
+            .checked_add(dst.len())
+            .filter(|&e| e <= len)
+            .ok_or_else(|| Error::from(crate::error::Trap::MemoryOutOfBounds))?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let mut cur = offset;
+        let mut out_pos = 0usize;
+        while cur < end {
+            let word_off = cur & !7;
+            let sub = cur & 7;
+            let take = (8 - sub).min(end - cur);
+            // SAFETY: `cur < end <= len <= committed_bytes`, and `committed_bytes` is OS-page
+            // aligned (a multiple of 8 bytes), so `[word_off, word_off + 8)` is committed and
+            // 8-byte aligned.
+            let word = unsafe { self.inner.aligned_word(word_off) }.load(Ordering::Acquire);
+            let bytes = word.to_ne_bytes();
+            dst[out_pos..out_pos + take].copy_from_slice(&bytes[sub..sub + take]);
+            cur += take;
+            out_pos += take;
+        }
+        Ok(())
+    }
+
+    /// Writes `src` into this shared memory starting at `offset` using uniform 8-byte aligned
+    /// `AtomicU64` stores (for full aligned 8-byte words) and `AtomicU64` CAS RMW loops (for
+    /// partial head/tail edges), synchronized with `SnapshotReadGuard`.
+    ///
+    /// Because every host-side Rust access to [`SharedMemory`] uses strictly uniform 64-bit
+    /// aligned atomic operations, concurrent host writes and Wasm `memory.atomic.wait32`/`wait64`
+    /// never incur mixed-width Rust atomic undefined behavior.
+    pub fn write_bytes(&self, offset: usize, src: &[u8]) -> Result<()> {
+        let _snap_guard = SnapshotReadGuard::enter(&self.inner.snapshot_rwlock);
+        let len = self.inner.desc.len_bytes.load(Ordering::Acquire) as usize;
+        let end = offset
+            .checked_add(src.len())
+            .filter(|&e| e <= len)
+            .ok_or_else(|| Error::from(crate::error::Trap::MemoryOutOfBounds))?;
+        if src.is_empty() {
+            return Ok(());
+        }
+        let mut cur = offset;
+        let mut in_pos = 0usize;
+        while cur < end {
+            let word_off = cur & !7;
+            let sub = cur & 7;
+            let take = (8 - sub).min(end - cur);
+            // SAFETY: `cur < end <= len <= committed_bytes`, and `committed_bytes` is OS-page
+            // aligned (a multiple of 8 bytes), so `[word_off, word_off + 8)` is committed and
+            // 8-byte aligned.
+            let atom = unsafe { self.inner.aligned_word(word_off) };
+            if sub == 0 && take == 8 {
+                let word = u64::from_ne_bytes(src[in_pos..in_pos + 8].try_into().unwrap());
+                atom.store(word, Ordering::Release);
+            } else {
+                let mut old = atom.load(Ordering::Acquire);
+                loop {
+                    let mut bytes = old.to_ne_bytes();
+                    bytes[sub..sub + take].copy_from_slice(&src[in_pos..in_pos + take]);
+                    let new_word = u64::from_ne_bytes(bytes);
+                    match atom.compare_exchange_weak(
+                        old,
+                        new_word,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => old = actual,
+                    }
+                }
+            }
+            cur += take;
+            in_pos += take;
+        }
+        Ok(())
+    }
+
+    /// Wakes every currently blocked `memory.atomic.wait32` / `memory.atomic.wait64` and host
+    /// waiter across all addresses in this shared memory (used for process-wide termination).
+    pub fn notify_all_waiters(&self) -> u32 {
+        self.inner.notify_all_waiters()
+    }
+
     /// Atomically compare a word and enqueue a host waiter on the same FIFO as
     /// Wasm memory.atomic.wait. The callback runs after dequeueing and returns false for an expired waiter.
     pub fn subscribe_wait32(
@@ -1595,11 +1798,7 @@ impl SharedMemory {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // The width and extent were checked above and linear memory never shrinks.
-        let value = if wide {
-            unsafe { AtomicI64::from_ptr(ptr.cast()) }.load(Ordering::SeqCst) as u64
-        } else {
-            u64::from(unsafe { AtomicI32::from_ptr(ptr.cast()) }.load(Ordering::SeqCst) as u32)
-        };
+        let value = unsafe { self.inner.load_wait_word(ptr, wide) };
         if value != expected {
             return Ok(None);
         }
@@ -1702,5 +1901,53 @@ mod tests {
         unsafe {
             let _ = crate::os_windows::release_region(ptr);
         }
+    }
+
+    #[test]
+    fn shared_memory_uniform_atomic_read_write_bytes_and_notify_all() {
+        let mut cfg = crate::Config::new();
+        cfg.wasm_threads(true);
+        let engine = Engine::new(&cfg).unwrap();
+        let sm = SharedMemory::new(&engine, MemoryType::shared(1, 2)).unwrap();
+
+        // Unaligned head + aligned middle + unaligned tail spanning 3 aligned 8-byte words.
+        let pattern: Vec<u8> = (0u8..21)
+            .map(|i| i.wrapping_mul(11).wrapping_add(3))
+            .collect();
+        sm.write_bytes(3, &pattern).unwrap();
+
+        // Adjacent bytes outside [3..24) must remain untouched (0).
+        let mut full = [0xFFu8; 32];
+        sm.read_bytes(0, &mut full).unwrap();
+        assert_eq!(&full[0..3], &[0, 0, 0]);
+        assert_eq!(&full[3..24], pattern.as_slice());
+        assert_eq!(&full[24..32], &[0; 8]);
+
+        // Empty slice at exact end succeeds; 1 byte past end fails with MemoryOutOfBounds.
+        let end = sm.data_size();
+        sm.read_bytes(end, &mut []).unwrap();
+        sm.write_bytes(end, &[]).unwrap();
+        let err = sm.read_bytes(end, &mut [0u8; 1]).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::Trap>(),
+            Some(&crate::Trap::MemoryOutOfBounds)
+        );
+        let err = sm.write_bytes(end, &[1u8]).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::Trap>(),
+            Some(&crate::Trap::MemoryOutOfBounds)
+        );
+
+        // Concurrent atomic_wait32 at addr 64 woken by notify_all_waiters().
+        sm.write_bytes(64, &0x1234_5678u32.to_le_bytes()).unwrap();
+        let sm_wait = sm.clone();
+        let t = std::thread::spawn(move || sm_wait.atomic_wait32(64, 0x1234_5678).unwrap());
+        loop {
+            if sm.notify_all_waiters() > 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(t.join().unwrap(), 0);
     }
 }

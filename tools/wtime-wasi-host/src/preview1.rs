@@ -3,7 +3,6 @@
 
 use std::io::SeekFrom;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 #[cfg(not(windows))]
 use std::time::Duration;
@@ -76,38 +75,14 @@ impl GuestMemory {
     fn read<T>(&self, caller: &Caller<'_, T>, offset: usize, dst: &mut [u8]) -> WasiResult<()> {
         match self {
             Self::Private(mem) => mem.read(caller, offset, dst).map_err(map_mem_err),
-            Self::Shared(sm) => {
-                let data = sm.data();
-                let end = offset
-                    .checked_add(dst.len())
-                    .filter(|&e| e <= data.len())
-                    .ok_or(Errno::Fault)?;
-                for (out, cell) in dst.iter_mut().zip(&data[offset..end]) {
-                    // SAFETY: `cell.get()` points to an aligned committed shared-memory byte;
-                    // atomic relaxed byte loads avoid Rust data races with concurrent guest threads.
-                    *out = unsafe { AtomicU8::from_ptr(cell.get()) }.load(Ordering::Relaxed);
-                }
-                Ok(())
-            }
+            Self::Shared(sm) => sm.read_bytes(offset, dst).map_err(map_mem_err),
         }
     }
 
     fn write<T>(&self, caller: &mut Caller<'_, T>, offset: usize, src: &[u8]) -> WasiResult<()> {
         match self {
             Self::Private(mem) => mem.write(caller, offset, src).map_err(map_mem_err),
-            Self::Shared(sm) => {
-                let data = sm.data();
-                let end = offset
-                    .checked_add(src.len())
-                    .filter(|&e| e <= data.len())
-                    .ok_or(Errno::Fault)?;
-                for (&b, cell) in src.iter().zip(&data[offset..end]) {
-                    // SAFETY: `cell.get()` points to an aligned committed shared-memory byte;
-                    // atomic relaxed byte stores avoid Rust data races with concurrent guest threads.
-                    unsafe { AtomicU8::from_ptr(cell.get()) }.store(b, Ordering::Relaxed);
-                }
-                Ok(())
-            }
+            Self::Shared(sm) => sm.write_bytes(offset, src).map_err(map_mem_err),
         }
     }
 }
@@ -121,7 +96,8 @@ fn resolve_memory<T>(
         Some(Extern::SharedMemory(sm)) => return Ok(GuestMemory::Shared(sm)),
         _ => {}
     }
-    if let Some(mem) = get_ctx(caller.data_mut()).state.memory {
+    let ctx = get_ctx(caller.data_mut());
+    if let Some(mem) = ctx.memory.or_else(|| ctx.lock_state().memory) {
         return Ok(GuestMemory::Private(mem));
     }
     Err(WasiError::Host(Error::msg(
@@ -344,7 +320,7 @@ pub fn register_all<T: 'static>(
             WASI_SNAPSHOT_PREVIEW1,
             "proc_exit",
             move |mut caller: Caller<'_, T>, code: i32| -> HostResult<()> {
-                get_ctx(caller.data_mut()).state.exit_code = Some(code);
+                get_ctx(caller.data_mut()).lock_state().exit_code = Some(code);
                 Err(Error::new(WasiExit { code }))
             },
         )?;
@@ -1126,7 +1102,7 @@ fn args_sizes_get<T>(
     buf_size_ptr: u32,
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
-    let items = get_ctx(caller.data_mut()).state.args.clone();
+    let items = get_ctx(caller.data_mut()).lock_state().args.clone();
     write_string_table_sizes(caller, mem, &items, argc_ptr, buf_size_ptr)
 }
 
@@ -1137,7 +1113,7 @@ fn args_get<T>(
     argv_buf_ptr: u32,
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
-    let items = get_ctx(caller.data_mut()).state.args.clone();
+    let items = get_ctx(caller.data_mut()).lock_state().args.clone();
     write_string_table(caller, mem, &items, argv_ptr, argv_buf_ptr)
 }
 
@@ -1148,7 +1124,7 @@ fn environ_sizes_get<T>(
     buf_size_ptr: u32,
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
-    let items = get_ctx(caller.data_mut()).state.envs.clone();
+    let items = get_ctx(caller.data_mut()).lock_state().envs.clone();
     write_string_table_sizes(caller, mem, &items, count_ptr, buf_size_ptr)
 }
 
@@ -1159,7 +1135,7 @@ fn environ_get<T>(
     env_buf_ptr: u32,
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
-    let items = get_ctx(caller.data_mut()).state.envs.clone();
+    let items = get_ctx(caller.data_mut()).lock_state().envs.clone();
     write_string_table(caller, mem, &items, env_ptr, env_buf_ptr)
 }
 
@@ -1176,7 +1152,7 @@ fn clock_res_get<T>(
     let clock_id = ClockId::from_raw(clock_id_raw).ok_or(Errno::Inval)?;
     let mem = &resolve_memory(caller, get_ctx)?;
     let res = get_ctx(caller.data_mut())
-        .state
+        .lock_state()
         .clock
         .resolution_ns(clock_id);
     write_u64(caller, mem, out_ptr, res)
@@ -1191,7 +1167,10 @@ fn clock_time_get<T>(
 ) -> WasiResult<()> {
     let clock_id = ClockId::from_raw(clock_id_raw).ok_or(Errno::Inval)?;
     let mem = &resolve_memory(caller, get_ctx)?;
-    let now = get_ctx(caller.data_mut()).state.clock.now_ns(clock_id);
+    let now = get_ctx(caller.data_mut())
+        .lock_state()
+        .clock
+        .now_ns(clock_id);
     write_u64(caller, mem, out_ptr, now)
 }
 
@@ -1212,7 +1191,7 @@ fn random_get<T>(
     while remaining > 0 {
         let step = remaining.min(chunk.len());
         get_ctx(caller.data_mut())
-            .state
+            .lock_state()
             .random
             .fill_bytes(&mut chunk[..step])?;
         write_mem(caller, mem, offset, &chunk[..step])?;
@@ -1242,7 +1221,7 @@ fn fd_read<T>(
 
     // Validate fd & rights before looping.
     {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
         entry.require_right(rights::FD_READ)?;
         match entry {
@@ -1261,7 +1240,7 @@ fn fd_read<T>(
             let step = remaining.min(IO_CHUNK_BYTES);
             buf.resize(step, 0);
             let n = {
-                let state = &mut get_ctx(caller.data_mut()).state;
+                let mut state = get_ctx(caller.data_mut()).lock_state();
                 let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
                 match entry {
                     FdEntry::Stdin { stream, .. } => stream.read_bytes(&mut buf[..step])?,
@@ -1300,7 +1279,7 @@ fn fd_write<T>(
     }
 
     let (is_append_file, sync_flags) = {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
         entry.require_right(rights::FD_WRITE)?;
         match entry {
@@ -1321,7 +1300,7 @@ fn fd_write<T>(
             while remaining > 0 {
                 if pending.len() >= IO_CHUNK_BYTES {
                     let n = {
-                        let state = &mut get_ctx(caller.data_mut()).state;
+                        let mut state = get_ctx(caller.data_mut()).lock_state();
                         let Some(FdEntry::File(f)) = state.fds.get_mut(&fd) else {
                             return Err(Errno::Badf.into());
                         };
@@ -1344,7 +1323,7 @@ fn fd_write<T>(
         }
         if !pending.is_empty() {
             let n = {
-                let state = &mut get_ctx(caller.data_mut()).state;
+                let mut state = get_ctx(caller.data_mut()).lock_state();
                 let Some(FdEntry::File(f)) = state.fds.get_mut(&fd) else {
                     return Err(Errno::Badf.into());
                 };
@@ -1362,7 +1341,7 @@ fn fd_write<T>(
                 buf.resize(step, 0);
                 read_mem_into(caller, mem, cursor, &mut buf[..step])?;
                 let n = {
-                    let state = &mut get_ctx(caller.data_mut()).state;
+                    let mut state = get_ctx(caller.data_mut()).lock_state();
                     let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
                     match entry {
                         FdEntry::Stdout { stream, .. } => stream.write_bytes(&buf[..step])?,
@@ -1382,7 +1361,7 @@ fn fd_write<T>(
     }
 
     if (sync_flags & (fdflags::SYNC | fdflags::DSYNC)) != 0 {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         if let Some(FdEntry::File(f)) = state.fds.get(&fd) {
             if (sync_flags & fdflags::SYNC) != 0 {
                 f.os_file.sync_all()?;
@@ -1411,7 +1390,7 @@ fn fd_pread<T>(
     }
 
     {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
         match entry {
             FdEntry::File(f) => {
@@ -1435,7 +1414,7 @@ fn fd_pread<T>(
             let step = remaining.min(IO_CHUNK_BYTES);
             buf.resize(step, 0);
             let n = {
-                let state = &mut get_ctx(caller.data_mut()).state;
+                let mut state = get_ctx(caller.data_mut()).lock_state();
                 let Some(FdEntry::File(f)) = state.fds.get_mut(&fd) else {
                     return Err(Errno::Badf.into());
                 };
@@ -1473,7 +1452,7 @@ fn fd_pwrite<T>(
     }
 
     let append_active = {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
         match entry {
             FdEntry::File(f) => {
@@ -1499,7 +1478,7 @@ fn fd_pwrite<T>(
             buf.resize(step, 0);
             read_mem_into(caller, mem, cursor, &mut buf[..step])?;
             let n = {
-                let state = &mut get_ctx(caller.data_mut()).state;
+                let mut state = get_ctx(caller.data_mut()).lock_state();
                 let Some(FdEntry::File(f)) = state.fds.get_mut(&fd) else {
                     return Err(Errno::Badf.into());
                 };
@@ -1540,7 +1519,7 @@ fn fd_seek<T>(
 
     let mem = &resolve_memory(caller, get_ctx)?;
     let new_pos = {
-        let state = &mut get_ctx(caller.data_mut()).state;
+        let mut state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
         match entry {
             FdEntry::File(f) => {
@@ -1564,7 +1543,7 @@ fn fd_tell<T>(
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
     let pos = {
-        let state = &mut get_ctx(caller.data_mut()).state;
+        let mut state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
         match entry {
             FdEntry::File(f) => {
@@ -1586,7 +1565,7 @@ fn fd_close<T>(
     fd: u32,
 ) -> WasiResult<()> {
     get_ctx(caller.data_mut())
-        .state
+        .lock_state()
         .fds
         .remove(&fd)
         .ok_or(Errno::Badf)?;
@@ -1601,7 +1580,7 @@ fn fd_fdstat_get<T>(
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
     let buf = {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
         let mut b = [0u8; 24];
         b[0] = entry.filetype() as u8;
@@ -1623,7 +1602,7 @@ fn fd_fdstat_set_flags<T>(
     if (flags & !fdflags::ALL) != 0 {
         return Err(Errno::Inval.into());
     }
-    let state = &mut get_ctx(caller.data_mut()).state;
+    let mut state = get_ctx(caller.data_mut()).lock_state();
     let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
     if matches!(entry, FdEntry::Dir(_)) {
         return Err(Errno::IsDir.into());
@@ -1643,7 +1622,7 @@ fn fd_fdstat_set_rights<T>(
     new_base: u64,
     new_inh: u64,
 ) -> WasiResult<()> {
-    let state = &mut get_ctx(caller.data_mut()).state;
+    let mut state = get_ctx(caller.data_mut()).lock_state();
     let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
     entry.narrow_rights(new_base, new_inh)?;
     Ok(())
@@ -1657,7 +1636,7 @@ fn fd_filestat_get<T>(
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
     let stat = {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
         entry.require_right(rights::FD_FILESTAT_GET)?;
         match entry {
@@ -1679,7 +1658,7 @@ fn fd_filestat_set_size<T>(
     fd: u32,
     size: u64,
 ) -> WasiResult<()> {
-    let state = &get_ctx(caller.data_mut()).state;
+    let state = get_ctx(caller.data_mut()).lock_state();
     let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
     entry.require_right(rights::FD_FILESTAT_SET_SIZE)?;
     match entry {
@@ -1701,7 +1680,7 @@ fn fd_filestat_set_times<T>(
     raw_flags: u32,
 ) -> WasiResult<()> {
     let flags = u16::try_from(raw_flags).map_err(|_| Errno::Inval)?;
-    let state = &get_ctx(caller.data_mut()).state;
+    let state = get_ctx(caller.data_mut()).lock_state();
     let det_now = state.deterministic_now_ns();
     let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
     entry.require_right(rights::FD_FILESTAT_SET_TIMES)?;
@@ -1726,7 +1705,7 @@ fn fd_prestat_get<T>(
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
     let name_len = {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         match state.fds.get(&fd) {
             Some(FdEntry::Dir(DirEntry {
                 preopen_name: Some(name),
@@ -1750,7 +1729,7 @@ fn fd_prestat_dir_name<T>(
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
     let name = {
-        let state = &get_ctx(caller.data_mut()).state;
+        let state = get_ctx(caller.data_mut()).lock_state();
         match state.fds.get(&fd) {
             Some(FdEntry::Dir(DirEntry {
                 preopen_name: Some(name),
@@ -1779,7 +1758,7 @@ fn fd_readdir<T>(
 
     let cap = buf_len as usize;
     let out = {
-        let state = &mut get_ctx(caller.data_mut()).state;
+        let mut state = get_ctx(caller.data_mut()).lock_state();
         let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
         let FdEntry::Dir(d) = entry else {
             return Err(Errno::NotDir.into());
@@ -1939,7 +1918,7 @@ fn fd_renumber<T>(
     from: u32,
     to: u32,
 ) -> WasiResult<()> {
-    let state = &mut get_ctx(caller.data_mut()).state;
+    let mut state = get_ctx(caller.data_mut()).lock_state();
     if !state.fds.contains_key(&from) {
         return Err(Errno::Badf.into());
     }
@@ -1957,7 +1936,7 @@ fn fd_sync<T>(
     get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
     fd: u32,
 ) -> WasiResult<()> {
-    let state = &get_ctx(caller.data_mut()).state;
+    let state = get_ctx(caller.data_mut()).lock_state();
     let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
     entry.require_right(rights::FD_SYNC)?;
     match entry {
@@ -1973,7 +1952,7 @@ fn fd_datasync<T>(
     get_ctx: &dyn Fn(&mut T) -> &mut WasiHostCtx,
     fd: u32,
 ) -> WasiResult<()> {
-    let state = &get_ctx(caller.data_mut()).state;
+    let state = get_ctx(caller.data_mut()).lock_state();
     let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
     entry.require_right(rights::FD_DATASYNC)?;
     match entry {
@@ -1995,7 +1974,7 @@ fn fd_advise<T>(
     if advice > 5 {
         return Err(Errno::Inval.into());
     }
-    let state = &get_ctx(caller.data_mut()).state;
+    let state = get_ctx(caller.data_mut()).lock_state();
     let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
     entry.require_right(rights::FD_ADVISE)?;
     match entry {
@@ -2012,7 +1991,7 @@ fn fd_allocate<T>(
     offset: u64,
     len: u64,
 ) -> WasiResult<()> {
-    let state = &get_ctx(caller.data_mut()).state;
+    let state = get_ctx(caller.data_mut()).lock_state();
     let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
     entry.require_right(rights::FD_ALLOCATE)?;
     match entry {
@@ -2094,8 +2073,8 @@ fn path_open<T>(
     let open_read = want_read || !open_write;
 
     let new_fd = {
-        let state = &mut get_ctx(caller.data_mut()).state;
-        let dir = require_dir(state, dir_fd, rights::PATH_OPEN, false)?;
+        let mut state = get_ctx(caller.data_mut()).lock_state();
+        let dir = require_dir(&state, dir_fd, rights::PATH_OPEN, false)?;
         if want_creat
             && (!dir.dir_perms.contains(DirPerms::MUTATE)
                 || (dir.rights_base & rights::PATH_CREATE_FILE) == 0)
@@ -2180,8 +2159,8 @@ fn path_filestat_get<T>(
     let follow = (flags & lookupflags::SYMLINK_FOLLOW) != 0;
 
     let stat = {
-        let state = &get_ctx(caller.data_mut()).state;
-        let dir = require_dir(state, fd, rights::PATH_FILESTAT_GET, false)?;
+        let state = get_ctx(caller.data_mut()).lock_state();
+        let dir = require_dir(&state, fd, rights::PATH_FILESTAT_GET, false)?;
         dir.os_dir.stat_path(&guest_path, follow)?
     };
     write_mem(caller, mem, buf_ptr, &stat.to_le_bytes())
@@ -2204,9 +2183,9 @@ fn path_filestat_set_times<T>(
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
     let follow = (lookup_flags & lookupflags::SYMLINK_FOLLOW) != 0;
 
-    let state = &get_ctx(caller.data_mut()).state;
+    let state = get_ctx(caller.data_mut()).lock_state();
     let det_now = state.deterministic_now_ns();
-    let dir = require_dir(state, fd, rights::PATH_FILESTAT_SET_TIMES, true)?;
+    let dir = require_dir(&state, fd, rights::PATH_FILESTAT_SET_TIMES, true)?;
     dir.os_dir
         .set_times_path(&guest_path, follow, atim, mtim, fst_flags, det_now)?;
     Ok(())
@@ -2221,8 +2200,8 @@ fn path_create_directory<T>(
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
-    let state = &get_ctx(caller.data_mut()).state;
-    let dir = require_dir(state, fd, rights::PATH_CREATE_DIRECTORY, true)?;
+    let state = get_ctx(caller.data_mut()).lock_state();
+    let dir = require_dir(&state, fd, rights::PATH_CREATE_DIRECTORY, true)?;
     dir.os_dir.create_dir(&guest_path)?;
     Ok(())
 }
@@ -2236,8 +2215,8 @@ fn path_remove_directory<T>(
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
-    let state = &get_ctx(caller.data_mut()).state;
-    let dir = require_dir(state, fd, rights::PATH_REMOVE_DIRECTORY, true)?;
+    let state = get_ctx(caller.data_mut()).lock_state();
+    let dir = require_dir(&state, fd, rights::PATH_REMOVE_DIRECTORY, true)?;
     dir.os_dir.remove_dir(&guest_path)?;
     Ok(())
 }
@@ -2251,8 +2230,8 @@ fn path_unlink_file<T>(
 ) -> WasiResult<()> {
     let mem = &resolve_memory(caller, get_ctx)?;
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
-    let state = &get_ctx(caller.data_mut()).state;
-    let dir = require_dir(state, fd, rights::PATH_UNLINK_FILE, true)?;
+    let state = get_ctx(caller.data_mut()).lock_state();
+    let dir = require_dir(&state, fd, rights::PATH_UNLINK_FILE, true)?;
     dir.os_dir.unlink_file(&guest_path)?;
     Ok(())
 }
@@ -2271,9 +2250,9 @@ fn path_rename<T>(
     let mem = &resolve_memory(caller, get_ctx)?;
     let old_path = read_guest_path(caller, mem, old_ptr, old_len)?;
     let new_path = read_guest_path(caller, mem, new_ptr, new_len)?;
-    let state = &get_ctx(caller.data_mut()).state;
-    let old_dir = require_dir(state, old_fd, rights::PATH_RENAME_SOURCE, true)?;
-    let new_dir = require_dir(state, new_fd, rights::PATH_RENAME_TARGET, true)?;
+    let state = get_ctx(caller.data_mut()).lock_state();
+    let old_dir = require_dir(&state, old_fd, rights::PATH_RENAME_SOURCE, true)?;
+    let new_dir = require_dir(&state, new_fd, rights::PATH_RENAME_TARGET, true)?;
     old_dir
         .os_dir
         .rename_to(&old_path, &new_dir.os_dir, &new_path)?;
@@ -2296,9 +2275,9 @@ fn path_link<T>(
     let old_path = read_guest_path(caller, mem, old_ptr, old_len)?;
     let new_path = read_guest_path(caller, mem, new_ptr, new_len)?;
     let follow = (old_flags & lookupflags::SYMLINK_FOLLOW) != 0;
-    let state = &get_ctx(caller.data_mut()).state;
-    let old_dir = require_dir(state, old_fd, rights::PATH_LINK_SOURCE, true)?;
-    let new_dir = require_dir(state, new_fd, rights::PATH_LINK_TARGET, true)?;
+    let state = get_ctx(caller.data_mut()).lock_state();
+    let old_dir = require_dir(&state, old_fd, rights::PATH_LINK_SOURCE, true)?;
+    let new_dir = require_dir(&state, new_fd, rights::PATH_LINK_TARGET, true)?;
     old_dir
         .os_dir
         .link_to(&old_path, follow, &new_dir.os_dir, &new_path)?;
@@ -2321,8 +2300,8 @@ fn path_readlink<T>(
     let guest_path = read_guest_path(caller, mem, path_ptr, path_len)?;
 
     let target = {
-        let state = &get_ctx(caller.data_mut()).state;
-        let dir = require_dir(state, fd, rights::PATH_READLINK, false)?;
+        let state = get_ctx(caller.data_mut()).lock_state();
+        let dir = require_dir(&state, fd, rights::PATH_READLINK, false)?;
         dir.os_dir.readlink(&guest_path)?
     };
     let copy_len = target.len().min(buf_len as usize);
@@ -2343,8 +2322,8 @@ fn path_symlink<T>(
     let mem = &resolve_memory(caller, get_ctx)?;
     let old_path = read_guest_path(caller, mem, old_ptr, old_len)?;
     let new_path = read_guest_path(caller, mem, new_ptr, new_len)?;
-    let state = &get_ctx(caller.data_mut()).state;
-    let dir = require_dir(state, fd, rights::PATH_SYMLINK, true)?;
+    let state = get_ctx(caller.data_mut()).lock_state();
+    let dir = require_dir(&state, fd, rights::PATH_SYMLINK, true)?;
     dir.os_dir.symlink(&old_path, &new_path)?;
     Ok(())
 }
@@ -2549,7 +2528,7 @@ fn poll_oneoff<T>(
     let mut win_poll_items: Vec<crate::os_fs_windows::WinPollItem> = Vec::new();
 
     let clock_clone = {
-        let state = &mut get_ctx(caller.data_mut()).state;
+        let mut state = get_ctx(caller.data_mut()).lock_state();
         let (subs, _) = raw_subs.as_chunks::<48>();
         for sub in subs {
             let userdata = u64::from_le_bytes(sub[0..8].try_into().unwrap());

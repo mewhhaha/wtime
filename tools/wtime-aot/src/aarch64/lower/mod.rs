@@ -62,6 +62,13 @@ pub(super) struct FragmentOffset {
     pub offset: usize,
 }
 
+/// Exact sub-range FDE descriptor (`[start_off .. end_off)` relative to its fragment start).
+pub(super) struct FragmentEhRange {
+    pub start_off: u32,
+    pub end_off: u32,
+    pub info: Option<crate::x64::dwarf::FnDebugInfo>,
+}
+
 #[derive(Default)]
 pub(super) struct StartupCode {
     pub blocks: Vec<(Fragment, Range<usize>)>,
@@ -72,6 +79,8 @@ pub(super) struct ColdCode {
     pub asm: A64Asm,
     pub branches: Vec<(FragmentOffset, FragmentOffset)>,
     pub jump_tables: Vec<(FragmentOffset, Vec<FragmentOffset>)>,
+    pub entry_eh_ranges: Vec<FragmentEhRange>,
+    pub eh_ranges: Vec<FragmentEhRange>,
 }
 
 pub(super) struct ColdFuelStub {

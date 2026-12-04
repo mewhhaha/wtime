@@ -3319,7 +3319,117 @@ fn compile_wasm_to_aarch64_detailed(
         Vec::new()
     };
     let planned_eh = if opts.debug_info {
-        Some(plan_eh_frame(DwarfArch::AArch64, &debug_fn_inputs).map_err(X64CompileError::Failed)?)
+        struct OwnedEhEntry {
+            wasm_func_idx: u32,
+            wasm_body_off: u32,
+            text_off: u64,
+            code_len: u32,
+            info: Option<crate::x64::dwarf::FnDebugInfo>,
+        }
+        let mut owned: Vec<OwnedEhEntry> = Vec::with_capacity(debug_fn_inputs.len() * 2);
+        for (di, a) in fn_asms.iter().enumerate() {
+            let wasm_func_idx = (n_imports + di) as u32;
+            let wasm_body_off = fn_wasm_body_offs.get(di).copied().unwrap_or(1);
+            let fn_text_off = func_offs[n_imports + di] as u64;
+            let entry_ranges = startup_code
+                .get(di)
+                .and_then(|c| c.cold.as_ref())
+                .map(|cold| cold.entry_eh_ranges.as_slice())
+                .unwrap_or(&[]);
+            if !entry_ranges.is_empty() {
+                for r in entry_ranges {
+                    if r.end_off > r.start_off {
+                        owned.push(OwnedEhEntry {
+                            wasm_func_idx,
+                            wasm_body_off,
+                            text_off: fn_text_off + u64::from(r.start_off),
+                            code_len: r.end_off - r.start_off,
+                            info: r.info.clone(),
+                        });
+                    }
+                }
+            } else {
+                // Separate any trailing pre-frame stack-limit trap stub (`DefCfa(r31, 0)` at the
+                // tail of `a.code`) into its own FDE with pure CIE entry rules (`CFA = sp + 0`,
+                // no saved `x29`/`x30` slot rules). This keeps `a64-inc` cached `FnDebugInfo`
+                // deterministic and byte-identical between cold and warm builds.
+                let code_len = a.code.len() as u32;
+                let tail_stub =
+                    a.debug_info
+                        .as_ref()
+                        .and_then(|di| match di.unwind_actions.last().copied() {
+                            Some(crate::x64::dwarf::UnwindAction::DefCfa {
+                                code_off,
+                                dwarf_reg: 31,
+                                cfa_offset: 0,
+                            }) if code_off > 0 && code_off < code_len => Some(code_off),
+                            _ => None,
+                        });
+                if let Some(stub_off) = tail_stub {
+                    let mut framed = a.debug_info.clone().unwrap();
+                    framed.unwind_actions.pop();
+                    owned.push(OwnedEhEntry {
+                        wasm_func_idx,
+                        wasm_body_off,
+                        text_off: fn_text_off,
+                        code_len: stub_off,
+                        info: Some(framed),
+                    });
+                    owned.push(OwnedEhEntry {
+                        wasm_func_idx,
+                        wasm_body_off,
+                        text_off: fn_text_off + u64::from(stub_off),
+                        code_len: code_len - stub_off,
+                        info: None,
+                    });
+                } else {
+                    owned.push(OwnedEhEntry {
+                        wasm_func_idx,
+                        wasm_body_off,
+                        text_off: fn_text_off,
+                        code_len,
+                        info: a.debug_info.clone(),
+                    });
+                }
+            }
+            if let Some(cold) = startup_code.get(di).and_then(|c| c.cold.as_ref())
+                && !cold.asm.code.is_empty()
+            {
+                let cold_text_off = cold_placement[di].text as u64;
+                if !cold.eh_ranges.is_empty() {
+                    for r in &cold.eh_ranges {
+                        if r.end_off > r.start_off {
+                            owned.push(OwnedEhEntry {
+                                wasm_func_idx,
+                                wasm_body_off,
+                                text_off: cold_text_off + u64::from(r.start_off),
+                                code_len: r.end_off - r.start_off,
+                                info: r.info.clone(),
+                            });
+                        }
+                    }
+                } else {
+                    owned.push(OwnedEhEntry {
+                        wasm_func_idx,
+                        wasm_body_off,
+                        text_off: cold_text_off,
+                        code_len: cold.asm.code.len() as u32,
+                        info: cold.asm.debug_info.clone(),
+                    });
+                }
+            }
+        }
+        let eh_inputs: Vec<DebugFnInput<'_>> = owned
+            .iter()
+            .map(|e| DebugFnInput {
+                wasm_func_idx: e.wasm_func_idx,
+                wasm_body_off: e.wasm_body_off,
+                text_off: e.text_off,
+                code_len: e.code_len,
+                info: e.info.as_ref(),
+            })
+            .collect();
+        Some(plan_eh_frame(DwarfArch::AArch64, &eh_inputs).map_err(X64CompileError::Failed)?)
     } else {
         None
     };

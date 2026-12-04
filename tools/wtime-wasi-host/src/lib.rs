@@ -72,7 +72,7 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use wtime_aot_host::{AsContextMut, Error, Instance, Linker, Memory, Result as HostResult};
 
@@ -83,8 +83,9 @@ pub use random::RandomSource;
 pub use stdio::{DEFAULT_MAX_PIPE_BYTES, MemoryPipe, StdinStream, StdoutStream};
 pub use threads::{
     DEFAULT_MAX_WASI_THREADS, WASI_THREAD_SPAWN, WASI_THREAD_START, WASI_THREADS_MODULE,
-    WasiThreadError, WasiThreadsConfig, WasiThreadsCtx, add_wasi_threads_to_linker,
-    add_wasi_threads_to_linker_with_store_factory,
+    WasiThreadError, WasiThreadTermination, WasiThreadsConfig, WasiThreadsCtx,
+    add_wasi_threads_to_linker, add_wasi_threads_to_linker_with_store_factory,
+    add_wasi_threads_to_linker_with_store_init,
 };
 pub use types::{
     ClockId, DirPerms, Errno, FilePerms, FileType, WASI_SNAPSHOT_PREVIEW1, fdflags, fstflags,
@@ -369,7 +370,7 @@ impl WasiHostCtxBuilder {
         let clock = self.clock.clone();
 
         WasiHostCtx {
-            state: WasiState::new(WasiStateInit {
+            state: Arc::new(Mutex::new(WasiState::new(WasiStateInit {
                 args,
                 envs,
                 stdin,
@@ -378,7 +379,8 @@ impl WasiHostCtxBuilder {
                 preopens,
                 clock,
                 random,
-            }),
+            }))),
+            memory: None,
         }
     }
 }
@@ -414,8 +416,13 @@ impl DirReadCursor {
 }
 
 /// WASI Preview 1 host state stored inside a [`wtime_aot_host::Store`].
+///
+/// Use [`Self::clone_for_thread`] when constructing child [`wtime_aot_host::Store`] contexts for
+/// `wasi:threads` so all threads in the same guest process share a single synchronized descriptor
+/// table, preopened directory set, stdio streams, clocks, RNG, and exit status.
 pub struct WasiHostCtx {
-    pub(crate) state: WasiState,
+    pub(crate) state: Arc<Mutex<WasiState>>,
+    pub(crate) memory: Option<Memory>,
 }
 
 impl Default for WasiHostCtx {
@@ -425,10 +432,30 @@ impl Default for WasiHostCtx {
 }
 
 impl WasiHostCtx {
+    pub(crate) fn lock_state(&self) -> MutexGuard<'_, WasiState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Creates a sibling [`WasiHostCtx`] handle for a spawned `wasi:threads` child
+    /// [`wtime_aot_host::Store`] sharing the exact same underlying descriptor table, preopened
+    /// directories, stdio streams, args/env, clocks, RNG, and exit status.
+    ///
+    /// Files opened, read, written, seeked, or closed on any thread are immediately visible across
+    /// all threads sharing this context. Any per-Store fallback linear [`Memory`] set via
+    /// [`Self::set_memory`] is cleared on the returned handle because private `Memory` handles are
+    /// Store-scoped.
+    pub fn clone_for_thread(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            memory: None,
+        }
+    }
+
     /// Opens an incremental [`DirReadCursor`] for directory descriptor `fd`, enforcing
     /// [`rights::FD_READDIR`] capability checks.
     pub fn open_dir_cursor(&self, fd: u32) -> Result<DirReadCursor, Errno> {
-        let entry = self.state.fds.get(&fd).ok_or(Errno::Badf)?;
+        let state = self.state.lock().map_err(|_| Errno::Io)?;
+        let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
         match entry {
             FdEntry::Dir(d) => {
                 if (d.rights_base & rights::FD_READDIR) == 0 {
@@ -446,26 +473,23 @@ impl WasiHostCtx {
     /// Explicitly configures a fallback linear [`Memory`] used when the calling Wasm instance does
     /// not export `"memory"` directly.
     pub fn set_memory(&mut self, memory: Memory) {
-        self.state.memory = Some(memory);
+        self.memory = Some(memory);
     }
 
     /// Returns the exit code passed by the guest to `proc_exit`, if `proc_exit` was called.
     pub fn exit_code(&self) -> Option<i32> {
-        self.state.exit_code
+        self.lock_state().exit_code
     }
 
     /// Clears any recorded `proc_exit` status before re-invoking a guest function.
     pub fn clear_exit_code(&mut self) {
-        self.state.exit_code = None;
+        self.lock_state().exit_code = None;
     }
 
     /// Returns all bytes captured in the in-memory `stdout` pipe (empty if not capturing).
     pub fn stdout_bytes(&self) -> Vec<u8> {
-        self.state
-            .stdout_pipe
-            .as_ref()
-            .map(MemoryPipe::contents)
-            .unwrap_or_default()
+        let pipe = self.lock_state().stdout_pipe.clone();
+        pipe.as_ref().map(MemoryPipe::contents).unwrap_or_default()
     }
 
     /// Returns captured `stdout` decoded lossily as UTF-8.
@@ -475,11 +499,8 @@ impl WasiHostCtx {
 
     /// Returns all bytes captured in the in-memory `stderr` pipe (empty if not capturing).
     pub fn stderr_bytes(&self) -> Vec<u8> {
-        self.state
-            .stderr_pipe
-            .as_ref()
-            .map(MemoryPipe::contents)
-            .unwrap_or_default()
+        let pipe = self.lock_state().stderr_pipe.clone();
+        pipe.as_ref().map(MemoryPipe::contents).unwrap_or_default()
     }
 
     /// Returns captured `stderr` decoded lossily as UTF-8.

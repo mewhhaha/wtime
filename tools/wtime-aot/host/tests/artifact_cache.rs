@@ -1,9 +1,15 @@
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Barrier};
+#[cfg(unix)]
 use std::time::Instant;
 
-use wtime_aot_host::{Config, Engine, Instance, Module, OptLevel, Store, Trap};
+#[cfg(unix)]
+use wtime_aot_host::{CiSiteProfile, OptLevel, PgoProfile, Trap, pgo_module_hash_lo};
+use wtime_aot_host::{Config, Engine, Instance, Module, Store};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -98,6 +104,7 @@ fn eval_run(engine: &Engine, module: &Module, input: i32) -> i32 {
     f.call(&mut store, input).unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn artifact_cache_cold_miss_warm_hit_parity_permissions_and_speedup() {
     let root = TempDir::new("cold-warm");
@@ -161,6 +168,7 @@ fn artifact_cache_cold_miss_warm_hit_parity_permissions_and_speedup() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn artifact_cache_isolates_engine_config_changes() {
     let root = TempDir::new("config-isolation");
@@ -254,6 +262,7 @@ fn artifact_cache_isolates_engine_config_changes() {
     assert_eq!(list_wtaot_files(&cache_dir).len(), 8);
 }
 
+#[cfg(unix)]
 #[test]
 fn artifact_cache_rejects_corrupt_tampered_entries_and_recovers() {
     let root = TempDir::new("corrupt-recovery");
@@ -345,6 +354,30 @@ fn artifact_cache_rejects_symlinks_on_unix() {
         "symlink target directory must remain untouched"
     );
 
+    // Case 1b: Trailing-slash & terminal-dot symlink aliases MUST also be rejected!
+    // On Linux/POSIX, `/path/to/symlink/` resolves through the symlink even with
+    // `symlink_metadata` / `O_NOFOLLOW | O_DIRECTORY` unless trailing `/` and `.` are stripped.
+    let symlink_str = symlink_cache_dir.to_str().unwrap();
+    for alias in [
+        format!("{symlink_str}/"),
+        format!("{symlink_str}///"),
+        format!("{symlink_str}/."),
+        format!("{symlink_str}/./"),
+    ] {
+        let mut alias_cfg = Config::new();
+        alias_cfg.artifact_cache_dir(PathBuf::from(&alias));
+        let alias_engine = Engine::new(&alias_cfg).unwrap();
+        let err = Module::new(&alias_engine, &wasm).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "trailing-slash/dot alias '{alias}' must be rejected as symlink, got: {err}"
+        );
+        assert!(
+            list_wtaot_files(&real_target_dir).is_empty(),
+            "symlink target directory must remain untouched for alias '{alias}'"
+        );
+    }
+
     // Case 2: Individual `.wtaot` entry inside valid cache dir replaced with a symlink to a decoy file.
     let cache_dir = root.path().join("valid_cache");
     let mut cfg = Config::new();
@@ -385,6 +418,96 @@ fn artifact_cache_rejects_symlinks_on_unix() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn artifact_cache_isolates_distinct_wtpgo2_profiles() {
+    let root = TempDir::new("wtpgo2-isolation");
+    let cache_dir = root.path().join("cache");
+    let wasm = wat::parse_str(
+        r#"(module
+            (type $t (func (param i32) (result i32)))
+            (table 3 funcref)
+            (elem (i32.const 0) $f0 $f1 $f2)
+            (func $f0 (type $t) (i32.add (local.get 0) (i32.const 1)))
+            (func $f1 (type $t) (i32.add (local.get 0) (i32.const 2)))
+            (func $f2 (type $t) (i32.add (local.get 0) (i32.const 3)))
+            (func (export "dispatch") (param $idx i32) (param $x i32) (result i32)
+              (if (result i32) (i32.eqz (local.get $x))
+                (then (i32.const 0))
+                (else (call_indirect (type $t) (local.get $x) (local.get $idx))))))"#,
+    )
+    .unwrap();
+    let hash_lo = pgo_module_hash_lo(&wasm);
+    let func_counts = vec![100, 100, 100, 1000];
+    let base_ci = vec![CiSiteProfile::polymorphic(1000, &[(0, 600), (1, 300)])];
+    let alt_secondary_ci = vec![CiSiteProfile::polymorphic(1000, &[(0, 600), (2, 300)])];
+
+    let p_base = PgoProfile::from_v2(
+        hash_lo,
+        func_counts.clone(),
+        base_ci.clone(),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut edges = BTreeMap::new();
+    edges.insert((3, 0, 1), 950);
+    edges.insert((3, 0, 2), 50);
+    let p_edges = PgoProfile::from_v2(hash_lo, func_counts.clone(), base_ci, edges).unwrap();
+    let p_secondary =
+        PgoProfile::from_v2(hash_lo, func_counts, alt_secondary_ci, BTreeMap::new()).unwrap();
+    let mut p_threshold = p_base.clone();
+    p_threshold.hot_threshold = p_base.hot_threshold.saturating_add(50);
+
+    // Confirm legacy WTPGO1 serialization would have collided for all four profiles.
+    assert_eq!(p_base.to_bytes(), p_edges.to_bytes());
+    assert_eq!(p_base.to_bytes(), p_secondary.to_bytes());
+    assert_eq!(p_base.to_bytes(), p_threshold.to_bytes());
+
+    for (expected_entries, prof) in [
+        (1, p_base),
+        (2, p_edges),
+        (3, p_secondary),
+        (4, p_threshold),
+    ] {
+        let mut cfg = Config::new();
+        cfg.artifact_cache_dir(&cache_dir)
+            .pgo_profile(Some(std::sync::Arc::new(prof)));
+        let engine = Engine::new(&cfg).unwrap();
+        let m = Module::new(&engine, &wasm).unwrap();
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &m, &[]).unwrap();
+        let f = inst
+            .get_typed_func::<(i32, i32), i32>(&mut store, "dispatch")
+            .unwrap();
+        assert_eq!(f.call(&mut store, (1, 10)).unwrap(), 12);
+        assert_eq!(
+            list_wtaot_files(&cache_dir).len(),
+            expected_entries,
+            "distinct WTPGO2 profile must not collide in artifact cache"
+        );
+    }
+}
+
+#[cfg(not(unix))]
+#[test]
+fn artifact_cache_is_cleanly_bypassed_on_non_unix() {
+    let root = TempDir::new("non-unix-bypass");
+    let cache_dir = root.path().join("cache");
+    let wasm = build_compute_wasm(4);
+
+    let mut cfg = Config::new();
+    cfg.artifact_cache_dir(&cache_dir);
+    let engine = Engine::new(&cfg).unwrap();
+    let m1 = Module::new(&engine, &wasm).unwrap();
+    let m2 = Module::new(&engine, &wasm).unwrap();
+    assert_eq!(eval_run(&engine, &m1, 7), eval_run(&engine, &m2, 7));
+    assert!(
+        !cache_dir.exists() || list_wtaot_files(&cache_dir).is_empty(),
+        "non-Unix hosts must bypass on-disk cache publication cleanly"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn artifact_cache_concurrent_multithreaded_compilation() {
     let root = TempDir::new("concurrent");

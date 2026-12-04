@@ -252,7 +252,7 @@ impl<'a> LowerA64<'a> {
         self.asm.ldr_uimm(true, MEM_LEN_REG, SGP2, 8);
     }
 
-    fn emit_epilogue_teardown(&mut self) {
+    fn emit_epilogue_teardown(&mut self) -> super::driver::EpilogueCfi {
         let mut fi = 0usize;
         let fps = &self.alloc.used_callee_fp;
         while fi < fps.len() {
@@ -294,7 +294,8 @@ impl<'a> LowerA64<'a> {
                 gp_off += 8;
             }
         }
-        if self.alloc.has_calls {
+        let pre_fp_lr_restore = if self.alloc.has_calls {
+            let pre = self.asm.pos() as u32;
             let fp_lr_off = self.saved_fp_lr_off;
             if (fp_lr_off & 7) == 0 && (-512..=504).contains(&fp_lr_off) {
                 self.asm.ldp_x(Reg::FP, Reg::LR, Reg::SP, fp_lr_off);
@@ -318,16 +319,35 @@ impl<'a> LowerA64<'a> {
                     SGP3,
                 );
             }
-        }
+            Some(pre)
+        } else {
+            None
+        };
+        let post_reg_restore = self.asm.pos() as u32;
+        let mut mid_sp_restore = None;
         if self.frame_size > 0 {
+            let abs = self.frame_size.unsigned_abs();
+            let before_sp = self.asm.pos() as u32;
             self.asm
                 .add_i32_checked(true, Reg::SP, Reg::SP, self.frame_size, SGP3);
+            if (4096..(1 << 24)).contains(&abs) && (abs & 0xfff) != 0 {
+                // `add_i32_checked` emitted `add sp, sp, #hi, lsl #12` (4B) + `add sp, sp, #lo` (4B).
+                mid_sp_restore = Some((before_sp + 4, abs & 0xfff));
+            }
+        }
+        let post_sp_restore = self.asm.pos() as u32;
+        super::driver::EpilogueCfi {
+            pre_fp_lr_restore,
+            post_reg_restore,
+            mid_sp_restore,
+            post_sp_restore,
         }
     }
 
-    pub(super) fn emit_epilogue_body(&mut self) {
-        self.emit_epilogue_teardown();
+    pub(super) fn emit_epilogue_body(&mut self) -> super::driver::EpilogueCfi {
+        let cfi = self.emit_epilogue_teardown();
         self.asm.ret();
+        cfi
     }
 
     pub(super) fn emit_edge_moves(&mut self, target_bb: u32, args: ValRange) {
