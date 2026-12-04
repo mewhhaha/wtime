@@ -1617,9 +1617,9 @@ macro_rules! dispatch_core_async_params {
                 )
                 .await
             }
-            // Fallback for >10 flat params (current `wtime_aot_host::WasmParams` tuple arity
-            // ceiling) or uncommon mixed-type flat shapes; swap to `Func::call_async` once
-            // signature-independent dynamic async dispatch lands in `wtime-aot-host`.
+            // Signature-independent dynamic async dispatch via `Func::call_async` for >10 flat
+            // params or uncommon mixed-type flat shapes so every signature runs on a managed
+            // guard-page-protected OS fiber with zero synchronous fallback.
             _ => {
                 let ft = $func.ty(&*$store);
                 let mut rets: Vec<Val> = ft
@@ -1634,7 +1634,8 @@ macro_rules! dispatch_core_async_params {
                     })
                     .collect();
                 $func
-                    .call(&mut *$store, $args, &mut rets)
+                    .call_async($store.as_context_mut(), $args, &mut rets)
+                    .await
                     .map_err(trap_uncaught_wasm_exception)?;
                 Ok(rets)
             }
@@ -1680,7 +1681,8 @@ pub(crate) async fn call_core_func_async_typed<T: Send + 'static>(
                     AotValType::Ref(_) => Val::AnyRef(None),
                 })
                 .collect();
-            func.call(&mut *store, args, &mut rets)
+            func.call_async(store.as_context_mut(), args, &mut rets)
+                .await
                 .map_err(trap_uncaught_wasm_exception)?;
             Ok(rets)
         }

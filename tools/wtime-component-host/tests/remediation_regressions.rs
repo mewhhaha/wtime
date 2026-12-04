@@ -3644,3 +3644,125 @@ fn finding_20_insecure_random_state_is_isolated_per_store_sharing_one_linker() {
         "same deterministic seed must reproduce identical insecure-bytes"
     );
 }
+
+#[test]
+fn finding_3b_twelve_param_mixed_call_async_suspends_on_managed_fiber() {
+    const CORE_I64: u8 = 0x7e;
+    const COMP_U64: u8 = 0x77;
+
+    let engine = Engine::new(&Config::new()).unwrap();
+
+    // Core module exporting `sum12` taking 12 flat params (>10 `WasmParams` tuple ceiling,
+    // exercising `wtime_aot_host::Func::call_async` dynamic fiber dispatch) and calling an
+    // async host import that yields `Poll::Pending` before returning.
+    let mut m = CoreMod::new();
+    let ty_i64_i64 = m.ty(&[CORE_I64], &[CORE_I64]);
+    let ty_12 = m.ty(
+        &[
+            CORE_I32, CORE_I64, CORE_I32, CORE_I64, CORE_I32, CORE_I64, CORE_I32, CORE_I64,
+            CORE_I32, CORE_I64, CORE_I32, CORE_I64,
+        ],
+        &[CORE_I64],
+    );
+    let imp_pause = m.import_func("host", "pause_add", ty_i64_i64);
+
+    let mut body = Vec::new();
+    // Accumulate all 12 params (extending even-indexed i32 params via i64.extend_i32_u).
+    push_local_get(&mut body, 0);
+    body.push(0xad); // i64.extend_i32_u
+    for i in 1u32..12 {
+        push_local_get(&mut body, i);
+        if i % 2 == 0 {
+            body.push(0xad); // i64.extend_i32_u
+        }
+        body.push(0x7c); // i64.add
+    }
+    push_call(&mut body, imp_pause);
+    body.push(0x0b);
+    let f_sum12 = m.func(ty_12, &[], body);
+    m.export_func("sum12", f_sum12);
+
+    let mut cb = CompBuilder::new();
+    let t_pause = cb.func_type(
+        &[("x", ValTypeEnc::Prim(COMP_U64))],
+        Some(ValTypeEnc::Prim(COMP_U64)),
+    );
+    let f_pause = cb.import_func("pause-add", t_pause);
+    let low_pause = cb.canon_lower(f_pause, &[]);
+    let bag_host = cb.core_instance_from_exports(&[("pause_add", 0x00, low_pause)]);
+    let cm = cb.core_module(&m.finish());
+    let ci = cb.instantiate_core(cm, &[("host", bag_host)]);
+
+    let t_sum12 = cb.func_type(
+        &[
+            ("a0", ValTypeEnc::Prim(COMP_U32)),
+            ("a1", ValTypeEnc::Prim(COMP_U64)),
+            ("a2", ValTypeEnc::Prim(COMP_U32)),
+            ("a3", ValTypeEnc::Prim(COMP_U64)),
+            ("a4", ValTypeEnc::Prim(COMP_U32)),
+            ("a5", ValTypeEnc::Prim(COMP_U64)),
+            ("a6", ValTypeEnc::Prim(COMP_U32)),
+            ("a7", ValTypeEnc::Prim(COMP_U64)),
+            ("a8", ValTypeEnc::Prim(COMP_U32)),
+            ("a9", ValTypeEnc::Prim(COMP_U64)),
+            ("a10", ValTypeEnc::Prim(COMP_U32)),
+            ("a11", ValTypeEnc::Prim(COMP_U64)),
+        ],
+        Some(ValTypeEnc::Prim(COMP_U64)),
+    );
+    let lf_sum12 = cb.lift_core(ci, "sum12", &[], t_sum12);
+    cb.export_func("sum12", lf_sum12);
+
+    let comp = NativeComponent::from_binary(&engine, &cb.finish()).unwrap();
+    let mut linker = NativeComponentLinker::<()>::new(&engine);
+    let yield_count = Arc::new(AtomicUsize::new(0));
+    let yc = Arc::clone(&yield_count);
+    linker
+        .func_async(
+            "pause-add",
+            ComponentFuncType::new(vec![("x".into(), ValType::U64)], Some(ValType::U64)),
+            move |ctx, args| {
+                let ComponentVal::U64(x) = args[0] else {
+                    unreachable!("unexpected arg: {:?}", args[0])
+                };
+                let yc = Arc::clone(&yc);
+                Box::pin(async move {
+                    // Explicitly yield Pending once so any synchronous fallback would trap/panic!
+                    let _ = YieldOnce {
+                        yielded: false,
+                        value: 0,
+                    }
+                    .await;
+                    yc.fetch_add(1, Ordering::Relaxed);
+                    Ok((ctx, Some(ComponentVal::U64(x + 1000))))
+                })
+            },
+        )
+        .unwrap();
+
+    let mut store = Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &comp).unwrap();
+    let rt = AsyncComponentRuntime::new();
+    let out = rt
+        .block_on(inst.call_async(
+            &mut store,
+            "sum12",
+            &[
+                ComponentVal::U32(1),
+                ComponentVal::U64(2),
+                ComponentVal::U32(3),
+                ComponentVal::U64(4),
+                ComponentVal::U32(5),
+                ComponentVal::U64(6),
+                ComponentVal::U32(7),
+                ComponentVal::U64(8),
+                ComponentVal::U32(9),
+                ComponentVal::U64(10),
+                ComponentVal::U32(11),
+                ComponentVal::U64(12),
+            ],
+        ))
+        .expect("12-param mixed async call must run on managed fiber without sync fallback");
+    assert_eq!(out, Some(ComponentVal::U64(78 + 1000)));
+    assert_eq!(yield_count.load(Ordering::Relaxed), 1);
+}

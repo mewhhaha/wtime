@@ -2241,3 +2241,128 @@ fn discarded_continuations_are_reclaimed_by_top_level_gc_while_reachable_ones_su
         assert_eq!(resume_bound_outer.call(&mut scope, ()).unwrap(), 404);
     }
 }
+
+// =========================================================================
+// 18. Cross-module GC caller -> continuation-only callee (`uses_gc == false`)
+// =========================================================================
+
+#[test]
+fn cross_module_gc_caller_into_cont_only_module_preserves_gc_roots_and_externref() {
+    // Module B: `uses_continuations == true` AND `uses_gc == false`!
+    // Holds an `externref` (carrying a Young GC struct from Module A!) across `cont.new`,
+    // `resume`, `suspend`, and an imported `trigger_gc` callback that forces Nursery GC.
+    let mod_b_wasm = wat::parse_str(
+        r#"
+        (module
+          (import "env" "trigger_gc" (func $trigger_gc))
+          (type $f_work (func (param externref) (result externref)))
+          (type $c_work (cont $f_work))
+          (tag $yield (param externref) (result externref))
+          (elem declare func $worker)
+
+          (func $worker (type $f_work) (param $x externref) (result externref)
+            ;; Suspend to the handler passing $x (which stays live inside the fiber AND
+            ;; across the suspend boundary while $trigger_gc evacuates the Nursery!).
+            (suspend $yield (local.get $x))
+          )
+
+          (func (export "run_cont") (param $x externref) (result externref)
+            (local $k (ref null $c_work))
+            (local $saved externref)
+            (block $on_yield (result externref (ref $c_work))
+              (resume $c_work (on $yield $on_yield)
+                (local.get $x)
+                (cont.new $c_work (ref.func $worker)))
+              (return)
+            )
+            ;; Stack: [yielded_ext, k]
+            (local.set $k)
+            (local.set $saved)
+            ;; Force Nursery GC while:
+            ;; 1. Module A's live GC struct local sits below this `uses_gc == false` frame,
+            ;; 2. `$saved` (`externref` wrapping a Young GC struct) sits in THIS frame,
+            ;; 3. `$x` (`externref`) sits in THIS frame, and
+            ;; 4. `$k` is a suspended continuation fiber!
+            (call $trigger_gc)
+            (resume $c_work (local.get $saved) (local.get $k))
+          )
+        )
+        "#,
+    )
+    .expect("parse mod_b");
+
+    // Module A: `uses_gc == true`, `uses_continuations == false`.
+    // Allocates TWO Young structs (`s_local` = 42, `s_ext` = 99), keeps `s_local` live in a
+    // local across the cross-module call to Module B (`uses_gc == false`), passes `s_ext` as
+    // `externref`, then checks BOTH relocated structs AND overwrites dead Nursery memory!
+    let mod_a_wasm = wat::parse_str(
+        r#"
+        (module
+          (type $box (struct (field (mut i32)) (field (mut i64))))
+          (import "b" "run_cont" (func $run_cont (param externref) (result externref)))
+
+          (func (export "entry") (param $a i32) (param $b i32) (result i32)
+            (local $s_local (ref $box))
+            (local $s_ext (ref $box))
+            (local $out_ext externref)
+            (local $out_box (ref $box))
+            (local.set $s_local (struct.new $box (local.get $a) (i64.const 0x1122334455667788)))
+            (local.set $s_ext   (struct.new $box (local.get $b) (i64.const 0x2233445566778899)))
+            (local.set $out_ext (call $run_cont (extern.convert_any (local.get $s_ext))))
+            (local.set $out_box (ref.cast (ref $box) (any.convert_extern (local.get $out_ext))))
+            ;; Allocate garbage structs to clobber fresh Nursery words in case anything wasn't relocated.
+            (drop (struct.new $box (i32.const -1) (i64.const -1)))
+            (drop (struct.new $box (i32.const -2) (i64.const -2)))
+            (i32.add
+              (struct.get $box 0 (local.get $s_local))
+              (struct.get $box 0 (local.get $out_box)))
+          )
+        )
+        "#,
+    )
+    .expect("parse mod_a");
+
+    for opt in [OptLevel::None, OptLevel::Speed] {
+        let mut cfg = Config::new();
+        cfg.opt_level(opt);
+        cfg.wasm_gc(true);
+        cfg.wasm_stack_switching(true);
+        let engine = Engine::new(&cfg).expect("engine");
+        let mod_b = Module::new(&engine, &mod_b_wasm).expect("compile mod_b");
+        let mod_a = Module::new(&engine, &mod_a_wasm).expect("compile mod_a");
+
+        let mut store = Store::new(&engine, ());
+        let mut linker = Linker::new(&engine);
+        linker
+            .func_wrap(
+                "env",
+                "trigger_gc",
+                |mut caller: wtime_aot_host::Caller<'_, ()>| {
+                    // Force both Minor GC (Nursery -> Old evacuation) AND Major GC!
+                    caller
+                        .as_context_mut()
+                        .gc(None)
+                        .expect("gc inside cont-only callee");
+                },
+            )
+            .unwrap();
+        let inst_b = linker.instantiate(&mut store, &mod_b).expect("inst_b");
+        let run_cont = inst_b.get_func(&mut store, "run_cont").expect("run_cont");
+        linker.define(&store, "b", "run_cont", run_cont).unwrap();
+        let inst_a = linker.instantiate(&mut store, &mod_a).expect("inst_a");
+        let entry = inst_a
+            .get_typed_func::<(i32, i32), i32>(&mut store, "entry")
+            .expect("entry");
+
+        for i in 0..16 {
+            let res = entry
+                .call(&mut store, (42 + i, 99 + i))
+                .expect("entry call");
+            assert_eq!(
+                res,
+                (42 + i) + (99 + i),
+                "cross-module GC caller -> cont-only callee must relocate both caller GC roots and callee externref (opt={opt:?}, iter={i})"
+            );
+        }
+    }
+}
