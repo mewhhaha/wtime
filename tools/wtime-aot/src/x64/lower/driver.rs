@@ -97,9 +97,10 @@ pub(in crate::x64) fn lower_ir_to_x64_with_outline(
     capture_blocks: bool,
     optimize_for_size: bool,
 ) -> Result<Asm, String> {
-    if ir.blocks.len() > MAX_BLOCKS_PER_FN {
+    let max_blocks_per_fn = budget.map_or(MAX_BLOCKS_PER_FN, |b| b.fn_limits().max_blocks_per_fn);
+    if ir.blocks.len() > max_blocks_per_fn {
         return Err(format!(
-            "x64: function {} block count ({}) exceeds cap {MAX_BLOCKS_PER_FN}",
+            "x64: function {} block count ({}) exceeds cap {max_blocks_per_fn}",
             ir.func_index,
             ir.blocks.len()
         ));

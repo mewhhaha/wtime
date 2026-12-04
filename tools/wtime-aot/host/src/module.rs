@@ -1555,6 +1555,70 @@ pub(crate) fn resolve_compile_isa_mask(target_cpu: Option<&str>) -> Result<u32> 
     }
 }
 
+pub(crate) fn validate_x64_fn_limits(
+    max_blocks_per_fn: Option<usize>,
+    max_ir_vals_per_fn: Option<usize>,
+    max_val_pool_per_fn: Option<usize>,
+) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        wtime_aot::x64::module::X64FunctionLimits::resolve(
+            max_blocks_per_fn,
+            max_ir_vals_per_fn,
+            max_val_pool_per_fn,
+        )
+        .map(|_| ())
+        .map_err(Error::msg)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        for (name, val) in [
+            ("max_blocks_per_fn", max_blocks_per_fn),
+            ("max_ir_vals_per_fn", max_ir_vals_per_fn),
+            ("max_val_pool_per_fn", max_val_pool_per_fn),
+        ] {
+            if val == Some(0) {
+                return Err(Error::msg(format!("{name} must be greater than 0")));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn parse_limit_env(name: &str) -> Result<Option<usize>> {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<usize>()
+            .map(Some)
+            .map_err(|e| Error::msg(format!("invalid {name}={v:?}: {e}"))),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn resolve_x64_fn_limits(
+    max_blocks_per_fn: Option<usize>,
+    max_ir_vals_per_fn: Option<usize>,
+    max_val_pool_per_fn: Option<usize>,
+) -> Result<wtime_aot::x64::module::X64FunctionLimits> {
+    let blocks = match max_blocks_per_fn {
+        Some(v) => Some(v),
+        None => parse_limit_env("WTIME_MAX_BLOCKS_PER_FN")?,
+    };
+    let ir_vals = match max_ir_vals_per_fn {
+        Some(v) => Some(v),
+        None => parse_limit_env("WTIME_MAX_IR_VALS_PER_FN")?,
+    };
+    let val_pool = match max_val_pool_per_fn {
+        Some(v) => Some(v),
+        None => parse_limit_env("WTIME_MAX_VAL_POOL_PER_FN")?,
+    };
+    wtime_aot::x64::module::X64FunctionLimits::resolve(blocks, ir_vals, val_pool)
+        .map_err(Error::msg)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn target_isa_from_mask(mask: u32) -> TargetIsa {
@@ -1606,6 +1670,7 @@ fn x64_store_options(engine: &Engine, policy: crate::StoreContextRestore) -> X64
         gc_max_heap_bytes: max_gc_bytes,
         pgo_profile: cfg.pgo_profile.clone(),
         cross_module_inlines: cfg.cross_module_inlines.clone(),
+        fn_limits: engine.inner.x64_fn_limits,
         ..X64CompileOptions::default()
     }
 }
@@ -3161,6 +3226,56 @@ mod tests {
                 .to_string()
                 .contains("unsupported host CPU features"),
             "unexpected file error: {file_err}"
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn configurable_x64_fn_limits_enforce_and_raise_block_cap() {
+        let mut cfg_bad = crate::Config::new();
+        assert!(cfg_bad.max_blocks_per_fn(0).is_err());
+        assert!(cfg_bad.max_blocks_per_fn(usize::MAX).is_err());
+
+        // Build a tiny Wasm function with 12 `if/end` pairs (>20 basic blocks).
+        let mut wat =
+            String::from("(module (func (export \"f\") (param i32) (result i32) (local i32)");
+        for _ in 0..12 {
+            wat.push_str(
+                "(local.get 0) (if (then (local.set 1 (i32.add (local.get 1) (i32.const 1)))))",
+            );
+        }
+        wat.push_str("(local.get 1)))");
+        let wasm = wat::parse_str(&wat).expect("parse wat");
+
+        let mut tight = crate::Config::new();
+        tight.max_blocks_per_fn(8).expect("valid tight cap");
+        let tight_engine = Engine::new(&tight).expect("tight engine");
+        let err = Module::new(&tight_engine, &wasm).expect_err("8-block cap must reject");
+        assert!(
+            err.to_string().contains("basic blocks exceed cap 8"),
+            "unexpected error: {err}"
+        );
+
+        let mut raised = crate::Config::new();
+        raised.max_blocks_per_fn(128).expect("valid raised cap");
+        let raised_engine = Engine::new(&raised).expect("raised engine");
+        let module = Module::new(&raised_engine, &wasm).expect("128-block cap must accept");
+        let mut store = crate::Store::new(&raised_engine, ());
+        let inst = crate::Instance::new(&mut store, &module, &[]).expect("instantiate");
+        let f = inst
+            .get_typed_func::<i32, i32>(&mut store, "f")
+            .expect("export f");
+        assert_eq!(f.call(&mut store, 1).expect("call f"), 12);
+
+        // Raising max_blocks_per_fn above the default proportionally scales sibling caps.
+        let mut big = crate::Config::new();
+        big.max_blocks_per_fn(1_048_576).expect("valid 4x cap");
+        let big_engine = Engine::new(&big).expect("big engine");
+        assert_eq!(big_engine.inner.x64_fn_limits.max_blocks_per_fn, 1_048_576);
+        assert_eq!(big_engine.inner.x64_fn_limits.max_ir_vals_per_fn, 4_000_000);
+        assert_eq!(
+            big_engine.inner.x64_fn_limits.max_val_pool_per_fn,
+            8_000_000
         );
     }
 }

@@ -11,8 +11,8 @@ use super::{
     OptIrScratch, Res, Term, Ty, Val, ValRange, ValRefKind, optimize_ir_with_budget_and_scratch,
 };
 use crate::x64::module::{
-    CompileBudget, GcRefFamily, MAX_BLOCKS_PER_FN, MAX_FRAME_SCAN_WRITES, MAX_IF_SNAPSHOT_ENTRIES,
-    MAX_IR_VALS_PER_FN, MAX_VAL_POOL_PER_FN, X64ConstVal, X64Module,
+    CompileBudget, GcRefFamily, MAX_FRAME_SCAN_WRITES, MAX_IF_SNAPSHOT_ENTRIES, X64ConstVal,
+    X64FunctionLimits, X64Module,
 };
 use crate::x64::{TRAP_INDIRECT_CALL, TRAP_UNREACHABLE};
 use std::collections::HashMap;
@@ -293,6 +293,10 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
     let mut local_undo: Vec<(u32, Val)> = Vec::new();
     let mut active_if_then_depth: usize = 0;
     let mut total_if_snapshot_entries: usize = 0;
+    let fn_limits = budget.map_or_else(X64FunctionLimits::default, CompileBudget::fn_limits);
+    let max_blocks_per_fn = fn_limits.max_blocks_per_fn;
+    let max_ir_vals_per_fn = fn_limits.max_ir_vals_per_fn;
+    let max_val_pool_per_fn = fn_limits.max_val_pool_per_fn;
     // Stage 1 checks prospective stack depth on every frame; Stage 2 can elide only based on
     // allocated native frame bytes and call depth.
     let mut b = Builder::new(
@@ -303,6 +307,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
         true,
         opt,
         body.instructions.len(),
+        fn_limits,
     );
 
     // Initialize params and zero locals in entry block (bb0).
@@ -391,9 +396,9 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 return Ok(ValRange::EMPTY);
             }
             let new_len = b.ir.val_pool.len().saturating_add(count);
-            if new_len > MAX_VAL_POOL_PER_FN {
+            if new_len > max_val_pool_per_fn {
                 return Err(format!(
-                    "x64: function {} val_pool ({new_len}) exceeds cap {MAX_VAL_POOL_PER_FN}",
+                    "x64: function {} val_pool ({new_len}) exceeds cap {max_val_pool_per_fn}",
                     b.ir.func_index
                 ));
             }
@@ -416,15 +421,15 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
         {
             bg.check_deadline()?;
         }
-        if b.ir.blocks.len() > MAX_BLOCKS_PER_FN {
+        if b.ir.blocks.len() > max_blocks_per_fn {
             return Err(format!(
-                "x64: function {func_index} blocks ({}) exceeds cap {MAX_BLOCKS_PER_FN}",
+                "x64: function {func_index} blocks ({}) exceeds cap {max_blocks_per_fn}",
                 b.ir.blocks.len()
             ));
         }
-        if b.ir.val_tys.len() > MAX_IR_VALS_PER_FN {
+        if b.ir.val_tys.len() > max_ir_vals_per_fn {
             return Err(format!(
-                "x64: function {func_index} SSA values ({}) exceeds cap {MAX_IR_VALS_PER_FN}",
+                "x64: function {func_index} SSA values ({}) exceeds cap {max_ir_vals_per_fn}",
                 b.ir.val_tys.len()
             ));
         }
@@ -464,9 +469,9 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let merge_bb = b.new_block(false)?;
                 let carried = scan.take_locals(pc);
                 let n_new = results.len().saturating_add(carried.len());
-                if b.ir.val_tys.len().saturating_add(n_new) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(n_new) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 for &rt in &results {
@@ -497,9 +502,9 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let header_bb = b.new_block(true)?;
                 let carried = scan.take_locals(pc);
                 let n_new = params.len().saturating_add(carried.len());
-                if b.ir.val_tys.len().saturating_add(n_new) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(n_new) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 let mut entry_args = Vec::with_capacity(n_new);
@@ -513,7 +518,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     entry_args.push(locals[lx as usize]);
                     header_local_vals.push(b.add_block_param(header_bb, local_tys[lx as usize]));
                 }
-                let args_r = b.ir.push_pool(&entry_args)?;
+                let args_r = b.push_pool(&entry_args)?;
                 b.terminate(Term::Jump {
                     target: header_bb,
                     args: args_r,
@@ -558,9 +563,9 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let merge_bb = b.new_block(false)?;
                 let carried = scan.take_locals(pc);
                 let n_new = results.len().saturating_add(carried.len());
-                if b.ir.val_tys.len().saturating_add(n_new) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(n_new) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 for &rt in &results {
@@ -617,9 +622,9 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let n_new = results
                     .len()
                     .saturating_add(carried.len().saturating_mul(2));
-                if b.ir.val_tys.len().saturating_add(n_new) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(n_new) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 for &rt in &results {
@@ -666,7 +671,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     .ok_or("throw tag type")?;
                 let n = tag_ty.params.len();
                 let at = stack.len() - n;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
                 let h = b.emit(Ty::I64, Op::ExnAlloc { tag, args });
                 b.emit_void(Op::ExnSetActive(h));
@@ -676,7 +681,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     for &lx in &tf.carried_locals {
                         cargs.push(locals[lx as usize]);
                     }
-                    let vr = b.ir.push_pool(&cargs)?;
+                    let vr = b.push_pool(&cargs)?;
                     b.terminate(Term::Jump {
                         target: catch_bb,
                         args: vr,
@@ -713,7 +718,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     for &lx in &tf.carried_locals {
                         cargs.push(locals[lx as usize]);
                     }
-                    let vr = b.ir.push_pool(&cargs)?;
+                    let vr = b.push_pool(&cargs)?;
                     b.terminate(Term::Jump {
                         target: catch_bb,
                         args: vr,
@@ -757,7 +762,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     FrameKind::Function => {
                         if !f.unreachable {
                             let base = stack.len() - f.results.len();
-                            let vals = b.ir.push_pool(&stack[base..])?;
+                            let vals = b.push_pool(&stack[base..])?;
                             b.terminate(Term::Return { vals });
                         }
                         break;
@@ -854,13 +859,13 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                                 let tfi = frames.len() - 1 - label as usize;
                                 let tf = &frames[tfi];
                                 if tf.kind == FrameKind::Function {
-                                    let vr = b.ir.push_pool(&vals)?;
+                                    let vr = b.push_pool(&vals)?;
                                     b.terminate(Term::Return { vals: vr });
                                 } else {
                                     for &lx in &tf.carried_locals {
                                         vals.push(catch_locals[lx as usize]);
                                     }
-                                    let vr = b.ir.push_pool(&vals)?;
+                                    let vr = b.push_pool(&vals)?;
                                     let tgt = tf.target_bb;
                                     b.terminate(Term::Jump {
                                         target: tgt,
@@ -886,7 +891,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                                     for &lx in &enc.carried_locals {
                                         enc_args.push(catch_locals[lx as usize]);
                                     }
-                                    let vr = b.ir.push_pool(&enc_args)?;
+                                    let vr = b.push_pool(&enc_args)?;
                                     b.terminate(Term::Jump {
                                         target: enc_bb,
                                         args: vr,
@@ -914,7 +919,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                             for &lx in &f.carried_locals {
                                 args.push(locals[lx as usize]);
                             }
-                            let args_r = b.ir.push_pool(&args)?;
+                            let args_r = b.push_pool(&args)?;
                             b.terminate(Term::Jump {
                                 target: f.target_bb,
                                 args: args_r,
@@ -952,7 +957,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let f = &frames[fi];
                 if f.kind == FrameKind::Function {
                     let base = stack.len() - f.results.len();
-                    let vals = b.ir.push_pool(&stack[base..])?;
+                    let vals = b.push_pool(&stack[base..])?;
                     b.terminate(Term::Return { vals });
                 } else {
                     let args_r = build_branch_args(&mut b, &stack, &locals, f)?;
@@ -985,7 +990,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     b.add_pred(ret_bb);
                     b.add_pred(fall_bb);
                     b.cur_bb = ret_bb;
-                    let vr = b.ir.push_pool(&ret_vals)?;
+                    let vr = b.push_pool(&ret_vals)?;
                     b.terminate(Term::Return { vals: vr });
                     b.cur_bb = fall_bb;
                 } else {
@@ -1026,7 +1031,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                                 let saved = b.cur_bb;
                                 b.cur_bb = bb;
                                 let base = stack.len() - f.results.len();
-                                let vr = b.ir.push_pool(&stack[base..])?;
+                                let vr = b.push_pool(&stack[base..])?;
                                 b.terminate(Term::Return { vals: vr });
                                 b.cur_bb = saved;
                                 ret_bb_cache = Some(bb);
@@ -1065,7 +1070,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 // return
                 let n_res = frames[0].results.len();
                 let base = stack.len() - n_res;
-                let vals = b.ir.push_pool(&stack[base..])?;
+                let vals = b.push_pool(&stack[base..])?;
                 b.terminate(Term::Return { vals });
                 frames.last_mut().unwrap().unreachable = true;
             }
@@ -1075,11 +1080,11 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let fty = module.func_type(f).ok_or("call func index")?;
                 let n = fty.params.len();
                 let at = stack.len() - n;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
-                if b.ir.val_tys.len().saturating_add(fty.results.len()) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(fty.results.len()) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 if let Some(tf) = frames
@@ -1092,7 +1097,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     for &lx in &tf.carried_locals {
                         cargs.push(locals[lx as usize]);
                     }
-                    let catch_args = b.ir.push_pool(&cargs)?;
+                    let catch_args = b.push_pool(&cargs)?;
                     let ok_bb = b.new_block(false)?;
                     let mut rets_vec = Vec::with_capacity(fty.results.len());
                     for &rt in &fty.results {
@@ -1116,7 +1121,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                         b.consts.push(None);
                         rets_vec.push(v);
                     }
-                    let rets = b.ir.push_pool(&rets_vec)?;
+                    let rets = b.push_pool(&rets_vec)?;
                     b.emit_void(Op::Call {
                         func: f as u32,
                         args,
@@ -1146,11 +1151,11 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let idx = stack.pop().ok_or("ci idx")?;
                 let n = fty.params.len();
                 let at = stack.len() - n;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
-                if b.ir.val_tys.len().saturating_add(fty.results.len()) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(fty.results.len()) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 if let Some(tf) = frames
@@ -1163,7 +1168,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     for &lx in &tf.carried_locals {
                         cargs.push(locals[lx as usize]);
                     }
-                    let catch_args = b.ir.push_pool(&cargs)?;
+                    let catch_args = b.push_pool(&cargs)?;
                     let ok_bb = b.new_block(false)?;
                     let mut rets_vec = Vec::with_capacity(fty.results.len());
                     for &rt in &fty.results {
@@ -1188,7 +1193,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                         b.consts.push(None);
                         rets_vec.push(v);
                     }
-                    let rets = b.ir.push_pool(&rets_vec)?;
+                    let rets = b.push_pool(&rets_vec)?;
                     b.emit_void(Op::CallIndirect {
                         ci_id: ci_id as u32,
                         idx,
@@ -1204,7 +1209,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let fty = module.func_type(f).ok_or("return_call func index")?;
                 let n = fty.params.len();
                 let at = stack.len() - n;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
                 b.terminate(Term::ReturnCall {
                     func: f as u32,
@@ -1233,7 +1238,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 let idx = stack.pop().ok_or("return_ci idx")?;
                 let n = fty.params.len();
                 let at = stack.len() - n;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
                 b.terminate(Term::ReturnCallIndirect {
                     ci_id: ci_id as u32,
@@ -1418,7 +1423,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     .len()
                     .checked_sub(prefix)
                     .ok_or("cont.bind args underflow")?;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
                 let r = b.emit(
                     Ty::I64,
@@ -1446,7 +1451,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     .len()
                     .checked_sub(tag_ty.params.len())
                     .ok_or("suspend args underflow")?;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
                 let out_words = u16::try_from(
                     tag_ty
@@ -1468,7 +1473,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     for &lx in &tf.carried_locals {
                         cargs.push(locals[lx as usize]);
                     }
-                    let catch_vr = b.ir.push_pool(&cargs)?;
+                    let catch_vr = b.push_pool(&cargs)?;
                     let status = b.emit(
                         Ty::I32,
                         Op::ContSuspend {
@@ -1497,9 +1502,9 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                         has_catch: false,
                     });
                 }
-                if b.ir.val_tys.len().saturating_add(tag_ty.results.len()) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(tag_ty.results.len()) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 let mut w = 1u32;
@@ -1546,7 +1551,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     .len()
                     .checked_sub(n_args)
                     .ok_or("resume args underflow")?;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
 
                 let handlers_start = u32::try_from(b.ir.cont_handlers.len())
@@ -1589,7 +1594,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                         for &lx in &tf.carried_locals {
                             cargs.push(locals[lx as usize]);
                         }
-                        let catch_vr = b.ir.push_pool(&cargs)?;
+                        let catch_vr = b.push_pool(&cargs)?;
                         Some((catch_bb, catch_vr))
                     } else {
                         None
@@ -1646,10 +1651,10 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                             let hfti = module.tags[htag as usize] as usize;
                             let hparams = &module.module_types[hfti].params;
                             if b.ir.val_tys.len().saturating_add(hparams.len() + 1)
-                                > MAX_IR_VALS_PER_FN
+                                > max_ir_vals_per_fn
                             {
                                 return Err(format!(
-                                    "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                                    "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                                 ));
                             }
                             let mut vals = Vec::with_capacity(hparams.len() + 1);
@@ -1679,13 +1684,13 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                             let tfi = frames.len() - 1 - label as usize;
                             let tf = &frames[tfi];
                             if tf.kind == FrameKind::Function {
-                                let vr = b.ir.push_pool(&vals)?;
+                                let vr = b.push_pool(&vals)?;
                                 b.terminate(Term::Return { vals: vr });
                             } else {
                                 for &lx in &tf.carried_locals {
                                     vals.push(locals[lx as usize]);
                                 }
-                                let vr = b.ir.push_pool(&vals)?;
+                                let vr = b.push_pool(&vals)?;
                                 let tgt = tf.target_bb;
                                 b.terminate(Term::Jump {
                                     target: tgt,
@@ -1725,9 +1730,9 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     b.cur_bb = ok_bb;
                 }
 
-                if b.ir.val_tys.len().saturating_add(ft.results.len()) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(ft.results.len()) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 let mut w = 1u32;
@@ -1772,7 +1777,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     .len()
                     .checked_sub(n_args)
                     .ok_or("switch args underflow")?;
-                let args = b.ir.push_pool(&stack[at..])?;
+                let args = b.push_pool(&stack[at..])?;
                 stack.truncate(at);
                 let out_words = u16::try_from(
                     peer_ft
@@ -1794,7 +1799,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     for &lx in &tf.carried_locals {
                         cargs.push(locals[lx as usize]);
                     }
-                    let catch_vr = b.ir.push_pool(&cargs)?;
+                    let catch_vr = b.push_pool(&cargs)?;
                     let status = b.emit(
                         Ty::I32,
                         Op::ContSwitch {
@@ -1827,9 +1832,9 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                         has_catch: false,
                     });
                 }
-                if b.ir.val_tys.len().saturating_add(peer_ft.params.len()) > MAX_IR_VALS_PER_FN {
+                if b.ir.val_tys.len().saturating_add(peer_ft.params.len()) > max_ir_vals_per_fn {
                     return Err(format!(
-                        "x64: function {func_index} SSA values exceed cap {MAX_IR_VALS_PER_FN}"
+                        "x64: function {func_index} SSA values exceed cap {max_ir_vals_per_fn}"
                     ));
                 }
                 let mut w = 1u32;
@@ -1914,7 +1919,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     b.add_pred(ret_bb);
                     b.add_pred(fall_bb);
                     b.cur_bb = ret_bb;
-                    let vr = b.ir.push_pool(&rv)?;
+                    let vr = b.push_pool(&rv)?;
                     b.terminate(Term::Return { vals: vr });
                     b.cur_bb = fall_bb;
                 } else {
@@ -2003,7 +2008,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                     b.add_pred(ret_bb);
                     b.add_pred(fall_bb);
                     b.cur_bb = ret_bb;
-                    let vr = b.ir.push_pool(&ret_vals)?;
+                    let vr = b.push_pool(&ret_vals)?;
                     b.terminate(Term::Return { vals: vr });
                     b.cur_bb = fall_bb;
                 } else {

@@ -41,7 +41,7 @@ pub(super) fn compile_wasm_to_x64_so_inner(
     let cache_key_salt = raw_salt.map(|salt| inc_cache::compute_x64_shell_salt(salt, opts));
     let plan = startup.as_ref().and_then(|(plan, _)| *plan);
     let t_total = Instant::now();
-    let budget = CompileBudget::new(opts.deadline);
+    let budget = CompileBudget::with_limits(opts.deadline, opts.fn_limits);
     let check_dl = || budget.check_deadline().map_err(X64CompileError::Failed);
     check_dl()?;
     if opts.guard_pages && opts.spectre_mitigations {
