@@ -206,11 +206,31 @@ pub struct ComponentInstanceBag {
     pub(crate) exports: BTreeMap<String, ComponentExport>,
 }
 
+fn export_matches_sort(exp: &ComponentExport, sort: Sort) -> bool {
+    match sort {
+        Sort::Func => matches!(exp, ComponentExport::Func(_)),
+        Sort::Instance => matches!(exp, ComponentExport::Instance(_)),
+        Sort::Value => matches!(exp, ComponentExport::Value(_)),
+        Sort::Type => matches!(
+            exp,
+            ComponentExport::ResourceType(_) | ComponentExport::Type(_)
+        ),
+        Sort::Component => matches!(exp, ComponentExport::Component(_)),
+        Sort::Core(CoreSort::Module) => matches!(exp, ComponentExport::CoreModule(_)),
+        Sort::Core(_) => false,
+    }
+}
+
 impl ComponentInstanceBag {
     /// Looks up a named export inside this instance bag, falling back to the highest
     /// SemVer-compatible versioned export when no exact match exists.
     pub fn get(&self, name: &str) -> Option<&ComponentExport> {
         lookup_semver_compatible(&self.exports, name).map(|(_, v)| v)
+    }
+
+    pub(crate) fn get_for_sort(&self, sort: Sort, name: &str) -> Option<&ComponentExport> {
+        lookup_semver_compatible_by(&self.exports, name, |v| export_matches_sort(v, sort))
+            .map(|(_, v)| v)
     }
 
     /// Looks up an exported component function by name, using SemVer-compatible lookup for
@@ -404,6 +424,25 @@ enum ImportBinding {
     Value(ComponentVal),
     Component(DecodedComponent),
     CoreModule(Module),
+}
+
+fn binding_matches_extern_desc(binding: &ImportBinding, desc: ExternDesc) -> bool {
+    matches!(
+        (desc, binding),
+        (ExternDesc::Func(_), ImportBinding::Func(_))
+            | (ExternDesc::Instance(_), ImportBinding::Instance(_))
+            | (
+                ExternDesc::Type(TypeBound::SubResource),
+                ImportBinding::Resource(_)
+            )
+            | (
+                ExternDesc::Type(TypeBound::Eq(_)),
+                ImportBinding::Resource(_) | ImportBinding::Type(_),
+            )
+            | (ExternDesc::Value(_), ImportBinding::Value(_))
+            | (ExternDesc::Component(_), ImportBinding::Component(_))
+            | (ExternDesc::CoreModule(_), ImportBinding::CoreModule(_))
+    )
 }
 
 pub(crate) fn instantiate_with_linker(
@@ -728,14 +767,23 @@ fn eval_component(
                 }
             }
             DecodedSection::Imports(imp_list) => {
+                let allow_semver = outer.is_empty();
                 for imp in imp_list {
-                    let (_, binding) = lookup_semver_compatible(imports, &imp.name.name)
-                        .ok_or_else(|| {
-                            ComponentError::link(format!(
-                                "missing component import '{}'",
-                                imp.name.name
-                            ))
-                        })?;
+                    let binding = if allow_semver {
+                        lookup_semver_compatible_by(imports, &imp.name.name, |b| {
+                            binding_matches_extern_desc(b, imp.desc)
+                        })
+                        .map(|(_, b)| b)
+                        .or_else(|| imports.get(&imp.name.name))
+                    } else {
+                        imports.get(&imp.name.name)
+                    }
+                    .ok_or_else(|| {
+                        ComponentError::link(format!(
+                            "missing component import '{}'",
+                            imp.name.name
+                        ))
+                    })?;
                     apply_import(&mut scope, outer, &imp.name.name, imp.desc, binding)?;
                 }
             }
@@ -936,10 +984,16 @@ fn validate_imported_instance(
                             "instance '{instance_name}' alias instance {instance} out of bounds"
                         )));
                     };
-                    let exp = inst.get(name).ok_or_else(|| {
-                        ComponentError::link(format!(
-                            "instance '{instance_name}' missing aliased type '{name}'"
-                        ))
+                    let exp = inst.get_for_sort(Sort::Type, name).ok_or_else(|| {
+                        if inst.get(name).is_some() {
+                            ComponentError::link(format!(
+                                "instance '{instance_name}' export '{name}' is not a type"
+                            ))
+                        } else {
+                            ComponentError::link(format!(
+                                "instance '{instance_name}' missing aliased type '{name}'"
+                            ))
+                        }
                     })?;
                     let rt = match exp {
                         ComponentExport::ResourceType(id) => ResolvedType::Resource(*id),
@@ -959,11 +1013,20 @@ fn validate_imported_instance(
                 let exp_name = &name.name;
                 match desc {
                     ExternDesc::Type(TypeBound::SubResource) => {
-                        let id = bag.get_resource_type(exp_name).ok_or_else(|| {
+                        let exp = bag.get_for_sort(Sort::Type, exp_name).ok_or_else(|| {
                             ComponentError::link(format!(
                                 "imported instance '{instance_name}' missing resource export '{exp_name}'"
                             ))
                         })?;
+                        let id = match exp {
+                            ComponentExport::ResourceType(id)
+                            | ComponentExport::Type(ComponentType::Resource(id)) => *id,
+                            _ => {
+                                return Err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' export '{exp_name}' is not a resource"
+                                )));
+                            }
+                        };
                         local.types.push(ResolvedType::Resource(id));
                     }
                     ExternDesc::Type(TypeBound::Eq(idx)) => {
@@ -974,12 +1037,23 @@ fn validate_imported_instance(
                                 ))
                             })?;
                         if let ResolvedType::Resource(expected_id) = expected
-                            && let Some(actual_id) = bag.get_resource_type(exp_name)
-                            && actual_id != expected_id
+                            && let Some(actual_exp) = bag.get_for_sort(Sort::Type, exp_name)
                         {
-                            return Err(ComponentError::link(format!(
-                                "imported instance '{instance_name}' resource '{exp_name}' nominal mismatch"
-                            )));
+                            match actual_exp {
+                                ComponentExport::ResourceType(actual_id)
+                                | ComponentExport::Type(ComponentType::Resource(actual_id)) => {
+                                    if *actual_id != expected_id {
+                                        return Err(ComponentError::link(format!(
+                                            "imported instance '{instance_name}' resource '{exp_name}' nominal mismatch"
+                                        )));
+                                    }
+                                }
+                                _ => {
+                                    return Err(ComponentError::link(format!(
+                                        "imported instance '{instance_name}' export '{exp_name}' is not a resource"
+                                    )));
+                                }
+                            }
                         }
                         local.types.push(expected);
                     }
@@ -1017,10 +1091,27 @@ fn validate_imported_instance(
                         }
                         local.instances.push(sub_bag.clone());
                     }
-                    ExternDesc::Value(_) | ExternDesc::Component(_) | ExternDesc::CoreModule(_) => {
-                        if bag.get(exp_name).is_none() {
+                    ExternDesc::Value(_) => {
+                        if bag.get_for_sort(Sort::Value, exp_name).is_none() {
                             return Err(ComponentError::link(format!(
-                                "imported instance '{instance_name}' missing export '{exp_name}'"
+                                "imported instance '{instance_name}' missing value export '{exp_name}'"
+                            )));
+                        }
+                    }
+                    ExternDesc::Component(_) => {
+                        if bag.get_for_sort(Sort::Component, exp_name).is_none() {
+                            return Err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing component export '{exp_name}'"
+                            )));
+                        }
+                    }
+                    ExternDesc::CoreModule(_) => {
+                        if bag
+                            .get_for_sort(Sort::Core(CoreSort::Module), exp_name)
+                            .is_none()
+                        {
+                            return Err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing core module export '{exp_name}'"
                             )));
                         }
                     }
@@ -1068,11 +1159,19 @@ fn eval_alias(alias: &Alias, scope: &mut EvalScope, outer: &[EvalScope]) -> Comp
             let bag = scope.instances.get(*instance as usize).ok_or_else(|| {
                 ComponentError::link(format!("component instance {instance} out of bounds"))
             })?;
-            let exp = bag.get(name).ok_or_else(|| {
-                ComponentError::link(format!(
-                    "component instance {instance} has no export '{name}'"
-                ))
-            })?;
+            let exp = match bag.get_for_sort(*sort, name) {
+                Some(exp) => exp,
+                None => {
+                    if bag.get(name).is_some() {
+                        return Err(ComponentError::link(format!(
+                            "instance export '{name}' sort mismatch (expected {sort:?})"
+                        )));
+                    }
+                    return Err(ComponentError::link(format!(
+                        "component instance {instance} has no export '{name}'"
+                    )));
+                }
+            };
             match (sort, exp) {
                 (Sort::Func, ComponentExport::Func(f)) => scope.funcs.push(f.clone()),
                 (Sort::Instance, ComponentExport::Instance(i)) => scope.instances.push(i.clone()),
@@ -1087,6 +1186,9 @@ fn eval_alias(alias: &Alias, scope: &mut EvalScope, outer: &[EvalScope]) -> Comp
                 }
                 (Sort::Component, ComponentExport::Component(c)) => {
                     scope.components.push(c.clone());
+                }
+                (Sort::Core(CoreSort::Module), ComponentExport::CoreModule(m)) => {
+                    scope.core_modules.push(m.clone());
                 }
                 _ => {
                     return Err(ComponentError::link(format!(

@@ -519,6 +519,11 @@ impl<T: 'static> NativeComponentLinker<T> {
 
     /// Registers a pre-compiled native AOT core WebAssembly [`Module`] import.
     pub fn core_module(&mut self, name: impl Into<String>, module: Module) -> Result<&mut Self> {
+        if !Engine::same(&self.engine, module.engine()) {
+            return Err(component_err(ComponentError::link(
+                "core Module was compiled with a different Engine than NativeComponentLinker",
+            )));
+        }
         let name = name.into();
         if self.core_modules.contains_key(&name) {
             return Err(component_err(ComponentError::link(format!(

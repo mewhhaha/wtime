@@ -407,26 +407,24 @@ pub(crate) fn func_types_compatible(
 /// Parsed Component Model SemVer 2.0.0 version (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SemVer<'a> {
-    /// Major version number.
-    pub major: u64,
-    /// Minor version number.
-    pub minor: u64,
-    /// Patch version number.
-    pub patch: u64,
+    /// Major version number as a validated canonical decimal string (no leading zeroes except `"0"`).
+    pub major: &'a str,
+    /// Minor version number as a validated canonical decimal string (no leading zeroes except `"0"`).
+    pub minor: &'a str,
+    /// Patch version number as a validated canonical decimal string (no leading zeroes except `"0"`).
+    pub patch: &'a str,
     /// Optional pre-release tag (without leading `-`).
     pub pre: Option<&'a str>,
     /// Optional build metadata (without leading `+`).
     pub build: Option<&'a str>,
 }
 
-fn parse_semver_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
-        return None;
-    }
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<u64>().ok()
+fn valid_semver_num(s: &str) -> bool {
+    !s.is_empty() && !(s.len() > 1 && s.starts_with('0')) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn cmp_semver_num(a: &str, b: &str) -> std::cmp::Ordering {
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
 }
 
 fn valid_prerelease(pre: &str) -> bool {
@@ -480,10 +478,14 @@ impl<'a> SemVer<'a> {
             None => (without_build, None),
         };
         let mut parts = core.split('.');
-        let major = parse_semver_u64(parts.next()?)?;
-        let minor = parse_semver_u64(parts.next()?)?;
-        let patch = parse_semver_u64(parts.next()?)?;
-        if parts.next().is_some() {
+        let major = parts.next()?;
+        let minor = parts.next()?;
+        let patch = parts.next()?;
+        if parts.next().is_some()
+            || !valid_semver_num(major)
+            || !valid_semver_num(minor)
+            || !valid_semver_num(patch)
+        {
             return None;
         }
         Some(Self {
@@ -493,6 +495,13 @@ impl<'a> SemVer<'a> {
             pre,
             build,
         })
+    }
+
+    /// Compares `(major, minor, patch)` numerically without fixed-width integer overflow.
+    pub fn cmp_core_version(&self, other: &Self) -> std::cmp::Ordering {
+        cmp_semver_num(self.major, other.major)
+            .then_with(|| cmp_semver_num(self.minor, other.minor))
+            .then_with(|| cmp_semver_num(self.patch, other.patch))
     }
 
     /// Returns `true` if `self` and `other` belong to the same Component Model SemVer
@@ -508,12 +517,12 @@ impl<'a> SemVer<'a> {
                 && self.patch == other.patch
                 && self.pre == other.pre;
         }
-        if self.major >= 1 {
+        if self.major != "0" {
             self.major == other.major
-        } else if self.minor >= 1 {
-            other.major == 0 && self.minor == other.minor
+        } else if self.minor != "0" {
+            other.major == "0" && self.minor == other.minor
         } else {
-            other.major == 0 && other.minor == 0 && self.patch == other.patch
+            other.major == "0" && other.minor == "0" && self.patch == other.patch
         }
     }
 }
@@ -583,8 +592,7 @@ pub fn lookup_semver_compatible_by<'a, V>(
         let is_higher = match &best {
             None => true,
             Some((best_ver, _, _)) => {
-                (cand_ver.major, cand_ver.minor, cand_ver.patch)
-                    > (best_ver.major, best_ver.minor, best_ver.patch)
+                cand_ver.cmp_core_version(best_ver) == std::cmp::Ordering::Greater
             }
         };
         if is_higher {
@@ -921,5 +929,243 @@ mod semver_tests {
         ))
         .unwrap();
         assert!(linker.instantiate(&mut store, &bad_comp).is_err());
+    }
+
+    #[test]
+    fn semver_numeric_fields_above_u64_max() {
+        // u64::MAX == 18446744073709551615; u64::MAX + 1 == 18446744073709551616
+        let max_u64 = "18446744073709551615";
+        let above_u64 = "18446744073709551616";
+        let huge = "99999999999999999999999999999";
+
+        assert!(semver_interfaces_compatible(
+            &format!("demo:big/ops@0.2.{above_u64}"),
+            "demo:big/ops@0.2.0"
+        ));
+        assert!(semver_interfaces_compatible(
+            &format!("demo:big/ops@{above_u64}.0.0"),
+            &format!("demo:big/ops@{above_u64}.{huge}.1")
+        ));
+        assert!(!semver_interfaces_compatible(
+            &format!("demo:big/ops@{above_u64}.0.0"),
+            &format!("demo:big/ops@{max_u64}.0.0")
+        ));
+        assert!(semver_interfaces_compatible(
+            &format!("demo:big/ops@0.0.{above_u64}"),
+            &format!("demo:big/ops@0.0.{above_u64}")
+        ));
+        assert!(!semver_interfaces_compatible(
+            &format!("demo:big/ops@0.0.{above_u64}"),
+            &format!("demo:big/ops@0.0.{max_u64}")
+        ));
+        // Leading zeroes remain invalid per SemVer 2.0.0.
+        assert!(SemVer::parse("0.2.01").is_none());
+        assert!(SemVer::parse("01.0.0").is_none());
+        assert!(SemVer::parse("0.02.0").is_none());
+
+        let mut map = BTreeMap::new();
+        map.insert(format!("demo:big/ops@0.2.{max_u64}"), 1u32);
+        map.insert(format!("demo:big/ops@0.2.{above_u64}"), 2u32);
+        map.insert(format!("demo:big/ops@0.2.{huge}"), 3u32);
+        map.insert("demo:big/ops@0.2.9".to_owned(), 0u32);
+
+        // Non-exact 0.2.1 picks the numerically largest patch (not lexicographical "9").
+        assert_eq!(
+            lookup_semver_compatible(&map, "demo:big/ops@0.2.1"),
+            Some((format!("demo:big/ops@0.2.{huge}").as_str(), &3))
+        );
+        // Exact match on >u64::MAX works.
+        let exact_key = format!("demo:big/ops@0.2.{above_u64}");
+        assert_eq!(
+            lookup_semver_compatible(&map, &exact_key),
+            Some((exact_key.as_str(), &2))
+        );
+    }
+
+    fn build_nested_instantiate_arg_comp(
+        nested_import_name: &str,
+        passed_arg_name: &str,
+    ) -> Vec<u8> {
+        let mut inner = crate::binary::COMPONENT_HEADER.to_vec();
+        // Type 0: func() -> ()
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x40);
+            push_leb(&mut p, 0);
+            p.push(0x01); // result list
+            push_leb(&mut p, 0);
+            push_sec(&mut inner, 7, &p);
+        }
+        // Import nested_import_name : func 0
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            push_str(&mut p, nested_import_name);
+            p.push(0x01); // ExternDesc::Func
+            push_leb(&mut p, 0);
+            push_sec(&mut inner, 10, &p);
+        }
+
+        let mut outer = crate::binary::COMPONENT_HEADER.to_vec();
+        // Type 0: func() -> ()
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x40);
+            push_leb(&mut p, 0);
+            p.push(0x01);
+            push_leb(&mut p, 0);
+            push_sec(&mut outer, 7, &p);
+        }
+        // Import "host:fn/f@0.2.0" : func 0 -> func idx 0
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            push_str(&mut p, "host:fn/f@0.2.0");
+            p.push(0x01);
+            push_leb(&mut p, 0);
+            push_sec(&mut outer, 10, &p);
+        }
+        // Section 4: nested component 0
+        push_sec(&mut outer, 4, &inner);
+        // Section 5: Instantiate component 0 with (passed_arg_name => func 0)
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00); // Instantiate
+            push_leb(&mut p, 0); // component 0
+            push_leb(&mut p, 1); // 1 arg
+            push_str(&mut p, passed_arg_name);
+            p.push(0x01); // Sort::Func
+            push_leb(&mut p, 0);
+            push_sec(&mut outer, 5, &p);
+        }
+        outer
+    }
+
+    #[test]
+    fn nested_component_instantiate_requires_exact_import_names() {
+        let engine = Engine::new(wtime_runtime::Config::default()).unwrap();
+        let mut linker = ComponentLinker::new(&engine);
+        let unit_ty = ComponentFuncType::new(vec![], None);
+        linker
+            .func("host:fn/f@0.2.0", unit_ty, |_ctx, _| Ok(None))
+            .unwrap();
+
+        let mut store = Store::new(&engine);
+
+        // SemVer-compatible (but non-exact) explicit instantiate arg name MUST be rejected.
+        let non_exact = Component::from_binary(&build_nested_instantiate_arg_comp(
+            "nested:fn/f@0.2.12",
+            "nested:fn/f@0.2.0",
+        ))
+        .unwrap();
+        let err = linker
+            .instantiate(&mut store, &non_exact)
+            .expect_err("nested instantiate must not apply SemVer fallback");
+        assert!(
+            err.to_string().contains("missing component import"),
+            "unexpected error: {err}"
+        );
+
+        // Exact explicit instantiate arg name MUST succeed.
+        let exact = Component::from_binary(&build_nested_instantiate_arg_comp(
+            "nested:fn/f@0.2.12",
+            "nested:fn/f@0.2.12",
+        ))
+        .unwrap();
+        linker.instantiate(&mut store, &exact).unwrap();
+    }
+
+    #[test]
+    fn versioned_alias_resolution_matches_kind_aware_import_validation() {
+        let engine = Engine::new(wtime_runtime::Config::default()).unwrap();
+        let mut linker = ComponentLinker::new(&engine);
+        let add_ty = ComponentFuncType::new(
+            vec![("a".into(), ValType::U32), ("b".into(), ValType::U32)],
+            Some(ValType::U32),
+        );
+        // Register BOTH a Func at @0.2.0 and a HIGHER compatible Instance at @0.2.12 under the
+        // same interface prefix. Validation & alias evaluation for Func @0.2.5 must both pick @0.2.0.
+        let wrap = linker.instance("host:wrap/bag@0.2.0");
+        wrap.func("demo:pkg/item@0.2.0", add_ty, |_ctx, args| {
+            let (ComponentVal::U32(a), ComponentVal::U32(b)) = (&args[0], &args[1]) else {
+                unreachable!();
+            };
+            Ok(Some(ComponentVal::U32(a + b)))
+        })
+        .unwrap();
+        let _ = wrap.instance("demo:pkg/item@0.2.12");
+
+        let mut comp = crate::binary::COMPONENT_HEADER.to_vec();
+        // Type 0: instance { type 0 = func(a: u32, b: u32) -> u32; export "demo:pkg/item@0.2.5" : func 0 }
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x42);
+            push_leb(&mut p, 2);
+            p.push(0x01);
+            p.push(0x40);
+            push_leb(&mut p, 2);
+            push_str(&mut p, "a");
+            p.push(0x79);
+            push_str(&mut p, "b");
+            p.push(0x79);
+            p.push(0x00);
+            p.push(0x79);
+            p.push(0x04);
+            p.push(0x00);
+            push_str(&mut p, "demo:pkg/item@0.2.5");
+            p.push(0x01);
+            push_leb(&mut p, 0);
+            push_sec(&mut comp, 7, &p);
+        }
+        // Import "host:wrap/bag@0.2.0" : instance 0 -> instance 0
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            push_str(&mut p, "host:wrap/bag@0.2.0");
+            p.push(0x05);
+            push_leb(&mut p, 0);
+            push_sec(&mut comp, 10, &p);
+        }
+        // Alias instance 0 export "demo:pkg/item@0.2.5" (Sort::Func) -> func 0
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x01);
+            p.push(0x00);
+            push_leb(&mut p, 0);
+            push_str(&mut p, "demo:pkg/item@0.2.5");
+            push_sec(&mut comp, 6, &p);
+        }
+        // Export "call" => func 0
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            push_str(&mut p, "call");
+            p.push(0x01);
+            push_leb(&mut p, 0);
+            p.push(0x00);
+            push_sec(&mut comp, 11, &p);
+        }
+
+        let parsed = Component::from_binary(&comp).unwrap();
+        let mut store = Store::new(&engine);
+        let inst = linker.instantiate(&mut store, &parsed).unwrap();
+        assert_eq!(
+            inst.call(
+                &mut store,
+                "call",
+                &[ComponentVal::U32(19), ComponentVal::U32(23)]
+            )
+            .unwrap(),
+            Some(ComponentVal::U32(42))
+        );
     }
 }

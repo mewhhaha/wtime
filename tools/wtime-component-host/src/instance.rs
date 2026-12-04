@@ -405,11 +405,31 @@ impl<T> Clone for NativeComponentInstanceBag<T> {
     }
 }
 
+fn export_matches_sort<T>(exp: &NativeComponentExport<T>, sort: Sort) -> bool {
+    match sort {
+        Sort::Func => matches!(exp, NativeComponentExport::Func(_)),
+        Sort::Instance => matches!(exp, NativeComponentExport::Instance(_)),
+        Sort::Value => matches!(exp, NativeComponentExport::Value(_)),
+        Sort::Type => matches!(
+            exp,
+            NativeComponentExport::ResourceType(_) | NativeComponentExport::Type(_)
+        ),
+        Sort::Component => matches!(exp, NativeComponentExport::Component(_)),
+        Sort::Core(CoreSort::Module) => matches!(exp, NativeComponentExport::CoreModule(_)),
+        Sort::Core(_) => false,
+    }
+}
+
 impl<T> NativeComponentInstanceBag<T> {
     /// Looks up a named export inside this instance bag, falling back to the highest
     /// SemVer-compatible versioned export when no exact match exists.
     pub fn get(&self, name: &str) -> Option<&NativeComponentExport<T>> {
         lookup_semver_compatible(&self.exports, name).map(|(_, v)| v)
+    }
+
+    pub(crate) fn get_for_sort(&self, sort: Sort, name: &str) -> Option<&NativeComponentExport<T>> {
+        lookup_semver_compatible_by(&self.exports, name, |v| export_matches_sort(v, sort))
+            .map(|(_, v)| v)
     }
 
     /// Looks up an exported component function by name, using SemVer-compatible lookup for
@@ -835,172 +855,921 @@ fn effective_limits(
     limits
 }
 
+fn binding_matches_extern_desc<T>(binding: &ImportBinding<T>, desc: ExternDesc) -> bool {
+    matches!(
+        (desc, binding),
+        (ExternDesc::Func(_), ImportBinding::Func(_))
+            | (ExternDesc::Instance(_), ImportBinding::Instance(_))
+            | (
+                ExternDesc::Type(TypeBound::SubResource),
+                ImportBinding::Resource(_)
+            )
+            | (
+                ExternDesc::Type(TypeBound::Eq(_)),
+                ImportBinding::Resource(_) | ImportBinding::Type(_),
+            )
+            | (ExternDesc::Value(_), ImportBinding::Value(_))
+            | (ExternDesc::Component(_), ImportBinding::Component(_))
+            | (ExternDesc::CoreModule(_), ImportBinding::CoreModule(_))
+    )
+}
+
+fn lookup_root_import<'a, T>(
+    imports: &'a BTreeMap<String, ImportBinding<T>>,
+    name: &str,
+    desc: ExternDesc,
+) -> Option<&'a ImportBinding<T>> {
+    lookup_semver_compatible_by(imports, name, |b| binding_matches_extern_desc(b, desc))
+        .map(|(_, b)| b)
+        .or_else(|| imports.get(name))
+}
+
+#[derive(Clone)]
+enum PreType {
+    Known(ResolvedType),
+    Opaque,
+}
+
+#[derive(Clone)]
+enum PreInstance {
+    Known(BTreeMap<String, PreExport>),
+    Opaque,
+}
+
+#[derive(Clone)]
+enum PreExport {
+    Func,
+    Instance(PreInstance),
+    Value,
+    Type(PreType),
+    Component,
+    CoreModule(Option<Engine>),
+}
+
+#[derive(Clone, Default)]
+struct PreScope {
+    core_modules: usize,
+    core_types: usize,
+    components: usize,
+    instances: Vec<PreInstance>,
+    types: Vec<PreType>,
+    funcs: usize,
+    values: usize,
+}
+
+fn pre_instance_from_bag<T>(bag: &NativeComponentInstanceBag<T>) -> PreInstance {
+    let mut exports = BTreeMap::new();
+    for (name, exp) in &bag.exports {
+        let pre_exp = match exp {
+            NativeComponentExport::Func(_) => PreExport::Func,
+            NativeComponentExport::Instance(sub) => PreExport::Instance(pre_instance_from_bag(sub)),
+            NativeComponentExport::Value(_) => PreExport::Value,
+            NativeComponentExport::ResourceType(id) => {
+                PreExport::Type(PreType::Known(ResolvedType::Resource(*id)))
+            }
+            NativeComponentExport::Type(ct) => {
+                let rt =
+                    component_type_to_resolved(ct).unwrap_or(ResolvedType::Instance(Vec::new()));
+                PreExport::Type(PreType::Known(rt))
+            }
+            NativeComponentExport::Component(_) => PreExport::Component,
+            NativeComponentExport::CoreModule(m) => PreExport::CoreModule(Some(m.engine().clone())),
+        };
+        exports.insert(name.clone(), pre_exp);
+    }
+    PreInstance::Known(exports)
+}
+
+fn pre_export_matches_sort(exp: &PreExport, sort: Sort) -> bool {
+    match sort {
+        Sort::Func => matches!(exp, PreExport::Func),
+        Sort::Instance => matches!(exp, PreExport::Instance(_)),
+        Sort::Value => matches!(exp, PreExport::Value),
+        Sort::Type => matches!(exp, PreExport::Type(_)),
+        Sort::Component => matches!(exp, PreExport::Component),
+        Sort::Core(CoreSort::Module) => matches!(exp, PreExport::CoreModule(_)),
+        Sort::Core(_) => false,
+    }
+}
+
+fn pre_export_from_sort(scope: &PreScope, sort: Sort, idx: u32) -> Result<PreExport> {
+    let i = idx as usize;
+    match sort {
+        Sort::Func => {
+            if i < scope.funcs {
+                Ok(PreExport::Func)
+            } else {
+                Err(component_err(ComponentError::link(format!(
+                    "func {idx} out of bounds"
+                ))))
+            }
+        }
+        Sort::Instance => Ok(PreExport::Instance(
+            scope
+                .instances
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "instance {idx} out of bounds"
+                    )))
+                })?
+                .clone(),
+        )),
+        Sort::Value => {
+            if i < scope.values {
+                Ok(PreExport::Value)
+            } else {
+                Err(component_err(ComponentError::link(format!(
+                    "value {idx} out of bounds"
+                ))))
+            }
+        }
+        Sort::Type => Ok(PreExport::Type(
+            scope
+                .types
+                .get(i)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!("type {idx} out of bounds")))
+                })?
+                .clone(),
+        )),
+        Sort::Component => {
+            if i < scope.components {
+                Ok(PreExport::Component)
+            } else {
+                Err(component_err(ComponentError::link(format!(
+                    "component {idx} out of bounds"
+                ))))
+            }
+        }
+        Sort::Core(CoreSort::Module) => {
+            if i < scope.core_modules {
+                Ok(PreExport::CoreModule(None))
+            } else {
+                Err(component_err(ComponentError::link(format!(
+                    "core module {idx} out of bounds"
+                ))))
+            }
+        }
+        Sort::Core(other) => Err(component_err(ComponentError::link(format!(
+            "unsupported component export sort Core({other:?})"
+        )))),
+    }
+}
+
+fn resolve_pre_valtype(vt: RawValType, scope: &PreScope) -> Result<Option<ValType>> {
+    match vt {
+        RawValType::Primitive(p) => Ok(Some(ValType::from_primitive(p))),
+        RawValType::TypeIdx(idx) => match scope.types.get(idx as usize) {
+            Some(PreType::Known(ResolvedType::Val(v))) => Ok(Some(v.clone())),
+            Some(PreType::Opaque) => Ok(None),
+            _ => Err(component_err(ComponentError::validation(format!(
+                "type index {idx} is not a defined value type"
+            )))),
+        },
+    }
+}
+
+fn resolve_pre_raw_func_type(
+    rf: &RawFuncType,
+    scope: &PreScope,
+) -> Result<Option<ComponentFuncType>> {
+    let mut params = Vec::with_capacity(rf.params.len());
+    for (name, vt) in &rf.params {
+        let Some(resolved) = resolve_pre_valtype(*vt, scope)? else {
+            return Ok(None);
+        };
+        params.push((name.clone(), resolved));
+    }
+    let result = if let Some(vt) = rf.result {
+        let Some(resolved) = resolve_pre_valtype(vt, scope)? else {
+            return Ok(None);
+        };
+        Some(resolved)
+    } else if rf.named_results.is_empty() {
+        None
+    } else if rf.named_results.len() == 1 {
+        let Some(resolved) = resolve_pre_valtype(rf.named_results[0].1, scope)? else {
+            return Ok(None);
+        };
+        Some(resolved)
+    } else {
+        let mut fields = Vec::with_capacity(rf.named_results.len());
+        for (name, vt) in &rf.named_results {
+            let Some(resolved) = resolve_pre_valtype(*vt, scope)? else {
+                return Ok(None);
+            };
+            fields.push((name.clone(), resolved));
+        }
+        Some(ValType::Record(fields))
+    };
+    Ok(Some(
+        ComponentFuncType::new(params, result).with_async(rf.is_async),
+    ))
+}
+
+fn resolve_pre_raw_type(raw: &RawComponentType, scope: &PreScope) -> Result<PreType> {
+    match raw {
+        RawComponentType::Defined(def) => {
+            let vt = match def {
+                RawDefinedType::Primitive(p) => ValType::from_primitive(*p),
+                RawDefinedType::Record(fields) => {
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (name, fty) in fields {
+                        let Some(resolved) = resolve_pre_valtype(*fty, scope)? else {
+                            return Ok(PreType::Opaque);
+                        };
+                        out.push((name.clone(), resolved));
+                    }
+                    ValType::Record(out)
+                }
+                RawDefinedType::Variant(cases) => {
+                    let mut out = Vec::with_capacity(cases.len());
+                    for c in cases {
+                        let ty = match c.ty {
+                            Some(t) => {
+                                let Some(resolved) = resolve_pre_valtype(t, scope)? else {
+                                    return Ok(PreType::Opaque);
+                                };
+                                Some(resolved)
+                            }
+                            None => None,
+                        };
+                        out.push(VariantCase {
+                            name: c.name.clone(),
+                            ty,
+                        });
+                    }
+                    ValType::Variant(out)
+                }
+                RawDefinedType::List(elem) => {
+                    let Some(resolved) = resolve_pre_valtype(*elem, scope)? else {
+                        return Ok(PreType::Opaque);
+                    };
+                    ValType::list(resolved)
+                }
+                RawDefinedType::Tuple(elems) => {
+                    let mut out = Vec::with_capacity(elems.len());
+                    for e in elems {
+                        let Some(resolved) = resolve_pre_valtype(*e, scope)? else {
+                            return Ok(PreType::Opaque);
+                        };
+                        out.push(resolved);
+                    }
+                    ValType::Tuple(out)
+                }
+                RawDefinedType::Flags(labels) => ValType::Flags(labels.clone()),
+                RawDefinedType::Enum(cases) => ValType::Enum(cases.clone()),
+                RawDefinedType::Option(inner) => {
+                    let Some(resolved) = resolve_pre_valtype(*inner, scope)? else {
+                        return Ok(PreType::Opaque);
+                    };
+                    ValType::option(resolved)
+                }
+                RawDefinedType::Result { ok, err } => {
+                    let ok_ty = match ok {
+                        Some(t) => {
+                            let Some(resolved) = resolve_pre_valtype(*t, scope)? else {
+                                return Ok(PreType::Opaque);
+                            };
+                            Some(resolved)
+                        }
+                        None => None,
+                    };
+                    let err_ty = match err {
+                        Some(t) => {
+                            let Some(resolved) = resolve_pre_valtype(*t, scope)? else {
+                                return Ok(PreType::Opaque);
+                            };
+                            Some(resolved)
+                        }
+                        None => None,
+                    };
+                    ValType::result(ok_ty, err_ty)
+                }
+                RawDefinedType::Own(idx) => match scope.types.get(*idx as usize) {
+                    Some(PreType::Known(ResolvedType::Resource(id))) => ValType::Own(*id),
+                    Some(PreType::Opaque) => return Ok(PreType::Opaque),
+                    _ => {
+                        return Err(component_err(ComponentError::validation(format!(
+                            "type index {idx} is not a resource type"
+                        ))));
+                    }
+                },
+                RawDefinedType::Borrow(idx) => match scope.types.get(*idx as usize) {
+                    Some(PreType::Known(ResolvedType::Resource(id))) => ValType::Borrow(*id),
+                    Some(PreType::Opaque) => return Ok(PreType::Opaque),
+                    _ => {
+                        return Err(component_err(ComponentError::validation(format!(
+                            "type index {idx} is not a resource type"
+                        ))));
+                    }
+                },
+                RawDefinedType::Future(inner) => {
+                    let inner_ty = match inner {
+                        Some(t) => {
+                            let Some(resolved) = resolve_pre_valtype(*t, scope)? else {
+                                return Ok(PreType::Opaque);
+                            };
+                            Some(resolved)
+                        }
+                        None => None,
+                    };
+                    ValType::future(inner_ty)
+                }
+                RawDefinedType::Stream(inner) => {
+                    let inner_ty = match inner {
+                        Some(t) => {
+                            let Some(resolved) = resolve_pre_valtype(*t, scope)? else {
+                                return Ok(PreType::Opaque);
+                            };
+                            Some(resolved)
+                        }
+                        None => None,
+                    };
+                    ValType::stream(inner_ty)
+                }
+                RawDefinedType::ErrorContext => ValType::ErrorContext,
+            };
+            Ok(PreType::Known(ResolvedType::Val(vt)))
+        }
+        RawComponentType::Func(rf) => match resolve_pre_raw_func_type(rf, scope)? {
+            Some(ft) => Ok(PreType::Known(ResolvedType::Func(ft))),
+            None => Ok(PreType::Opaque),
+        },
+        RawComponentType::Resource { .. } => Ok(PreType::Known(ResolvedType::Resource(
+            fresh_resource_type_id(),
+        ))),
+        RawComponentType::Instance(decls) => {
+            Ok(PreType::Known(ResolvedType::Instance(decls.clone())))
+        }
+        RawComponentType::Component(_) => Ok(PreType::Known(ResolvedType::Component)),
+    }
+}
+
+fn validate_pre_imported_instance<T>(
+    engine: &Engine,
+    enclosing: &PreScope,
+    outer: &[PreScope],
+    instance_name: &str,
+    decls: &[InstanceTypeDecl],
+    bag: &NativeComponentInstanceBag<T>,
+) -> Result<()> {
+    let mut local = PreScope::default();
+    let mut local_bags: Vec<NativeComponentInstanceBag<T>> = Vec::new();
+    let mut nested_outer: Vec<&PreScope> = outer.iter().collect();
+    nested_outer.push(enclosing);
+
+    for decl in decls {
+        match decl {
+            InstanceTypeDecl::CoreType(_) => local.core_types += 1,
+            InstanceTypeDecl::Type(raw) => {
+                let rt = resolve_pre_raw_type(raw, &local)?;
+                local.types.push(rt);
+            }
+            InstanceTypeDecl::Alias(alias) => match alias {
+                Alias::Outer {
+                    sort: Sort::Type,
+                    count,
+                    index,
+                } => {
+                    let target = if *count == 0 {
+                        &local
+                    } else {
+                        let back = *count as usize;
+                        if back > nested_outer.len() {
+                            return Err(component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' outer alias count {count} out of bounds"
+                            ))));
+                        }
+                        nested_outer[nested_outer.len() - back]
+                    };
+                    let t = target
+                        .types
+                        .get(*index as usize)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' outer alias type {index} out of bounds"
+                            )))
+                        })?
+                        .clone();
+                    local.types.push(t);
+                }
+                Alias::InstanceExport {
+                    sort: Sort::Type,
+                    instance,
+                    name,
+                } => {
+                    let Some(inst) = local_bags.get(*instance as usize) else {
+                        return Err(component_err(ComponentError::link(format!(
+                            "instance '{instance_name}' alias instance {instance} out of bounds"
+                        ))));
+                    };
+                    let exp = inst.get_for_sort(Sort::Type, name).ok_or_else(|| {
+                        if inst.get(name).is_some() {
+                            component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' export '{name}' is not a type"
+                            )))
+                        } else {
+                            component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' missing aliased type '{name}'"
+                            )))
+                        }
+                    })?;
+                    let rt = match exp {
+                        NativeComponentExport::ResourceType(id) => ResolvedType::Resource(*id),
+                        NativeComponentExport::Type(ct) => component_type_to_resolved(ct)
+                            .unwrap_or(ResolvedType::Instance(Vec::new())),
+                        _ => {
+                            return Err(component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' export '{name}' is not a type"
+                            ))));
+                        }
+                    };
+                    local.types.push(PreType::Known(rt));
+                }
+                _ => {}
+            },
+            InstanceTypeDecl::Export { name, desc } => {
+                let exp_name = &name.name;
+                match desc {
+                    ExternDesc::Type(TypeBound::SubResource) => {
+                        let exp = bag.get_for_sort(Sort::Type, exp_name).ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing resource export '{exp_name}'"
+                            )))
+                        })?;
+                        let id = match exp {
+                            NativeComponentExport::ResourceType(id)
+                            | NativeComponentExport::Type(ComponentType::Resource(id)) => *id,
+                            _ => {
+                                return Err(component_err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' export '{exp_name}' is not a resource"
+                                ))));
+                            }
+                        };
+                        local.types.push(PreType::Known(ResolvedType::Resource(id)));
+                    }
+                    ExternDesc::Type(TypeBound::Eq(idx)) => {
+                        let expected =
+                            local.types.get(*idx as usize).cloned().ok_or_else(|| {
+                                component_err(ComponentError::link(format!(
+                                    "instance '{instance_name}' type index {idx} out of bounds"
+                                )))
+                            })?;
+                        let actual_exp = bag.get_for_sort(Sort::Type, exp_name).ok_or_else(|| {
+                            if bag.get(exp_name).is_some() {
+                                component_err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' export '{exp_name}' is not a type"
+                                )))
+                            } else {
+                                component_err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' missing type export '{exp_name}'"
+                                )))
+                            }
+                        })?;
+                        let actual = match actual_exp {
+                            NativeComponentExport::ResourceType(id) => ResolvedType::Resource(*id),
+                            NativeComponentExport::Type(ct) => component_type_to_resolved(ct)
+                                .ok_or_else(|| {
+                                    component_err(ComponentError::link(format!(
+                                        "imported instance '{instance_name}' export '{exp_name}' has unsupported type"
+                                    )))
+                                })?,
+                            _ => {
+                                return Err(component_err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' export '{exp_name}' is not a type"
+                                ))));
+                            }
+                        };
+                        if let PreType::Known(expected_rt) = expected
+                            && !resolved_types_equal(&actual, &expected_rt)
+                        {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' type export '{exp_name}' equality mismatch"
+                            ))));
+                        }
+                        local.types.push(PreType::Known(actual));
+                    }
+                    ExternDesc::Func(ft_idx) => {
+                        let actual_fn = bag.get_func(exp_name).ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing function export '{exp_name}'"
+                            )))
+                        })?;
+                        if let Some(PreType::Known(ResolvedType::Func(expected_ft))) =
+                            local.types.get(*ft_idx as usize)
+                            && !func_types_compatible(actual_fn.ty(), expected_ft)
+                        {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' function '{exp_name}' signature mismatch: host provides {:?}, component expects {:?}",
+                                actual_fn.ty(),
+                                expected_ft
+                            ))));
+                        }
+                    }
+                    ExternDesc::Instance(sub_idx) => {
+                        let sub_bag = bag.get_instance(exp_name).ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing instance export '{exp_name}'"
+                            )))
+                        })?;
+                        if let Some(PreType::Known(ResolvedType::Instance(sub_decls))) =
+                            local.types.get(*sub_idx as usize).cloned()
+                        {
+                            let mut sub_outer: Vec<PreScope> = outer.to_vec();
+                            sub_outer.push(enclosing.clone());
+                            validate_pre_imported_instance(
+                                engine, &local, &sub_outer, exp_name, &sub_decls, sub_bag,
+                            )?;
+                        }
+                        local_bags.push(sub_bag.clone());
+                        local.instances.push(pre_instance_from_bag(sub_bag));
+                    }
+                    ExternDesc::Value(_) => {
+                        if bag.get_for_sort(Sort::Value, exp_name).is_none() {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing value export '{exp_name}'"
+                            ))));
+                        }
+                    }
+                    ExternDesc::Component(_) => {
+                        if bag.get_for_sort(Sort::Component, exp_name).is_none() {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing component export '{exp_name}'"
+                            ))));
+                        }
+                    }
+                    ExternDesc::CoreModule(_) => {
+                        let Some(NativeComponentExport::CoreModule(m)) =
+                            bag.get_for_sort(Sort::Core(CoreSort::Module), exp_name)
+                        else {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing core module export '{exp_name}'"
+                            ))));
+                        };
+                        if !Engine::same(engine, m.engine()) {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' core module export '{exp_name}' was compiled with a different Engine than NativeComponentLinker"
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_pre_import<T>(
+    engine: &Engine,
+    scope: &mut PreScope,
+    name: &str,
+    desc: ExternDesc,
+    binding: &ImportBinding<T>,
+) -> Result<()> {
+    match (desc, binding) {
+        (ExternDesc::Func(ty_idx), ImportBinding::Func(func)) => {
+            match scope.types.get(ty_idx as usize) {
+                Some(PreType::Known(ResolvedType::Func(expected))) => {
+                    if !func_types_compatible(func.ty(), expected) {
+                        return Err(component_err(ComponentError::link(format!(
+                            "function import '{name}' type mismatch: host provides {:?}, component expects {:?}",
+                            func.ty(),
+                            expected
+                        ))));
+                    }
+                }
+                Some(PreType::Opaque) => {}
+                _ => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "import '{name}' type {ty_idx} is not a function type"
+                    ))));
+                }
+            }
+            scope.funcs += 1;
+            Ok(())
+        }
+        (ExternDesc::Instance(ty_idx), ImportBinding::Instance(bag)) => {
+            if let Some(PreType::Known(ResolvedType::Instance(decls))) =
+                scope.types.get(ty_idx as usize).cloned()
+            {
+                validate_pre_imported_instance(engine, scope, &[], name, &decls, bag)?;
+            }
+            scope.instances.push(pre_instance_from_bag(bag));
+            Ok(())
+        }
+        (ExternDesc::Type(TypeBound::SubResource), ImportBinding::Resource(id)) => {
+            scope
+                .types
+                .push(PreType::Known(ResolvedType::Resource(*id)));
+            Ok(())
+        }
+        (ExternDesc::Type(TypeBound::Eq(idx)), ImportBinding::Resource(id)) => {
+            match scope.types.get(idx as usize) {
+                Some(PreType::Known(ResolvedType::Resource(expected_id))) => {
+                    if expected_id != id {
+                        return Err(component_err(ComponentError::link(format!(
+                            "resource type import '{name}' nominal mismatch"
+                        ))));
+                    }
+                }
+                Some(PreType::Opaque) => {}
+                Some(PreType::Known(_)) => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "type import '{name}' kind mismatch: expected non-resource type, got resource"
+                    ))));
+                }
+                None => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "type import '{name}' eq index {idx} out of bounds"
+                    ))));
+                }
+            }
+            scope
+                .types
+                .push(PreType::Known(ResolvedType::Resource(*id)));
+            Ok(())
+        }
+        (ExternDesc::Type(TypeBound::Eq(idx)), ImportBinding::Type(rt)) => {
+            match scope.types.get(idx as usize) {
+                Some(PreType::Known(expected)) => {
+                    if !resolved_types_equal(rt, expected) {
+                        return Err(component_err(ComponentError::link(format!(
+                            "type import '{name}' equality mismatch"
+                        ))));
+                    }
+                }
+                Some(PreType::Opaque) => {}
+                None => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "type import '{name}' eq index {idx} out of bounds"
+                    ))));
+                }
+            }
+            scope.types.push(PreType::Known(rt.clone()));
+            Ok(())
+        }
+        (ExternDesc::Value(_), ImportBinding::Value(_)) => {
+            scope.values += 1;
+            Ok(())
+        }
+        (ExternDesc::Component(_), ImportBinding::Component(_)) => {
+            scope.components += 1;
+            Ok(())
+        }
+        (ExternDesc::CoreModule(_), ImportBinding::CoreModule(m)) => {
+            if !Engine::same(engine, m.engine()) {
+                return Err(component_err(ComponentError::link(format!(
+                    "core module import '{name}' was compiled with a different Engine than NativeComponentLinker"
+                ))));
+            }
+            scope.core_modules += 1;
+            Ok(())
+        }
+        _ => Err(component_err(ComponentError::link(format!(
+            "import '{name}' kind mismatch for descriptor {desc:?}"
+        )))),
+    }
+}
+
+fn eval_pre_alias(engine: &Engine, alias: &Alias, scope: &mut PreScope) -> Result<()> {
+    match alias {
+        Alias::CoreInstanceExport { .. } => Ok(()),
+        Alias::InstanceExport {
+            sort,
+            instance,
+            name,
+        } => {
+            let inst = scope
+                .instances
+                .get(*instance as usize)
+                .ok_or_else(|| {
+                    component_err(ComponentError::link(format!(
+                        "component instance {instance} out of bounds"
+                    )))
+                })?
+                .clone();
+            match inst {
+                PreInstance::Opaque => {
+                    match sort {
+                        Sort::Func => scope.funcs += 1,
+                        Sort::Instance => scope.instances.push(PreInstance::Opaque),
+                        Sort::Value => scope.values += 1,
+                        Sort::Type => scope.types.push(PreType::Opaque),
+                        Sort::Component => scope.components += 1,
+                        Sort::Core(CoreSort::Module) => scope.core_modules += 1,
+                        Sort::Core(_) => {
+                            return Err(component_err(ComponentError::link(format!(
+                                "instance export '{name}' sort mismatch (expected {sort:?})"
+                            ))));
+                        }
+                    }
+                    Ok(())
+                }
+                PreInstance::Known(exports) => {
+                    let exp = match lookup_semver_compatible_by(&exports, name, |v| {
+                        pre_export_matches_sort(v, *sort)
+                    }) {
+                        Some((_, exp)) => exp,
+                        None => {
+                            if lookup_semver_compatible(&exports, name).is_some() {
+                                return Err(component_err(ComponentError::link(format!(
+                                    "instance export '{name}' sort mismatch (expected {sort:?})"
+                                ))));
+                            }
+                            return Err(component_err(ComponentError::link(format!(
+                                "component instance {instance} has no export '{name}'"
+                            ))));
+                        }
+                    };
+                    match (sort, exp) {
+                        (Sort::Func, PreExport::Func) => scope.funcs += 1,
+                        (Sort::Instance, PreExport::Instance(i)) => scope.instances.push(i.clone()),
+                        (Sort::Value, PreExport::Value) => scope.values += 1,
+                        (Sort::Type, PreExport::Type(t)) => scope.types.push(t.clone()),
+                        (Sort::Component, PreExport::Component) => scope.components += 1,
+                        (Sort::Core(CoreSort::Module), PreExport::CoreModule(mod_eng)) => {
+                            if let Some(m_eng) = mod_eng
+                                && !Engine::same(engine, m_eng)
+                            {
+                                return Err(component_err(ComponentError::link(format!(
+                                    "aliased core module '{name}' was compiled with a different Engine than NativeComponentLinker"
+                                ))));
+                            }
+                            scope.core_modules += 1;
+                        }
+                        _ => {
+                            return Err(component_err(ComponentError::link(format!(
+                                "instance export '{name}' sort mismatch (expected {sort:?})"
+                            ))));
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Alias::Outer { sort, count, index } => {
+            if *count > 0 {
+                return Err(component_err(ComponentError::link(format!(
+                    "outer alias count {count} exceeds enclosing depth 0"
+                ))));
+            }
+            let idx = *index as usize;
+            match sort {
+                Sort::Type => {
+                    let t = scope
+                        .types
+                        .get(idx)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "outer alias type {index} out of bounds"
+                            )))
+                        })?
+                        .clone();
+                    scope.types.push(t);
+                }
+                Sort::Component => {
+                    if idx >= scope.components {
+                        return Err(component_err(ComponentError::link(format!(
+                            "outer alias component {index} out of bounds"
+                        ))));
+                    }
+                    scope.components += 1;
+                }
+                Sort::Core(CoreSort::Module) => {
+                    if idx >= scope.core_modules {
+                        return Err(component_err(ComponentError::link(format!(
+                            "outer alias core module {index} out of bounds"
+                        ))));
+                    }
+                    scope.core_modules += 1;
+                }
+                Sort::Core(CoreSort::Type) => {
+                    if idx >= scope.core_types {
+                        return Err(component_err(ComponentError::link(format!(
+                            "outer alias core type {index} out of bounds"
+                        ))));
+                    }
+                    scope.core_types += 1;
+                }
+                _ => {
+                    return Err(component_err(ComponentError::link(format!(
+                        "unsupported outer alias sort {sort:?}"
+                    ))));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Dry-run static validation of a component's top-level imports against snapshotted linker
-/// bindings, preserving type/alias/resource index spaces without touching a [`Store`].
+/// bindings, preserving type/alias/resource/instance index spaces (including opaque placeholders
+/// for exports of instantiated nested components) without touching a [`Store`].
 fn pre_validate_component_imports<T>(
     engine: &Engine,
     compiled: &CompiledComponent,
     imports: &BTreeMap<String, ImportBinding<T>>,
 ) -> Result<()> {
-    let mut scope = EvalScope::<T>::default();
-    let dummy_resources =
-        NativeResources::<T>::new(ComponentLimits::default().max_resource_handles);
+    let mut scope = PreScope::default();
     let mut next_core_mod = 0usize;
     let mut next_nested_comp = 0usize;
-    let mut synthetic_instances: Vec<bool> = Vec::new();
 
     for section in &compiled.decoded.sections {
         match section {
-            DecodedSection::Custom(_)
-            | DecodedSection::CoreInstances(_)
-            | DecodedSection::Canonicals(_)
-            | DecodedSection::Start(_) => {}
+            DecodedSection::Custom(_) | DecodedSection::CoreInstances(_) => {}
+            DecodedSection::Canonicals(canons) => {
+                for canon in canons {
+                    if matches!(canon, CanonFunc::Lift { .. }) {
+                        scope.funcs += 1;
+                    }
+                }
+            }
+            DecodedSection::Start(start) => {
+                if start.results > 0 {
+                    scope.values += 1;
+                }
+            }
             DecodedSection::CoreModule(_) => {
-                let module = compiled
-                    .core_modules
-                    .get(next_core_mod)
-                    .ok_or_else(|| {
-                        component_err(ComponentError::link("precompiled core module missing"))
-                    })?
-                    .clone();
+                if compiled.core_modules.get(next_core_mod).is_none() {
+                    return Err(component_err(ComponentError::link(
+                        "precompiled core module missing",
+                    )));
+                }
                 next_core_mod += 1;
-                scope.core_modules.push(module);
+                scope.core_modules += 1;
             }
             DecodedSection::CoreTypes(cts) => {
-                scope.core_types.extend(cts.iter().cloned());
+                scope.core_types += cts.len();
             }
             DecodedSection::Component(_) => {
-                let nested = compiled
-                    .nested_components
-                    .get(next_nested_comp)
-                    .ok_or_else(|| {
-                        component_err(ComponentError::link("precompiled nested component missing"))
-                    })?
-                    .clone();
+                if compiled.nested_components.get(next_nested_comp).is_none() {
+                    return Err(component_err(ComponentError::link(
+                        "precompiled nested component missing",
+                    )));
+                }
                 next_nested_comp += 1;
-                scope.components.push(nested);
+                scope.components += 1;
             }
             DecodedSection::Types(raw_types) => {
                 for raw in raw_types {
-                    let resolved = match raw {
-                        RawComponentType::Resource { .. } => {
-                            ResolvedType::Resource(fresh_resource_type_id())
-                        }
-                        other => resolve_raw_type(other, &scope, &dummy_resources, None, None)?,
-                    };
+                    let resolved = resolve_pre_raw_type(raw, &scope)?;
                     scope.types.push(resolved);
                 }
             }
             DecodedSection::Instances(exprs) => {
                 for expr in exprs {
                     match expr {
-                        InstanceExpr::Instantiate { .. } => {
-                            scope.instances.push(NativeComponentInstanceBag::default());
-                            synthetic_instances.push(true);
+                        InstanceExpr::Instantiate { component, args } => {
+                            if (*component as usize) >= scope.components {
+                                return Err(component_err(ComponentError::link(format!(
+                                    "component index {component} out of bounds"
+                                ))));
+                            }
+                            for (_name, sort, idx) in args {
+                                let _ = pre_export_from_sort(&scope, *sort, *idx)?;
+                            }
+                            scope.instances.push(PreInstance::Opaque);
                         }
                         InstanceExpr::FromExports(items) => {
                             let mut exports = BTreeMap::new();
                             for (name, sort, idx) in items {
-                                if let Ok(exp) = export_from_sort(&scope, *sort, *idx) {
-                                    exports.insert(name.name.clone(), exp);
-                                }
+                                let exp = pre_export_from_sort(&scope, *sort, *idx)?;
+                                exports.insert(name.name.clone(), exp);
                             }
-                            scope.instances.push(NativeComponentInstanceBag { exports });
-                            synthetic_instances.push(false);
+                            scope.instances.push(PreInstance::Known(exports));
                         }
                     }
                 }
             }
             DecodedSection::Aliases(aliases) => {
                 for alias in aliases {
-                    match alias {
-                        Alias::CoreInstanceExport { .. } => {}
-                        Alias::InstanceExport {
-                            sort,
-                            instance,
-                            name,
-                        } => {
-                            if synthetic_instances
-                                .get(*instance as usize)
-                                .copied()
-                                .unwrap_or(false)
-                            {
-                                // Exports of a nested instantiated component cannot be statically
-                                // evaluated without instantiating core modules; stop pre-validation
-                                // here and let `instantiate()` perform full runtime checks.
-                                return Ok(());
-                            }
-                            if matches!(sort, Sort::Func | Sort::Value) {
-                                continue;
-                            }
-                            eval_alias(
-                                engine,
-                                &Alias::InstanceExport {
-                                    sort: *sort,
-                                    instance: *instance,
-                                    name: name.clone(),
-                                },
-                                &mut scope,
-                                &[],
-                            )?;
-                            if matches!(sort, Sort::Instance) {
-                                synthetic_instances.push(false);
-                            }
-                        }
-                        Alias::Outer { .. } => {
-                            eval_alias(engine, alias, &mut scope, &[])?;
-                        }
-                    }
+                    eval_pre_alias(engine, alias, &mut scope)?;
                 }
             }
             DecodedSection::Imports(imp_list) => {
                 for imp in imp_list {
-                    let (_, binding) = lookup_semver_compatible(imports, &imp.name.name)
+                    let binding = lookup_root_import(imports, &imp.name.name, imp.desc)
                         .ok_or_else(|| {
                             component_err(ComponentError::link(format!(
                                 "missing component import '{}'",
                                 imp.name.name
                             )))
                         })?;
-                    let prev_insts = scope.instances.len();
-                    apply_import(&mut scope, &[], &imp.name.name, imp.desc, binding)?;
-                    if scope.instances.len() > prev_insts {
-                        synthetic_instances.push(false);
-                    }
+                    apply_pre_import(engine, &mut scope, &imp.name.name, imp.desc, binding)?;
                 }
             }
             DecodedSection::Exports(exp_list) => {
                 for exp in exp_list {
-                    match exp.sort {
-                        Sort::Instance => {
-                            let is_synth = synthetic_instances
-                                .get(exp.index as usize)
-                                .copied()
-                                .unwrap_or(true);
-                            let bag = scope
-                                .instances
-                                .get(exp.index as usize)
-                                .cloned()
-                                .unwrap_or_default();
-                            scope.instances.push(bag);
-                            synthetic_instances.push(is_synth);
-                        }
-                        Sort::Type => {
-                            if let Some(rt) = scope.types.get(exp.index as usize).cloned() {
-                                scope.types.push(rt);
-                            }
-                        }
-                        Sort::Component => {
-                            if let Some(c) = scope.components.get(exp.index as usize).cloned() {
-                                scope.components.push(c);
-                            }
-                        }
-                        Sort::Core(CoreSort::Module) => {
-                            if let Some(m) = scope.core_modules.get(exp.index as usize).cloned() {
-                                scope.core_modules.push(m);
-                            }
-                        }
-                        _ => {}
+                    let item = pre_export_from_sort(&scope, exp.sort, exp.index)?;
+                    match item {
+                        PreExport::Func => scope.funcs += 1,
+                        PreExport::Instance(i) => scope.instances.push(i),
+                        PreExport::Value => scope.values += 1,
+                        PreExport::Type(t) => scope.types.push(t),
+                        PreExport::Component => scope.components += 1,
+                        PreExport::CoreModule(_) => scope.core_modules += 1,
                     }
                 }
             }
@@ -1021,6 +1790,14 @@ pub(crate) fn instantiate_pre_with_linker<T: 'static>(
 
     let limits = effective_limits(linker.limits, component.limits());
     let resources = linker.collect_all_resources();
+    for hr in &resources {
+        if matches!(hr.dtor, NativeResourceDestructor::Guest(_)) {
+            return Err(component_err(ComponentError::link(format!(
+                "linker resource '{}' carries a Store-bound guest destructor and cannot be captured in a cross-Store NativeComponentInstancePre",
+                hr.name
+            ))));
+        }
+    }
     let bindings = build_linker_bindings(linker);
 
     pre_validate_component_imports(linker.engine(), &component.compiled, &bindings)?;
@@ -1084,6 +1861,7 @@ fn instantiate_from_snapshot<T: 'static>(
         limits.max_resource_handles,
         limits.max_list_elements.min(65_536),
     )));
+    crate::canon::register_resource_async_state(resources.table(), &async_state);
     let pending_io = PendingNativeAsyncIo::new();
 
     let mut ctx = store.as_context_mut();
@@ -1435,14 +2213,18 @@ fn eval_component<T: 'static>(
             }
             DecodedSection::Imports(imp_list) => {
                 for imp in imp_list {
-                    let (_, binding) = lookup_semver_compatible(imports, &imp.name.name)
-                        .ok_or_else(|| {
-                            component_err(ComponentError::link(format!(
-                                "missing component import '{}'",
-                                imp.name.name
-                            )))
-                        })?;
-                    apply_import(&mut scope, outer, &imp.name.name, imp.desc, binding)?;
+                    let binding = if is_root {
+                        lookup_root_import(imports, &imp.name.name, imp.desc)
+                    } else {
+                        imports.get(&imp.name.name)
+                    }
+                    .ok_or_else(|| {
+                        component_err(ComponentError::link(format!(
+                            "missing component import '{}'",
+                            imp.name.name
+                        )))
+                    })?;
+                    apply_import(engine, &mut scope, outer, &imp.name.name, imp.desc, binding)?;
                 }
             }
             DecodedSection::Exports(exp_list) => {
@@ -1616,6 +2398,7 @@ fn export_from_sort<T>(
 }
 
 fn apply_import<T>(
+    engine: &Engine,
     scope: &mut EvalScope<T>,
     outer: &[EvalScope<T>],
     name: &str,
@@ -1644,7 +2427,7 @@ fn apply_import<T>(
         }
         (ExternDesc::Instance(ty_idx), ImportBinding::Instance(bag)) => {
             if let Some(ResolvedType::Instance(decls)) = scope.types.get(ty_idx as usize).cloned() {
-                validate_imported_instance(scope, outer, name, &decls, bag)?;
+                validate_imported_instance(engine, scope, outer, name, &decls, bag)?;
             }
             scope.instances.push(bag.clone());
             Ok(())
@@ -1695,6 +2478,11 @@ fn apply_import<T>(
             Ok(())
         }
         (ExternDesc::CoreModule(_), ImportBinding::CoreModule(m)) => {
+            if !Engine::same(engine, m.engine()) {
+                return Err(component_err(ComponentError::link(format!(
+                    "core module import '{name}' was compiled with a different Engine than NativeComponentLinker"
+                ))));
+            }
             scope.core_modules.push(m.clone());
             Ok(())
         }
@@ -1705,6 +2493,7 @@ fn apply_import<T>(
 }
 
 fn validate_imported_instance<T>(
+    engine: &Engine,
     enclosing: &EvalScope<T>,
     outer: &[EvalScope<T>],
     instance_name: &str,
@@ -1762,10 +2551,16 @@ fn validate_imported_instance<T>(
                             "instance '{instance_name}' alias instance {instance} out of bounds"
                         ))));
                     };
-                    let exp = inst.get(name).ok_or_else(|| {
-                        component_err(ComponentError::link(format!(
-                            "instance '{instance_name}' missing aliased type '{name}'"
-                        )))
+                    let exp = inst.get_for_sort(Sort::Type, name).ok_or_else(|| {
+                        if inst.get(name).is_some() {
+                            component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' export '{name}' is not a type"
+                            )))
+                        } else {
+                            component_err(ComponentError::link(format!(
+                                "instance '{instance_name}' missing aliased type '{name}'"
+                            )))
+                        }
                     })?;
                     let rt = match exp {
                         NativeComponentExport::ResourceType(id) => ResolvedType::Resource(*id),
@@ -1785,11 +2580,20 @@ fn validate_imported_instance<T>(
                 let exp_name = &name.name;
                 match desc {
                     ExternDesc::Type(TypeBound::SubResource) => {
-                        let id = bag.get_resource_type(exp_name).ok_or_else(|| {
+                        let exp = bag.get_for_sort(Sort::Type, exp_name).ok_or_else(|| {
                             component_err(ComponentError::link(format!(
                                 "imported instance '{instance_name}' missing resource export '{exp_name}'"
                             )))
                         })?;
+                        let id = match exp {
+                            NativeComponentExport::ResourceType(id)
+                            | NativeComponentExport::Type(ComponentType::Resource(id)) => *id,
+                            _ => {
+                                return Err(component_err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' export '{exp_name}' is not a resource"
+                                ))));
+                            }
+                        };
                         local.types.push(ResolvedType::Resource(id));
                     }
                     ExternDesc::Type(TypeBound::Eq(idx)) => {
@@ -1799,10 +2603,16 @@ fn validate_imported_instance<T>(
                                     "instance '{instance_name}' type index {idx} out of bounds"
                                 )))
                             })?;
-                        let actual_exp = bag.get(exp_name).ok_or_else(|| {
-                            component_err(ComponentError::link(format!(
-                                "imported instance '{instance_name}' missing type export '{exp_name}'"
-                            )))
+                        let actual_exp = bag.get_for_sort(Sort::Type, exp_name).ok_or_else(|| {
+                            if bag.get(exp_name).is_some() {
+                                component_err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' export '{exp_name}' is not a type"
+                                )))
+                            } else {
+                                component_err(ComponentError::link(format!(
+                                    "imported instance '{instance_name}' missing type export '{exp_name}'"
+                                )))
+                            }
                         })?;
                         let actual = match actual_exp {
                             NativeComponentExport::ResourceType(id) => ResolvedType::Resource(*id),
@@ -1854,15 +2664,36 @@ fn validate_imported_instance<T>(
                             let mut sub_outer: Vec<EvalScope<T>> = outer.to_vec();
                             sub_outer.push(enclosing.clone());
                             validate_imported_instance(
-                                &local, &sub_outer, exp_name, &sub_decls, sub_bag,
+                                engine, &local, &sub_outer, exp_name, &sub_decls, sub_bag,
                             )?;
                         }
                         local.instances.push(sub_bag.clone());
                     }
-                    ExternDesc::Value(_) | ExternDesc::Component(_) | ExternDesc::CoreModule(_) => {
-                        if bag.get(exp_name).is_none() {
+                    ExternDesc::Value(_) => {
+                        if bag.get_for_sort(Sort::Value, exp_name).is_none() {
                             return Err(component_err(ComponentError::link(format!(
-                                "imported instance '{instance_name}' missing export '{exp_name}'"
+                                "imported instance '{instance_name}' missing value export '{exp_name}'"
+                            ))));
+                        }
+                    }
+                    ExternDesc::Component(_) => {
+                        if bag.get_for_sort(Sort::Component, exp_name).is_none() {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing component export '{exp_name}'"
+                            ))));
+                        }
+                    }
+                    ExternDesc::CoreModule(_) => {
+                        let Some(NativeComponentExport::CoreModule(m)) =
+                            bag.get_for_sort(Sort::Core(CoreSort::Module), exp_name)
+                        else {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' missing core module export '{exp_name}'"
+                            ))));
+                        };
+                        if !Engine::same(engine, m.engine()) {
+                            return Err(component_err(ComponentError::link(format!(
+                                "imported instance '{instance_name}' core module export '{exp_name}' was compiled with a different Engine than NativeComponentLinker"
                             ))));
                         }
                     }
@@ -1921,11 +2752,19 @@ fn eval_alias<T>(
                     "component instance {instance} out of bounds"
                 )))
             })?;
-            let exp = bag.get(name).ok_or_else(|| {
-                component_err(ComponentError::link(format!(
-                    "component instance {instance} has no export '{name}'"
-                )))
-            })?;
+            let exp = match bag.get_for_sort(*sort, name) {
+                Some(exp) => exp,
+                None => {
+                    if bag.get(name).is_some() {
+                        return Err(component_err(ComponentError::link(format!(
+                            "instance export '{name}' sort mismatch (expected {sort:?})"
+                        ))));
+                    }
+                    return Err(component_err(ComponentError::link(format!(
+                        "component instance {instance} has no export '{name}'"
+                    ))));
+                }
+            };
             match (sort, exp) {
                 (Sort::Func, NativeComponentExport::Func(f)) => scope.funcs.push(f.clone()),
                 (Sort::Instance, NativeComponentExport::Instance(i)) => {

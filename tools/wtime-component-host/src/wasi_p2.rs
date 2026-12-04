@@ -3683,7 +3683,7 @@ fn register_io_streams_inner<T: Send + 'static>(
             "[method]output-stream.blocking-flush",
             ComponentFuncType::new(
                 vec![("self".into(), ValType::Borrow(out_ty))],
-                Some(ValType::result(None, Some(s_err))),
+                Some(ValType::result(None, Some(s_err.clone()))),
             ),
             move |mut ctx, args| {
                 Box::pin(async move {
@@ -3736,6 +3736,124 @@ fn register_io_streams_inner<T: Send + 'static>(
                         return Ok((ctx, Some(val)));
                     }
                     Ok((ctx, Some(ComponentVal::ok(None))))
+                })
+            },
+        )?;
+    }
+
+    // Cooperative async `blocking-write-zeroes-and-flush`: uses the shared reactor for both
+    // 0-byte TCP flushes and multi-chunk zero writes so the executor thread never blocks under
+    // TCP backpressure.
+    {
+        let fac = Arc::clone(factory);
+        inst.func_async(
+            "[method]output-stream.blocking-write-zeroes-and-flush",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(out_ty)),
+                    ("len".into(), ValType::U64),
+                ],
+                Some(ValType::result(None, Some(s_err))),
+            ),
+            move |mut ctx, args| {
+                let fac = Arc::clone(&fac);
+                Box::pin(async move {
+                    let h = expect_handle(args.first())?;
+                    let len = expect_u64(args.get(1))?;
+                    if len > MAX_BLOCKING_WRITE_ZEROES {
+                        return Err(component_err(ComponentError::limit(format!(
+                            "output-stream.blocking-write-zeroes-and-flush length {len} exceeds cap {MAX_BLOCKING_WRITE_ZEROES}"
+                        ))));
+                    }
+                    let tcp_opt = ctx.with_resources(|res| {
+                        let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
+                        s.set_write_permit(0);
+                        Ok(match s {
+                            WasiOutputStream::Tcp { stream, .. } => Some(Arc::clone(stream)),
+                            _ => None,
+                        })
+                    })?;
+                    if let Some(stream) = tcp_opt {
+                        if stream.is_write_closed() {
+                            return Ok((ctx, Some(ComponentVal::err(Some(stream_closed_val())))));
+                        }
+                        let deadline = Instant::now() + io_timeout;
+                        let write_res = if len == 0 {
+                            AsyncTcpBlockingFlushFuture {
+                                stream,
+                                deadline,
+                                io_guard: None,
+                                timer: TimerRegistration::new(),
+                            }
+                            .await
+                        } else {
+                            let chunk_size = len.min(IO_CHUNK_BYTES as u64) as usize;
+                            let mut fut = AsyncTcpBlockingWriteAndFlushFuture {
+                                stream,
+                                data: vec![0u8; chunk_size],
+                                offset: 0,
+                                deadline,
+                                io_guard: None,
+                                timer: TimerRegistration::new(),
+                            };
+                            let mut rem = len;
+                            let mut res = Ok(());
+                            while rem > 0 {
+                                let step = rem.min(chunk_size as u64) as usize;
+                                fut.data.truncate(step);
+                                fut.offset = 0;
+                                match (&mut fut).await {
+                                    Ok(()) => rem -= step as u64,
+                                    Err(e) => {
+                                        res = Err(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            res
+                        };
+                        let val = match write_res {
+                            Ok(()) => ComponentVal::ok(None),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::WriteZero
+                                ) =>
+                            {
+                                ComponentVal::err(Some(stream_closed_val()))
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                let (store, resources) = ctx.split();
+                                let sync_ctx = NativeHostCallContext::new(store, resources);
+                                let se = make_stream_failed(&sync_ctx, err_ty, Errno::TimedOut)?;
+                                ComponentVal::err(Some(se))
+                            }
+                            Err(_) => {
+                                let (store, resources) = ctx.split();
+                                let sync_ctx = NativeHostCallContext::new(store, resources);
+                                let se = make_stream_failed(&sync_ctx, err_ty, Errno::Io)?;
+                                ComponentVal::err(Some(se))
+                            }
+                        };
+                        return Ok((ctx, Some(val)));
+                    }
+                    let val = {
+                        let (store, resources) = ctx.split();
+                        let mut sync_ctx = NativeHostCallContext::new(store, resources);
+                        output_stream_write_zeroes(
+                            &mut sync_ctx,
+                            &fac,
+                            out_ty,
+                            err_ty,
+                            h,
+                            len,
+                            true,
+                            io_timeout,
+                        )?
+                    };
+                    Ok((ctx, Some(val)))
                 })
             },
         )?;
@@ -3895,117 +4013,9 @@ fn register_io_streams_remaining<T: 'static>(
             ),
             move |ctx, args| {
                 let h = expect_handle(args.first())?;
-                let (fd_opt, closed, mem_avail, tcp_stream) = ctx.with_resources(|res| {
-                    let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
-                    let (mem_avail, tcp_stream) = match s {
-                        WasiOutputStream::Memory { buf, .. } => {
-                            let g = buf.lock().unwrap_or_else(|e| e.into_inner());
-                            (Some(g.max_bytes.saturating_sub(g.data.len()) as u64), None)
-                        }
-                        WasiOutputStream::Tcp { stream, .. } => (None, Some(Arc::clone(stream))),
-                        _ => (None, None),
-                    };
-                    Ok((s.fd(), s.closed(), mem_avail, tcp_stream))
-                })?;
-                if closed {
-                    return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
-                }
-                if let Some(stream) = tcp_stream {
-                    match stream.check_write() {
-                        Ok(avail) => {
-                            let permit = avail.min(IO_CHUNK_BYTES as u64);
-                            ctx.with_resources(|res| {
-                                let s =
-                                    res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
-                                s.set_write_permit(permit);
-                                Ok(())
-                            })?;
-                            return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(permit)))));
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::BrokenPipe
-                                    | std::io::ErrorKind::ConnectionReset
-                            ) =>
-                        {
-                            let _ = ctx.with_resources(|res| {
-                                let s =
-                                    res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
-                                s.set_closed();
-                                Ok(())
-                            });
-                            return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
-                        }
-                        Err(_) => {
-                            let _ = ctx.with_resources(|res| {
-                                let s =
-                                    res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
-                                s.set_write_permit(0);
-                                Ok(())
-                            });
-                            let se = make_stream_failed(ctx, err_ty, Errno::Io)?;
-                            return Ok(Some(ComponentVal::err(Some(se))));
-                        }
-                    }
-                }
-                if let Some(avail) = mem_avail {
-                    let permit = avail.min(IO_CHUNK_BYTES as u64);
-                    ctx.with_resources(|res| {
-                        let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
-                        s.set_write_permit(permit);
-                        Ok(())
-                    })?;
-                    return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(permit)))));
-                }
-                let fd = fd_opt.expect("stdio/file output stream must have fd");
-                let info = {
-                    let (mut store, resources) = ctx.split();
-                    let handles = fac.handles_for(&mut store, resources)?;
-                    handles.poll_fd_info(&mut store, &fac.get_ctx, fd, true)
-                };
-                match info {
-                    FdPollInfo::NotReady => {
-                        let _ = ctx.with_resources(|res| {
-                            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
-                            s.set_write_permit(0);
-                            Ok(())
-                        });
-                        Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0)))))
-                    }
-                    FdPollInfo::Ready {
-                        hangup: true,
-                        error: Errno::Success,
-                        ..
-                    }
-                    | FdPollInfo::Ready {
-                        error: Errno::Pipe, ..
-                    } => {
-                        let _ = ctx.with_resources(|res| {
-                            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
-                            s.set_closed();
-                            Ok(())
-                        });
-                        Ok(Some(ComponentVal::err(Some(stream_closed_val()))))
-                    }
-                    FdPollInfo::Ready { error, .. } if error != Errno::Success => {
-                        let _ = ctx.with_resources(|res| {
-                            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
-                            s.set_write_permit(0);
-                            Ok(())
-                        });
-                        let se = make_stream_failed(ctx, err_ty, error)?;
-                        Ok(Some(ComponentVal::err(Some(se))))
-                    }
-                    FdPollInfo::Ready { nbytes, .. } => {
-                        let permit = nbytes.min(IO_CHUNK_BYTES as u64);
-                        ctx.with_resources(|res| {
-                            let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
-                            s.set_write_permit(permit);
-                            Ok(())
-                        })?;
-                        Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(permit)))))
-                    }
+                match output_stream_check_write_capacity(ctx, &fac, out_ty, err_ty, h, true)? {
+                    Ok(permit) => Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(permit))))),
+                    Err(se) => Ok(Some(ComponentVal::err(Some(se)))),
                 }
             },
         )?;
@@ -4110,6 +4120,9 @@ fn register_io_streams_remaining<T: 'static>(
             true,
         ),
     ] {
+        if blocking && !include_blocking_ops {
+            continue;
+        }
         let fac = Arc::clone(factory);
         inst.func(
             method,
@@ -4151,81 +4164,29 @@ fn register_io_streams_remaining<T: 'static>(
                 let src_h = expect_handle(args.get(1))?;
                 let len = expect_u64(args.get(2))?;
 
-                let (dst_fd_opt, dst_tcp_opt, dst_closed) = ctx.with_resources(|res| {
+                let (dst_is_memory, dst_closed) = ctx.with_resources(|res| {
                     let s = res.get_payload_mut::<WasiOutputStream>(out_ty, dst_h.table_id)?;
                     s.set_write_permit(0);
-                    let tcp = match s {
-                        WasiOutputStream::Tcp { stream, .. } => Some(Arc::clone(stream)),
-                        _ => None,
-                    };
-                    Ok((s.fd(), tcp, s.closed()))
+                    Ok((matches!(s, WasiOutputStream::Memory { .. }), s.closed()))
                 })?;
                 if dst_closed {
                     return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
                 }
 
                 let mut splice_len = len;
-                if !blocking
-                    && splice_len > 0
-                    && let Some(dst_tcp) = dst_tcp_opt
-                {
-                    match dst_tcp.check_write() {
-                        Ok(0) => return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0))))),
-                        Ok(avail) => splice_len = splice_len.min(avail),
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::BrokenPipe
-                                    | std::io::ErrorKind::ConnectionReset
-                            ) =>
-                        {
-                            return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
-                        }
-                        Err(_) => {
-                            let se = make_stream_failed(ctx, err_ty, Errno::Io)?;
-                            return Ok(Some(ComponentVal::err(Some(se))));
-                        }
-                    }
-                }
-                if !blocking
-                    && splice_len > 0
-                    && let Some(dst_fd) = dst_fd_opt
-                {
-                    let dst_poll = {
-                        let (mut store, resources) = ctx.split();
-                        let handles = fac.handles_for(&mut store, resources)?;
-                        handles.poll_fd_info(&mut store, &fac.get_ctx, dst_fd, true)
-                    };
-                    match dst_poll {
-                        FdPollInfo::NotReady => {
+                if splice_len > 0 && (!blocking || dst_is_memory) {
+                    match output_stream_check_write_capacity(
+                        ctx, &fac, out_ty, err_ty, dst_h, false,
+                    )? {
+                        Ok(0) => {
+                            if blocking && dst_is_memory {
+                                let se = make_stream_failed(ctx, err_ty, Errno::NoSpc)?;
+                                return Ok(Some(ComponentVal::err(Some(se))));
+                            }
                             return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0)))));
                         }
-                        FdPollInfo::Ready {
-                            hangup: true,
-                            error: Errno::Success,
-                            ..
-                        }
-                        | FdPollInfo::Ready {
-                            error: Errno::Pipe, ..
-                        } => {
-                            let _ = ctx.with_resources(|res| {
-                                let s = res
-                                    .get_payload_mut::<WasiOutputStream>(out_ty, dst_h.table_id)?;
-                                s.set_closed();
-                                Ok(())
-                            });
-                            return Ok(Some(ComponentVal::err(Some(stream_closed_val()))));
-                        }
-                        FdPollInfo::Ready { error, .. } if error != Errno::Success => {
-                            let se = make_stream_failed(ctx, err_ty, error)?;
-                            return Ok(Some(ComponentVal::err(Some(se))));
-                        }
-                        FdPollInfo::Ready { nbytes, .. } => {
-                            if nbytes == 0 {
-                                return Ok(Some(ComponentVal::ok(Some(ComponentVal::U64(0)))));
-                            }
-                            splice_len = splice_len.min(nbytes);
-                        }
+                        Ok(avail) => splice_len = splice_len.min(avail),
+                        Err(se) => return Ok(Some(ComponentVal::err(Some(se)))),
                     }
                 }
 
@@ -4496,6 +4457,136 @@ fn input_stream_read_bytes<T: 'static>(
                 Err(Errno::Again) if !blocking => Ok(Ok(Vec::new())),
                 Err(errno) => Ok(Err(make_stream_failed(ctx, err_ty, errno)?)),
             }
+        }
+    }
+}
+
+fn output_stream_check_write_capacity<T: 'static>(
+    ctx: &mut NativeHostCallContext<'_, T>,
+    factory: &BridgeFactory<T>,
+    out_ty: ResourceTypeId,
+    err_ty: ResourceTypeId,
+    handle: ResourceHandle,
+    update_permit: bool,
+) -> Result<std::result::Result<u64, ComponentVal>> {
+    let (fd_opt, closed, mem_avail, tcp_stream) = ctx.with_resources(|res| {
+        let s = res.get_payload::<WasiOutputStream>(out_ty, handle.table_id)?;
+        let (mem_avail, tcp_stream) = match s {
+            WasiOutputStream::Memory { buf, .. } => {
+                let g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                (Some(g.max_bytes.saturating_sub(g.data.len()) as u64), None)
+            }
+            WasiOutputStream::Tcp { stream, .. } => (None, Some(Arc::clone(stream))),
+            _ => (None, None),
+        };
+        Ok((s.fd(), s.closed(), mem_avail, tcp_stream))
+    })?;
+    if closed {
+        return Ok(Err(stream_closed_val()));
+    }
+    if let Some(stream) = tcp_stream {
+        return match stream.check_write() {
+            Ok(avail) => {
+                let permit = avail.min(IO_CHUNK_BYTES as u64);
+                if update_permit {
+                    ctx.with_resources(|res| {
+                        let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                        s.set_write_permit(permit);
+                        Ok(())
+                    })?;
+                }
+                Ok(Ok(permit))
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                let _ = ctx.with_resources(|res| {
+                    let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                    s.set_closed();
+                    Ok(())
+                });
+                Ok(Err(stream_closed_val()))
+            }
+            Err(_) => {
+                if update_permit {
+                    let _ = ctx.with_resources(|res| {
+                        let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                        s.set_write_permit(0);
+                        Ok(())
+                    });
+                }
+                let se = make_stream_failed(ctx, err_ty, Errno::Io)?;
+                Ok(Err(se))
+            }
+        };
+    }
+    if let Some(avail) = mem_avail {
+        let permit = avail.min(IO_CHUNK_BYTES as u64);
+        if update_permit {
+            ctx.with_resources(|res| {
+                let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                s.set_write_permit(permit);
+                Ok(())
+            })?;
+        }
+        return Ok(Ok(permit));
+    }
+    let fd = fd_opt.expect("stdio/file output stream must have fd");
+    let info = {
+        let (mut store, resources) = ctx.split();
+        let handles = factory.handles_for(&mut store, resources)?;
+        handles.poll_fd_info(&mut store, &factory.get_ctx, fd, true)
+    };
+    match info {
+        FdPollInfo::NotReady => {
+            if update_permit {
+                let _ = ctx.with_resources(|res| {
+                    let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                    s.set_write_permit(0);
+                    Ok(())
+                });
+            }
+            Ok(Ok(0))
+        }
+        FdPollInfo::Ready {
+            hangup: true,
+            error: Errno::Success,
+            ..
+        }
+        | FdPollInfo::Ready {
+            error: Errno::Pipe, ..
+        } => {
+            let _ = ctx.with_resources(|res| {
+                let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                s.set_closed();
+                Ok(())
+            });
+            Ok(Err(stream_closed_val()))
+        }
+        FdPollInfo::Ready { error, .. } if error != Errno::Success => {
+            if update_permit {
+                let _ = ctx.with_resources(|res| {
+                    let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                    s.set_write_permit(0);
+                    Ok(())
+                });
+            }
+            let se = make_stream_failed(ctx, err_ty, error)?;
+            Ok(Err(se))
+        }
+        FdPollInfo::Ready { nbytes, .. } => {
+            let permit = nbytes.min(IO_CHUNK_BYTES as u64);
+            if update_permit {
+                ctx.with_resources(|res| {
+                    let s = res.get_payload_mut::<WasiOutputStream>(out_ty, handle.table_id)?;
+                    s.set_write_permit(permit);
+                    Ok(())
+                })?;
+            }
+            Ok(Ok(permit))
         }
     }
 }
@@ -6985,5 +7076,309 @@ mod tests {
         assert_eq!(poll_block_tcp_read_with_reactor(&shared, &reactor), Ok(()));
 
         let _ = reactor.deregister_token(ReactorToken(99));
+    }
+
+    #[test]
+    fn splice_respects_memory_output_stream_capacity_without_losing_input_bytes() {
+        use super::{
+            MemoryInputStreamBuffer, MemoryOutputStreamBuffer, WASI_IO_STREAMS, WasiInputStream,
+            WasiOutputStream, add_wasi_p2_with_config_to_linker,
+        };
+        use crate::linker::{NativeComponentLinker, NativeHostCallContext};
+        use crate::wasi_net::WasiP2Config;
+        use std::sync::Mutex;
+        use wtime_component::{ComponentVal, ResourceTable};
+
+        let engine = Engine::new(&Config::new()).unwrap();
+        let mut linker = NativeComponentLinker::<WasiHostCtx>::new(&engine);
+        let types =
+            add_wasi_p2_with_config_to_linker(&mut linker, WasiP2Config::default(), |c| c).unwrap();
+        let streams = linker.instances.get(WASI_IO_STREAMS).unwrap();
+        let splice_fn = streams
+            .funcs
+            .get("[method]output-stream.splice")
+            .unwrap()
+            .clone();
+        let blocking_splice_fn = streams
+            .funcs
+            .get("[method]output-stream.blocking-splice")
+            .unwrap()
+            .clone();
+
+        let mut store = Store::new(&engine, WasiHostCtxBuilder::new().build());
+        let resources = Arc::new(Mutex::new(ResourceTable::new(64)));
+        {
+            let mut tbl = resources.lock().unwrap();
+            for r in linker.collect_all_resources() {
+                tbl.register_type(
+                    r.type_id,
+                    Some(r.name),
+                    false,
+                    wtime_component::ResourceDestructor::None,
+                );
+            }
+        }
+
+        let src_buf = Arc::new(Mutex::new(MemoryInputStreamBuffer {
+            data: b"abcdef".to_vec(),
+            cursor: 0,
+            closed: false,
+        }));
+        let mut dst_init = MemoryOutputStreamBuffer::new(10); // 1 byte remaining after 9 bytes
+        dst_init.data.extend_from_slice(b"123456789");
+        let dst_buf = Arc::new(Mutex::new(dst_init));
+
+        let mut dst2_init = MemoryOutputStreamBuffer::new(4); // 2 bytes remaining after 2 bytes
+        dst2_init.data.extend_from_slice(b"xy");
+        let dst2_buf = Arc::new(Mutex::new(dst2_init));
+
+        let (src_h, dst_h, dst2_h) = {
+            let mut tbl = resources.lock().unwrap();
+            let s = tbl
+                .new_host_own(
+                    types.input_stream,
+                    WasiInputStream::Memory(Arc::clone(&src_buf)),
+                )
+                .unwrap();
+            let d1 = tbl
+                .new_host_own(
+                    types.output_stream,
+                    WasiOutputStream::Memory {
+                        buf: Arc::clone(&dst_buf),
+                        write_permit: 0,
+                    },
+                )
+                .unwrap();
+            let d2 = tbl
+                .new_host_own(
+                    types.output_stream,
+                    WasiOutputStream::Memory {
+                        buf: Arc::clone(&dst2_buf),
+                        write_permit: 0,
+                    },
+                )
+                .unwrap();
+            (s, d1, d2)
+        };
+
+        // Non-blocking splice(..., 2) with 1 byte remaining MUST splice 1 byte and leave "bcdef".
+        let mut ctx = NativeHostCallContext::new(store.as_context_mut(), &resources);
+        let out = (splice_fn.callback)(
+            &mut ctx,
+            &[
+                ComponentVal::Borrow(dst_h),
+                ComponentVal::Borrow(src_h),
+                ComponentVal::U64(2),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out, Some(ComponentVal::ok(Some(ComponentVal::U64(1)))));
+        assert_eq!(dst_buf.lock().unwrap().data, b"123456789a");
+        assert_eq!(src_buf.lock().unwrap().cursor, 1);
+
+        // Non-blocking splice(..., 2) with 0 bytes remaining MUST return Ok(0) and NOT consume src.
+        let out2 = (splice_fn.callback)(
+            &mut ctx,
+            &[
+                ComponentVal::Borrow(dst_h),
+                ComponentVal::Borrow(src_h),
+                ComponentVal::U64(2),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out2, Some(ComponentVal::ok(Some(ComponentVal::U64(0)))));
+        assert_eq!(src_buf.lock().unwrap().cursor, 1);
+
+        // Blocking splice(..., 2) with 0 bytes remaining MUST error without consuming src.
+        let out3 = (blocking_splice_fn.callback)(
+            &mut ctx,
+            &[
+                ComponentVal::Borrow(dst_h),
+                ComponentVal::Borrow(src_h),
+                ComponentVal::U64(2),
+            ],
+        )
+        .unwrap();
+        assert!(
+            matches!(out3, Some(ComponentVal::Result(Err(_)))),
+            "expected stream error on full memory output stream, got {out3:?}"
+        );
+        assert_eq!(src_buf.lock().unwrap().cursor, 1);
+
+        // Blocking splice(..., 3) onto dst2 with 2 bytes remaining MUST splice 2 bytes ("bc") and
+        // leave "def" intact in src.
+        let out4 = (blocking_splice_fn.callback)(
+            &mut ctx,
+            &[
+                ComponentVal::Borrow(dst2_h),
+                ComponentVal::Borrow(src_h),
+                ComponentVal::U64(3),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out4, Some(ComponentVal::ok(Some(ComponentVal::U64(2)))));
+        assert_eq!(dst2_buf.lock().unwrap().data, b"xybc");
+        assert_eq!(src_buf.lock().unwrap().cursor, 3);
+    }
+
+    #[test]
+    fn async_blocking_write_zeroes_and_flush_yields_cooperatively_under_tcp_backpressure() {
+        use super::{WASI_IO_STREAMS, WasiOutputStream, add_wasi_p2_with_config_async_to_linker};
+        use crate::async_rt::{AsyncComponentRuntime, NativeAsyncHostCallContext};
+        use crate::linker::NativeComponentLinker;
+        use crate::wasi_net::{SharedTcpStream, WasiNetPolicy, WasiP2Config};
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::pin::Pin;
+        use std::sync::Mutex;
+        use std::task::{Context, Poll};
+        use std::time::Duration;
+        use wtime_component::{ComponentVal, ResourceTable};
+
+        let engine = Engine::new(&Config::new()).unwrap();
+        let mut linker = NativeComponentLinker::<WasiHostCtx>::new(&engine);
+        let types = add_wasi_p2_with_config_async_to_linker(
+            &mut linker,
+            WasiP2Config::new()
+                .with_net_policy(WasiNetPolicy::AllowLoopbackOnly)
+                .with_async_io(true)
+                .with_io_timeout(Duration::from_secs(3)),
+            |c| c,
+        )
+        .unwrap();
+        let streams = linker.instances.get(WASI_IO_STREAMS).unwrap();
+        let bzero_fn = streams
+            .funcs
+            .get("[method]output-stream.blocking-write-zeroes-and-flush")
+            .unwrap()
+            .clone();
+        let async_cb = bzero_fn
+            .async_callback
+            .as_ref()
+            .expect("blocking-write-zeroes-and-flush must be registered asynchronously")
+            .clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.set_nonblocking(true).unwrap();
+        server.set_nonblocking(true).unwrap();
+
+        let shared = SharedTcpStream::new(client, None);
+        // Saturate the OS TCP send buffer so `SharedTcpStream` holds unsent queued bytes and any
+        // synchronous blocking flush on the single executor thread would deadlock.
+        let chunk = vec![b'Z'; 32 * 1024];
+        let mut total_written = 0usize;
+        for _ in 0..512 {
+            shared.write_nonblocking(&chunk).unwrap();
+            total_written += chunk.len();
+            if shared.flush_step_nonblocking().unwrap() > 0 {
+                break;
+            }
+        }
+        assert!(
+            shared.flush_step_nonblocking().unwrap() > 0,
+            "failed to induce TCP backpressure after {total_written} bytes"
+        );
+
+        let mut store = Store::new(&engine, WasiHostCtxBuilder::new().build());
+        let resources = Arc::new(Mutex::new(ResourceTable::new(32)));
+        let out_h = {
+            let mut tbl = resources.lock().unwrap();
+            for r in linker.collect_all_resources() {
+                tbl.register_type(
+                    r.type_id,
+                    Some(r.name),
+                    false,
+                    wtime_component::ResourceDestructor::None,
+                );
+            }
+            tbl.new_host_own(
+                types.output_stream,
+                WasiOutputStream::Tcp {
+                    stream: Arc::clone(&shared),
+                    write_permit: 0,
+                },
+            )
+            .unwrap()
+        };
+
+        struct YieldOnce(bool);
+        impl std::future::Future for YieldOnce {
+            type Output = ();
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                if self.0 {
+                    Poll::Ready(())
+                } else {
+                    self.0 = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+
+        // Run a 0-byte `blocking-write-zeroes-and-flush` concurrently with a same-thread peer
+        // drainer on `AsyncComponentRuntime`. If the host call blocked the OS thread, the drainer
+        // would never execute and the flush would time out.
+        let extra_zeroes = 256usize;
+        let expected_total = total_written + extra_zeroes;
+        let drained = Arc::new(Mutex::new(Vec::<u8>::with_capacity(expected_total)));
+        let drained_task = Arc::clone(&drained);
+
+        let rt = AsyncComponentRuntime::new();
+        let flush_fut: Pin<Box<dyn std::future::Future<Output = ()> + '_>> = Box::pin(async {
+            let async_ctx = NativeAsyncHostCallContext::from_store(
+                store.as_context_mut(),
+                Arc::clone(&resources),
+            );
+            let (async_ctx, res0) = async_cb(
+                async_ctx,
+                vec![ComponentVal::Borrow(out_h), ComponentVal::U64(0)],
+            )
+            .await
+            .expect("0-byte async blocking-write-zeroes-and-flush");
+            assert_eq!(res0, Some(ComponentVal::ok(None)));
+
+            let (_async_ctx, res_n) = async_cb(
+                async_ctx,
+                vec![
+                    ComponentVal::Borrow(out_h),
+                    ComponentVal::U64(extra_zeroes as u64),
+                ],
+            )
+            .await
+            .expect("non-zero async blocking-write-zeroes-and-flush");
+            assert_eq!(res_n, Some(ComponentVal::ok(None)));
+        });
+        let drain_fut: Pin<Box<dyn std::future::Future<Output = ()> + '_>> = Box::pin(async move {
+            let mut buf = [0u8; 16 * 1024];
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match server.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut g = drained_task.lock().unwrap();
+                        g.extend_from_slice(&buf[..n]);
+                        if g.len() >= expected_total {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        YieldOnce(false).await;
+                    }
+                    Err(e) => panic!("peer read error: {e}"),
+                }
+            }
+        });
+
+        let _ = rt.run_concurrent(vec![flush_fut, drain_fut]);
+        let got = drained.lock().unwrap();
+        assert_eq!(got.len(), expected_total);
+        assert!(got[..total_written].iter().all(|&b| b == b'Z'));
+        assert!(got[total_written..].iter().all(|&b| b == 0));
     }
 }

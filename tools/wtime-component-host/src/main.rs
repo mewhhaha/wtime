@@ -224,6 +224,25 @@ fn parse_usize_flag(flag: &str, raw: &str) -> Result<usize, String> {
         .map_err(|_| format!("invalid integer `{raw}` for {flag}"))
 }
 
+fn parse_separated_path_flag<I>(flag: &str, iter: &mut I) -> Result<PathBuf, String>
+where
+    I: Iterator<Item = OsString>,
+{
+    let val = iter
+        .next()
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    if val.is_empty() {
+        return Err(format!("empty value for {flag}"));
+    }
+    if is_option_arg(&val) {
+        let shown = val.to_string_lossy();
+        return Err(format!(
+            "missing value for {flag} (got option `{shown}`; use `{flag}={shown}` for a dash-prefixed path)"
+        ));
+    }
+    Ok(PathBuf::from(val))
+}
+
 fn parse_serve_args<I>(mut iter: I) -> Result<ParseAction, String>
 where
     I: Iterator<Item = OsString>,
@@ -272,13 +291,7 @@ where
             continue;
         }
         if arg == OsStr::new("--tls-cert") {
-            let val = iter
-                .next()
-                .ok_or_else(|| "missing value for --tls-cert".to_owned())?;
-            if val.is_empty() {
-                return Err("empty value for --tls-cert".to_owned());
-            }
-            tls_cert = Some(PathBuf::from(val));
+            tls_cert = Some(parse_separated_path_flag("--tls-cert", &mut iter)?);
             continue;
         }
         if let Some(val) = strip_os_prefix(&arg, "--tls-cert=") {
@@ -289,13 +302,7 @@ where
             continue;
         }
         if arg == OsStr::new("--tls-key") {
-            let val = iter
-                .next()
-                .ok_or_else(|| "missing value for --tls-key".to_owned())?;
-            if val.is_empty() {
-                return Err("empty value for --tls-key".to_owned());
-            }
-            tls_key = Some(PathBuf::from(val));
+            tls_key = Some(parse_separated_path_flag("--tls-key", &mut iter)?);
             continue;
         }
         if let Some(val) = strip_os_prefix(&arg, "--tls-key=") {
@@ -314,10 +321,7 @@ where
             continue;
         }
         if arg == OsStr::new("--tls-ca-cert") {
-            let val = iter
-                .next()
-                .ok_or_else(|| "missing value for --tls-ca-cert".to_owned())?;
-            tls_ca_certs.push(PathBuf::from(val));
+            tls_ca_certs.push(parse_separated_path_flag("--tls-ca-cert", &mut iter)?);
             continue;
         }
         if let Some(val) = strip_os_prefix(&arg, "--tls-ca-cert=") {
@@ -367,13 +371,7 @@ where
             continue;
         }
         if arg == OsStr::new("--cache-dir") {
-            let val = iter
-                .next()
-                .ok_or_else(|| "missing value for --cache-dir".to_owned())?;
-            if val.is_empty() {
-                return Err("empty value for --cache-dir".to_owned());
-            }
-            cache_dir = Some(PathBuf::from(val));
+            cache_dir = Some(parse_separated_path_flag("--cache-dir", &mut iter)?);
             continue;
         }
         if let Some(val) = strip_os_prefix(&arg, "--cache-dir=") {
@@ -481,10 +479,7 @@ where
             continue;
         }
         if arg == OsStr::new("--tls-ca-cert") {
-            let val = iter
-                .next()
-                .ok_or_else(|| "missing value for --tls-ca-cert".to_owned())?;
-            tls_ca_certs.push(PathBuf::from(val));
+            tls_ca_certs.push(parse_separated_path_flag("--tls-ca-cert", &mut iter)?);
             continue;
         }
         if let Some(val) = strip_os_prefix(&arg, "--tls-ca-cert=") {
@@ -556,13 +551,7 @@ where
             continue;
         }
         if arg == OsStr::new("--cache-dir") {
-            let val = iter
-                .next()
-                .ok_or_else(|| "missing value for --cache-dir".to_owned())?;
-            if val.is_empty() {
-                return Err("empty value for --cache-dir".to_owned());
-            }
-            cache_dir = Some(PathBuf::from(val));
+            cache_dir = Some(parse_separated_path_flag("--cache-dir", &mut iter)?);
             continue;
         }
         if let Some(val) = strip_os_prefix(&arg, "--cache-dir=") {
@@ -690,9 +679,6 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
     if opts.spectre {
         config.spectre_mitigations(true);
     }
-    if let Some(ref dir) = opts.cache_dir {
-        config.artifact_cache_dir(dir);
-    }
     if opts.fuel.is_some() {
         config.consume_fuel(true);
     }
@@ -784,6 +770,34 @@ fn build_serve_wasi_ctx(
     Ok(builder.build())
 }
 
+#[cfg(feature = "tls")]
+fn validate_tls_server_config(cfg: &TlsServerConfig) -> Result<(), String> {
+    let mut cert_cursor = std::io::Cursor::new(cfg.cert_chain_pem.as_slice());
+    let mut certs = Vec::new();
+    for item in rustls_pemfile::certs(&mut cert_cursor) {
+        let cert = item.map_err(|e| format!("invalid PEM certificate chain: {e}"))?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err("TLS certificate file contains no PEM certificates".to_owned());
+    }
+
+    let mut key_cursor = std::io::Cursor::new(cfg.private_key_pem.as_slice());
+    let key = rustls_pemfile::private_key(&mut key_cursor)
+        .map_err(|e| format!("invalid PEM private key: {e}"))?
+        .ok_or_else(|| "TLS private key file contains no PEM private key".to_owned())?;
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to configure TLS server protocol versions: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("invalid TLS server certificate or private key: {e}"))?;
+    Ok(())
+}
+
 fn serve_cli(opts: ServeOptions) -> Result<(), String> {
     // Validate and open every configured `--dir`/`--ro-dir` upfront before starting the listener.
     let _ = build_serve_wasi_ctx(&opts.envs, &opts.mounts)?;
@@ -808,6 +822,7 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
             }
             #[cfg(feature = "tls")]
             {
+                validate_tls_server_config(&cfg)?;
                 Some(cfg)
             }
         }
@@ -1061,6 +1076,51 @@ mod tests {
         assert!(parse_args(s(&["serve", "--workers", "abc", "h.wasm"])).is_err());
         assert!(parse_args(s(&["serve", "--workers", "-1", "h.wasm"])).is_err());
         assert!(parse_args(s(&["serve", "--workers"])).is_err());
+
+        // Reject option-shaped values after separated path flags, while allowing `=` form.
+        assert!(parse_args(s(&["--cache-dir", "--allow-loopback", "app.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--cache-dir", "--allow-loopback", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--tls-cert", "--tls-key", "/b.pem", "h.wasm"])).is_err());
+        assert!(
+            parse_args(s(&[
+                "serve",
+                "--tls-cert",
+                "/a.pem",
+                "--tls-key",
+                "--addr",
+                "127.0.0.1:8080",
+                "h.wasm",
+            ]))
+            .is_err()
+        );
+        assert!(parse_args(s(&["--tls-ca-cert", "--allow-loopback", "app.wasm"])).is_err());
+
+        let dash_run = parse_args(s(&[
+            "--cache-dir=-foo",
+            "--tls-ca-cert=-ca.pem",
+            "app.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Run(dash_run_opts) = dash_run else {
+            panic!("expected Run");
+        };
+        assert_eq!(dash_run_opts.cache_dir, Some(PathBuf::from("-foo")));
+        assert_eq!(dash_run_opts.tls_ca_certs, vec![PathBuf::from("-ca.pem")]);
+
+        let dash_serve = parse_args(s(&[
+            "serve",
+            "--cache-dir=-cache",
+            "--tls-cert=-cert.pem",
+            "--tls-key=-key.pem",
+            "h.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Serve(dash_serve_opts) = dash_serve else {
+            panic!("expected Serve");
+        };
+        assert_eq!(dash_serve_opts.cache_dir, Some(PathBuf::from("-cache")));
+        assert_eq!(dash_serve_opts.tls_cert, Some(PathBuf::from("-cert.pem")));
+        assert_eq!(dash_serve_opts.tls_key, Some(PathBuf::from("-key.pem")));
     }
 
     #[test]
@@ -1244,6 +1304,36 @@ mod tests {
         assert!(
             tls_err.contains("TLS") || tls_err.contains("cert.pem"),
             "unexpected error for nonexistent TLS cert/key: {tls_err}"
+        );
+
+        // Corrupt PEM TLS credentials MUST be rejected upfront before reading the component or
+        // binding/printing the serving banner.
+        let bad_tls_dir =
+            std::env::temp_dir().join(format!("wtime_run_bad_tls_pem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bad_tls_dir);
+        fs::create_dir_all(&bad_tls_dir).unwrap();
+        let bad_cert = bad_tls_dir.join("bad_cert.pem");
+        let bad_key = bad_tls_dir.join("bad_key.pem");
+        fs::write(&bad_cert, b"not a valid pem certificate").unwrap();
+        fs::write(&bad_key, b"not a valid pem private key").unwrap();
+        let bad_pem_err = serve_cli(ServeOptions {
+            addr: "127.0.0.1:0".to_owned(),
+            workers: 1,
+            tls_cert: Some(bad_cert),
+            tls_key: Some(bad_key),
+            component: missing.join("never_read.wasm"),
+            mounts: Vec::new(),
+            envs: Vec::new(),
+            spectre: false,
+            net_policy: WasiNetPolicy::DenyAll,
+            tls_ca_certs: Vec::new(),
+            cache_dir: None,
+        })
+        .unwrap_err();
+        let _ = fs::remove_dir_all(&bad_tls_dir);
+        assert!(
+            bad_pem_err.contains("TLS") || bad_pem_err.contains("PEM"),
+            "expected upfront TLS validation error before component read, got: {bad_pem_err}"
         );
     }
 }
