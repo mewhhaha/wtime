@@ -41,6 +41,37 @@ fn unpack(v: Value, storage: StorageType, signed: bool) -> Value {
         _ => v,
     }
 }
+fn null_heap_family(module: Option<&Module>, heap: HeapType) -> Option<u8> {
+    Some(match heap {
+        HeapType::Any
+        | HeapType::Eq
+        | HeapType::I31
+        | HeapType::Struct
+        | HeapType::Array
+        | HeapType::None => 0,
+        HeapType::Func | HeapType::NoFunc => 1,
+        HeapType::Extern | HeapType::NoExtern => 2,
+        HeapType::Exn | HeapType::NoExn => 3,
+        HeapType::Cont | HeapType::NoCont => 4,
+        HeapType::Defined(i) | HeapType::ExactDefined(i) => {
+            match &module?
+                .data
+                .inner
+                .decoded()
+                .type_groups
+                .iter()
+                .flat_map(|g| &g.types)
+                .nth(i.as_usize())?
+                .composite
+            {
+                CompositeType::Struct(_) | CompositeType::Array(_) => 0,
+                CompositeType::Func(_) => 1,
+                CompositeType::Cont(_) => 4,
+            }
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gc_matches_raw(
     module: Option<&Module>,
@@ -53,38 +84,37 @@ pub(crate) fn gc_matches_raw(
     v: Value,
     t: RefType,
 ) -> Result<bool> {
+    gc_matches_between_raw(
+        module,
+        module,
+        gc,
+        funcs,
+        exceptions,
+        canonical_lock,
+        max_type_work,
+        store_id,
+        v,
+        t,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gc_matches_between_raw(
+    source_module: Option<&Module>,
+    target_module: Option<&Module>,
+    gc: &crate::gc::GcArena,
+    funcs: &crate::arena::Arena<crate::Function>,
+    exceptions: &crate::arena::Arena<crate::exceptions::Exception>,
+    canonical_lock: &std::sync::Mutex<crate::canonical::CanonicalTypes>,
+    max_type_work: usize,
+    store_id: u64,
+    v: Value,
+    t: RefType,
+) -> Result<bool> {
     if let Value::Ref(RefValue::Null(source)) = v {
-        let family = |heap| -> Option<u8> {
-            Some(match heap {
-                HeapType::Any
-                | HeapType::Eq
-                | HeapType::I31
-                | HeapType::Struct
-                | HeapType::Array
-                | HeapType::None => 0,
-                HeapType::Func | HeapType::NoFunc => 1,
-                HeapType::Extern | HeapType::NoExtern => 2,
-                HeapType::Exn | HeapType::NoExn => 3,
-                HeapType::Cont | HeapType::NoCont => 4,
-                HeapType::Defined(i) | HeapType::ExactDefined(i) => {
-                    match &module?
-                        .data
-                        .inner
-                        .decoded()
-                        .type_groups
-                        .iter()
-                        .flat_map(|g| &g.types)
-                        .nth(i.as_usize())?
-                        .composite
-                    {
-                        CompositeType::Struct(_) | CompositeType::Array(_) => 0,
-                        CompositeType::Func(_) => 1,
-                        CompositeType::Cont(_) => 4,
-                    }
-                }
-            })
-        };
-        return Ok(t.nullable && family(source).is_some() && family(source) == family(t.heap));
+        let source_family = null_heap_family(source_module, source);
+        let target_family = null_heap_family(target_module, t.heap);
+        return Ok(t.nullable && source_family.is_some() && source_family == target_family);
     }
     Ok(match t.heap {
         HeapType::None
@@ -137,7 +167,7 @@ pub(crate) fn gc_matches_raw(
             Value::Ref(RefValue::Extern(_) | RefValue::ExternI31(_) | RefValue::ExternGc(_))
         ),
         HeapType::Defined(n) | HeapType::ExactDefined(n) => {
-            let target = *module
+            let target = *target_module
                 .ok_or_else(|| {
                     err(
                         ErrorKind::Host,

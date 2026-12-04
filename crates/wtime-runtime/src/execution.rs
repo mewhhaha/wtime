@@ -300,6 +300,15 @@ impl Store {
             ))
         ))]
         let mut fast_backtrace_attached = false;
+        #[cfg(all(
+            feature = "register-executor",
+            not(any(
+                feature = "execution-reference",
+                feature = "performance-counters",
+                feature = "opcode-coverage"
+            ))
+        ))]
+        let mut skip_fast_once = false;
         let outcome: Result<RunOutcome> = (|| {
             loop {
                 #[cfg(all(feature = "register-executor", feature = "execution-reference"))]
@@ -343,11 +352,15 @@ impl Store {
                         feature = "opcode-coverage"
                     ))
                 ))]
-                if self.engine.policy == ExecutionPolicy::Register && charge {
+                if self.engine.policy == ExecutionPolicy::Register
+                    && charge
+                    && !std::mem::take(&mut skip_fast_once)
+                {
                     match register::fast::run(self, &mut frames, &mut stack, &mut fuel) {
                         Ok(register::fast::FastOutcome::Declined) => {}
                         Ok(register::fast::FastOutcome::Bailed) => {
                             module_stale = true;
+                            skip_fast_once = true;
                             continue;
                         }
                         Ok(register::fast::FastOutcome::Returned) => {
@@ -738,7 +751,7 @@ impl Store {
                                     .checked_sub(arity)
                                     .ok_or_else(|| trap("throw payload underflow"))?,
                             );
-                            self.allocate_exception(tag, &payload)?
+                            self.allocate_exception_in_instance(tag, &payload, Some(inst_id))?
                         } else {
                             match pop(&mut stack)? {
                                 Value::Ref(RefValue::Exn(ex)) => {
@@ -1102,6 +1115,14 @@ impl Store {
                             )?;
                             let caller_base = frame.base;
                             let caller_results = frame.function.ty.results.len();
+                            if tail {
+                                if let Some(popped) = frames.pop() {
+                                    self.release_local_slots(popped.locals.len());
+                                    self.release_labels(popped.labels.len());
+                                    retire(&mut spare, popped);
+                                }
+                                stack.truncate(caller_base);
+                            }
                             // Collection only marks references, so only they are
                             // retained; scalars would make every host call copy the
                             // whole operand stack and every frame's locals.
@@ -1129,13 +1150,6 @@ impl Store {
                                 }
                                 RunOutcome::Returned(out) => out,
                                 RunOutcome::Exception(ex) => {
-                                    if tail {
-                                        if let Some(popped) = frames.pop() {
-                                            self.release_local_slots(popped.locals.len());
-                                            self.release_labels(popped.labels.len());
-                                        }
-                                        stack.truncate(caller_base);
-                                    }
                                     if !self.unwind_exception(ex, &mut frames, &mut stack)? {
                                         self.published.push(Value::Ref(RefValue::Exn(ex)));
                                         return Ok(RunOutcome::Exception(ex));
@@ -1159,15 +1173,11 @@ impl Store {
                                 &ty.results,
                             )?;
                             stack.extend(out);
-                            if matches!(op.opcode, 0x12 | 0x13 | 0x15) {
+                            if tail {
                                 #[cfg(feature = "performance-counters")]
                                 self.perf
                                     .record(perf::Event::Branch, u64::from(caller_results != 0));
                                 keep(&mut stack, caller_base, caller_results)?;
-                                if let Some(popped) = frames.pop() {
-                                    self.release_local_slots(popped.locals.len());
-                                    self.release_labels(popped.labels.len());
-                                }
                                 if frames.is_empty() {
                                     for value in &stack {
                                         self.validate_value(*value)?;

@@ -6019,3 +6019,620 @@ fn fast_register_array_new_and_array_fill_do_not_clobber_computed_val_slot() {
         RunOutcome::Returned(vec![Value::I64((19 * 3 + 1) + (19 * 5 + 2))])
     );
 }
+
+#[test]
+fn fast_register_nested_try_table_active_label_limit_parity() {
+    // Bug 1: 3 zero-local functions each entering one `try_table` and calling the next
+    // with `max_locals = 2, max_total_locals = 2` (active control labels limit = 2).
+    // Also checks a 2-function chain (succeeds), a tail-call chain that drops its label
+    // before the callee enters (succeeds), and a tail-call chain whose callers hold 2
+    // live labels (traps with active control labels limit).
+    let types = vec![1, 0x60, 0, 0]; // type 0: () -> ()
+    let funcs = vec![7, 0, 0, 0, 0, 0, 0, 0];
+    let mut exps = vec![4];
+    for (name, idx) in [
+        ("chain3", 0u32),
+        ("chain2", 1),
+        ("tail_ok", 3),
+        ("tail_limit", 4),
+    ] {
+        leb_u32(&mut exps, name.len() as u32);
+        exps.extend_from_slice(name.as_bytes());
+        exps.push(0x00);
+        leb_u32(&mut exps, idx);
+    }
+    let mut code = vec![7];
+    // f0 (chain3): try_table () { call f1 }
+    code.extend_from_slice(&body(&[], &[0x1f, 0x40, 0x00, 0x10, 0x01, 0x0b]));
+    // f1 (chain2): try_table () { call f2 }
+    code.extend_from_slice(&body(&[], &[0x1f, 0x40, 0x00, 0x10, 0x02, 0x0b]));
+    // f2 (leaf_try): try_table () { nop }
+    code.extend_from_slice(&body(&[], &[0x1f, 0x40, 0x00, 0x01, 0x0b]));
+    // f3 (tail_ok): try_table () { return_call f1 } -> drops f3's label, so f1(1)+f2(1)=2 <= 2
+    code.extend_from_slice(&body(&[], &[0x1f, 0x40, 0x00, 0x12, 0x01, 0x0b]));
+    // f4 (tail_limit): try_table () { call f5 }
+    code.extend_from_slice(&body(&[], &[0x1f, 0x40, 0x00, 0x10, 0x05, 0x0b]));
+    // f5: try_table () { call f6 }
+    code.extend_from_slice(&body(&[], &[0x1f, 0x40, 0x00, 0x10, 0x06, 0x0b]));
+    // f6: return_call f2 (0 labels in f6, but callers f4+f5 hold 2 labels, f2 enters 3rd!)
+    code.extend_from_slice(&body(&[], &[0x12, 0x02]));
+
+    let wasm = wasm_mod(&[
+        sec(1, &types),
+        sec(3, &funcs),
+        sec(7, &exps),
+        sec(10, &code),
+    ]);
+
+    let run = |policy: ExecutionPolicy, fuel: Option<u64>| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.max_locals = 2;
+        cfg.limits.max_total_locals = 2;
+        cfg.limits.fuel = fuel;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for body_idx in 0..7 {
+                assert!(
+                    get_or_compile_ref(&m, body_idx).is_some(),
+                    "body {body_idx} should compile on fast register tier"
+                );
+            }
+        }
+        let mut st = Store::new(&eng);
+        let ins = Linker::new(&eng).instantiate(&mut st, &m).unwrap();
+        let export_fn = |st: &Store, name: &str| match ins.export(st, name).unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_chain3 = export_fn(&st, "chain3");
+        let f_chain2 = export_fn(&st, "chain2");
+        let f_tail_ok = export_fn(&st, "tail_ok");
+        let f_tail_limit = export_fn(&st, "tail_limit");
+        let r_chain3 = st.invoke(f_chain3, &[]);
+        let fuel_chain3 = st.current_fuel;
+        assert_eq!(st.active_labels, 0);
+        assert_eq!(st.active_local_slots, 0);
+
+        let r_chain2 = st.invoke(f_chain2, &[]);
+        assert_eq!(st.active_labels, 0);
+
+        let r_tail_ok = st.invoke(f_tail_ok, &[]);
+        assert_eq!(st.active_labels, 0);
+
+        let r_tail_limit = st.invoke(f_tail_limit, &[]);
+        assert_eq!(st.active_labels, 0);
+        assert_eq!(st.active_local_slots, 0);
+
+        (r_chain3, fuel_chain3, r_chain2, r_tail_ok, r_tail_limit)
+    };
+
+    for fuel in [None, Some(100)] {
+        let dec = run(ExecutionPolicy::Decoded, fuel);
+        let reg = run(ExecutionPolicy::Register, fuel);
+        let dec_err = dec.0.as_ref().unwrap_err();
+        let reg_err = reg.0.as_ref().unwrap_err();
+        assert_eq!(dec_err.kind, ErrorKind::ResourceLimit);
+        assert_eq!(dec_err.message, "active control labels limit");
+        assert_eq!(reg_err.kind, dec_err.kind);
+        assert_eq!(reg_err.message, dec_err.message);
+        assert_eq!(dec.1, reg.1, "fuel mismatch at fuel={fuel:?}");
+
+        assert_eq!(dec.2, Ok(RunOutcome::Returned(vec![])));
+        assert_eq!(reg.2, dec.2);
+
+        assert_eq!(dec.3, Ok(RunOutcome::Returned(vec![])));
+        assert_eq!(reg.3, dec.3);
+
+        let dec_tl = dec.4.as_ref().unwrap_err();
+        let reg_tl = reg.4.as_ref().unwrap_err();
+        assert_eq!(dec_tl.kind, ErrorKind::ResourceLimit);
+        assert_eq!(dec_tl.message, "active control labels limit");
+        assert_eq!(reg_tl.kind, dec_tl.kind);
+        assert_eq!(reg_tl.message, dec_tl.message);
+    }
+}
+
+#[test]
+fn fast_register_caught_host_exception_after_cancel_stops_before_handler_target() {
+    // Bug 2: Host callback cancels Store and returns RunOutcome::Exception (and also
+    // RunOutcome::Returned). Catching it with `catch_all` targeting an enclosing block
+    // followed by `memory.atomic.wait32(0, 1, 0)` on zeroed shared memory MUST stop
+    // with ResourceLimit("execution cancelled") instead of returning i32(1), on BOTH
+    // regular HostCall and HostTailCall unwind paths!
+    let mut types = vec![2];
+    types.extend_from_slice(&[0x60, 0, 0]); // type 0: () -> ()
+    types.extend_from_slice(&[0x60, 0, 1, 0x7f]); // type 1: () -> i32
+
+    let mut imports = vec![2];
+    for name in ["cancel_throw", "cancel_return"] {
+        leb_u32(&mut imports, 3);
+        imports.extend_from_slice(b"env");
+        leb_u32(&mut imports, name.len() as u32);
+        imports.extend_from_slice(name.as_bytes());
+        imports.extend_from_slice(&[0x00, 0]); // func type 0
+    }
+
+    // Defined funcs (indices 2..=7):
+    // 2: tail_throw_helper  () -> () : return_call 0
+    // 3: tail_return_helper () -> () : return_call 1
+    // 4: caught_call        () -> i32
+    // 5: caught_tail_call   () -> i32
+    // 6: returned_call      () -> i32
+    // 7: returned_tail_call () -> i32
+    let funcs = vec![6, 0, 0, 1, 1, 1, 1];
+    // Shared memory 0: min=1, max=1, shared flag 0x03
+    let mems = vec![1, 0x03, 1, 1];
+    let mut exps = vec![4];
+    for (name, idx) in [
+        ("caught_call", 4u32),
+        ("caught_tail_call", 5),
+        ("returned_call", 6),
+        ("returned_tail_call", 7),
+    ] {
+        leb_u32(&mut exps, name.len() as u32);
+        exps.extend_from_slice(name.as_bytes());
+        exps.push(0x00);
+        leb_u32(&mut exps, idx);
+    }
+
+    // block ()
+    //   try_table () (catch_all 0)
+    //     call <callee>
+    //   end
+    //   i32.const 99; return
+    // end
+    // i32.const 0; i32.const 1; i64.const 0; memory.atomic.wait32 align=2 off=0
+    let make_caught_body = |callee: u8| {
+        body(
+            &[],
+            &[
+                0x02, 0x40, // block ()
+                0x1f, 0x40, 0x01, 0x02, 0x00, // try_table () (catch_all 0)
+                0x10, callee, // call callee
+                0x0b,   // end try_table
+                0x41, 0x63, 0x0f, // i32.const 99; return (unreachable if threw)
+                0x0b, // end block (catch_all target)
+                0x41, 0x00, 0x41, 0x01, 0x42, 0x00, // addr=0, expected=1, timeout=0
+                0xfe, 0x01, 0x02, 0x00, // memory.atomic.wait32 align=2 offset=0
+            ],
+        )
+    };
+    let make_returned_body = |callee: u8| {
+        body(
+            &[],
+            &[
+                0x10, callee, // call callee
+                0x41, 0x00, 0x41, 0x01, 0x42, 0x00, // addr=0, expected=1, timeout=0
+                0xfe, 0x01, 0x02, 0x00, // memory.atomic.wait32 align=2 offset=0
+            ],
+        )
+    };
+
+    let mut code = vec![6];
+    code.extend_from_slice(&body(&[], &[0x12, 0x00])); // return_call cancel_throw
+    code.extend_from_slice(&body(&[], &[0x12, 0x01])); // return_call cancel_return
+    code.extend_from_slice(&make_caught_body(0));
+    code.extend_from_slice(&make_caught_body(2));
+    code.extend_from_slice(&make_returned_body(1));
+    code.extend_from_slice(&make_returned_body(3));
+
+    let wasm = wasm_mod(&[
+        sec(1, &types),
+        sec(2, &imports),
+        sec(3, &funcs),
+        sec(5, &mems),
+        sec(7, &exps),
+        sec(10, &code),
+    ]);
+
+    let run = |policy: ExecutionPolicy, export: &str| {
+        let cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for body_idx in 0..6 {
+                assert!(
+                    get_or_compile_ref(&m, body_idx).is_some(),
+                    "body {body_idx} should compile on fast register tier"
+                );
+            }
+        }
+        let mut st = Store::new(&eng);
+        let tag = st.create_tag(crate::FuncType::default()).unwrap();
+        let ex = st.create_exception(tag, &[]).unwrap();
+        let host_cancel_throw = st
+            .create_host_func_with_outcome(crate::FuncType::default(), move |caller, _| {
+                caller.store().cancellation_token().cancel();
+                Ok(RunOutcome::Exception(ex))
+            })
+            .unwrap();
+        let host_cancel_return = st
+            .create_host_func_with_outcome(crate::FuncType::default(), |caller, _| {
+                caller.store().cancellation_token().cancel();
+                Ok(RunOutcome::Returned(vec![]))
+            })
+            .unwrap();
+        let mut linker = Linker::new(&eng);
+        linker
+            .define("env", "cancel_throw", External::Func(host_cancel_throw))
+            .unwrap();
+        linker
+            .define("env", "cancel_return", External::Func(host_cancel_return))
+            .unwrap();
+        let ins = linker.instantiate(&mut st, &m).unwrap();
+        let External::Func(f) = ins.export(&st, export).unwrap() else {
+            panic!();
+        };
+        let res = st.invoke(f, &[]);
+        assert_eq!(st.active_labels, 0);
+        assert_eq!(st.active_local_slots, 0);
+        res
+    };
+
+    for export in [
+        "caught_call",
+        "caught_tail_call",
+        "returned_call",
+        "returned_tail_call",
+    ] {
+        let dec = run(ExecutionPolicy::Decoded, export).unwrap_err();
+        let reg = run(ExecutionPolicy::Register, export).unwrap_err();
+        assert_eq!(dec.kind, ErrorKind::ResourceLimit, "export={export}");
+        assert_eq!(dec.message, "execution cancelled", "export={export}");
+        assert_eq!(reg.kind, dec.kind, "export={export}");
+        assert_eq!(reg.message, dec.message, "export={export}");
+    }
+}
+
+#[test]
+fn fast_register_cross_module_imported_tag_typed_null_throw_parity() {
+    // Bug 3: Module A defines type 0 = func((ref null 1)), type 1 = struct $S.
+    // Module B defines type 0 = struct $S, type 1 = func((ref null 0)), imports the tag,
+    // and executes `ref.null 0; throw 0`. Both Decoded and Register MUST succeed identically
+    // for both `create_module_tag` and module-exported tags!
+    let mod_a = {
+        let mut types = vec![3];
+        types.extend_from_slice(&[0x60, 0, 0]); // type 0: () -> () (a func!)
+        types.extend_from_slice(&[0x5f, 1, 0x7f, 0]); // type 1: (struct (field i32))
+        types.extend_from_slice(&[0x60, 1, 0x63, 1, 0]); // type 2: (param (ref null 1)) -> ()
+        let tags = vec![1, 0x00, 2]; // tag 0 of type 2
+        let mut exps = vec![1];
+        leb_u32(&mut exps, 1);
+        exps.extend_from_slice(b"t");
+        exps.extend_from_slice(&[0x04, 0]); // export tag 0 as "t"
+        wasm_mod(&[sec(1, &types), sec(13, &tags), sec(7, &exps)])
+    };
+    let mod_b = {
+        let mut types = vec![3];
+        types.extend_from_slice(&[0x5f, 1, 0x7f, 0]); // type 0: (struct (field i32))
+        types.extend_from_slice(&[0x60, 1, 0x63, 0, 0]); // type 1: (param (ref null 0)) -> ()
+        types.extend_from_slice(&[0x60, 0, 1, 0x7f]); // type 2: () -> i32
+        let mut imports = vec![1];
+        leb_u32(&mut imports, 3);
+        imports.extend_from_slice(b"env");
+        leb_u32(&mut imports, 1);
+        imports.extend_from_slice(b"t");
+        imports.extend_from_slice(&[0x04, 0x00, 1]); // import tag of type 1
+        let funcs = vec![2, 2, 2];
+        let mut exps = vec![2];
+        for (name, idx) in [("throw_null", 0u32), ("catch_null", 1)] {
+            leb_u32(&mut exps, name.len() as u32);
+            exps.extend_from_slice(name.as_bytes());
+            exps.push(0x00);
+            leb_u32(&mut exps, idx);
+        }
+        let mut code = vec![2];
+        // f0 (throw_null): ref.null 0; throw 0
+        code.extend_from_slice(&body(&[], &[0xd0, 0x00, 0x08, 0x00]));
+        // f1 (catch_null):
+        //   block (result (ref null 0))
+        //     try_table () (catch 0 0)
+        //       ref.null 0; throw 0
+        //     end
+        //     unreachable
+        //   end
+        //   ref.is_null
+        code.extend_from_slice(&body(
+            &[],
+            &[
+                0x02, 0x63, 0x00, // block (result (ref null 0))
+                0x1f, 0x40, 0x01, 0x00, 0x00, 0x00, // try_table () (catch tag=0 label=0)
+                0xd0, 0x00, 0x08, 0x00, // ref.null 0; throw 0
+                0x0b, // end try_table
+                0x00, // unreachable
+                0x0b, // end block
+                0xd1, // ref.is_null -> i32(1)
+            ],
+        ));
+        wasm_mod(&[
+            sec(1, &types),
+            sec(2, &imports),
+            sec(3, &funcs),
+            sec(7, &exps),
+            sec(10, &code),
+        ])
+    };
+
+    for use_create_module_tag in [true, false] {
+        let run = |policy: ExecutionPolicy| {
+            let cfg = Config {
+                features: FeatureSet::all_phase3_core(),
+                ..Default::default()
+            };
+            let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+            let ma = eng.compile(&mod_a).unwrap();
+            let mb = eng.compile(&mod_b).unwrap();
+            if policy == ExecutionPolicy::Register {
+                assert!(get_or_compile_ref(&mb, 0).is_some());
+                assert!(get_or_compile_ref(&mb, 1).is_some());
+            }
+            let mut st = Store::new(&eng);
+            let tag = if use_create_module_tag {
+                st.create_module_tag(&ma, crate::TypeIdx(2)).unwrap()
+            } else {
+                let ins_a = Linker::new(&eng).instantiate(&mut st, &ma).unwrap();
+                match ins_a.export(&st, "t").unwrap() {
+                    External::Tag(t) => t,
+                    _ => panic!(),
+                }
+            };
+            // Sanity check: host passing a func null (type 0 in Module A!) must still be rejected.
+            let bad = st
+                .create_exception(
+                    tag,
+                    &[Value::Ref(RefValue::Null(crate::HeapType::Defined(
+                        crate::TypeIdx(0),
+                    )))],
+                )
+                .unwrap_err();
+            assert_eq!(bad.kind, ErrorKind::Host);
+            assert_eq!(bad.message, "exception payload type mismatch");
+
+            let mut linker = Linker::new(&eng);
+            linker.define("env", "t", External::Tag(tag)).unwrap();
+            let ins_b = linker.instantiate(&mut st, &mb).unwrap();
+            let External::Func(f_throw) = ins_b.export(&st, "throw_null").unwrap() else {
+                panic!();
+            };
+            let External::Func(f_catch) = ins_b.export(&st, "catch_null").unwrap() else {
+                panic!();
+            };
+            let caught = st.invoke(f_catch, &[]).unwrap();
+            let thrown = st.invoke(f_throw, &[]).unwrap();
+            let RunOutcome::Exception(ex) = thrown else {
+                panic!("expected uncaught exception, got {thrown:?}");
+            };
+            let got_tag_ok = st.exception_tag(ex).unwrap() == tag;
+            let got_payload = st.exception_payload(ex).unwrap().to_vec();
+            (caught, got_tag_ok, got_payload)
+        };
+
+        let dec = run(ExecutionPolicy::Decoded);
+        let reg = run(ExecutionPolicy::Register);
+        assert_eq!(dec, reg, "use_create_module_tag={use_create_module_tag}");
+        assert_eq!(dec.0, RunOutcome::Returned(vec![Value::I32(1)]));
+        assert!(dec.1);
+        assert_eq!(
+            dec.2,
+            vec![Value::Ref(RefValue::Null(crate::HeapType::Defined(
+                crate::TypeIdx(0)
+            )))]
+        );
+    }
+}
+
+#[test]
+fn fast_register_host_tail_call_gc_roots_parity() {
+    // Bug 4: With `max_table_elements = 1` (live guest heap budget = 1):
+    // 1. Departing frame's dead operand stack struct (`struct.new_default 0; return_call $host`)
+    //    is NOT rooted during `$host`, so `$host` calling `collect()` + re-entering `alloc_one`
+    //    succeeds identically in Decoded and Register.
+    // 2. Departing frame's dead local struct (`struct.new_default 0; local.set 0; return_call $host`)
+    //    is ALSO NOT rooted during `$host`.
+    // 3. Tail-call arguments ARE rooted during `$host` (surviving `collect()` and blocking a 2nd alloc).
+    // 4. Surviving outer caller's roots ARE preserved across an inner frame's `return_call $host`.
+    let mut types = vec![4];
+    types.extend_from_slice(&[0x5f, 1, 0x7f, 1]); // type 0: (struct (field (mut i32)))
+    types.extend_from_slice(&[0x60, 0, 0]); // type 1: () -> ()
+    types.extend_from_slice(&[0x60, 1, 0x63, 0, 1, 0x7f]); // type 2: ((ref null 0)) -> i32
+    types.extend_from_slice(&[0x60, 0, 1, 0x7f]); // type 3: () -> i32
+
+    let mut imports = vec![3];
+    for (name, ty) in [
+        ("collect_and_alloc", 1u8),
+        ("collect_read_arg", 2),
+        ("collect_only", 1),
+    ] {
+        leb_u32(&mut imports, 3);
+        imports.extend_from_slice(b"env");
+        leb_u32(&mut imports, name.len() as u32);
+        imports.extend_from_slice(name.as_bytes());
+        imports.extend_from_slice(&[0x00, ty]);
+    }
+
+    // Defined funcs (indices 3..=9):
+    // 3: alloc_one      () -> ()         : struct.new_default 0; drop
+    // 4: read_field     ((ref null 0)) -> i32 : local.get 0; struct.get 0 0
+    // 5: tail_op_root   () -> ()         : struct.new_default 0; return_call 0 (collect_and_alloc)
+    // 6: tail_loc_root  () -> ()         : (local (ref null 0)) struct.new_default 0; local.set 0; return_call 0
+    // 7: tail_keep_arg  () -> i32        : i32.const 42; struct.new 0; return_call 1 (collect_read_arg)
+    // 8: tail_inner     () -> ()         : return_call 2 (collect_only)
+    // 9: outer_keep     () -> i32        : (local (ref null 0)) i32.const 77; struct.new 0; local.set 0; call 8; local.get 0; struct.get 0 0
+    let funcs = vec![7, 1, 2, 1, 1, 3, 1, 3];
+    let mut exps = vec![6];
+    for (name, idx) in [
+        ("alloc_one", 3u32),
+        ("read_field", 4),
+        ("tail_op_root", 5),
+        ("tail_loc_root", 6),
+        ("tail_keep_arg", 7),
+        ("outer_keep", 9),
+    ] {
+        leb_u32(&mut exps, name.len() as u32);
+        exps.extend_from_slice(name.as_bytes());
+        exps.push(0x00);
+        leb_u32(&mut exps, idx);
+    }
+
+    let mut code = vec![7];
+    // 3: alloc_one
+    code.extend_from_slice(&body(&[], &[0xfb, 0x01, 0x00, 0x1a]));
+    // 4: read_field
+    code.extend_from_slice(&body(&[], &[0x20, 0x00, 0xfb, 0x02, 0x00, 0x00]));
+    // 5: tail_op_root (dead struct left on departing operand stack)
+    code.extend_from_slice(&body(&[], &[0xfb, 0x01, 0x00, 0x12, 0x00]));
+    // 6: tail_loc_root (dead struct stored in departing frame local)
+    let mut b6 = vec![1, 1, 0x63, 0x00]; // 1 local of (ref null 0)
+    b6.extend_from_slice(&[0xfb, 0x01, 0x00, 0x21, 0x00, 0x12, 0x00, 0x0b]);
+    let mut enc6 = Vec::new();
+    leb_u32(&mut enc6, b6.len() as u32);
+    enc6.extend_from_slice(&b6);
+    code.extend_from_slice(&enc6);
+    // 7: tail_keep_arg
+    code.extend_from_slice(&body(&[], &[0x41, 42, 0xfb, 0x00, 0x00, 0x12, 0x01]));
+    // 8: tail_inner
+    code.extend_from_slice(&body(&[], &[0x12, 0x02]));
+    // 9: outer_keep
+    let mut b9 = vec![1, 1, 0x63, 0x00]; // 1 local of (ref null 0)
+    b9.extend_from_slice(&[
+        0x41, 0xcd, 0x00, // i32.const 77 (signed LEB128: 77 = 0x4d -> [0xcd, 0x00])
+        0xfb, 0x00, 0x00, // struct.new 0
+        0x21, 0x00, // local.set 0
+        0x10, 0x08, // call tail_inner
+        0x20, 0x00, // local.get 0
+        0xfb, 0x02, 0x00, 0x00, // struct.get 0 0
+        0x0b,
+    ]);
+    let mut enc9 = Vec::new();
+    leb_u32(&mut enc9, b9.len() as u32);
+    enc9.extend_from_slice(&b9);
+    code.extend_from_slice(&enc9);
+
+    let wasm = wasm_mod(&[
+        sec(1, &types),
+        sec(2, &imports),
+        sec(3, &funcs),
+        sec(7, &exps),
+        sec(10, &code),
+    ]);
+
+    let run = |policy: ExecutionPolicy| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.max_table_elements = 1;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for body_idx in 0..7 {
+                assert!(
+                    get_or_compile_ref(&m, body_idx).is_some(),
+                    "body {body_idx} should compile on fast register tier"
+                );
+            }
+        }
+        let mut st = Store::new(&eng);
+        let alloc_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<crate::Func>));
+        let read_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<crate::Func>));
+        let alloc_slot_cb = std::sync::Arc::clone(&alloc_slot);
+        let alloc_slot_cb2 = std::sync::Arc::clone(&alloc_slot);
+        let read_slot_cb = std::sync::Arc::clone(&read_slot);
+
+        let host_collect_and_alloc = st
+            .create_host_func_with_caller(crate::FuncType::default(), move |caller, _| {
+                let stats = caller.store().collect()?;
+                assert_eq!(
+                    stats.live, 0,
+                    "departing tail-caller struct must be collected"
+                );
+                let f = alloc_slot_cb.lock().unwrap().unwrap();
+                let outcome = caller.store().invoke(f, &[])?;
+                assert_eq!(outcome, RunOutcome::Returned(vec![]));
+                Ok(vec![])
+            })
+            .unwrap();
+        let host_collect_read_arg = st
+            .create_module_host_func(&m, crate::TypeIdx(2), move |caller, args| {
+                let stats = caller.store().collect()?;
+                assert_eq!(
+                    stats.live, 1,
+                    "tail-call argument struct must remain rooted"
+                );
+                // With max_table_elements = 1 and arg rooted, a 2nd allocation must fail.
+                let f_alloc = alloc_slot_cb2.lock().unwrap().unwrap();
+                let err = caller.store().invoke(f_alloc, &[]).unwrap_err();
+                assert_eq!(err.kind, ErrorKind::ResourceLimit);
+                let f_read = read_slot_cb.lock().unwrap().unwrap();
+                caller.store().invoke(f_read, args)
+            })
+            .unwrap();
+        let host_collect_only = st
+            .create_host_func_with_caller(crate::FuncType::default(), |caller, _| {
+                let stats = caller.store().collect()?;
+                assert_eq!(
+                    stats.live, 1,
+                    "surviving outer caller struct must remain rooted"
+                );
+                Ok(vec![])
+            })
+            .unwrap();
+
+        let mut linker = Linker::new(&eng);
+        linker
+            .define(
+                "env",
+                "collect_and_alloc",
+                External::Func(host_collect_and_alloc),
+            )
+            .unwrap();
+        linker
+            .define(
+                "env",
+                "collect_read_arg",
+                External::Func(host_collect_read_arg),
+            )
+            .unwrap();
+        linker
+            .define("env", "collect_only", External::Func(host_collect_only))
+            .unwrap();
+        let ins = linker.instantiate(&mut st, &m).unwrap();
+        let export_fn = |st: &Store, name: &str| match ins.export(st, name).unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        *alloc_slot.lock().unwrap() = Some(export_fn(&st, "alloc_one"));
+        *read_slot.lock().unwrap() = Some(export_fn(&st, "read_field"));
+        let f_op = export_fn(&st, "tail_op_root");
+        let f_loc = export_fn(&st, "tail_loc_root");
+        let f_arg = export_fn(&st, "tail_keep_arg");
+        let f_outer = export_fn(&st, "outer_keep");
+
+        let r_op = st.invoke(f_op, &[]).unwrap();
+        st.collect().unwrap();
+        let r_loc = st.invoke(f_loc, &[]).unwrap();
+        st.collect().unwrap();
+        let r_arg = st.invoke(f_arg, &[]).unwrap();
+        st.collect().unwrap();
+        let r_outer = st.invoke(f_outer, &[]).unwrap();
+        st.collect().unwrap();
+        assert_eq!(st.active_labels, 0);
+        assert_eq!(st.active_local_slots, 0);
+        (r_op, r_loc, r_arg, r_outer)
+    };
+
+    let dec = run(ExecutionPolicy::Decoded);
+    let reg = run(ExecutionPolicy::Register);
+    assert_eq!(dec, reg);
+    assert_eq!(dec.0, RunOutcome::Returned(vec![]));
+    assert_eq!(dec.1, RunOutcome::Returned(vec![]));
+    assert_eq!(dec.2, RunOutcome::Returned(vec![Value::I32(42)]));
+    assert_eq!(dec.3, RunOutcome::Returned(vec![Value::I32(77)]));
+}

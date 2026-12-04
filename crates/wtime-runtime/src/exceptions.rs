@@ -11,6 +11,57 @@ pub(super) struct Exception {
     pub(super) tag: Tag,
     pub(super) payload: Vec<Value>,
 }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn exception_payload_matches_raw(
+    tag_index: usize,
+    params: &[ValType],
+    payload: &[Value],
+    source_module: Option<&Module>,
+    tag_modules: &std::collections::HashMap<usize, Module>,
+    tag_instances: &std::collections::HashMap<usize, usize>,
+    instances: &crate::arena::Arena<crate::Inst>,
+    gc: &crate::gc::GcArena,
+    funcs: &crate::arena::Arena<crate::Function>,
+    exceptions: &crate::arena::Arena<Exception>,
+    canonical_lock: &std::sync::Mutex<crate::canonical::CanonicalTypes>,
+    max_type_work: usize,
+    store_id: u64,
+) -> bool {
+    if payload.len() != params.len() {
+        return false;
+    }
+    let tag_owner = tag_modules.get(&tag_index).or_else(|| {
+        tag_instances
+            .get(&tag_index)
+            .and_then(|&ii| instances.get(ii).map(|inst| &inst.module))
+    });
+    let null_source = source_module.or(tag_owner);
+    payload.iter().zip(params).all(|(v, t)| match t {
+        ValType::Ref(r) => {
+            if tag_owner.is_some()
+                || !matches!(r.heap, HeapType::Defined(_) | HeapType::ExactDefined(_))
+            {
+                crate::gc_exec::gc_matches_between_raw(
+                    null_source,
+                    tag_owner,
+                    gc,
+                    funcs,
+                    exceptions,
+                    canonical_lock,
+                    max_type_work,
+                    store_id,
+                    *v,
+                    *r,
+                )
+                .unwrap_or(false)
+            } else {
+                matches_type(*v, *t)
+            }
+        }
+        _ => matches_type(*v, *t),
+    })
+}
+
 impl Store {
     /// Creates a host-defined tag with an abstract [`FuncType`] signature.
     pub fn create_tag(&mut self, ty: FuncType) -> Result<Tag> {
@@ -85,6 +136,14 @@ impl Store {
         tag: Tag,
         payload: &[Value],
     ) -> Result<ExceptionRef> {
+        self.allocate_exception_in_instance(tag, payload, None)
+    }
+    pub(super) fn allocate_exception_in_instance(
+        &mut self,
+        tag: Tag,
+        payload: &[Value],
+        source_instance: Option<usize>,
+    ) -> Result<ExceptionRef> {
         self.reserve_objects(1)?;
         for value in payload {
             self.validate_value(*value)?;
@@ -94,25 +153,46 @@ impl Store {
         if !ty.results.is_empty() {
             return Err(err(ErrorKind::Host, "exception tag must have no results"));
         }
-        if payload.len() != ty.params.len()
-            || !payload.iter().zip(&ty.params).all(|(v, t)| match t {
-                ValType::Ref(r) => {
-                    if let Some(module) = self.tag_modules.get(&ix) {
-                        return self.gc_matches_module(module, *v, *r).unwrap_or(false);
-                    }
-                    let owner = self.tag_instances.get(&ix).copied();
-                    if owner.is_some()
-                        || !matches!(r.heap, HeapType::Defined(_) | HeapType::ExactDefined(_))
-                    {
-                        matches_type(*v, *t)
-                            || self.gc_matches(owner.unwrap_or(0), *v, *r).unwrap_or(false)
-                    } else {
-                        matches_type(*v, *t)
-                    }
-                }
-                _ => matches_type(*v, *t),
-            })
+        let source_module =
+            source_instance.and_then(|ii| self.instances.get(ii).map(|inst| &inst.module));
+        #[cfg(feature = "performance-counters")]
         {
+            let has_owner =
+                self.tag_modules.contains_key(&ix) || self.tag_instances.contains_key(&ix);
+            let ref_checks = ty
+                .params
+                .iter()
+                .filter(|t| {
+                    matches!(
+                        t,
+                        ValType::Ref(r)
+                            if has_owner
+                                || !matches!(
+                                    r.heap,
+                                    HeapType::Defined(_) | HeapType::ExactDefined(_)
+                                )
+                    )
+                })
+                .count();
+            if ref_checks > 0 {
+                self.perf.record(perf::Event::Subtype, ref_checks as u64);
+            }
+        }
+        if !exception_payload_matches_raw(
+            ix,
+            &ty.params,
+            payload,
+            source_module,
+            &self.tag_modules,
+            &self.tag_instances,
+            &self.instances,
+            &self.gc,
+            &self.funcs,
+            &self.exceptions,
+            &self.engine.canonical,
+            self.engine.config.limits.max_type_work,
+            self.id,
+        ) {
             return Err(err(ErrorKind::Host, "exception payload type mismatch"));
         }
         let (index, generation) = self.exceptions.insert(Exception {

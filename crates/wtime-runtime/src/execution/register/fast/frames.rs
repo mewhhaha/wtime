@@ -872,11 +872,7 @@ fn collect_fast_host_roots(
     frames: &[Frame],
     stack: &[Value],
     call_stack: &[ActiveFrame],
-    cur_inst: usize,
-    cur_body: usize,
-    cur_ref_base: usize,
-    cur_meta_idx: u32,
-    include_cur_operands: bool,
+    cur_frame: Option<(usize, usize, usize, u32)>,
     ref_bank: &[RefValue],
     args: &[Value],
 ) -> Vec<Value> {
@@ -896,64 +892,51 @@ fn collect_fast_host_roots(
                 .flat_map(|f| f.locals.iter().filter(is_ref).copied()),
         );
     }
-    let mut push_fast_frame_refs =
-        |inst_id: usize, body: usize, ref_base: usize, meta_idx: u32, with_ops: bool| {
-            let Some(func) = store.instances[inst_id].module.data.register_fast[body]
-                .get()
-                .and_then(|o| o.as_deref())
-            else {
-                return;
-            };
-            let local_refs = func.local_ref_slots as usize;
-            for &r in &ref_bank[ref_base..ref_base + local_refs] {
-                roots.push(Value::Ref(r));
-            }
-            if with_ops {
-                let meta = &func.blocks[meta_idx as usize];
-                let s_start = meta.stack_start as usize;
-                let s_end = s_start + meta.stack_len as usize;
-                let live_op_refs = func.stack_types[s_start..s_end]
-                    .iter()
-                    .filter(|&&t| t == FastType::Ref)
-                    .count();
-                let op_start = ref_base + local_refs;
-                for &r in &ref_bank[op_start..op_start + live_op_refs] {
-                    roots.push(Value::Ref(r));
-                }
-            }
+    let mut push_fast_frame_refs = |inst_id: usize, body: usize, ref_base: usize, meta_idx: u32| {
+        let Some(func) = store.instances[inst_id].module.data.register_fast[body]
+            .get()
+            .and_then(|o| o.as_deref())
+        else {
+            return;
         };
+        let local_refs = func.local_ref_slots as usize;
+        for &r in &ref_bank[ref_base..ref_base + local_refs] {
+            roots.push(Value::Ref(r));
+        }
+        let meta = &func.blocks[meta_idx as usize];
+        let s_start = meta.stack_start as usize;
+        let s_end = s_start + meta.stack_len as usize;
+        let live_op_refs = func.stack_types[s_start..s_end]
+            .iter()
+            .filter(|&&t| t == FastType::Ref)
+            .count();
+        let op_start = ref_base + local_refs;
+        for &r in &ref_bank[op_start..op_start + live_op_refs] {
+            roots.push(Value::Ref(r));
+        }
+    };
     for af in call_stack {
-        push_fast_frame_refs(af.inst_id, af.body, af.ref_base, af.meta_after_call, true);
+        push_fast_frame_refs(af.inst_id, af.body, af.ref_base, af.meta_after_call);
     }
-    push_fast_frame_refs(
-        cur_inst,
-        cur_body,
-        cur_ref_base,
-        cur_meta_idx,
-        include_cur_operands,
-    );
+    if let Some((cur_inst, cur_body, cur_ref_base, cur_meta_idx)) = cur_frame {
+        push_fast_frame_refs(cur_inst, cur_body, cur_ref_base, cur_meta_idx);
+    }
     roots
 }
 
 fn count_fast_active_labels(
     store: &Store,
     call_stack: &[ActiveFrame],
-    cur_inst: usize,
-    cur_body: usize,
-    cur_meta_idx: u32,
+    cur_frame: Option<(usize, usize, u32)>,
 ) -> usize {
     let mut total = 0usize;
     for af in call_stack {
-        if let Some(f) = store.instances[af.inst_id].module.data.register_fast[af.body]
+        total = total.saturating_add(af.labels_len as usize);
+    }
+    if let Some((cur_inst, cur_body, cur_meta_idx)) = cur_frame
+        && let Some(f) = store.instances[cur_inst].module.data.register_fast[cur_body]
             .get()
             .and_then(|o| o.as_deref())
-        {
-            total = total.saturating_add(f.blocks[af.meta_after_call as usize].labels_len as usize);
-        }
-    }
-    if let Some(f) = store.instances[cur_inst].module.data.register_fast[cur_body]
-        .get()
-        .and_then(|o| o.as_deref())
     {
         total = total.saturating_add(f.blocks[cur_meta_idx as usize].labels_len as usize);
     }
@@ -1020,6 +1003,7 @@ pub(super) fn unwind_fast_exception(
     cur_mem0: &mut Option<usize>,
     ip: &mut usize,
     active_local_slots: &mut usize,
+    active_labels: &mut usize,
     call_stack: &mut Vec<ActiveFrame>,
     reg_bank: &mut [u64],
     ref_bank: &mut [RefValue],
@@ -1052,6 +1036,7 @@ pub(super) fn unwind_fast_exception(
                 if let Some(caller) = call_stack.pop() {
                     *active_local_slots =
                         active_local_slots.saturating_sub(func.num_locals as usize);
+                    *active_labels = active_labels.saturating_sub(caller.labels_len as usize);
                     write_values_to_slots(
                         &values,
                         reg_bank,
@@ -1089,6 +1074,7 @@ pub(super) fn unwind_fast_exception(
         }
         if let Some(caller) = call_stack.pop() {
             *active_local_slots = active_local_slots.saturating_sub(func.num_locals as usize);
+            *active_labels = active_labels.saturating_sub(caller.labels_len as usize);
             *cur_inst = caller.inst_id;
             *cur_body = caller.body;
             *cur_handle = caller.func_handle;
@@ -1133,6 +1119,8 @@ fn run_loop<const FUEL: bool>(
     let store_id = store.id;
     let max_local_slots_limit = store.engine.max_local_slots_limit;
     let max_labels_limit = store.engine.max_labels_limit;
+    let mut active_labels = store.active_labels;
+    let mut cur_frame_live = true;
 
     macro_rules! refund_on_trap {
         ($src_off:expr) => {{
@@ -1178,6 +1166,7 @@ fn run_loop<const FUEL: bool>(
                 ip,
                 block_fuel: cur_block_fuel,
                 active_local_slots: store.active_local_slots,
+                active_labels,
             };
             let is_dense = cur_mem0.is_some_and(|i| store.mems[i].bytes.is_dense());
             let exit_res = if is_dense {
@@ -1227,6 +1216,7 @@ fn run_loop<const FUEL: bool>(
             ip = cursors.ip;
             cur_block_fuel = cursors.block_fuel;
             store.active_local_slots = cursors.active_local_slots;
+            active_labels = cursors.active_labels;
             if *fuel != fuel_before {
                 sync_current_fuel = true;
             }
@@ -1540,12 +1530,16 @@ fn run_loop<const FUEL: bool>(
                     meta_after_call,
                     src_off,
                 } => {
-                    let (cur_slots, cur_ref_slots) = {
+                    let (cur_slots, cur_ref_slots, caller_labels) = {
                         let f = store.instances[cur_inst].module.data.register_fast[cur_body]
                             .get()
                             .and_then(|o| o.as_deref())
                             .unwrap();
-                        (f.slots as usize, f.ref_slots as usize)
+                        (
+                            f.slots as usize,
+                            f.ref_slots as usize,
+                            f.blocks[meta_after_call as usize].labels_len,
+                        )
                     };
                     let (
                         callee_slots,
@@ -1606,6 +1600,7 @@ fn run_loop<const FUEL: bool>(
                         ref_bank[new_ref_base + arg_ref_slots_usize + i] = RefValue::Null(heap);
                     }
                     store.acquire_local_slots(callee_num_locals);
+                    active_labels = active_labels.saturating_add(caller_labels as usize);
                     let next_logical_base = cur_logical_base + logical_arg_start as usize;
                     let callee_mem0 = resolve_mem0(store, callee_inst);
                     call_stack.push(ActiveFrame {
@@ -1619,6 +1614,7 @@ fn run_loop<const FUEL: bool>(
                         ret_ref_dst_base: arg_ref_base,
                         logical_base: cur_logical_base,
                         meta_after_call,
+                        labels_len: caller_labels,
                         mem0: cur_mem0,
                     });
                     cur_inst = callee_inst;
@@ -1750,20 +1746,14 @@ fn run_loop<const FUEL: bool>(
                         frames,
                         stack,
                         call_stack,
-                        cur_inst,
-                        cur_body,
-                        cur_ref_base,
-                        meta_after_call,
-                        true,
+                        Some((cur_inst, cur_body, cur_ref_base, meta_after_call)),
                         ref_bank,
                         &args,
                     );
                     let fast_labels = count_fast_active_labels(
                         store,
                         call_stack,
-                        cur_inst,
-                        cur_body,
-                        meta_after_call,
+                        Some((cur_inst, cur_body, meta_after_call)),
                     );
                     let saved_labels = store.active_labels;
                     store.active_labels = saved_labels.saturating_add(fast_labels);
@@ -1798,6 +1788,7 @@ fn run_loop<const FUEL: bool>(
                                 &mut cur_mem0,
                                 &mut ip,
                                 &mut active_slots,
+                                &mut active_labels,
                                 call_stack,
                                 reg_bank,
                                 ref_bank,
@@ -1805,6 +1796,12 @@ fn run_loop<const FUEL: bool>(
                             store.active_local_slots = active_slots;
                             match unwind {
                                 FastUnwind::Caught { .. } => {
+                                    if store.cancellation.is_cancelled() {
+                                        return Err(err(
+                                            ErrorKind::ResourceLimit,
+                                            "execution cancelled",
+                                        ));
+                                    }
                                     cur_mem0 = resolve_mem0(store, cur_inst);
                                     try_promote_inst_mems_dense_if_written(store, cur_inst);
                                     cache_p0_idx = 0;
@@ -1862,6 +1859,9 @@ fn run_loop<const FUEL: bool>(
                         ref_bank,
                         cur_ref_base + arg_ref_base as usize,
                     );
+                    if store.cancellation.is_cancelled() {
+                        return Err(err(ErrorKind::ResourceLimit, "execution cancelled"));
+                    }
                     cur_mem0 = resolve_mem0(store, cur_inst);
                     try_promote_inst_mems_dense_if_written(store, cur_inst);
                     cache_p0_idx = 0;
@@ -1871,7 +1871,6 @@ fn run_loop<const FUEL: bool>(
                     callee_handle,
                     arg_base,
                     arg_ref_base,
-                    meta_at_call,
                 } => {
                     let host = store.funcs[callee_handle.0.index]
                         .host
@@ -1896,26 +1895,20 @@ fn run_loop<const FUEL: bool>(
                         &args,
                         &ty.params,
                     )?;
+                    // A tail call drops the departing frame before invoking the host:
+                    // release its locals/labels and exclude both its locals and dead operands from GC roots.
+                    let departing_locals = store.instances[cur_inst].module.data.register_fast
+                        [cur_body]
+                        .get()
+                        .and_then(|o| o.as_deref())
+                        .unwrap()
+                        .num_locals as usize;
+                    store.release_local_slots(departing_locals);
+                    cur_frame_live = false;
                     let roots = collect_fast_host_roots(
-                        store,
-                        frames,
-                        stack,
-                        call_stack,
-                        cur_inst,
-                        cur_body,
-                        cur_ref_base,
-                        meta_at_call,
-                        false,
-                        ref_bank,
-                        &args,
+                        store, frames, stack, call_stack, None, ref_bank, &args,
                     );
-                    let fast_labels = count_fast_active_labels(
-                        store,
-                        call_stack,
-                        cur_inst,
-                        cur_body,
-                        meta_at_call,
-                    );
+                    let fast_labels = count_fast_active_labels(store, call_stack, None);
                     let saved_labels = store.active_labels;
                     store.active_labels = saved_labels.saturating_add(fast_labels);
                     store.current_fuel = *fuel;
@@ -1934,14 +1927,10 @@ fn run_loop<const FUEL: bool>(
                         RunOutcome::Returned(out) => out,
                         RunOutcome::Exception(ex) => {
                             store.check(ex.0, &store.exceptions)?;
-                            let cur_num_locals =
-                                store.instances[cur_inst].module.data.register_fast[cur_body]
-                                    .get()
-                                    .and_then(|o| o.as_deref())
-                                    .unwrap()
-                                    .num_locals as usize;
                             if let Some(caller) = call_stack.pop() {
-                                store.release_local_slots(cur_num_locals);
+                                active_labels =
+                                    active_labels.saturating_sub(caller.labels_len as usize);
+                                cur_frame_live = true;
                                 cur_inst = caller.inst_id;
                                 cur_body = caller.body;
                                 cur_handle = caller.func_handle;
@@ -1966,6 +1955,7 @@ fn run_loop<const FUEL: bool>(
                                     &mut cur_mem0,
                                     &mut ip,
                                     &mut active_slots,
+                                    &mut active_labels,
                                     call_stack,
                                     reg_bank,
                                     ref_bank,
@@ -1973,6 +1963,12 @@ fn run_loop<const FUEL: bool>(
                                 store.active_local_slots = active_slots;
                                 match unwind {
                                     FastUnwind::Caught { .. } => {
+                                        if store.cancellation.is_cancelled() {
+                                            return Err(err(
+                                                ErrorKind::ResourceLimit,
+                                                "execution cancelled",
+                                            ));
+                                        }
                                         cur_mem0 = resolve_mem0(store, cur_inst);
                                         try_promote_inst_mems_dense_if_written(store, cur_inst);
                                         cache_p0_idx = 0;
@@ -2016,7 +2012,6 @@ fn run_loop<const FUEL: bool>(
                             } else {
                                 let entry_frame = frames.last().unwrap();
                                 let entry_locals = entry_frame.locals.len();
-                                store.release_local_slots(cur_num_locals);
                                 store.acquire_local_slots(entry_locals);
                                 return Ok(FastOutcome::Exception(ex));
                             }
@@ -2030,13 +2025,9 @@ fn run_loop<const FUEL: bool>(
                         &out,
                         &ty.results,
                     )?;
-                    let cur_num_locals = store.instances[cur_inst].module.data.register_fast
-                        [cur_body]
-                        .get()
-                        .and_then(|o| o.as_deref())
-                        .unwrap()
-                        .num_locals as usize;
                     if let Some(caller) = call_stack.pop() {
+                        active_labels = active_labels.saturating_sub(caller.labels_len as usize);
+                        cur_frame_live = true;
                         write_values_to_slots(
                             &out,
                             reg_bank,
@@ -2044,7 +2035,6 @@ fn run_loop<const FUEL: bool>(
                             ref_bank,
                             caller.ref_base + caller.ret_ref_dst_base as usize,
                         );
-                        store.release_local_slots(cur_num_locals);
                         cur_inst = caller.inst_id;
                         cur_body = caller.body;
                         cur_handle = caller.func_handle;
@@ -2052,6 +2042,9 @@ fn run_loop<const FUEL: bool>(
                         cur_ref_base = caller.ref_base;
                         cur_logical_base = caller.logical_base;
                         ip = caller.ip;
+                        if store.cancellation.is_cancelled() {
+                            return Err(err(ErrorKind::ResourceLimit, "execution cancelled"));
+                        }
                         cur_mem0 = resolve_mem0(store, cur_inst);
                         try_promote_inst_mems_dense_if_written(store, cur_inst);
                         cache_p0_idx = 0;
@@ -2062,7 +2055,6 @@ fn run_loop<const FUEL: bool>(
                         let entry_locals = entry_frame.locals.len();
                         stack.truncate(entry_base);
                         stack.extend(out);
-                        store.release_local_slots(cur_num_locals);
                         store.acquire_local_slots(entry_locals);
                         return Ok(FastOutcome::Returned);
                     }
@@ -2135,7 +2127,9 @@ fn run_loop<const FUEL: bool>(
     match outcome {
         Ok(val) => Ok(val),
         Err(error) => {
-            let bt_frames = std::iter::once((cur_inst, cur_body))
+            let bt_frames = cur_frame_live
+                .then_some((cur_inst, cur_body))
+                .into_iter()
                 .chain(call_stack.iter().rev().map(|af| (af.inst_id, af.body)))
                 .chain(
                     frames[..frames.len().saturating_sub(1)]

@@ -859,7 +859,8 @@ impl Store {
                         let tag = self.instances[ii].tags
                             [tag.ok_or_else(|| trap("resume throw tag"))? as usize];
                         let payload = args(operands, self.tags[tag.0.index].params.len())?;
-                        exception = Some(self.allocate_exception(tag, &payload)?);
+                        exception =
+                            Some(self.allocate_exception_in_instance(tag, &payload, Some(ii))?);
                         vec![]
                     }
                     _ => {

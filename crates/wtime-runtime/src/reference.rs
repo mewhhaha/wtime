@@ -159,7 +159,7 @@ impl Store {
                                     .checked_sub(arity)
                                     .ok_or_else(|| trap("throw payload underflow"))?,
                             );
-                            self.allocate_exception(tag, &payload)?
+                            self.allocate_exception_in_instance(tag, &payload, Some(inst_id))?
                         } else {
                             match pop(&mut stack)? {
                                 Value::Ref(RefValue::Exn(ex)) => {
@@ -375,8 +375,16 @@ impl Store {
                                 &args,
                                 &ty.params,
                             )?;
+                            let tail = matches!(op.opcode, 0x12 | 0x13 | 0x15);
                             let caller_base = frame.base;
                             let caller_results = frame.function.ty.results.len();
+                            if tail {
+                                if let Some(popped) = frames.pop() {
+                                    self.release_local_slots(popped.locals.len());
+                                    self.release_labels(popped.labels.len());
+                                }
+                                stack.truncate(caller_base);
+                            }
                             let mut roots = stack.clone();
                             roots.extend_from_slice(&args);
                             roots.extend(frames.iter().flat_map(|f| f.locals.iter().copied()));
@@ -415,12 +423,8 @@ impl Store {
                                 &ty.results,
                             )?;
                             stack.extend(out);
-                            if matches!(op.opcode, 0x12 | 0x13 | 0x15) {
+                            if tail {
                                 keep(&mut stack, caller_base, caller_results)?;
-                                if let Some(popped) = frames.pop() {
-                                    self.release_local_slots(popped.locals.len());
-                                    self.release_labels(popped.labels.len());
-                                }
                                 if frames.is_empty() {
                                     for value in &stack {
                                         self.validate_value(*value)?;

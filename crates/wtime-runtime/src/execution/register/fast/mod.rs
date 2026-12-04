@@ -278,6 +278,8 @@ pub(crate) struct ActiveFrame {
     logical_base: usize,
     /// BlockMeta for materialization if a nested callee bails.
     meta_after_call: u32,
+    /// Number of active control labels live in this caller frame at the call site.
+    labels_len: u16,
     mem0: Option<usize>,
 }
 
@@ -301,6 +303,7 @@ struct ExecCursors {
     ip: usize,
     block_fuel: u16,
     active_local_slots: usize,
+    active_labels: usize,
 }
 
 enum InnerExit {
@@ -337,7 +340,6 @@ enum InnerExit {
         callee_handle: crate::Func,
         arg_base: u16,
         arg_ref_base: u16,
-        meta_at_call: u32,
     },
     SwitchInst,
     ReturnTop {

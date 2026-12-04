@@ -61,7 +61,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
     let mut ip = cursors.ip;
     let mut cur_block_fuel = cursors.block_fuel;
     let mut active_local_slots = cursors.active_local_slots;
-    let active_labels = store.active_labels;
+    let mut active_labels = cursors.active_labels;
     #[cfg(test)]
     let has_bulk_cancel_hook = store.bulk_cancel_after.is_some();
 
@@ -90,6 +90,8 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
         let globals = &mut store.globals;
         let gc = &mut store.gc;
         let tags = &store.tags;
+        let tag_modules = &store.tag_modules;
+        let tag_instances = &store.tag_instances;
         let exceptions = &mut store.exceptions;
         let extern_objects = &store.extern_objects;
         let cancellation = &store.cancellation;
@@ -183,8 +185,10 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                     let stack_ok = next_logical_base
                         .checked_add(callee_fast.stack_peak)
                         .is_some_and(|h| h <= max_stack_height);
+                    let caller_labels = cur_func.blocks[$meta_after_call as usize].labels_len;
                     let labels_ok = active_labels
-                        .checked_add(callee_fast.max_nesting)
+                        .checked_add(caller_labels as usize)
+                        .and_then(|n| n.checked_add(callee_fast.max_nesting))
                         .is_some_and(|n| n <= max_labels_limit);
                     if stack_ok && labels_ok {
                         if callee_inst == cur_inst {
@@ -239,6 +243,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                                 ref_bank[new_ref_base + arg_ref_slots + i] = RefValue::Null(heap);
                             }
                             active_local_slots += nloc;
+                            active_labels += caller_labels as usize;
                             call_stack.push(ActiveFrame {
                                 inst_id: cur_inst,
                                 body: cur_body,
@@ -250,6 +255,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                                 ret_ref_dst_base: $arg_ref_base,
                                 logical_base: cur_logical_base,
                                 meta_after_call: $meta_after_call,
+                                labels_len: caller_labels,
                                 mem0: cur_mem0,
                             });
                             cur_body = callee_body;
@@ -316,7 +322,6 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         callee_handle,
                         arg_base: $arg_base,
                         arg_ref_base: $arg_ref_base,
-                        meta_at_call: $meta_at_call,
                     };
                 }
                 if let Some(callee_fast) =
@@ -3224,6 +3229,23 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                             off += fty.slots() as usize;
                             roff += fty.ref_slots() as usize;
                         }
+                        if !crate::exceptions::exception_payload_matches_raw(
+                            tag.0.index,
+                            &ty.params,
+                            &payload,
+                            Some(&cur_inst_ref.module),
+                            tag_modules,
+                            tag_instances,
+                            instances,
+                            gc,
+                            funcs,
+                            exceptions,
+                            canonical_lock,
+                            max_type_work,
+                            store_id,
+                        ) {
+                            return Err(err(ErrorKind::Host, "exception payload type mismatch"));
+                        }
                         let (index, generation) =
                             exceptions.insert(crate::exceptions::Exception { tag, payload });
                         Ok(crate::ExceptionRef(crate::Handle {
@@ -3257,6 +3279,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         &mut cur_mem0,
                         &mut ip,
                         &mut active_local_slots,
+                        &mut active_labels,
                         call_stack,
                         reg_bank,
                         ref_bank,
@@ -3326,6 +3349,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                         &mut cur_mem0,
                         &mut ip,
                         &mut active_local_slots,
+                        &mut active_labels,
                         call_stack,
                         reg_bank,
                         ref_bank,
@@ -3455,6 +3479,7 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                             }
                         }
                         active_local_slots = active_local_slots.saturating_sub(released);
+                        active_labels = active_labels.saturating_sub(caller.labels_len as usize);
                         cur_body = caller.body;
                         cur_handle = caller.func_handle;
                         cur_reg_base = caller.reg_base;
@@ -3517,5 +3542,6 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
     cursors.ip = ip;
     cursors.block_fuel = cur_block_fuel;
     cursors.active_local_slots = active_local_slots;
+    cursors.active_labels = active_labels;
     exit
 }

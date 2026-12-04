@@ -318,6 +318,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
     let mut vstack: Vec<VSlot> = Vec::new();
     vstack.try_reserve_exact(bounds.stack_peak).ok()?;
     let mut labels: Vec<CompileLabel> = Vec::new();
+    let mut max_label_depth: usize = 0;
     let mut prefix_copies: usize = 0;
     let mut dead = false;
 
@@ -634,6 +635,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                         result_ref_slots,
                         parent_dead: true,
                     });
+                    max_label_depth = max_label_depth.max(labels.len());
                 }
                 0x05 => {
                     let top = labels.last()?;
@@ -939,6 +941,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     result_ref_slots,
                     parent_dead: false,
                 });
+                max_label_depth = max_label_depth.max(labels.len());
                 if insn.opcode == 0x03 {
                     close_block(
                         &mut in_block,
@@ -992,6 +995,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     result_ref_slots,
                     parent_dead: false,
                 });
+                max_label_depth = max_label_depth.max(labels.len());
                 let false_pc = other.map_or(end, |e| e + 1);
                 let br_ip = ops.len();
                 ops.push(RegOp::BrIfZero {
@@ -1170,6 +1174,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     result_ref_slots,
                     parent_dead: false,
                 });
+                max_label_depth = max_label_depth.max(labels.len());
             }
             0x0b => {
                 // end
@@ -3401,6 +3406,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                                 result_ref_slots,
                                 parent_dead: false,
                             });
+                            max_label_depth = max_label_depth.max(labels.len());
                             let false_pc = other.map_or(end, |e| e + 1);
                             branch_patches.push((br_ip, false_pc));
                             cur_block_ops += 1;
@@ -3717,6 +3723,7 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                                 result_ref_slots,
                                 parent_dead: false,
                             });
+                            max_label_depth = max_label_depth.max(labels.len());
                             let false_pc = other.map_or(end, |e| e + 1);
                             branch_patches.push((br_ip, false_pc));
                             cur_block_ops += 1;
@@ -6309,7 +6316,10 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
         slots: max_slots as u16,
         ref_slots: max_ref_slots as u16,
         stack_peak: bounds.stack_peak,
-        max_nesting: bounds.maximum_nesting,
+        max_nesting: bounds
+            .maximum_nesting
+            .saturating_sub(1)
+            .max(max_label_depth),
         mem0_is_64,
         fuel_blocks,
         pure_leaf,
