@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wtime_aot_host::{Config, Engine, Linker as CoreLinker, Module, Store};
+use wtime_component_host::wasi_http::TlsServerConfig;
 use wtime_component_host::{
     BinaryKind, ComponentError, DirPerms, FilePerms, HttpServerConfig, NativeComponent,
     NativeComponentLinker, WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy, WasiP2Config,
@@ -45,6 +46,9 @@ struct CliOptions {
 #[derive(Debug, PartialEq, Eq)]
 struct ServeOptions {
     addr: String,
+    workers: usize,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
     mounts: Vec<DirMount>,
     envs: Vec<(String, String)>,
     spectre: bool,
@@ -87,7 +91,10 @@ Options:
   -V, --version           Print version information
 
 Serve Options (`wtime-run serve`):
-  --addr HOST:PORT        Bind HTTP/1.1 listener address (default: 127.0.0.1:8080)
+  --addr HOST:PORT        Bind HTTP/HTTPS listener address (default: 127.0.0.1:8080)
+  --workers N             Number of worker threads (default: 1; 0 = auto-detect CPUs)
+  --tls-cert PATH         PEM certificate chain for inbound HTTPS termination (`tls`)
+  --tls-key PATH          PEM private key for inbound HTTPS termination (`tls`)
   --allow-net             Allow outbound sockets/HTTP from the HTTP handler component
   --allow-loopback        Allow loopback-only outbound sockets/HTTP from the handler
   --tls-ca-cert PATH      Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
@@ -209,11 +216,19 @@ fn parse_u64_flag(flag: &str, raw: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid integer `{raw}` for {flag}"))
 }
 
+fn parse_usize_flag(flag: &str, raw: &str) -> Result<usize, String> {
+    raw.parse::<usize>()
+        .map_err(|_| format!("invalid integer `{raw}` for {flag}"))
+}
+
 fn parse_serve_args<I>(mut iter: I) -> Result<ParseAction, String>
 where
     I: Iterator<Item = OsString>,
 {
     let mut addr = "127.0.0.1:8080".to_owned();
+    let mut workers = 1usize;
+    let mut tls_cert: Option<PathBuf> = None;
+    let mut tls_key: Option<PathBuf> = None;
     let mut mounts = Vec::new();
     let mut envs = Vec::new();
     let mut spectre = false;
@@ -237,6 +252,53 @@ where
         }
         if let Some(val) = strip_os_prefix(&arg, "--addr=") {
             addr = os_to_utf8("--addr", val.to_os_string())?;
+            continue;
+        }
+        if arg == OsStr::new("--workers") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --workers".to_owned())?;
+            let val_str = os_to_utf8("--workers", val)?;
+            workers = parse_usize_flag("--workers", &val_str)?;
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--workers=") {
+            let val_str = os_to_utf8("--workers", val.to_os_string())?;
+            workers = parse_usize_flag("--workers", &val_str)?;
+            continue;
+        }
+        if arg == OsStr::new("--tls-cert") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --tls-cert".to_owned())?;
+            if val.is_empty() {
+                return Err("empty value for --tls-cert".to_owned());
+            }
+            tls_cert = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--tls-cert=") {
+            if val.is_empty() {
+                return Err("empty value for --tls-cert".to_owned());
+            }
+            tls_cert = Some(PathBuf::from(val));
+            continue;
+        }
+        if arg == OsStr::new("--tls-key") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --tls-key".to_owned())?;
+            if val.is_empty() {
+                return Err("empty value for --tls-key".to_owned());
+            }
+            tls_key = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--tls-key=") {
+            if val.is_empty() {
+                return Err("empty value for --tls-key".to_owned());
+            }
+            tls_key = Some(PathBuf::from(val));
             continue;
         }
         if arg == OsStr::new("--allow-net") {
@@ -312,12 +374,19 @@ where
         component = Some(PathBuf::from(arg));
     }
 
+    if tls_cert.is_some() != tls_key.is_some() {
+        return Err("--tls-cert and --tls-key must be provided together".to_owned());
+    }
+
     let Some(component) = component else {
         return Err("missing <component.wasm> argument for serve".to_owned());
     };
 
     Ok(ParseAction::Serve(ServeOptions {
         addr,
+        workers,
+        tls_cert,
+        tls_key,
         mounts,
         envs,
         spectre,
@@ -678,6 +747,27 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
         wasi_cfg.allow_tls_root_ca_pem(pem);
     }
 
+    let tls_server = match (&opts.tls_cert, &opts.tls_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let cfg = TlsServerConfig::from_pem_files(cert_path, key_path)
+                .map_err(|e| format!("failed to load TLS server files: {e}"))?;
+            #[cfg(not(feature = "tls"))]
+            {
+                let _ = cfg;
+                return Err(
+                    "HTTPS server TLS termination requires building wtime-component-host with --features tls"
+                        .to_owned(),
+                );
+            }
+            #[cfg(feature = "tls")]
+            {
+                Some(cfg)
+            }
+        }
+        (None, None) => None,
+        _ => return Err("--tls-cert and --tls-key must be provided together".to_owned()),
+    };
+
     let wasm_bytes = fs::read(&opts.component)
         .map_err(|e| format!("failed to read `{}`: {e}", opts.component.display()))?;
     if detect_binary_kind(&wasm_bytes) != Some(BinaryKind::Component) {
@@ -696,8 +786,13 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
     let listener = TcpListener::bind(&opts.addr)
         .map_err(|e| format!("failed to bind `{}`: {e}", opts.addr))?;
     if let Ok(local) = listener.local_addr() {
+        let scheme = if tls_server.is_some() {
+            "https"
+        } else {
+            "http"
+        };
         eprintln!(
-            "wtime-run: serving `{}` on http://{local}",
+            "wtime-run: serving `{}` on {scheme}://{local}",
             opts.component.display()
         );
     }
@@ -705,6 +800,8 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
     let envs = opts.envs;
     let server_cfg = HttpServerConfig {
         wasi_config: wasi_cfg,
+        workers: opts.workers,
+        tls_server,
         ..HttpServerConfig::default()
     };
     serve_wasi_http_fallible(&engine, &component, listener, server_cfg, move || {
@@ -847,17 +944,49 @@ mod tests {
             panic!("expected Serve");
         };
         assert_eq!(opts.addr, "127.0.0.1:9090");
+        assert_eq!(opts.workers, 1);
+        assert_eq!(opts.tls_cert, None);
+        assert_eq!(opts.tls_key, None);
         assert_eq!(opts.net_policy, WasiNetPolicy::AllowAllHosts);
         assert_eq!(opts.envs, vec![("MODE".to_owned(), "prod".to_owned())]);
         assert_eq!(opts.component, PathBuf::from("handler.wasm"));
 
-        // Default policy for serve is DenyAll.
-        let action2 = parse_args(s(&["serve", "--addr=0.0.0.0:8081", "h.wasm"])).unwrap();
+        // Default policy for serve is DenyAll, plus --workers / --tls-cert / --tls-key parsing.
+        let action2 = parse_args(s(&[
+            "serve",
+            "--addr=0.0.0.0:8081",
+            "--workers",
+            "4",
+            "--tls-cert",
+            "/etc/ssl/cert.pem",
+            "--tls-key=/etc/ssl/key.pem",
+            "h.wasm",
+        ]))
+        .unwrap();
         let ParseAction::Serve(opts2) = action2 else {
             panic!("expected Serve");
         };
         assert_eq!(opts2.addr, "0.0.0.0:8081");
+        assert_eq!(opts2.workers, 4);
+        assert_eq!(opts2.tls_cert, Some(PathBuf::from("/etc/ssl/cert.pem")));
+        assert_eq!(opts2.tls_key, Some(PathBuf::from("/etc/ssl/key.pem")));
         assert_eq!(opts2.net_policy, WasiNetPolicy::DenyAll);
+
+        // --workers=0 (auto-detect CPUs) is valid.
+        let action3 = parse_args(s(&["serve", "--workers=0", "h.wasm"])).unwrap();
+        let ParseAction::Serve(opts3) = action3 else {
+            panic!("expected Serve");
+        };
+        assert_eq!(opts3.workers, 0);
+
+        // Reject mismatched --tls-cert / --tls-key and invalid --workers.
+        assert!(parse_args(s(&["serve", "--tls-cert", "/a.pem", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--tls-key", "/b.pem", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--tls-cert=", "--tls-key=/b.pem", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--tls-cert=/a.pem", "--tls-key=", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--workers", "abc", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--workers", "-1", "h.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--workers"])).is_err());
     }
 
     #[test]
@@ -979,6 +1108,9 @@ mod tests {
 
         let err = serve_cli(ServeOptions {
             addr: "127.0.0.1:0".to_owned(),
+            workers: 1,
+            tls_cert: None,
+            tls_key: None,
             component: PathBuf::from("unused.wasm"),
             mounts: vec![DirMount {
                 host: missing.clone(),
@@ -998,9 +1130,12 @@ mod tests {
 
         let ro_err = serve_cli(ServeOptions {
             addr: "127.0.0.1:0".to_owned(),
+            workers: 1,
+            tls_cert: None,
+            tls_key: None,
             component: PathBuf::from("unused.wasm"),
             mounts: vec![DirMount {
-                host: missing,
+                host: missing.clone(),
                 guest: "/ro".to_owned(),
                 read_only: true,
             }],
@@ -1013,6 +1148,25 @@ mod tests {
         assert!(
             ro_err.contains("failed to preopen") && ro_err.contains("/ro"),
             "unexpected error for nonexistent --ro-dir: {ro_err}"
+        );
+
+        // Nonexistent --tls-cert / --tls-key files are rejected upfront before binding.
+        let tls_err = serve_cli(ServeOptions {
+            addr: "127.0.0.1:0".to_owned(),
+            workers: 2,
+            tls_cert: Some(missing.join("cert.pem")),
+            tls_key: Some(missing.join("key.pem")),
+            component: PathBuf::from("unused.wasm"),
+            mounts: Vec::new(),
+            envs: Vec::new(),
+            spectre: false,
+            net_policy: WasiNetPolicy::DenyAll,
+            tls_ca_certs: Vec::new(),
+        })
+        .unwrap_err();
+        assert!(
+            tls_err.contains("TLS") || tls_err.contains("cert.pem"),
+            "unexpected error for nonexistent TLS cert/key: {tls_err}"
         );
     }
 }
