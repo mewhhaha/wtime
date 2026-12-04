@@ -1480,6 +1480,37 @@ fn run_loop<const FUEL: bool>(
                         len as u32 as u64
                     };
                 }
+                InnerExit::TableGrow {
+                    dst,
+                    val,
+                    delta,
+                    table,
+                } => {
+                    let remaining_table = store
+                        .engine
+                        .config
+                        .limits
+                        .max_store_table_elements
+                        .saturating_sub(store.table_usage());
+                    let tab_idx = store.instances[cur_inst].tabs[table as usize].0.index;
+                    let t = &mut store.tabs[tab_idx];
+                    let is64 = t.ty.index_type == IndexType::I64;
+                    let n = if is64 { delta } else { delta as u32 as u64 };
+                    let old = t.values.len() as u64;
+                    let mut result = u64::MAX;
+                    if let Some(new) = old.checked_add(n).filter(|n| {
+                        *n <= t.ty.limits.max.unwrap_or(u64::MAX)
+                            && *n <= store.engine.config.limits.max_table_elements
+                            && n.saturating_sub(old) <= remaining_table
+                    }) && let Ok(new) = usize::try_from(new)
+                        && t.values.try_reserve(new - t.values.len()).is_ok()
+                    {
+                        t.values.resize(new, Value::Ref(val));
+                        result = old;
+                    }
+                    reg_bank[cur_reg_base + dst as usize] =
+                        if is64 { result } else { result as u32 as u64 };
+                }
                 InnerExit::AtomicSlow {
                     op: aop,
                     dst,

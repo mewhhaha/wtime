@@ -5214,14 +5214,15 @@ fn fast_register_try_table_throw_throw_ref_full_parity() {
 #[test]
 fn fast_register_decoded_mixed_try_table_boundary_parity() {
     // Tests BOTH mixed-tier exception boundaries:
-    // 1) Decoded caller (bailed via `table.fill` 0xfc11) catching exception thrown by pure fast Register callee!
-    // 2) Pure fast Register caller's `try_table` materialized across a callee that bails via `table.fill` and throws in Decoded!
-    let mut type_sec = vec![2];
+    // 1) Decoded caller (bailed via `cont.new` 0xe0) catching exception thrown by pure fast Register callee!
+    // 2) Pure fast Register caller's `try_table` materialized across a callee that bails via `cont.new` and throws in Decoded!
+    let mut type_sec = vec![3];
     type_sec.extend_from_slice(&[0x60, 1, 0x7f, 0]); // 0: (i32) -> () (tag 0 & thrower)
     type_sec.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]); // 1: (i32) -> i32
+    type_sec.extend_from_slice(&[0x5d, 0]); // 2: (cont 0)
 
     let func_sec = vec![4, 0, 0, 1, 1];
-    let tab_sec = vec![1, 0x70, 0x00, 4]; // funcref table min=4
+    let elem_sec = vec![1, 0x03, 0x00, 1, 0]; // declarative elem for `ref.func 0`
     let tag_sec = vec![1, 0x00, 0]; // tag 0: (i32) -> ()
     let mut exp_sec = vec![2];
     for (name, idx) in [
@@ -5236,15 +5237,14 @@ fn fast_register_decoded_mixed_try_table_boundary_parity() {
 
     // func 0: pure fast Register thrower: (x: i32) -> () { throw tag 0 (x + 11) }
     let b0 = vec![0x20, 0, 0x41, 11, 0x6a, 0x08, 0];
-    // func 1: Decoded thrower (bails via table.fill 0 with len=0 before throwing tag 0 (x + 22))
+    // func 1: Decoded thrower (bails via cont.new 2 before throwing tag 0 (x + 22))
     let b1 = vec![
-        0x41, 0, 0xd0, 0x70, 0x41, 0, 0xfc, 0x11,
-        0, // table.fill 0 (0, null, 0) -> bails to Decoded!
+        0xd2, 0, 0xe0, 2, 0x1a, // ref.func 0; cont.new 2; drop -> bails to Decoded!
         0x20, 0, 0x41, 22, 0x6a, 0x08, 0, // throw tag 0 in Decoded!
     ];
-    // func 2: decoded_catches_register(x): bails via table.fill, then enters try_table in Decoded and calls fast func 0!
+    // func 2: decoded_catches_register(x): bails via cont.new, then enters try_table in Decoded and calls fast func 0!
     let b2 = vec![
-        0x41, 0, 0xd0, 0x70, 0x41, 0, 0xfc, 0x11, 0, // force Decoded frame
+        0xd2, 0, 0xe0, 2, 0x1a, // force Decoded frame via continuation op
         0x02, 0x7f, 0x1f, 0x40, 1, 0x00, 0, 0, // block (i32) { try_table (catch tag 0 -> 0) {
         0x20, 0, 0x10, 0, // call fast func 0 (x)
         0x0b, 0x00, 0x0b, // } unreachable }
@@ -5268,9 +5268,9 @@ fn fast_register_decoded_mixed_try_table_boundary_parity() {
     let wasm = wasm_mod(&[
         sec(1, &type_sec),
         sec(3, &func_sec),
-        sec(4, &tab_sec),
         sec(13, &tag_sec),
         sec(7, &exp_sec),
+        sec(9, &elem_sec),
         sec(10, &code_sec),
     ]);
 
@@ -5283,7 +5283,7 @@ fn fast_register_decoded_mixed_try_table_boundary_parity() {
         let eng = Engine::with_execution_policy(cfg, policy).unwrap();
         let m = eng.compile(&wasm).unwrap();
         if policy == ExecutionPolicy::Register {
-            // func 0 and func 3 compile with zero Bail; func 1 and func 2 contain Bail at table.fill!
+            // func 0 and func 3 compile with zero Bail; func 1 and func 2 contain Bail at cont.new!
             assert!(
                 !get_or_compile_ref(&m, 0)
                     .unwrap()
@@ -6635,4 +6635,253 @@ fn fast_register_host_tail_call_gc_roots_parity() {
     assert_eq!(dec.1, RunOutcome::Returned(vec![]));
     assert_eq!(dec.2, RunOutcome::Returned(vec![Value::I32(42)]));
     assert_eq!(dec.3, RunOutcome::Returned(vec![Value::I32(77)]));
+}
+
+#[test]
+fn fast_register_table_grow_and_fill_zero_bail_parity() {
+    assert_eq!(std::mem::size_of::<RegOp>(), 12);
+
+    // Types:
+    //  0: () -> i32                      (target funcref)
+    //  1: (struct (field i32))           (GC struct for anyref table)
+    //  2: (externref) -> i32             (externref table grow/fill)
+    //  3: () -> i64                      (table64 grow/fill)
+    //  4: (i32, i32) -> ()               (table32 fill bounds tester)
+    //  5: (i64, i64) -> ()               (table64 fill bounds tester)
+    let mut type_sec = vec![6];
+    type_sec.extend_from_slice(&[0x60, 0, 1, 0x7f]); // 0
+    type_sec.extend_from_slice(&[0x5f, 1, 0x7f, 0]); // 1: struct { i32 }
+    type_sec.extend_from_slice(&[0x60, 1, 0x6f, 1, 0x7f]); // 2
+    type_sec.extend_from_slice(&[0x60, 0, 1, 0x7e]); // 3
+    type_sec.extend_from_slice(&[0x60, 2, 0x7f, 0x7f, 0]); // 4
+    type_sec.extend_from_slice(&[0x60, 2, 0x7e, 0x7e, 0]); // 5
+
+    // Functions:
+    //  0: helper () -> i32 = 42
+    //  1: grow_fill_funcref () -> i32
+    //  2: grow_fill_anyref () -> i32
+    //  3: grow_fill_externref (externref) -> i32
+    //  4: grow_fill_table64 () -> i64
+    //  5: fill32_range (dst: i32, len: i32) -> ()
+    //  6: fill64_range (dst: i64, len: i64) -> ()
+    let func_sec = vec![7, 0, 0, 0, 2, 3, 4, 5];
+
+    // Tables:
+    //  0: funcref,   table32, min=1, max=4
+    //  1: anyref,    table32, min=1, max=5
+    //  2: externref, table32, min=0, max=3
+    //  3: funcref,   table64, min=2, max=6 (flags=0x05: mem64/table64 + has_max)
+    let tab_sec = vec![
+        4, // count
+        0x70, 0x01, 1, 4, // t0: funcref [1..4]
+        0x6e, 0x01, 1, 5, // t1: anyref [1..5]
+        0x6f, 0x01, 0, 3, // t2: externref [0..3]
+        0x70, 0x05, 2, 6, // t3: funcref64 [2..6]
+    ];
+
+    // Declarative element segment so `ref.func 0` is valid.
+    let elem_sec = vec![1, 0x03, 0x00, 1, 0];
+
+    let mut exp_sec = vec![6];
+    for (name, idx) in [
+        ("funcref_ops", 1u32),
+        ("anyref_ops", 2),
+        ("externref_ops", 3),
+        ("table64_ops", 4),
+        ("fill32", 5),
+        ("fill64", 6),
+    ] {
+        leb_u32(&mut exp_sec, name.len() as u32);
+        exp_sec.extend_from_slice(name.as_bytes());
+        exp_sec.push(0x00);
+        leb_u32(&mut exp_sec, idx);
+    }
+
+    // func 0: () -> 42
+    let f0 = vec![0x41, 42];
+
+    // func 1: grow t0 by 2 with (ref.func 0) -> old=1; grow by 2 (exceeds max=4) -> -1;
+    //         fill t0[0..2] with (ref.func 0); fill t0[3..3] (0-len at end) with null;
+    //         call_indirect t0[2] (42) + old (1) + oom (-1) + table.size t0 (3) = 45.
+    let f1 = vec![
+        0xd2, 0, 0x41, 2, 0xfc, 0x0f, 0, // table.grow 0 (ref.func 0, 2) -> 1
+        0x21, 0, // local 0 = 1
+        0xd0, 0x70, 0x41, 2, 0xfc, 0x0f, 0, // table.grow 0 (null, 2) -> -1 (OOM max=4)
+        0x21, 1, // local 1 = -1
+        0x41, 0, 0xd2, 0, 0x41, 2, 0xfc, 0x11, 0, // table.fill 0 (dst=0, ref.func 0, len=2)
+        0x41, 3, 0xd0, 0x70, 0x41, 0, 0xfc, 0x11, 0, // table.fill 0 (dst=3, null, len=0)
+        0x41, 2, 0x11, 0, 0, // call_indirect type 0 table 0 idx 2 -> 42
+        0x20, 0, 0x6a, // + 1
+        0x20, 1, 0x6a, // + (-1)
+        0xfc, 0x10, 0, 0x6a, // + table.size 0 (3)
+    ];
+
+    // func 2: anyref table with GcRef (struct 1) and i31!
+    //         grow t1 by 2 with struct.new 1 (55) -> old=1;
+    //         fill t1[0..2] with ref.i31(19);
+    //         read struct field from t1[2] (55) + i31.get_s(t1[1]) (19) + old (1) = 75.
+    let f2 = vec![
+        0x41, 55, 0xfb, 0x00, 1, // struct.new 1 (55)
+        0x41, 2, 0xfc, 0x0f, 1, // table.grow 1 -> 1
+        0x21, 0, // local 0 = 1
+        0x41, 0, 0x41, 19, 0xfb, 0x1c, 0x41, 2, 0xfc, 0x11, 1, // table.fill 1 (0, i31(19), 2)
+        0x41, 2, 0x25, 1, 0xfb, 0x17, 1, 0xfb, 0x02, 1,
+        0, // struct.get 1 0 (ref.cast 1 (table.get 1 2)) = 55
+        0x41, 1, 0x25, 1, 0xfb, 0x17, 0x6c, 0xfb,
+        0x1d, // i31.get_s (ref.cast i31 (table.get 1 1)) = 19
+        0x6a, 0x20, 0, 0x6a, // + 1 = 75
+    ];
+
+    // func 3: (e: externref) -> i32:
+    //         grow t2 by 2 with e -> 0; grow by 2 (exceeds max=3) -> -1;
+    //         fill t2[0..1] with null; return (ref.is_null t2[0]) * 10 + (ref.is_null t2[1]) * 100 + old + oom
+    let f3 = vec![
+        0x20, 0, 0x41, 2, 0xfc, 0x0f, 2, // table.grow 2 (e, 2) -> 0
+        0x21, 1, // local 1 = 0
+        0x20, 0, 0x41, 2, 0xfc, 0x0f, 2, // table.grow 2 (e, 2) -> -1
+        0x21, 2, // local 2 = -1
+        0x41, 0, 0xd0, 0x6f, 0x41, 1, 0xfc, 0x11, 2, // table.fill 2 (0, null, 1)
+        0x41, 0, 0x25, 2, 0xd1, 0x41, 10, 0x6c, // is_null(t2[0]) * 10 = 10
+        0x41, 1, 0x25, 2, 0xd1, 0x41, 100, 0x6c, 0x6a, // + is_null(t2[1]) * 100 = 0
+        0x20, 1, 0x6a, 0x20, 2, 0x6a, // + 0 + (-1) = 9
+    ];
+
+    // func 4: table64 grow & fill!
+    //         grow t3 by 3 with ref.func 0 -> 2i64; grow by 2 (max=6) -> -1i64;
+    //         fill t3[0..2] with ref.func 0; fill t3[5..5] (0-len at end) with null;
+    //         call_indirect t3[4] (42) as i64 + old (2) + oom (-1) + table.size t3 (5) = 48i64.
+    let f4 = vec![
+        0xd2, 0, 0x42, 3, 0xfc, 0x0f, 3, // table.grow 3 (ref.func 0, 3i64) -> 2i64
+        0x21, 0, // local 0 = 2
+        0xd0, 0x70, 0x42, 2, 0xfc, 0x0f, 3, // table.grow 3 (null, 2i64) -> -1i64
+        0x21, 1, // local 1 = -1
+        0x42, 0, 0xd2, 0, 0x42, 2, 0xfc, 0x11, 3, // table.fill 3 (0i64, ref.func 0, 2i64)
+        0x42, 5, 0xd0, 0x70, 0x42, 0, 0xfc, 0x11, 3, // table.fill 3 (5i64, null, 0i64)
+        0x42, 4, 0x11, 0, 3,
+        0xac, // i64.extend_i32_s(call_indirect type 0 table 3 idx 4) = 42
+        0x20, 0, 0x7c, // + 2
+        0x20, 1, 0x7c, // + (-1)
+        0xfc, 0x10, 3, 0x7c, // + table.size 3 (5) = 48
+    ];
+
+    // func 5: fill32(dst: i32, len: i32) -> table.fill 0 (dst, null, len)
+    let f5 = vec![0x20, 0, 0xd0, 0x70, 0x20, 1, 0xfc, 0x11, 0];
+
+    // func 6: fill64(dst: i64, len: i64) -> table.fill 3 (dst, null, len)
+    let f6 = vec![0x20, 0, 0xd0, 0x70, 0x20, 1, 0xfc, 0x11, 3];
+
+    let mut code_sec = vec![7];
+    code_sec.extend_from_slice(&body(&[], &f0));
+    code_sec.extend_from_slice(&body(&[(2, 0x7f)], &f1));
+    code_sec.extend_from_slice(&body(&[(1, 0x7f)], &f2));
+    code_sec.extend_from_slice(&body(&[(2, 0x7f)], &f3));
+    code_sec.extend_from_slice(&body(&[(2, 0x7e)], &f4));
+    code_sec.extend_from_slice(&body(&[], &f5));
+    code_sec.extend_from_slice(&body(&[], &f6));
+
+    let wasm = wasm_mod(&[
+        sec(1, &type_sec),
+        sec(3, &func_sec),
+        sec(4, &tab_sec),
+        sec(7, &exp_sec),
+        sec(9, &elem_sec),
+        sec(10, &code_sec),
+    ]);
+
+    let run_case = |policy: ExecutionPolicy, fuel: Option<u64>, max_tab_elems: u64| {
+        let mut cfg = Config {
+            features: FeatureSet::all_phase3_core(),
+            ..Default::default()
+        };
+        cfg.limits.fuel = fuel;
+        cfg.limits.max_table_elements = max_tab_elems;
+        let eng = Engine::with_execution_policy(cfg, policy).unwrap();
+        let m = eng.compile(&wasm).unwrap();
+        if policy == ExecutionPolicy::Register {
+            for b in 0..7 {
+                assert!(is_admitted(&m, b), "body {b} must be admitted");
+                let ff = get_or_compile_ref(&m, b).unwrap();
+                assert!(
+                    !ff.ops.iter().any(|op| matches!(op, RegOp::Bail { .. })),
+                    "table.grow / table.fill body {b} must compile with zero RegOp::Bail"
+                );
+            }
+        }
+        let mut st = Store::new(&eng);
+        let ins = Linker::new(&eng).instantiate(&mut st, &m).unwrap();
+        let ext_val = st.create_extern_ref(1234u32).unwrap();
+        let get_fn = |st: &Store, name: &str| match ins.export(st, name).unwrap() {
+            External::Func(f) => f,
+            _ => panic!(),
+        };
+        let f_func = get_fn(&st, "funcref_ops");
+        let f_any = get_fn(&st, "anyref_ops");
+        let f_ext = get_fn(&st, "externref_ops");
+        let f_t64 = get_fn(&st, "table64_ops");
+        let f_fill32 = get_fn(&st, "fill32");
+        let f_fill64 = get_fn(&st, "fill64");
+
+        let norm = |r: crate::Result<RunOutcome>| match r {
+            Ok(RunOutcome::Returned(v)) => Ok(v),
+            Ok(_) => panic!("unexpected outcome"),
+            Err(e) => Err((e.kind, e.trap_code, e.message)),
+        };
+
+        let r1 = norm(st.invoke(f_func, &[]));
+        let r2 = norm(st.invoke(f_any, &[]));
+        let r3 = norm(st.invoke(f_ext, &[ext_val]));
+        let r4 = norm(st.invoke(f_t64, &[]));
+        // 0-length fill at exact size (valid) vs OOB 0-length & non-zero fills (must trap!)
+        let r5_ok0 = norm(st.invoke(f_fill32, &[Value::I32(3), Value::I32(0)]));
+        let r5_oob0 = norm(st.invoke(f_fill32, &[Value::I32(4), Value::I32(0)]));
+        let r5_oob = norm(st.invoke(f_fill32, &[Value::I32(2), Value::I32(2)]));
+        let r6_ok0 = norm(st.invoke(f_fill64, &[Value::I64(5), Value::I64(0)]));
+        let r6_oob0 = norm(st.invoke(f_fill64, &[Value::I64(6), Value::I64(0)]));
+        let r6_oob = norm(st.invoke(f_fill64, &[Value::I64(4), Value::I64(3)]));
+        let r6_huge = norm(st.invoke(f_fill64, &[Value::I64(0), Value::I64(-1)]));
+        (
+            r1,
+            r2,
+            r3,
+            r4,
+            r5_ok0,
+            r5_oob0,
+            r5_oob,
+            r6_ok0,
+            r6_oob0,
+            r6_oob,
+            r6_huge,
+            st.current_fuel,
+        )
+    };
+
+    // Unfueled normal run
+    let dec = run_case(ExecutionPolicy::Decoded, None, 1024);
+    let reg = run_case(ExecutionPolicy::Register, None, 1024);
+    assert_eq!(dec, reg);
+    assert_eq!(dec.0, Ok(vec![Value::I32(45)]));
+    assert_eq!(dec.1, Ok(vec![Value::I32(75)]));
+    assert_eq!(dec.2, Ok(vec![Value::I32(9)]));
+    assert_eq!(dec.3, Ok(vec![Value::I64(48)]));
+    assert_eq!(dec.4, Ok(vec![]));
+    assert!(dec.5.is_err());
+    assert!(dec.6.is_err());
+    assert_eq!(dec.7, Ok(vec![]));
+    assert!(dec.8.is_err());
+    assert!(dec.9.is_err());
+    assert!(dec.10.is_err());
+
+    // Tight `max_table_elements` limit causes table.grow to return -1 cleanly
+    let dec_lim = run_case(ExecutionPolicy::Decoded, None, 2);
+    let reg_lim = run_case(ExecutionPolicy::Register, None, 2);
+    assert_eq!(dec_lim, reg_lim);
+
+    // Exact source-level fuel sweep parity across all instructions & traps!
+    for fuel in [0u64, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144] {
+        assert_eq!(
+            run_case(ExecutionPolicy::Decoded, Some(fuel), 1024),
+            run_case(ExecutionPolicy::Register, Some(fuel), 1024),
+            "table.grow/table.fill fuel parity mismatch at fuel={fuel}"
+        );
+    }
 }

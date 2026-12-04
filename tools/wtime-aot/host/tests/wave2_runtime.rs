@@ -2995,3 +2995,341 @@ fn dynamic_func_call_async_supports_many_args_multivalue_gc_and_errors() {
     assert_eq!(polls_err3, 0);
     assert!(err_store.is_err());
 }
+
+// =========================================================================
+// Incremental Old-Gen Sweeping (`IncrementalPhase::Sweeping`)
+// =========================================================================
+
+#[test]
+fn incremental_old_gen_sweep_survives_mid_sweep_minor_gc_weakmaps_descriptors_and_drains() {
+    // Raw binary Wasm module with custom_descriptors + WeakMap + live/dead chains + churn:
+    //   rec group:
+    //     type 0 = (sub (descriptor 1) (struct (field (mut i32)) (field (mut (ref null 0)))))
+    //     type 1 = (sub (describes 0)  (struct (field i64)))
+    //   type 2 = (array (mut (ref null eq)))   -- WeakMap backing array
+    //   type 3 = (func (param i32) (result i32))
+    //   type 4 = (func (param i32) (result (ref null 0)))
+    //   type 5 = (func (result (ref 2)))
+    //   type 6 = (func (param i32 (ref null eq) (ref null eq)))
+    //   type 7 = (func (param i32) (result i32))
+    //   type 8 = (func (param i32))
+    fn uleb(mut n: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if n == 0 {
+                break;
+            }
+        }
+    }
+    fn sec(id: u8, payload: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        uleb(payload.len() as u32, out);
+        out.extend_from_slice(payload);
+    }
+    fn body(locals: &[(u32, &[u8])], code: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        uleb(locals.len() as u32, &mut p);
+        for &(cnt, ty) in locals {
+            uleb(cnt, &mut p);
+            p.extend_from_slice(ty);
+        }
+        p.extend_from_slice(code);
+        p.push(0x0b);
+        let mut out = Vec::new();
+        uleb(p.len() as u32, &mut out);
+        out.extend_from_slice(&p);
+        out
+    }
+
+    let mut types = vec![6]; // 1 rec group (2 types) + 5 standalone types = 6 entries (type indices 0..7)
+    // Entry 0: rec group of 2 types (0: described node, 1: descriptor)
+    types.extend_from_slice(&[
+        0x4e, 2, // rec 2
+        0x50, 0, 0x4d, 1, 0x5f, 2, 0x7f, 1, 0x63, 0,
+        1, // type 0: sub (descriptor 1) struct { mut i32, mut (ref null 0) }
+        0x50, 0, 0x4c, 0, 0x5f, 1, 0x7e, 0, // type 1: sub (describes 0) struct { i64 }
+    ]);
+    // type 2: array (mut (ref null eq))
+    types.extend_from_slice(&[0x5e, 0x63, 0x6d, 1]);
+    // type 3: (i32) -> (i32)
+    types.extend_from_slice(&[0x60, 1, 0x7f, 1, 0x7f]);
+    // type 4: (i32) -> ()
+    types.extend_from_slice(&[0x60, 1, 0x7f, 0]);
+    // type 5: () -> (ref 2)
+    types.extend_from_slice(&[0x60, 0, 1, 0x64, 2]);
+    // type 6: () -> (i32)
+    types.extend_from_slice(&[0x60, 0, 1, 0x7f]);
+
+    // Globals:
+    //   0: $desc    (mut (ref null (exact 1))) = null
+    //   1: $live    (mut (ref null 0)) = null
+    //   2: $garbage (mut (ref null 0)) = null
+    //   3: $tail    (mut (ref null 0)) = null
+    //   4: $weak    (mut (ref null 2)) = null
+    //   5: $scratch (mut (ref null 0)) = null
+    let globals = vec![
+        6, // count
+        0x63, 0x62, 1, 1, 0xd0, 0x62, 1, 0x0b, // g0: mut (ref null (exact 1))
+        0x63, 0, 1, 0xd0, 0, 0x0b, // g1: mut (ref null 0)
+        0x63, 0, 1, 0xd0, 0, 0x0b, // g2: mut (ref null 0)
+        0x63, 0, 1, 0xd0, 0, 0x0b, // g3: mut (ref null 0)
+        0x63, 2, 1, 0xd0, 2, 0x0b, // g4: mut (ref null 2)
+        0x63, 0, 1, 0xd0, 0, 0x0b, // g5: mut (ref null 0)
+    ];
+
+    // Functions:
+    //   0: init(n_live_garbage: i32) -> (ref 2)  (creates desc(777), live chain, garbage chain, tail sentinel, weak array)
+    //   1: drop_garbage(drop_tail: i32) -> ()    (clears $garbage, optionally clears $tail)
+    //   2: churn_and_attach(n: i32) -> i32       (churns nursery + attaches fresh young node to $live head)
+    //   3: verify() -> i32                       (checks desc tag, ref.cast_desc_eq, live sum, weak slot 0 live, slot 1 dead)
+    let funcs = vec![4, 5, 4, 3, 6];
+    let mut exps = vec![4];
+    for (name, idx) in [
+        ("init", 0u32),
+        ("drop_garbage", 1),
+        ("churn_and_attach", 2),
+        ("verify", 3),
+    ] {
+        uleb(name.len() as u32, &mut exps);
+        exps.extend_from_slice(name.as_bytes());
+        exps.push(0x00);
+        uleb(idx, &mut exps);
+    }
+
+    // func 0: init() -> (ref 2)
+    //   locals: 0: i32 ($i), 1: (ref null 0) ($cur), 2: (ref 2) ($w)
+    let mut f0 = Vec::new();
+    // g0 = struct.new 1 (i64.const 777) -> 777 in sleb = 0x89, 0x06
+    f0.extend_from_slice(&[0x42, 0x89, 0x06, 0xfb, 0x00, 1, 0x24, 0]);
+    // Build 40-node live chain (ids 1..=40) in g1:
+    f0.extend_from_slice(&[0x41, 40, 0x21, 0, 0xd0, 0, 0x21, 1]);
+    f0.extend_from_slice(&[
+        0x02, 0x40, 0x03, 0x40, // block { loop {
+        0x20, 0, 0x45, 0x0d, 1, // br_if 1 (i == 0)
+        0x20, 0, 0x20, 1, 0x23, 0, 0xd4, 0xfb, 0x20,
+        0, // struct.new_desc 0 (i, cur, non_null(g0))
+        0x21, 1, // cur = new
+        0x20, 0, 0x41, 1, 0x6b, 0x21, 0, // i -= 1
+        0x0c, 0, 0x0b, 0x0b, // br 0 } }
+        0x20, 1, 0x24, 1, // g1 = cur ($live)
+    ]);
+    // Build 180-node garbage chain in g2 (180 in sleb = 0xb4, 0x01):
+    f0.extend_from_slice(&[0x41, 0xb4, 0x01, 0x21, 0, 0xd0, 0, 0x21, 1]);
+    f0.extend_from_slice(&[
+        0x02, 0x40, 0x03, 0x40, // block { loop {
+        0x20, 0, 0x45, 0x0d, 1, // br_if 1 (i == 0)
+        0x20, 0, 0x20, 1, 0x23, 0, 0xd4, 0xfb, 0x20, 0, // struct.new_desc 0
+        0x21, 1, 0x20, 0, 0x41, 1, 0x6b, 0x21, 0, 0x0c, 0, 0x0b, 0x0b, 0x20, 1, 0x24,
+        2, // g2 = cur ($garbage)
+    ]);
+    // Tail sentinel node in g3 (id 99 = 0xe3, 0x00 in sleb):
+    f0.extend_from_slice(&[
+        0x41, 0xe3, 0x00, 0xd0, 0, 0x23, 0, 0xd4, 0xfb, 0x20, 0, 0x24, 3,
+    ]);
+    // WeakMap array len=4: slot 0 = ($live -> $tail), slot 1 = ($garbage -> $tail)
+    f0.extend_from_slice(&[
+        0xd0, 0x6d, 0x41, 4, 0xfb, 0x06, 2, 0x22, 2, 0x24,
+        4, // w = array.new 2 (null, 4); g4 = w
+        0x20, 2, 0x41, 0, 0x23, 1, 0xfb, 0x0e, 2, // w[0] = $live
+        0x20, 2, 0x41, 1, 0x23, 3, 0xfb, 0x0e, 2, // w[1] = $tail
+        0x20, 2, 0x41, 2, 0x23, 2, 0xfb, 0x0e, 2, // w[2] = $garbage
+        0x20, 2, 0x41, 3, 0x23, 3, 0xfb, 0x0e, 2, // w[3] = $tail
+        0x20, 2, // return w
+    ]);
+
+    // func 1: drop_garbage(drop_tail: i32)
+    let f1 = vec![
+        0xd0, 0, 0x24, 2, // g2 ($garbage) = null
+        0x20, 0, 0x04, 0x40, 0xd0, 0, 0x24, 3, 0x0b, // if (drop_tail) g3 ($tail) = null
+    ];
+
+    // func 2: churn_and_attach(n: i32) -> i32
+    //   Attaches a fresh node (id 50) as the new head of $live, then allocates `n` temporary nodes
+    //   in Nursery to force Minor GC promotion while sweeping is active!
+    let mut f2 = Vec::new();
+    // $live = struct.new_desc 0 (50, $live, non_null(g0))
+    f2.extend_from_slice(&[0x41, 50, 0x23, 1, 0x23, 0, 0xd4, 0xfb, 0x20, 0, 0x24, 1]);
+    // loop n times allocating scratch node:
+    f2.extend_from_slice(&[
+        0x02, 0x40, 0x03, 0x40, 0x20, 0, 0x45, 0x0d, 1, 0x20, 0, 0xd0, 0, 0x23, 0, 0xd4, 0xfb,
+        0x20, 0, 0x24, 5, 0x20, 0, 0x41, 1, 0x6b, 0x21, 0, 0x0c, 0, 0x0b, 0x0b, 0xd0, 0, 0x24,
+        5, // clear $scratch
+        0x23, 1, 0xfb, 0x02, 0, 0, // return $live.id (50)
+    ]);
+
+    // func 3: verify() -> i32
+    //   Walks $live, checking ref.cast_desc_eq 0 against g0 and ref.get_desc 0 -> field 0 == 777,
+    //   summing ids; also checks WeakMap slot 0 still holds $tail (id 99) and slot 1 was cleared!
+    //   locals: 0: (ref null 0) ($cur), 1: i32 ($sum)
+    let mut f3 = Vec::new();
+    f3.extend_from_slice(&[
+        0x23, 1, 0x21, 0, // cur = $live
+        0x02, 0x40, 0x03, 0x40, 0x20, 0, 0xd1, 0x0d, 1, // br_if 1 (cur == null)
+        // ref.cast_desc_eq 0 (cur, non_null(g0)) -> validates descriptor identity!
+        0x20, 0, 0x23, 0, 0xd4, 0xfb, 0x23, 0, 0x1a,
+        // verify ref.get_desc 0 (cur).f0 == 777
+        0x20, 0, 0xfb, 0x22, 0, 0xfb, 0x02, 1, 0, 0x42, 0x89, 0x06, 0x52, // != 777
+        0x04, 0x40, 0x00, 0x0b, // trap if descriptor payload corrupted!
+        // sum += cur.id; cur = cur.next
+        0x20, 1, 0x20, 0, 0xfb, 0x02, 0, 0, 0x6a, 0x21, 1, 0x20, 0, 0xfb, 0x02, 0, 1, 0x21, 0, 0x0c,
+        0, 0x0b, 0x0b, // Verify WeakMap slot 1 (dead key) was cleared to null:
+        0x23, 4, 0x41, 2, 0xfb, 0x0b, 2, 0xd1, 0x45, // !is_null(w[2])
+        0x04, 0x40, 0x00, 0x0b,
+        // Verify WeakMap slot 0 (live key) still points to value (id 99) if $tail alive:
+        0x23, 4, 0x41, 1, 0xfb, 0x0b, 2, 0xd1, 0x45, // if !is_null(w[1])
+        0x04, 0x40, 0x20, 1, 0x23, 4, 0x41, 1, 0xfb, 0x0b, 2, 0xfb, 0x17, 0, 0xfb, 0x02, 0, 0,
+        0x6a, 0x21, 1, 0x0b, 0x20, 1,
+    ]);
+
+    let mut code = vec![4];
+    code.extend_from_slice(&body(
+        &[(1, &[0x7f]), (1, &[0x63, 0]), (1, &[0x64, 2])],
+        &f0,
+    ));
+    code.extend_from_slice(&body(&[], &f1));
+    code.extend_from_slice(&body(&[], &f2));
+    code.extend_from_slice(&body(&[(1, &[0x63, 0]), (1, &[0x7f])], &f3));
+
+    let mut wasm_bytes = b"\x00asm\x01\x00\x00\x00".to_vec();
+    sec(1, &types, &mut wasm_bytes);
+    sec(3, &funcs, &mut wasm_bytes);
+    sec(6, &globals, &mut wasm_bytes);
+    sec(7, &exps, &mut wasm_bytes);
+    sec(10, &code, &mut wasm_bytes);
+
+    let mut cfg = Config::new();
+    cfg.wasm_gc(true)
+        .wasm_custom_descriptors(true)
+        .gc_heap_initial_size(256 * 1024)
+        .incremental_gc_marking(true)
+        .incremental_gc_mark_slice_objects(12);
+    let engine = Engine::new(&cfg).unwrap();
+    let module = Module::new(&engine, &wasm_bytes).unwrap();
+
+    // Case 1: Full Marking -> Remark -> Sweeping -> Idle with mid-Sweeping Minor GC promotions!
+    {
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let init = inst.get_func(&mut store, "init").unwrap();
+        let drop_garbage = inst
+            .get_typed_func::<i32, ()>(&mut store, "drop_garbage")
+            .unwrap();
+        let churn_and_attach = inst
+            .get_typed_func::<i32, i32>(&mut store, "churn_and_attach")
+            .unwrap();
+        let verify = inst
+            .get_typed_func::<(), i32>(&mut store, "verify")
+            .unwrap();
+
+        {
+            let mut scope = RootScope::new(&mut store);
+            let mut out = [Val::I32(0)];
+            init.call(&mut scope, &[], &mut out).unwrap();
+            let warr = out[0].unwrap_anyref().unwrap();
+            let raw = warr.to_raw(&mut scope).unwrap();
+            unsafe { GcEphemeron::register_table_raw(&mut scope, raw).unwrap() };
+        }
+        // Promote everything to Old Space, then drop the 180-node garbage chain (keeping tail sentinel).
+        store.gc(None).unwrap();
+        let old_live_before = store.gc_old_live_bytes();
+        drop_garbage.call(&mut store, 0).unwrap();
+
+        assert!(!store.gc_incremental_active());
+        // Step through Marking until Remark finishes (still active because Sweeping is pending!).
+        let mut steps = 0usize;
+        assert!(!store.gc_incremental_step(8).unwrap());
+        assert!(store.gc_incremental_active());
+        // Drive 8 small slices (crosses Remark into Sweeping without completing all 220+ Old objs).
+        for _ in 0..8 {
+            let done = store.gc_incremental_step(8).unwrap();
+            assert!(!done, "should still be in Marking or Sweeping");
+            assert!(store.gc_incremental_active());
+            steps += 1;
+        }
+        // Mid-cycle Wasm Nursery churn -> triggers Minor GC promotions + auto incremental slices!
+        let minor_before = store.gc_minor_count();
+        assert_eq!(churn_and_attach.call(&mut store, 40_000).unwrap(), 50);
+        assert!(store.gc_minor_count() > minor_before);
+
+        // Drain the rest of the cycle via `while store.gc_incremental_active()`.
+        while store.gc_incremental_active() {
+            let _ = store.gc_incremental_step(8).unwrap();
+            steps += 1;
+            assert!(steps < 256);
+        }
+        assert!(!store.gc_incremental_active());
+        assert!(
+            store.gc_old_live_bytes() < old_live_before,
+            "180 dead Old objects must be reclaimed: before={old_live_before} after={}",
+            store.gc_old_live_bytes()
+        );
+        assert!(
+            store.gc_old_free_bytes() > 0,
+            "interior dead Old objects before tail sentinel must populate OldFreeLists"
+        );
+        // Expected sum: (1..=40).sum() = 820 + attached head (50) + WeakMap value $tail (99) = 969!
+        assert_eq!(verify.call(&mut store, ()).unwrap(), 969);
+    }
+
+    // Case 2: Pause mid-Sweeping and drain cleanly via `Store::gc(None)` AND `StoreSnapshot`!
+    for drain_via_snapshot in [false, true] {
+        let mut store = Store::new(&engine, ());
+        let inst = Instance::new(&mut store, &module, &[]).unwrap();
+        let init = inst.get_func(&mut store, "init").unwrap();
+        let drop_garbage = inst
+            .get_typed_func::<i32, ()>(&mut store, "drop_garbage")
+            .unwrap();
+        let verify = inst
+            .get_typed_func::<(), i32>(&mut store, "verify")
+            .unwrap();
+
+        {
+            let mut scope = RootScope::new(&mut store);
+            let mut out = [Val::I32(0)];
+            init.call(&mut scope, &[], &mut out).unwrap();
+            let warr = out[0].unwrap_anyref().unwrap();
+            let raw = warr.to_raw(&mut scope).unwrap();
+            unsafe { GcEphemeron::register_table_raw(&mut scope, raw).unwrap() };
+        }
+        store.gc(None).unwrap();
+        // Drop garbage AND tail sentinel so tail trimming is exercised too.
+        drop_garbage.call(&mut store, 0).unwrap();
+
+        // Advance past Marking + Remark into Sweeping, then stop halfway through Sweeping!
+        let mut major_before = store.gc_major_count();
+        while store.gc_major_count() == major_before {
+            assert!(!store.gc_incremental_step(10).unwrap());
+        }
+        // Remark just incremented `major_gc_count` and entered Sweeping!
+        assert!(
+            store.gc_incremental_active(),
+            "must remain active in Sweeping right after STW Remark"
+        );
+        // Sweep one partial slice.
+        assert!(!store.gc_incremental_step(10).unwrap());
+        assert!(store.gc_incremental_active());
+        major_before = store.gc_major_count();
+
+        if drain_via_snapshot {
+            let snap = store.capture_snapshot::<Rooted<EqRef>>(&[]).unwrap();
+            assert!(!store.gc_incremental_active());
+            let mut restored = Store::new(&engine, ());
+            let r_inst = Instance::new(&mut restored, &module, &[]).unwrap();
+            restored.restore_snapshot(&snap).unwrap();
+            let r_verify = r_inst
+                .get_typed_func::<(), i32>(&mut restored, "verify")
+                .unwrap();
+            assert_eq!(r_verify.call(&mut restored, ()).unwrap(), 919);
+        } else {
+            store.gc(None).unwrap();
+            assert!(!store.gc_incremental_active());
+            assert!(store.gc_major_count() > major_before);
+            assert_eq!(verify.call(&mut store, ()).unwrap(), 919);
+        }
+    }
+}

@@ -700,8 +700,8 @@ fn fast_register_hardened_features_differential_fuzzer() {
                 let engine = Engine::with_execution_policy(cfg, policy).unwrap();
                 let module = engine.compile(&wasm).unwrap();
                 if policy == ExecutionPolicy::Register {
-                    // f1, f2 (tail-call chain) and f4 (all new bulk mem/table ops!) MUST be natively admitted!
-                    for bi in [1usize, 2, 4] {
+                    // f1, f2 (tail-call chain), f3 (table.grow/fill + try_table!), and f4 (bulk mem/table ops) MUST be natively admitted!
+                    for bi in [1usize, 2, 3, 4] {
                         assert!(
                             is_admitted(&module, bi),
                             "hardened fuzz seed {seed_idx} body {bi} must be admitted"

@@ -3214,6 +3214,45 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     arg_idx,
                 });
             }
+            0xfc0f => {
+                // table.grow table
+                let Immediate::Index(table) = insn.immediate else {
+                    return None;
+                };
+                let is64 = declared_table(module, table)?.index_type == IndexType::I64;
+                let ty = if is64 { FastType::I64 } else { FastType::I32 };
+                let delta_v = vstack.pop()?;
+                let val_v = vstack.pop()?;
+                let (VVal::Slot(r_val) | VVal::Local(r_val)) = val_v.src else {
+                    return None;
+                };
+                let r_delta = mat(
+                    delta_v.src,
+                    slot_top(&vstack),
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                let (dst, consumed, is_tee) =
+                    try_direct_local_dst(pc, cur_block_ops, &mut vstack, &mut ops, ty);
+                ops.push(RegOp::TableGrow {
+                    dst,
+                    val: r_val,
+                    delta: r_delta,
+                    table,
+                });
+                finish_dst(
+                    dst,
+                    consumed,
+                    is_tee,
+                    ty,
+                    &mut vstack,
+                    &mut max_slots,
+                    &mut max_ref_slots,
+                    &mut cur_block_ops,
+                    &mut pc,
+                );
+            }
             0xfc10 => {
                 // table.size table
                 let Immediate::Index(table) = insn.immediate else {
@@ -3235,6 +3274,34 @@ pub(crate) fn compile_fast(module: &Module, body: usize) -> Option<Arc<FastFunct
                     &mut cur_block_ops,
                     &mut pc,
                 );
+            }
+            0xfc11 => {
+                // table.fill table
+                let Immediate::Index(table) = insn.immediate else {
+                    return None;
+                };
+                let len_v = vstack.pop()?;
+                let val_v = vstack.pop()?;
+                let dst_v = vstack.pop()?;
+                let (VVal::Slot(r_val) | VVal::Local(r_val)) = val_v.src else {
+                    return None;
+                };
+                let base_tmp = slot_top(&vstack);
+                let r_dst = mat(dst_v.src, base_tmp, &mut max_slots, &mut ops, &mut consts);
+                let r_len = mat(
+                    len_v.src,
+                    base_tmp + 1,
+                    &mut max_slots,
+                    &mut ops,
+                    &mut consts,
+                );
+                ops.push(RegOp::TableFill {
+                    dst: r_dst,
+                    val: r_val,
+                    len: r_len,
+                    table,
+                    src_off,
+                });
             }
             0xfc13..=0xfc16 => {
                 // wide-arithmetic: i64.add128, i64.sub128, i64.mul_wide_s, i64.mul_wide_u

@@ -422,7 +422,7 @@ pub(super) fn is_supported_op(module: &Module, insn: &crate::Instruction) -> boo
             };
             declared_table(module, dst_tbl).is_some() && declared_table(module, src_tbl).is_some()
         }
-        0xfc10 => {
+        0xfc0f | 0xfc10 | 0xfc11 => {
             let Immediate::Index(tbl) = insn.immediate else {
                 return false;
             };

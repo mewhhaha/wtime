@@ -4,9 +4,9 @@
 use super::NURSERY_RESERVE_BYTES;
 use super::{
     ARENA_TOTAL_BYTES, CARD_BYTES, CARD_SHIFT, CARD_TABLE_OFFSET, ExternArenaSlot, FREE_LIST_BINS,
-    GC_ADDR_RANGE_BYTES, GC_HDR_KIND_FREE, GcHeap, HostRootSlot, NURSERY_OFFSET, OLD_A_OFFSET,
-    OLD_B_OFFSET, OLD_SPACE_CARDS_BYTES, OldFreeLists, SEMI_SPACE_RESERVE_BYTES, SPACE_START_PAD,
-    StoreExnBox, encode_free_block_hdr, page_extent, record_card_first_obj_min,
+    GC_ADDR_RANGE_BYTES, GC_HDR_KIND_FREE, GcHeap, HostRootSlot, IncrementalPhase, NURSERY_OFFSET,
+    OLD_A_OFFSET, OLD_B_OFFSET, OLD_SPACE_CARDS_BYTES, OldFreeLists, SEMI_SPACE_RESERVE_BYTES,
+    SPACE_START_PAD, StoreExnBox, encode_free_block_hdr, page_extent, record_card_first_obj_min,
 };
 
 use crate::abi::{StoreState, decode_host_extern_slot, encode_host_extern_raw};
@@ -339,8 +339,13 @@ impl GcHeap {
             weak_refs_may_have_young: false,
             ephemerons_may_have_young: false,
             exn_objects_may_have_young: false,
+            inc_phase: IncrementalPhase::Idle,
             mark_phase_active: false,
             inc_mark_old_is_b: false,
+            inc_sweep_cursor: 0,
+            inc_sweep_end: 0,
+            inc_sweep_card_cleared_upto: 0,
+            inc_sweep_slices_completed: 0,
             inc_mark_stack: Vec::new(),
             satb_buffer: Vec::new(),
             inc_dirty_cards: Vec::new(),
@@ -694,8 +699,14 @@ impl GcHeap {
         }
     }
 
+    /// Returns `true` when an incremental Major GC cycle is active (`Marking` or `Sweeping`).
+    #[inline]
+    pub(crate) fn is_incremental_active(&self) -> bool {
+        self.inc_phase != IncrementalPhase::Idle
+    }
+
     /// Disarms any active incremental GC write-watch (restoring Old Space pages to RW) and clears
-    /// all in-progress incremental marking state cleanly.
+    /// all in-progress incremental marking/sweeping state cleanly.
     pub(crate) fn abort_incremental_mark(&mut self) {
         if let Some(slot_idx) = self.inc_write_watch_slot.take() {
             let old_start = self.old_space_start(self.inc_mark_old_is_b);
@@ -707,7 +718,11 @@ impl GcHeap {
             }
         }
         self.inc_write_watch_len = 0;
+        self.inc_phase = IncrementalPhase::Idle;
         self.mark_phase_active = false;
+        self.inc_sweep_cursor = 0;
+        self.inc_sweep_end = 0;
+        self.inc_sweep_card_cleared_upto = 0;
         self.inc_mark_stack.clear();
         self.satb_buffer.clear();
         self.inc_dirty_cards.clear();

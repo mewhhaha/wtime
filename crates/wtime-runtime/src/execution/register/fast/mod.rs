@@ -441,6 +441,12 @@ enum InnerExit {
         dst: u16,
         table: u32,
     },
+    TableGrow {
+        dst: u16,
+        val: crate::RefValue,
+        delta: u64,
+        table: u32,
+    },
     AtomicSlow {
         op: u8,
         dst: u16,

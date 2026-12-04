@@ -1290,6 +1290,22 @@ pub(super) enum RegOp {
         table: u32,
         src_off: u8,
     },
+    /// `table.grow table`: grows `table` by `regs[delta]` elements initialized to `refs[val]`,
+    /// writing old length (or `-1` on failure) into `regs[dst]`.
+    TableGrow {
+        dst: u16,
+        val: u16,
+        delta: u16,
+        table: u32,
+    },
+    /// `table.fill table`: fills `regs[len]` slots starting at `regs[dst]` with `refs[val]`.
+    TableFill {
+        dst: u16,
+        val: u16,
+        len: u16,
+        table: u32,
+        src_off: u8,
+    },
     // ---- Fast non-allocating WasmGC operations ----
     /// `ref.i31`: sign-extending 31-bit tag in `refs[dst]`, zero heap access.
     RefI31 {
@@ -1410,4 +1426,4 @@ pub(super) enum RegOp {
     },
 }
 
-const _: () = assert!(std::mem::size_of::<RegOp>() <= 12);
+const _: () = assert!(std::mem::size_of::<RegOp>() == 12);

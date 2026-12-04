@@ -2,9 +2,9 @@
 
 use super::safepoints::{SafepointPcCacheEntry, lookup_safepoint_cached};
 use super::{
-    CARD_BYTES, CARD_SHIFT, GC_HDR_KIND_FREE, HostRootSlot, NURSERY_RESERVE_BYTES, OldFreeLists,
-    SEMI_SPACE_RESERVE_BYTES, SPACE_START_PAD, StoreExnBox, decode_free_block_size, page_extent,
-    record_card_first_obj_min,
+    CARD_BYTES, CARD_SHIFT, GC_HDR_KIND_FREE, HostRootSlot, IncrementalPhase,
+    NURSERY_RESERVE_BYTES, OldFreeLists, SEMI_SPACE_RESERVE_BYTES, SPACE_START_PAD, StoreExnBox,
+    decode_free_block_size, page_extent, record_card_first_obj_min,
 };
 
 use crate::abi::{GcStackChainNode, StoreState, decode_host_extern_slot};
@@ -575,12 +575,18 @@ unsafe fn trace_all_strong_roots<T: GcTracer>(
 }
 
 /// Scans all objects starting in dirty Old Space card `card_idx`.
+///
+/// When `sweep_filter` is `Some((old_base, sweep_cursor, sweep_end, mark_bits))` (i.e. a Minor GC
+/// occurred mid-`IncrementalPhase::Sweeping`), any unmarked dead object in the unswept region
+/// `[sweep_cursor .. sweep_end)` is skipped without reading its fields, because dead objects may
+/// retain stale pre-Remark Nursery pointers.
 #[inline(always)]
 unsafe fn scan_dirty_old_card(
     col: &mut Collector<'_>,
     old_space_start: usize,
     old_alloc_before: u64,
     card_idx: usize,
+    sweep_filter: Option<(u64, u64, u64, &[u64])>,
 ) {
     let first_off = col
         .to_card_first_obj
@@ -592,6 +598,19 @@ unsafe fn scan_dirty_old_card(
         let card_end = (card_start + CARD_BYTES as u64).min(old_alloc_before);
         let mut p = card_start + u64::from(first_off);
         while p < card_end {
+            if let Some((old_base, sweep_cursor, sweep_end, mark_bits)) = sweep_filter
+                && p >= sweep_cursor
+                && p < sweep_end
+            {
+                let hdr = unsafe { *(p as *const u64) };
+                let bit = ((p - old_base) >> 3) as usize;
+                let marked = ((hdr as u32) & 6) != GC_HDR_KIND_FREE
+                    && (mark_bits[bit >> 6] & (1u64 << (bit & 63))) != 0;
+                if !marked {
+                    p += unsafe { object_or_free_size(col.infos, p, hdr) };
+                    continue;
+                }
+            }
             p += unsafe { col.scan_object_fields(p) };
         }
     }
@@ -629,6 +648,16 @@ pub(super) unsafe fn collect_minor_gc(
     let mut scan_worklist = std::mem::take(&mut store.gc.gc_scan_worklist);
     scan_worklist.clear();
     let inc_mark_active = store.gc.mark_phase_active;
+    let sweep_mark_bits = if store.gc.inc_phase == IncrementalPhase::Sweeping {
+        Some((
+            old_base,
+            store.gc.inc_sweep_cursor,
+            store.gc.inc_sweep_end,
+            std::mem::take(&mut store.gc.old_mark_bits),
+        ))
+    } else {
+        None
+    };
     let inc_initial_old_alloc = store.gc.inc_initial_old_alloc;
     let write_watch = store.gc.active_write_watch_view();
     let mut inc_newly_allocated_old = std::mem::take(&mut store.gc.inc_newly_allocated_old);
@@ -684,6 +713,9 @@ pub(super) unsafe fn collect_minor_gc(
     // 2. Scan dirty 512-byte Old Space cards up to `old_alloc_before`:
     //    64-card (32 KiB) OR-reduction skips clean chunks at full SIMD/word speed, and
     //    non-zero 8-byte words clear all 8 cards in one store and iterate only dirty lanes.
+    let sweep_filter = sweep_mark_bits
+        .as_ref()
+        .map(|(ob, cur, end, bits)| (*ob, *cur, *end, bits.as_slice()));
     if old_alloc_before > old_base {
         let old_card_dirty_limit =
             (((old_alloc_before as usize) - old_space_start) + CARD_BYTES - 1) >> CARD_SHIFT;
@@ -722,6 +754,7 @@ pub(super) unsafe fn collect_minor_gc(
                                 old_space_start,
                                 old_alloc_before,
                                 c + lane,
+                                sweep_filter,
                             );
                         }
                     }
@@ -741,7 +774,13 @@ pub(super) unsafe fn collect_minor_gc(
                         inc_dirty_cards_local.push(c + lane);
                     }
                     unsafe {
-                        scan_dirty_old_card(&mut col, old_space_start, old_alloc_before, c + lane);
+                        scan_dirty_old_card(
+                            &mut col,
+                            old_space_start,
+                            old_alloc_before,
+                            c + lane,
+                            sweep_filter,
+                        );
                     }
                 }
             }
@@ -754,7 +793,13 @@ pub(super) unsafe fn collect_minor_gc(
                     inc_dirty_cards_local.push(c);
                 }
                 unsafe {
-                    scan_dirty_old_card(&mut col, old_space_start, old_alloc_before, c);
+                    scan_dirty_old_card(
+                        &mut col,
+                        old_space_start,
+                        old_alloc_before,
+                        c,
+                        sweep_filter,
+                    );
                 }
             }
             c += 1;
@@ -981,6 +1026,9 @@ pub(super) unsafe fn collect_minor_gc(
     let _ = col;
     drop(types_snap);
 
+    if let Some((_, _, _, bits)) = sweep_mark_bits {
+        store.gc.old_mark_bits = bits;
+    }
     store.gc.inc_newly_allocated_old = inc_newly_allocated_old;
     store.gc.old_card_first_obj = card_first_obj;
     store.gc.old_free_lists = old_free_lists;
@@ -1083,10 +1131,10 @@ pub(super) unsafe fn collect_minor_gc(
         }
     }
 
-    // When opt-in incremental marking is enabled and Old-gen occupancy exceeds 50% of cap
-    // (or a marking cycle is already active), amortize one bounded marking slice on Minor GC!
+    // When opt-in incremental marking/sweeping is enabled and Old-gen occupancy exceeds 50% of cap
+    // (or an incremental marking/sweeping cycle is already active), amortize one bounded slice on Minor GC!
     if store.engine.config().incremental_gc_marking
-        && (store.gc.mark_phase_active || store.gc.old_live_bytes > store.gc.old_cap / 2)
+        && (store.gc.is_incremental_active() || store.gc.old_live_bytes > store.gc.old_cap / 2)
     {
         let budget = store.engine.config().incremental_gc_mark_slice_objects;
         let _ = unsafe { incremental_mark_step(store, budget, gc_call_ret_rsp, req_usize as u64) };
@@ -1100,6 +1148,9 @@ pub(crate) unsafe fn compact_for_snapshot(
     store: &mut StoreInner,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
     store.drain_dropped_owned_roots();
+    if store.gc.inc_phase == IncrementalPhase::Sweeping {
+        unsafe { finish_incremental_sweep(store) };
+    }
     store.gc.abort_incremental_mark();
     store.interrupt.restore_all_rw();
     unsafe { collect_major_copying(store, 0, 0, true, false) }
@@ -1749,6 +1800,9 @@ pub(super) unsafe fn collect_major_mark_sweep(
     reclaim_old: bool,
     alloc_in_old: bool,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
+    if store.gc.inc_phase == IncrementalPhase::Sweeping {
+        unsafe { finish_incremental_sweep(store) };
+    }
     let resume_incremental = store.gc.mark_phase_active;
     if resume_incremental {
         store.gc.inc_slices_completed = store.gc.inc_slices_completed.saturating_add(1);
@@ -1761,6 +1815,7 @@ pub(super) unsafe fn collect_major_mark_sweep(
             reclaim_old,
             alloc_in_old,
             resume_incremental,
+            false,
         )
     }
 }
@@ -2061,6 +2116,7 @@ unsafe fn start_incremental_mark(store: &mut StoreInner, gc_call_ret_rsp: u64) {
         store.gc.inc_saved_page_addrs.clear();
     }
 
+    store.gc.inc_phase = IncrementalPhase::Marking;
     store.gc.mark_phase_active = true;
 
     let types_snap = Arc::clone(&store.types_snapshot);
@@ -2114,11 +2170,268 @@ unsafe fn start_incremental_mark(store: &mut StoreInner, gc_call_ret_rsp: u64) {
     store.gc.inc_live_weak_table_set = live_weak_table_set;
 }
 
-/// Advances an incremental tri-color SATB Major GC marking cycle by at most `max_objects`
-/// Old-gen objects.
+#[inline]
+fn clear_sweep_cards_through(
+    card_first_obj: &mut [u16],
+    cleared_upto: &mut usize,
+    card_idx: usize,
+) {
+    while *cleared_upto <= card_idx {
+        if *cleared_upto < card_first_obj.len() {
+            card_first_obj[*cleared_upto] = u16::MAX;
+        }
+        *cleared_upto += 1;
+    }
+}
+
+#[inline]
+fn flush_sweep_free_run(
+    old_free_lists: &mut OldFreeLists,
+    card_first_obj: &mut Vec<u16>,
+    old_space_start: usize,
+    host_page: usize,
+    free_run_start: u64,
+    free_run_bytes: u64,
+    old_live_bytes: &mut usize,
+) {
+    old_free_lists.push(free_run_start, free_run_bytes as usize);
+    record_card_first_obj_min(card_first_obj, old_space_start, free_run_start);
+    *old_live_bytes = old_live_bytes.saturating_sub(free_run_bytes as usize);
+    // Reclaim interior OS pages of large dead holes (>= 64 KiB) without touching
+    // either the 8-byte free header or the adjacent live object.
+    if free_run_bytes >= 64 * 1024 {
+        let p_start = page_extent((free_run_start + 8) as usize);
+        let p_end = ((free_run_start + free_run_bytes) as usize) & !(host_page - 1);
+        if p_end > p_start {
+            unsafe {
+                crate::memory::reset_private_pages(
+                    p_start as *mut std::ffi::c_void,
+                    p_end - p_start,
+                );
+            }
+        }
+    }
+}
+
+/// Sweeps up to `max_objects` Old-gen objects in `[inc_sweep_cursor .. inc_sweep_end)`.
 ///
-/// Returns `Ok(true)` once marking completes and the final STW Remark + in-place sweep finishes,
-/// or `Ok(false)` if additional gray Old-gen objects remain for subsequent slices.
+/// Returns `true` when the entire Old-gen sweep range has completed and transitioned back to
+/// `IncrementalPhase::Idle`, or `false` when more sweep slices remain.
+unsafe fn incremental_sweep_step(store: &mut StoreInner, max_objects: usize) -> bool {
+    if store.gc.inc_phase != IncrementalPhase::Sweeping {
+        return true;
+    }
+    store.interrupt.restore_all_rw();
+    store.sync_type_descs();
+    let types_snap = Arc::clone(&store.types_snapshot);
+
+    let old_is_b = store.gc.inc_mark_old_is_b;
+    debug_assert_eq!(old_is_b, store.gc.old_active_is_b);
+    let old_space_start = store.gc.old_space_start(old_is_b);
+    let old_base = store.gc.old_base(old_is_b);
+    let sweep_end = store.gc.inc_sweep_end;
+    let host_page = crate::memory::host_page_size();
+
+    let mut cur = store.gc.inc_sweep_cursor;
+    let mut cleared_upto = store.gc.inc_sweep_card_cleared_upto;
+    let mut old_live_bytes = store.gc.old_live_bytes;
+    let mut old_free_lists = std::mem::replace(&mut store.gc.old_free_lists, OldFreeLists::new());
+    let mut card_first_obj = std::mem::take(&mut store.gc.old_card_first_obj);
+    let mark_bits = std::mem::take(&mut store.gc.old_mark_bits);
+
+    let mut free_run_start: u64 = 0;
+    let mut free_run_bytes: u64 = 0;
+    let mut swept_objs = 0usize;
+
+    while cur < sweep_end && swept_objs < max_objects {
+        let hdr = unsafe { *(cur as *const u64) };
+        let obj_bytes = unsafe { object_or_free_size(&types_snap, cur, hdr) };
+        let bit = ((cur - old_base) >> 3) as usize;
+        let marked = ((hdr as u32) & 6) != GC_HDR_KIND_FREE
+            && (mark_bits[bit >> 6] & (1u64 << (bit & 63))) != 0;
+
+        let obj_card = ((cur as usize) - old_space_start) >> CARD_SHIFT;
+        clear_sweep_cards_through(&mut card_first_obj, &mut cleared_upto, obj_card);
+
+        if marked {
+            if free_run_bytes > 0 {
+                flush_sweep_free_run(
+                    &mut old_free_lists,
+                    &mut card_first_obj,
+                    old_space_start,
+                    host_page,
+                    free_run_start,
+                    free_run_bytes,
+                    &mut old_live_bytes,
+                );
+                free_run_bytes = 0;
+            }
+            record_card_first_obj_min(&mut card_first_obj, old_space_start, cur);
+        } else {
+            if free_run_bytes == 0 {
+                free_run_start = cur;
+            }
+            free_run_bytes += obj_bytes;
+        }
+        cur += obj_bytes;
+        swept_objs += 1;
+    }
+
+    let finished = cur >= sweep_end;
+    if !finished {
+        // Flush any open dead run at the pause boundary so `[old_base .. cur)` consists solely of
+        // valid live headers and coalesced free blocks, and ensure `cur`'s card starts at `<= cur`.
+        if free_run_bytes > 0 {
+            flush_sweep_free_run(
+                &mut old_free_lists,
+                &mut card_first_obj,
+                old_space_start,
+                host_page,
+                free_run_start,
+                free_run_bytes,
+                &mut old_live_bytes,
+            );
+        }
+        let next_card = ((cur as usize) - old_space_start) >> CARD_SHIFT;
+        if next_card < cleared_upto {
+            record_card_first_obj_min(&mut card_first_obj, old_space_start, cur);
+        }
+
+        drop(types_snap);
+        store.gc.old_mark_bits = mark_bits;
+        store.gc.old_free_lists = old_free_lists;
+        store.gc.old_card_first_obj = card_first_obj;
+        store.gc.old_live_bytes = old_live_bytes;
+        store.gc.inc_sweep_cursor = cur;
+        store.gc.inc_sweep_card_cleared_upto = cleared_upto;
+        store.gc.inc_slices_completed = store.gc.inc_slices_completed.saturating_add(1);
+        store.gc.inc_sweep_slices_completed = store.gc.inc_sweep_slices_completed.saturating_add(1);
+        store.state.gc_alloc_limit = store.gc.nursery_limit();
+        debug_assert_eq!(
+            store.gc.old_live_bytes + store.gc.old_free_lists.total_free_bytes,
+            (store.gc.old_alloc_ptr - old_base) as usize
+        );
+        return false;
+    }
+
+    // Reached `sweep_end`: either trim trailing dead run (if nothing bumped above `sweep_end`
+    // during incremental sweeping) or push it to `old_free_lists`.
+    let bumped_above_sweep = store.gc.old_alloc_ptr > sweep_end;
+    if free_run_bytes > 0 {
+        if !bumped_above_sweep {
+            store.gc.old_alloc_ptr = free_run_start;
+            old_live_bytes = old_live_bytes.saturating_sub(free_run_bytes as usize);
+            let keep_cards = if free_run_start > old_base {
+                (((free_run_start as usize) - old_space_start) + CARD_BYTES - 1) >> CARD_SHIFT
+            } else {
+                0
+            };
+            card_first_obj.truncate(keep_cards);
+            if keep_cards > 0 {
+                let last_c = keep_cards - 1;
+                let off = card_first_obj[last_c];
+                if off != u16::MAX {
+                    let card_start = (old_space_start + (last_c << CARD_SHIFT)) as u64;
+                    if card_start + u64::from(off) >= free_run_start {
+                        card_first_obj[last_c] = u16::MAX;
+                    }
+                }
+            }
+        } else {
+            flush_sweep_free_run(
+                &mut old_free_lists,
+                &mut card_first_obj,
+                old_space_start,
+                host_page,
+                free_run_start,
+                free_run_bytes,
+                &mut old_live_bytes,
+            );
+        }
+    }
+    if bumped_above_sweep {
+        // Ensure `sweep_end` (the first object promoted/allocated above `sweep_end`) is visible in
+        // `card_first_obj` in case sweeping cleared its shared boundary card.
+        record_card_first_obj_min(&mut card_first_obj, old_space_start, sweep_end);
+    }
+
+    drop(types_snap);
+    store.gc.old_mark_bits = mark_bits;
+    store.gc.old_free_lists = old_free_lists;
+    store.gc.old_card_first_obj = card_first_obj;
+    store.gc.old_live_bytes = old_live_bytes;
+    store.gc.inc_sweep_cursor = 0;
+    store.gc.inc_sweep_end = 0;
+    store.gc.inc_sweep_card_cleared_upto = 0;
+    store.gc.inc_phase = IncrementalPhase::Idle;
+    store.gc.mark_phase_active = false;
+    store.gc.inc_slices_completed = store.gc.inc_slices_completed.saturating_add(1);
+    store.gc.inc_sweep_slices_completed = store.gc.inc_sweep_slices_completed.saturating_add(1);
+
+    debug_assert_eq!(
+        store.gc.old_live_bytes + store.gc.old_free_lists.total_free_bytes,
+        (store.gc.old_alloc_ptr - old_base) as usize
+    );
+
+    // Release freed physical tail pages above `old_alloc_ptr` and shrink `old_cap` if oversized.
+    let final_end = store.gc.old_alloc_ptr;
+    let active_commit = *store.gc.old_commit_mut(old_is_b);
+    let used_aligned = page_extent((final_end as usize) - old_space_start);
+    if active_commit > used_aligned && active_commit - used_aligned >= 64 * 1024 {
+        unsafe {
+            crate::memory::reset_private_pages(
+                (old_space_start + used_aligned) as *mut std::ffi::c_void,
+                active_commit - used_aligned,
+            );
+        }
+        let dirty_slot = store.gc.old_dirty_mut(old_is_b);
+        *dirty_slot = (*dirty_slot).min(used_aligned);
+    }
+
+    let heap_cap_usize = store.gc.heap_cap;
+    let old_span = (final_end - old_base) as usize;
+    let live_bytes = store.gc.old_live_bytes;
+    let nursery_init = store.gc.nursery_init_cap.min(heap_cap_usize);
+    let cur_old_cap = store.gc.old_cap;
+    let old_goal = live_bytes
+        .saturating_mul(2)
+        .max(live_bytes.saturating_add(nursery_init))
+        .max(old_span)
+        .max(store.gc.init_cap)
+        .min(heap_cap_usize);
+    if cur_old_cap > store.gc.init_cap
+        && live_bytes.saturating_mul(4) < cur_old_cap
+        && old_goal <= cur_old_cap / 2
+    {
+        let shrunk_cap = ((old_goal.max(old_span) + 4095) & !4095).min(cur_old_cap);
+        if shrunk_cap < cur_old_cap {
+            let shrunk_commit = page_extent(SPACE_START_PAD + shrunk_cap);
+            store.gc.shrink_old_space(old_is_b, shrunk_commit);
+            store.gc.old_cap = shrunk_cap;
+        }
+    }
+
+    store.state.gc_alloc_limit = store.gc.nursery_limit();
+    true
+}
+
+/// Drains any pending `IncrementalPhase::Sweeping` slices to completion synchronously.
+pub(super) unsafe fn finish_incremental_sweep(store: &mut StoreInner) {
+    if store.gc.inc_phase == IncrementalPhase::Sweeping {
+        let done = unsafe { incremental_sweep_step(store, usize::MAX) };
+        debug_assert!(done);
+    }
+}
+
+/// Advances an incremental tri-color SATB Major GC marking or sweeping cycle by at most
+/// `max_objects` Old-gen objects.
+///
+/// Lifecycle:
+/// - `Idle` -> starts marking (`Marking`) and marks up to `max_objects` gray objects;
+/// - `Marking` -> marks up to `max_objects` gray objects; once drained, runs STW Remark and
+///   transitions to `Sweeping` (without stop-the-world full-heap sweep);
+/// - `Sweeping` -> sweeps up to `max_objects` Old-gen objects per slice, returning `Ok(true)` once
+///   the full sweep completes and transitions back to `Idle`.
 pub(crate) unsafe fn incremental_mark_step(
     store: &mut StoreInner,
     max_objects: usize,
@@ -2126,7 +2439,10 @@ pub(crate) unsafe fn incremental_mark_step(
     req_bytes: u64,
 ) -> std::result::Result<bool, GcHeapOutOfMemory<()>> {
     let budget = max_objects.max(1);
-    if !store.gc.mark_phase_active {
+    if store.gc.inc_phase == IncrementalPhase::Sweeping {
+        return Ok(unsafe { incremental_sweep_step(store, budget) });
+    }
+    if store.gc.inc_phase == IncrementalPhase::Idle {
         unsafe { start_incremental_mark(store, gc_call_ret_rsp) };
     } else {
         store.sync_type_descs();
@@ -2188,13 +2504,22 @@ pub(crate) unsafe fn incremental_mark_step(
         return Ok(false);
     }
 
-    // All initial gray objects have been scanned: run final STW Remark + Sweep!
+    // All initial gray objects have been scanned: run final STW Remark (and defer Old-gen sweep
+    // to incremental `IncrementalPhase::Sweeping` slices!).
     store.drain_dropped_owned_roots();
     store.interrupt.restore_all_rw();
     unsafe {
-        collect_major_mark_sweep_inner(store, req_bytes, gc_call_ret_rsp, false, false, true)?;
+        collect_major_mark_sweep_inner(
+            store,
+            req_bytes,
+            gc_call_ret_rsp,
+            false,
+            false,
+            true,
+            true,
+        )?;
     }
-    Ok(true)
+    Ok(store.gc.inc_phase == IncrementalPhase::Idle)
 }
 
 /// Visits every mark-start Old object `p < inc_initial_old_alloc` overlapping
@@ -2433,6 +2758,7 @@ unsafe fn collect_major_mark_sweep_inner(
     reclaim_old: bool,
     alloc_in_old: bool,
     resume_incremental: bool,
+    defer_sweep: bool,
 ) -> std::result::Result<(), GcHeapOutOfMemory<()>> {
     // Disarm any active hardware write-watch first so Old Space pages are writable for Remark/Sweep.
     let mut interrupt_changed = false;
@@ -2544,6 +2870,7 @@ unsafe fn collect_major_mark_sweep_inner(
         store.gc.inc_initial_old_alloc = 0;
         store.gc.inc_initial_extern_len = 0;
         store.gc.inc_backup_nursery_valid_from = 0;
+        store.gc.inc_phase = IncrementalPhase::Idle;
         store.gc.mark_phase_active = false;
         (
             dirty_flag,
@@ -2916,7 +3243,123 @@ unsafe fn collect_major_mark_sweep_inner(
     let old_end_after_mark = col.old_alloc;
     let _ = col;
 
-    // ---- 5. In-Place Sweep + Adjacent-Block Coalescing + Rebuild `old_card_first_obj` ----
+    // ---- 5. In-Place Sweep OR Defer to Incremental `IncrementalPhase::Sweeping` ----
+    let can_defer_sweep = defer_sweep
+        && !reclaim_old
+        && !alloc_in_old
+        && old_end_after_mark > old_base
+        && (old_end_after_mark - old_base).saturating_add(req_bytes) <= heap_cap;
+
+    if can_defer_sweep {
+        // Zero full-heap sweep work in STW Remark! Clear pre-sweep free-lists so all future
+        // free-list allocations during sweeping come strictly from `< inc_sweep_cursor`, while
+        // keeping `old_card_first_obj` intact for unswept cards `[inc_sweep_cursor .. sweep_end)`.
+        old_free_lists.clear();
+        drop(types_snap);
+        worklist.clear();
+        store.gc.old_mark_bits = mark_bits;
+        store.gc.gc_scan_worklist = worklist;
+        store.gc.old_free_lists = old_free_lists;
+        store.gc.old_card_first_obj = scratch_card_first_obj;
+        store.gc.old_alloc_ptr = old_end_after_mark;
+        store.gc.old_live_bytes = (old_end_after_mark - old_base) as usize;
+        store.gc.old_weak_tables = live_weak_tables;
+        store.gc.old_weak_table_set = live_weak_table_set;
+        store.gc.inc_phase = IncrementalPhase::Sweeping;
+        store.gc.mark_phase_active = false;
+        store.gc.inc_mark_old_is_b = old_is_b;
+        store.gc.inc_sweep_cursor = old_base;
+        store.gc.inc_sweep_end = old_end_after_mark;
+        store.gc.inc_sweep_card_cleared_upto = 0;
+
+        // Clear dirty cards covering the active Old Space prefix (Nursery is now empty!).
+        let active_card_commit = *store.gc.old_card_commit_mut(old_is_b);
+        if active_card_commit > 0 {
+            let dirty_cards = ((((old_end_after_mark as usize) - old_space_start) + CARD_BYTES
+                - 1)
+                >> CARD_SHIFT)
+                .min(active_card_commit);
+            if dirty_cards > 0 {
+                unsafe {
+                    std::ptr::write_bytes(
+                        store.gc.card_table_start(old_is_b) as *mut u8,
+                        0,
+                        dirty_cards,
+                    );
+                }
+            }
+        }
+        let marked_dirty = page_extent((old_end_after_mark as usize) - old_space_start);
+        let dirty_slot = store.gc.old_dirty_mut(old_is_b);
+        if marked_dirty > *dirty_slot {
+            *dirty_slot = marked_dirty;
+        }
+        if *store.gc.old_commit_mut(!old_is_b) > 0 {
+            store.gc.shrink_old_space(!old_is_b, 0);
+        }
+
+        for inst in &mut store.instances {
+            inst.const_roots_may_have_young = false;
+        }
+        for tbl in &mut store.tables {
+            tbl.may_have_young = false;
+        }
+        store.gc.minor_headroom_bumps = 0;
+        store.gc.host_roots_may_have_young = false;
+        store.gc.weak_refs_may_have_young = false;
+        store.gc.ephemerons_may_have_young = false;
+        store.gc.exn_objects_may_have_young = false;
+
+        // Sweep unreachable `ExternRef` host payloads (strictly AFTER ephemeron fixed-point!).
+        let mut dropped_payloads: Vec<Box<dyn Any + Send + Sync>> = Vec::new();
+        for (idx, (slot, &alive)) in store
+            .gc
+            .extern_arena
+            .iter_mut()
+            .zip(extern_live.iter())
+            .enumerate()
+        {
+            if !alive && let Some(payload) = slot.data.take() {
+                store.gc.extern_free.push(idx as u32);
+                dropped_payloads.push(payload);
+            }
+        }
+
+        let nursery_used_pages =
+            page_extent(from_nursery_end.saturating_sub(store.gc.nursery_start() as u64) as usize)
+                .min(store.gc.nursery_commit);
+        store.gc.nursery_dirty = store
+            .gc
+            .nursery_dirty
+            .max(nursery_used_pages)
+            .min(store.gc.nursery_commit);
+        let heap_cap_usize = heap_cap as usize;
+        let old_span = (old_end_after_mark - old_base) as usize;
+        if old_span > store.gc.old_cap {
+            let bumped = ((old_span + 4095) & !4095)
+                .min(heap_cap_usize)
+                .max(old_span);
+            store.gc.old_cap = bumped.max(store.gc.old_cap);
+        }
+        let req_usize = usize::try_from(req_bytes).unwrap_or(usize::MAX);
+        let nursery_init = store.gc.nursery_init_cap.min(heap_cap_usize);
+        let max_nursery = (NURSERY_RESERVE_BYTES - 4096).min(heap_cap_usize);
+        let desired_nursery = ((req_usize.max(nursery_init) + 4095) & !4095).min(max_nursery);
+        if desired_nursery > store.gc.nursery_cap {
+            if !store.gc.ensure_nursery_committed(desired_nursery) {
+                return Err(GcHeapOutOfMemory::new((), req_bytes));
+            }
+            store.gc.nursery_cap = desired_nursery;
+        }
+        store.state.gc_alloc_ptr = nursery_base;
+        store.state.gc_alloc_limit = store.gc.nursery_limit();
+        store.state.gc_count = store.state.gc_count.wrapping_add(1);
+        store.gc.major_gc_count = store.gc.major_gc_count.wrapping_add(1);
+        drop(dropped_payloads);
+        return Ok(());
+    }
+
+    // Full STW In-Place Sweep + Adjacent-Block Coalescing + Rebuild `old_card_first_obj`.
     old_free_lists.clear();
     let mut new_card_first_obj = scratch_card_first_obj;
     new_card_first_obj.clear();
@@ -3602,7 +4045,11 @@ pub(crate) fn reclaim_unreachable_continuations(store: &mut StoreInner) -> usize
 
     let (reclaimed, dead_suspended) = store.conts.take_unreachable(&live_conts);
     if reclaimed > 0 {
-        store.gc.abort_incremental_mark();
+        if store.gc.inc_phase == IncrementalPhase::Sweeping {
+            unsafe { finish_incremental_sweep(store) };
+        } else {
+            store.gc.abort_incremental_mark();
+        }
     }
     let store_ptr = store as *mut StoreInner;
     for mut fiber in dead_suspended {
@@ -3966,5 +4413,179 @@ mod gc_nextgen_tests {
             Some(77)
         );
         let _ = (keep, tail_sentinel);
+    }
+
+    #[test]
+    fn incremental_sweep_lifecycle_card_sharing_stale_nursery_and_mid_sweep_promotions() {
+        use super::super::IncrementalPhase;
+
+        let mut cfg = Config::new();
+        cfg.collector(Collector::Copying)
+            .wasm_gc(true)
+            .gc_heap_initial_size(256 * 1024)
+            .incremental_gc_marking(false);
+        let engine = Engine::new(&cfg).unwrap();
+        let mut store = Store::new(&engine, ());
+
+        let node_ty = StructType::new(
+            &engine,
+            [
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+                FieldType::new(Mutability::Var, StorageType::ValType(ValType::ANYREF)),
+            ],
+        )
+        .unwrap();
+        let node_pre = StructRefPre::new(&store, node_ty);
+        let i64_arr_ty = ArrayType::new(
+            &engine,
+            FieldType::new(Mutability::Var, StorageType::ValType(ValType::I64)),
+        );
+        let i64_arr_pre = ArrayRefPre::new(&store, i64_arr_ty);
+
+        assert!(!store.gc_incremental_active());
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Idle);
+
+        // Build interleaved dead and live Old objects sharing 512-byte cards, plus a live tail
+        // sentinel so dead interior objects become coalesced free-list holes.
+        let mut live_nodes = Vec::new();
+        let mut dead_nodes = Vec::new();
+        {
+            let mut scope = RootScope::new(&mut store);
+            for i in 0..80i64 {
+                let n = StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)])
+                    .unwrap()
+                    .to_owned_rooted(&mut scope)
+                    .unwrap();
+                if i % 3 == 0 {
+                    live_nodes.push(n);
+                } else {
+                    dead_nodes.push(n);
+                }
+            }
+        }
+        // Promote all 80 nodes into Old Space.
+        store.gc(None).unwrap();
+
+        // Point every soon-to-be-dead Old node at a Young Nursery object, then drop dead_nodes!
+        // During STW Remark, dead_nodes are unmarked so their fields retain STALE Nursery addresses.
+        {
+            let mut scope = RootScope::new(&mut store);
+            for d in &dead_nodes {
+                let young = StructRef::new(
+                    &mut scope,
+                    &node_pre,
+                    &[Val::I64(0xdead_0000), Val::AnyRef(None)],
+                )
+                .unwrap();
+                d.to_rooted(&mut scope)
+                    .set_field(&mut scope, 1, young.to_anyref().into())
+                    .unwrap();
+            }
+        }
+        drop(dead_nodes);
+
+        // 1. Advance Marking slices until STW Remark transitions into `IncrementalPhase::Sweeping`!
+        let mut mark_steps = 0usize;
+        while store.inner.gc.inc_phase != IncrementalPhase::Sweeping {
+            let done = store.gc_incremental_step(4).unwrap();
+            assert!(!done, "must enter Sweeping phase before finishing");
+            assert!(store.gc_incremental_active());
+            mark_steps += 1;
+            assert!(mark_steps < 64);
+        }
+        assert!(!store.inner.gc.mark_phase_active);
+        assert!(store.gc_incremental_active());
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Sweeping);
+
+        // 2. Sweep a partial prefix (leaving most of Old Space unswept with stale Nursery ptrs!),
+        //    then overwrite Nursery with raw i64 arrays, mutate LIVE Old nodes sharing cards with
+        //    UNSWEPT dead Old nodes to point to new Young objects, and trigger a Minor GC!
+        assert!(!store.gc_incremental_step(8).unwrap());
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Sweeping);
+        let old_alloc_before_promo = store.inner.gc.old_alloc_ptr;
+        assert!(store.inner.gc.inc_sweep_cursor < store.inner.gc.inc_sweep_end);
+
+        {
+            let mut scope = RootScope::new(&mut store);
+            // Poison Nursery addresses with raw i64 payload arrays (invalid GC headers inside!).
+            for _ in 0..8 {
+                let _ = ArrayRef::new(
+                    &mut scope,
+                    &i64_arr_pre,
+                    &Val::I64(0xdead_beef_0000_0004u64 as i64),
+                    128,
+                )
+                .unwrap();
+            }
+            // Mutate every live Old node (many still unswept >= sweep_cursor!) to point to fresh
+            // Young structs, dirtying cards shared with unswept dead nodes holding stale Nursery ptrs!
+            for (idx, live) in live_nodes.iter().enumerate() {
+                let fresh_young = StructRef::new(
+                    &mut scope,
+                    &node_pre,
+                    &[Val::I64(10_000 + idx as i64), Val::AnyRef(None)],
+                )
+                .unwrap();
+                live.to_rooted(&mut scope)
+                    .set_field(&mut scope, 1, fresh_young.to_anyref().into())
+                    .unwrap();
+            }
+        }
+
+        // Churn Nursery until Minor GC fires mid-Sweeping and promotes the fresh Young structs!
+        let minor_before = store.gc_minor_count();
+        for i in 0..10_000i64 {
+            let mut scope = RootScope::new(&mut store);
+            let _ =
+                StructRef::new(&mut scope, &node_pre, &[Val::I64(i), Val::AnyRef(None)]).unwrap();
+        }
+        assert!(
+            store.gc_minor_count() > minor_before,
+            "expected Minor GC mid-Sweeping"
+        );
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Sweeping);
+        assert!(
+            store.inner.gc.old_alloc_ptr >= old_alloc_before_promo,
+            "mid-Sweeping promotions must never shrink old_alloc_ptr"
+        );
+
+        // 3. Finish remaining sweep slices via `while store.gc_incremental_active()`.
+        let mut sweep_steps = 0usize;
+        while store.gc_incremental_active() {
+            let _ = store.gc_incremental_step(6).unwrap();
+            sweep_steps += 1;
+            assert!(sweep_steps < 128);
+        }
+        assert!(sweep_steps >= 2);
+        assert_eq!(store.inner.gc.inc_phase, IncrementalPhase::Idle);
+        assert!(store.inner.gc.inc_sweep_slices_completed >= 2);
+        assert!(store.gc_old_free_bytes() > 0);
+        let old_span = (store.inner.gc.old_alloc_ptr - store.inner.gc.active_old_base()) as usize;
+        assert_eq!(
+            store.gc_old_live_bytes() + store.gc_old_free_bytes(),
+            old_span
+        );
+
+        // 4. Verify EVERY live Old node AND its newly promoted child survived intact!
+        let mut scope = RootScope::new(&mut store);
+        for (idx, live) in live_nodes.iter().enumerate() {
+            let r = live.to_rooted(&mut scope);
+            assert_eq!(
+                r.field(&mut scope, 0).unwrap().i64(),
+                Some((idx * 3) as i64)
+            );
+            let child = r
+                .field(&mut scope, 1)
+                .unwrap()
+                .unwrap_anyref()
+                .unwrap()
+                .as_struct(&scope)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                child.field(&mut scope, 0).unwrap().i64(),
+                Some(10_000 + idx as i64)
+            );
+        }
     }
 }

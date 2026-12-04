@@ -2990,6 +2990,50 @@ pub(super) fn dispatch_inner<const FUEL: bool, const DENSE: bool>(
                     };
                     *slot = Value::Ref(refs[val as usize]);
                 }
+                RegOp::TableGrow {
+                    dst,
+                    val,
+                    delta,
+                    table,
+                } => {
+                    if FUEL {
+                        *fuel = Some(remaining_fuel);
+                    }
+                    break InnerExit::TableGrow {
+                        dst,
+                        val: refs[val as usize],
+                        delta: regs[delta as usize],
+                        table,
+                    };
+                }
+                RegOp::TableFill {
+                    dst,
+                    val,
+                    len,
+                    table,
+                    src_off,
+                } => {
+                    let tab_h = inst_tabs[table as usize];
+                    let tab = &mut tabs[tab_h.0.index];
+                    let is64 = tab.ty.index_type == IndexType::I64;
+                    let raw_len = regs[len as usize];
+                    let len_u64 = if is64 { raw_len } else { raw_len as u32 as u64 };
+                    let raw_dst = regs[dst as usize];
+                    let dst_u64 = if is64 { raw_dst } else { raw_dst as u32 as u64 };
+                    let res: Result<()> = (|| {
+                        let n = usize::try_from(len_u64).map_err(|_| trap("length overflow"))?;
+                        let r = crate::table_range(dst_u64, n, tab.values.len())?;
+                        tab.values[r].fill(Value::Ref(refs[val as usize]));
+                        Ok(())
+                    })();
+                    if let Err(e) = res {
+                        if FUEL {
+                            *fuel = Some(remaining_fuel);
+                        }
+                        refund_on_trap!(src_off);
+                        return Err(e);
+                    }
+                }
                 // ---- Fast non-allocating WasmGC operations ----
                 RegOp::RefI31 { dst, src } => {
                     let x = regs[src as usize] as u32;

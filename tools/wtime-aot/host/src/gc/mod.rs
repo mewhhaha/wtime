@@ -165,6 +165,17 @@ pub(crate) struct StoreExnBox {
 // SAFETY: Owned exclusively by `StoreInner` (accessed under `&mut Store`).
 unsafe impl Send for StoreExnBox {}
 
+/// Phase of the incremental tri-color SATB + lazy-sweep Major GC state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IncrementalPhase {
+    /// No incremental Major GC cycle in progress.
+    Idle,
+    /// Tri-color SATB Old-gen marking slices are in progress.
+    Marking,
+    /// STW Remark has completed; bounded Old-gen sweep slices are reclaiming unmarked objects.
+    Sweeping,
+}
+
 /// Per-`Store` generational GC heap (Young Nursery + dual-semi-space Old Space + 512 B card table)
 /// plus root tables and Weak/Ephemeron/Extern arenas.
 pub(crate) struct GcHeap {
@@ -253,11 +264,23 @@ pub(crate) struct GcHeap {
     pub(crate) weak_refs_may_have_young: bool,
     pub(crate) ephemerons_may_have_young: bool,
     pub(crate) exn_objects_may_have_young: bool,
-    // ---- Incremental Tri-Color SATB Major GC Marking State ----
-    /// `true` while an incremental tri-color SATB Major GC marking cycle is in progress.
+    // ---- Incremental Tri-Color SATB Major GC Marking & Lazy Sweeping State ----
+    /// Current phase of the incremental Major GC state machine (`Idle`, `Marking`, `Sweeping`).
+    pub(crate) inc_phase: IncrementalPhase,
+    /// `true` while `inc_phase == IncrementalPhase::Marking` (kept as a fast boolean for write barriers).
     pub(crate) mark_phase_active: bool,
-    /// Active Old semi-space locked for the active incremental marking cycle.
+    /// Active Old semi-space locked for the active incremental marking/sweeping cycle.
     pub(crate) inc_mark_old_is_b: bool,
+    /// Current address cursor in active Old Space during `IncrementalPhase::Sweeping`.
+    pub(crate) inc_sweep_cursor: u64,
+    /// Fixed high-water mark captured at STW Remark (`[old_base .. inc_sweep_end)` is swept;
+    /// objects bump-allocated at `>= inc_sweep_end` during sweeping are live and skipped).
+    pub(crate) inc_sweep_end: u64,
+    /// Lowest 512-byte card index whose pre-sweep `old_card_first_obj` entry has not yet been
+    /// reset and rebuilt by the incremental sweeper.
+    pub(crate) inc_sweep_card_cleared_upto: usize,
+    /// Total incremental sweep slices completed across the lifetime of this Store.
+    pub(crate) inc_sweep_slices_completed: u64,
     /// Tri-color gray worklist of marked Old-gen objects awaiting field scanning.
     pub(crate) inc_mark_stack: Vec<u64>,
     /// SATB pre-write buffer capturing overwritten Old-gen/extern references during active marking.
@@ -649,6 +672,33 @@ impl ContRef {
     #[inline]
     pub const fn raw_handle(&self) -> u64 {
         self.handle
+    }
+}
+
+impl<T> crate::Store<T> {
+    /// Returns `true` while an incremental Major GC cycle is active (in either marking or
+    /// incremental Old-gen sweeping phase).
+    #[inline]
+    pub fn gc_incremental_active(&self) -> bool {
+        self.inner.gc.is_incremental_active()
+    }
+}
+
+impl<T> crate::StoreContext<'_, T> {
+    /// Returns `true` while an incremental Major GC cycle is active (in either marking or
+    /// incremental Old-gen sweeping phase).
+    #[inline]
+    pub fn gc_incremental_active(&self) -> bool {
+        self.inner.gc.is_incremental_active()
+    }
+}
+
+impl<T> crate::StoreContextMut<'_, T> {
+    /// Returns `true` while an incremental Major GC cycle is active (in either marking or
+    /// incremental Old-gen sweeping phase).
+    #[inline]
+    pub fn gc_incremental_active(&self) -> bool {
+        self.inner.gc.is_incremental_active()
     }
 }
 
