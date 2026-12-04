@@ -46,10 +46,11 @@ jobs:
           set -euo pipefail
           cargo build --release --locked -p wtime-cli
           cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
-          cargo build --release --locked --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
-          strip target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run
+          cargo build --release --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
+          cargo build --release --locked --manifest-path tools/wtime-bindgen/Cargo.toml --bin wtime-bindgen
+          strip target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run tools/wtime-bindgen/target/release/wtime-bindgen
           if [ "${{ runner.os }}" = "macOS" ]; then
-            codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run
+            codesign --force --sign - target/release/wtime-cli tools/wtime-aot/target/release/wtime-aot tools/wtime-component-host/target/release/wtime-run tools/wtime-bindgen/target/release/wtime-bindgen
           fi
       - name: Smoke test built binaries
         run: |
@@ -57,6 +58,8 @@ jobs:
           ./tools/wtime-aot/target/release/wtime-aot --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run --help >/dev/null
           ./tools/wtime-component-host/target/release/wtime-run --version >/dev/null
+          ./tools/wtime-bindgen/target/release/wtime-bindgen --help >/dev/null
+          ./tools/wtime-bindgen/target/release/wtime-bindgen --version >/dev/null
       - name: Package tarballs and checksums
         run: |
           set -euo pipefail
@@ -76,12 +79,16 @@ jobs:
           cp tools/wtime-component-host/target/release/wtime-run LICENSE-MIT LICENSE-APACHE tools/wtime-component-host/README.md "stage/wtime-run/"
           tar -C "stage/wtime-run" -czf "dist/wtime-run-${TAG}-${TARGET}.tar.gz" wtime-run LICENSE-MIT LICENSE-APACHE README.md
 
+          mkdir -p "stage/wtime-bindgen"
+          cp tools/wtime-bindgen/target/release/wtime-bindgen LICENSE-MIT LICENSE-APACHE tools/wtime-bindgen/README.md "stage/wtime-bindgen/"
+          tar -C "stage/wtime-bindgen" -czf "dist/wtime-bindgen-${TAG}-${TARGET}.tar.gz" wtime-bindgen LICENSE-MIT LICENSE-APACHE README.md
+
           (
             cd dist
             if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+              sha256sum "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" "wtime-bindgen-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
             else
-              shasum -a 256 "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
+              shasum -a 256 "wtime-cli-${TAG}-${TARGET}.tar.gz" "wtime-aot-${TAG}-${TARGET}.tar.gz" "wtime-run-${TAG}-${TARGET}.tar.gz" "wtime-bindgen-${TAG}-${TARGET}.tar.gz" > "SHA256SUMS-${TARGET}.txt"
             fi
           )
       - uses: actions/upload-artifact@v4
@@ -114,7 +121,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --manifest-path tools/wtime-aot/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
+          cargo build --release --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml --bin wtime-run
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --locked --manifest-path tools/wtime-bindgen/Cargo.toml --bin wtime-bindgen
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke test built Windows binaries
         shell: pwsh
@@ -128,6 +137,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\tools\wtime-component-host\target\release\wtime-run.exe --version | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\wtime-bindgen\target\release\wtime-bindgen.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\tools\wtime-bindgen\target\release\wtime-bindgen.exe --version | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package zip archives and checksums
         shell: pwsh
         run: |
@@ -137,20 +150,24 @@ jobs:
           $cliArchive = "wtime-cli-$tag-$target.zip"
           $aotArchive = "wtime-aot-$tag-$target.zip"
           $runArchive = "wtime-run-$tag-$target.zip"
-          New-Item -ItemType Directory -Force -Path dist, stage\wtime-cli, stage\wtime-aot, stage\wtime-run | Out-Null
+          $bindgenArchive = "wtime-bindgen-$tag-$target.zip"
+          New-Item -ItemType Directory -Force -Path dist, stage\wtime-cli, stage\wtime-aot, stage\wtime-run, stage\wtime-bindgen | Out-Null
           Copy-Item target\release\wtime-cli.exe, LICENSE-MIT, LICENSE-APACHE, README.md -Destination stage\wtime-cli\
           Compress-Archive -Path stage\wtime-cli\wtime-cli.exe, stage\wtime-cli\LICENSE-MIT, stage\wtime-cli\LICENSE-APACHE, stage\wtime-cli\README.md -DestinationPath "dist\$cliArchive" -Force
           Copy-Item tools\wtime-aot\target\release\wtime-aot.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-aot\README.md -Destination stage\wtime-aot\
           Compress-Archive -Path stage\wtime-aot\wtime-aot.exe, stage\wtime-aot\LICENSE-MIT, stage\wtime-aot\LICENSE-APACHE, stage\wtime-aot\README.md -DestinationPath "dist\$aotArchive" -Force
           Copy-Item tools\wtime-component-host\target\release\wtime-run.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-component-host\README.md -Destination stage\wtime-run\
           Compress-Archive -Path stage\wtime-run\wtime-run.exe, stage\wtime-run\LICENSE-MIT, stage\wtime-run\LICENSE-APACHE, stage\wtime-run\README.md -DestinationPath "dist\$runArchive" -Force
+          Copy-Item tools\wtime-bindgen\target\release\wtime-bindgen.exe, LICENSE-MIT, LICENSE-APACHE, tools\wtime-bindgen\README.md -Destination stage\wtime-bindgen\
+          Compress-Archive -Path stage\wtime-bindgen\wtime-bindgen.exe, stage\wtime-bindgen\LICENSE-MIT, stage\wtime-bindgen\LICENSE-APACHE, stage\wtime-bindgen\README.md -DestinationPath "dist\$bindgenArchive" -Force
           $cliHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$cliArchive").Hash.ToLowerInvariant()
           $aotHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$aotArchive").Hash.ToLowerInvariant()
           $runHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$runArchive").Hash.ToLowerInvariant()
+          $bindgenHash = (Get-FileHash -Algorithm SHA256 -Path "dist\$bindgenArchive").Hash.ToLowerInvariant()
           $distDir = (Resolve-Path dist).Path
           [System.IO.File]::WriteAllText(
             (Join-Path $distDir "SHA256SUMS-$target.txt"),
-            "$cliHash  $cliArchive`n$aotHash  $aotArchive`n$runHash  $runArchive`n",
+            "$cliHash  $cliArchive`n$aotHash  $aotArchive`n$runHash  $runArchive`n$bindgenHash  $bindgenArchive`n",
             (New-Object System.Text.UTF8Encoding($false))
           )
       - uses: actions/upload-artifact@v4
@@ -182,7 +199,7 @@ jobs:
             cd dist
             cat SHA256SUMS-*.txt | LC_ALL=C sort -k2 > SHA256SUMS.txt
             rm -f SHA256SUMS-*.txt
-            test "$(wc -l < SHA256SUMS.txt)" -eq 12
+            test "$(wc -l < SHA256SUMS.txt)" -eq 16
             sha256sum -c SHA256SUMS.txt
           )
           if gh release view "${TAG}" >/dev/null 2>&1; then

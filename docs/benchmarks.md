@@ -274,6 +274,40 @@ Live-trained via an executed `--pgo-gen` native binary emitting a `WTPGO2` profi
 
 ---
 
+## 3f. `v0.5.0` Benchmarks
+
+Measured `2026-12-04` on the same host (`AMD Ryzen 7 7800X3D`, 8 cores / 16 threads, AVX-512, Linux `7.3.5-2-cachyos x86_64`, `rustc 1.99.0`, release profile `--release`; CPU-bound GC/AOT/interpreter benchmarks pinned to CPU 0 via `taskset -c 0`, loopback reactor/HTTP/TLS benchmarks run unpinned so client and server threads do not contend on one core). Every benchmark verifies **100% bit-exact output parity** across compared paths.
+
+### `wtime-component-host`: `OsReactor` Multiplexing & Outbound HTTP/1.1 / TLS 1.3 Keep-Alive Pool
+
+- **64-concurrent single-thread `OsReactor` (`epoll`) multiplexing** (median of 7 rounds: `32 × 5 ms` monotonic timers + `32 ×` loopback TCP echo components on 1 `AsyncComponentRuntime` thread, zero per-timer threads, zero polling sleep):
+  - **5.95 ms** total wall time (**92.9 µs/component** effective — only `0.95 ms` above the `5.0 ms` timer floor, with 100% echo byte parity across all 32 sockets).
+- **Outbound WASI HTTP/1.1 & Opt-in TLS 1.3 (`--features tls`, `rustls 0.23` + `ring`) Keep-Alive Connection Pool** (median of 5 rounds × `100` sequential `GET /ping` requests after 2 warmup requests = `502` total requests per server):
+
+| Transport | Fresh connection (`Connection: close`, `502` accepts) | **Keep-Alive pooled (`1` accept)** | Speedup |
+| --- | ---: | ---: | ---: |
+| Plaintext HTTP/1.1 | 154.4 µs/req | **72.6 µs/req** (**13.8k req/s**) | **2.13×** |
+| **HTTPS TLS 1.3 (`rustls` + `ring`)** | 1,774.1 µs/req | **68.9 µs/req** (**14.5k req/s**) | **25.77×** |
+
+### `wtime-aot-host`: Incremental Old-Gen GC Sweeping (`IncrementalPhase::Sweeping`)
+
+`20,000` live promoted Old-Gen GC structs (`16 MiB` heap), comparing full stop-the-world `Store::gc(None)` (median of 15 cycles) against `Config::incremental_gc_marking(true)` driven via `Store::gc_incremental_step(512)` (7 full Mark → Remark → Incremental Sweep cycles):
+
+| GC Mode | Median pause | `p99` slice | Max pause (STW Remark) | Reduction vs STW |
+| --- | ---: | ---: | ---: | ---: |
+| Full STW Major GC (`store.gc(None)`, `20k` live) | 284.9 µs | — | 284.9 µs | 1.00× |
+| **Incremental Mark + Sweep (`20k` live, `80` slices/cycle)** | **3.58 µs** | **32.0 µs** | **45.5 µs** *(1.51× below `v0.4.0` Remark+Sweep `68.7 µs`)* | **79.6×** slice / **6.26×** max pause |
+| **Incremental Mark + Sweep (`20k` live + `10k` dead reclaimed, `99` slices/cycle)** | **3.08 µs** | **34.3 µs** | **36.1 µs** | **92.5×** slice / **7.89×** max pause |
+
+### `wtime-aot` x64 Vectorized GC Array Bulk Ops & `register-executor` Inline `table.grow`/`table.fill`
+
+| Workload | Baseline | Optimized (`v0.5.0`) | Throughput / Speedup | Parity hash |
+| --- | ---: | ---: | ---: | --- |
+| `wtime-aot` x64 vectorized GC `array.fill` (`i16`/`i32`) + non-overlapping `array.copy` (`4,000 × 16,384` elems = `655.4 MB`) | — | **87.109 ms** | **7.52 GB/s** effective array write throughput | `0x0000000003d12c40` |
+| Core `wtime-runtime` `register-executor` inline `table.grow` (`0xfc0f`) + `table.fill` (`0xfc11`) + `call_indirect` (`2,000 × 16` slots) | 7.767 ms (`Decoded`) | **2.769 ms** (`Register`) | **2.81×** | `0x0000000007b08180` |
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).
