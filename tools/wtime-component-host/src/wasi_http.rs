@@ -11650,6 +11650,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
             let ccfg = Arc::clone(&client_cfg);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
             let client_thread = thread::spawn(move || {
                 let mut tcp = TcpStream::connect(addr).unwrap();
                 let mut cconn =
@@ -11668,6 +11669,11 @@ mod tests {
                         cconn.write_tls(&mut tcp).unwrap();
                     }
                 }
+                // Half-close the write side to send a clean TCP FIN and hold the socket open until
+                // the server finishes reading so unread TLS 1.3 NewSessionTicket records in our RX
+                // buffer never trigger a TCP RST on drop.
+                let _ = tcp.shutdown(std::net::Shutdown::Write);
+                let _ = done_rx.recv_timeout(Duration::from_secs(5));
                 drop(tcp);
             });
 
@@ -11696,6 +11702,7 @@ mod tests {
                     Err(e) => break Err(e),
                 }
             };
+            let _ = done_tx.send(());
             client_thread.join().unwrap();
             assert_eq!(
                 received, b"hello",
