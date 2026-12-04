@@ -21,10 +21,11 @@ use std::time::{Duration, Instant};
 use wtime_aot_host::{Config, Engine};
 use wtime_component_host::wasi_http::TlsServerConfig;
 use wtime_component_host::{
-    COMPONENT_HEADER, CORE_WASM_HEADER, HttpServerConfig, NativeComponent, WASI_CLOCKS_MONOTONIC,
-    WASI_HTTP_INCOMING_HANDLER, WASI_HTTP_TYPES, WASI_IO_POLL, WASI_IO_STREAMS, WasiHostCtxBuilder,
-    WasiP2Config, serve_wasi_http,
+    COMPONENT_HEADER, CORE_WASM_HEADER, HttpServerConfig, NativeComponent, WASI_CLI_STDOUT,
+    WASI_CLOCKS_MONOTONIC, WASI_HTTP_INCOMING_HANDLER, WASI_HTTP_TYPES, WASI_IO_POLL,
+    WASI_IO_STREAMS, WasiHostCtxBuilder, WasiP2Config, serve_wasi_http, serve_wasi_http_fallible,
 };
+use wtime_wasi_host::MemoryPipe;
 
 // =============================================================================
 // Minimal Zero-Dep Core Wasm & Component Builders
@@ -2552,14 +2553,1928 @@ mod https_server_e2e {
             );
 
             // 4. Verify stalled TLS handshake clients are closed cleanly after `read_timeout`.
-            let mut buf = [0u8; 16];
-            let n1 = slow1.read(&mut buf).unwrap_or(0);
-            let n2 = slow2.read(&mut buf).unwrap_or(0);
-            assert_eq!(n1, 0, "expected stalled TLS client 1 to close cleanly");
-            assert_eq!(n2, 0, "expected stalled TLS client 2 to close cleanly");
+            // Fail loudly on TimedOut / WouldBlock instead of masking them with unwrap_or(0).
+            for (idx, sock) in [(1, &mut slow1), (2, &mut slow2)] {
+                let mut buf = [0u8; 16];
+                match sock.read(&mut buf) {
+                    Ok(0) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                        ) => {}
+                    other => panic!(
+                        "expected stalled TLS client {idx} to close cleanly after read_timeout, got {other:?}"
+                    ),
+                }
+            }
         }
 
         shutdown.store(true, Ordering::Release);
         srv_thread.join().unwrap();
+    }
+
+    #[test]
+    fn tls_handshake_stalled_peer_wakes_immediately_on_max_requests_and_aborted_http10_skips_close_notify()
+     {
+        let engine = Engine::new(&Config::new()).unwrap();
+        let (cert_pem, key_pem) =
+            generate_self_signed_pem_pair(vec!["localhost".into(), "127.0.0.1".into()]);
+        let client_cfg = build_client_config(&cert_pem);
+
+        // (A) Stalled TLS handshake peer MUST wake immediately when `max_requests` stops the server
+        //     instead of blocking for the full 10s `read_timeout`.
+        {
+            let comp =
+                NativeComponent::from_binary(&engine, &build_streaming_sse_and_echo_component(0))
+                    .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let tls_server = TlsServerConfig::from_pem(cert_pem.clone(), key_pem.clone());
+            let srv_engine = engine.clone();
+            let srv_thread = thread::spawn(move || {
+                let cfg = HttpServerConfig {
+                    workers: 2,
+                    max_requests: Some(1),
+                    tls_server: Some(tls_server),
+                    read_timeout: Duration::from_secs(10),
+                    write_timeout: Duration::from_secs(5),
+                    keep_alive_timeout: Duration::from_secs(10),
+                    ..HttpServerConfig::default()
+                };
+                serve_wasi_http(&srv_engine, &comp, listener, cfg, || {
+                    WasiHostCtxBuilder::new().build()
+                })
+                .unwrap();
+            });
+
+            // Open a stalled TCP peer that sends zero bytes (blocks in AsyncTlsHandshakeFuture).
+            let mut stalled = TcpStream::connect(addr).unwrap();
+            stalled
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            thread::sleep(Duration::from_millis(40));
+
+            // Complete 1 healthy HTTPS request -> hits `max_requests: Some(1)`!
+            let start = Instant::now();
+            let mut tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut tls_conn = ClientConnection::new(
+                Arc::clone(&client_cfg),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            while tls_conn.is_handshaking() {
+                tls_conn.complete_io(&mut tcp).unwrap();
+            }
+            let mut healthy = StreamingHttpClient::new(StreamOwned::new(tls_conn, tcp));
+            healthy
+                .stream
+                .write_all(b"GET /cap-hit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            healthy.stream.flush().unwrap();
+            let (h, b) = healthy.read_content_length_response();
+            assert!(h.starts_with("HTTP/1.1 200 OK\r\n"), "h: {h}");
+            assert_eq!(b, b"https|/cap-hit||tr=0");
+
+            srv_thread.join().unwrap();
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "server with stalled TLS handshake peer took too long to stop on max_requests: {elapsed:?}"
+            );
+
+            let mut buf = [0u8; 8];
+            match stalled.read(&mut buf) {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                    ) => {}
+                other => panic!("expected stalled TLS peer to close promptly, got {other:?}"),
+            }
+        }
+
+        // (B) Aborted HTTP/1.0 close-delimited HTTPS streaming response MUST skip TLS
+        //     `close_notify` so the TLS client observes `UnexpectedEof` (truncation) instead of
+        //     a clean authenticated EOF!
+        {
+            let comp =
+                NativeComponent::from_binary(&engine, &build_domain2_remediation_component())
+                    .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let tls_server = TlsServerConfig::from_pem(cert_pem, key_pem);
+            let srv_engine = engine.clone();
+            let srv_thread = thread::spawn(move || {
+                let cfg = HttpServerConfig {
+                    workers: 1,
+                    max_requests: Some(1),
+                    tls_server: Some(tls_server),
+                    read_timeout: Duration::from_secs(5),
+                    write_timeout: Duration::from_secs(5),
+                    ..HttpServerConfig::default()
+                };
+                serve_wasi_http(&srv_engine, &comp, listener, cfg, || {
+                    WasiHostCtxBuilder::new().build()
+                })
+                .unwrap();
+            });
+
+            let mut tcp = TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut tls_conn = ClientConnection::new(
+                Arc::clone(&client_cfg),
+                ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            while tls_conn.is_handshaking() {
+                tls_conn.complete_io(&mut tcp).unwrap();
+            }
+            let mut tls_stream = StreamOwned::new(tls_conn, tcp);
+            tls_stream.write_all(b"GET /d HTTP/1.0\r\n\r\n").unwrap();
+            tls_stream.flush().unwrap();
+
+            let mut data = Vec::new();
+            let read_res = tls_stream.read_to_end(&mut data);
+            srv_thread.join().unwrap();
+            let text = String::from_utf8_lossy(&data);
+            assert!(
+                text.contains("HTTP/1.1 200 OK\r\n") && text.contains("chunk1"),
+                "expected partial HTTP/1.0 streaming body before abort, got: {text:?}"
+            );
+            let err = read_res.expect_err(
+                "aborted close-delimited HTTPS response must skip close_notify and trigger UnexpectedEof",
+            );
+            assert!(
+                matches!(
+                    err.kind(),
+                    io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ),
+                "expected UnexpectedEof / reset on aborted HTTPS stream, got {err:?}"
+            );
+        }
+    }
+}
+
+// =============================================================================
+// 5. Domain 2 Remediation Regression Tests
+// =============================================================================
+
+fn push_i64_load(b: &mut Vec<u8>, offset: u32) {
+    b.push(0x29);
+    b.push(3);
+    push_leb_u32(b, offset);
+}
+
+/// Multi-route WASI HTTP `incoming-handler` component exercising Domain 2 edge cases, routed by
+/// the single character at `path[1]`:
+/// - `/f` (`incoming-body.finish` discard): consumes request body, calls `incoming-body.finish`
+///   immediately without reading the body, awaits `future-trailers.subscribe()` via
+///   `pollable.block()`, and responds `200 OK` with `"tr=<0|1>"`.
+/// - `/e` (early response finish): responds `200 OK` `"early-ok"` and finishes `outgoing-body`
+///   immediately, sleeps 40ms, then reads the entire incoming request body + trailers and writes
+///   `"bytes=<8-hex>;tr=<0|1>"` to stdout.
+/// - `/u` (uncommitted drop): takes `outgoing-body`, writes `"partial"`, sets `response-outparam`,
+///   and returns `Ok(())` WITHOUT calling `outgoing-body.finish` before headers commit.
+/// - `/d` (streaming drop): sets `response-outparam` first, flushes `"chunk1"`, sleeps 25ms, and
+///   returns `Ok(())` WITHOUT calling `outgoing-body.finish` after headers committed.
+/// - `/n` (no response): returns `Ok(())` without setting `response-outparam`.
+/// - `/i` (ignore read error + 200): calls `blocking-read` once (ignoring error), then responds
+///   `200 OK` `"guest-200"` so the server's recorded framing/size error must take precedence.
+/// - `/p` (prohibited trailer): writes `"ok"`, calls `outgoing-body.finish(Some([("content-length","99")]))`,
+///   writes `"fin_err=<0|1>"` to stdout, then sets `response-outparam`.
+/// - `/c` (committed Content-Length + trailers): sets `Content-Length: 5`, commits streaming
+///   headers by flushing `"hello"`, then calls `outgoing-body.finish(Some([("x-check","ok")]))`
+///   and writes `"cl_err=<0|1>"` to stdout.
+/// - `/t` (declared `Trailer` + `Content-Length`): sets both `Content-Length: 5` and
+///   `Trailer: x-check`, commits streaming headers by flushing `"hello"`, then finishes with
+///   trailer `x-check: ok`.
+/// - `/m` (`max_http_body_bytes` check-write cap): sets `response-outparam`, checks write & writes
+///   16 bytes (`"0123456789abcdef"`), calls `check-write` again (expecting terminal stream error),
+///   calls `flush()` and `outgoing-body.finish(None)`, and writes `"cw=<tag>:<se>;fl=<tag>;fn=<tag>"`
+///   to stdout.
+/// - `/s` (`blocking-splice` destination-first): consumes incoming body, sets `response-outparam`,
+///   calls `blocking-splice(out, in, 20)` twice (with `max_http_body_bytes = 10`), reads remaining
+///   bytes from `in`, finishes `outgoing-body`, and writes `"s1=<2-hex>;s2=<tag>;rem=<2-hex>"` to stdout.
+fn build_domain2_remediation_component() -> Vec<u8> {
+    let mut m = CoreMod::new();
+    m.import_memory("env", "memory", 4);
+
+    // Static strings in low memory:
+    //  100: "0123456789abcdef" (16)
+    //  120: "tr=" (3)
+    //  128: "early-ok" (8)
+    //  140: "bytes=" (6)
+    //  148: ";tr=" (4)
+    //  156: "partial" (7)
+    //  168: "chunk1" (6)
+    //  176: "guest-200" (9)
+    //  188: "ok" (2)
+    //  192: "content-length" (14)
+    //  208: "99" (2)
+    //  212: "5" (1)
+    //  216: "hello" (5)
+    //  224: "x-check" (7)
+    //  232: "trailer" (7)
+    //  240: "fin_err=" (8)
+    //  252: "cl_err=" (7)
+    //  264: "cw=" (3)
+    //  268: ";fl=" (4)
+    //  276: ";fn=" (4)
+    //  284: "s1=" (3)
+    //  288: ";s2=" (4)
+    //  296: ";rem=" (5)
+    m.data(100, b"0123456789abcdef");
+    m.data(120, b"tr=");
+    m.data(128, b"early-ok");
+    m.data(140, b"bytes=");
+    m.data(148, b";tr=");
+    m.data(156, b"partial");
+    m.data(168, b"chunk1");
+    m.data(176, b"guest-200");
+    m.data(188, b"ok");
+    m.data(192, b"content-length");
+    m.data(208, b"99");
+    m.data(212, b"5");
+    m.data(216, b"hello");
+    m.data(224, b"x-check");
+    m.data(232, b"trailer");
+    m.data(240, b"fin_err=");
+    m.data(252, b"cl_err=");
+    m.data(264, b"cw=");
+    m.data(268, b";fl=");
+    m.data(276, b";fn=");
+    m.data(284, b"s1=");
+    m.data(288, b";s2=");
+    m.data(296, b";rem=");
+
+    let ty_void_i32 = m.ty(&[], &[CORE_I32]);
+    let ty_i32_void = m.ty(&[CORE_I32], &[]);
+    let ty_i32_i32 = m.ty(&[CORE_I32], &[CORE_I32]);
+    let ty_i64_i32 = m.ty(&[CORE_I64], &[CORE_I32]);
+    let ty_i32_i32_void = m.ty(&[CORE_I32, CORE_I32], &[]);
+    let ty_i32_i32_i32 = m.ty(&[CORE_I32, CORE_I32], &[CORE_I32]);
+    let ty_i32_i64_i32_void = m.ty(&[CORE_I32, CORE_I64, CORE_I32], &[]);
+    let ty_i32_i32_i64_i32_void = m.ty(&[CORE_I32, CORE_I32, CORE_I64, CORE_I32], &[]);
+    let ty_bwrite = m.ty(&[CORE_I32, CORE_I32, CORE_I32, CORE_I32], &[]);
+    let ty_fields_app = m.ty(
+        &[CORE_I32, CORE_I32, CORE_I32, CORE_I32, CORE_I32, CORE_I32],
+        &[],
+    );
+    let ty_out_fin = m.ty(&[CORE_I32, CORE_I32, CORE_I32, CORE_I32], &[]);
+    let ty_out_set = m.ty(
+        &[
+            CORE_I32, CORE_I32, CORE_I32, CORE_I32, CORE_I64, CORE_I32, CORE_I32, CORE_I32,
+            CORE_I32,
+        ],
+        &[],
+    );
+
+    let imp_req_path = m.import_func("http", "req-path", ty_i32_i32_void);
+    let imp_req_consume = m.import_func("http", "req-consume", ty_i32_i32_void);
+    let imp_in_stream = m.import_func("http", "in-stream", ty_i32_i32_void);
+    let imp_in_finish = m.import_func("http", "in-finish", ty_i32_i32);
+    let imp_tr_sub = m.import_func("http", "tr-sub", ty_i32_i32);
+    let imp_tr_get = m.import_func("http", "tr-get", ty_i32_i32_void);
+    let imp_fields_new = m.import_func("http", "fields-new", ty_void_i32);
+    let imp_fields_append = m.import_func("http", "fields-append", ty_fields_app);
+    let imp_resp_new = m.import_func("http", "resp-new", ty_i32_i32);
+    let imp_resp_status = m.import_func("http", "resp-set-status", ty_i32_i32_i32);
+    let imp_resp_body = m.import_func("http", "resp-body", ty_i32_i32_void);
+    let imp_out_write = m.import_func("http", "out-body-write", ty_i32_i32_void);
+    let imp_out_finish = m.import_func("http", "out-body-finish", ty_out_fin);
+    let imp_out_set = m.import_func("http", "outparam-set", ty_out_set);
+    let imp_bread = m.import_func("streams", "blocking-read", ty_i32_i64_i32_void);
+    let imp_check_write = m.import_func("streams", "check-write", ty_i32_i32_void);
+    let imp_write = m.import_func("streams", "write", ty_bwrite);
+    let imp_flush = m.import_func("streams", "flush", ty_i32_i32_void);
+    let imp_bwrite = m.import_func("streams", "blocking-write", ty_bwrite);
+    let imp_bsplice = m.import_func("streams", "blocking-splice", ty_i32_i32_i64_i32_void);
+    let imp_sub_dur = m.import_func("clock", "subscribe-duration", ty_i64_i32);
+    let imp_poll_block = m.import_func("poll", "block", ty_i32_void);
+    let imp_stdout = m.import_func("cli", "get-stdout", ty_void_i32);
+
+    // Helper: write_hex_u32(dst: i32 [0], val: i32 [1], digits: i32 [2])
+    let ty_hex = m.ty(&[CORE_I32, CORE_I32, CORE_I32], &[]);
+    let mut cb_hex = Vec::new();
+    push_i32_const(&mut cb_hex, 0);
+    push_local_set(&mut cb_hex, 3);
+    cb_hex.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    push_local_get(&mut cb_hex, 3);
+    push_local_get(&mut cb_hex, 2);
+    cb_hex.extend_from_slice(&[0x4f, 0x0d, 0x01]);
+    push_local_get(&mut cb_hex, 0);
+    push_local_get(&mut cb_hex, 3);
+    cb_hex.push(0x6a);
+    push_i32_const(&mut cb_hex, 100);
+    push_local_get(&mut cb_hex, 1);
+    push_local_get(&mut cb_hex, 2);
+    push_i32_const(&mut cb_hex, 1);
+    cb_hex.push(0x6b);
+    push_local_get(&mut cb_hex, 3);
+    cb_hex.push(0x6b);
+    push_i32_const(&mut cb_hex, 4);
+    cb_hex.push(0x6c);
+    cb_hex.push(0x76); // i32.shr_u
+    push_i32_const(&mut cb_hex, 0xf);
+    cb_hex.push(0x71);
+    cb_hex.push(0x6a);
+    push_i32_load8_u(&mut cb_hex, 0);
+    push_i32_store8(&mut cb_hex, 0);
+    push_local_get(&mut cb_hex, 3);
+    push_i32_const(&mut cb_hex, 1);
+    cb_hex.push(0x6a);
+    push_local_set(&mut cb_hex, 3);
+    cb_hex.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b, 0x0b]);
+    let f_hex = m.func(ty_hex, &[(1, CORE_I32)], cb_hex);
+
+    // Helper: memcpy(dst: i32, src: i32, len: i32)
+    let ty_copy = m.ty(&[CORE_I32, CORE_I32, CORE_I32], &[]);
+    let mut cb_copy = Vec::new();
+    push_i32_const(&mut cb_copy, 0);
+    push_local_set(&mut cb_copy, 3);
+    cb_copy.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    push_local_get(&mut cb_copy, 3);
+    push_local_get(&mut cb_copy, 2);
+    cb_copy.extend_from_slice(&[0x4f, 0x0d, 0x01]);
+    push_local_get(&mut cb_copy, 0);
+    push_local_get(&mut cb_copy, 3);
+    cb_copy.push(0x6a);
+    push_local_get(&mut cb_copy, 1);
+    push_local_get(&mut cb_copy, 3);
+    cb_copy.push(0x6a);
+    push_i32_load8_u(&mut cb_copy, 0);
+    push_i32_store8(&mut cb_copy, 0);
+    push_local_get(&mut cb_copy, 3);
+    push_i32_const(&mut cb_copy, 1);
+    cb_copy.push(0x6a);
+    push_local_set(&mut cb_copy, 3);
+    cb_copy.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b, 0x0b]);
+    let f_copy = m.func(ty_copy, &[(1, CORE_I32)], cb_copy);
+
+    // Helper: write_stdout(ptr: i32 [0], len: i32 [1])
+    let mut cb_out = Vec::new();
+    push_call(&mut cb_out, imp_stdout);
+    push_local_get(&mut cb_out, 0);
+    push_local_get(&mut cb_out, 1);
+    push_i32_const(&mut cb_out, 1900);
+    push_call(&mut cb_out, imp_bwrite);
+    cb_out.push(0x0b);
+    let f_stdout = m.func(ty_i32_i32_void, &[], cb_out);
+
+    // Helper: send_ok_buffered(outparam: i32 [0], ptr: i32 [1], len: i32 [2])
+    // locals: 3=fields, 4=resp, 5=out_body, 6=out_stream
+    let mut cb_ok = Vec::new();
+    push_call(&mut cb_ok, imp_fields_new);
+    push_local_set(&mut cb_ok, 3);
+    push_local_get(&mut cb_ok, 3);
+    push_call(&mut cb_ok, imp_resp_new);
+    push_local_set(&mut cb_ok, 4);
+    push_local_get(&mut cb_ok, 4);
+    push_i32_const(&mut cb_ok, 200);
+    push_call(&mut cb_ok, imp_resp_status);
+    cb_ok.push(0x1a);
+    push_local_get(&mut cb_ok, 4);
+    push_i32_const(&mut cb_ok, 1320);
+    push_call(&mut cb_ok, imp_resp_body);
+    push_i32_const(&mut cb_ok, 1320);
+    push_i32_load(&mut cb_ok, 4);
+    push_local_set(&mut cb_ok, 5);
+    push_local_get(&mut cb_ok, 5);
+    push_i32_const(&mut cb_ok, 1340);
+    push_call(&mut cb_ok, imp_out_write);
+    push_i32_const(&mut cb_ok, 1340);
+    push_i32_load(&mut cb_ok, 4);
+    push_local_set(&mut cb_ok, 6);
+    push_local_get(&mut cb_ok, 6);
+    push_local_get(&mut cb_ok, 1);
+    push_local_get(&mut cb_ok, 2);
+    push_i32_const(&mut cb_ok, 1360);
+    push_call(&mut cb_ok, imp_bwrite);
+    push_local_get(&mut cb_ok, 5);
+    push_i32_const(&mut cb_ok, 0);
+    push_i32_const(&mut cb_ok, 0);
+    push_i32_const(&mut cb_ok, 1384);
+    push_call(&mut cb_ok, imp_out_finish);
+    push_local_get(&mut cb_ok, 0);
+    push_i32_const(&mut cb_ok, 0);
+    push_local_get(&mut cb_ok, 4);
+    push_i32_const(&mut cb_ok, 0);
+    push_i64_const(&mut cb_ok, 0);
+    push_i32_const(&mut cb_ok, 0);
+    push_i32_const(&mut cb_ok, 0);
+    push_i32_const(&mut cb_ok, 0);
+    push_i32_const(&mut cb_ok, 0);
+    push_call(&mut cb_ok, imp_out_set);
+    cb_ok.push(0x0b);
+    let f_send_ok = m.func(ty_copy, &[(4, CORE_I32)], cb_ok);
+
+    // handle(req: i32 [0], outparam: i32 [1])
+    // locals:
+    //  2: route_ch, 3: in_body_h, 4: in_stream_h, 5: fut_tr_h, 6: poll_h
+    //  7: fields_h, 8: resp_h, 9: out_body_h, 10: out_stream_h, 11: tr_h
+    // 12: acc1, 13: acc2, 14: acc3
+    let mut b = Vec::new();
+    push_local_get(&mut b, 0);
+    push_i32_const(&mut b, 1000);
+    push_call(&mut b, imp_req_path);
+    push_i32_const(&mut b, 1000);
+    push_i32_load(&mut b, 4);
+    push_i32_load8_u(&mut b, 1);
+    push_local_set(&mut b, 2);
+
+    // Route '/f': incoming-body.finish discard >64 KiB + deliver trailers
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'f'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_local_get(&mut b, 0);
+        push_i32_const(&mut b, 1100);
+        push_call(&mut b, imp_req_consume);
+        push_i32_const(&mut b, 1100);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 3);
+
+        // Call incoming-body.finish immediately without reading!
+        push_local_get(&mut b, 3);
+        push_call(&mut b, imp_in_finish);
+        push_local_set(&mut b, 5);
+
+        push_local_get(&mut b, 5);
+        push_call(&mut b, imp_tr_sub);
+        push_local_set(&mut b, 6);
+        push_local_get(&mut b, 6);
+        push_call(&mut b, imp_poll_block);
+
+        push_local_get(&mut b, 5);
+        push_i32_const(&mut b, 1200);
+        push_call(&mut b, imp_tr_get);
+        push_i32_const(&mut b, 1200);
+        push_i32_load8_u(&mut b, 24);
+        push_local_set(&mut b, 12);
+
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 120);
+        push_i32_const(&mut b, 3);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4099);
+        push_i32_const(&mut b, 48);
+        push_local_get(&mut b, 12);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 4);
+        push_call(&mut b, f_send_ok);
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/e': finish response early while handler STILL reads incoming body + trailers!
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'e'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        // Send finished buffered 200 OK FIRST.
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 128);
+        push_i32_const(&mut b, 8);
+        push_call(&mut b, f_send_ok);
+
+        // Sleep 40ms so pump commits & transmits response while handler is still running.
+        push_i64_const(&mut b, 40_000_000);
+        push_call(&mut b, imp_sub_dur);
+        push_local_set(&mut b, 6);
+        push_local_get(&mut b, 6);
+        push_call(&mut b, imp_poll_block);
+
+        // NOW consume incoming request body and read to EOF.
+        push_local_get(&mut b, 0);
+        push_i32_const(&mut b, 1100);
+        push_call(&mut b, imp_req_consume);
+        push_i32_const(&mut b, 1100);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 3);
+
+        push_local_get(&mut b, 3);
+        push_i32_const(&mut b, 1120);
+        push_call(&mut b, imp_in_stream);
+        push_i32_const(&mut b, 1120);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 4);
+
+        push_i32_const(&mut b, 0);
+        push_local_set(&mut b, 12);
+        b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        push_local_get(&mut b, 4);
+        push_i64_const(&mut b, 4096);
+        push_i32_const(&mut b, 1140);
+        push_call(&mut b, imp_bread);
+        push_i32_const(&mut b, 1140);
+        push_i32_load8_u(&mut b, 0);
+        b.extend_from_slice(&[0x0d, 0x01]);
+        push_local_get(&mut b, 12);
+        push_i32_const(&mut b, 1140);
+        push_i32_load(&mut b, 8);
+        b.push(0x6a);
+        push_local_set(&mut b, 12);
+        b.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]);
+
+        push_local_get(&mut b, 3);
+        push_call(&mut b, imp_in_finish);
+        push_local_set(&mut b, 5);
+        push_local_get(&mut b, 5);
+        push_call(&mut b, imp_tr_sub);
+        push_local_set(&mut b, 6);
+        push_local_get(&mut b, 6);
+        push_call(&mut b, imp_poll_block);
+        push_local_get(&mut b, 5);
+        push_i32_const(&mut b, 1200);
+        push_call(&mut b, imp_tr_get);
+        push_i32_const(&mut b, 1200);
+        push_i32_load8_u(&mut b, 24);
+        push_local_set(&mut b, 13);
+
+        // Format "bytes=<8-hex>;tr=<0|1>" (6+8+4+1 = 19 bytes) @ 4096 -> stdout
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 140);
+        push_i32_const(&mut b, 6);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4102);
+        push_local_get(&mut b, 12);
+        push_i32_const(&mut b, 8);
+        push_call(&mut b, f_hex);
+        push_i32_const(&mut b, 4110);
+        push_i32_const(&mut b, 148);
+        push_i32_const(&mut b, 4);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4114);
+        push_i32_const(&mut b, 48);
+        push_local_get(&mut b, 13);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 19);
+        push_call(&mut b, f_stdout);
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/u': uncommitted unfinished outgoing-body dropped/returned without finish
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'u'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 7);
+        push_local_get(&mut b, 7);
+        push_call(&mut b, imp_resp_new);
+        push_local_set(&mut b, 8);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 200);
+        push_call(&mut b, imp_resp_status);
+        b.push(0x1a);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 1320);
+        push_call(&mut b, imp_resp_body);
+        push_i32_const(&mut b, 1320);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 9);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1340);
+        push_call(&mut b, imp_out_write);
+        push_i32_const(&mut b, 1340);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 10);
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 156);
+        push_i32_const(&mut b, 7);
+        push_i32_const(&mut b, 1360);
+        push_call(&mut b, imp_bwrite);
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 0);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 0);
+        push_i64_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_call(&mut b, imp_out_set);
+        // Deliberately DO NOT call outgoing-body.finish!
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/d': streaming headers committed, chunk1 flushed, then returned WITHOUT finish
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'd'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 7);
+        push_local_get(&mut b, 7);
+        push_call(&mut b, imp_resp_new);
+        push_local_set(&mut b, 8);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 200);
+        push_call(&mut b, imp_resp_status);
+        b.push(0x1a);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 1320);
+        push_call(&mut b, imp_resp_body);
+        push_i32_const(&mut b, 1320);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 9);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1340);
+        push_call(&mut b, imp_out_write);
+        push_i32_const(&mut b, 1340);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 10);
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 0);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 0);
+        push_i64_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_call(&mut b, imp_out_set);
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 168);
+        push_i32_const(&mut b, 6);
+        push_i32_const(&mut b, 1360);
+        push_call(&mut b, imp_bwrite);
+        push_i64_const(&mut b, 25_000_000);
+        push_call(&mut b, imp_sub_dur);
+        push_local_set(&mut b, 6);
+        push_local_get(&mut b, 6);
+        push_call(&mut b, imp_poll_block);
+        // Deliberately DO NOT call outgoing-body.finish!
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/n': exit without setting response-outparam
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'n'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/i': read incoming stream once (ignoring any error), then try to return 200 OK
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'i'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_local_get(&mut b, 0);
+        push_i32_const(&mut b, 1100);
+        push_call(&mut b, imp_req_consume);
+        push_i32_const(&mut b, 1100);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 3);
+        push_local_get(&mut b, 3);
+        push_i32_const(&mut b, 1120);
+        push_call(&mut b, imp_in_stream);
+        push_i32_const(&mut b, 1120);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 4);
+        // Drain until Err (Closed or LastOperationFailed)
+        b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        push_local_get(&mut b, 4);
+        push_i64_const(&mut b, 4096);
+        push_i32_const(&mut b, 1140);
+        push_call(&mut b, imp_bread);
+        push_i32_const(&mut b, 1140);
+        push_i32_load8_u(&mut b, 0);
+        b.extend_from_slice(&[0x0d, 0x01]);
+        b.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]);
+
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 176);
+        push_i32_const(&mut b, 9);
+        push_call(&mut b, f_send_ok);
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/p': prohibited trailer ("content-length: 99") rejected by outgoing-body.finish
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'p'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 7);
+        push_local_get(&mut b, 7);
+        push_call(&mut b, imp_resp_new);
+        push_local_set(&mut b, 8);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 200);
+        push_call(&mut b, imp_resp_status);
+        b.push(0x1a);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 1320);
+        push_call(&mut b, imp_resp_body);
+        push_i32_const(&mut b, 1320);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 9);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1340);
+        push_call(&mut b, imp_out_write);
+        push_i32_const(&mut b, 1340);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 10);
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 188);
+        push_i32_const(&mut b, 2);
+        push_i32_const(&mut b, 1360);
+        push_call(&mut b, imp_bwrite);
+
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 11);
+        push_local_get(&mut b, 11);
+        push_i32_const(&mut b, 192);
+        push_i32_const(&mut b, 14);
+        push_i32_const(&mut b, 208);
+        push_i32_const(&mut b, 2);
+        push_i32_const(&mut b, 1400);
+        push_call(&mut b, imp_fields_append);
+
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1);
+        push_local_get(&mut b, 11);
+        push_i32_const(&mut b, 1384);
+        push_call(&mut b, imp_out_finish);
+        push_i32_const(&mut b, 1384);
+        push_i32_load8_u(&mut b, 0);
+        push_local_set(&mut b, 12);
+
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 240);
+        push_i32_const(&mut b, 8);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4104);
+        push_i32_const(&mut b, 48);
+        push_local_get(&mut b, 12);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 9);
+        push_call(&mut b, f_stdout);
+
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 0);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 0);
+        push_i64_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_call(&mut b, imp_out_set);
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/c': committed streaming fixed Content-Length rejects trailers at outgoing-body.finish
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'c'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 7);
+        push_local_get(&mut b, 7);
+        push_i32_const(&mut b, 192);
+        push_i32_const(&mut b, 14);
+        push_i32_const(&mut b, 212);
+        push_i32_const(&mut b, 1);
+        push_i32_const(&mut b, 1400);
+        push_call(&mut b, imp_fields_append);
+        push_local_get(&mut b, 7);
+        push_call(&mut b, imp_resp_new);
+        push_local_set(&mut b, 8);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 200);
+        push_call(&mut b, imp_resp_status);
+        b.push(0x1a);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 1320);
+        push_call(&mut b, imp_resp_body);
+        push_i32_const(&mut b, 1320);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 9);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1340);
+        push_call(&mut b, imp_out_write);
+        push_i32_const(&mut b, 1340);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 10);
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 0);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 0);
+        push_i64_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_call(&mut b, imp_out_set);
+        // Commit fixed Content-Length headers by flushing "hello".
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 216);
+        push_i32_const(&mut b, 5);
+        push_i32_const(&mut b, 1360);
+        push_call(&mut b, imp_bwrite);
+
+        // Now supply valid trailer -> must fail with HttpProtocolError!
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 11);
+        push_local_get(&mut b, 11);
+        push_i32_const(&mut b, 224);
+        push_i32_const(&mut b, 7);
+        push_i32_const(&mut b, 188);
+        push_i32_const(&mut b, 2);
+        push_i32_const(&mut b, 1400);
+        push_call(&mut b, imp_fields_append);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1);
+        push_local_get(&mut b, 11);
+        push_i32_const(&mut b, 1384);
+        push_call(&mut b, imp_out_finish);
+        push_i32_const(&mut b, 1384);
+        push_i32_load8_u(&mut b, 0);
+        push_local_set(&mut b, 12);
+
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 252);
+        push_i32_const(&mut b, 7);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4103);
+        push_i32_const(&mut b, 48);
+        push_local_get(&mut b, 12);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 8);
+        push_call(&mut b, f_stdout);
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/t': declared `Trailer: x-check` + `Content-Length: 5` prefers chunked streaming!
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b't'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 7);
+        push_local_get(&mut b, 7);
+        push_i32_const(&mut b, 192);
+        push_i32_const(&mut b, 14);
+        push_i32_const(&mut b, 212);
+        push_i32_const(&mut b, 1);
+        push_i32_const(&mut b, 1400);
+        push_call(&mut b, imp_fields_append);
+        push_local_get(&mut b, 7);
+        push_i32_const(&mut b, 232);
+        push_i32_const(&mut b, 7);
+        push_i32_const(&mut b, 224);
+        push_i32_const(&mut b, 7);
+        push_i32_const(&mut b, 1400);
+        push_call(&mut b, imp_fields_append);
+        push_local_get(&mut b, 7);
+        push_call(&mut b, imp_resp_new);
+        push_local_set(&mut b, 8);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 200);
+        push_call(&mut b, imp_resp_status);
+        b.push(0x1a);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 1320);
+        push_call(&mut b, imp_resp_body);
+        push_i32_const(&mut b, 1320);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 9);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1340);
+        push_call(&mut b, imp_out_write);
+        push_i32_const(&mut b, 1340);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 10);
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 0);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 0);
+        push_i64_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_call(&mut b, imp_out_set);
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 216);
+        push_i32_const(&mut b, 5);
+        push_i32_const(&mut b, 1360);
+        push_call(&mut b, imp_bwrite);
+
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 11);
+        push_local_get(&mut b, 11);
+        push_i32_const(&mut b, 224);
+        push_i32_const(&mut b, 7);
+        push_i32_const(&mut b, 188);
+        push_i32_const(&mut b, 2);
+        push_i32_const(&mut b, 1400);
+        push_call(&mut b, imp_fields_append);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1);
+        push_local_get(&mut b, 11);
+        push_i32_const(&mut b, 1384);
+        push_call(&mut b, imp_out_finish);
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/m': max_http_body_bytes == 16 terminal check-write error while flush & finish succeed
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b'm'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 7);
+        push_local_get(&mut b, 7);
+        push_call(&mut b, imp_resp_new);
+        push_local_set(&mut b, 8);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 200);
+        push_call(&mut b, imp_resp_status);
+        b.push(0x1a);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 1320);
+        push_call(&mut b, imp_resp_body);
+        push_i32_const(&mut b, 1320);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 9);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1340);
+        push_call(&mut b, imp_out_write);
+        push_i32_const(&mut b, 1340);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 10);
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 0);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 0);
+        push_i64_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_call(&mut b, imp_out_set);
+
+        // check-write -> write 16 bytes -> check-write again (must Err(last-operation-failed)!)
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 1504);
+        push_call(&mut b, imp_check_write);
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 100);
+        push_i32_const(&mut b, 16);
+        push_i32_const(&mut b, 1536);
+        push_call(&mut b, imp_write);
+
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 1504);
+        push_call(&mut b, imp_check_write);
+        push_i32_const(&mut b, 1504);
+        push_i32_load8_u(&mut b, 0);
+        push_local_set(&mut b, 12); // cw tag (expect 1 = Err)
+        push_i32_const(&mut b, 1504);
+        push_i32_load8_u(&mut b, 8);
+        push_local_set(&mut b, 13); // stream-error tag (expect 0 = last-op-failed)
+
+        // flush() MUST still succeed (tag == 0)!
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 1568);
+        push_call(&mut b, imp_flush);
+        push_i32_const(&mut b, 1568);
+        push_i32_load8_u(&mut b, 0);
+        push_local_set(&mut b, 14);
+
+        // outgoing-body.finish(None) MUST still succeed (tag == 0)!
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 1384);
+        push_call(&mut b, imp_out_finish);
+
+        // Format "cw=<cw>:<se>;fl=<fl>;fn=<fn>" (16 bytes) @ 4096 -> stdout
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 264);
+        push_i32_const(&mut b, 3);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4099);
+        push_i32_const(&mut b, 48);
+        push_local_get(&mut b, 12);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4100);
+        push_i32_const(&mut b, i32::from(b':'));
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4101);
+        push_i32_const(&mut b, 48);
+        push_local_get(&mut b, 13);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4102);
+        push_i32_const(&mut b, 268);
+        push_i32_const(&mut b, 4);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4106);
+        push_i32_const(&mut b, 48);
+        push_local_get(&mut b, 14);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4107);
+        push_i32_const(&mut b, 276);
+        push_i32_const(&mut b, 4);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4111);
+        push_i32_const(&mut b, 48);
+        push_i32_const(&mut b, 1384);
+        push_i32_load8_u(&mut b, 0);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 16);
+        push_call(&mut b, f_stdout);
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Route '/s': blocking-splice checks destination first & caps read to destination permit
+    push_local_get(&mut b, 2);
+    push_i32_const(&mut b, i32::from(b's'));
+    b.push(0x46);
+    b.extend_from_slice(&[0x04, 0x40]);
+    {
+        push_local_get(&mut b, 0);
+        push_i32_const(&mut b, 1100);
+        push_call(&mut b, imp_req_consume);
+        push_i32_const(&mut b, 1100);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 3);
+        push_local_get(&mut b, 3);
+        push_i32_const(&mut b, 1120);
+        push_call(&mut b, imp_in_stream);
+        push_i32_const(&mut b, 1120);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 4);
+
+        push_call(&mut b, imp_fields_new);
+        push_local_set(&mut b, 7);
+        push_local_get(&mut b, 7);
+        push_call(&mut b, imp_resp_new);
+        push_local_set(&mut b, 8);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 200);
+        push_call(&mut b, imp_resp_status);
+        b.push(0x1a);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 1320);
+        push_call(&mut b, imp_resp_body);
+        push_i32_const(&mut b, 1320);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 9);
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 1340);
+        push_call(&mut b, imp_out_write);
+        push_i32_const(&mut b, 1340);
+        push_i32_load(&mut b, 4);
+        push_local_set(&mut b, 10);
+        push_local_get(&mut b, 1);
+        push_i32_const(&mut b, 0);
+        push_local_get(&mut b, 8);
+        push_i32_const(&mut b, 0);
+        push_i64_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_call(&mut b, imp_out_set);
+
+        // Pre-write 6 bytes ("chunk1") so dst has only 10 bytes remaining under max_http_body_bytes=16.
+        push_local_get(&mut b, 10);
+        push_i32_const(&mut b, 168);
+        push_i32_const(&mut b, 6);
+        push_i32_const(&mut b, 1360);
+        push_call(&mut b, imp_bwrite);
+
+        // First blocking-splice(out, in, 20) with 10 bytes remaining -> transfers exactly 10 of 16!
+        push_local_get(&mut b, 10);
+        push_local_get(&mut b, 4);
+        push_i64_const(&mut b, 20);
+        push_i32_const(&mut b, 1600);
+        push_call(&mut b, imp_bsplice);
+        push_i32_const(&mut b, 1600);
+        push_i64_load(&mut b, 8);
+        b.push(0xa7); // i32.wrap_i64
+        push_local_set(&mut b, 12); // s1 count (expect 10 = 0x0a)
+
+        // Second blocking-splice(out, in, 20) -> dst at limit, must Err BEFORE reading src!
+        push_local_get(&mut b, 10);
+        push_local_get(&mut b, 4);
+        push_i64_const(&mut b, 20);
+        push_i32_const(&mut b, 1632);
+        push_call(&mut b, imp_bsplice);
+        push_i32_const(&mut b, 1632);
+        push_i32_load8_u(&mut b, 0);
+        push_local_set(&mut b, 13); // s2 tag (expect 1 = Err)
+
+        // Remaining untouched bytes in `in` must equal 6!
+        push_i32_const(&mut b, 0);
+        push_local_set(&mut b, 14);
+        b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+        push_local_get(&mut b, 4);
+        push_i64_const(&mut b, 64);
+        push_i32_const(&mut b, 1140);
+        push_call(&mut b, imp_bread);
+        push_i32_const(&mut b, 1140);
+        push_i32_load8_u(&mut b, 0);
+        b.extend_from_slice(&[0x0d, 0x01]);
+        push_local_get(&mut b, 14);
+        push_i32_const(&mut b, 1140);
+        push_i32_load(&mut b, 8);
+        b.push(0x6a);
+        push_local_set(&mut b, 14);
+        b.extend_from_slice(&[0x0c, 0x00, 0x0b, 0x0b]);
+
+        // Finish outgoing-body cleanly.
+        push_local_get(&mut b, 9);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 0);
+        push_i32_const(&mut b, 1384);
+        push_call(&mut b, imp_out_finish);
+
+        // Format "s1=<2-hex>;s2=<tag>;rem=<2-hex>" (3+2+4+1+5+2 = 17 bytes) -> stdout
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 284);
+        push_i32_const(&mut b, 3);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4099);
+        push_local_get(&mut b, 12);
+        push_i32_const(&mut b, 2);
+        push_call(&mut b, f_hex);
+        push_i32_const(&mut b, 4101);
+        push_i32_const(&mut b, 288);
+        push_i32_const(&mut b, 4);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4105);
+        push_i32_const(&mut b, 48);
+        push_local_get(&mut b, 13);
+        b.push(0x6a);
+        push_i32_store8(&mut b, 0);
+        push_i32_const(&mut b, 4106);
+        push_i32_const(&mut b, 296);
+        push_i32_const(&mut b, 5);
+        push_call(&mut b, f_copy);
+        push_i32_const(&mut b, 4111);
+        push_local_get(&mut b, 14);
+        push_i32_const(&mut b, 2);
+        push_call(&mut b, f_hex);
+        push_i32_const(&mut b, 4096);
+        push_i32_const(&mut b, 17);
+        push_call(&mut b, f_stdout);
+        b.push(0x0f);
+    }
+    b.push(0x0b);
+
+    // Fallback: 200 OK "ok"
+    push_local_get(&mut b, 1);
+    push_i32_const(&mut b, 188);
+    push_i32_const(&mut b, 2);
+    push_call(&mut b, f_send_ok);
+    b.push(0x0b);
+
+    let f_handle = m.func(ty_i32_i32_void, &[(13, CORE_I32)], b);
+    m.export_func("handle", f_handle);
+
+    let mut cb = CompBuilder::new();
+    let empty = cb.empty_instance_type();
+    let http_inst_ty = cb.instance_type_with_resources(&["incoming-request", "response-outparam"]);
+    let i_http = cb.import_interface(WASI_HTTP_TYPES, http_inst_ty);
+    let i_streams = cb.import_interface(WASI_IO_STREAMS, empty);
+    let i_clock = cb.import_interface(WASI_CLOCKS_MONOTONIC, empty);
+    let i_poll = cb.import_interface(WASI_IO_POLL, empty);
+    let i_stdout = cb.import_interface(WASI_CLI_STDOUT, empty);
+    let in_req_ty = cb.alias_instance_type(i_http, "incoming-request");
+    let outparam_ty = cb.alias_instance_type(i_http, "response-outparam");
+    let own_req = cb.own_type(in_req_ty);
+    let own_out = cb.own_type(outparam_ty);
+
+    let mut mem_mod = CoreMod::new();
+    mem_mod.memory(4);
+    mem_mod.export_memory("memory");
+    mem_mod.add_ring_realloc(16_384, 240_000);
+    let cm_mem = cb.core_module(&mem_mod.finish());
+    let ci_mem = cb.instantiate_core(cm_mem, &[]);
+    let mem = cb.alias_core_memory(ci_mem, "memory");
+    let realloc = cb.alias_core_func(ci_mem, "cabi_realloc");
+    let opts = [
+        CanonOptEnc::Utf8,
+        CanonOptEnc::Memory(mem),
+        CanonOptEnc::Realloc(realloc),
+    ];
+
+    let c_rpath = cb.lower_iface(i_http, "[method]incoming-request.path-with-query", &opts);
+    let c_rcons = cb.lower_iface(i_http, "[method]incoming-request.consume", &opts);
+    let c_istr = cb.lower_iface(i_http, "[method]incoming-body.stream", &opts);
+    let c_ifin = cb.lower_iface(i_http, "[static]incoming-body.finish", &[]);
+    let c_tsub = cb.lower_iface(i_http, "[method]future-trailers.subscribe", &[]);
+    let c_tget = cb.lower_iface(i_http, "[method]future-trailers.get", &opts);
+    let c_fnew = cb.lower_iface(i_http, "[constructor]fields", &[]);
+    let c_fapp = cb.lower_iface(i_http, "[method]fields.append", &opts);
+    let c_rnew = cb.lower_iface(i_http, "[constructor]outgoing-response", &[]);
+    let c_rst = cb.lower_iface(i_http, "[method]outgoing-response.set-status-code", &[]);
+    let c_rbod = cb.lower_iface(i_http, "[method]outgoing-response.body", &opts);
+    let c_owr = cb.lower_iface(i_http, "[method]outgoing-body.write", &opts);
+    let c_ofin = cb.lower_iface(i_http, "[static]outgoing-body.finish", &opts);
+    let c_oset = cb.lower_iface(i_http, "[static]response-outparam.set", &opts);
+    let c_bread = cb.lower_iface(i_streams, "[method]input-stream.blocking-read", &opts);
+    let c_chk = cb.lower_iface(i_streams, "[method]output-stream.check-write", &opts);
+    let c_wr = cb.lower_iface(i_streams, "[method]output-stream.write", &opts);
+    let c_fl = cb.lower_iface(i_streams, "[method]output-stream.flush", &opts);
+    let c_bwrite = cb.lower_iface(
+        i_streams,
+        "[method]output-stream.blocking-write-and-flush",
+        &opts,
+    );
+    let c_bsplice = cb.lower_iface(i_streams, "[method]output-stream.blocking-splice", &opts);
+    let c_sub_dur = cb.lower_iface(i_clock, "subscribe-duration", &[]);
+    let c_pblock = cb.lower_iface(i_poll, "[method]pollable.block", &[]);
+    let c_stdout = cb.lower_iface(i_stdout, "get-stdout", &[]);
+
+    let bag_env = cb.core_instance_from_exports(&[("memory", 0x02, mem)]);
+    let bag_http = cb.core_instance_from_exports(&[
+        ("req-path", 0x00, c_rpath),
+        ("req-consume", 0x00, c_rcons),
+        ("in-stream", 0x00, c_istr),
+        ("in-finish", 0x00, c_ifin),
+        ("tr-sub", 0x00, c_tsub),
+        ("tr-get", 0x00, c_tget),
+        ("fields-new", 0x00, c_fnew),
+        ("fields-append", 0x00, c_fapp),
+        ("resp-new", 0x00, c_rnew),
+        ("resp-set-status", 0x00, c_rst),
+        ("resp-body", 0x00, c_rbod),
+        ("out-body-write", 0x00, c_owr),
+        ("out-body-finish", 0x00, c_ofin),
+        ("outparam-set", 0x00, c_oset),
+    ]);
+    let bag_streams = cb.core_instance_from_exports(&[
+        ("blocking-read", 0x00, c_bread),
+        ("check-write", 0x00, c_chk),
+        ("write", 0x00, c_wr),
+        ("flush", 0x00, c_fl),
+        ("blocking-write", 0x00, c_bwrite),
+        ("blocking-splice", 0x00, c_bsplice),
+    ]);
+    let bag_clock = cb.core_instance_from_exports(&[("subscribe-duration", 0x00, c_sub_dur)]);
+    let bag_poll = cb.core_instance_from_exports(&[("block", 0x00, c_pblock)]);
+    let bag_cli = cb.core_instance_from_exports(&[("get-stdout", 0x00, c_stdout)]);
+
+    let cm_main = cb.core_module(&m.finish());
+    let ci_main = cb.instantiate_core(
+        cm_main,
+        &[
+            ("env", bag_env),
+            ("http", bag_http),
+            ("streams", bag_streams),
+            ("clock", bag_clock),
+            ("poll", bag_poll),
+            ("cli", bag_cli),
+        ],
+    );
+    let cf_handle = cb.alias_core_func(ci_main, "handle");
+    let t_handle = cb.func_type(
+        &[
+            ("request", ValTypeEnc::Idx(own_req)),
+            ("response-out", ValTypeEnc::Idx(own_out)),
+        ],
+        None,
+    );
+    let lf_handle = cb.canon_lift(cf_handle, &[], t_handle);
+    let handler_inst = cb.instance_from_exports(&[("handle", 0x01, lf_handle)]);
+    cb.export_interface(WASI_HTTP_INCOMING_HANDLER, handler_inst);
+    cb.finish()
+}
+
+#[test]
+fn worker_panic_stops_all_sibling_workers_without_hanging() {
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp =
+        NativeComponent::from_binary(&engine, &build_domain2_remediation_component()).unwrap();
+
+    // Test both: (A) a spawned worker panicking (`wtime-http-worker-*`), and (B) worker 0 panicking.
+    for panic_on_spawned in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let panicked_once = Arc::new(AtomicBool::new(false));
+        let panicked_srv = Arc::clone(&panicked_once);
+        let srv_engine = engine.clone();
+        let srv_comp = comp.clone();
+        let srv_thread = thread::spawn(move || {
+            let cfg = HttpServerConfig {
+                workers: 4,
+                keep_alive_timeout: Duration::from_secs(10),
+                read_timeout: Duration::from_secs(10),
+                ..HttpServerConfig::default()
+            };
+            serve_wasi_http(&srv_engine, &srv_comp, listener, cfg, move || {
+                let is_spawned = thread::current()
+                    .name()
+                    .is_some_and(|n| n.starts_with("wtime-http-worker-"));
+                if is_spawned == panic_on_spawned && !panicked_srv.swap(true, Ordering::AcqRel) {
+                    panic!("simulated worker panic (spawned={panic_on_spawned})");
+                }
+                WasiHostCtxBuilder::new().build()
+            })
+        });
+
+        // Keep an idle connection open so sibling workers also have active idle waiters.
+        let _idle = TcpStream::connect(addr).unwrap();
+        let start = Instant::now();
+        // Send requests until the targeted worker accepts one and panics.
+        for _ in 0..64 {
+            if panicked_once.load(Ordering::Acquire) {
+                break;
+            }
+            if let Ok(mut c) = TcpStream::connect(addr) {
+                let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = c
+                    .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                let mut sink = [0u8; 256];
+                let _ = c.read(&mut sink);
+            }
+        }
+        assert!(
+            panicked_once.load(Ordering::Acquire),
+            "expected targeted worker (spawned={panic_on_spawned}) to handle a request and panic"
+        );
+
+        let join_res = srv_thread.join();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "sibling workers hung after worker panic (spawned={panic_on_spawned}): {elapsed:?}"
+        );
+        if panic_on_spawned {
+            let err = join_res
+                .expect("main server thread should return Err rather than unwinding")
+                .expect_err("panicked spawned worker must return Err");
+            assert!(
+                err.to_string().contains("panicked"),
+                "expected panic error message, got: {err}"
+            );
+        } else {
+            assert!(
+                join_res.is_err(),
+                "worker 0 panic should unwind promptly after stopping all siblings"
+            );
+        }
+    }
+}
+
+#[test]
+fn incoming_body_finish_discards_over_64kib_unread_body_and_delivers_trailers() {
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp =
+        NativeComponent::from_binary(&engine, &build_domain2_remediation_component()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_engine = engine.clone();
+    let srv_thread = thread::spawn(move || {
+        let cfg = HttpServerConfig {
+            wasi_config: WasiP2Config::new().with_max_http_body_bytes(256 * 1024),
+            max_requests: Some(2),
+            read_timeout: Duration::from_secs(5),
+            keep_alive_timeout: Duration::from_secs(5),
+            ..HttpServerConfig::default()
+        };
+        serve_wasi_http(&srv_engine, &comp, listener, cfg, || {
+            WasiHostCtxBuilder::new().build()
+        })
+        .unwrap();
+    });
+
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut client = StreamingHttpClient::new(stream);
+
+    // Send 128 KiB (> STREAM_BODY_HIGH_WATER = 64 KiB) chunked body + trailer to `/f`.
+    client
+        .stream
+        .write_all(b"POST /f HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    let chunk = vec![b'Z'; 16 * 1024];
+    for _ in 0..8 {
+        client
+            .stream
+            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+            .unwrap();
+        client.stream.write_all(&chunk).unwrap();
+        client.stream.write_all(b"\r\n").unwrap();
+    }
+    client
+        .stream
+        .write_all(b"0\r\nX-Finish-Trailer: arrived\r\n\r\n")
+        .unwrap();
+    client.stream.flush().unwrap();
+
+    let (h1, b1) = client.read_content_length_response();
+    assert!(h1.starts_with("HTTP/1.1 200 OK\r\n"), "h1: {h1}");
+    assert_eq!(
+        b1, b"tr=1",
+        "expected future-trailers to resolve after discarding >64 KiB body"
+    );
+
+    // Verify Keep-Alive remains synchronized for a follow-up request on the same socket.
+    client
+        .stream
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    client.stream.flush().unwrap();
+    let (h2, b2) = client.read_content_length_response();
+    assert!(h2.starts_with("HTTP/1.1 200 OK\r\n"), "h2: {h2}");
+    assert_eq!(b2, b"ok");
+
+    srv_thread.join().unwrap();
+}
+
+#[test]
+fn early_response_finish_keeps_delivering_live_request_body_and_trailers_to_handler() {
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp =
+        NativeComponent::from_binary(&engine, &build_domain2_remediation_component()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stdout_pipe = MemoryPipe::new();
+    let pipe_srv = stdout_pipe.clone();
+
+    let srv_engine = engine.clone();
+    let srv_thread = thread::spawn(move || {
+        let cfg = HttpServerConfig {
+            wasi_config: WasiP2Config::new().with_max_http_body_bytes(256 * 1024),
+            max_requests: Some(1),
+            read_timeout: Duration::from_secs(5),
+            ..HttpServerConfig::default()
+        };
+        serve_wasi_http(&srv_engine, &comp, listener, cfg, move || {
+            WasiHostCtxBuilder::new()
+                .stdout_pipe(pipe_srv.clone())
+                .build()
+        })
+        .unwrap();
+    });
+
+    let stream = TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut client = StreamingHttpClient::new(stream);
+
+    // Send request head + first 8 KiB chunk.
+    client
+        .stream
+        .write_all(b"POST /e HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    let chunk = vec![b'E'; 8192];
+    client.stream.write_all(b"2000\r\n").unwrap();
+    client.stream.write_all(&chunk).unwrap();
+    client.stream.write_all(b"\r\n").unwrap();
+    client.stream.flush().unwrap();
+
+    // Guest finishes and transmits buffered `200 OK` ("early-ok") BEFORE reading request body!
+    let (h, b) = client.read_content_length_response();
+    assert!(h.starts_with("HTTP/1.1 200 OK\r\n"), "h: {h}");
+    assert_eq!(b, b"early-ok");
+
+    // Client now sends remaining 10 chunks (total 11 * 8192 = 90112 = 0x16000 bytes) + trailer.
+    for _ in 0..10 {
+        client.stream.write_all(b"2000\r\n").unwrap();
+        client.stream.write_all(&chunk).unwrap();
+        client.stream.write_all(b"\r\n").unwrap();
+    }
+    client
+        .stream
+        .write_all(b"0\r\nX-Late-Trailer: ok\r\n\r\n")
+        .unwrap();
+    client.stream.flush().unwrap();
+
+    srv_thread.join().unwrap();
+    let observed = stdout_pipe.contents_string();
+    assert_eq!(
+        observed, "bytes=00016000;tr=1",
+        "guest handler must receive full request body + trailers even after early response finish"
+    );
+}
+
+#[test]
+fn dropped_unfinished_body_head_errors_framing_precedence_and_cumulative_read_timeout() {
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp =
+        NativeComponent::from_binary(&engine, &build_domain2_remediation_component()).unwrap();
+
+    // (A) Dropped/unfinished outgoing-body before headers commit -> 500 (never 200 OK).
+    // (B) Dropped/unfinished outgoing-body after streaming headers commit -> truncated (no 0\r\n\r\n).
+    // (C) HEAD hitting guest no-response error -> 500 with ZERO body bytes.
+    // (D) HEAD hitting `make_ctx` error -> 500 with ZERO body bytes.
+    // (E) Oversized chunked POST where guest ignores read error and sets 200 OK -> 413 precedence.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let fail_ctx = Arc::new(AtomicBool::new(false));
+        let fail_ctx_srv = Arc::clone(&fail_ctx);
+
+        let srv_engine = engine.clone();
+        let srv_comp = comp.clone();
+        let srv_thread = thread::spawn(move || {
+            let cfg = HttpServerConfig {
+                wasi_config: WasiP2Config::new().with_max_http_body_bytes(1024),
+                max_requests: Some(5),
+                read_timeout: Duration::from_secs(5),
+                ..HttpServerConfig::default()
+            };
+            serve_wasi_http_fallible(&srv_engine, &srv_comp, listener, cfg, move || {
+                if fail_ctx_srv.load(Ordering::Acquire) {
+                    return Err(wtime_component_host::component_err(
+                        wtime_component_host::ComponentError::canon("simulated make_ctx failure"),
+                    ));
+                }
+                Ok(WasiHostCtxBuilder::new().build())
+            })
+            .unwrap();
+        });
+
+        // (A) Uncommitted dropped outgoing-body -> 500
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"GET /u HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 500 "),
+                "uncommitted unfinished outgoing-body must return 500, got: {resp}"
+            );
+            assert!(
+                !resp.contains("partial"),
+                "partial body must not be serialized as a complete response: {resp}"
+            );
+        }
+
+        // (B) Streaming dropped outgoing-body -> truncated without terminating 0\r\n\r\n
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"GET /d HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {resp}");
+            assert!(resp.contains("chunk1"), "resp: {resp}");
+            assert!(
+                !resp.contains("0\r\n\r\n"),
+                "aborted chunked stream must NEVER emit terminating 0-chunk: {resp}"
+            );
+        }
+
+        // (C) HEAD hitting handler error (no response-outparam set) -> 500 with empty body
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"HEAD /n HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let text = String::from_utf8(resp).unwrap();
+            assert!(text.starts_with("HTTP/1.1 500 "), "HEAD err: {text}");
+            assert!(
+                text.ends_with("\r\n\r\n"),
+                "HEAD error response must emit zero body bytes, got: {text:?}"
+            );
+        }
+
+        // (E) Oversized chunked POST where guest ignores read error and sets 200 OK -> 413!
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let big = vec![b'X'; 2048];
+            let mut req =
+                b"POST /i HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    .to_vec();
+            req.extend_from_slice(format!("{:x}\r\n", big.len()).as_bytes());
+            req.extend_from_slice(&big);
+            req.extend_from_slice(b"\r\n0\r\n\r\n");
+            let _ = s.write_all(&req);
+            let _ = s.flush();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 413 "),
+                "known incoming 413 error must override uncommitted guest 200 OK, got: {resp}"
+            );
+            assert!(resp.to_ascii_lowercase().contains("connection: close\r\n"));
+        }
+
+        // (D) HEAD hitting `make_ctx` error -> 500 with empty body
+        fail_ctx.store(true, Ordering::Release);
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"HEAD /ctx-err HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = Vec::new();
+            s.read_to_end(&mut resp).unwrap();
+            let text = String::from_utf8(resp).unwrap();
+            assert!(
+                text.starts_with("HTTP/1.1 500 "),
+                "HEAD make_ctx err: {text}"
+            );
+            assert!(
+                text.ends_with("\r\n\r\n"),
+                "HEAD make_ctx error must emit zero body bytes, got: {text:?}"
+            );
+        }
+
+        srv_thread.join().unwrap();
+    }
+
+    // (F) Cumulative per-request `read_timeout` stops a trickle body client past `read_timeout`.
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_engine = engine.clone();
+        let srv_thread = thread::spawn(move || {
+            let cfg = HttpServerConfig {
+                max_requests: Some(1),
+                read_timeout: Duration::from_millis(250),
+                write_timeout: Duration::from_secs(2),
+                ..HttpServerConfig::default()
+            };
+            serve_wasi_http(&srv_engine, &comp, listener, cfg, || {
+                WasiHostCtxBuilder::new().build()
+            })
+            .unwrap();
+        });
+
+        let start = Instant::now();
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"POST /i HTTP/1.1\r\nHost: localhost\r\nContent-Length: 40\r\n\r\n")
+            .unwrap();
+        s.flush().unwrap();
+        // Trickle 1 byte every 50ms: without cumulative deadline this would take 2000ms+.
+        for _ in 0..20 {
+            thread::sleep(Duration::from_millis(50));
+            if s.write_all(b"a").is_err() || s.flush().is_err() {
+                break;
+            }
+            if start.elapsed() > Duration::from_millis(900) {
+                break;
+            }
+        }
+        srv_thread.join().unwrap();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "trickle body client bypassed cumulative read_timeout: {elapsed:?}"
+        );
+    }
+}
+
+#[test]
+fn trailers_validation_check_write_cap_and_blocking_splice_destination_first() {
+    let engine = Engine::new(&Config::new()).unwrap();
+    let comp =
+        NativeComponent::from_binary(&engine, &build_domain2_remediation_component()).unwrap();
+
+    // (A) Prohibited trailer (`/p`), committed Content-Length + trailer (`/c`), and declared
+    //     `Trailer` + `Content-Length` preferring chunked (`/t`).
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pipe = MemoryPipe::new();
+        let pipe_srv = pipe.clone();
+        let srv_engine = engine.clone();
+        let srv_comp = comp.clone();
+        let srv_thread = thread::spawn(move || {
+            let cfg = HttpServerConfig {
+                max_requests: Some(3),
+                read_timeout: Duration::from_secs(5),
+                ..HttpServerConfig::default()
+            };
+            serve_wasi_http(&srv_engine, &srv_comp, listener, cfg, move || {
+                WasiHostCtxBuilder::new()
+                    .stdout_pipe(pipe_srv.clone())
+                    .build()
+            })
+            .unwrap();
+        });
+
+        // 1. Prohibited trailer ("content-length") -> outgoing-body.finish returns Err + HTTP 500
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"GET /p HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 500 "),
+                "prohibited trailer must abort uncommitted response with 500, got: {resp}"
+            );
+            assert_eq!(
+                pipe.contents_string(),
+                "fin_err=1",
+                "outgoing-body.finish must return Err on prohibited trailer"
+            );
+        }
+
+        // 2. Committed fixed Content-Length + trailers -> outgoing-body.finish returns Err
+        {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            s.write_all(b"GET /c HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {resp}");
+            assert!(resp.to_ascii_lowercase().contains("content-length: 5\r\n"));
+            assert_eq!(
+                pipe.contents_string(),
+                "fin_err=1cl_err=1",
+                "outgoing-body.finish must return Err when trailers supplied on committed Content-Length"
+            );
+        }
+
+        // 3. Declared `Trailer: x-check` + `Content-Length: 5` -> server prefers chunked & emits trailer
+        {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut client = StreamingHttpClient::new(stream);
+            client
+                .stream
+                .write_all(b"GET /t HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            client.stream.flush().unwrap();
+            let head = client.read_head();
+            let head_lc = head.to_ascii_lowercase();
+            assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head: {head}");
+            assert!(
+                head_lc.contains("transfer-encoding: chunked\r\n"),
+                "declared Trailer header must select chunked framing: {head}"
+            );
+            assert!(
+                !head_lc.contains("content-length:"),
+                "chunked response must not also emit Content-Length: {head}"
+            );
+            let (c1, _) = client.read_next_chunk();
+            assert_eq!(c1.as_deref(), Some(&b"hello"[..]));
+            let (end, trailers) = client.read_next_chunk();
+            assert!(end.is_none());
+            assert!(
+                trailers
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("x-check: ok")),
+                "expected x-check trailer, got: {trailers:?}"
+            );
+        }
+
+        srv_thread.join().unwrap();
+    }
+
+    // (B) `max_http_body_bytes` terminal `check-write` error while `flush` & `finish` still work (`/m`).
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pipe = MemoryPipe::new();
+        let pipe_srv = pipe.clone();
+        let srv_engine = engine.clone();
+        let srv_comp = comp.clone();
+        let srv_thread = thread::spawn(move || {
+            let cfg = HttpServerConfig {
+                wasi_config: WasiP2Config::new().with_max_http_body_bytes(16),
+                max_requests: Some(1),
+                read_timeout: Duration::from_secs(5),
+                ..HttpServerConfig::default()
+            };
+            serve_wasi_http(&srv_engine, &srv_comp, listener, cfg, move || {
+                WasiHostCtxBuilder::new()
+                    .stdout_pipe(pipe_srv.clone())
+                    .build()
+            })
+            .unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut client = StreamingHttpClient::new(stream);
+        client
+            .stream
+            .write_all(b"GET /m HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let (head, body) = client.read_content_length_response();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head: {head}");
+        assert_eq!(body, b"0123456789abcdef");
+
+        srv_thread.join().unwrap();
+        assert_eq!(
+            pipe.contents_string(),
+            "cw=1:0;fl=0;fn=0",
+            "check-write at max_http_body_bytes must return Err(last-operation-failed) while flush & finish succeed"
+        );
+    }
+
+    // (C) `blocking-splice` checks destination permit/error first without consuming extra source bytes (`/s`).
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pipe = MemoryPipe::new();
+        let pipe_srv = pipe.clone();
+        let srv_engine = engine.clone();
+        let srv_thread = thread::spawn(move || {
+            let cfg = HttpServerConfig {
+                wasi_config: WasiP2Config::new().with_max_http_body_bytes(16),
+                max_requests: Some(1),
+                read_timeout: Duration::from_secs(5),
+                ..HttpServerConfig::default()
+            };
+            serve_wasi_http(&srv_engine, &comp, listener, cfg, move || {
+                WasiHostCtxBuilder::new()
+                    .stdout_pipe(pipe_srv.clone())
+                    .build()
+            })
+            .unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut client = StreamingHttpClient::new(stream);
+        client
+            .stream
+            .write_all(
+                b"POST /s HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\nConnection: close\r\n\r\n0123456789abcdef",
+            )
+            .unwrap();
+        client.stream.flush().unwrap();
+        let head = client.read_head();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "head: {head}");
+        let mut body = Vec::new();
+        while let (Some(c), _) = client.read_next_chunk() {
+            body.extend_from_slice(&c);
+        }
+        assert_eq!(body, b"chunk10123456789");
+
+        srv_thread.join().unwrap();
+        assert_eq!(
+            pipe.contents_string(),
+            "s1=0a;s2=1;rem=06",
+            "blocking-splice must cap to destination permit (10) and fail when full without consuming remaining 6 source bytes"
+        );
     }
 }

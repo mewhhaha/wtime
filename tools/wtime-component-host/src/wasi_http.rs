@@ -47,8 +47,9 @@ use crate::linker::{NativeComponentLinker, NativeHostCallContext, NativeHostFunc
 use crate::resource::{NativeResourceDestructor, component_err};
 use crate::wasi_net::{WasiNetPolicy, WasiP2Config};
 use crate::wasi_p2::{
-    MemoryInputStreamBuffer, MemoryOutputStreamBuffer, WASI_IO_ERROR, WASI_IO_STREAMS,
-    WasiInputStream, WasiOutputStream, WasiPollable, add_wasi_p2_with_config_async_to_linker,
+    MemoryInputStreamBuffer, MemoryOutputStreamBuffer, WASI_IO_ERROR, WASI_IO_POLL,
+    WASI_IO_STREAMS, WasiInputStream, WasiOutputStream, WasiPollable,
+    add_wasi_p2_with_config_async_to_linker,
 };
 
 type HeaderList = Vec<(String, Vec<u8>)>;
@@ -335,10 +336,67 @@ pub fn encode_http_chunked(body: &[u8]) -> Vec<u8> {
     out
 }
 
+fn is_prohibited_trailer_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-length"
+            | "transfer-encoding"
+            | "host"
+            | "trailer"
+            | "connection"
+            | "te"
+            | "upgrade"
+            | "keep-alive"
+            | "proxy-connection"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "authorization"
+            | "www-authenticate"
+            | "cookie"
+            | "set-cookie"
+            | "age"
+            | "cache-control"
+            | "expires"
+            | "date"
+            | "location"
+            | "retry-after"
+            | "vary"
+            | "warning"
+            | "content-encoding"
+            | "content-type"
+            | "content-range"
+            | "range"
+            | "if-match"
+            | "if-none-match"
+            | "if-modified-since"
+            | "if-unmodified-since"
+            | "if-range"
+            | "max-forwards"
+            | "expect"
+            | "from"
+            | "pragma"
+    )
+}
+
+fn validate_trailer_fields(
+    trailers: &[(String, Vec<u8>)],
+) -> std::result::Result<(), HttpErrorCode> {
+    for (k, v) in trailers {
+        if !is_valid_http_header_name(k)
+            || !is_valid_http_header_value(v)
+            || is_prohibited_trailer_name(k)
+        {
+            return Err(HttpErrorCode::HttpProtocolError);
+        }
+    }
+    Ok(())
+}
+
 fn encode_http_chunked_with_trailers(
     body: &[u8],
     trailers: &[(String, Vec<u8>)],
 ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
+    validate_trailer_fields(trailers)?;
     let mut out = Vec::with_capacity(body.len() + 64);
     if !body.is_empty() {
         let _ = write!(&mut out, "{:x}\r\n", body.len());
@@ -347,9 +405,6 @@ fn encode_http_chunked_with_trailers(
     }
     out.extend_from_slice(b"0\r\n");
     for (k, v) in trailers {
-        if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
-            return Err(HttpErrorCode::HttpProtocolError);
-        }
         out.extend_from_slice(k.as_bytes());
         out.extend_from_slice(b": ");
         out.extend_from_slice(v);
@@ -388,6 +443,10 @@ impl<R: Read> BoundedReader<R> {
     }
 
     fn fill_more(&mut self, max_extra: usize) -> io::Result<usize> {
+        if self.pos > 0 && (self.pos >= 4096 || self.pos.saturating_mul(2) >= self.buf.len()) {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
         let mut tmp = [0u8; 4096];
         let want = tmp.len().min(max_extra.max(1));
         loop {
@@ -1055,6 +1114,10 @@ pub(crate) fn serialize_http1_response_with_options(
     } else {
         b"connection: close\r\n"
     };
+
+    if let Some(tr) = trailers {
+        validate_trailer_fields(tr)?;
+    }
 
     // RFC 9112 §6.1: Never send Transfer-Encoding: chunked in a response to an HTTP/1.0 request
     // (even when the handler attached trailers — emit Content-Length framing and close).
@@ -1795,6 +1858,12 @@ struct HttpIoErrorResource {
     code: Option<HttpErrorCode>,
 }
 
+fn store_waker(slot: &mut Option<Waker>, waker: &Waker) {
+    if slot.as_ref().is_none_or(|prev| !prev.will_wake(waker)) {
+        *slot = Some(waker.clone());
+    }
+}
+
 /// Shared wakeup cell bridging `response-outparam.set` and streaming HTTP output writes to the
 /// connection's `DriveExchangeFuture` pump.
 #[derive(Default)]
@@ -1809,9 +1878,7 @@ impl OutparamNotify {
 
     fn set_waker(&self, waker: &Waker) {
         let mut g = self.waker.lock().unwrap_or_else(|e| e.into_inner());
-        if g.as_ref().is_none_or(|prev| !prev.will_wake(waker)) {
-            *g = Some(waker.clone());
-        }
+        store_waker(&mut g, waker);
     }
 
     fn wake(&self) {
@@ -1825,11 +1892,13 @@ impl OutparamNotify {
 struct StreamingIncomingBodyInner {
     buf: VecDeque<u8>,
     eof: bool,
+    discarding: bool,
+    pump_backpressured: bool,
     trailers: Option<HeaderList>,
     trailers_taken: bool,
     error: Option<HttpErrorCode>,
-    reader_wakers: Vec<Waker>,
-    trailer_wakers: Vec<Waker>,
+    reader_waker: Option<Waker>,
+    trailer_waker: Option<Waker>,
     pump_waker: Option<Waker>,
 }
 
@@ -1846,11 +1915,13 @@ impl StreamingIncomingBodyState {
             inner: Mutex::new(StreamingIncomingBodyInner {
                 buf: VecDeque::new(),
                 eof: false,
+                discarding: false,
+                pump_backpressured: false,
                 trailers: None,
                 trailers_taken: false,
                 error: None,
-                reader_wakers: Vec::new(),
-                trailer_wakers: Vec::new(),
+                reader_waker: None,
+                trailer_waker: None,
                 pump_waker: None,
             }),
             cvar: Condvar::new(),
@@ -1859,69 +1930,87 @@ impl StreamingIncomingBodyState {
 
     fn set_pump_waker(&self, waker: &Waker) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.pump_waker
-            .as_ref()
-            .is_none_or(|prev| !prev.will_wake(waker))
-        {
-            g.pump_waker = Some(waker.clone());
-        }
+        store_waker(&mut g.pump_waker, waker);
     }
 
     fn available_space(&self) -> usize {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        STREAM_BODY_HIGH_WATER.saturating_sub(g.buf.len())
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.discarding {
+            g.pump_backpressured = false;
+            return STREAM_BODY_HIGH_WATER;
+        }
+        let avail = STREAM_BODY_HIGH_WATER.saturating_sub(g.buf.len());
+        g.pump_backpressured = avail == 0;
+        avail
+    }
+
+    fn start_discarding(&self) {
+        let pump = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let was_discarding = g.discarding;
+            g.discarding = true;
+            g.buf.clear();
+            if !was_discarding && g.pump_backpressured {
+                g.pump_backpressured = false;
+                g.pump_waker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(p) = pump {
+            p.wake();
+        }
     }
 
     fn push_bytes(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let wakers = {
+        let waker = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.discarding {
+                return;
+            }
             g.buf.extend(bytes);
             self.cvar.notify_all();
-            std::mem::take(&mut g.reader_wakers)
+            g.reader_waker.take()
         };
-        for w in wakers {
+        if let Some(w) = waker {
             w.wake();
         }
     }
 
     fn finish_eof(&self, trailers: Option<HeaderList>) {
-        let (r_wakers, t_wakers) = {
+        let (r_waker, t_waker) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.trailers = trailers;
             g.eof = true;
+            g.pump_backpressured = false;
             self.cvar.notify_all();
-            (
-                std::mem::take(&mut g.reader_wakers),
-                std::mem::take(&mut g.trailer_wakers),
-            )
+            (g.reader_waker.take(), g.trailer_waker.take())
         };
-        for w in r_wakers {
+        if let Some(w) = r_waker {
             w.wake();
         }
-        for w in t_wakers {
+        if let Some(w) = t_waker {
             w.wake();
         }
     }
 
     fn fail(&self, err: HttpErrorCode) {
-        let (r_wakers, t_wakers) = {
+        let (r_waker, t_waker) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.error.is_none() {
                 g.error = Some(err);
             }
+            g.pump_backpressured = false;
             self.cvar.notify_all();
-            (
-                std::mem::take(&mut g.reader_wakers),
-                std::mem::take(&mut g.trailer_wakers),
-            )
+            (g.reader_waker.take(), g.trailer_waker.take())
         };
-        for w in r_wakers {
+        if let Some(w) = r_waker {
             w.wake();
         }
-        for w in t_wakers {
+        if let Some(w) = t_waker {
             w.wake();
         }
     }
@@ -1937,38 +2026,32 @@ impl StreamingIncomingBodyState {
     }
 
     fn register_reader_waker(&self, waker: &Waker) {
-        let (immediate, pump) = {
+        let immediate = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !g.buf.is_empty() || g.eof || g.error.is_some() {
-                (true, None)
+                true
             } else {
-                g.reader_wakers.push(waker.clone());
-                (false, g.pump_waker.take())
+                store_waker(&mut g.reader_waker, waker);
+                false
             }
         };
         if immediate {
             waker.wake_by_ref();
-        }
-        if let Some(p) = pump {
-            p.wake();
         }
     }
 
     fn register_trailer_waker(&self, waker: &Waker) {
-        let (immediate, pump) = {
+        let immediate = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.eof || g.error.is_some() {
-                (true, None)
+                true
             } else {
-                g.trailer_wakers.push(waker.clone());
-                (false, g.pump_waker.take())
+                store_waker(&mut g.trailer_waker, waker);
+                false
             }
         };
         if immediate {
             waker.wake_by_ref();
-        }
-        if let Some(p) = pump {
-            p.wake();
         }
     }
 
@@ -2004,7 +2087,9 @@ impl StreamingIncomingBodyState {
                             out.push(b);
                         }
                     }
-                    let wake_pump = if g.buf.len() < STREAM_BODY_HIGH_WATER {
+                    let wake_pump = if g.pump_backpressured && g.buf.len() < STREAM_BODY_HIGH_WATER
+                    {
+                        g.pump_backpressured = false;
                         g.pump_waker.take()
                     } else {
                         None
@@ -2016,8 +2101,7 @@ impl StreamingIncomingBodyState {
             } else if g.eof {
                 (Ok(None), None)
             } else {
-                // Pending: nudge pump so socket read progresses.
-                (Ok(Some((Vec::new(), true))), g.pump_waker.take())
+                (Ok(Some((Vec::new(), true))), None)
             }
         };
         if let Some(p) = pump {
@@ -2054,13 +2138,15 @@ struct StreamingOutputInner {
     max_bytes: usize,
     total_written: usize,
     flushed_bytes: usize,
+    flush_target: usize,
     attached: bool,
+    committed_fixed_length: bool,
     closed: bool,
     finished: bool,
     aborted: bool,
     trailers: Option<HeaderList>,
     error: Option<String>,
-    writer_wakers: Vec<Waker>,
+    writer_waker: Option<Waker>,
     pump_notify: Option<Arc<OutparamNotify>>,
 }
 
@@ -2071,6 +2157,7 @@ struct StreamingOutputState {
     cvar: Condvar,
 }
 
+#[derive(Debug)]
 enum OutputWriteErr {
     Closed,
     Failed(String),
@@ -2084,41 +2171,55 @@ impl StreamingOutputState {
                 max_bytes,
                 total_written: 0,
                 flushed_bytes: 0,
+                flush_target: 0,
                 attached: false,
+                committed_fixed_length: false,
                 closed: false,
                 finished: false,
                 aborted: false,
                 trailers: None,
                 error: None,
-                writer_wakers: Vec::new(),
+                writer_waker: None,
                 pump_notify: None,
             }),
             cvar: Condvar::new(),
         })
     }
 
+    fn is_write_ready_locked(g: &StreamingOutputInner) -> bool {
+        if g.closed || g.aborted || g.error.is_some() {
+            return true;
+        }
+        if g.attached && g.flushed_bytes < g.flush_target {
+            return false;
+        }
+        if g.total_written >= g.max_bytes {
+            return true;
+        }
+        if g.attached {
+            g.pending.len() < STREAM_BODY_HIGH_WATER
+        } else {
+            true
+        }
+    }
+
     fn attach_to_response(&self, notify: Arc<OutparamNotify>) {
-        let wakers = {
+        let waker = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.attached = true;
             g.pump_notify = Some(Arc::clone(&notify));
             self.cvar.notify_all();
-            std::mem::take(&mut g.writer_wakers)
+            g.writer_waker.take()
         };
         notify.wake();
-        for w in wakers {
+        if let Some(w) = waker {
             w.wake();
         }
     }
 
-    fn wake_pump(&self) {
-        let notify = {
-            let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.pump_notify.clone()
-        };
-        if let Some(n) = notify {
-            n.wake();
-        }
+    fn set_committed_fixed_length(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.committed_fixed_length = true;
     }
 
     fn is_finished(&self) -> bool {
@@ -2134,52 +2235,27 @@ impl StreamingOutputState {
 
     fn is_write_ready(&self) -> bool {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if g.closed || g.aborted || g.error.is_some() {
-            return true;
-        }
-        if g.total_written >= g.max_bytes {
-            return true;
-        }
-        if g.attached {
-            g.pending.len() < STREAM_BODY_HIGH_WATER
-        } else {
-            true
-        }
+        Self::is_write_ready_locked(&g)
     }
 
     fn register_writer_waker(&self, waker: &Waker) {
-        let (immediate, notify) = {
+        let immediate = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let ready = g.closed
-                || g.aborted
-                || g.error.is_some()
-                || g.total_written >= g.max_bytes
-                || !g.attached
-                || g.pending.len() < STREAM_BODY_HIGH_WATER;
-            if ready {
-                (true, None)
+            if Self::is_write_ready_locked(&g) {
+                true
             } else {
-                g.writer_wakers.push(waker.clone());
-                (false, g.pump_notify.clone())
+                store_waker(&mut g.writer_waker, waker);
+                false
             }
         };
         if immediate {
             waker.wake_by_ref();
         }
-        if let Some(n) = notify {
-            n.wake();
-        }
     }
 
     fn wait_write_blocking(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while !g.closed
-            && !g.aborted
-            && g.error.is_none()
-            && g.total_written < g.max_bytes
-            && g.attached
-            && g.pending.len() >= STREAM_BODY_HIGH_WATER
-        {
+        while !Self::is_write_ready_locked(&g) {
             g = self.cvar.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
@@ -2192,7 +2268,16 @@ impl StreamingOutputState {
         if let Some(err) = g.error.clone() {
             return Err(OutputWriteErr::Failed(err));
         }
+        if g.attached && g.flushed_bytes < g.flush_target {
+            return Ok(0);
+        }
         let rem_total = g.max_bytes.saturating_sub(g.total_written);
+        if rem_total == 0 {
+            return Err(OutputWriteErr::Failed(format!(
+                "HTTP response body exceeded max_http_body_bytes ({})",
+                g.max_bytes
+            )));
+        }
         let avail = if g.attached {
             STREAM_BODY_HIGH_WATER
                 .saturating_sub(g.pending.len())
@@ -2201,6 +2286,43 @@ impl StreamingOutputState {
             rem_total
         };
         Ok(avail.min(STREAM_IO_CHUNK_BYTES) as u64)
+    }
+
+    fn check_open_for_zero_splice(&self) -> std::result::Result<(), OutputWriteErr> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || g.aborted {
+            return Err(OutputWriteErr::Closed);
+        }
+        if let Some(err) = g.error.clone() {
+            return Err(OutputWriteErr::Failed(err));
+        }
+        Ok(())
+    }
+
+    fn request_flush(&self) -> std::result::Result<(), OutputWriteErr> {
+        let notify = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if g.closed || g.aborted {
+                return Err(OutputWriteErr::Closed);
+            }
+            if let Some(err) = g.error.clone() {
+                return Err(OutputWriteErr::Failed(err));
+            }
+            if g.attached && g.total_written > g.flush_target {
+                g.flush_target = g.total_written;
+                if g.flushed_bytes < g.flush_target {
+                    g.pump_notify.clone()
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(n) = notify {
+            n.wake();
+        }
+        Ok(())
     }
 
     fn push_nonblocking(&self, bytes: &[u8]) -> std::result::Result<(), OutputWriteErr> {
@@ -2218,9 +2340,13 @@ impl StreamingOutputState {
                     g.max_bytes
                 )));
             }
-            g.pending.extend(bytes);
-            g.total_written = g.total_written.saturating_add(bytes.len());
-            g.pump_notify.clone()
+            if bytes.is_empty() {
+                None
+            } else {
+                g.pending.extend(bytes);
+                g.total_written = g.total_written.saturating_add(bytes.len());
+                g.pump_notify.clone()
+            }
         };
         if let Some(n) = notify {
             n.wake();
@@ -2228,62 +2354,85 @@ impl StreamingOutputState {
         Ok(())
     }
 
-    fn mark_finished(&self, trailers: Option<HeaderList>) {
-        let (notify, wakers) = {
+    fn mark_finished(
+        &self,
+        trailers: Option<HeaderList>,
+    ) -> std::result::Result<(), HttpErrorCode> {
+        let (res, notify, waker) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.finished && !g.aborted {
+            if g.committed_fixed_length && trailers.as_ref().is_some_and(|t| !t.is_empty()) {
+                let transitioned = !g.finished && !g.aborted;
+                if !g.finished {
+                    g.aborted = true;
+                    g.closed = true;
+                }
+                self.cvar.notify_all();
+                let notify = if transitioned {
+                    g.pump_notify.clone()
+                } else {
+                    None
+                };
+                (
+                    Err(HttpErrorCode::HttpProtocolError),
+                    notify,
+                    g.writer_waker.take(),
+                )
+            } else if !g.finished && !g.aborted {
                 g.trailers = trailers;
                 g.finished = true;
                 g.closed = true;
+                self.cvar.notify_all();
+                (Ok(()), g.pump_notify.clone(), g.writer_waker.take())
+            } else {
+                (Ok(()), None, None)
             }
-            self.cvar.notify_all();
-            (g.pump_notify.clone(), std::mem::take(&mut g.writer_wakers))
         };
         if let Some(n) = notify {
             n.wake();
         }
-        for w in wakers {
+        if let Some(w) = waker {
             w.wake();
         }
+        res
     }
 
     fn mark_aborted_if_unfinished(&self) {
-        let (notify, wakers) = {
+        let (notify, waker) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if !g.finished {
+            if !g.finished && !g.aborted {
                 g.aborted = true;
                 g.closed = true;
                 self.cvar.notify_all();
-                (g.pump_notify.clone(), std::mem::take(&mut g.writer_wakers))
+                (g.pump_notify.clone(), g.writer_waker.take())
             } else {
-                (None, Vec::new())
+                (None, None)
             }
         };
         if let Some(n) = notify {
             n.wake();
         }
-        for w in wakers {
+        if let Some(w) = waker {
             w.wake();
         }
     }
 
     fn fail_closed(&self, reason: impl Into<String>) {
-        let wakers = {
+        let waker = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.closed = true;
             if g.error.is_none() {
                 g.error = Some(reason.into());
             }
             self.cvar.notify_all();
-            std::mem::take(&mut g.writer_wakers)
+            g.writer_waker.take()
         };
-        for w in wakers {
+        if let Some(w) = waker {
             w.wake();
         }
     }
 
     fn drain_pending_chunk(&self, max_len: usize) -> Vec<u8> {
-        let (out, wakers) = {
+        let (out, waker) = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.pending.is_empty() || max_len == 0 {
                 return Vec::new();
@@ -2295,32 +2444,36 @@ impl StreamingOutputState {
                     out.push(b);
                 }
             }
-            let wakers = if g.pending.len() < STREAM_BODY_HIGH_WATER {
+            let waker = if Self::is_write_ready_locked(&g) {
                 self.cvar.notify_all();
-                std::mem::take(&mut g.writer_wakers)
+                g.writer_waker.take()
             } else {
-                Vec::new()
+                None
             };
-            (out, wakers)
+            (out, waker)
         };
-        for w in wakers {
+        if let Some(w) = waker {
             w.wake();
         }
         out
     }
 
     fn mark_flushed_up_to(&self, flushed: usize) {
-        let wakers = {
+        let waker = {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if flushed > g.flushed_bytes {
                 g.flushed_bytes = flushed;
-                self.cvar.notify_all();
-                std::mem::take(&mut g.writer_wakers)
+                if g.flushed_bytes >= g.flush_target {
+                    self.cvar.notify_all();
+                    g.writer_waker.take()
+                } else {
+                    None
+                }
             } else {
-                Vec::new()
+                None
             }
         };
-        for w in wakers {
+        if let Some(w) = waker {
             w.wake();
         }
     }
@@ -2479,7 +2632,7 @@ enum HttpFutureKind {
         done: AtomicBool,
         result: Mutex<Option<HttpResponseOutcome>>,
         taken: AtomicBool,
-        wakers: Mutex<Vec<Waker>>,
+        waker: Mutex<Option<Waker>>,
         cvar: Condvar,
     },
     IncomingBodyRead(Arc<StreamingIncomingBodyState>),
@@ -2499,7 +2652,7 @@ impl HttpFutureState {
                 done: AtomicBool::new(false),
                 result: Mutex::new(None),
                 taken: AtomicBool::new(false),
-                wakers: Mutex::new(Vec::new()),
+                waker: Mutex::new(None),
                 cvar: Condvar::new(),
             },
         })
@@ -2534,17 +2687,19 @@ impl HttpFutureState {
 
     pub(crate) fn register_waker(&self, waker: &Waker) {
         match &self.kind {
-            HttpFutureKind::OutboundResponse { done, wakers, .. } => {
+            HttpFutureKind::OutboundResponse {
+                done, waker: slot, ..
+            } => {
                 if done.load(Ordering::Acquire) {
                     waker.wake_by_ref();
                     return;
                 }
-                let mut wg = wakers.lock().unwrap_or_else(|e| e.into_inner());
+                let mut wg = slot.lock().unwrap_or_else(|e| e.into_inner());
                 if done.load(Ordering::Acquire) {
                     drop(wg);
                     waker.wake_by_ref();
                 } else {
-                    wg.push(waker.clone());
+                    store_waker(&mut wg, waker);
                 }
             }
             HttpFutureKind::IncomingBodyRead(s) => s.register_reader_waker(waker),
@@ -2573,7 +2728,7 @@ impl HttpFutureState {
         let HttpFutureKind::OutboundResponse {
             done,
             result,
-            wakers,
+            waker,
             cvar,
             ..
         } = &self.kind
@@ -2586,11 +2741,8 @@ impl HttpFutureState {
             done.store(true, Ordering::Release);
             cvar.notify_all();
         }
-        let to_wake = {
-            let mut wg = wakers.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *wg)
-        };
-        for w in to_wake {
+        let to_wake = waker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(w) = to_wake {
             w.wake();
         }
     }
@@ -4465,7 +4617,7 @@ pub(crate) fn register_wasi_http<T: 'static>(
                                 g.finished = true;
                                 g.closed = true;
                                 drop(g);
-                                r.stream_out.mark_finished(None);
+                                let _ = r.stream_out.mark_finished(None);
                             }
                             let cap = HttpResponseSlot {
                                 status: r.status,
@@ -4619,6 +4771,9 @@ pub(crate) fn register_wasi_http<T: 'static>(
                         .trailers
                         .take()
                         .unwrap_or(FutureTrailersSource::Buffered(Some(None)));
+                    if let FutureTrailersSource::Streaming(state) = &source {
+                        state.start_discarding();
+                    }
                     let _ = res.drop_handle(in_body_ty, h.table_id)?;
                     res.new_host_own(fut_tr_ty, HttpFutureTrailers { source })
                 })?;
@@ -4933,29 +5088,61 @@ pub(crate) fn register_wasi_http<T: 'static>(
                     }
                     _ => None,
                 };
-                ctx.with_resources(|res| {
-                    let (buf, stream_out, notify) = {
-                        let ob = res.get_payload::<HttpOutgoingBody>(out_body_ty, h.table_id)?;
-                        (
-                            Arc::clone(&ob.buf),
-                            ob.stream_out.clone(),
-                            Arc::clone(&ob.notify),
-                        )
-                    };
-                    {
-                        let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
-                        g.trailers = trailers.clone();
-                        g.finished = true;
-                        g.closed = true;
-                        notify.notify_all();
-                    }
-                    if let Some(so) = stream_out {
-                        so.mark_finished(trailers);
-                    }
-                    let _ = res.drop_handle(out_body_ty, h.table_id)?;
-                    Ok(())
-                })?;
-                Ok(Some(ComponentVal::ok(None)))
+                let finish_res: std::result::Result<(), HttpErrorCode> =
+                    ctx.with_resources(|res| {
+                        let (buf, stream_out, notify) = {
+                            let ob =
+                                res.get_payload::<HttpOutgoingBody>(out_body_ty, h.table_id)?;
+                            (
+                                Arc::clone(&ob.buf),
+                                ob.stream_out.clone(),
+                                Arc::clone(&ob.notify),
+                            )
+                        };
+                        let validation = if let Some(ref tr) = trailers {
+                            validate_trailer_fields(tr)
+                        } else {
+                            Ok(())
+                        };
+                        let outcome = match validation {
+                            Err(code) => Err(code),
+                            Ok(()) => {
+                                if let Some(ref so) = stream_out {
+                                    so.mark_finished(trailers.clone())
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                        };
+                        match outcome {
+                            Ok(()) => {
+                                let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                                g.trailers = trailers;
+                                g.finished = true;
+                                g.closed = true;
+                                notify.notify_all();
+                            }
+                            Err(_) => {
+                                {
+                                    let mut g = buf.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !g.finished {
+                                        g.aborted = true;
+                                        g.closed = true;
+                                        notify.notify_all();
+                                    }
+                                }
+                                if let Some(ref so) = stream_out {
+                                    so.mark_aborted_if_unfinished();
+                                }
+                            }
+                        }
+                        let _ = res.drop_handle(out_body_ty, h.table_id)?;
+                        Ok(outcome)
+                    })?;
+                match finish_res {
+                    Ok(()) => Ok(Some(ComponentVal::ok(None))),
+                    Err(code) => Ok(Some(ComponentVal::err(Some(code.to_val())))),
+                }
             },
         )?;
 
@@ -5466,7 +5653,9 @@ impl Future for AsyncStreamingHttpReadFuture {
                             out.push(b);
                         }
                     }
-                    let wake_pump = if g.buf.len() < STREAM_BODY_HIGH_WATER {
+                    let wake_pump = if g.pump_backpressured && g.buf.len() < STREAM_BODY_HIGH_WATER
+                    {
+                        g.pump_backpressured = false;
                         g.pump_waker.take()
                     } else {
                         None
@@ -5480,8 +5669,8 @@ impl Future for AsyncStreamingHttpReadFuture {
             } else if self.want == 0 {
                 (Some(Ok(Some(Vec::new()))), None)
             } else {
-                g.reader_wakers.push(cx.waker().clone());
-                (None, g.pump_waker.take())
+                store_waker(&mut g.reader_waker, cx.waker());
+                (None, None)
             }
         };
         if let Some(p) = pump {
@@ -5538,12 +5727,12 @@ impl Future for AsyncStreamingHttpWriteAndFlushFuture {
                     this.offset += take;
                     pushed_any = true;
                 }
-                let notify = if pushed_any || g.attached {
-                    g.pump_notify.clone()
-                } else {
-                    None
-                };
                 if exceeded {
+                    let notify = if pushed_any {
+                        g.pump_notify.clone()
+                    } else {
+                        None
+                    };
                     (
                         Some(Err(OutputWriteErr::Failed(format!(
                             "HTTP response body exceeded max_http_body_bytes ({})",
@@ -5552,16 +5741,30 @@ impl Future for AsyncStreamingHttpWriteAndFlushFuture {
                         notify,
                     )
                 } else if this.offset < this.data.len() {
-                    g.writer_wakers.push(cx.waker().clone());
+                    store_waker(&mut g.writer_waker, cx.waker());
+                    let notify = if pushed_any {
+                        g.pump_notify.clone()
+                    } else {
+                        None
+                    };
                     (None, notify)
                 } else if !g.attached {
-                    (Some(Ok(())), notify)
+                    (Some(Ok(())), None)
                 } else {
                     let target = *this.flush_target.get_or_insert(g.total_written);
+                    let advanced = target > g.flush_target;
+                    if advanced {
+                        g.flush_target = target;
+                    }
                     if g.flushed_bytes >= target {
-                        (Some(Ok(())), notify)
+                        (Some(Ok(())), None)
                     } else {
-                        g.writer_wakers.push(cx.waker().clone());
+                        store_waker(&mut g.writer_waker, cx.waker());
+                        let notify = if pushed_any || advanced {
+                            g.pump_notify.clone()
+                        } else {
+                            None
+                        };
                         (None, notify)
                     }
                 }
@@ -5597,11 +5800,19 @@ impl Future for AsyncStreamingHttpFlushFuture {
                 (Some(Ok(())), None)
             } else {
                 let target = *this.target.get_or_insert(g.total_written);
-                let notify = g.pump_notify.clone();
+                let advanced = target > g.flush_target;
+                if advanced {
+                    g.flush_target = target;
+                }
                 if g.flushed_bytes >= target {
-                    (Some(Ok(())), notify)
+                    (Some(Ok(())), None)
                 } else {
-                    g.writer_wakers.push(cx.waker().clone());
+                    store_waker(&mut g.writer_waker, cx.waker());
+                    let notify = if advanced {
+                        g.pump_notify.clone()
+                    } else {
+                        None
+                    };
                     (None, notify)
                 }
             }
@@ -5613,6 +5824,57 @@ impl Future for AsyncStreamingHttpFlushFuture {
             Some(r) => Poll::Ready(r),
             None => Poll::Pending,
         }
+    }
+}
+
+struct AsyncStreamingHttpWaitWritableFuture {
+    state: Arc<StreamingOutputState>,
+}
+
+impl Future for AsyncStreamingHttpWaitWritableFuture {
+    type Output = std::result::Result<u64, OutputWriteErr>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut g = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed || g.aborted {
+            return Poll::Ready(Err(OutputWriteErr::Closed));
+        }
+        if let Some(err) = g.error.clone() {
+            return Poll::Ready(Err(OutputWriteErr::Failed(err)));
+        }
+        if g.attached && g.flushed_bytes < g.flush_target {
+            store_waker(&mut g.writer_waker, cx.waker());
+            return Poll::Pending;
+        }
+        let rem_total = g.max_bytes.saturating_sub(g.total_written);
+        if rem_total == 0 {
+            return Poll::Ready(Err(OutputWriteErr::Failed(format!(
+                "HTTP response body exceeded max_http_body_bytes ({})",
+                g.max_bytes
+            ))));
+        }
+        let avail = if g.attached {
+            STREAM_BODY_HIGH_WATER
+                .saturating_sub(g.pending.len())
+                .min(rem_total)
+        } else {
+            rem_total
+        };
+        if avail == 0 {
+            store_waker(&mut g.writer_waker, cx.waker());
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(avail.min(STREAM_IO_CHUNK_BYTES) as u64))
+    }
+}
+
+fn clear_wasi_output_stream_permit(stream: &mut WasiOutputStream) {
+    match stream {
+        WasiOutputStream::Stdio { write_permit, .. }
+        | WasiOutputStream::FilePositional { write_permit, .. }
+        | WasiOutputStream::FileAppend { write_permit, .. }
+        | WasiOutputStream::Memory { write_permit, .. }
+        | WasiOutputStream::Tcp { write_permit, .. } => *write_permit = 0,
     }
 }
 
@@ -5750,6 +6012,11 @@ fn install_server_streaming_hooks(
 
     // 3. Wrap `wasi:io/streams@0.2.0` operations for `StreamingHttpInputStream` and
     //    `StreamingHttpOutputStream`, delegating all non-HTTP streams untouched to `wasi_p2`.
+    let orig_poll_block = linker
+        .instances
+        .get(WASI_IO_POLL)
+        .and_then(|inst| inst.funcs.get("[method]pollable.block"))
+        .cloned();
     let Some(streams_inst) = linker.instances.get_mut(WASI_IO_STREAMS) else {
         return Ok(());
     };
@@ -5770,6 +6037,10 @@ fn install_server_streaming_hooks(
     let orig_out_bwrite = streams_inst
         .funcs
         .get("[method]output-stream.blocking-write-and-flush")
+        .cloned();
+    let orig_out_subscribe = streams_inst
+        .funcs
+        .get("[method]output-stream.subscribe")
         .cloned();
 
     // [method]input-stream.read
@@ -6136,16 +6407,16 @@ fn install_server_streaming_hooks(
                 let h = expect_handle(args.first())?;
                 let http_out = ctx.with_resources(|res| {
                     Ok(res
-                        .get_payload::<StreamingHttpOutputStream>(out_ty, h.table_id)
+                        .get_payload_mut::<StreamingHttpOutputStream>(out_ty, h.table_id)
                         .ok()
-                        .map(|s| Arc::clone(&s.state)))
+                        .map(|s| {
+                            s.write_permit = 0;
+                            Arc::clone(&s.state)
+                        }))
                 })?;
                 if let Some(state) = http_out {
-                    return match state.check_write_permit() {
-                        Ok(_) => {
-                            state.wake_pump();
-                            Ok(Some(ComponentVal::ok(None)))
-                        }
+                    return match state.request_flush() {
+                        Ok(()) => Ok(Some(ComponentVal::ok(None))),
                         Err(OutputWriteErr::Closed) => {
                             Ok(Some(ComponentVal::err(Some(http_stream_closed_val()))))
                         }
@@ -6174,9 +6445,12 @@ fn install_server_streaming_hooks(
                     let h = expect_handle(args.first())?;
                     let http_out = ctx.with_resources(|res| {
                         Ok(res
-                            .get_payload::<StreamingHttpOutputStream>(out_ty, h.table_id)
+                            .get_payload_mut::<StreamingHttpOutputStream>(out_ty, h.table_id)
                             .ok()
-                            .map(|s| Arc::clone(&s.state)))
+                            .map(|s| {
+                                s.write_permit = 0;
+                                Arc::clone(&s.state)
+                            }))
                     })?;
                     if let Some(state) = http_out {
                         let val = match (AsyncStreamingHttpFlushFuture {
@@ -6347,9 +6621,12 @@ fn install_server_streaming_hooks(
                 let len = expect_u64_arg(args.get(2))?;
                 let (dst_http, src_http) = ctx.with_resources(|res| {
                     let d = res
-                        .get_payload::<StreamingHttpOutputStream>(out_ty, dst_h.table_id)
+                        .get_payload_mut::<StreamingHttpOutputStream>(out_ty, dst_h.table_id)
                         .ok()
-                        .map(|s| Arc::clone(&s.state));
+                        .map(|s| {
+                            s.write_permit = 0;
+                            Arc::clone(&s.state)
+                        });
                     let s = res
                         .get_payload::<StreamingHttpInputStream>(in_ty, src_h.table_id)
                         .ok()
@@ -6464,16 +6741,22 @@ fn install_server_streaming_hooks(
             NativeHostFunc::new_async(ty, move |mut ctx, args| {
                 let prev = prev.clone();
                 let orig_in_bread = orig_in_bread.clone();
+                let orig_out_check_write = orig_out_check_write.clone();
                 let orig_out_bwrite = orig_out_bwrite.clone();
+                let orig_out_subscribe = orig_out_subscribe.clone();
+                let orig_poll_block = orig_poll_block.clone();
                 Box::pin(async move {
                     let dst_h = expect_handle(args.first())?;
                     let src_h = expect_handle(args.get(1))?;
                     let len = expect_u64_arg(args.get(2))?;
                     let (dst_http, src_http) = ctx.with_resources(|res| {
                         let d = res
-                            .get_payload::<StreamingHttpOutputStream>(out_ty, dst_h.table_id)
+                            .get_payload_mut::<StreamingHttpOutputStream>(out_ty, dst_h.table_id)
                             .ok()
-                            .map(|s| Arc::clone(&s.state));
+                            .map(|s| {
+                                s.write_permit = 0;
+                                Arc::clone(&s.state)
+                            });
                         let s = res
                             .get_payload::<StreamingHttpInputStream>(in_ty, src_h.table_id)
                             .ok()
@@ -6483,7 +6766,140 @@ fn install_server_streaming_hooks(
                     if dst_http.is_none() && src_http.is_none() {
                         return delegate_async_host_func(&prev, ctx, args).await;
                     }
-                    let want = len.min(STREAM_IO_CHUNK_BYTES as u64);
+
+                    // Check destination readiness, error state, and write permit BEFORE reading
+                    // any bytes from `src` so a closed, failed, or nearly-full destination never
+                    // consumes extra source bytes.
+                    let max_dst = if let Some(dst) = &dst_http {
+                        if len == 0 {
+                            match dst.check_open_for_zero_splice() {
+                                Ok(()) => {
+                                    return Ok((
+                                        ctx,
+                                        Some(ComponentVal::ok(Some(ComponentVal::U64(0)))),
+                                    ));
+                                }
+                                Err(OutputWriteErr::Closed) => {
+                                    return Ok((
+                                        ctx,
+                                        Some(ComponentVal::err(Some(http_stream_closed_val()))),
+                                    ));
+                                }
+                                Err(OutputWriteErr::Failed(msg)) => {
+                                    let (_, resources) = ctx.split();
+                                    let se = make_http_stream_failed(resources, err_ty, msg, None)?;
+                                    return Ok((ctx, Some(ComponentVal::err(Some(se)))));
+                                }
+                            }
+                        }
+                        match (AsyncStreamingHttpWaitWritableFuture {
+                            state: Arc::clone(dst),
+                        })
+                        .await
+                        {
+                            Ok(avail) => avail,
+                            Err(OutputWriteErr::Closed) => {
+                                return Ok((
+                                    ctx,
+                                    Some(ComponentVal::err(Some(http_stream_closed_val()))),
+                                ));
+                            }
+                            Err(OutputWriteErr::Failed(msg)) => {
+                                let (_, resources) = ctx.split();
+                                let se = make_http_stream_failed(resources, err_ty, msg, None)?;
+                                return Ok((ctx, Some(ComponentVal::err(Some(se)))));
+                            }
+                        }
+                    } else if let Some(chk) = &orig_out_check_write {
+                        loop {
+                            let (next_ctx, res) = delegate_async_host_func(
+                                chk,
+                                ctx,
+                                vec![ComponentVal::Borrow(dst_h)],
+                            )
+                            .await?;
+                            ctx = next_ctx;
+                            match res {
+                                Some(ComponentVal::Result(Ok(Some(v)))) => {
+                                    let avail = match v.as_ref() {
+                                        ComponentVal::U64(n) => *n,
+                                        _ => 0,
+                                    };
+                                    let _ = ctx.with_resources(|res| {
+                                        if let Ok(s) = res.get_payload_mut::<WasiOutputStream>(
+                                            out_ty,
+                                            dst_h.table_id,
+                                        ) {
+                                            clear_wasi_output_stream_permit(s);
+                                        }
+                                        Ok(())
+                                    });
+                                    if len == 0 {
+                                        return Ok((
+                                            ctx,
+                                            Some(ComponentVal::ok(Some(ComponentVal::U64(0)))),
+                                        ));
+                                    }
+                                    if avail > 0 {
+                                        break avail;
+                                    }
+                                    let is_mem = ctx.with_resources(|res| {
+                                        Ok(matches!(
+                                            res.get_payload::<WasiOutputStream>(
+                                                out_ty,
+                                                dst_h.table_id
+                                            ),
+                                            Ok(WasiOutputStream::Memory { .. })
+                                        ))
+                                    })?;
+                                    if is_mem {
+                                        let (_, resources) = ctx.split();
+                                        let se = make_http_stream_failed(
+                                            resources,
+                                            err_ty,
+                                            "output stream memory buffer exceeded capacity".into(),
+                                            None,
+                                        )?;
+                                        return Ok((ctx, Some(ComponentVal::err(Some(se)))));
+                                    }
+                                    if let (Some(sub), Some(blk)) =
+                                        (&orig_out_subscribe, &orig_poll_block)
+                                    {
+                                        let (next_ctx, sub_res) = delegate_async_host_func(
+                                            sub,
+                                            ctx,
+                                            vec![ComponentVal::Borrow(dst_h)],
+                                        )
+                                        .await?;
+                                        ctx = next_ctx;
+                                        if let Some(ComponentVal::Own(ph)) = sub_res {
+                                            let (next_ctx, _) = delegate_async_host_func(
+                                                blk,
+                                                ctx,
+                                                vec![ComponentVal::Borrow(ph)],
+                                            )
+                                            .await?;
+                                            ctx = next_ctx;
+                                            let _ = ctx.with_resources(|res| {
+                                                let _ = res.drop_handle(poll_ty, ph.table_id);
+                                                Ok(())
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                    return Ok((
+                                        ctx,
+                                        Some(ComponentVal::ok(Some(ComponentVal::U64(0)))),
+                                    ));
+                                }
+                                other => return Ok((ctx, other)),
+                            }
+                        }
+                    } else {
+                        len
+                    };
+
+                    let want = len.min(max_dst).min(STREAM_IO_CHUNK_BYTES as u64);
                     if want == 0 {
                         return Ok((ctx, Some(ComponentVal::ok(Some(ComponentVal::U64(0))))));
                     }
@@ -6534,14 +6950,7 @@ fn install_server_streaming_hooks(
                     }
                     let count = bytes.len() as u64;
                     if let Some(dst) = dst_http {
-                        match (AsyncStreamingHttpWriteAndFlushFuture {
-                            state: dst,
-                            data: bytes,
-                            offset: 0,
-                            flush_target: None,
-                        })
-                        .await
-                        {
+                        match dst.push_nonblocking(&bytes) {
                             Ok(()) => {
                                 Ok((ctx, Some(ComponentVal::ok(Some(ComponentVal::U64(count))))))
                             }
@@ -6781,10 +7190,18 @@ impl SharedServerCoordinator {
             .worker_accept_wakers
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = g.get_mut(worker_idx)
-            && slot.as_ref().is_none_or(|prev| !prev.will_wake(waker))
-        {
-            *slot = Some(waker.clone());
+        if let Some(slot) = g.get_mut(worker_idx) {
+            store_waker(slot, waker);
+        }
+    }
+
+    fn clear_accept_waker(&self, worker_idx: usize) {
+        let mut g = self
+            .worker_accept_wakers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = g.get_mut(worker_idx) {
+            *slot = None;
         }
     }
 
@@ -6883,6 +7300,10 @@ impl ServerControl {
         self.coordinator.set_accept_waker(self.worker_idx, waker);
     }
 
+    fn clear_accept_waker(&self) {
+        self.coordinator.clear_accept_waker(self.worker_idx);
+    }
+
     fn wake_accept(&self) {
         self.coordinator.wake_accept(self.worker_idx);
     }
@@ -6890,7 +7311,9 @@ impl ServerControl {
     fn upsert_idle_waker(&self, existing_id: Option<u64>, waker: &Waker) -> u64 {
         let mut map = self.idle_wakers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(id) = existing_id {
-            map.insert(id, waker.clone());
+            if map.get(&id).is_none_or(|prev| !prev.will_wake(waker)) {
+                map.insert(id, waker.clone());
+            }
             return id;
         }
         let id = loop {
@@ -6948,6 +7371,14 @@ struct AsyncAcceptFuture<'a> {
     timer: TimerRegistration,
 }
 
+impl Drop for AsyncAcceptFuture<'_> {
+    fn drop(&mut self) {
+        self.io_guard = None;
+        self.timer.cancel();
+        self.ctrl.clear_accept_waker();
+    }
+}
+
 impl Future for AsyncAcceptFuture<'_> {
     type Output = std::result::Result<Option<TcpStream>, io::Error>;
 
@@ -6955,11 +7386,18 @@ impl Future for AsyncAcceptFuture<'_> {
         self.io_guard = None;
         if self.ctrl.should_stop_accepting() {
             self.timer.cancel();
+            self.ctrl.clear_accept_waker();
             self.ctrl.notify_stop();
             return Poll::Ready(Ok(None));
         }
         if self.ctrl.active_connections.get() >= self.ctrl.max_concurrent {
             self.ctrl.set_accept_waker(cx.waker());
+            if self.ctrl.should_stop_accepting() {
+                self.timer.cancel();
+                self.ctrl.clear_accept_waker();
+                self.ctrl.notify_stop();
+                return Poll::Ready(Ok(None));
+            }
             if self.ctrl.has_external_shutdown() {
                 self.timer
                     .arm(cx, Instant::now() + Duration::from_millis(25));
@@ -6972,11 +7410,18 @@ impl Future for AsyncAcceptFuture<'_> {
             match self.listener.accept() {
                 Ok((stream, _peer)) => {
                     self.timer.cancel();
+                    self.ctrl.clear_accept_waker();
                     return Poll::Ready(Ok(Some(stream)));
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     self.ctrl.set_accept_waker(cx.waker());
+                    if self.ctrl.should_stop_accepting() {
+                        self.timer.cancel();
+                        self.ctrl.clear_accept_waker();
+                        self.ctrl.notify_stop();
+                        return Poll::Ready(Ok(None));
+                    }
                     let now = Instant::now();
                     let mut wake_at: Option<Instant> = None;
                     if let Some(Ok(guard)) =
@@ -7002,6 +7447,7 @@ impl Future for AsyncAcceptFuture<'_> {
                 }
                 Err(e) => {
                     self.timer.cancel();
+                    self.ctrl.clear_accept_waker();
                     return Poll::Ready(Err(e));
                 }
             }
@@ -7134,14 +7580,21 @@ impl ServerTransport {
                 }
                 match conn.read_tls(stream) {
                     Ok(0) => match conn.reader().read(&mut tmp[..want]) {
-                        Ok(n) if n > 0 => {
-                            dst.extend_from_slice(&tmp[..n]);
-                            return Ok(TransportReadStep::Bytes(n));
-                        }
-                        _ => {
+                        Ok(0) => {
                             *eof = true;
                             return Ok(TransportReadStep::Eof);
                         }
+                        Ok(n) => {
+                            dst.extend_from_slice(&tmp[..n]);
+                            return Ok(TransportReadStep::Bytes(n));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "TLS peer closed connection without close_notify",
+                            ));
+                        }
+                        Err(e) => return Err(e),
                     },
                     Ok(_) => match conn.process_new_packets() {
                         Ok(_) => continue,
@@ -7228,8 +7681,27 @@ struct AsyncTlsHandshakeFuture<'a> {
     transport: &'a mut ServerTransport,
     deadline: Instant,
     ctrl: &'a Rc<ServerControl>,
+    idle_waker_id: Option<u64>,
     io_guard: Option<ReactorIoGuard>,
     timer: TimerRegistration,
+}
+
+#[cfg(feature = "tls")]
+impl AsyncTlsHandshakeFuture<'_> {
+    fn clear_wait_registrations(&mut self) {
+        self.io_guard = None;
+        self.timer.cancel();
+        if let Some(id) = self.idle_waker_id.take() {
+            self.ctrl.remove_idle_waker(id);
+        }
+    }
+}
+
+#[cfg(feature = "tls")]
+impl Drop for AsyncTlsHandshakeFuture<'_> {
+    fn drop(&mut self) {
+        self.clear_wait_registrations();
+    }
 }
 
 #[cfg(feature = "tls")]
@@ -7240,14 +7712,15 @@ impl Future for AsyncTlsHandshakeFuture<'_> {
         let this = self.get_mut();
         this.io_guard = None;
         if this.ctrl.should_stop_accepting() {
-            this.timer.cancel();
+            this.clear_wait_registrations();
+            this.ctrl.notify_stop();
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "server shutting down during TLS handshake",
             )));
         }
         let ServerTransport::Tls { stream, conn, .. } = &mut *this.transport else {
-            this.timer.cancel();
+            this.clear_wait_registrations();
             return Poll::Ready(Ok(()));
         };
         loop {
@@ -7255,7 +7728,7 @@ impl Future for AsyncTlsHandshakeFuture<'_> {
             while conn.wants_write() {
                 match conn.write_tls(stream) {
                     Ok(0) => {
-                        this.timer.cancel();
+                        this.clear_wait_registrations();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::WriteZero,
                             "TLS handshake write returned 0 bytes",
@@ -7268,14 +7741,14 @@ impl Future for AsyncTlsHandshakeFuture<'_> {
                         break;
                     }
                     Err(e) => {
-                        this.timer.cancel();
+                        this.clear_wait_registrations();
                         return Poll::Ready(Err(e));
                     }
                 }
             }
 
             if !conn.is_handshaking() && !conn.wants_write() {
-                this.timer.cancel();
+                this.clear_wait_registrations();
                 return Poll::Ready(Ok(()));
             }
 
@@ -7283,7 +7756,7 @@ impl Future for AsyncTlsHandshakeFuture<'_> {
             if conn.wants_read() && !blocked_write {
                 match conn.read_tls(stream) {
                     Ok(0) => {
-                        this.timer.cancel();
+                        this.clear_wait_registrations();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "EOF during TLS handshake",
@@ -7293,7 +7766,7 @@ impl Future for AsyncTlsHandshakeFuture<'_> {
                         Ok(_) => continue,
                         Err(tls_err) => {
                             let _ = conn.write_tls(stream);
-                            this.timer.cancel();
+                            this.clear_wait_registrations();
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 tls_err,
@@ -7305,7 +7778,7 @@ impl Future for AsyncTlsHandshakeFuture<'_> {
                         blocked_read = true;
                     }
                     Err(e) => {
-                        this.timer.cancel();
+                        this.clear_wait_registrations();
                         return Poll::Ready(Err(e));
                     }
                 }
@@ -7314,10 +7787,20 @@ impl Future for AsyncTlsHandshakeFuture<'_> {
             if blocked_read || blocked_write {
                 let now = Instant::now();
                 if now >= this.deadline {
-                    this.timer.cancel();
+                    this.clear_wait_registrations();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "TLS handshake timed out",
+                    )));
+                }
+                let id = this.ctrl.upsert_idle_waker(this.idle_waker_id, cx.waker());
+                this.idle_waker_id = Some(id);
+                if this.ctrl.should_stop_accepting() {
+                    this.clear_wait_registrations();
+                    this.ctrl.notify_stop();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "server shutting down during TLS handshake",
                     )));
                 }
                 let interest = match (conn.wants_read(), conn.wants_write()) {
@@ -7460,12 +7943,13 @@ impl Future for AsyncReadMoreFuture<'_> {
                     )));
                 }
                 if let Some(ctrl) = self.idle_ctrl {
-                    if ctrl.should_stop_accepting() {
-                        self.clear_wait_registrations();
-                        return Poll::Ready(Ok(0));
-                    }
                     let id = ctrl.upsert_idle_waker(self.idle_waker_id, cx.waker());
                     self.idle_waker_id = Some(id);
+                    if ctrl.should_stop_accepting() {
+                        self.clear_wait_registrations();
+                        ctrl.notify_stop();
+                        return Poll::Ready(Ok(0));
+                    }
                 }
                 let interest = match (want_read, want_write) {
                     (true, true) => ReactorInterest::READABLE | ReactorInterest::WRITABLE,
@@ -7584,13 +8068,14 @@ struct ParsedRequestHead {
     framing: BodyFraming,
     client_keep_alive: bool,
     is_http_1_0: bool,
+    read_deadline: Instant,
 }
 
 enum ReadRequestHeadOutcome {
     ClosedCleanly,
     Head(ParsedRequestHead),
-    Malformed,
-    ExpectationFailed,
+    Malformed(Option<String>),
+    ExpectationFailed(String),
 }
 
 struct AsyncServerConn {
@@ -7639,6 +8124,13 @@ impl AsyncServerConn {
         }
     }
 
+    fn compact_if_needed(&mut self) {
+        if self.pos > 0 && (self.pos >= 4096 || self.pos.saturating_mul(2) >= self.buf.len()) {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+    }
+
     fn register_reactor(
         &self,
         interest: ReactorInterest,
@@ -7648,6 +8140,7 @@ impl AsyncServerConn {
     }
 
     fn try_fill_more_nonblocking(&mut self, max_extra: usize) -> io::Result<TransportReadStep> {
+        self.compact_if_needed();
         self.transport
             .try_read_plaintext_nonblocking(&mut self.buf, max_extra)
     }
@@ -7670,6 +8163,7 @@ impl AsyncServerConn {
             transport: &mut self.transport,
             deadline: Instant::now() + timeout,
             ctrl,
+            idle_waker_id: None,
             io_guard: None,
             timer: TimerRegistration::new(),
         }
@@ -7720,6 +8214,7 @@ impl AsyncServerConn {
         deadline: Instant,
         idle_ctrl: Option<&Rc<ServerControl>>,
     ) -> io::Result<usize> {
+        self.compact_if_needed();
         AsyncReadMoreFuture {
             transport: &mut self.transport,
             buf: &mut self.buf,
@@ -7790,58 +8285,67 @@ impl AsyncServerConn {
         max_body_bytes: usize,
         ctrl: &Rc<ServerControl>,
     ) -> ReadRequestHeadOutcome {
-        if self.available().is_empty() {
-            let wait = if is_keep_alive_wait {
-                idle_timeout
+        let request_deadline = if self.available().is_empty() {
+            if is_keep_alive_wait {
+                match self
+                    .fill_more(
+                        max_header_bytes + 4,
+                        Instant::now() + idle_timeout,
+                        Some(ctrl),
+                    )
+                    .await
+                {
+                    Ok(0) | Err(_) => return ReadRequestHeadOutcome::ClosedCleanly,
+                    Ok(_) => Instant::now() + read_timeout,
+                }
             } else {
-                read_timeout
-            };
-            match self
-                .fill_more(max_header_bytes + 4, Instant::now() + wait, Some(ctrl))
-                .await
-            {
-                Ok(0) | Err(_) => return ReadRequestHeadOutcome::ClosedCleanly,
-                Ok(_) => {}
+                let dl = Instant::now() + read_timeout;
+                match self.fill_more(max_header_bytes + 4, dl, Some(ctrl)).await {
+                    Ok(0) | Err(_) => return ReadRequestHeadOutcome::ClosedCleanly,
+                    Ok(_) => dl,
+                }
             }
-        }
+        } else {
+            Instant::now() + read_timeout
+        };
 
-        let deadline = Instant::now() + read_timeout;
-        let Ok(head) = self.read_head(max_header_bytes, deadline).await else {
-            return ReadRequestHeadOutcome::Malformed;
+        let Ok(head) = self.read_head(max_header_bytes, request_deadline).await else {
+            return ReadRequestHeadOutcome::Malformed(None);
         };
         let head_body = &head[..head.len() - 4];
         let Ok(lines) = split_crlf_lines(head_body) else {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(None);
         };
         let Some((&req_line, header_lines)) = lines.split_first() else {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(None);
         };
         let Ok(req_str) = std::str::from_utf8(req_line) else {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(None);
         };
         let mut parts = req_str.split(' ');
         let Some(method) = parts.next() else {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(None);
         };
         let Some(target) = parts.next() else {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(None);
         };
         let Some(version) = parts.next() else {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(None);
         };
         if parts.next().is_some()
             || !is_valid_http_header_name(method)
             || !is_valid_request_target(target)
             || (version != "HTTP/1.1" && version != "HTTP/1.0")
         {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(None);
         }
+        let parsed_method = Some(method.to_owned());
         let is_http_1_0 = version == "HTTP/1.0";
 
         let Ok((headers, framing)) =
             parse_headers_and_framing(header_lines, max_headers, max_header_bytes)
         else {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(parsed_method);
         };
 
         let default_port = if self.is_tls() { 443u16 } else { 80u16 };
@@ -7849,19 +8353,21 @@ impl AsyncServerConn {
         let mut host_iter = headers.iter().filter(|(k, _)| k == "host");
         let first_host = host_iter.next();
         if host_iter.next().is_some() {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(parsed_method);
         }
         let authority = match first_host {
             Some((_, raw_val)) => {
                 let Ok(host_str) = std::str::from_utf8(raw_val) else {
-                    return ReadRequestHeadOutcome::Malformed;
+                    return ReadRequestHeadOutcome::Malformed(parsed_method);
                 };
                 if parse_authority(host_str, default_port).is_err() {
-                    return ReadRequestHeadOutcome::Malformed;
+                    return ReadRequestHeadOutcome::Malformed(parsed_method);
                 }
                 host_str.to_owned()
             }
-            None if version == "HTTP/1.1" => return ReadRequestHeadOutcome::Malformed,
+            None if version == "HTTP/1.1" => {
+                return ReadRequestHeadOutcome::Malformed(parsed_method);
+            }
             None => "localhost".to_owned(),
         };
 
@@ -7869,7 +8375,7 @@ impl AsyncServerConn {
         if let BodyFraming::ContentLength(len) = framing
             && len > max_body_bytes
         {
-            return ReadRequestHeadOutcome::Malformed;
+            return ReadRequestHeadOutcome::Malformed(parsed_method);
         }
 
         // RFC 9110 §10.1.1: Handle `Expect: 100-continue` on HTTP/1.1 requests after header and
@@ -7879,7 +8385,7 @@ impl AsyncServerConn {
         for (k, v) in &headers {
             if k == "expect" {
                 let Ok(s) = std::str::from_utf8(v) else {
-                    return ReadRequestHeadOutcome::Malformed;
+                    return ReadRequestHeadOutcome::Malformed(parsed_method);
                 };
                 for token in s.split(',') {
                     let tok = token.trim();
@@ -7895,7 +8401,7 @@ impl AsyncServerConn {
             }
         }
         if has_unsupported_expect {
-            return ReadRequestHeadOutcome::ExpectationFailed;
+            return ReadRequestHeadOutcome::ExpectationFailed(method.to_owned());
         }
         if version == "HTTP/1.1" && expects_100_continue {
             let body_expected = matches!(framing, BodyFraming::Chunked)
@@ -7926,6 +8432,7 @@ impl AsyncServerConn {
             framing,
             client_keep_alive,
             is_http_1_0,
+            read_deadline: request_deadline,
         })
     }
 }
@@ -8428,9 +8935,13 @@ fn serialize_streaming_response_head(
 
     let mut explicit_cl_bytes: Option<&[u8]> = None;
     let mut explicit_cl_len: Option<usize> = None;
+    let mut has_trailer_header = false;
     for (k, v) in headers {
         if !is_valid_http_header_name(k) || !is_valid_http_header_value(v) {
             return Err(HttpErrorCode::HttpProtocolError);
+        }
+        if k.eq_ignore_ascii_case("trailer") {
+            has_trailer_header = true;
         }
         if k.eq_ignore_ascii_case("content-length") {
             if let Ok(s) = std::str::from_utf8(v)
@@ -8466,6 +8977,9 @@ fn serialize_streaming_response_head(
             out.extend_from_slice(b"\r\n");
         }
         (StreamingResponseMode::NoBody, keep_alive && !is_http_1_0)
+    } else if has_trailer_header && !is_http_1_0 {
+        out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+        (StreamingResponseMode::Chunked, keep_alive)
     } else if let Some(expected_len) = explicit_cl_len {
         let _ = write!(&mut out, "content-length: {expected_len}\r\n");
         (
@@ -8489,15 +9003,21 @@ fn serialize_streaming_response_head(
     Ok((out, mode, effective_keep_alive))
 }
 
-fn serialize_error_response(status: u16, msg: &str) -> Vec<u8> {
+fn serialize_error_response(request_method: &str, status: u16, msg: &str) -> Vec<u8> {
     let resp = HttpResponse {
         status,
         headers: vec![("content-type".into(), b"text/plain".to_vec())],
         body: msg.as_bytes().to_vec(),
     };
-    serialize_http1_response_with_options("GET", &resp, None, false, false).unwrap_or_else(|_| {
-        b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 21\r\nconnection: close\r\n\r\nInternal Server Error".to_vec()
-    })
+    serialize_http1_response_with_options(request_method, &resp, None, false, false).unwrap_or_else(
+        |_| {
+            if request_method == "HEAD" {
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 21\r\nconnection: close\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 21\r\nconnection: close\r\n\r\nInternal Server Error".to_vec()
+            }
+        },
+    )
 }
 
 enum OutgoingPumpState {
@@ -8537,6 +9057,7 @@ enum OutgoingPumpStep {
 
 struct ExchangeOutcome {
     keep_alive: bool,
+    write_failed: bool,
     remaining_decoder: IncomingBodyDecoder,
 }
 
@@ -8555,6 +9076,7 @@ struct DriveExchangeFuture<'a> {
     incoming_decoder: IncomingBodyDecoder,
     incoming_state: Option<Arc<StreamingIncomingBodyState>>,
     incoming_read_deadline: Instant,
+    incoming_backpressured_since: Option<Instant>,
     incoming_error: Option<HttpErrorCode>,
     response_slot: HttpResponseSlotCell,
     outparam_notify: Arc<OutparamNotify>,
@@ -8562,7 +9084,6 @@ struct DriveExchangeFuture<'a> {
     keep_alive: bool,
     req_method: String,
     is_http_1_0: bool,
-    read_timeout: Duration,
     write_timeout: Duration,
     io_guard: Option<ReactorIoGuard>,
     timer: TimerRegistration,
@@ -8577,34 +9098,51 @@ impl DriveExchangeFuture<'_> {
         })
     }
 
+    fn incoming_error_response(&self) -> Option<(u16, &'static str)> {
+        match self.incoming_error.as_ref()? {
+            HttpErrorCode::HttpRequestBodySize(_) => Some((413, "Payload Too Large")),
+            HttpErrorCode::HttpProtocolError
+            | HttpErrorCode::HttpResponseIncomplete
+            | HttpErrorCode::HttpResponseTrailerSectionSize(_) => Some((400, "Bad Request")),
+            _ => None,
+        }
+    }
+
     fn try_begin_outgoing_response(&mut self, guest_done: bool) -> bool {
         let captured = self
             .response_slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        let Some(captured) = captured else {
-            if !guest_done {
-                return false;
+        if captured.is_none() && !guest_done {
+            return false;
+        }
+
+        // If the incoming request body decoder already recorded a framing (400) or size (413)
+        // error before response headers were committed, give that error precedence over any
+        // uncommitted guest response and close the connection.
+        if let Some((status, msg)) = self.incoming_error_response() {
+            if let Some(Ok(resp)) = captured {
+                resp.stream_out.fail_closed(msg);
             }
+            self.keep_alive = false;
+            self.out_state = OutgoingPumpState::BufferedWrite {
+                wire: serialize_error_response(&self.req_method, status, msg),
+                written: 0,
+                write_deadline: Instant::now() + self.write_timeout,
+            };
+            return true;
+        }
+
+        let Some(captured) = captured else {
             // Guest exited without setting `response-outparam`.
             self.keep_alive = false;
-            let wire = if let Some(HttpErrorCode::HttpRequestBodySize(_)) = &self.incoming_error {
-                serialize_error_response(413, "Payload Too Large")
-            } else if matches!(
-                self.incoming_error,
-                Some(HttpErrorCode::HttpProtocolError | HttpErrorCode::HttpResponseIncomplete)
-            ) {
-                serialize_error_response(400, "Bad Request")
-            } else {
-                let msg = match &self.guest_result {
-                    Some(Err(e)) => format!("component error: {e}"),
-                    _ => "component error: component incoming-handler::handle returned without setting response-outparam".to_owned(),
-                };
-                serialize_error_response(500, &msg)
+            let msg = match &self.guest_result {
+                Some(Err(e)) => format!("component error: {e}"),
+                _ => "component error: component incoming-handler::handle returned without setting response-outparam".to_owned(),
             };
             self.out_state = OutgoingPumpState::BufferedWrite {
-                wire,
+                wire: serialize_error_response(&self.req_method, 500, &msg),
                 written: 0,
                 write_deadline: Instant::now() + self.write_timeout,
             };
@@ -8616,7 +9154,11 @@ impl DriveExchangeFuture<'_> {
             Err(err_msg) => {
                 self.keep_alive = false;
                 self.out_state = OutgoingPumpState::BufferedWrite {
-                    wire: serialize_error_response(500, &format!("component error: {err_msg}")),
+                    wire: serialize_error_response(
+                        &self.req_method,
+                        500,
+                        &format!("component error: {err_msg}"),
+                    ),
                     written: 0,
                     write_deadline: Instant::now() + self.write_timeout,
                 };
@@ -8633,7 +9175,24 @@ impl DriveExchangeFuture<'_> {
                 resp.status
             );
             self.out_state = OutgoingPumpState::BufferedWrite {
-                wire: serialize_error_response(500, &msg),
+                wire: serialize_error_response(&self.req_method, 500, &msg),
+                written: 0,
+                write_deadline: Instant::now() + self.write_timeout,
+            };
+            return true;
+        }
+
+        // If the guest dropped an unfinished `outgoing-body` or exited without finishing it before
+        // headers were committed, never serialize the partial response as complete: send 500.
+        if resp.stream_out.is_aborted() || (guest_done && !resp.stream_out.is_finished()) {
+            resp.stream_out.mark_aborted_if_unfinished();
+            self.keep_alive = false;
+            let msg = match &self.guest_result {
+                Some(Err(e)) => format!("component error: {e}"),
+                _ => "component error: outgoing-body dropped or handler returned without calling outgoing-body.finish".to_owned(),
+            };
+            self.out_state = OutgoingPumpState::BufferedWrite {
+                wire: serialize_error_response(&self.req_method, 500, &msg),
                 written: 0,
                 write_deadline: Instant::now() + self.write_timeout,
             };
@@ -8645,24 +9204,17 @@ impl DriveExchangeFuture<'_> {
             self.keep_alive = false;
         }
 
-        // Fast buffered path: guest already finished the response body (or already returned).
-        if resp.stream_out.is_finished() || guest_done {
-            if !resp.stream_out.is_finished() {
-                // Guest returned without calling `outgoing-body.finish` — send 500 if guest errored
-                // or treat buffered bytes cleanly if finished/unclosed.
-                if let Some(Err(e)) = &self.guest_result {
-                    self.keep_alive = false;
-                    self.out_state = OutgoingPumpState::BufferedWrite {
-                        wire: serialize_error_response(500, &format!("component error: {e}")),
-                        written: 0,
-                        write_deadline: Instant::now() + self.write_timeout,
-                    };
-                    return true;
-                }
-            }
-            if !self.incoming_decoder.is_done() {
-                // Drain small already-received unread body so Keep-Alive remains usable, or close
-                // cleanly if unread request bytes are still outstanding.
+        // Fast buffered path: guest already finished the response body.
+        if resp.stream_out.is_finished() {
+            let incoming_abandoned = guest_done
+                || self
+                    .incoming_state
+                    .as_ref()
+                    .is_none_or(|s| Arc::strong_count(s) == 1);
+            if incoming_abandoned && !self.incoming_decoder.is_done() {
+                // Only discard unread request bytes once the guest has exited or dropped all
+                // handles to the incoming body/stream/trailers.
+                self.incoming_state = None;
                 if !self
                     .incoming_decoder
                     .drain_available_nonblocking(self.conn, MAX_UNCONSUMED_DRAIN_BYTES)
@@ -8700,7 +9252,11 @@ impl DriveExchangeFuture<'_> {
                 Err(_) => {
                     self.keep_alive = false;
                     self.out_state = OutgoingPumpState::BufferedWrite {
-                        wire: serialize_error_response(500, "invalid HTTP response headers"),
+                        wire: serialize_error_response(
+                            &self.req_method,
+                            500,
+                            "invalid HTTP response headers",
+                        ),
                         written: 0,
                         write_deadline: Instant::now() + self.write_timeout,
                     };
@@ -8734,6 +9290,9 @@ impl DriveExchangeFuture<'_> {
             self.is_http_1_0,
         ) {
             Ok((head_wire, mode, effective_keep_alive)) => {
+                if matches!(mode, StreamingResponseMode::FixedLength { .. }) {
+                    resp.stream_out.set_committed_fixed_length();
+                }
                 self.keep_alive = effective_keep_alive;
                 let wire_buf: VecDeque<u8> = head_wire.into();
                 self.out_state = OutgoingPumpState::Streaming {
@@ -8750,7 +9309,11 @@ impl DriveExchangeFuture<'_> {
                     .fail_closed("invalid HTTP streaming response headers");
                 self.keep_alive = false;
                 self.out_state = OutgoingPumpState::BufferedWrite {
-                    wire: serialize_error_response(500, "invalid HTTP response headers"),
+                    wire: serialize_error_response(
+                        &self.req_method,
+                        500,
+                        "invalid HTTP response headers",
+                    ),
                     written: 0,
                     write_deadline: Instant::now() + self.write_timeout,
                 };
@@ -8760,6 +9323,7 @@ impl DriveExchangeFuture<'_> {
     }
 
     fn step_outgoing_response(&mut self, guest_done: bool) -> OutgoingPumpStep {
+        let incoming_err = self.incoming_error_response();
         match &mut self.out_state {
             OutgoingPumpState::WaitingForResponse => OutgoingPumpStep::WaitingForGuest,
             OutgoingPumpState::CountingHead {
@@ -8768,6 +9332,16 @@ impl DriveExchangeFuture<'_> {
                 stream_out,
                 counted_bytes,
             } => {
+                if let Some((err_status, err_msg)) = incoming_err {
+                    stream_out.fail_closed(err_msg);
+                    self.keep_alive = false;
+                    self.out_state = OutgoingPumpState::BufferedWrite {
+                        wire: serialize_error_response(&self.req_method, err_status, err_msg),
+                        written: 0,
+                        write_deadline: Instant::now() + self.write_timeout,
+                    };
+                    return OutgoingPumpStep::Progress;
+                }
                 let mut progressed = false;
                 let drained = stream_out.drain_pending_chunk(STREAM_IO_CHUNK_BYTES);
                 if !drained.is_empty() {
@@ -8779,6 +9353,16 @@ impl DriveExchangeFuture<'_> {
                     if !stream_out.is_finished() {
                         stream_out.mark_aborted_if_unfinished();
                         self.keep_alive = false;
+                        let msg = match &self.guest_result {
+                            Some(Err(e)) => format!("component error: {e}"),
+                            _ => "component error: outgoing-body dropped or handler returned without calling outgoing-body.finish".to_owned(),
+                        };
+                        self.out_state = OutgoingPumpState::BufferedWrite {
+                            wire: serialize_error_response(&self.req_method, 500, &msg),
+                            written: 0,
+                            write_deadline: Instant::now() + self.write_timeout,
+                        };
+                        return OutgoingPumpStep::Progress;
                     }
                     let mut final_headers = std::mem::take(headers);
                     final_headers.push((
@@ -8799,7 +9383,11 @@ impl DriveExchangeFuture<'_> {
                     )
                     .unwrap_or_else(|_| {
                         self.keep_alive = false;
-                        serialize_error_response(500, "invalid HTTP response headers")
+                        serialize_error_response(
+                            &self.req_method,
+                            500,
+                            "invalid HTTP response headers",
+                        )
                     });
                     self.out_state = OutgoingPumpState::BufferedWrite {
                         wire,
@@ -8920,54 +9508,57 @@ impl DriveExchangeFuture<'_> {
                     }
                 }
 
-                // 2. Check completion or abort once guest's pending queue is drained.
-                if !*final_frame_queued && stream_out.pending_is_empty() {
-                    if stream_out.is_finished() {
-                        progressed = true;
-                        match mode {
-                            StreamingResponseMode::Chunked => {
-                                let trailers = stream_out.take_trailers();
-                                let mut term = b"0\r\n".to_vec();
-                                if let Some(tr_list) = trailers {
-                                    for (k, v) in &tr_list {
-                                        if !is_valid_http_header_name(k)
-                                            || !is_valid_http_header_value(v)
-                                        {
-                                            // Refuse to emit malformed trailers; abort stream cleanly.
-                                            self.keep_alive = false;
-                                            self.out_state =
-                                                OutgoingPumpState::Finished { write_failed: true };
-                                            return OutgoingPumpStep::Progress;
-                                        }
-                                        term.extend_from_slice(k.as_bytes());
-                                        term.extend_from_slice(b": ");
-                                        term.extend_from_slice(v);
-                                        term.extend_from_slice(b"\r\n");
-                                    }
-                                }
-                                term.extend_from_slice(b"\r\n");
-                                wire_buf.extend(&term);
-                                *final_frame_queued = true;
-                            }
-                            StreamingResponseMode::FixedLength { expected_len } => {
-                                if *body_bytes_queued != *expected_len || stream_out.has_trailers()
-                                {
+                // 2. Abort immediately if guest dropped/exited without calling `outgoing-body.finish`.
+                //    NEVER emit a terminating `0\r\n\r\n` chunk or TLS `close_notify` for an incomplete stream!
+                if !*final_frame_queued
+                    && !stream_out.is_finished()
+                    && (stream_out.is_aborted() || guest_done)
+                {
+                    stream_out.mark_aborted_if_unfinished();
+                    self.keep_alive = false;
+                    self.out_state = OutgoingPumpState::Finished { write_failed: true };
+                    return OutgoingPumpStep::Progress;
+                }
+
+                // 3. Check completion once guest's pending queue is drained.
+                if !*final_frame_queued && stream_out.pending_is_empty() && stream_out.is_finished()
+                {
+                    progressed = true;
+                    match mode {
+                        StreamingResponseMode::Chunked => {
+                            let trailers = stream_out.take_trailers();
+                            let mut term = b"0\r\n".to_vec();
+                            if let Some(tr_list) = trailers {
+                                if validate_trailer_fields(&tr_list).is_err() {
+                                    // Refuse to emit malformed or prohibited trailers; abort stream cleanly.
                                     self.keep_alive = false;
+                                    self.out_state =
+                                        OutgoingPumpState::Finished { write_failed: true };
+                                    return OutgoingPumpStep::Progress;
                                 }
-                                *final_frame_queued = true;
+                                for (k, v) in &tr_list {
+                                    term.extend_from_slice(k.as_bytes());
+                                    term.extend_from_slice(b": ");
+                                    term.extend_from_slice(v);
+                                    term.extend_from_slice(b"\r\n");
+                                }
                             }
-                            StreamingResponseMode::RawCloseDelimited
-                            | StreamingResponseMode::NoBody => {
-                                *final_frame_queued = true;
-                            }
+                            term.extend_from_slice(b"\r\n");
+                            wire_buf.extend(&term);
+                            *final_frame_queued = true;
                         }
-                    } else if stream_out.is_aborted() || guest_done {
-                        // Guest aborted or returned without calling `outgoing-body.finish`.
-                        // NEVER emit a terminating `0\r\n\r\n` chunk for an incomplete stream!
-                        stream_out.mark_aborted_if_unfinished();
-                        self.keep_alive = false;
-                        self.out_state = OutgoingPumpState::Finished { write_failed: true };
-                        return OutgoingPumpStep::Progress;
+                        StreamingResponseMode::FixedLength { expected_len } => {
+                            if *body_bytes_queued != *expected_len || stream_out.has_trailers() {
+                                self.keep_alive = false;
+                                self.out_state = OutgoingPumpState::Finished { write_failed: true };
+                                return OutgoingPumpStep::Progress;
+                            }
+                            *final_frame_queued = true;
+                        }
+                        StreamingResponseMode::RawCloseDelimited
+                        | StreamingResponseMode::NoBody => {
+                            *final_frame_queued = true;
+                        }
                     }
                 }
 
@@ -9081,20 +9672,31 @@ impl Future for DriveExchangeFuture<'_> {
                 let sink = this.incoming_state.as_deref();
                 match this.incoming_decoder.step(this.conn, sink, None) {
                     IncomingPumpStep::Progress => {
-                        this.incoming_read_deadline = Instant::now() + this.read_timeout;
+                        if let Some(paused_at) = this.incoming_backpressured_since.take() {
+                            this.incoming_read_deadline +=
+                                Instant::now().saturating_duration_since(paused_at);
+                        }
                         made_progress = true;
                     }
-                    IncomingPumpStep::Backpressured => {}
+                    IncomingPumpStep::Backpressured => {
+                        this.incoming_backpressured_since
+                            .get_or_insert_with(Instant::now);
+                    }
                     IncomingPumpStep::WouldBlock {
                         want_read,
                         want_write,
                     } => {
+                        if let Some(paused_at) = this.incoming_backpressured_since.take() {
+                            this.incoming_read_deadline +=
+                                Instant::now().saturating_duration_since(paused_at);
+                        }
                         need_socket_read |= want_read;
                         need_socket_write |= want_write;
                         earliest_deadline =
                             min_instant(earliest_deadline, Some(this.incoming_read_deadline));
                     }
                     IncomingPumpStep::Failed(err) => {
+                        this.incoming_backpressured_since = None;
                         this.incoming_error = Some(err.clone());
                         this.keep_alive = false;
                         if let Some(inc) = &this.incoming_state {
@@ -9148,6 +9750,7 @@ impl Future for DriveExchangeFuture<'_> {
                 );
                 return Poll::Ready(ExchangeOutcome {
                     keep_alive: this.keep_alive && !write_failed,
+                    write_failed,
                     remaining_decoder: std::mem::replace(
                         &mut this.incoming_decoder,
                         IncomingBodyDecoder::Done,
@@ -9270,47 +9873,92 @@ where
     let tls_ref = tls_cfg.as_ref();
     let make_ctx_ref = &make_ctx;
 
+    struct StopOnUnwindGuard {
+        coordinator: Arc<SharedServerCoordinator>,
+        armed: bool,
+    }
+
+    impl StopOnUnwindGuard {
+        fn new(coordinator: Arc<SharedServerCoordinator>) -> Self {
+            Self {
+                coordinator,
+                armed: true,
+            }
+        }
+
+        fn disarm(&mut self) {
+            self.armed = false;
+        }
+    }
+
+    impl Drop for StopOnUnwindGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.coordinator.notify_all_stop();
+            }
+        }
+    }
+
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(effective_workers - 1);
+        let mut first_err: Option<wtime_aot_host::Error> = None;
         for (offset, worker_listener) in worker_listeners.into_iter().enumerate() {
             let worker_idx = offset + 1;
             let worker_max_conns = base_conns + usize::from(worker_idx < extra_conns);
             let worker_coord = Arc::clone(&coordinator);
-            let handle = scope.spawn(move || {
-                let res = run_http_worker(
-                    worker_idx,
-                    engine,
-                    component,
-                    worker_listener,
-                    config_ref,
-                    tls_ref,
-                    make_ctx_ref,
-                    Arc::clone(&worker_coord),
-                    worker_max_conns,
-                );
-                if res.is_err() {
-                    worker_coord.notify_all_stop();
+            let spawn_res = thread::Builder::new()
+                .name(format!("wtime-http-worker-{worker_idx}"))
+                .spawn_scoped(scope, move || {
+                    let mut unwind_guard = StopOnUnwindGuard::new(Arc::clone(&worker_coord));
+                    let res = run_http_worker(
+                        worker_idx,
+                        engine,
+                        component,
+                        worker_listener,
+                        config_ref,
+                        tls_ref,
+                        make_ctx_ref,
+                        Arc::clone(&worker_coord),
+                        worker_max_conns,
+                    );
+                    if res.is_ok() {
+                        unwind_guard.disarm();
+                    }
+                    res
+                });
+            match spawn_res {
+                Ok(handle) => handles.push(handle),
+                Err(e) => {
+                    coordinator.notify_all_stop();
+                    first_err = Some(component_err(ComponentError::canon(format!(
+                        "failed to spawn HTTP server worker thread {worker_idx}: {e}"
+                    ))));
+                    break;
                 }
-                res
-            });
-            handles.push(handle);
+            }
         }
 
-        let worker0_max_conns = base_conns + usize::from(0 < extra_conns);
-        let mut first_err: Option<wtime_aot_host::Error> = None;
-        if let Err(e) = run_http_worker(
-            0,
-            engine,
-            component,
-            listener,
-            config_ref,
-            tls_ref,
-            make_ctx_ref,
-            Arc::clone(&coordinator),
-            worker0_max_conns,
-        ) {
-            coordinator.notify_all_stop();
-            first_err = Some(e);
+        if first_err.is_none() {
+            let worker0_max_conns = base_conns + usize::from(0 < extra_conns);
+            let mut worker0_unwind_guard = StopOnUnwindGuard::new(Arc::clone(&coordinator));
+            let worker0_res = run_http_worker(
+                0,
+                engine,
+                component,
+                listener,
+                config_ref,
+                tls_ref,
+                make_ctx_ref,
+                Arc::clone(&coordinator),
+                worker0_max_conns,
+            );
+            if worker0_res.is_ok() {
+                worker0_unwind_guard.disarm();
+            }
+            drop(worker0_unwind_guard);
+            if let Err(e) = worker0_res {
+                first_err = Some(e);
+            }
         }
 
         for handle in handles {
@@ -9457,6 +10105,7 @@ async fn drive_http_connection_async<F>(
 
     let max_per_conn = config.max_requests_per_connection.max(1);
     let mut reqs_on_conn = 0usize;
+    let mut abort_close = false;
 
     loop {
         if ctrl.should_stop_accepting() && conn.available().is_empty() {
@@ -9477,27 +10126,31 @@ async fn drive_http_connection_async<F>(
 
         let head = match outcome {
             ReadRequestHeadOutcome::ClosedCleanly => break,
-            ReadRequestHeadOutcome::Malformed => {
+            ReadRequestHeadOutcome::Malformed(method) => {
                 let (claimed, _) = ctrl.try_claim_request();
                 if claimed {
-                    let _ = conn
-                        .write_all(
-                            b"HTTP/1.1 400 Bad Request\r\ncontent-length: 11\r\nconnection: close\r\n\r\nBad Request",
-                            config.write_timeout,
-                        )
-                        .await;
+                    let wire: &[u8] = if method.as_deref() == Some("HEAD") {
+                        b"HTTP/1.1 400 Bad Request\r\ncontent-length: 11\r\nconnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 400 Bad Request\r\ncontent-length: 11\r\nconnection: close\r\n\r\nBad Request"
+                    };
+                    if conn.write_all(wire, config.write_timeout).await.is_err() {
+                        abort_close = true;
+                    }
                 }
                 break;
             }
-            ReadRequestHeadOutcome::ExpectationFailed => {
+            ReadRequestHeadOutcome::ExpectationFailed(method) => {
                 let (claimed, _) = ctrl.try_claim_request();
                 if claimed {
-                    let _ = conn
-                        .write_all(
-                            b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 18\r\nconnection: close\r\n\r\nExpectation Failed",
-                            config.write_timeout,
-                        )
-                        .await;
+                    let wire: &[u8] = if method == "HEAD" {
+                        b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 18\r\nconnection: close\r\n\r\n"
+                    } else {
+                        b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 18\r\nconnection: close\r\n\r\nExpectation Failed"
+                    };
+                    if conn.write_all(wire, config.write_timeout).await.is_err() {
+                        abort_close = true;
+                    }
                 }
                 break;
             }
@@ -9538,11 +10191,15 @@ async fn drive_http_connection_async<F>(
             )
         };
 
+        let req_method = head.method.clone();
         let ctx = match make_ctx() {
             Ok(c) => c,
             Err(e) => {
-                let wire = serialize_error_response(500, &format!("component error: {e}"));
-                let _ = conn.write_all(&wire, config.write_timeout).await;
+                let wire =
+                    serialize_error_response(&req_method, 500, &format!("component error: {e}"));
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
                 break;
             }
         };
@@ -9550,13 +10207,15 @@ async fn drive_http_connection_async<F>(
         let inst = match linker.instantiate(&mut store, component) {
             Ok(i) => i,
             Err(e) => {
-                let wire = serialize_error_response(500, &format!("component error: {e}"));
-                let _ = conn.write_all(&wire, config.write_timeout).await;
+                let wire =
+                    serialize_error_response(&req_method, 500, &format!("component error: {e}"));
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
                 break;
             }
         };
 
-        let req_method = head.method.clone();
         let outparam_notify = OutparamNotify::new();
         let (req_h, out_h, slot) = match prepare_incoming_handler_call_with_body_source(
             &inst,
@@ -9572,8 +10231,11 @@ async fn drive_http_connection_async<F>(
         ) {
             Ok(triple) => triple,
             Err(e) => {
-                let wire = serialize_error_response(500, &format!("component error: {e}"));
-                let _ = conn.write_all(&wire, config.write_timeout).await;
+                let wire =
+                    serialize_error_response(&req_method, 500, &format!("component error: {e}"));
+                if conn.write_all(&wire, config.write_timeout).await.is_err() {
+                    abort_close = true;
+                }
                 break;
             }
         };
@@ -9595,7 +10257,8 @@ async fn drive_http_connection_async<F>(
                 guest_result: None,
                 incoming_decoder,
                 incoming_state,
-                incoming_read_deadline: Instant::now() + config.read_timeout,
+                incoming_read_deadline: head.read_deadline,
+                incoming_backpressured_since: None,
                 incoming_error: None,
                 response_slot: slot,
                 outparam_notify,
@@ -9603,7 +10266,6 @@ async fn drive_http_connection_async<F>(
                 keep_alive: initial_keep_alive,
                 req_method,
                 is_http_1_0: head.is_http_1_0,
-                read_timeout: config.read_timeout,
                 write_timeout: config.write_timeout,
                 io_guard: None,
                 timer: TimerRegistration::new(),
@@ -9611,6 +10273,10 @@ async fn drive_http_connection_async<F>(
             .await
         };
 
+        if exchange.write_failed {
+            abort_close = true;
+            break;
+        }
         if !exchange.keep_alive {
             break;
         }
@@ -9630,7 +10296,9 @@ async fn drive_http_connection_async<F>(
         }
     }
 
-    conn.graceful_close(config.write_timeout).await;
+    if !abort_close {
+        conn.graceful_close(config.write_timeout).await;
+    }
 }
 
 #[cfg(test)]
@@ -10183,5 +10851,419 @@ mod tests {
         assert!(resolve_worker_count(0) >= 1);
         assert_eq!(resolve_worker_count(1), 1);
         assert_eq!(resolve_worker_count(4), 4);
+    }
+
+    struct CountingWaker {
+        wakes: AtomicUsize,
+    }
+
+    impl CountingWaker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                wakes: AtomicUsize::new(0),
+            })
+        }
+
+        fn count(&self) -> usize {
+            self.wakes.load(Ordering::Acquire)
+        }
+    }
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::AcqRel);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.wakes.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn stalled_body_io_does_not_busy_spin_or_leak_wakers_and_tracks_flush_and_limits() {
+        // 1. Incoming body stalled read & trailer waits must not spin the pump or grow wakers.
+        let inc = StreamingIncomingBodyState::new();
+        let pump_counter = CountingWaker::new();
+        let pump_waker = Waker::from(Arc::clone(&pump_counter));
+        let reader_counter = CountingWaker::new();
+        let reader_waker = Waker::from(Arc::clone(&reader_counter));
+        let trailer_counter = CountingWaker::new();
+        let trailer_waker = Waker::from(Arc::clone(&trailer_counter));
+
+        inc.set_pump_waker(&pump_waker);
+        let mut read_fut = AsyncStreamingHttpReadFuture {
+            state: Arc::clone(&inc),
+            want: 1024,
+        };
+        let mut read_cx = Context::from_waker(&reader_waker);
+        for _ in 0..32 {
+            assert!(matches!(
+                Pin::new(&mut read_fut).poll(&mut read_cx),
+                Poll::Pending
+            ));
+            inc.register_reader_waker(&reader_waker);
+            inc.register_trailer_waker(&trailer_waker);
+            let pending_try = inc.try_read(1024).unwrap().unwrap();
+            assert!(pending_try.0.is_empty() && pending_try.1);
+        }
+        assert_eq!(
+            pump_counter.count(),
+            0,
+            "stalled incoming body polls must never spin the exchange pump"
+        );
+
+        // Delivering bytes wakes reader exactly once (deduplicated slot).
+        inc.push_bytes(b"abc");
+        assert_eq!(reader_counter.count(), 1);
+        assert_eq!(
+            match Pin::new(&mut read_fut).poll(&mut read_cx) {
+                Poll::Ready(Ok(Some(v))) => v,
+                other => panic!("expected Ready(Ok(Some(abc))), got {other:?}"),
+            },
+            b"abc"
+        );
+        assert_eq!(
+            pump_counter.count(),
+            0,
+            "reading from a non-backpressured queue must not spuriously wake pump"
+        );
+
+        // Filling to high-water marks backpressure; draining below high-water wakes pump ONCE.
+        inc.push_bytes(&vec![b'x'; STREAM_BODY_HIGH_WATER]);
+        assert_eq!(inc.available_space(), 0);
+        let _ = inc.try_read(1024).unwrap();
+        assert_eq!(
+            pump_counter.count(),
+            1,
+            "transitioning out of backpressure must wake pump exactly once"
+        );
+        inc.set_pump_waker(&pump_waker);
+        let _ = inc.try_read(1024).unwrap();
+        assert_eq!(
+            pump_counter.count(),
+            1,
+            "subsequent reads after backpressure cleared must not re-wake pump"
+        );
+
+        // Finishing EOF wakes trailer waiter exactly once.
+        inc.finish_eof(Some(vec![("x-ok".into(), b"1".to_vec())]));
+        assert_eq!(trailer_counter.count(), 1);
+
+        // 2. Outgoing body nonblocking flush target, zero-spin, and max_http_body_bytes limit.
+        let out = StreamingOutputState::new(16);
+        let out_pump_counter = CountingWaker::new();
+        let out_pump_waker = Waker::from(Arc::clone(&out_pump_counter));
+        let notify = OutparamNotify::new();
+        notify.set_waker(&out_pump_waker);
+        out.attach_to_response(Arc::clone(&notify));
+        assert_eq!(out_pump_counter.count(), 1);
+        notify.set_waker(&out_pump_waker);
+
+        assert_eq!(out.check_write_permit().ok(), Some(16));
+        out.push_nonblocking(b"0123456789").unwrap();
+        assert_eq!(out_pump_counter.count(), 2);
+        notify.set_waker(&out_pump_waker);
+
+        // Nonblocking flush records flush_target=10, wakes pump once, and withholds write readiness
+        // until flushed_bytes >= 10.
+        out.request_flush().unwrap();
+        assert_eq!(out_pump_counter.count(), 3);
+        notify.set_waker(&out_pump_waker);
+        assert!(!out.is_write_ready());
+        assert_eq!(out.check_write_permit().ok(), Some(0));
+
+        // Repeated flush/poll/subscribe while stalled must NEVER wake the pump again.
+        let writer_counter = CountingWaker::new();
+        let writer_waker = Waker::from(Arc::clone(&writer_counter));
+        let mut flush_fut = AsyncStreamingHttpFlushFuture {
+            state: Arc::clone(&out),
+            target: None,
+        };
+        let mut writer_cx = Context::from_waker(&writer_waker);
+        for _ in 0..32 {
+            out.request_flush().unwrap();
+            out.register_writer_waker(&writer_waker);
+            assert!(matches!(
+                Pin::new(&mut flush_fut).poll(&mut writer_cx),
+                Poll::Pending
+            ));
+        }
+        assert_eq!(
+            out_pump_counter.count(),
+            3,
+            "repeated stalled flush/writer polls must not spin the pump"
+        );
+
+        // Partial flush (< 10) still withholds readiness; reaching 10 wakes writer once!
+        let _ = out.drain_pending_chunk(10);
+        assert!(
+            !out.is_write_ready(),
+            "draining pending queue before socket flush completes must not prematurely satisfy flush"
+        );
+        out.mark_flushed_up_to(5);
+        assert!(!out.is_write_ready());
+        assert_eq!(writer_counter.count(), 0);
+        out.mark_flushed_up_to(10);
+        assert!(out.is_write_ready());
+        assert_eq!(writer_counter.count(), 1);
+        assert!(matches!(
+            Pin::new(&mut flush_fut).poll(&mut writer_cx),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(out.check_write_permit().ok(), Some(6));
+
+        // Writing final 6 bytes reaches exact max_http_body_bytes (16):
+        // check_write_permit MUST return terminal error (not Ok(0)) while flush & finish still succeed!
+        out.push_nonblocking(b"abcdef").unwrap();
+        assert!(out.is_write_ready());
+        match out.check_write_permit() {
+            Err(OutputWriteErr::Failed(msg)) => {
+                assert!(msg.contains("max_http_body_bytes"), "unexpected msg: {msg}");
+            }
+            Ok(n) => panic!("expected terminal limit error at max_http_body_bytes, got Ok({n})"),
+            Err(OutputWriteErr::Closed) => panic!("expected Failed, got Closed"),
+        }
+        assert!(out.request_flush().is_ok());
+        assert!(out.mark_finished(None).is_ok());
+    }
+
+    #[test]
+    fn receive_buffer_compacts_consumed_prefix_during_partial_reads() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut conn = AsyncServerConn::new_plain(server);
+
+        // Stream 128 iterations of 100 bytes where each iteration consumes 99 bytes, leaving 1
+        // partial byte so `pos != buf.len()` continuously. Without prefix compaction `buf.len()`
+        // would grow to >12 KiB; with compaction it stays tightly bounded.
+        let payload = vec![b'a'; 100];
+        for _ in 0..128 {
+            client.write_all(&payload).unwrap();
+            while conn.available().len() < 100 {
+                match conn.try_fill_more_nonblocking(256).unwrap() {
+                    TransportReadStep::Bytes(_) => {}
+                    TransportReadStep::WouldBlock { .. } => thread::yield_now(),
+                    TransportReadStep::Eof => panic!("unexpected EOF"),
+                }
+            }
+            conn.consume(99);
+            assert!(
+                conn.buf.len() < 8192,
+                "receive buffer grew unbounded without prefix compaction: len={}, pos={}",
+                conn.buf.len(),
+                conn.pos
+            );
+        }
+    }
+
+    #[test]
+    fn validates_prohibited_trailers_and_streaming_content_length_rules() {
+        let prohibited = [
+            "content-length",
+            "Content-Length",
+            "transfer-encoding",
+            "host",
+            "trailer",
+            "connection",
+            "te",
+            "upgrade",
+            "keep-alive",
+            "proxy-connection",
+            "authorization",
+            "set-cookie",
+        ];
+        for name in prohibited {
+            let tr = vec![(name.to_owned(), b"val".to_vec())];
+            assert!(
+                encode_http_chunked_with_trailers(b"ok", &tr).is_err(),
+                "chunk encoder must reject prohibited trailer {name}"
+            );
+            let resp = HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: b"ok".to_vec(),
+            };
+            assert!(
+                serialize_http1_response_with_options("GET", &resp, Some(&tr), true, false)
+                    .is_err(),
+                "response serializer must reject prohibited trailer {name}"
+            );
+        }
+
+        // Valid trailer passes.
+        let ok_tr = vec![("x-checksum".to_owned(), b"deadbeef".to_vec())];
+        assert!(encode_http_chunked_with_trailers(b"ok", &ok_tr).is_ok());
+
+        // Declaring `Trailer` alongside `Content-Length` prefers chunked framing on HTTP/1.1.
+        let (head, mode, ka) = serialize_streaming_response_head(
+            "GET",
+            200,
+            &[
+                ("content-length".into(), b"5".to_vec()),
+                ("trailer".into(), b"x-checksum".to_vec()),
+            ],
+            true,
+            false,
+        )
+        .unwrap();
+        let text = String::from_utf8(head).unwrap();
+        assert!(matches!(mode, StreamingResponseMode::Chunked));
+        assert!(ka);
+        assert!(text.contains("transfer-encoding: chunked\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("content-length"));
+
+        // Committed fixed Content-Length streaming output rejects trailers in `mark_finished`.
+        let out = StreamingOutputState::new(1024);
+        out.set_committed_fixed_length();
+        assert!(matches!(
+            out.mark_finished(Some(ok_tr)),
+            Err(HttpErrorCode::HttpProtocolError)
+        ));
+        assert!(out.is_aborted());
+        assert!(!out.is_finished());
+
+        // HEAD error responses emit zero body bytes.
+        let head_err = String::from_utf8(serialize_error_response("HEAD", 500, "boom")).unwrap();
+        assert!(head_err.starts_with("HTTP/1.1 500 Internal Server Error\r\n"));
+        assert!(head_err.contains("content-length: 4\r\n"));
+        assert!(head_err.ends_with("\r\n\r\n"));
+        let get_err = String::from_utf8(serialize_error_response("GET", 500, "boom")).unwrap();
+        assert!(get_err.ends_with("\r\n\r\nboom"));
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn tls_transport_distinguishes_authenticated_close_notify_from_unexpected_eof() {
+        use rcgen::{CertificateParams, PublicKeyData, SignatureAlgorithm, SigningKey};
+        use ring::rand::{SecureRandom, SystemRandom};
+        use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConfig, ClientConnection, RootCertStore};
+
+        struct TestKey(EcdsaKeyPair, Vec<u8>);
+        impl PublicKeyData for TestKey {
+            fn der_bytes(&self) -> &[u8] {
+                self.0.public_key().as_ref()
+            }
+            fn algorithm(&self) -> &'static SignatureAlgorithm {
+                &rcgen::PKCS_ECDSA_P256_SHA256
+            }
+        }
+        impl SigningKey for TestKey {
+            fn sign(&self, msg: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
+                let rng = SystemRandom::new();
+                let sig = self
+                    .0
+                    .sign(&rng, msg)
+                    .map_err(|_| rcgen::Error::RemoteKeyError)?;
+                Ok(sig.as_ref().to_vec())
+            }
+        }
+
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let tk = TestKey(kp, pkcs8.as_ref().to_vec());
+        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let mut serial = [0u8; 8];
+        rng.fill(&mut serial).unwrap();
+        serial[0] &= 0x7f;
+        serial[7] |= 1;
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+        let cert = params.self_signed(&tk).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let client_cfg = Arc::new(
+            ClientConfig::builder_with_provider(Arc::clone(&provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    rustls::pki_types::PrivateKeyDer::try_from(tk.1).unwrap(),
+                )
+                .unwrap(),
+        );
+
+        for send_close_notify in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let ccfg = Arc::clone(&client_cfg);
+            let client_thread = thread::spawn(move || {
+                let mut tcp = TcpStream::connect(addr).unwrap();
+                let mut cconn =
+                    ClientConnection::new(ccfg, ServerName::try_from("localhost").unwrap())
+                        .unwrap();
+                while cconn.is_handshaking() {
+                    cconn.complete_io(&mut tcp).unwrap();
+                }
+                cconn.writer().write_all(b"hello").unwrap();
+                while cconn.wants_write() {
+                    cconn.write_tls(&mut tcp).unwrap();
+                }
+                if send_close_notify {
+                    cconn.send_close_notify();
+                    while cconn.wants_write() {
+                        cconn.write_tls(&mut tcp).unwrap();
+                    }
+                }
+                drop(tcp);
+            });
+
+            let (srv_tcp, _) = listener.accept().unwrap();
+            let mut sconn = rustls::ServerConnection::new(Arc::clone(&server_cfg)).unwrap();
+            let mut srv_tcp = srv_tcp;
+            while sconn.is_handshaking() {
+                sconn.complete_io(&mut srv_tcp).unwrap();
+            }
+            srv_tcp.set_nonblocking(true).unwrap();
+            let mut transport = ServerTransport::Tls {
+                stream: srv_tcp,
+                conn: Box::new(sconn),
+                eof: false,
+            };
+
+            let mut received = Vec::new();
+            let final_res = loop {
+                match transport.try_read_plaintext_nonblocking(&mut received, 64) {
+                    Ok(TransportReadStep::Bytes(_)) => continue,
+                    Ok(TransportReadStep::WouldBlock { .. }) => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Ok(TransportReadStep::Eof) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
+            };
+            client_thread.join().unwrap();
+            assert_eq!(
+                received, b"hello",
+                "already-decrypted plaintext must be preserved (close_notify={send_close_notify})"
+            );
+            if send_close_notify {
+                assert!(
+                    final_res.is_ok(),
+                    "authenticated close_notify must report clean Eof, got {final_res:?}"
+                );
+            } else {
+                let err =
+                    final_res.expect_err("unauthenticated TCP EOF without close_notify must fail");
+                assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
     }
 }
