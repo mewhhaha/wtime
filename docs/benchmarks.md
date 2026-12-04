@@ -308,6 +308,47 @@ Measured `2026-12-04` on the same host (`AMD Ryzen 7 7800X3D`, 8 cores / 16 thre
 
 ---
 
+## 3g. `v0.6.0` Benchmarks
+
+Measured `2026-12-04` on the same host (`AMD Ryzen 7 7800X3D`, 8 cores / 16 threads, AVX-512, Linux `7.3.5-2-cachyos x86_64`, `rustc 1.99.0`, release profile `--release`, unpinned across cores for multi-worker HTTP/TLS and multi-threaded `wasi:threads` scaling). Every benchmark verifies **100% bit-exact output parity** across compared paths.
+
+### Real `rustc 1.99.0 --target wasm32-wasip2 -O` Component Cold vs. `WTAOTC01` Artifact Cache & `NativeComponentInstancePre`
+
+Real Rust stdlib CLI binary (`std::collections::HashMap`, `std::env`, `std::io`, FNV-1a checksum loop; `2,826,234` bytes / `2.70 MiB` WASI `0.2.12` component compiled directly by `rustc --edition=2024 --target wasm32-wasip2 -O`):
+
+| Stage | Median latency | Speedup / Notes |
+| --- | ---: | --- |
+| Cold compile (`NativeComponent::from_binary`, uncached, 3 rounds) | 8.61 ms | Full decode + validate + x64 AOT codegen + link |
+| **Warm `WTAOTC01` disk cache hit (`Config::artifact_cache_dir`, fresh `Engine`, 11 rounds)** | **2.54 ms** | **3.4× faster** (SHA-256 + engine config fingerprint + `dlopen`) |
+| **`NativeComponentInstancePre::instantiate` + `run_wasi_p2_command` (51 rounds)** | **301.1 µs** | Bit-exact stdout (`argc=2 acc=4a6f304c40a9fd68`), exit `0` |
+
+### `wtime-component-host`: Multi-Core `serve_wasi_http` HTTP/1.1 & Inbound HTTPS TLS 1.3 Scaling
+
+`32` concurrent Keep-Alive clients × `100` requests/client (`3,200` requests/round, median of 5 rounds after warmup, fresh per-request Wasm `Store` + full body parity verification on every response; TLS 1.3 via `TlsServerConfig` with `rustls 0.23` + `ring`):
+
+| Workers | Plaintext HTTP/1.1 (`req/s`) | HTTP/1.1 Speedup | **Inbound HTTPS TLS 1.3 (`req/s`)** | TLS 1.3 Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| `1` worker | 2,262.1 req/s | 1.00× | 2,205.4 req/s | 1.00× |
+| `4` workers | 4,652.5 req/s | **2.06×** | 5,185.0 req/s | **2.35×** |
+| **`8` workers** | **7,685.6 req/s** | **3.40×** | **7,091.1 req/s** *(92.3% of plaintext)* | **3.22×** |
+
+### `wtime-wasi-host`: Multi-Threaded `wasi:threads` (`wasi::thread-spawn`) Parallel Compute & Atomic Reduction
+
+`64,000,000` SplitMix64 mixing steps partitioned across `T` OS threads sharing `SharedMemory` with `i64.atomic.rmw.xor` reduction and `join_all_threads()` (median of 7 interleaved rounds after warmup):
+
+| OS Threads (`wasi::thread-spawn`) | Median time | Speedup vs. 1 thread | Parity hash |
+| --- | ---: | ---: | --- |
+| `1` thread | 68.99 ms | 1.00× | `0x286ecb6fe8c9dc37` |
+| `4` threads | **18.66 ms** | **3.70×** (`92.5%` efficiency) | `0x286ecb6fe8c9dc37` |
+| **`8` threads** | **13.66 ms** | **5.05×** | `0x286ecb6fe8c9dc37` |
+
+### `wtime-component-host`: WASI Preview 3 (`0.3.0`) Single-Reactor Multiplexing
+
+- **`32` concurrent WASI `0.3.0` components** executing `wasi:clocks/monotonic-clock@0.3.0::wait-for(5 ms)` on a **single `AsyncComponentRuntime` thread** (`OsReactor` + `BinaryHeap` timer wheel, median of 7 rounds after warmup):
+  - **7.39 ms** total wall time (**231.1 µs/component** effective — **21.6× faster** than the `160 ms` sequential baseline, with every component verified `>= 4.0 ms`).
+
+---
+
 ## 4. Standalone Programs & Self-Hosting Compiler (`--backend rust`)
 
 18 real programs — 10 standalone algorithms (`sorting`, `life`, `sudoku`, `sieve`, `maze`, `vm`, etc.) plus 8 self-hosting Goose compiler workloads across both `memory32` and `memory64` — measured on single-CPU paired rounds (`AMD Ryzen 7 3800X`, Linux `7.3.4`, Wasmtime `50.0.1`, Deno `2.9.8` / V8 `15.0`). Full per-program tables and methodology live in [`tools/wtime-goose/README.md`](../tools/wtime-goose/README.md#ahead-of-time-wtime-aot).

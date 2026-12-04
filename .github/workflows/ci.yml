@@ -55,6 +55,7 @@ jobs:
         with:
           toolchain: 1.99.0
           components: rustfmt, clippy
+          targets: wasm32-wasip2
       - run: cargo fmt --manifest-path tools/wtime-aot/Cargo.toml -- --check
       - run: cargo fmt --manifest-path tools/wtime-aot/rt/Cargo.toml -- --check
       - run: cargo fmt --manifest-path tools/wtime-aot/host/Cargo.toml -- --check
@@ -82,7 +83,10 @@ jobs:
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps --manifest-path tools/wtime-component-host/Cargo.toml
-      - run: cargo test --locked --manifest-path tools/wtime-component-host/Cargo.toml
+      - name: Run wtime-component-host tests (including real wasm32-wasip2 E2E on Linux)
+        env:
+          WTIME_REQUIRE_WASIP2_TESTS: "1"
+        run: cargo test --locked --manifest-path tools/wtime-component-host/Cargo.toml
       - run: cargo test --locked --doc --manifest-path tools/wtime-component-host/Cargo.toml
       - run: cargo clippy --locked --all-targets --features tls --manifest-path tools/wtime-component-host/Cargo.toml -- -D warnings
       - name: Check wtime-component-host (--features tls) rustdoc builds cleanly with -D warnings
@@ -90,6 +94,14 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps --features tls --manifest-path tools/wtime-component-host/Cargo.toml
       - run: cargo test --locked --features tls --manifest-path tools/wtime-component-host/Cargo.toml
+      - run: cargo fmt --manifest-path tools/wtime-bindgen-macro/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-bindgen-macro/Cargo.toml -- -D warnings
+      - name: Check wtime-bindgen-macro rustdoc builds cleanly with -D warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --manifest-path tools/wtime-bindgen-macro/Cargo.toml
+      - run: cargo test --locked --manifest-path tools/wtime-bindgen-macro/Cargo.toml
+      - run: cargo test --locked --doc --manifest-path tools/wtime-bindgen-macro/Cargo.toml
   wtime-aot-host-macos:
     runs-on: macos-15
     steps:
@@ -139,11 +151,12 @@ jobs:
           ./tools/wtime-bindgen/target/release/wtime-bindgen --version >/dev/null
       - name: Run wtime-wasi tests on macOS ARM64
         run: cargo test --locked --manifest-path tools/wtime-wasi/Cargo.toml
-      - name: Run wtime-component and wtime-bindgen tests on macOS ARM64
+      - name: Run wtime-component, wtime-bindgen, and wtime-bindgen-macro tests on macOS ARM64
         run: |
           set -euo pipefail
           cargo test --locked --manifest-path tools/wtime-component/Cargo.toml
           cargo test --locked --manifest-path tools/wtime-bindgen/Cargo.toml
+          cargo test --locked --manifest-path tools/wtime-bindgen-macro/Cargo.toml
       - name: Check and test wtime-wasi-host on macOS ARM64
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -224,6 +237,9 @@ jobs:
       - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-bindgen/Cargo.toml -- -D warnings
       - run: cargo test --locked --manifest-path tools/wtime-bindgen/Cargo.toml
       - run: cargo test --locked --doc --manifest-path tools/wtime-bindgen/Cargo.toml
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-bindgen-macro/Cargo.toml -- -D warnings
+      - run: cargo test --locked --manifest-path tools/wtime-bindgen-macro/Cargo.toml
+      - run: cargo test --locked --doc --manifest-path tools/wtime-bindgen-macro/Cargo.toml
   wtime-wasi:
     runs-on: ubuntu-24.04
     steps:
@@ -264,6 +280,14 @@ jobs:
         run: cargo doc --locked --no-deps --manifest-path tools/wtime-bindgen/Cargo.toml
       - run: cargo test --locked --manifest-path tools/wtime-bindgen/Cargo.toml
       - run: cargo test --locked --doc --manifest-path tools/wtime-bindgen/Cargo.toml
+      - run: cargo fmt --manifest-path tools/wtime-bindgen-macro/Cargo.toml -- --check
+      - run: cargo clippy --locked --all-targets --manifest-path tools/wtime-bindgen-macro/Cargo.toml -- -D warnings
+      - name: Check wtime-bindgen-macro rustdoc builds cleanly with -D warnings
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --no-deps --manifest-path tools/wtime-bindgen-macro/Cargo.toml
+      - run: cargo test --locked --manifest-path tools/wtime-bindgen-macro/Cargo.toml
+      - run: cargo test --locked --doc --manifest-path tools/wtime-bindgen-macro/Cargo.toml
   wtime-goose:
     runs-on: ubuntu-24.04
     steps:

@@ -14,12 +14,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use wtime_aot_host::{Config, Engine, Linker as CoreLinker, Module, Store};
-use wtime_component_host::wasi_http::TlsServerConfig;
 use wtime_component_host::{
     BinaryKind, ComponentError, DirPerms, FilePerms, HttpServerConfig, NativeComponent,
-    NativeComponentLinker, WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy, WasiP2Config,
-    add_wasi_p2_with_config_to_linker, component_err, detect_binary_kind, run_wasi_p2_command,
-    serve_wasi_http_fallible,
+    NativeComponentLinker, TlsServerConfig, WasiHostCtx, WasiHostCtxBuilder, WasiNetPolicy,
+    WasiP2Config, add_wasi_p2_with_config_to_linker, component_err, detect_binary_kind,
+    run_wasi_p2_command, serve_wasi_http_fallible,
 };
 use wtime_wasi_host::{add_to_linker as add_wasi_p1_to_linker, run_wasi_start};
 
@@ -39,6 +38,7 @@ struct CliOptions {
     epoch_ms: Option<u64>,
     net_policy: WasiNetPolicy,
     tls_ca_certs: Vec<PathBuf>,
+    cache_dir: Option<PathBuf>,
     module: PathBuf,
     guest_args: Vec<String>,
 }
@@ -54,6 +54,7 @@ struct ServeOptions {
     spectre: bool,
     net_policy: WasiNetPolicy,
     tls_ca_certs: Vec<PathBuf>,
+    cache_dir: Option<PathBuf>,
     component: PathBuf,
 }
 
@@ -87,6 +88,7 @@ Options:
   --allow-net             Allow outbound WASI Preview 2 sockets and HTTP to all hosts
   --allow-loopback        Allow WASI Preview 2 sockets and HTTP strictly to loopback
   --tls-ca-cert PATH      Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
+  --cache-dir DIR         Hardened on-disk AOT artifact cache directory for fast cold starts
   -h, --help              Print this help message
   -V, --version           Print version information
 
@@ -98,6 +100,7 @@ Serve Options (`wtime-run serve`):
   --allow-net             Allow outbound sockets/HTTP from the HTTP handler component
   --allow-loopback        Allow loopback-only outbound sockets/HTTP from the handler
   --tls-ca-cert PATH      Trust additional PEM root CA certificate for outbound HTTPS (`tls`)
+  --cache-dir DIR         Hardened on-disk AOT artifact cache directory for fast cold starts
 ";
 
 fn os_to_utf8(context: &str, raw: OsString) -> Result<String, String> {
@@ -234,6 +237,7 @@ where
     let mut spectre = false;
     let mut net_policy = WasiNetPolicy::DenyAll;
     let mut tls_ca_certs = Vec::new();
+    let mut cache_dir: Option<PathBuf> = None;
     let mut component: Option<PathBuf> = None;
 
     while let Some(arg) = iter.next() {
@@ -362,6 +366,23 @@ where
             envs.push(parse_env(&val_str)?);
             continue;
         }
+        if arg == OsStr::new("--cache-dir") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --cache-dir".to_owned())?;
+            if val.is_empty() {
+                return Err("empty value for --cache-dir".to_owned());
+            }
+            cache_dir = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--cache-dir=") {
+            if val.is_empty() {
+                return Err("empty value for --cache-dir".to_owned());
+            }
+            cache_dir = Some(PathBuf::from(val));
+            continue;
+        }
         if is_option_arg(&arg) {
             return Err(format!("unknown serve option `{}`", arg.to_string_lossy()));
         }
@@ -392,6 +413,7 @@ where
         spectre,
         net_policy,
         tls_ca_certs,
+        cache_dir,
         component,
     }))
 }
@@ -414,6 +436,7 @@ where
     let mut epoch_ms = None;
     let mut net_policy = WasiNetPolicy::DenyAll;
     let mut tls_ca_certs = Vec::new();
+    let mut cache_dir: Option<PathBuf> = None;
     let mut module: Option<PathBuf> = None;
     let mut guest_args = Vec::new();
 
@@ -532,6 +555,23 @@ where
             epoch_ms = Some(parse_u64_flag("--epoch-ms", &val_str)?);
             continue;
         }
+        if arg == OsStr::new("--cache-dir") {
+            let val = iter
+                .next()
+                .ok_or_else(|| "missing value for --cache-dir".to_owned())?;
+            if val.is_empty() {
+                return Err("empty value for --cache-dir".to_owned());
+            }
+            cache_dir = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = strip_os_prefix(&arg, "--cache-dir=") {
+            if val.is_empty() {
+                return Err("empty value for --cache-dir".to_owned());
+            }
+            cache_dir = Some(PathBuf::from(val));
+            continue;
+        }
         if is_option_arg(&arg) {
             return Err(format!("unknown option `{}`", arg.to_string_lossy()));
         }
@@ -550,6 +590,7 @@ where
         epoch_ms,
         net_policy,
         tls_ca_certs,
+        cache_dir,
         module,
         guest_args,
     }))
@@ -649,11 +690,17 @@ fn run_cli(opts: CliOptions) -> Result<i32, String> {
     if opts.spectre {
         config.spectre_mitigations(true);
     }
+    if let Some(ref dir) = opts.cache_dir {
+        config.artifact_cache_dir(dir);
+    }
     if opts.fuel.is_some() {
         config.consume_fuel(true);
     }
     if opts.epoch_ms.is_some() {
         config.epoch_interruption(true);
+    }
+    if let Some(ref dir) = opts.cache_dir {
+        config.artifact_cache_dir(dir);
     }
 
     let engine = Engine::new(&config).map_err(|e| format!("failed to create Engine: {e}"))?;
@@ -779,6 +826,9 @@ fn serve_cli(opts: ServeOptions) -> Result<(), String> {
     let mut config = Config::new();
     if opts.spectre {
         config.spectre_mitigations(true);
+    }
+    if let Some(ref dir) = opts.cache_dir {
+        config.artifact_cache_dir(dir);
     }
     let engine = Engine::new(&config).map_err(|e| format!("failed to create Engine: {e}"))?;
     let component = NativeComponent::from_binary(&engine, &wasm_bytes)
@@ -916,6 +966,30 @@ mod tests {
             tls_opts.tls_ca_certs,
             vec![PathBuf::from("/tmp/ca1.pem"), PathBuf::from("/tmp/ca2.pem")]
         );
+
+        let cache_action = parse_args(s(&["--cache-dir", "/tmp/wtime-cache", "app.wasm"])).unwrap();
+        let ParseAction::Run(cache_opts) = cache_action else {
+            panic!("expected Run");
+        };
+        assert_eq!(
+            cache_opts.cache_dir,
+            Some(PathBuf::from("/tmp/wtime-cache"))
+        );
+        let serve_cache_action = parse_args(s(&[
+            "serve",
+            "--cache-dir=/tmp/wtime-serve-cache",
+            "h.wasm",
+        ]))
+        .unwrap();
+        let ParseAction::Serve(serve_cache_opts) = serve_cache_action else {
+            panic!("expected Serve");
+        };
+        assert_eq!(
+            serve_cache_opts.cache_dir,
+            Some(PathBuf::from("/tmp/wtime-serve-cache"))
+        );
+        assert!(parse_args(s(&["--cache-dir=", "app.wasm"])).is_err());
+        assert!(parse_args(s(&["serve", "--cache-dir=", "h.wasm"])).is_err());
     }
 
     #[test]
@@ -1121,6 +1195,7 @@ mod tests {
             spectre: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
+            cache_dir: None,
         })
         .unwrap_err();
         assert!(
@@ -1143,6 +1218,7 @@ mod tests {
             spectre: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
+            cache_dir: None,
         })
         .unwrap_err();
         assert!(
@@ -1162,6 +1238,7 @@ mod tests {
             spectre: false,
             net_policy: WasiNetPolicy::DenyAll,
             tls_ca_certs: Vec::new(),
+            cache_dir: None,
         })
         .unwrap_err();
         assert!(
