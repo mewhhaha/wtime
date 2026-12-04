@@ -821,3 +821,159 @@ fn unix_as_fd_and_raw_fd_registration() {
 
     reactor.deregister_fd(&server).expect("deregister_fd");
 }
+
+#[test]
+fn deregister_token_with_live_try_clone_does_not_leak_epoll_watch() {
+    let reactor = OsReactor::new().expect("create reactor");
+    let (mut peer, stream) = connected_nonblocking_tcp_pair();
+    let cloned = stream.try_clone().expect("try_clone tcp stream");
+
+    let tok = ReactorToken(0x1234_5678_9abc_def0);
+    reactor
+        .register_tcp_stream(&stream, tok, ReactorInterest::READABLE)
+        .expect("register stream");
+
+    // Drop the originally registered handle while `cloned` keeps the open file description alive.
+    drop(stream);
+
+    // Deregistering by token must remove the kernel watch via the reactor-owned duplicate FD
+    // even though the caller's original FD was already closed.
+    reactor
+        .deregister_token(tok)
+        .expect("deregister_token after drop with live try_clone");
+
+    // Peer writes data that arrives on the still-open file description (`cloned`).
+    peer.write_all(b"should-not-trigger-reactor")
+        .expect("peer write");
+
+    let mut events = Vec::new();
+    let n = reactor
+        .poll(&mut events, Some(Duration::from_millis(25)))
+        .expect("poll must not report leaked watch events");
+    assert_eq!(
+        n, 0,
+        "leaked epoll/kqueue watch fired after deregister_token: {events:?}"
+    );
+    assert!(events.is_empty());
+
+    // Confirm data actually arrived on `cloned` (proving the open file description stayed alive).
+    let mut buf = [0u8; 32];
+    let mut got = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while got < 26 && Instant::now() < deadline {
+        match (&cloned).read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => panic!("unexpected read on cloned stream: {e}"),
+        }
+    }
+    assert_eq!(&buf[..got], b"should-not-trigger-reactor");
+}
+
+#[test]
+fn duplicate_register_after_empty_returns_already_exists() {
+    let reactor = OsReactor::new().expect("create reactor");
+    let (mut peer, stream) = connected_nonblocking_tcp_pair();
+
+    // Register initially with EMPTY interest (inactive in kernel).
+    reactor
+        .register_tcp_stream(&stream, ReactorToken(401), ReactorInterest::EMPTY)
+        .expect("register EMPTY");
+
+    // Duplicate register with active interest MUST fail with AlreadyExists rather than silently
+    // replacing the token.
+    assert_eq!(
+        reactor
+            .register_tcp_stream(&stream, ReactorToken(402), ReactorInterest::READABLE)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        reactor
+            .register_tcp_stream(&stream, ReactorToken(403), ReactorInterest::EMPTY)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+
+    // Also verify reregistering active -> EMPTY then calling register() returns AlreadyExists.
+    reactor
+        .reregister_tcp_stream(&stream, ReactorToken(404), ReactorInterest::READABLE)
+        .expect("reregister READABLE");
+    reactor
+        .reregister_tcp_stream(&stream, ReactorToken(405), ReactorInterest::EMPTY)
+        .expect("reregister back to EMPTY");
+    assert_eq!(
+        reactor
+            .register_tcp_stream(&stream, ReactorToken(406), ReactorInterest::READABLE)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+
+    // Re-arming via reregister still works and delivers events cleanly.
+    peer.write_all(b"ping").expect("peer write");
+    reactor
+        .reregister_tcp_stream(&stream, ReactorToken(407), ReactorInterest::READABLE)
+        .expect("re-arm via reregister");
+    let mut events = Vec::new();
+    let n = reactor
+        .poll(&mut events, Some(Duration::from_secs(2)))
+        .expect("poll re-armed");
+    assert_eq!(n, 1);
+    assert_eq!(events[0].token, ReactorToken(407));
+    assert!(events[0].readable);
+
+    reactor
+        .deregister_tcp_stream(&stream)
+        .expect("deregister stream");
+}
+
+#[test]
+fn full_64bit_tokens_and_concurrent_deregister_discard_stale_events() {
+    let reactor = OsReactor::new().expect("create reactor");
+    let (mut peer, stream) = connected_nonblocking_tcp_pair();
+
+    let high_tok_1 = ReactorToken(0xdead_beef_cafe_0001);
+    let high_tok_2 = ReactorToken(0xface_feed_babe_0002);
+
+    reactor
+        .register_tcp_stream(&stream, high_tok_1, ReactorInterest::READABLE)
+        .expect("register high 64-bit token");
+    peer.write_all(b"hi").expect("write hi");
+
+    let mut events = Vec::new();
+    let n = reactor
+        .poll(&mut events, Some(Duration::from_secs(2)))
+        .expect("poll high token 1");
+    assert_eq!(n, 1);
+    assert_eq!(events[0].token, high_tok_1);
+
+    // Reregister under a different high 64-bit token; subsequent polls must report ONLY the new
+    // token and never the stale token.
+    reactor
+        .reregister_tcp_stream(&stream, high_tok_2, ReactorInterest::READABLE)
+        .expect("reregister high token 2");
+    let n2 = reactor
+        .poll(&mut events, Some(Duration::from_secs(2)))
+        .expect("poll high token 2");
+    assert_eq!(n2, 1);
+    assert_eq!(events[0].token, high_tok_2);
+
+    // Disarming via EMPTY must suppress events even while unread bytes remain buffered.
+    reactor
+        .reregister_tcp_stream(&stream, high_tok_2, ReactorInterest::EMPTY)
+        .expect("disarm to EMPTY");
+    let n3 = reactor
+        .poll(&mut events, Some(Duration::from_millis(15)))
+        .expect("poll after disarm");
+    assert_eq!(n3, 0);
+
+    reactor
+        .deregister_tcp_stream(&stream)
+        .expect("deregister stream");
+}

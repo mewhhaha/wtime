@@ -22,7 +22,7 @@ use std::net::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::task::Waker;
+use std::task::{Context, Waker};
 use std::thread;
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ use wtime_component::{
 use wtime_wasi_host::{OsReactor, ReactorInterest, ReactorToken};
 
 use crate::async_rt::{
-    ReactorIoGuard, register_current_tcp_listener, register_current_tcp_stream,
+    IoHandleKey, ReactorIoGuard, register_current_tcp_listener, register_current_tcp_stream,
     register_current_udp_socket,
 };
 use crate::linker::NativeComponentLinker;
@@ -578,6 +578,13 @@ impl SharedTcpStream {
     }
 
     pub(crate) fn flush_nonblocking(&self) -> io::Result<()> {
+        let _ = self.flush_step_nonblocking()?;
+        Ok(())
+    }
+
+    /// Marks any queued bytes as flushing and drains as much as possible without blocking,
+    /// returning the remaining buffered byte count (`0` when fully flushed).
+    pub(crate) fn flush_step_nonblocking(&self) -> io::Result<usize> {
         if self.write_closed.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
         }
@@ -588,16 +595,63 @@ impl SharedTcpStream {
         if !out.pending.is_empty() {
             out.flushing = true;
         }
-        let _ = self.drain_out_locked(&mut out)?;
-        Ok(())
+        self.drain_out_locked(&mut out)
+    }
+
+    /// Attempts a single non-blocking direct write to the underlying socket after pending output
+    /// bytes have been flushed. Returns `Ok(0)` on `WouldBlock` when `data` is non-empty, or
+    /// `Err(WriteZero)` / `Err(BrokenPipe)` when the peer has closed.
+    pub(crate) fn write_some_nonblocking(&self, data: &[u8]) -> io::Result<usize> {
+        if self.write_closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream closed"));
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut guard = self
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
+        loop {
+            match guard.write(data) {
+                Ok(0) => {
+                    self.write_closed.store(true, Ordering::Release);
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "tcp write returned 0",
+                    ));
+                }
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    ) {
+                        self.write_closed.store(true, Ordering::Release);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_key(&self) -> io::Result<IoHandleKey> {
+        let guard = self
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
+        Ok(IoHandleKey::from_tcp_stream(&guard))
     }
 
     pub(crate) fn register_with_current_reactor(
         &self,
         interest: ReactorInterest,
+        cx: &Context<'_>,
     ) -> Option<io::Result<ReactorIoGuard>> {
         let guard = self.stream.lock().ok()?;
-        register_current_tcp_stream(&guard, interest)
+        register_current_tcp_stream(&guard, interest, cx)
     }
 
     pub(crate) fn register_in_reactor(
@@ -610,13 +664,7 @@ impl SharedTcpStream {
             .stream
             .lock()
             .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
-        match reactor.register_tcp_stream(&guard, token, interest) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                reactor.reregister_tcp_stream(&guard, token, ReactorInterest::BOTH)
-            }
-            Err(e) => Err(e),
-        }
+        reactor.register_tcp_stream(&guard, token, interest)
     }
 
     pub(crate) fn wait_io_blocking(
@@ -800,6 +848,10 @@ impl SharedTcpStream {
             .lock()
             .map_err(|_| io::Error::other("tcp stream lock poisoned"))?;
         guard.shutdown(how)
+    }
+
+    pub(crate) fn is_read_closed(&self) -> bool {
+        self.read_closed.load(Ordering::Acquire)
     }
 
     pub(crate) fn is_write_closed(&self) -> bool {
@@ -990,10 +1042,20 @@ impl TcpSocketState {
         }
     }
 
-    pub(crate) fn register_with_current_reactor(&self) -> Option<io::Result<ReactorIoGuard>> {
+    pub(crate) fn listener_handle_key(&self) -> Option<IoHandleKey> {
+        match &self.state {
+            TcpState::Listening { listener, .. } => Some(IoHandleKey::from_tcp_listener(listener)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn register_with_current_reactor(
+        &self,
+        cx: &Context<'_>,
+    ) -> Option<io::Result<ReactorIoGuard>> {
         match &self.state {
             TcpState::Listening { listener, .. } => {
-                register_current_tcp_listener(listener, ReactorInterest::READABLE)
+                register_current_tcp_listener(listener, ReactorInterest::READABLE, cx)
             }
             _ => None,
         }
@@ -1083,9 +1145,23 @@ impl UdpSocketState {
         }
     }
 
+    pub(crate) fn incoming_handle_key(&self, generation: u64) -> Option<IoHandleKey> {
+        if self.stream_generation != generation {
+            return None;
+        }
+        match &self.state {
+            UdpState::Bound {
+                socket: Some(socket),
+                ..
+            } => Some(IoHandleKey::from_udp_socket(socket)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn register_incoming_with_current_reactor(
         &self,
         generation: u64,
+        cx: &Context<'_>,
     ) -> Option<io::Result<ReactorIoGuard>> {
         if self.stream_generation != generation {
             return None;
@@ -1094,7 +1170,7 @@ impl UdpSocketState {
             UdpState::Bound {
                 socket: Some(socket),
                 ..
-            } => register_current_udp_socket(socket, ReactorInterest::READABLE),
+            } => register_current_udp_socket(socket, ReactorInterest::READABLE, cx),
             _ => None,
         }
     }

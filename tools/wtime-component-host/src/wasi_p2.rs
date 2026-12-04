@@ -21,7 +21,7 @@
 //! delegates directly to [`wtime_wasi_host::WasiHostCtx`] stored inside the caller's
 //! [`wtime_aot_host::Store`].
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::IsTerminal;
 use std::pin::Pin;
@@ -45,7 +45,7 @@ use wtime_wasi_host::{
 };
 
 use crate::async_rt::{
-    ComponentCallAsync, NativeAsyncHostCallContext, ReactorIoGuard, schedule_poll_deadline,
+    ComponentCallAsync, IoHandleKey, NativeAsyncHostCallContext, ReactorIoGuard, TimerRegistration,
 };
 use crate::instance::NativeComponentInstance;
 use crate::linker::{NativeComponentLinker, NativeHostCallContext};
@@ -1638,64 +1638,108 @@ impl BridgeHandles {
                     p.wait_blocking();
                     return Ok(());
                 }
-                let reactor = OsReactor::new().map_err(|_| Errno::Io)?;
+                let reactor = OsReactor::new().map_err(|e| io_err_to_errno(&e))?;
                 let token = ReactorToken(1);
                 let mut registered = false;
                 let mut events = Vec::with_capacity(4);
+                let mut res = Ok(());
                 loop {
                     {
                         let mut guard = arc.lock().unwrap_or_else(|e| e.into_inner());
                         if guard.is_ready() {
                             break;
                         }
+                        if let Some(p) = guard.pending_connect() {
+                            drop(guard);
+                            if registered {
+                                let _ = reactor.deregister_token(token);
+                            }
+                            p.wait_blocking();
+                            return Ok(());
+                        }
                         if !registered {
-                            if guard.register_in_reactor(&reactor, token).unwrap_or(false) {
-                                registered = true;
-                            } else {
-                                break;
+                            match guard.register_in_reactor(&reactor, token) {
+                                Ok(true) => registered = true,
+                                Ok(false) => {
+                                    if guard.is_ready() {
+                                        break;
+                                    }
+                                    res = Err(Errno::Io);
+                                    break;
+                                }
+                                Err(err) => {
+                                    if guard.is_ready() {
+                                        break;
+                                    }
+                                    res = Err(io_err_to_errno(&err));
+                                    break;
+                                }
                             }
                         }
                     }
-                    let _ = reactor.poll(&mut events, Some(Duration::from_millis(50)));
+                    if let Err(err) = reactor.poll(&mut events, Some(Duration::from_millis(50))) {
+                        let ready = arc.lock().unwrap_or_else(|e| e.into_inner()).is_ready();
+                        if !ready {
+                            res = Err(io_err_to_errno(&err));
+                        }
+                        break;
+                    }
                 }
                 if registered {
                     let _ = reactor.deregister_token(token);
                 }
-                return Ok(());
+                return res;
             }
             WasiPollable::TcpRead(stream) => {
-                while !stream.is_read_ready() {
-                    if stream
-                        .wait_io_blocking(
-                            ReactorInterest::READABLE,
-                            Some(Duration::from_millis(50)),
-                        )
-                        .is_err()
-                    {
-                        break;
-                    }
+                if stream.is_read_ready() {
+                    return Ok(());
                 }
-                return Ok(());
+                let reactor = OsReactor::new().map_err(|e| io_err_to_errno(&e))?;
+                return poll_block_tcp_read_with_reactor(stream, &reactor);
             }
             WasiPollable::TcpWrite(stream) => {
-                while !stream.is_write_ready() {
-                    if stream
-                        .wait_io_blocking(
-                            ReactorInterest::WRITABLE,
-                            Some(Duration::from_millis(50)),
-                        )
-                        .is_err()
-                    {
-                        break;
-                    }
+                if stream.is_write_ready() {
+                    return Ok(());
                 }
-                return Ok(());
-            }
-            WasiPollable::UdpIncoming { socket, generation } => {
-                let reactor = OsReactor::new().map_err(|_| Errno::Io)?;
+                let reactor = OsReactor::new().map_err(|e| io_err_to_errno(&e))?;
                 let token = ReactorToken(1);
                 let mut registered = false;
                 let mut events = Vec::with_capacity(4);
+                let mut res = Ok(());
+                while !stream.is_write_ready() {
+                    if !registered {
+                        match stream.register_in_reactor(&reactor, token, ReactorInterest::WRITABLE)
+                        {
+                            Ok(()) => registered = true,
+                            Err(err) => {
+                                if !stream.is_write_ready() {
+                                    res = Err(io_err_to_errno(&err));
+                                }
+                                break;
+                            }
+                        }
+                        if stream.is_write_ready() {
+                            break;
+                        }
+                    }
+                    if let Err(err) = reactor.poll(&mut events, Some(Duration::from_millis(50))) {
+                        if !stream.is_write_ready() {
+                            res = Err(io_err_to_errno(&err));
+                        }
+                        break;
+                    }
+                }
+                if registered {
+                    let _ = reactor.deregister_token(token);
+                }
+                return res;
+            }
+            WasiPollable::UdpIncoming { socket, generation } => {
+                let reactor = OsReactor::new().map_err(|e| io_err_to_errno(&e))?;
+                let token = ReactorToken(1);
+                let mut registered = false;
+                let mut events = Vec::with_capacity(4);
+                let mut res = Ok(());
                 loop {
                     {
                         let guard = socket.lock().unwrap_or_else(|e| e.into_inner());
@@ -1703,22 +1747,40 @@ impl BridgeHandles {
                             break;
                         }
                         if !registered {
-                            if guard
-                                .register_in_reactor(*generation, &reactor, token)
-                                .unwrap_or(false)
-                            {
-                                registered = true;
-                            } else {
-                                break;
+                            match guard.register_in_reactor(*generation, &reactor, token) {
+                                Ok(true) => registered = true,
+                                Ok(false) => {
+                                    if guard.is_incoming_ready(*generation) {
+                                        break;
+                                    }
+                                    res = Err(Errno::Io);
+                                    break;
+                                }
+                                Err(err) => {
+                                    if guard.is_incoming_ready(*generation) {
+                                        break;
+                                    }
+                                    res = Err(io_err_to_errno(&err));
+                                    break;
+                                }
                             }
                         }
                     }
-                    let _ = reactor.poll(&mut events, Some(Duration::from_millis(50)));
+                    if let Err(err) = reactor.poll(&mut events, Some(Duration::from_millis(50))) {
+                        let ready = socket
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_incoming_ready(*generation);
+                        if !ready {
+                            res = Err(io_err_to_errno(&err));
+                        }
+                        break;
+                    }
                 }
                 if registered {
                     let _ = reactor.deregister_token(token);
                 }
-                return Ok(());
+                return res;
             }
         }
         self.write_bytes(store, 0, &sub)?;
@@ -1784,14 +1846,36 @@ impl BridgeHandles {
                     return Ok(ready);
                 }
                 if specs.len() == 1 {
-                    let _ = self.poll_block_single(store, get_ctx, &specs[0]);
+                    if let Err(errno) = self.poll_block_single(store, get_ctx, &specs[0])
+                        && !self.pollable_is_ready(store, get_ctx, &specs[0])?
+                    {
+                        return Err(component_err(ComponentError::canon(format!(
+                            "poll failed: {errno}"
+                        ))));
+                    }
                     continue;
                 }
 
-                let mut registered_tokens = Vec::new();
+                enum DedupSocket<'a> {
+                    TcpStream(&'a Arc<SharedTcpStream>),
+                    TcpListener(&'a Arc<Mutex<TcpSocketState>>),
+                    UdpSocket {
+                        socket: &'a Arc<Mutex<UdpSocketState>>,
+                        generation: u64,
+                    },
+                }
+
+                struct DedupReg<'a> {
+                    socket: DedupSocket<'a>,
+                    interest: ReactorInterest,
+                    indices: Vec<usize>,
+                }
+
+                let mut dedup: HashMap<IoHandleKey, DedupReg<'_>> = HashMap::new();
+                let mut dedup_order: Vec<IoHandleKey> = Vec::new();
                 let mut has_untracked_fd = false;
+
                 for (idx, spec) in specs.iter().enumerate() {
-                    let token = ReactorToken((idx as u64) + 1);
                     match spec {
                         WasiPollable::Immediate => {
                             waker.wake_by_ref();
@@ -1807,44 +1891,159 @@ impl BridgeHandles {
                             if let Some(p) = guard.pending_connect() {
                                 drop(guard);
                                 p.register_waker(&waker);
-                            } else if guard.register_in_reactor(&reactor, token).unwrap_or(false) {
-                                registered_tokens.push(token);
+                            } else if let Some(key) = guard.listener_handle_key() {
+                                drop(guard);
+                                match dedup.get_mut(&key) {
+                                    Some(reg) => {
+                                        reg.interest |= ReactorInterest::READABLE;
+                                        reg.indices.push(idx);
+                                    }
+                                    None => {
+                                        dedup_order.push(key);
+                                        dedup.insert(
+                                            key,
+                                            DedupReg {
+                                                socket: DedupSocket::TcpListener(arc),
+                                                interest: ReactorInterest::READABLE,
+                                                indices: vec![idx],
+                                            },
+                                        );
+                                    }
+                                }
                             } else {
+                                drop(guard);
                                 waker.wake_by_ref();
                             }
                         }
                         WasiPollable::TcpRead(stream) => {
-                            if stream
-                                .register_in_reactor(&reactor, token, ReactorInterest::READABLE)
-                                .is_ok()
-                            {
-                                registered_tokens.push(token);
-                            } else {
-                                waker.wake_by_ref();
+                            let key = stream.handle_key().map_err(|e| {
+                                component_err(ComponentError::canon(format!(
+                                    "failed to inspect TCP stream handle for poll: {e}"
+                                )))
+                            })?;
+                            match dedup.get_mut(&key) {
+                                Some(reg) => {
+                                    reg.interest |= ReactorInterest::READABLE;
+                                    reg.indices.push(idx);
+                                }
+                                None => {
+                                    dedup_order.push(key);
+                                    dedup.insert(
+                                        key,
+                                        DedupReg {
+                                            socket: DedupSocket::TcpStream(stream),
+                                            interest: ReactorInterest::READABLE,
+                                            indices: vec![idx],
+                                        },
+                                    );
+                                }
                             }
                         }
                         WasiPollable::TcpWrite(stream) => {
-                            if stream
-                                .register_in_reactor(&reactor, token, ReactorInterest::WRITABLE)
-                                .is_ok()
-                            {
-                                registered_tokens.push(token);
-                            } else {
-                                waker.wake_by_ref();
+                            let key = stream.handle_key().map_err(|e| {
+                                component_err(ComponentError::canon(format!(
+                                    "failed to inspect TCP stream handle for poll: {e}"
+                                )))
+                            })?;
+                            match dedup.get_mut(&key) {
+                                Some(reg) => {
+                                    reg.interest |= ReactorInterest::WRITABLE;
+                                    reg.indices.push(idx);
+                                }
+                                None => {
+                                    dedup_order.push(key);
+                                    dedup.insert(
+                                        key,
+                                        DedupReg {
+                                            socket: DedupSocket::TcpStream(stream),
+                                            interest: ReactorInterest::WRITABLE,
+                                            indices: vec![idx],
+                                        },
+                                    );
+                                }
                             }
                         }
                         WasiPollable::UdpIncoming { socket, generation } => {
                             let guard = socket.lock().unwrap_or_else(|e| e.into_inner());
-                            if guard
-                                .register_in_reactor(*generation, &reactor, token)
-                                .unwrap_or(false)
-                            {
-                                registered_tokens.push(token);
+                            if let Some(key) = guard.incoming_handle_key(*generation) {
+                                drop(guard);
+                                match dedup.get_mut(&key) {
+                                    Some(reg) => {
+                                        reg.interest |= ReactorInterest::READABLE;
+                                        reg.indices.push(idx);
+                                    }
+                                    None => {
+                                        dedup_order.push(key);
+                                        dedup.insert(
+                                            key,
+                                            DedupReg {
+                                                socket: DedupSocket::UdpSocket {
+                                                    socket,
+                                                    generation: *generation,
+                                                },
+                                                interest: ReactorInterest::READABLE,
+                                                indices: vec![idx],
+                                            },
+                                        );
+                                    }
+                                }
                             } else {
+                                drop(guard);
                                 waker.wake_by_ref();
                             }
                         }
                     }
+                }
+
+                let mut registered_tokens: Vec<(ReactorToken, Vec<usize>)> =
+                    Vec::with_capacity(dedup_order.len());
+                let mut reg_error: Option<std::io::Error> = None;
+                for (seq, key) in dedup_order.into_iter().enumerate() {
+                    let Some(reg) = dedup.remove(&key) else {
+                        continue;
+                    };
+                    let token = ReactorToken((seq as u64) + 1);
+                    let outcome = match reg.socket {
+                        DedupSocket::TcpStream(stream) => stream
+                            .register_in_reactor(&reactor, token, reg.interest)
+                            .map(|()| true),
+                        DedupSocket::TcpListener(arc) => {
+                            let guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.register_in_reactor(&reactor, token)
+                        }
+                        DedupSocket::UdpSocket { socket, generation } => {
+                            let guard = socket.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.register_in_reactor(generation, &reactor, token)
+                        }
+                    };
+                    match outcome {
+                        Ok(true) => registered_tokens.push((token, reg.indices)),
+                        Ok(false) => {
+                            waker.wake_by_ref();
+                        }
+                        Err(err) => {
+                            reg_error = Some(err);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(err) = reg_error {
+                    for (tok, _) in registered_tokens.drain(..) {
+                        let _ = reactor.deregister_token(tok);
+                    }
+                    let mut rechecked = Vec::new();
+                    for (idx, spec) in specs.iter().enumerate() {
+                        if self.pollable_is_ready(store, get_ctx, spec)? {
+                            rechecked.push(idx as u32);
+                        }
+                    }
+                    if !rechecked.is_empty() {
+                        return Ok(rechecked);
+                    }
+                    return Err(component_err(ComponentError::canon(format!(
+                        "OS reactor registration failed during poll: {err}"
+                    ))));
                 }
 
                 let earliest_monotonic = specs
@@ -1878,7 +2077,7 @@ impl BridgeHandles {
                             } else if now_inst.saturating_duration_since(started)
                                 >= Duration::from_millis(2)
                             {
-                                for tok in registered_tokens.drain(..) {
+                                for (tok, _) in registered_tokens.drain(..) {
                                     let _ = reactor.deregister_token(tok);
                                 }
                                 let _ = self.poll_block_single(
@@ -1896,9 +2095,48 @@ impl BridgeHandles {
                     }
                 }
 
-                let _ = reactor.poll(&mut events, wait);
-                for tok in registered_tokens {
-                    let _ = reactor.deregister_token(tok);
+                let poll_res = reactor.poll(&mut events, wait);
+                for (tok, _) in &registered_tokens {
+                    let _ = reactor.deregister_token(*tok);
+                }
+                if let Err(err) = poll_res {
+                    let mut rechecked = Vec::new();
+                    for (idx, spec) in specs.iter().enumerate() {
+                        if self.pollable_is_ready(store, get_ctx, spec)? {
+                            rechecked.push(idx as u32);
+                        }
+                    }
+                    if !rechecked.is_empty() {
+                        return Ok(rechecked);
+                    }
+                    return Err(component_err(ComponentError::canon(format!(
+                        "OS reactor poll failed: {err}"
+                    ))));
+                }
+                // Map any error/hangup events on deduplicated tokens back to all original indices
+                // if readiness probes did not already report them.
+                if events.iter().any(|e| e.error) {
+                    let mut ready_from_err = Vec::new();
+                    for ev in &events {
+                        if ev.error
+                            && let Some((_, indices)) =
+                                registered_tokens.iter().find(|(t, _)| *t == ev.token)
+                        {
+                            for &orig_idx in indices {
+                                ready_from_err.push(orig_idx as u32);
+                            }
+                        }
+                    }
+                    if !ready_from_err.is_empty() {
+                        for (idx, spec) in specs.iter().enumerate() {
+                            if self.pollable_is_ready(store, get_ctx, spec)? {
+                                ready_from_err.push(idx as u32);
+                            }
+                        }
+                        ready_from_err.sort_unstable();
+                        ready_from_err.dedup();
+                        return Ok(ready_from_err);
+                    }
                 }
             }
         }
@@ -2516,7 +2754,13 @@ fn register_io_poll<T: 'static>(
                 })?;
                 let (mut store, resources) = ctx.split();
                 let handles = fac.handles_for(&mut store, resources)?;
-                let _ = handles.poll_block_single(&mut store, &fac.get_ctx, &spec);
+                if let Err(errno) = handles.poll_block_single(&mut store, &fac.get_ctx, &spec)
+                    && !handles.pollable_is_ready(&mut store, &fac.get_ctx, &spec)?
+                {
+                    return Err(component_err(ComponentError::canon(format!(
+                        "pollable.block failed: {errno}"
+                    ))));
+                }
                 Ok(None)
             },
         )?;
@@ -2569,6 +2813,7 @@ struct AsyncPollWaitFuture<'a, T: Send + 'static> {
     specs: Vec<WasiPollable>,
     monotonic_probe: Option<(u64, Instant)>,
     io_guards: Vec<ReactorIoGuard>,
+    timer: TimerRegistration,
 }
 
 impl<T: Send + 'static> Unpin for AsyncPollWaitFuture<'_, T> {}
@@ -2579,6 +2824,7 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.io_guards.clear();
         let Some(mut ctx) = self.ctx.take() else {
+            self.timer.cancel();
             return Poll::Ready(Err(component_err(ComponentError::canon(
                 "async WASI poll future polled after completion",
             ))));
@@ -2587,7 +2833,10 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
             let (mut store, resources) = ctx.split();
             match self.fac.handles_for(&mut store, resources) {
                 Ok(h) => h,
-                Err(e) => return Poll::Ready(Err(e)),
+                Err(e) => {
+                    self.timer.cancel();
+                    return Poll::Ready(Err(e));
+                }
             }
         };
 
@@ -2598,11 +2847,15 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                 match handles.pollable_is_ready(&mut store, &self.fac.get_ctx, spec) {
                     Ok(true) => ready.push(idx as u32),
                     Ok(false) => {}
-                    Err(e) => return Poll::Ready(Err(e)),
+                    Err(e) => {
+                        self.timer.cancel();
+                        return Poll::Ready(Err(e));
+                    }
                 }
             }
         }
         if !ready.is_empty() {
+            self.timer.cancel();
             return Poll::Ready(Ok((ctx, ready)));
         }
 
@@ -2633,6 +2886,7 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                     }
                 }
                 if !rechecked.is_empty() {
+                    self.timer.cancel();
                     return Poll::Ready(Ok((ctx, rechecked)));
                 }
             }
@@ -2663,10 +2917,14 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                             match handles.pollable_is_ready(&mut store, &self.fac.get_ctx, spec) {
                                 Ok(true) => rechecked.push(idx as u32),
                                 Ok(false) => {}
-                                Err(e) => return Poll::Ready(Err(e)),
+                                Err(e) => {
+                                    self.timer.cancel();
+                                    return Poll::Ready(Err(e));
+                                }
                             }
                         }
                         if !rechecked.is_empty() {
+                            self.timer.cancel();
                             return Poll::Ready(Ok((ctx, rechecked)));
                         }
                     }
@@ -2679,6 +2937,14 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
 
         let this = self.get_mut();
         let monotonic_probe = this.monotonic_probe;
+        let mut earliest_wake: Option<Instant> = None;
+        let mut record_wake = |dl: Instant| {
+            earliest_wake = Some(match earliest_wake {
+                Some(prev) => prev.min(dl),
+                None => dl,
+            });
+        };
+
         for spec in &this.specs {
             match spec {
                 WasiPollable::Immediate => cx.waker().wake_by_ref(),
@@ -2703,7 +2969,7 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                     } else {
                         now_inst + Duration::from_nanos(rem_ns).min(Duration::from_millis(2))
                     };
-                    schedule_poll_deadline(cx, wait_deadline);
+                    record_wake(wait_deadline);
                 }
                 WasiPollable::HttpFuture(state) => state.register_waker(cx.waker()),
                 WasiPollable::ResolveStream(state) => state.register_waker(cx.waker()),
@@ -2712,44 +2978,44 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                     if let Some(p) = guard.pending_connect() {
                         drop(guard);
                         p.register_waker(cx.waker());
-                    } else if let Some(Ok(io_guard)) = guard.register_with_current_reactor() {
+                    } else if let Some(Ok(io_guard)) = guard.register_with_current_reactor(cx) {
                         this.io_guards.push(io_guard);
                         if guard.is_ready() {
                             cx.waker().wake_by_ref();
                         }
                     } else {
                         drop(guard);
-                        schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                        record_wake(now_inst + Duration::from_millis(2));
                     }
                 }
                 WasiPollable::TcpRead(stream) => {
                     if let Some(Ok(io_guard)) =
-                        stream.register_with_current_reactor(ReactorInterest::READABLE)
+                        stream.register_with_current_reactor(ReactorInterest::READABLE, cx)
                     {
                         this.io_guards.push(io_guard);
                         if stream.is_read_ready() {
                             cx.waker().wake_by_ref();
                         }
                     } else {
-                        schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                        record_wake(now_inst + Duration::from_millis(2));
                     }
                 }
                 WasiPollable::TcpWrite(stream) => {
                     if let Some(Ok(io_guard)) =
-                        stream.register_with_current_reactor(ReactorInterest::WRITABLE)
+                        stream.register_with_current_reactor(ReactorInterest::WRITABLE, cx)
                     {
                         this.io_guards.push(io_guard);
                         if stream.is_write_ready() {
                             cx.waker().wake_by_ref();
                         }
                     } else {
-                        schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                        record_wake(now_inst + Duration::from_millis(2));
                     }
                 }
                 WasiPollable::UdpIncoming { socket, generation } => {
                     let guard = socket.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(Ok(io_guard)) =
-                        guard.register_incoming_with_current_reactor(*generation)
+                        guard.register_incoming_with_current_reactor(*generation, cx)
                     {
                         this.io_guards.push(io_guard);
                         if guard.is_incoming_ready(*generation) {
@@ -2757,13 +3023,19 @@ impl<'a, T: Send + 'static> Future for AsyncPollWaitFuture<'a, T> {
                         }
                     } else {
                         drop(guard);
-                        schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                        record_wake(now_inst + Duration::from_millis(2));
                     }
                 }
                 WasiPollable::FdRead { .. } | WasiPollable::FdWrite { .. } => {
-                    schedule_poll_deadline(cx, now_inst + Duration::from_millis(2));
+                    record_wake(now_inst + Duration::from_millis(2));
                 }
             }
+        }
+
+        if let Some(wake_at) = earliest_wake {
+            this.timer.arm(cx, wake_at);
+        } else {
+            this.timer.cancel();
         }
 
         this.ctx = Some(ctx);
@@ -2824,6 +3096,7 @@ fn register_io_poll_async<T: Send + 'static>(
                         specs: vec![spec],
                         monotonic_probe: None,
                         io_guards: Vec::new(),
+                        timer: TimerRegistration::new(),
                     }
                     .await?;
                     Ok((ctx, None))
@@ -2875,6 +3148,7 @@ fn register_io_poll_async<T: Send + 'static>(
                         specs,
                         monotonic_probe: None,
                         io_guards: Vec::new(),
+                        timer: TimerRegistration::new(),
                     }
                     .await?;
                     Ok((
@@ -2891,6 +3165,278 @@ fn register_io_poll_async<T: Send + 'static>(
     Ok(())
 }
 
+enum AsyncTcpReadOutcome {
+    Data(Vec<u8>),
+    Closed,
+    TimedOut,
+    IoError,
+}
+
+/// Cooperative async TCP `blocking-read` future that enforces a single absolute deadline across
+/// the initial readiness wait and any subsequent read retries on the shared
+/// `AsyncComponentRuntime` reactor (never blocking the OS thread on a private reactor).
+struct AsyncTcpBlockingReadFuture {
+    stream: Arc<SharedTcpStream>,
+    want: usize,
+    deadline: Instant,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+impl Future for AsyncTcpBlockingReadFuture {
+    type Output = AsyncTcpReadOutcome;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.io_guard = None;
+        if self.stream.is_read_closed() {
+            self.timer.cancel();
+            return Poll::Ready(AsyncTcpReadOutcome::Closed);
+        }
+        if self.want == 0 {
+            self.timer.cancel();
+            return Poll::Ready(AsyncTcpReadOutcome::Data(Vec::new()));
+        }
+        match self.stream.read_nonblocking(self.want) {
+            Ok(None) => {
+                self.timer.cancel();
+                Poll::Ready(AsyncTcpReadOutcome::Closed)
+            }
+            Ok(Some(bytes)) if !bytes.is_empty() => {
+                self.timer.cancel();
+                Poll::Ready(AsyncTcpReadOutcome::Data(bytes))
+            }
+            Err(_) => {
+                self.timer.cancel();
+                Poll::Ready(AsyncTcpReadOutcome::IoError)
+            }
+            Ok(Some(_)) => {
+                let now = Instant::now();
+                if now >= self.deadline {
+                    self.timer.cancel();
+                    return Poll::Ready(AsyncTcpReadOutcome::TimedOut);
+                }
+                if let Some(Ok(guard)) = self
+                    .stream
+                    .register_with_current_reactor(ReactorInterest::READABLE, cx)
+                {
+                    self.io_guard = Some(guard);
+                    // Race check after registering in the kernel reactor.
+                    match self.stream.read_nonblocking(self.want) {
+                        Ok(None) => {
+                            self.io_guard = None;
+                            self.timer.cancel();
+                            return Poll::Ready(AsyncTcpReadOutcome::Closed);
+                        }
+                        Ok(Some(bytes)) if !bytes.is_empty() => {
+                            self.io_guard = None;
+                            self.timer.cancel();
+                            return Poll::Ready(AsyncTcpReadOutcome::Data(bytes));
+                        }
+                        Err(_) => {
+                            self.io_guard = None;
+                            self.timer.cancel();
+                            return Poll::Ready(AsyncTcpReadOutcome::IoError);
+                        }
+                        Ok(Some(_)) => {}
+                    }
+                    let deadline = self.deadline;
+                    self.timer.arm(cx, deadline);
+                } else {
+                    let wake_at = self.deadline.min(now + Duration::from_millis(2));
+                    self.timer.arm(cx, wake_at);
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Cooperative async TCP `blocking-flush` future draining queued output bytes on the shared
+/// `AsyncComponentRuntime` reactor with a single absolute `io_timeout`.
+struct AsyncTcpBlockingFlushFuture {
+    stream: Arc<SharedTcpStream>,
+    deadline: Instant,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+impl Future for AsyncTcpBlockingFlushFuture {
+    type Output = std::io::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.io_guard = None;
+        match self.stream.flush_step_nonblocking() {
+            Ok(0) => {
+                self.timer.cancel();
+                Poll::Ready(Ok(()))
+            }
+            Err(e) => {
+                self.timer.cancel();
+                Poll::Ready(Err(e))
+            }
+            Ok(_) => {
+                let now = Instant::now();
+                if now >= self.deadline {
+                    self.timer.cancel();
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "tcp flush timed out",
+                    )));
+                }
+                if let Some(Ok(guard)) = self
+                    .stream
+                    .register_with_current_reactor(ReactorInterest::WRITABLE, cx)
+                {
+                    self.io_guard = Some(guard);
+                    // Race check after registering writable interest.
+                    match self.stream.flush_step_nonblocking() {
+                        Ok(0) => {
+                            self.io_guard = None;
+                            self.timer.cancel();
+                            return Poll::Ready(Ok(()));
+                        }
+                        Err(e) => {
+                            self.io_guard = None;
+                            self.timer.cancel();
+                            return Poll::Ready(Err(e));
+                        }
+                        Ok(_) => {}
+                    }
+                    let deadline = self.deadline;
+                    self.timer.arm(cx, deadline);
+                } else {
+                    let wake_at = self.deadline.min(now + Duration::from_millis(2));
+                    self.timer.arm(cx, wake_at);
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+/// Cooperative async TCP `blocking-write-and-flush` future that tracks write progress across
+/// polls and awaits writable readiness on the shared `AsyncComponentRuntime` reactor with a single
+/// absolute `io_timeout`.
+struct AsyncTcpBlockingWriteAndFlushFuture {
+    stream: Arc<SharedTcpStream>,
+    data: Vec<u8>,
+    offset: usize,
+    deadline: Instant,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+impl Future for AsyncTcpBlockingWriteAndFlushFuture {
+    type Output = std::io::Result<()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.io_guard = None;
+        loop {
+            // 1. Flush any previously buffered non-blocking writes first so byte ordering is
+            //    preserved strictly.
+            match self.stream.flush_step_nonblocking() {
+                Ok(0) => {}
+                Err(e) => {
+                    self.timer.cancel();
+                    return Poll::Ready(Err(e));
+                }
+                Ok(_) => {
+                    let now = Instant::now();
+                    if now >= self.deadline {
+                        self.timer.cancel();
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "tcp flush timed out",
+                        )));
+                    }
+                    if let Some(Ok(guard)) = self
+                        .stream
+                        .register_with_current_reactor(ReactorInterest::WRITABLE, cx)
+                    {
+                        self.io_guard = Some(guard);
+                        match self.stream.flush_step_nonblocking() {
+                            Ok(0) => {
+                                self.io_guard = None;
+                                continue;
+                            }
+                            Err(e) => {
+                                self.io_guard = None;
+                                self.timer.cancel();
+                                return Poll::Ready(Err(e));
+                            }
+                            Ok(_) => {}
+                        }
+                        let deadline = self.deadline;
+                        self.timer.arm(cx, deadline);
+                    } else {
+                        let wake_at = self.deadline.min(now + Duration::from_millis(2));
+                        self.timer.arm(cx, wake_at);
+                    }
+                    return Poll::Pending;
+                }
+            }
+
+            // 2. Write remaining bytes of `self.data`, tracking `self.offset` across polls.
+            if self.offset >= self.data.len() {
+                self.timer.cancel();
+                return Poll::Ready(Ok(()));
+            }
+            match self
+                .stream
+                .write_some_nonblocking(&self.data[self.offset..])
+            {
+                Ok(n) if n > 0 => {
+                    self.offset += n;
+                    continue;
+                }
+                Err(e) => {
+                    self.timer.cancel();
+                    return Poll::Ready(Err(e));
+                }
+                Ok(_) => {
+                    let now = Instant::now();
+                    if now >= self.deadline {
+                        self.timer.cancel();
+                        return Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "tcp write timed out",
+                        )));
+                    }
+                    if let Some(Ok(guard)) = self
+                        .stream
+                        .register_with_current_reactor(ReactorInterest::WRITABLE, cx)
+                    {
+                        self.io_guard = Some(guard);
+                        // Race check after registering writable interest.
+                        match self
+                            .stream
+                            .write_some_nonblocking(&self.data[self.offset..])
+                        {
+                            Ok(n) if n > 0 => {
+                                self.offset += n;
+                                self.io_guard = None;
+                                continue;
+                            }
+                            Err(e) => {
+                                self.io_guard = None;
+                                self.timer.cancel();
+                                return Poll::Ready(Err(e));
+                            }
+                            Ok(_) => {}
+                        }
+                        let deadline = self.deadline;
+                        self.timer.arm(cx, deadline);
+                    } else {
+                        let wake_at = self.deadline.min(now + Duration::from_millis(2));
+                        self.timer.arm(cx, wake_at);
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+    }
+}
+
 fn register_io_streams_async<T: Send + 'static>(
     linker: &mut NativeComponentLinker<T>,
     factory: &Arc<BridgeFactory<T>>,
@@ -2898,8 +3444,8 @@ fn register_io_streams_async<T: Send + 'static>(
     dtors: &WasiP2Dtors<T>,
     io_timeout: Duration,
 ) -> Result<()> {
-    // Register all non-blocking stream methods + resources via shared helper, then register
-    // cooperative async `blocking-read` on TCP streams.
+    // Register cooperative async blocking TCP stream reads, writes, and flushes alongside the
+    // shared non-blocking stream methods.
     register_io_streams_inner(linker, factory, types, dtors, io_timeout, true)
 }
 
@@ -2919,9 +3465,9 @@ fn register_io_streams_inner<T: Send + 'static>(
     types: WasiP2Types,
     dtors: &WasiP2Dtors<T>,
     io_timeout: Duration,
-    async_blocking_read: bool,
+    async_blocking_ops: bool,
 ) -> Result<()> {
-    if !async_blocking_read {
+    if !async_blocking_ops {
         return register_io_streams_sync_inner(linker, factory, types, dtors, io_timeout);
     }
     let inst = linker.instance(WASI_IO_STREAMS);
@@ -2944,9 +3490,12 @@ fn register_io_streams_inner<T: Send + 'static>(
 
     let err_ty = types.error;
     let in_ty = types.input_stream;
+    let out_ty = types.output_stream;
     let s_err = stream_error_type(err_ty);
 
-    // Cooperative async `blocking-read`: suspends fiber while waiting for TCP readability.
+    // Cooperative async `blocking-read`: returns immediately on zero-length reads and enforces a
+    // single absolute `io_timeout` across initial readiness wait and any retries on the shared
+    // reactor.
     {
         let fac = Arc::clone(factory);
         inst.func_async(
@@ -2958,10 +3507,10 @@ fn register_io_streams_inner<T: Send + 'static>(
                 ],
                 Some(ValType::result(
                     Some(ValType::list(ValType::U8)),
-                    Some(s_err),
+                    Some(s_err.clone()),
                 )),
             ),
-            move |ctx, args| {
+            move |mut ctx, args| {
                 let fac = Arc::clone(&fac);
                 Box::pin(async move {
                     let h = expect_handle(args.first())?;
@@ -2973,17 +3522,46 @@ fn register_io_streams_inner<T: Send + 'static>(
                             _ => None,
                         })
                     })?;
-                    let mut ctx = ctx;
                     if let Some(stream) = tcp_opt {
-                        let (next_ctx, _) = AsyncPollWaitFuture {
-                            ctx: Some(ctx),
-                            fac: Arc::clone(&fac),
-                            specs: vec![WasiPollable::TcpRead(stream)],
-                            monotonic_probe: None,
-                            io_guards: Vec::new(),
+                        let want = len.min(IO_CHUNK_BYTES as u64) as usize;
+                        if want == 0 {
+                            let val = if stream.is_read_closed() {
+                                ComponentVal::err(Some(stream_closed_val()))
+                            } else {
+                                ComponentVal::ok(Some(ComponentVal::bytes(&[])))
+                            };
+                            return Ok((ctx, Some(val)));
                         }
-                        .await?;
-                        ctx = next_ctx;
+                        let deadline = Instant::now() + io_timeout;
+                        let outcome = AsyncTcpBlockingReadFuture {
+                            stream,
+                            want,
+                            deadline,
+                            io_guard: None,
+                            timer: TimerRegistration::new(),
+                        }
+                        .await;
+                        let val = match outcome {
+                            AsyncTcpReadOutcome::Data(bytes) => {
+                                ComponentVal::ok(Some(ComponentVal::bytes(&bytes)))
+                            }
+                            AsyncTcpReadOutcome::Closed => {
+                                ComponentVal::err(Some(stream_closed_val()))
+                            }
+                            AsyncTcpReadOutcome::TimedOut => {
+                                let (store, resources) = ctx.split();
+                                let sync_ctx = NativeHostCallContext::new(store, resources);
+                                let se = make_stream_failed(&sync_ctx, err_ty, Errno::TimedOut)?;
+                                ComponentVal::err(Some(se))
+                            }
+                            AsyncTcpReadOutcome::IoError => {
+                                let (store, resources) = ctx.split();
+                                let sync_ctx = NativeHostCallContext::new(store, resources);
+                                let se = make_stream_failed(&sync_ctx, err_ty, Errno::Io)?;
+                                ComponentVal::err(Some(se))
+                            }
+                        };
+                        return Ok((ctx, Some(val)));
                     }
                     let val = {
                         let (store, resources) = ctx.split();
@@ -3000,6 +3578,164 @@ fn register_io_streams_inner<T: Send + 'static>(
                         )?
                     };
                     Ok((ctx, Some(val)))
+                })
+            },
+        )?;
+    }
+
+    // Cooperative async `blocking-write-and-flush`: tracks write progress across polls and awaits
+    // writable readiness on the shared `AsyncComponentRuntime` reactor with `io_timeout`.
+    {
+        let fac = Arc::clone(factory);
+        inst.func_async(
+            "[method]output-stream.blocking-write-and-flush",
+            ComponentFuncType::new(
+                vec![
+                    ("self".into(), ValType::Borrow(out_ty)),
+                    ("contents".into(), ValType::list(ValType::U8)),
+                ],
+                Some(ValType::result(None, Some(s_err.clone()))),
+            ),
+            move |mut ctx, args| {
+                let fac = Arc::clone(&fac);
+                Box::pin(async move {
+                    let h = expect_handle(args.first())?;
+                    let bytes = args
+                        .get(1)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::canon("missing contents argument"))
+                        })?
+                        .as_bytes()
+                        .map_err(component_err)?;
+                    let tcp_opt = ctx.with_resources(|res| {
+                        let s = res.get_payload_mut::<WasiOutputStream>(out_ty, h.table_id)?;
+                        s.set_write_permit(0);
+                        Ok(match s {
+                            WasiOutputStream::Tcp { stream, .. } => Some(Arc::clone(stream)),
+                            _ => None,
+                        })
+                    })?;
+                    if let Some(stream) = tcp_opt {
+                        if stream.is_write_closed() {
+                            return Ok((ctx, Some(ComponentVal::err(Some(stream_closed_val())))));
+                        }
+                        let deadline = Instant::now() + io_timeout;
+                        let write_res = AsyncTcpBlockingWriteAndFlushFuture {
+                            stream,
+                            data: bytes,
+                            offset: 0,
+                            deadline,
+                            io_guard: None,
+                            timer: TimerRegistration::new(),
+                        }
+                        .await;
+                        let val = match write_res {
+                            Ok(()) => ComponentVal::ok(None),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::WriteZero
+                                ) =>
+                            {
+                                ComponentVal::err(Some(stream_closed_val()))
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                let (store, resources) = ctx.split();
+                                let sync_ctx = NativeHostCallContext::new(store, resources);
+                                let se = make_stream_failed(&sync_ctx, err_ty, Errno::TimedOut)?;
+                                ComponentVal::err(Some(se))
+                            }
+                            Err(_) => {
+                                let (store, resources) = ctx.split();
+                                let sync_ctx = NativeHostCallContext::new(store, resources);
+                                let se = make_stream_failed(&sync_ctx, err_ty, Errno::Io)?;
+                                ComponentVal::err(Some(se))
+                            }
+                        };
+                        return Ok((ctx, Some(val)));
+                    }
+                    let val = {
+                        let (store, resources) = ctx.split();
+                        let mut sync_ctx = NativeHostCallContext::new(store, resources);
+                        output_stream_write(
+                            &mut sync_ctx,
+                            &fac,
+                            out_ty,
+                            err_ty,
+                            h,
+                            &bytes,
+                            true,
+                            io_timeout,
+                        )?
+                    };
+                    Ok((ctx, Some(val)))
+                })
+            },
+        )?;
+    }
+
+    // Cooperative async `blocking-flush`: drains buffered TCP writes on the shared reactor with
+    // `io_timeout`.
+    {
+        inst.func_async(
+            "[method]output-stream.blocking-flush",
+            ComponentFuncType::new(
+                vec![("self".into(), ValType::Borrow(out_ty))],
+                Some(ValType::result(None, Some(s_err))),
+            ),
+            move |mut ctx, args| {
+                Box::pin(async move {
+                    let h = expect_handle(args.first())?;
+                    let (closed, tcp_stream) = ctx.with_resources(|res| {
+                        let s = res.get_payload::<WasiOutputStream>(out_ty, h.table_id)?;
+                        let tcp = match s {
+                            WasiOutputStream::Tcp { stream, .. } => Some(Arc::clone(stream)),
+                            _ => None,
+                        };
+                        Ok((s.closed(), tcp))
+                    })?;
+                    if closed {
+                        return Ok((ctx, Some(ComponentVal::err(Some(stream_closed_val())))));
+                    }
+                    if let Some(stream) = tcp_stream {
+                        let deadline = Instant::now() + io_timeout;
+                        let flush_res = AsyncTcpBlockingFlushFuture {
+                            stream,
+                            deadline,
+                            io_guard: None,
+                            timer: TimerRegistration::new(),
+                        }
+                        .await;
+                        let val = match flush_res {
+                            Ok(()) => ComponentVal::ok(None),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionReset
+                                        | std::io::ErrorKind::WriteZero
+                                ) =>
+                            {
+                                ComponentVal::err(Some(stream_closed_val()))
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                                let (store, resources) = ctx.split();
+                                let sync_ctx = NativeHostCallContext::new(store, resources);
+                                let se = make_stream_failed(&sync_ctx, err_ty, Errno::TimedOut)?;
+                                ComponentVal::err(Some(se))
+                            }
+                            Err(_) => {
+                                let (store, resources) = ctx.split();
+                                let sync_ctx = NativeHostCallContext::new(store, resources);
+                                let se = make_stream_failed(&sync_ctx, err_ty, Errno::Io)?;
+                                ComponentVal::err(Some(se))
+                            }
+                        };
+                        return Ok((ctx, Some(val)));
+                    }
+                    Ok((ctx, Some(ComponentVal::ok(None))))
                 })
             },
         )?;
@@ -3040,7 +3776,7 @@ fn register_io_streams_remaining<T: 'static>(
     factory: &Arc<BridgeFactory<T>>,
     types: WasiP2Types,
     io_timeout: Duration,
-    include_blocking_read: bool,
+    include_blocking_ops: bool,
 ) -> Result<()> {
     let inst = linker.instance(WASI_IO_STREAMS);
     let err_ty = types.error;
@@ -3053,7 +3789,7 @@ fn register_io_streams_remaining<T: 'static>(
         ("[method]input-stream.read", false),
         ("[method]input-stream.blocking-read", true),
     ] {
-        if blocking && !include_blocking_read {
+        if blocking && !include_blocking_ops {
             continue;
         }
         let fac = Arc::clone(factory);
@@ -3279,6 +4015,9 @@ fn register_io_streams_remaining<T: 'static>(
         ("[method]output-stream.write", false),
         ("[method]output-stream.blocking-write-and-flush", true),
     ] {
+        if blocking && !include_blocking_ops {
+            continue;
+        }
         let fac = Arc::clone(factory);
         inst.func(
             method,
@@ -3310,6 +4049,9 @@ fn register_io_streams_remaining<T: 'static>(
         ("[method]output-stream.flush", false),
         ("[method]output-stream.blocking-flush", true),
     ] {
+        if blocking && !include_blocking_ops {
+            continue;
+        }
         inst.func(
             method,
             ComponentFuncType::new(
@@ -5943,6 +6685,63 @@ fn errno_to_error_code(e: Errno) -> ComponentVal {
     ComponentVal::enum_val(disc, name)
 }
 
+fn poll_block_tcp_read_with_reactor(
+    stream: &SharedTcpStream,
+    reactor: &OsReactor,
+) -> std::result::Result<(), Errno> {
+    if stream.is_read_ready() {
+        return Ok(());
+    }
+    let token = ReactorToken(1);
+    let mut registered = false;
+    let mut events = Vec::with_capacity(4);
+    let mut res = Ok(());
+    while !stream.is_read_ready() {
+        if !registered {
+            match stream.register_in_reactor(reactor, token, ReactorInterest::READABLE) {
+                Ok(()) => registered = true,
+                Err(err) => {
+                    if !stream.is_read_ready() {
+                        res = Err(io_err_to_errno(&err));
+                    }
+                    break;
+                }
+            }
+            if stream.is_read_ready() {
+                break;
+            }
+        }
+        if let Err(err) = reactor.poll(&mut events, Some(Duration::from_millis(50))) {
+            if !stream.is_read_ready() {
+                res = Err(io_err_to_errno(&err));
+            }
+            break;
+        }
+    }
+    if registered {
+        let _ = reactor.deregister_token(token);
+    }
+    res
+}
+
+fn io_err_to_errno(err: &std::io::Error) -> Errno {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => Errno::Acces,
+        std::io::ErrorKind::WouldBlock => Errno::Again,
+        std::io::ErrorKind::TimedOut => Errno::TimedOut,
+        std::io::ErrorKind::BrokenPipe => Errno::Pipe,
+        std::io::ErrorKind::ConnectionReset => Errno::ConnReset,
+        std::io::ErrorKind::ConnectionAborted => Errno::ConnAborted,
+        std::io::ErrorKind::ConnectionRefused => Errno::ConnRefused,
+        std::io::ErrorKind::InvalidInput => Errno::Inval,
+        std::io::ErrorKind::NotFound => Errno::NoEnt,
+        std::io::ErrorKind::OutOfMemory => Errno::NoMem,
+        std::io::ErrorKind::Unsupported => Errno::NoSys,
+        std::io::ErrorKind::Interrupted => Errno::Intr,
+        _ => Errno::Io,
+    }
+}
+
 fn errno_from_raw(raw: u16) -> Errno {
     match raw {
         0 => Errno::Success,
@@ -6105,5 +6904,44 @@ mod tests {
         assert_eq!(collected, expected);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pollable_block_propagates_reactor_registration_error_when_unready() {
+        use super::poll_block_tcp_read_with_reactor;
+        use crate::wasi_net::SharedTcpStream;
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+        use wtime_wasi_host::{Errno, OsReactor, ReactorInterest, ReactorToken};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+
+        let shared = SharedTcpStream::new(server, None);
+        assert!(!shared.is_read_ready());
+
+        // Pre-register the same socket on `reactor` so `poll_block_tcp_read_with_reactor` hits
+        // `AlreadyExists` while the socket is still unready: it MUST propagate `Err`, never return
+        // `Ok(())` silently on an unready socket.
+        let reactor = OsReactor::new().unwrap();
+        shared
+            .register_in_reactor(&reactor, ReactorToken(99), ReactorInterest::READABLE)
+            .unwrap();
+        let err = poll_block_tcp_read_with_reactor(&shared, &reactor).unwrap_err();
+        assert_eq!(err, Errno::Io);
+
+        // Once the peer actually sends data, the socket IS ready so it returns `Ok(())`.
+        peer.write_all(b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !shared.is_read_ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(shared.is_read_ready());
+        assert_eq!(poll_block_tcp_read_with_reactor(&shared, &reactor), Ok(()));
+
+        let _ = reactor.deregister_token(ReactorToken(99));
     }
 }

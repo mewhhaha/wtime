@@ -37,8 +37,8 @@ use wtime_component::{
 use wtime_wasi_host::{ReactorInterest, WasiHostCtx};
 
 use crate::async_rt::{
-    AsyncComponentRuntime, ComponentCallAsync, ReactorIoGuard, register_current_tcp_listener,
-    register_current_tcp_stream, schedule_poll_deadline,
+    AsyncComponentRuntime, ComponentCallAsync, ReactorIoGuard, TimerRegistration,
+    register_current_tcp_listener, register_current_tcp_stream,
 };
 use crate::instance::{NativeComponent, NativeComponentInstance};
 use crate::linker::NativeComponentLinker;
@@ -649,7 +649,7 @@ struct ParsedHttpResponse {
 
 fn parse_http1_response_detailed<R: Read>(
     reader: R,
-    request_method_is_head: bool,
+    request_method: &str,
     max_headers: usize,
     max_header_bytes: usize,
     max_body_bytes: usize,
@@ -697,7 +697,13 @@ fn parse_http1_response_detailed<R: Read>(
         break (version.to_owned(), status, headers, framing);
     };
 
-    let no_body_status = request_method_is_head || status == 204 || status == 304;
+    // RFC 9110 §9.1: HTTP method tokens are case-sensitive.
+    // RFC 9112 §6.3: Any response to HEAD, any 2xx response to CONNECT (tunnel establishment),
+    // and any 204/304 response has no HTTP message body.
+    let request_method_is_head = request_method == "HEAD";
+    let request_method_is_connect = request_method == "CONNECT";
+    let is_connect_2xx = request_method_is_connect && (200..300).contains(&status);
+    let no_body_status = request_method_is_head || is_connect_2xx || status == 204 || status == 304;
     let mut explicit_framing = no_body_status;
     let (body, trailers) = if no_body_status {
         (Vec::new(), None)
@@ -724,7 +730,10 @@ fn parse_http1_response_detailed<R: Read>(
     };
 
     let (has_close, has_keep_alive) = connection_header_tokens(&headers);
-    let keep_alive = explicit_framing
+    // Never mark a CONNECT connection reusable/keep-alive (a 2xx CONNECT establishes an opaque
+    // tunnel rather than an idle HTTP/1.1 connection).
+    let keep_alive = !request_method_is_connect
+        && explicit_framing
         && br.available().is_empty()
         && is_keep_alive_version(&version, has_close, has_keep_alive);
 
@@ -749,9 +758,14 @@ pub(crate) fn parse_http1_response<R: Read>(
     max_header_bytes: usize,
     max_body_bytes: usize,
 ) -> HttpResponseOutcome {
+    let method = if request_method_is_head {
+        "HEAD"
+    } else {
+        "GET"
+    };
     let parsed = parse_http1_response_detailed(
         reader,
-        request_method_is_head,
+        method,
         max_headers,
         max_header_bytes,
         max_body_bytes,
@@ -899,7 +913,7 @@ pub(crate) fn serialize_http1_request(
     } else if !body.is_empty() || has_cl {
         let _ = write!(&mut out, "content-length: {}\r\n", body.len());
     }
-    if !has_connection {
+    if !has_connection && method != "CONNECT" {
         out.extend_from_slice(b"connection: keep-alive\r\n");
     }
     out.extend_from_slice(b"\r\n");
@@ -912,31 +926,35 @@ pub(crate) fn serialize_http1_request(
     Ok(out)
 }
 
-/// Serializes an HTTP/1.1 response, enforcing RFC 9110/9112 body and framing rules (`1xx`, `204`,
-/// `304`, `HEAD`), header syntax safety, and optional chunked trailers.
+/// Serializes an HTTP/1.1 final response, enforcing RFC 9110/9112 body and framing rules (`204`,
+/// `304`, case-sensitive `HEAD`, no lone `1xx` final status, no chunked encoding on HTTP/1.0),
+/// header syntax safety, and optional chunked trailers.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn serialize_http1_response(
     request_method: &str,
     resp: &HttpResponse,
     trailers: Option<&[(String, Vec<u8>)]>,
 ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
-    serialize_http1_response_with_keep_alive(request_method, resp, trailers, false)
+    serialize_http1_response_with_options(request_method, resp, trailers, false, false)
 }
 
-pub(crate) fn serialize_http1_response_with_keep_alive(
+pub(crate) fn serialize_http1_response_with_options(
     request_method: &str,
     resp: &HttpResponse,
     trailers: Option<&[(String, Vec<u8>)]>,
     keep_alive: bool,
+    is_http_1_0: bool,
 ) -> std::result::Result<Vec<u8>, HttpErrorCode> {
-    if !(100..=599).contains(&resp.status) {
+    // Reject invalid status codes and lone 1xx informational responses in a single-response
+    // HTTP server so clients never desynchronize waiting for a final response.
+    if !(200..=599).contains(&resp.status) {
         return Err(HttpErrorCode::HttpProtocolError);
     }
-    let is_head = request_method.eq_ignore_ascii_case("HEAD");
-    let is_1xx = (100..200).contains(&resp.status);
+    // RFC 9110 §9.1: HTTP method tokens are strictly case-sensitive.
+    let is_head = request_method == "HEAD";
     let is_204 = resp.status == 204;
     let is_304 = resp.status == 304;
-    let effective_keep_alive = keep_alive && !is_1xx;
+    let effective_keep_alive = keep_alive && !is_http_1_0;
 
     let reason = status_reason(resp.status);
     let mut out = Vec::with_capacity(128 + resp.body.len());
@@ -967,10 +985,15 @@ pub(crate) fn serialize_http1_response_with_keep_alive(
         b"connection: close\r\n"
     };
 
-    let send_trailers = trailers.filter(|t| !t.is_empty());
-    if is_1xx || is_204 {
-        // RFC 9110 §15.2 / §15.3.5: 1xx and 204 MUST NOT contain Content-Length,
-        // Transfer-Encoding, or message body bytes.
+    // RFC 9112 §6.1: Never send Transfer-Encoding: chunked in a response to an HTTP/1.0 request
+    // (even when the handler attached trailers — emit Content-Length framing and close).
+    let send_trailers = if is_http_1_0 {
+        None
+    } else {
+        trailers.filter(|t| !t.is_empty())
+    };
+    if is_204 {
+        // RFC 9110 §15.3.5: 204 MUST NOT contain Content-Length, Transfer-Encoding, or body.
         out.extend_from_slice(conn_hdr);
         out.extend_from_slice(b"\r\n");
     } else if is_304 {
@@ -1024,6 +1047,7 @@ fn status_reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        417 => "Expectation Failed",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
@@ -1853,26 +1877,188 @@ impl PoolOriginKey {
     }
 }
 
-enum HttpClientTransport {
-    Plain(TcpStream),
-    #[cfg(feature = "tls")]
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, TcpStream>>),
+#[derive(Clone, Copy, Debug)]
+enum SocketTimeoutPolicy {
+    None,
+    Deadline(Instant),
+    PerOp(Duration),
 }
 
-impl HttpClientTransport {
-    fn set_read_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
-        match self {
-            Self::Plain(s) => s.set_read_timeout(timeout),
-            #[cfg(feature = "tls")]
-            Self::Tls(tls) => tls.sock.set_read_timeout(timeout),
+/// Deadline-aware `TcpStream` wrapper that checks `Instant::now() >= deadline` and updates
+/// `set_read_timeout`/`set_write_timeout` to the remaining time before EVERY underlying socket
+/// syscall (including multi-call loops inside `rustls::ClientConnection::complete_io` and
+/// `rustls::StreamOwned::read`), and re-checks the absolute deadline after completion.
+struct DeadlineTcpStream {
+    sock: TcpStream,
+    read_policy: SocketTimeoutPolicy,
+    write_policy: SocketTimeoutPolicy,
+}
+
+impl DeadlineTcpStream {
+    fn new(sock: TcpStream) -> Self {
+        Self {
+            sock,
+            read_policy: SocketTimeoutPolicy::None,
+            write_policy: SocketTimeoutPolicy::None,
         }
     }
 
-    fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+    fn set_read_policy(&mut self, policy: SocketTimeoutPolicy) {
+        self.read_policy = policy;
+        match policy {
+            SocketTimeoutPolicy::None => {
+                let _ = self.sock.set_read_timeout(None);
+            }
+            SocketTimeoutPolicy::PerOp(d) => {
+                let _ = self.sock.set_read_timeout(Some(clamp_socket_timeout(d)));
+            }
+            SocketTimeoutPolicy::Deadline(deadline) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let _ = self.sock.set_read_timeout(Some(clamp_socket_timeout(rem)));
+            }
+        }
+    }
+
+    fn set_write_policy(&mut self, policy: SocketTimeoutPolicy) {
+        self.write_policy = policy;
+        match policy {
+            SocketTimeoutPolicy::None => {
+                let _ = self.sock.set_write_timeout(None);
+            }
+            SocketTimeoutPolicy::PerOp(d) => {
+                let _ = self.sock.set_write_timeout(Some(clamp_socket_timeout(d)));
+            }
+            SocketTimeoutPolicy::Deadline(deadline) => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let _ = self.sock.set_write_timeout(Some(clamp_socket_timeout(rem)));
+            }
+        }
+    }
+
+    fn clear_policies(&mut self) {
+        self.set_read_policy(SocketTimeoutPolicy::None);
+        self.set_write_policy(SocketTimeoutPolicy::None);
+    }
+
+    fn apply_read_timeout(&self) -> io::Result<()> {
+        match self.read_policy {
+            SocketTimeoutPolicy::None => Ok(()),
+            SocketTimeoutPolicy::PerOp(d) => {
+                let _ = self.sock.set_read_timeout(Some(clamp_socket_timeout(d)));
+                Ok(())
+            }
+            SocketTimeoutPolicy::Deadline(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "socket read deadline expired",
+                    ));
+                }
+                let rem = deadline.saturating_duration_since(now);
+                let _ = self.sock.set_read_timeout(Some(clamp_socket_timeout(rem)));
+                Ok(())
+            }
+        }
+    }
+
+    fn apply_write_timeout(&self) -> io::Result<()> {
+        match self.write_policy {
+            SocketTimeoutPolicy::None => Ok(()),
+            SocketTimeoutPolicy::PerOp(d) => {
+                let _ = self.sock.set_write_timeout(Some(clamp_socket_timeout(d)));
+                Ok(())
+            }
+            SocketTimeoutPolicy::Deadline(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "socket write deadline expired",
+                    ));
+                }
+                let rem = deadline.saturating_duration_since(now);
+                let _ = self.sock.set_write_timeout(Some(clamp_socket_timeout(rem)));
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.apply_read_timeout()?;
+        let res = self.sock.read(buf);
+        if let SocketTimeoutPolicy::Deadline(deadline) = self.read_policy
+            && Instant::now() >= deadline
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "socket read deadline expired",
+            ));
+        }
+        res
+    }
+}
+
+impl Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.apply_write_timeout()?;
+        let res = self.sock.write(buf);
+        if let SocketTimeoutPolicy::Deadline(deadline) = self.write_policy
+            && Instant::now() >= deadline
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "socket write deadline expired",
+            ));
+        }
+        res
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.apply_write_timeout()?;
+        let res = self.sock.flush();
+        if let SocketTimeoutPolicy::Deadline(deadline) = self.write_policy
+            && Instant::now() >= deadline
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "socket write deadline expired",
+            ));
+        }
+        res
+    }
+}
+
+enum HttpClientTransport {
+    Plain(DeadlineTcpStream),
+    #[cfg(feature = "tls")]
+    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, DeadlineTcpStream>>),
+}
+
+impl HttpClientTransport {
+    fn set_read_policy(&mut self, policy: SocketTimeoutPolicy) {
         match self {
-            Self::Plain(s) => s.set_write_timeout(timeout),
+            Self::Plain(s) => s.set_read_policy(policy),
             #[cfg(feature = "tls")]
-            Self::Tls(tls) => tls.sock.set_write_timeout(timeout),
+            Self::Tls(tls) => tls.sock.set_read_policy(policy),
+        }
+    }
+
+    fn set_write_policy(&mut self, policy: SocketTimeoutPolicy) {
+        match self {
+            Self::Plain(s) => s.set_write_policy(policy),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.sock.set_write_policy(policy),
+        }
+    }
+
+    fn clear_timeout_policies(&mut self) {
+        match self {
+            Self::Plain(s) => s.clear_policies(),
+            #[cfg(feature = "tls")]
+            Self::Tls(tls) => tls.sock.clear_policies(),
         }
     }
 
@@ -1882,15 +2068,18 @@ impl HttpClientTransport {
     /// For TLS 1.3 connections, this also drains post-handshake non-application records (such as
     /// `NewSessionTicket`) cleanly so healthy persistent TLS connections remain reusable.
     fn is_clean_for_reuse(&mut self) -> bool {
+        self.clear_timeout_policies();
         match self {
             Self::Plain(s) => {
-                if s.set_nonblocking(true).is_err() {
+                if s.sock.set_nonblocking(true).is_err() {
                     return false;
                 }
                 let mut probe = [0u8; 1];
-                let clean =
-                    matches!(s.peek(&mut probe), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
-                let _ = s.set_nonblocking(false);
+                let clean = matches!(
+                    s.sock.peek(&mut probe),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock
+                );
+                let _ = s.sock.set_nonblocking(false);
                 clean
             }
             #[cfg(feature = "tls")]
@@ -1898,7 +2087,7 @@ impl HttpClientTransport {
                 if tls.conn.is_handshaking() {
                     return false;
                 }
-                if tls.sock.set_nonblocking(true).is_err() {
+                if tls.sock.sock.set_nonblocking(true).is_err() {
                     return false;
                 }
                 let mut probe = [0u8; 1];
@@ -1906,7 +2095,7 @@ impl HttpClientTransport {
                     tls.read(&mut probe),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock
                 );
-                let _ = tls.sock.set_nonblocking(false);
+                let _ = tls.sock.sock.set_nonblocking(false);
                 clean
             }
         }
@@ -2114,9 +2303,9 @@ fn map_tls_handshake_io_error(err: io::Error) -> HttpErrorCode {
     }
 }
 
-/// Wraps a borrowed [`HttpClientTransport`] so `first_byte_timeout` governs waiting for the
-/// initial response byte and `between_bytes_timeout` governs all subsequent reads (remaining
-/// headers, body, trailers).
+/// Wraps a borrowed [`HttpClientTransport`] so `first_byte_timeout` strictly enforces an absolute
+/// deadline across EVERY underlying socket read (including multi-record TLS reads) until the first
+/// HTTP response byte arrives, then switches to `between_bytes_timeout` for subsequent reads.
 struct FirstByteTimeoutReader<'a> {
     transport: &'a mut HttpClientTransport,
     first_byte_deadline: Instant,
@@ -2127,24 +2316,28 @@ struct FirstByteTimeoutReader<'a> {
 impl Read for FirstByteTimeoutReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if !self.got_first_byte {
-            let now = Instant::now();
-            if now >= self.first_byte_deadline {
+            if Instant::now() >= self.first_byte_deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "first byte timeout expired",
                 ));
             }
-            let rem = self.first_byte_deadline.saturating_duration_since(now);
-            let _ = self
-                .transport
-                .set_read_timeout(Some(clamp_socket_timeout(rem)));
+            self.transport
+                .set_read_policy(SocketTimeoutPolicy::Deadline(self.first_byte_deadline));
         }
         let n = self.transport.read(buf)?;
-        if !self.got_first_byte && n > 0 {
-            self.got_first_byte = true;
-            let _ = self
-                .transport
-                .set_read_timeout(Some(clamp_socket_timeout(self.between_bytes_timeout)));
+        if !self.got_first_byte {
+            if Instant::now() >= self.first_byte_deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "first byte timeout expired",
+                ));
+            }
+            if n > 0 {
+                self.got_first_byte = true;
+                self.transport
+                    .set_read_policy(SocketTimeoutPolicy::PerOp(self.between_bytes_timeout));
+            }
         }
         Ok(n)
     }
@@ -2161,13 +2354,13 @@ fn clamp_socket_timeout(d: Duration) -> Duration {
     }
 }
 
+/// RFC 9110 §9.1 / §9.2.2: HTTP method tokens are case-sensitive; only exact uppercase standard
+/// idempotent methods may be automatically retried on a stale pooled connection.
 fn is_idempotent_http_method(method: &str) -> bool {
-    method.eq_ignore_ascii_case("GET")
-        || method.eq_ignore_ascii_case("HEAD")
-        || method.eq_ignore_ascii_case("OPTIONS")
-        || method.eq_ignore_ascii_case("PUT")
-        || method.eq_ignore_ascii_case("DELETE")
-        || method.eq_ignore_ascii_case("TRACE")
+    matches!(
+        method,
+        "GET" | "HEAD" | "OPTIONS" | "PUT" | "DELETE" | "TRACE"
+    )
 }
 
 fn connect_outbound_transport(
@@ -2237,12 +2430,15 @@ fn connect_outbound_transport(
     let tcp = connected.ok_or(last_err)?;
 
     if !is_https {
-        return Ok(HttpClientTransport::Plain(tcp));
+        return Ok(HttpClientTransport::Plain(DeadlineTcpStream::new(tcp)));
     }
 
     #[cfg(feature = "tls")]
     {
-        let mut tcp = tcp;
+        let mut deadline_tcp = DeadlineTcpStream::new(tcp);
+        deadline_tcp.set_read_policy(SocketTimeoutPolicy::Deadline(connect_deadline));
+        deadline_tcp.set_write_policy(SocketTimeoutPolicy::Deadline(connect_deadline));
+
         let client_cfg = tls_cfg.get()?;
         let server_name = rustls_pki_types::ServerName::try_from(host.to_owned())
             .map_err(|_| HttpErrorCode::TlsProtocolError)?;
@@ -2250,21 +2446,21 @@ fn connect_outbound_transport(
             .map_err(|e| map_rustls_error(&e))?;
 
         while conn.is_handshaking() {
-            let now = Instant::now();
-            if now >= connect_deadline {
+            if Instant::now() >= connect_deadline {
                 return Err(HttpErrorCode::ConnectionTimeout);
             }
-            let rem = clamp_socket_timeout(connect_deadline.saturating_duration_since(now));
-            let _ = tcp.set_read_timeout(Some(rem));
-            let _ = tcp.set_write_timeout(Some(rem));
-            match conn.complete_io(&mut tcp) {
+            match conn.complete_io(&mut deadline_tcp) {
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(map_tls_handshake_io_error(e)),
             }
         }
+        if Instant::now() >= connect_deadline {
+            return Err(HttpErrorCode::ConnectionTimeout);
+        }
+        deadline_tcp.clear_policies();
         Ok(HttpClientTransport::Tls(Box::new(
-            rustls::StreamOwned::new(conn, tcp),
+            rustls::StreamOwned::new(conn, deadline_tcp),
         )))
     }
     #[cfg(not(feature = "tls"))]
@@ -2409,7 +2605,8 @@ fn execute_outbound_http_sync(
     }
 
     let (req_has_close, _) = connection_header_tokens(headers);
-    let req_wants_keep_alive = !req_has_close;
+    let is_connect = method == "CONNECT";
+    let req_wants_keep_alive = !req_has_close && !is_connect;
 
     let wire = serialize_http1_request(
         method,
@@ -2424,7 +2621,10 @@ fn execute_outbound_http_sync(
     let mut tried_fresh = false;
 
     loop {
-        let (mut transport, reused) = if !tried_fresh && let Some(pooled) = pool.take(&origin_key) {
+        let (mut transport, reused) = if !tried_fresh
+            && !is_connect
+            && let Some(pooled) = pool.take(&origin_key)
+        {
             (pooled, true)
         } else {
             tried_fresh = true;
@@ -2439,7 +2639,8 @@ fn execute_outbound_http_sync(
             (fresh, false)
         };
 
-        let _ = transport.set_write_timeout(Some(clamp_socket_timeout(write_timeout)));
+        let write_deadline = Instant::now() + write_timeout;
+        transport.set_write_policy(SocketTimeoutPolicy::Deadline(write_deadline));
         if let Err(e) = transport.write_all(&wire).and_then(|()| transport.flush()) {
             let err = match e.kind() {
                 io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
@@ -2470,9 +2671,10 @@ fn execute_outbound_http_sync(
             }
             return Err(err);
         }
+        transport.set_write_policy(SocketTimeoutPolicy::None);
 
         let first_byte_deadline = Instant::now() + first_byte_timeout;
-        let _ = transport.set_read_timeout(Some(clamp_socket_timeout(first_byte_timeout)));
+        transport.set_read_policy(SocketTimeoutPolicy::Deadline(first_byte_deadline));
         let (parse_res, got_first_byte) = {
             let mut reader = FirstByteTimeoutReader {
                 transport: &mut transport,
@@ -2482,7 +2684,7 @@ fn execute_outbound_http_sync(
             };
             let res = parse_http1_response_detailed(
                 &mut reader,
-                method.eq_ignore_ascii_case("HEAD"),
+                method,
                 max_headers,
                 max_header_bytes,
                 max_body_bytes,
@@ -2493,6 +2695,7 @@ fn execute_outbound_http_sync(
         match parse_res {
             Ok(parsed) => {
                 if req_wants_keep_alive && parsed.keep_alive {
+                    transport.clear_timeout_policies();
                     pool.put(origin_key, transport);
                 }
                 return Ok((parsed.response, parsed.trailers));
@@ -4352,7 +4555,8 @@ struct ServerControl {
     handled: Cell<usize>,
     active_connections: Cell<usize>,
     accept_waker: RefCell<Option<Waker>>,
-    idle_wakers: RefCell<Vec<Waker>>,
+    next_idle_waker_id: Cell<u64>,
+    idle_wakers: RefCell<HashMap<u64, Waker>>,
 }
 
 impl ServerControl {
@@ -4364,7 +4568,8 @@ impl ServerControl {
             handled: Cell::new(0),
             active_connections: Cell::new(0),
             accept_waker: RefCell::new(None),
-            idle_wakers: RefCell::new(Vec::new()),
+            next_idle_waker_id: Cell::new(1),
+            idle_wakers: RefCell::new(HashMap::new()),
         })
     }
 
@@ -4408,7 +4613,12 @@ impl ServerControl {
         if let Some(w) = self.accept_waker.borrow_mut().take() {
             w.wake();
         }
-        let wakers = std::mem::take(&mut *self.idle_wakers.borrow_mut());
+        let wakers: Vec<Waker> = self
+            .idle_wakers
+            .borrow_mut()
+            .drain()
+            .map(|(_, w)| w)
+            .collect();
         for w in wakers {
             w.wake();
         }
@@ -4420,8 +4630,30 @@ impl ServerControl {
         }
     }
 
-    fn register_idle_waker(&self, waker: &Waker) {
-        self.idle_wakers.borrow_mut().push(waker.clone());
+    fn upsert_idle_waker(&self, existing_id: Option<u64>, waker: &Waker) -> u64 {
+        let mut map = self.idle_wakers.borrow_mut();
+        if let Some(id) = existing_id {
+            map.insert(id, waker.clone());
+            return id;
+        }
+        let id = loop {
+            let cand = self.next_idle_waker_id.get();
+            self.next_idle_waker_id.set(cand.wrapping_add(1));
+            if cand != 0 && !map.contains_key(&cand) {
+                break cand;
+            }
+        };
+        map.insert(id, waker.clone());
+        id
+    }
+
+    fn remove_idle_waker(&self, id: u64) {
+        self.idle_wakers.borrow_mut().remove(&id);
+    }
+
+    #[cfg(test)]
+    fn idle_waker_count(&self) -> usize {
+        self.idle_wakers.borrow().len()
     }
 }
 
@@ -4450,6 +4682,7 @@ struct AsyncAcceptFuture<'a> {
     listener: &'a TcpListener,
     ctrl: &'a Rc<ServerControl>,
     io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
 }
 
 impl Future for AsyncAcceptFuture<'_> {
@@ -4458,35 +4691,56 @@ impl Future for AsyncAcceptFuture<'_> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.io_guard = None;
         if self.ctrl.should_stop_accepting() {
+            self.timer.cancel();
             self.ctrl.notify_stop();
             return Poll::Ready(Ok(None));
         }
         if self.ctrl.active_connections.get() >= self.ctrl.max_concurrent {
             *self.ctrl.accept_waker.borrow_mut() = Some(cx.waker().clone());
             if self.ctrl.shutdown.is_some() {
-                schedule_poll_deadline(cx, Instant::now() + Duration::from_millis(25));
+                self.timer
+                    .arm(cx, Instant::now() + Duration::from_millis(25));
+            } else {
+                self.timer.cancel();
             }
             return Poll::Pending;
         }
         loop {
             match self.listener.accept() {
-                Ok((stream, _peer)) => return Poll::Ready(Ok(Some(stream))),
+                Ok((stream, _peer)) => {
+                    self.timer.cancel();
+                    return Poll::Ready(Ok(Some(stream)));
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     *self.ctrl.accept_waker.borrow_mut() = Some(cx.waker().clone());
+                    let now = Instant::now();
+                    let mut wake_at: Option<Instant> = None;
                     if let Some(Ok(guard)) =
-                        register_current_tcp_listener(self.listener, ReactorInterest::READABLE)
+                        register_current_tcp_listener(self.listener, ReactorInterest::READABLE, cx)
                     {
                         self.io_guard = Some(guard);
                     } else {
-                        schedule_poll_deadline(cx, Instant::now() + Duration::from_millis(5));
+                        wake_at = Some(now + Duration::from_millis(5));
                     }
                     if self.ctrl.shutdown.is_some() {
-                        schedule_poll_deadline(cx, Instant::now() + Duration::from_millis(25));
+                        let shutdown_poll = now + Duration::from_millis(25);
+                        wake_at = Some(match wake_at {
+                            Some(prev) => prev.min(shutdown_poll),
+                            None => shutdown_poll,
+                        });
+                    }
+                    if let Some(dl) = wake_at {
+                        self.timer.arm(cx, dl);
+                    } else {
+                        self.timer.cancel();
                     }
                     return Poll::Pending;
                 }
-                Err(e) => return Poll::Ready(Err(e)),
+                Err(e) => {
+                    self.timer.cancel();
+                    return Poll::Ready(Err(e));
+                }
             }
         }
     }
@@ -4514,7 +4768,25 @@ struct AsyncReadMoreFuture<'a> {
     max_extra: usize,
     deadline: Instant,
     idle_ctrl: Option<&'a Rc<ServerControl>>,
+    idle_waker_id: Option<u64>,
     io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+impl AsyncReadMoreFuture<'_> {
+    fn clear_wait_registrations(&mut self) {
+        self.io_guard = None;
+        self.timer.cancel();
+        if let (Some(ctrl), Some(id)) = (self.idle_ctrl, self.idle_waker_id.take()) {
+            ctrl.remove_idle_waker(id);
+        }
+    }
+}
+
+impl Drop for AsyncReadMoreFuture<'_> {
+    fn drop(&mut self) {
+        self.clear_wait_registrations();
+    }
 }
 
 impl Future for AsyncReadMoreFuture<'_> {
@@ -4525,6 +4797,7 @@ impl Future for AsyncReadMoreFuture<'_> {
         if let Some(ctrl) = self.idle_ctrl
             && ctrl.should_stop_accepting()
         {
+            self.clear_wait_registrations();
             return Poll::Ready(Ok(0));
         }
         let mut tmp = [0u8; 4096];
@@ -4533,12 +4806,14 @@ impl Future for AsyncReadMoreFuture<'_> {
             match self.stream.read(&mut tmp[..want]) {
                 Ok(n) => {
                     self.buf.extend_from_slice(&tmp[..n]);
+                    self.clear_wait_registrations();
                     return Poll::Ready(Ok(n));
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let now = Instant::now();
                     if now >= self.deadline {
+                        self.clear_wait_registrations();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "http connection read timed out",
@@ -4546,25 +4821,32 @@ impl Future for AsyncReadMoreFuture<'_> {
                     }
                     if let Some(ctrl) = self.idle_ctrl {
                         if ctrl.should_stop_accepting() {
+                            self.clear_wait_registrations();
                             return Poll::Ready(Ok(0));
                         }
-                        ctrl.register_idle_waker(cx.waker());
-                    }
-                    if let Some(Ok(guard)) =
-                        register_current_tcp_stream(self.stream, ReactorInterest::READABLE)
-                    {
-                        self.io_guard = Some(guard);
+                        let id = ctrl.upsert_idle_waker(self.idle_waker_id, cx.waker());
+                        self.idle_waker_id = Some(id);
                     }
                     let mut wake_at = self.deadline;
+                    if let Some(Ok(guard)) =
+                        register_current_tcp_stream(self.stream, ReactorInterest::READABLE, cx)
+                    {
+                        self.io_guard = Some(guard);
+                    } else {
+                        wake_at = wake_at.min(now + Duration::from_millis(5));
+                    }
                     if let Some(ctrl) = self.idle_ctrl
                         && ctrl.shutdown.is_some()
                     {
                         wake_at = wake_at.min(now + Duration::from_millis(25));
                     }
-                    schedule_poll_deadline(cx, wake_at);
+                    self.timer.arm(cx, wake_at);
                     return Poll::Pending;
                 }
-                Err(e) => return Poll::Ready(Err(e)),
+                Err(e) => {
+                    self.clear_wait_registrations();
+                    return Poll::Ready(Err(e));
+                }
             }
         }
     }
@@ -4576,6 +4858,7 @@ struct AsyncWriteAllFuture<'a> {
     written: usize,
     deadline: Instant,
     io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
 }
 
 impl Future for AsyncWriteAllFuture<'_> {
@@ -4587,6 +4870,7 @@ impl Future for AsyncWriteAllFuture<'_> {
             let remaining = &self.data[self.written..];
             match self.stream.write(remaining) {
                 Ok(0) => {
+                    self.timer.cancel();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "http write returned 0 bytes",
@@ -4599,22 +4883,30 @@ impl Future for AsyncWriteAllFuture<'_> {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let now = Instant::now();
                     if now >= self.deadline {
+                        self.timer.cancel();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "http connection write timed out",
                         )));
                     }
+                    let mut wake_at = self.deadline;
                     if let Some(Ok(guard)) =
-                        register_current_tcp_stream(self.stream, ReactorInterest::WRITABLE)
+                        register_current_tcp_stream(self.stream, ReactorInterest::WRITABLE, cx)
                     {
                         self.io_guard = Some(guard);
+                    } else {
+                        wake_at = wake_at.min(now + Duration::from_millis(5));
                     }
-                    schedule_poll_deadline(cx, self.deadline);
+                    self.timer.arm(cx, wake_at);
                     return Poll::Pending;
                 }
-                Err(e) => return Poll::Ready(Err(e)),
+                Err(e) => {
+                    self.timer.cancel();
+                    return Poll::Ready(Err(e));
+                }
             }
         }
+        self.timer.cancel();
         Poll::Ready(Ok(()))
     }
 }
@@ -4625,8 +4917,10 @@ enum ReadRequestOutcome {
         req: HttpRequest,
         trailers: Option<HeaderList>,
         client_keep_alive: bool,
+        is_http_1_0: bool,
     },
     Malformed,
+    ExpectationFailed,
 }
 
 struct AsyncTcpConn {
@@ -4668,7 +4962,9 @@ impl AsyncTcpConn {
             max_extra,
             deadline,
             idle_ctrl,
+            idle_waker_id: None,
             io_guard: None,
+            timer: TimerRegistration::new(),
         }
         .await
     }
@@ -4680,6 +4976,7 @@ impl AsyncTcpConn {
             written: 0,
             deadline: Instant::now() + timeout,
             io_guard: None,
+            timer: TimerRegistration::new(),
         }
         .await
     }
@@ -4830,6 +5127,7 @@ impl AsyncTcpConn {
         is_keep_alive_wait: bool,
         idle_timeout: Duration,
         read_timeout: Duration,
+        write_timeout: Duration,
         max_headers: usize,
         max_header_bytes: usize,
         max_body_bytes: usize,
@@ -4881,6 +5179,7 @@ impl AsyncTcpConn {
         {
             return ReadRequestOutcome::Malformed;
         }
+        let is_http_1_0 = version == "HTTP/1.0";
 
         let Ok((headers, framing)) =
             parse_headers_and_framing(header_lines, max_headers, max_header_bytes)
@@ -4908,6 +5207,51 @@ impl AsyncTcpConn {
             None => "localhost".to_owned(),
         };
 
+        // Validate Content-Length limit BEFORE answering `Expect: 100-continue`.
+        if let BodyFraming::ContentLength(len) = framing
+            && len > max_body_bytes
+        {
+            return ReadRequestOutcome::Malformed;
+        }
+
+        // RFC 9110 §10.1.1: Handle `Expect: 100-continue` on HTTP/1.1 requests after header and
+        // size-limit validation and before reading the request body.
+        let mut expects_100_continue = false;
+        let mut has_unsupported_expect = false;
+        for (k, v) in &headers {
+            if k == "expect" {
+                let Ok(s) = std::str::from_utf8(v) else {
+                    return ReadRequestOutcome::Malformed;
+                };
+                for token in s.split(',') {
+                    let tok = token.trim();
+                    if tok.is_empty() {
+                        continue;
+                    }
+                    if tok.eq_ignore_ascii_case("100-continue") {
+                        expects_100_continue = true;
+                    } else {
+                        has_unsupported_expect = true;
+                    }
+                }
+            }
+        }
+        if has_unsupported_expect {
+            return ReadRequestOutcome::ExpectationFailed;
+        }
+        if version == "HTTP/1.1" && expects_100_continue {
+            let body_expected = matches!(framing, BodyFraming::Chunked)
+                || matches!(framing, BodyFraming::ContentLength(len) if len > 0);
+            if body_expected
+                && self
+                    .write_all(b"HTTP/1.1 100 Continue\r\n\r\n", write_timeout)
+                    .await
+                    .is_err()
+            {
+                return ReadRequestOutcome::ClosedCleanly;
+            }
+        }
+
         let (has_close, has_keep_alive) = connection_header_tokens(&headers);
         let client_keep_alive = is_keep_alive_version(version, has_close, has_keep_alive);
 
@@ -4923,9 +5267,6 @@ impl AsyncTcpConn {
                 (b, tr_opt)
             }
             BodyFraming::ContentLength(len) => {
-                if len > max_body_bytes {
-                    return ReadRequestOutcome::Malformed;
-                }
                 let Ok(b) = self.read_exact_bounded(len, deadline).await else {
                     return ReadRequestOutcome::Malformed;
                 };
@@ -4945,6 +5286,7 @@ impl AsyncTcpConn {
             },
             trailers,
             client_keep_alive,
+            is_http_1_0,
         }
     }
 }
@@ -4987,6 +5329,7 @@ where
                     listener: &listener,
                     ctrl: &ctrl_root,
                     io_guard: None,
+                    timer: TimerRegistration::new(),
                 })
                 .await
                 {
@@ -5055,6 +5398,7 @@ async fn drive_http_connection_async<F>(
                 reqs_on_conn > 0,
                 config.keep_alive_timeout,
                 config.read_timeout,
+                config.write_timeout,
                 config.wasi_config.max_http_headers,
                 config.wasi_config.max_http_header_bytes,
                 config.wasi_config.max_http_body_bytes,
@@ -5062,7 +5406,7 @@ async fn drive_http_connection_async<F>(
             )
             .await;
 
-        let (req, req_trailers, client_keep_alive) = match outcome {
+        let (req, req_trailers, client_keep_alive, is_http_1_0) = match outcome {
             ReadRequestOutcome::ClosedCleanly => break,
             ReadRequestOutcome::Malformed => {
                 let (claimed, _) = ctrl.try_claim_request();
@@ -5076,11 +5420,24 @@ async fn drive_http_connection_async<F>(
                 }
                 break;
             }
+            ReadRequestOutcome::ExpectationFailed => {
+                let (claimed, _) = ctrl.try_claim_request();
+                if claimed {
+                    let _ = conn
+                        .write_all(
+                            b"HTTP/1.1 417 Expectation Failed\r\ncontent-length: 18\r\nconnection: close\r\n\r\nExpectation Failed",
+                            config.write_timeout,
+                        )
+                        .await;
+                }
+                break;
+            }
             ReadRequestOutcome::Request {
                 req,
                 trailers,
                 client_keep_alive,
-            } => (req, trailers, client_keep_alive),
+                is_http_1_0,
+            } => (req, trailers, client_keep_alive, is_http_1_0),
         };
 
         let (claimed, reached_cap) = ctrl.try_claim_request();
@@ -5138,19 +5495,42 @@ async fn drive_http_connection_async<F>(
             ),
         };
 
+        // Reject lone 1xx informational (or invalid) final handler status codes in single-response
+        // HTTP/1.1 mode to prevent keep-alive request/response desynchronization.
+        let (resp, resp_trailers, force_close) = if !(200..=599).contains(&resp.status) {
+            (
+                HttpResponse {
+                    status: 500,
+                    headers: vec![("content-type".into(), b"text/plain".to_vec())],
+                    body: format!(
+                        "invalid informational/final HTTP response status: {}",
+                        resp.status
+                    )
+                    .into_bytes(),
+                },
+                None,
+                true,
+            )
+        } else {
+            (resp, resp_trailers, false)
+        };
+
         reqs_on_conn += 1;
         let (resp_has_close, _) = connection_header_tokens(&resp.headers);
         let keep_alive = client_keep_alive
+            && !is_http_1_0
+            && !force_close
             && !resp_has_close
             && !reached_cap
             && !ctrl.is_shutdown()
             && reqs_on_conn < max_per_conn;
 
-        let Ok(wire) = serialize_http1_response_with_keep_alive(
+        let Ok(wire) = serialize_http1_response_with_options(
             &req_method,
             &resp,
             resp_trailers.as_deref(),
             keep_alive,
+            is_http_1_0,
         ) else {
             break;
         };
@@ -5452,5 +5832,216 @@ mod tests {
         let (req, tr) = parse_http1_request(&req_chunked[..], 256, 65536, 1024).unwrap();
         assert_eq!(req.body, b"data");
         assert_eq!(tr, Some(vec![("x-req-trailer".to_owned(), b"ok".to_vec())]));
+    }
+
+    #[test]
+    fn http_method_matching_is_strictly_case_sensitive() {
+        for m in ["GET", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE"] {
+            assert!(is_idempotent_http_method(m), "expected {m} idempotent");
+        }
+        for m in [
+            "get", "Get", "head", "Head", "put", "delete", "options", "trace", "POST", "PATCH",
+            "CONNECT",
+        ] {
+            assert!(
+                !is_idempotent_http_method(m),
+                "lowercase or non-idempotent method {m:?} must NOT be retried"
+            );
+        }
+
+        // Case-sensitive HEAD response framing: lowercase "head" is a custom method, NOT HEAD.
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        let parsed_head = parse_http1_response_detailed(&raw[..], "HEAD", 256, 65536, 1024)
+            .expect("HEAD response");
+        assert!(parsed_head.response.body.is_empty());
+
+        let parsed_lower = parse_http1_response_detailed(&raw[..], "head", 256, 65536, 1024)
+            .expect("lowercase head response");
+        assert_eq!(parsed_lower.response.body, b"hello");
+
+        let resp = HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"hello".to_vec(),
+        };
+        let wire_head = serialize_http1_response("HEAD", &resp, None).unwrap();
+        assert!(wire_head.ends_with(b"\r\n\r\n"));
+        let wire_lower = serialize_http1_response("head", &resp, None).unwrap();
+        assert!(wire_lower.ends_with(b"\r\n\r\nhello"));
+    }
+
+    #[test]
+    fn connect_2xx_has_no_body_and_is_never_marked_keep_alive() {
+        // Tunnel response with NO Content-Length / Transfer-Encoding must NOT wait for EOF
+        // and must NEVER be marked keep_alive/reusable.
+        let raw = b"HTTP/1.1 200 Connection Established\r\nConnection: keep-alive\r\n\r\n";
+        let parsed = parse_http1_response_detailed(&raw[..], "CONNECT", 256, 65536, 1024)
+            .expect("CONNECT 200 response");
+        assert_eq!(parsed.response.status, 200);
+        assert!(parsed.response.body.is_empty());
+        assert!(!parsed.keep_alive, "CONNECT tunnel must never be pooled");
+
+        // Even with Content-Length: 0, CONNECT must not be reusable.
+        let raw_cl =
+            b"HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+        let parsed_cl = parse_http1_response_detailed(&raw_cl[..], "CONNECT", 256, 65536, 1024)
+            .expect("CONNECT 200 CL=0 response");
+        assert!(!parsed_cl.keep_alive);
+    }
+
+    #[test]
+    fn http_1_0_response_never_emits_chunked_and_rejects_lone_1xx_status() {
+        let resp = HttpResponse {
+            status: 200,
+            headers: vec![("x-test".into(), b"1".to_vec())],
+            body: b"hello-10".to_vec(),
+        };
+        let trailers = vec![("x-trailer".to_owned(), b"val".to_vec())];
+
+        // HTTP/1.1 with trailers emits chunked encoding.
+        let wire_11 =
+            serialize_http1_response_with_options("GET", &resp, Some(&trailers), true, false)
+                .unwrap();
+        let text_11 = String::from_utf8(wire_11).unwrap();
+        assert!(text_11.contains("transfer-encoding: chunked\r\n"));
+        assert!(text_11.contains("x-trailer: val\r\n"));
+
+        // HTTP/1.0 with trailers MUST NOT emit Transfer-Encoding: chunked; uses Content-Length
+        // without trailers and Connection: close.
+        let wire_10 =
+            serialize_http1_response_with_options("GET", &resp, Some(&trailers), true, true)
+                .unwrap();
+        let text_10 = String::from_utf8(wire_10).unwrap();
+        assert!(
+            !text_10.to_ascii_lowercase().contains("transfer-encoding"),
+            "HTTP/1.0 response must never contain Transfer-Encoding: {text_10}"
+        );
+        assert!(text_10.contains("content-length: 8\r\n"));
+        assert!(text_10.contains("connection: close\r\n"));
+        assert!(text_10.ends_with("\r\n\r\nhello-10"));
+
+        // Lone 1xx informational status MUST be rejected by single-response serialization.
+        for code in [100u16, 101, 102, 103, 199] {
+            let r1xx = HttpResponse {
+                status: code,
+                headers: vec![],
+                body: vec![],
+            };
+            assert!(
+                serialize_http1_response_with_options("GET", &r1xx, None, true, false).is_err(),
+                "status {code} must be rejected as lone final response"
+            );
+        }
+    }
+
+    #[test]
+    fn idle_wakers_are_updated_in_place_and_removed_on_completion_timeout_and_drop() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg = HttpServerConfig {
+            shutdown: Some(Arc::clone(&shutdown)),
+            ..HttpServerConfig::default()
+        };
+        let ctrl = ServerControl::new(&cfg);
+
+        // 1. Read completion removes idle waker immediately.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server.set_nonblocking(true).unwrap();
+
+        let ctrl_check = Rc::clone(&ctrl);
+        let rt = AsyncComponentRuntime::new();
+        rt.block_on(async move {
+            let mut buf = Vec::new();
+            let writer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(45));
+                client.write_all(b"hi").unwrap();
+            });
+            let n = AsyncReadMoreFuture {
+                stream: &mut server,
+                buf: &mut buf,
+                max_extra: 64,
+                deadline: Instant::now() + Duration::from_secs(2),
+                idle_ctrl: Some(&ctrl_check),
+                idle_waker_id: None,
+                io_guard: None,
+                timer: TimerRegistration::new(),
+            }
+            .await
+            .unwrap();
+            writer.join().unwrap();
+            assert_eq!(n, 2);
+            assert_eq!(
+                ctrl_check.idle_waker_count(),
+                0,
+                "idle waker must be removed on read completion"
+            );
+        });
+
+        // 2. Timeout removes idle waker immediately.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let _client2 = TcpStream::connect(addr2).unwrap();
+        let (mut server2, _) = listener2.accept().unwrap();
+        server2.set_nonblocking(true).unwrap();
+        let ctrl_check2 = Rc::clone(&ctrl);
+        rt.block_on(async move {
+            let mut buf = Vec::new();
+            let err = AsyncReadMoreFuture {
+                stream: &mut server2,
+                buf: &mut buf,
+                max_extra: 64,
+                deadline: Instant::now() + Duration::from_millis(60),
+                idle_ctrl: Some(&ctrl_check2),
+                idle_waker_id: None,
+                io_guard: None,
+                timer: TimerRegistration::new(),
+            }
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(
+                ctrl_check2.idle_waker_count(),
+                0,
+                "idle waker must be removed on read timeout"
+            );
+        });
+
+        // 3. Dropping a pending AsyncReadMoreFuture removes its idle waker cleanly (and repeated
+        //    repolls keep count == 1).
+        let listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let _client3 = TcpStream::connect(addr3).unwrap();
+        let (mut server3, _) = listener3.accept().unwrap();
+        server3.set_nonblocking(true).unwrap();
+        let mut buf3 = Vec::new();
+        {
+            let mut fut = AsyncReadMoreFuture {
+                stream: &mut server3,
+                buf: &mut buf3,
+                max_extra: 64,
+                deadline: Instant::now() + Duration::from_secs(5),
+                idle_ctrl: Some(&ctrl),
+                idle_waker_id: None,
+                io_guard: None,
+                timer: TimerRegistration::new(),
+            };
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            for _ in 0..10 {
+                assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+                assert_eq!(
+                    ctrl.idle_waker_count(),
+                    1,
+                    "repeated repolls must update idle waker in place, not grow unbounded"
+                );
+            }
+        }
+        assert_eq!(
+            ctrl.idle_waker_count(),
+            0,
+            "dropping pending AsyncReadMoreFuture must remove its idle waker"
+        );
     }
 }

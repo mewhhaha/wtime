@@ -717,7 +717,7 @@ enum TokenTargets<K> {
     Many(Vec<K>),
 }
 
-/// Per-handle registration metadata tracked by reactor backends.
+/// Trait exposing the user [`ReactorToken`] stored in a backend registration entry.
 #[cfg(any(
     test,
     target_os = "linux",
@@ -728,13 +728,25 @@ enum TokenTargets<K> {
     target_os = "dragonfly",
     target_os = "windows"
 ))]
+trait HasReactorToken {
+    fn reactor_token(&self) -> ReactorToken;
+}
+
+/// Per-handle registration metadata tracked by non-Linux/non-kqueue reactor backends (Windows and
+/// cross-platform tests).
+#[cfg(any(test, target_os = "windows"))]
 #[derive(Clone, Copy, Debug)]
 struct RegisteredEntry {
     token: ReactorToken,
-    #[cfg(not(target_os = "linux"))]
     interest: ReactorInterest,
-    #[cfg(target_os = "linux")]
-    active_in_kernel: bool,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl HasReactorToken for RegisteredEntry {
+    #[inline]
+    fn reactor_token(&self) -> ReactorToken {
+        self.token
+    }
 }
 
 /// Bidirectional registration table (`handle -> entry`, `token -> handle(s)`).
@@ -748,8 +760,8 @@ struct RegisteredEntry {
     target_os = "dragonfly",
     target_os = "windows"
 ))]
-struct RegistrationTable<K: Copy + Eq + Hash> {
-    entries: HashMap<K, RegisteredEntry>,
+struct RegistrationTable<K: Copy + Eq + Hash, E: HasReactorToken> {
+    entries: HashMap<K, E>,
     by_token: HashMap<ReactorToken, TokenTargets<K>>,
 }
 
@@ -763,7 +775,7 @@ struct RegistrationTable<K: Copy + Eq + Hash> {
     target_os = "dragonfly",
     target_os = "windows"
 ))]
-impl<K: Copy + Eq + Hash> RegistrationTable<K> {
+impl<K: Copy + Eq + Hash, E: HasReactorToken> RegistrationTable<K, E> {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
@@ -781,35 +793,65 @@ impl<K: Copy + Eq + Hash> RegistrationTable<K> {
     }
 
     #[cfg(any(test, not(target_os = "windows")))]
-    fn get(&self, key: &K) -> Option<&RegisteredEntry> {
+    fn get(&self, key: &K) -> Option<&E> {
         self.entries.get(key)
     }
 
-    fn insert(&mut self, key: K, entry: RegisteredEntry) {
+    fn insert(&mut self, key: K, entry: E) {
+        let new_token = entry.reactor_token();
         if let Some(old) = self.entries.insert(key, entry) {
-            self.detach_token_key(old.token, key);
+            self.detach_token_key(old.reactor_token(), key);
         }
-        self.attach_token_key(entry.token, key);
+        self.attach_token_key(new_token, key);
     }
 
-    fn update(&mut self, key: K, new_entry: RegisteredEntry) {
+    #[cfg(any(test, target_os = "windows"))]
+    fn update(&mut self, key: K, new_entry: E) -> Option<E> {
+        let new_token = new_entry.reactor_token();
         if let Some(slot) = self.entries.get_mut(&key) {
-            let old_token = slot.token;
-            *slot = new_entry;
-            if old_token != new_entry.token {
+            let old = std::mem::replace(slot, new_entry);
+            let old_token = old.reactor_token();
+            if old_token != new_token {
                 self.detach_token_key(old_token, key);
-                self.attach_token_key(new_entry.token, key);
+                self.attach_token_key(new_token, key);
             }
+            Some(old)
+        } else {
+            None
         }
     }
 
-    fn remove_key(&mut self, key: K) -> Option<RegisteredEntry> {
+    #[cfg(any(
+        test,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    fn update_in_place<R>(&mut self, key: K, f: impl FnOnce(&mut E) -> R) -> Option<R> {
+        let (old_token, new_token, out) = {
+            let slot = self.entries.get_mut(&key)?;
+            let old_token = slot.reactor_token();
+            let out = f(slot);
+            let new_token = slot.reactor_token();
+            (old_token, new_token, out)
+        };
+        if old_token != new_token {
+            self.detach_token_key(old_token, key);
+            self.attach_token_key(new_token, key);
+        }
+        Some(out)
+    }
+
+    fn remove_key(&mut self, key: K) -> Option<E> {
         let entry = self.entries.remove(&key)?;
-        self.detach_token_key(entry.token, key);
+        self.detach_token_key(entry.reactor_token(), key);
         Some(entry)
     }
 
-    fn remove_token(&mut self, token: ReactorToken) -> Vec<(K, RegisteredEntry)> {
+    fn remove_token(&mut self, token: ReactorToken) -> Vec<(K, E)> {
         let Some(targets) = self.by_token.remove(&token) else {
             return Vec::new();
         };
@@ -879,24 +921,175 @@ impl<K: Copy + Eq + Hash> RegistrationTable<K> {
     }
 }
 
+/// Inspects all `EV_RECEIPT` outcomes returned by `kevent()` so rollback applies to EVERY
+/// change that succeeded whenever ANY change in the batch failed.
+#[cfg(any(
+    test,
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+fn classify_kqueue_receipts(receipts: &[(usize, bool, i32)]) -> (Option<i32>, [bool; 2]) {
+    let mut first_errno = None;
+    let mut succeeded = [false; 2];
+    for &(change_idx, is_err, errno) in receipts {
+        if is_err {
+            if first_errno.is_none() {
+                first_errno = Some(errno);
+            }
+        } else if change_idx < succeeded.len() {
+            succeeded[change_idx] = true;
+        }
+    }
+    (first_errno, succeeded)
+}
+
+/// Coalescing wake/reconfigure state machine shared by the Windows `WSAPoll` backend and unit
+/// tests. Never sets `signaled = true` unless a wakeup datagram was actually accepted by `send`.
+#[cfg(any(test, target_os = "windows"))]
+#[derive(Default)]
+struct WindowsWakeFlags {
+    user_woken: bool,
+    reconfigure: bool,
+    signaled: bool,
+}
+
+#[cfg(any(test, target_os = "windows"))]
+impl WindowsWakeFlags {
+    fn signal_with<F>(&mut self, is_user_wake: bool, mut send_one: F) -> io::Result<()>
+    where
+        F: FnMut() -> io::Result<usize>,
+    {
+        if is_user_wake {
+            if self.user_woken && self.signaled {
+                return Ok(());
+            }
+            self.user_woken = true;
+        } else {
+            self.reconfigure = true;
+        }
+        if self.signaled {
+            return Ok(());
+        }
+        const MAX_WOULDBLOCK_RETRIES: usize = 16;
+        let mut would_block_attempts = 0usize;
+        loop {
+            match send_one() {
+                Ok(n) if n > 0 => {
+                    self.signaled = true;
+                    return Ok(());
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "windows reactor waker send returned 0 bytes",
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    would_block_attempts += 1;
+                    if would_block_attempts >= MAX_WOULDBLOCK_RETRIES {
+                        // Never mark `signaled = true` on `WSAEWOULDBLOCK` so subsequent wakes
+                        // retry instead of permanently wedging the waker.
+                        return Err(err);
+                    }
+                    std::thread::yield_now();
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn take_unsignaled(&mut self) -> (bool, bool) {
+        if self.signaled {
+            return (false, false);
+        }
+        let user = std::mem::take(&mut self.user_woken);
+        let reconf = std::mem::take(&mut self.reconfigure);
+        (user, reconf)
+    }
+
+    fn clear_after_drain(&mut self) -> (bool, bool) {
+        let was_user = self.user_woken;
+        let was_reconf = self.reconfigure;
+        self.user_woken = false;
+        self.reconfigure = false;
+        self.signaled = false;
+        (was_user, was_reconf)
+    }
+}
+
 // =============================================================================
 // Platform Backend: Linux (`epoll` + `eventfd`)
 // =============================================================================
 
 #[cfg(target_os = "linux")]
 mod backend {
+    use std::collections::HashMap;
     use std::io;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Duration;
 
     use super::{
-        PollDeadline, RESERVED_WAKER_TOKEN, ReactorEvent, ReactorInterest, ReactorToken,
-        RegisteredEntry, RegistrationTable,
+        HasReactorToken, PollDeadline, RESERVED_WAKER_TOKEN, ReactorEvent, ReactorInterest,
+        ReactorToken, RegistrationTable,
     };
 
     const MIN_EPOLL_BATCH: usize = 64;
     const MAX_EPOLL_BATCH: usize = 4096;
+
+    struct LinuxEntry {
+        token: ReactorToken,
+        reg_id: u64,
+        /// Reactor-owned `F_DUPFD_CLOEXEC` duplicate of the caller's FD. Registered with `epoll`
+        /// instead of the caller's FD so `EPOLL_CTL_DEL` always succeeds even if the caller closed
+        /// its FD while a `try_clone()` duplicate stayed alive, eliminating open-file-description
+        /// watch leaks.
+        dup_fd: OwnedFd,
+        active_in_kernel: bool,
+    }
+
+    impl HasReactorToken for LinuxEntry {
+        #[inline]
+        fn reactor_token(&self) -> ReactorToken {
+            self.token
+        }
+    }
+
+    struct LinuxRegistrations {
+        table: RegistrationTable<RawFd, LinuxEntry>,
+        /// Maps internal monotonic registration IDs stored in `epoll_event.u64` to
+        /// `(user_token, active_in_kernel)` so already-queued events from deregistered or disarmed
+        /// registrations are discarded cleanly.
+        by_reg_id: HashMap<u64, (ReactorToken, bool)>,
+        next_reg_id: u64,
+    }
+
+    impl LinuxRegistrations {
+        fn new() -> Self {
+            Self {
+                table: RegistrationTable::new(),
+                by_reg_id: HashMap::new(),
+                next_reg_id: 1,
+            }
+        }
+
+        fn alloc_reg_id(&mut self) -> u64 {
+            loop {
+                let id = self.next_reg_id;
+                self.next_reg_id = id.wrapping_add(1);
+                if id == 0 || id == RESERVED_WAKER_TOKEN {
+                    continue;
+                }
+                if !self.by_reg_id.contains_key(&id) {
+                    return id;
+                }
+            }
+        }
+    }
 
     struct LinuxWakerInner {
         /// Owned `eventfd` guarded by an `RwLock`. `wake()` and `drain()` hold the read lock for
@@ -936,15 +1129,22 @@ mod backend {
     pub(super) struct BackendReactor {
         epoll_fd: Option<OwnedFd>,
         waker: Arc<LinuxWakerInner>,
-        registrations: Mutex<RegistrationTable<RawFd>>,
+        registrations: Mutex<LinuxRegistrations>,
         poll_scratch: Mutex<Vec<libc::epoll_event>>,
     }
 
     impl Drop for BackendReactor {
         fn drop(&mut self) {
-            // Close epoll first, then take the write lock on event_fd so any in-flight non-blocking
-            // `wake()` finishes before closing `event_fd`.
+            // Close epoll first, then release reactor-owned duplicate FDs, then take the write
+            // lock on event_fd so any in-flight non-blocking `wake()` finishes before closing
+            // `event_fd`.
             self.epoll_fd = None;
+            {
+                let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+                regs.table.entries.clear();
+                regs.table.by_token.clear();
+                regs.by_reg_id.clear();
+            }
             let mut fd_guard = self
                 .waker
                 .event_fd
@@ -996,7 +1196,7 @@ mod backend {
                     event_fd: RwLock::new(Some(event_fd)),
                     pending: Mutex::new(false),
                 }),
-                registrations: Mutex::new(RegistrationTable::new()),
+                registrations: Mutex::new(LinuxRegistrations::new()),
                 poll_scratch: Mutex::new(Vec::with_capacity(MIN_EPOLL_BATCH)),
             })
         }
@@ -1021,44 +1221,44 @@ mod backend {
             token: ReactorToken,
             interest: ReactorInterest,
         ) -> io::Result<()> {
-            let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-            if !interest.is_empty() {
+            let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+            if regs.table.contains_key(&fd) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "file descriptor is already registered in reactor",
+                ));
+            }
+            let dup_fd = dup_fd_cloexec(fd)?;
+            let reg_id = regs.alloc_reg_id();
+            let active = !interest.is_empty();
+            if active {
                 let mut ev = libc::epoll_event {
                     events: interest_to_epoll_events(interest),
-                    u64: token.0,
+                    u64: reg_id,
                 };
-                // SAFETY: `epoll_raw_fd()` is valid while `&self` is alive, and `&mut ev` is valid.
+                // SAFETY: `epoll_raw_fd()` and `dup_fd` are valid open FDs and `&mut ev` is valid.
                 let rc = unsafe {
-                    libc::epoll_ctl(self.epoll_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev)
+                    libc::epoll_ctl(
+                        self.epoll_raw_fd(),
+                        libc::EPOLL_CTL_ADD,
+                        dup_fd.as_raw_fd(),
+                        &mut ev,
+                    )
                 };
                 if rc < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                // `EPOLL_CTL_ADD` succeeded, so even if `table` held a stale record from a
-                // previously closed FD that reused this integer, `insert` replaces it cleanly.
-                table.insert(
-                    fd,
-                    RegisteredEntry {
-                        token,
-                        active_in_kernel: true,
-                    },
-                );
-            } else {
-                if table.contains_key(&fd) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        "file descriptor is already registered in reactor",
-                    ));
-                }
-                validate_fd_open(fd)?;
-                table.insert(
-                    fd,
-                    RegisteredEntry {
-                        token,
-                        active_in_kernel: false,
-                    },
-                );
             }
+            regs.by_reg_id.insert(reg_id, (token, active));
+            regs.table.insert(
+                fd,
+                LinuxEntry {
+                    token,
+                    reg_id,
+                    dup_fd,
+                    active_in_kernel: active,
+                },
+            );
             Ok(())
         }
 
@@ -1068,24 +1268,32 @@ mod backend {
             token: ReactorToken,
             interest: ReactorInterest,
         ) -> io::Result<()> {
-            let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(&existing) = table.get(&fd) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "file descriptor is not registered in reactor",
-                ));
+            let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+            let (old_reg_id, old_active, dup_raw) = {
+                let Some(existing) = regs.table.get(&fd) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "file descriptor is not registered in reactor",
+                    ));
+                };
+                (
+                    existing.reg_id,
+                    existing.active_in_kernel,
+                    existing.dup_fd.as_raw_fd(),
+                )
             };
 
             let new_active = !interest.is_empty();
-            match (existing.active_in_kernel, new_active) {
+            let new_reg_id = regs.alloc_reg_id();
+            match (old_active, new_active) {
                 (true, true) => {
                     let mut ev = libc::epoll_event {
                         events: interest_to_epoll_events(interest),
-                        u64: token.0,
+                        u64: new_reg_id,
                     };
-                    // SAFETY: `epoll_raw_fd()` is valid while `&self` is alive.
+                    // SAFETY: `epoll_raw_fd()` and `dup_raw` are valid open FDs.
                     let rc = unsafe {
-                        libc::epoll_ctl(self.epoll_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut ev)
+                        libc::epoll_ctl(self.epoll_raw_fd(), libc::EPOLL_CTL_MOD, dup_raw, &mut ev)
                     };
                     if rc < 0 {
                         return Err(io::Error::last_os_error());
@@ -1094,11 +1302,11 @@ mod backend {
                 (false, true) => {
                     let mut ev = libc::epoll_event {
                         events: interest_to_epoll_events(interest),
-                        u64: token.0,
+                        u64: new_reg_id,
                     };
-                    // SAFETY: `epoll_raw_fd()` is valid while `&self` is alive.
+                    // SAFETY: `epoll_raw_fd()` and `dup_raw` are valid open FDs.
                     let rc = unsafe {
-                        libc::epoll_ctl(self.epoll_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev)
+                        libc::epoll_ctl(self.epoll_raw_fd(), libc::EPOLL_CTL_ADD, dup_raw, &mut ev)
                     };
                     if rc < 0 {
                         return Err(io::Error::last_os_error());
@@ -1110,7 +1318,7 @@ mod backend {
                         libc::epoll_ctl(
                             self.epoll_raw_fd(),
                             libc::EPOLL_CTL_DEL,
-                            fd,
+                            dup_raw,
                             std::ptr::null_mut(),
                         )
                     };
@@ -1123,36 +1331,52 @@ mod backend {
                 }
             }
 
-            table.update(
-                fd,
-                RegisteredEntry {
-                    token,
-                    active_in_kernel: new_active,
-                },
-            );
+            regs.by_reg_id.remove(&old_reg_id);
+            regs.by_reg_id.insert(new_reg_id, (token, new_active));
+            regs.table.update_in_place(fd, |entry| {
+                entry.token = token;
+                entry.reg_id = new_reg_id;
+                entry.active_in_kernel = new_active;
+            });
             Ok(())
         }
 
         pub(super) fn deregister_raw(&self, fd: RawFd) -> io::Result<()> {
-            let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = table.remove_key(fd) else {
+            let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = regs.table.remove_key(fd) else {
                 return Ok(());
             };
-            if entry.active_in_kernel {
-                epoll_del_ignore_missing(self.epoll_raw_fd(), fd)?;
-            }
-            Ok(())
+            regs.by_reg_id.remove(&entry.reg_id);
+            let res = if entry.active_in_kernel {
+                epoll_del_ignore_missing(self.epoll_raw_fd(), entry.dup_fd.as_raw_fd())
+            } else {
+                Ok(())
+            };
+            // Close the reactor-owned duplicate FD strictly AFTER `EPOLL_CTL_DEL`.
+            drop(entry.dup_fd);
+            res
         }
 
         pub(super) fn deregister_token(&self, token: ReactorToken) -> io::Result<()> {
-            let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-            let removed = table.remove_token(token);
-            for (fd, entry) in removed {
-                if entry.active_in_kernel {
-                    epoll_del_ignore_missing(self.epoll_raw_fd(), fd)?;
+            let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = regs.table.remove_token(token);
+            let mut first_err: Option<io::Error> = None;
+            for (_, entry) in removed {
+                regs.by_reg_id.remove(&entry.reg_id);
+                if entry.active_in_kernel
+                    && let Err(err) =
+                        epoll_del_ignore_missing(self.epoll_raw_fd(), entry.dup_fd.as_raw_fd())
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
                 }
+                // Close the reactor-owned duplicate FD strictly AFTER `EPOLL_CTL_DEL`.
+                drop(entry.dup_fd);
             }
-            Ok(())
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
 
         pub(super) fn poll(
@@ -1165,6 +1389,7 @@ mod backend {
                 .registrations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .table
                 .len();
             let batch_len = registered
                 .saturating_add(1)
@@ -1210,28 +1435,39 @@ mod backend {
                 }
 
                 let mut saw_waker = false;
-                for ev in &scratch[..n as usize] {
-                    // Copy fields by value (`epoll_event` is `#[repr(C, packed)]` on x86_64).
-                    let token_raw = ev.u64;
-                    let bits = ev.events;
-                    if token_raw == RESERVED_WAKER_TOKEN {
-                        saw_waker = true;
-                        continue;
+                {
+                    let regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+                    for ev in &scratch[..n as usize] {
+                        // Copy fields by value (`epoll_event` is `#[repr(C, packed)]` on x86_64).
+                        let reg_id = ev.u64;
+                        let bits = ev.events;
+                        if reg_id == RESERVED_WAKER_TOKEN {
+                            saw_waker = true;
+                            continue;
+                        }
+                        let Some(&(token, active)) = regs.by_reg_id.get(&reg_id) else {
+                            continue;
+                        };
+                        if !active {
+                            continue;
+                        }
+                        events.push(ReactorEvent {
+                            token,
+                            readable: (bits & (libc::EPOLLIN as u32)) != 0,
+                            writable: (bits & (libc::EPOLLOUT as u32)) != 0,
+                            hangup: (bits & ((libc::EPOLLHUP | libc::EPOLLRDHUP) as u32)) != 0,
+                            error: (bits & (libc::EPOLLERR as u32)) != 0,
+                        });
                     }
-                    events.push(ReactorEvent {
-                        token: ReactorToken(token_raw),
-                        readable: (bits & (libc::EPOLLIN as u32)) != 0,
-                        writable: (bits & (libc::EPOLLOUT as u32)) != 0,
-                        hangup: (bits & ((libc::EPOLLHUP | libc::EPOLLRDHUP) as u32)) != 0,
-                        error: (bits & (libc::EPOLLERR as u32)) != 0,
-                    });
                 }
 
                 if saw_waker {
                     self.drain_wakeup()?;
                 }
 
-                return Ok(events.len());
+                if !events.is_empty() || saw_waker || deadline.is_expired() {
+                    return Ok(events.len());
+                }
             }
         }
 
@@ -1261,6 +1497,17 @@ mod backend {
             ev |= libc::EPOLLOUT as u32;
         }
         ev
+    }
+
+    fn dup_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+        // SAFETY: `fcntl(fd, F_DUPFD_CLOEXEC, 0)` duplicates `fd` onto a newly allocated
+        // close-on-exec descriptor (or returns `-1` with errno set).
+        let dup_raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup_raw < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `dup_raw >= 0` is a freshly created file descriptor owned exclusively by us.
+        Ok(unsafe { OwnedFd::from_raw_fd(dup_raw) })
     }
 
     fn validate_fd_open(fd: RawFd) -> io::Result<()> {
@@ -1364,8 +1611,8 @@ mod backend {
     use std::time::Duration;
 
     use super::{
-        PollDeadline, ReactorEvent, ReactorInterest, ReactorToken, RegisteredEntry,
-        RegistrationTable,
+        HasReactorToken, PollDeadline, ReactorEvent, ReactorInterest, ReactorToken,
+        RegistrationTable, classify_kqueue_receipts,
     };
 
     const WAKER_IDENT: libc::uintptr_t = 0;
@@ -1374,6 +1621,52 @@ mod backend {
     /// Cap individual `kevent` timeout chunks to 1 day so Darwin/XNU never rejects huge `tv_sec`
     /// values with `EINVAL`.
     const MAX_KQUEUE_TIMEOUT_SECS: u64 = 86_400;
+
+    #[derive(Clone, Copy, Debug)]
+    struct KqueueEntry {
+        token: ReactorToken,
+        interest: ReactorInterest,
+        reg_id: usize,
+    }
+
+    impl HasReactorToken for KqueueEntry {
+        #[inline]
+        fn reactor_token(&self) -> ReactorToken {
+            self.token
+        }
+    }
+
+    struct KqueueRegistrations {
+        table: RegistrationTable<RawFd, KqueueEntry>,
+        /// Maps immutable monotonic pointer-width registration IDs stored in `kevent.udata` to
+        /// `(user_token, interest)`. Guarantees lossless 64-bit `ReactorToken` delivery on 32-bit
+        /// targets and discards events from concurrently deregistered or reregistered handles.
+        by_reg_id: HashMap<usize, (ReactorToken, ReactorInterest)>,
+        next_reg_id: usize,
+    }
+
+    impl KqueueRegistrations {
+        fn new() -> Self {
+            Self {
+                table: RegistrationTable::new(),
+                by_reg_id: HashMap::new(),
+                next_reg_id: 1,
+            }
+        }
+
+        fn alloc_reg_id(&mut self) -> usize {
+            loop {
+                let id = self.next_reg_id;
+                self.next_reg_id = id.wrapping_add(1);
+                if id == 0 {
+                    continue;
+                }
+                if !self.by_reg_id.contains_key(&id) {
+                    return id;
+                }
+            }
+        }
+    }
 
     struct KqueueWakerInner {
         /// Owned kqueue descriptor guarded by an `RwLock`. `wake()` holds the read lock while
@@ -1435,8 +1728,8 @@ mod backend {
     }
 
     // SAFETY: `KqueuePollScratch` is only ever accessed under a `Mutex` and the `udata` pointer
-    // field inside `libc::kevent` exclusively carries opaque `ReactorToken` integer values that
-    // are never dereferenced.
+    // field inside `libc::kevent` exclusively carries opaque monotonic registration IDs that are
+    // never dereferenced.
     unsafe impl Send for KqueuePollScratch {}
 
     pub(super) struct BackendReactor {
@@ -1444,7 +1737,7 @@ mod backend {
         /// `Drop` takes `waker.kq_fd.write()`).
         kq_raw: RawFd,
         waker: Arc<KqueueWakerInner>,
-        registrations: Mutex<RegistrationTable<RawFd>>,
+        registrations: Mutex<KqueueRegistrations>,
         poll_scratch: Mutex<KqueuePollScratch>,
     }
 
@@ -1493,7 +1786,7 @@ mod backend {
                     kq_fd: RwLock::new(Some(kq_fd)),
                     pending: Mutex::new(false),
                 }),
-                registrations: Mutex::new(RegistrationTable::new()),
+                registrations: Mutex::new(KqueueRegistrations::new()),
                 poll_scratch: Mutex::new(KqueuePollScratch {
                     events: Vec::with_capacity(MIN_KQUEUE_BATCH),
                     coalesce: HashMap::new(),
@@ -1513,8 +1806,8 @@ mod backend {
             token: ReactorToken,
             interest: ReactorInterest,
         ) -> io::Result<()> {
-            let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-            if table.contains_key(&fd) {
+            let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+            if regs.table.contains_key(&fd) {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "file descriptor is already registered in reactor",
@@ -1523,10 +1816,18 @@ mod backend {
 
             if interest.is_empty() {
                 validate_fd_open(fd)?;
-                table.insert(fd, RegisteredEntry { token, interest });
+                regs.table.insert(
+                    fd,
+                    KqueueEntry {
+                        token,
+                        interest,
+                        reg_id: 0,
+                    },
+                );
                 return Ok(());
             }
 
+            let reg_id = regs.alloc_reg_id();
             let mut changes = [zeroed_kevent(); 2];
             let mut count = 0usize;
             if interest.is_readable() {
@@ -1535,7 +1836,7 @@ mod backend {
                     libc::EVFILT_READ,
                     libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                     0,
-                    token.0,
+                    reg_id,
                 );
                 count += 1;
             }
@@ -1545,13 +1846,21 @@ mod backend {
                     libc::EVFILT_WRITE,
                     libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                     0,
-                    token.0,
+                    reg_id,
                 );
                 count += 1;
             }
 
             apply_kqueue_changes_with_rollback(self.kq_raw, &changes[..count])?;
-            table.insert(fd, RegisteredEntry { token, interest });
+            regs.by_reg_id.insert(reg_id, (token, interest));
+            regs.table.insert(
+                fd,
+                KqueueEntry {
+                    token,
+                    interest,
+                    reg_id,
+                },
+            );
             Ok(())
         }
 
@@ -1561,15 +1870,26 @@ mod backend {
             token: ReactorToken,
             interest: ReactorInterest,
         ) -> io::Result<()> {
-            let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(&existing) = table.get(&fd) else {
+            let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(&existing) = regs.table.get(&fd) else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "file descriptor is not registered in reactor",
                 ));
             };
 
-            let token_changed = existing.token != token;
+            if existing.token == token && existing.interest == interest {
+                if interest.is_empty() {
+                    validate_fd_open(fd)?;
+                }
+                return Ok(());
+            }
+
+            let new_reg_id = if interest.is_empty() {
+                0
+            } else {
+                regs.alloc_reg_id()
+            };
             let mut changes = [zeroed_kevent(); 2];
             let mut rollbacks = [None; 2];
             let mut count = 0usize;
@@ -1581,7 +1901,7 @@ mod backend {
                         libc::EVFILT_READ,
                         libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                         0,
-                        token.0,
+                        new_reg_id,
                     );
                     rollbacks[count] = Some(build_kevent(
                         fd as libc::uintptr_t,
@@ -1592,20 +1912,20 @@ mod backend {
                     ));
                     count += 1;
                 }
-                (true, true) if token_changed => {
+                (true, true) => {
                     changes[count] = build_kevent(
                         fd as libc::uintptr_t,
                         libc::EVFILT_READ,
                         libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                         0,
-                        token.0,
+                        new_reg_id,
                     );
                     rollbacks[count] = Some(build_kevent(
                         fd as libc::uintptr_t,
                         libc::EVFILT_READ,
                         libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                         0,
-                        existing.token.0,
+                        existing.reg_id,
                     ));
                     count += 1;
                 }
@@ -1622,11 +1942,11 @@ mod backend {
                         libc::EVFILT_READ,
                         libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                         0,
-                        existing.token.0,
+                        existing.reg_id,
                     ));
                     count += 1;
                 }
-                _ => {}
+                (false, false) => {}
             }
 
             match (existing.interest.is_writable(), interest.is_writable()) {
@@ -1636,7 +1956,7 @@ mod backend {
                         libc::EVFILT_WRITE,
                         libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                         0,
-                        token.0,
+                        new_reg_id,
                     );
                     rollbacks[count] = Some(build_kevent(
                         fd as libc::uintptr_t,
@@ -1647,20 +1967,20 @@ mod backend {
                     ));
                     count += 1;
                 }
-                (true, true) if token_changed => {
+                (true, true) => {
                     changes[count] = build_kevent(
                         fd as libc::uintptr_t,
                         libc::EVFILT_WRITE,
                         libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                         0,
-                        token.0,
+                        new_reg_id,
                     );
                     rollbacks[count] = Some(build_kevent(
                         fd as libc::uintptr_t,
                         libc::EVFILT_WRITE,
                         libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                         0,
-                        existing.token.0,
+                        existing.reg_id,
                     ));
                     count += 1;
                 }
@@ -1677,11 +1997,11 @@ mod backend {
                         libc::EVFILT_WRITE,
                         libc::EV_ADD | libc::EV_ENABLE | libc::EV_RECEIPT,
                         0,
-                        existing.token.0,
+                        existing.reg_id,
                     ));
                     count += 1;
                 }
-                _ => {}
+                (false, false) => {}
             }
 
             if count > 0 {
@@ -1694,25 +2014,49 @@ mod backend {
                 validate_fd_open(fd)?;
             }
 
-            table.update(fd, RegisteredEntry { token, interest });
+            if existing.reg_id != 0 {
+                regs.by_reg_id.remove(&existing.reg_id);
+            }
+            if new_reg_id != 0 {
+                regs.by_reg_id.insert(new_reg_id, (token, interest));
+            }
+            regs.table.update_in_place(fd, |entry| {
+                entry.token = token;
+                entry.interest = interest;
+                entry.reg_id = new_reg_id;
+            });
             Ok(())
         }
 
         pub(super) fn deregister_raw(&self, fd: RawFd) -> io::Result<()> {
-            let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = table.remove_key(fd) else {
+            let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(entry) = regs.table.remove_key(fd) else {
                 return Ok(());
             };
+            if entry.reg_id != 0 {
+                regs.by_reg_id.remove(&entry.reg_id);
+            }
             self.delete_entry_filters(fd, entry.interest)
         }
 
         pub(super) fn deregister_token(&self, token: ReactorToken) -> io::Result<()> {
-            let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-            let removed = table.remove_token(token);
+            let mut regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+            let removed = regs.table.remove_token(token);
+            let mut first_err: Option<io::Error> = None;
             for (fd, entry) in removed {
-                self.delete_entry_filters(fd, entry.interest)?;
+                if entry.reg_id != 0 {
+                    regs.by_reg_id.remove(&entry.reg_id);
+                }
+                if let Err(err) = self.delete_entry_filters(fd, entry.interest)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
             }
-            Ok(())
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
         }
 
         fn delete_entry_filters(&self, fd: RawFd, interest: ReactorInterest) -> io::Result<()> {
@@ -1754,6 +2098,7 @@ mod backend {
                 .registrations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .table
                 .len();
             // Each registered FD can yield up to two filters (`EVFILT_READ` + `EVFILT_WRITE`).
             let batch_len = registered
@@ -1835,67 +2180,80 @@ mod backend {
                     events: raw_events,
                     coalesce,
                 } = &mut *scratch;
+                coalesce.clear();
 
-                for ev in &raw_events[..n as usize] {
-                    if ev.filter == libc::EVFILT_USER {
-                        saw_waker = true;
-                        continue;
-                    }
+                {
+                    let regs = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+                    for ev in &raw_events[..n as usize] {
+                        if ev.filter == libc::EVFILT_USER {
+                            saw_waker = true;
+                            continue;
+                        }
 
-                    let token = self.extract_token(ev);
-                    let is_eof = (ev.flags & libc::EV_EOF) != 0;
-                    let is_err = (ev.flags & libc::EV_ERROR) != 0;
+                        let reg_id = ev.udata as usize;
+                        let Some(&(token, interest)) = regs.by_reg_id.get(&reg_id) else {
+                            continue;
+                        };
+                        let is_eof = (ev.flags & libc::EV_EOF) != 0;
+                        let is_err = (ev.flags & libc::EV_ERROR) != 0;
 
-                    let mut readable = false;
-                    let mut writable = false;
-                    let mut hangup = false;
-                    let mut error = false;
+                        let mut readable = false;
+                        let mut writable = false;
+                        let mut hangup = false;
+                        let mut error = false;
 
-                    if ev.filter == libc::EVFILT_READ {
-                        if is_err {
-                            error = true;
-                        } else if is_eof {
-                            hangup = true;
-                            if ev.fflags != 0 {
-                                error = true;
+                        if ev.filter == libc::EVFILT_READ {
+                            if !interest.is_readable() {
+                                continue;
                             }
-                            if ev.data > 0 {
+                            if is_err {
+                                error = true;
+                            } else if is_eof {
+                                hangup = true;
+                                if ev.fflags != 0 {
+                                    error = true;
+                                }
+                                if ev.data > 0 {
+                                    readable = true;
+                                }
+                            } else {
                                 readable = true;
                             }
-                        } else {
-                            readable = true;
-                        }
-                    } else if ev.filter == libc::EVFILT_WRITE {
-                        if is_err {
-                            error = true;
-                        } else if is_eof {
-                            hangup = true;
-                            if ev.fflags != 0 {
+                        } else if ev.filter == libc::EVFILT_WRITE {
+                            if !interest.is_writable() {
+                                continue;
+                            }
+                            if is_err {
                                 error = true;
+                            } else if is_eof {
+                                hangup = true;
+                                if ev.fflags != 0 {
+                                    error = true;
+                                }
+                            } else {
+                                writable = true;
                             }
                         } else {
-                            writable = true;
+                            continue;
                         }
-                    } else {
-                        continue;
-                    }
 
-                    if let Some(&idx) = coalesce.get(&token) {
-                        let existing = &mut events[idx];
-                        existing.readable |= readable;
-                        existing.writable |= writable;
-                        existing.hangup |= hangup;
-                        existing.error |= error;
-                    } else {
-                        let idx = events.len();
-                        coalesce.insert(token, idx);
-                        events.push(ReactorEvent {
-                            token,
-                            readable,
-                            writable,
-                            hangup,
-                            error,
-                        });
+                        if let Some(&idx) = coalesce.get(&token) {
+                            let existing = &mut events[idx];
+                            existing.readable |= readable;
+                            existing.writable |= writable;
+                            existing.hangup |= hangup;
+                            existing.error |= error;
+                        } else {
+                            let idx = events.len();
+                            coalesce.insert(token, idx);
+                            events.push(ReactorEvent {
+                                token,
+                                readable,
+                                writable,
+                                hangup,
+                                error,
+                            });
+                        }
                     }
                 }
 
@@ -1904,24 +2262,9 @@ mod backend {
                     *pending = false;
                 }
 
-                return Ok(events.len());
-            }
-        }
-
-        fn extract_token(&self, ev: &libc::kevent) -> ReactorToken {
-            #[cfg(target_pointer_width = "64")]
-            {
-                ReactorToken(ev.udata as usize as u64)
-            }
-            #[cfg(not(target_pointer_width = "64"))]
-            {
-                let fd = ev.ident as RawFd;
-                self.registrations
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&fd)
-                    .map(|e| e.token)
-                    .unwrap_or_else(|| ReactorToken(ev.udata as usize as u64))
+                if !events.is_empty() || saw_waker || deadline.is_expired() {
+                    return Ok(events.len());
+                }
             }
         }
     }
@@ -1938,7 +2281,7 @@ mod backend {
         filter: F,
         flags: Fl,
         fflags: u32,
-        token: u64,
+        udata_id: usize,
     ) -> libc::kevent
     where
         F: Copy,
@@ -1947,33 +2290,33 @@ mod backend {
     {
         let mut ev = zeroed_kevent();
         ev.ident = ident;
-        ev.set_fields(filter, flags, fflags, token);
+        ev.set_fields(filter, flags, fflags, udata_id);
         ev
     }
 
     trait SetKeventFields<F, Fl> {
-        fn set_fields(&mut self, filter: F, flags: Fl, fflags: u32, token: u64);
+        fn set_fields(&mut self, filter: F, flags: Fl, fflags: u32, udata_id: usize);
     }
 
     #[cfg(not(target_os = "netbsd"))]
     impl SetKeventFields<i16, u16> for libc::kevent {
         #[inline]
-        fn set_fields(&mut self, filter: i16, flags: u16, fflags: u32, token: u64) {
+        fn set_fields(&mut self, filter: i16, flags: u16, fflags: u32, udata_id: usize) {
             self.filter = filter;
             self.flags = flags;
             self.fflags = fflags;
-            self.udata = token as usize as *mut libc::c_void;
+            self.udata = udata_id as *mut libc::c_void;
         }
     }
 
     #[cfg(target_os = "netbsd")]
     impl SetKeventFields<u32, u32> for libc::kevent {
         #[inline]
-        fn set_fields(&mut self, filter: u32, flags: u32, fflags: u32, token: u64) {
+        fn set_fields(&mut self, filter: u32, flags: u32, fflags: u32, udata_id: usize) {
             self.filter = filter;
             self.flags = flags;
             self.fflags = fflags;
-            self.udata = token as usize as libc::intptr_t;
+            self.udata = udata_id as *mut libc::c_void;
         }
     }
 
@@ -2074,22 +2417,28 @@ mod backend {
             break rc as usize;
         };
 
-        let mut first_err: Option<io::Error> = None;
-        for (i, receipt) in receipts[..n].iter().enumerate() {
-            if (receipt.flags & libc::EV_ERROR) != 0 && receipt.data != 0 {
-                first_err = Some(io::Error::from_raw_os_error(receipt.data as i32));
-                // Roll back any preceding change in this batch that succeeded.
-                for rollback in rollbacks[..i].iter().flatten() {
-                    let _ = apply_kqueue_changes(kq, &[*rollback], true);
-                }
-                break;
-            }
+        let mut parsed = [(0usize, false, 0i32); 2];
+        for (r_idx, receipt) in receipts[..n].iter().enumerate() {
+            let change_idx = changes
+                .iter()
+                .position(|ch| ch.ident == receipt.ident && ch.filter == receipt.filter)
+                .unwrap_or(r_idx);
+            let is_err = (receipt.flags & libc::EV_ERROR) != 0 && receipt.data != 0;
+            parsed[r_idx] = (change_idx, is_err, receipt.data as i32);
         }
 
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        let (first_errno, succeeded) = classify_kqueue_receipts(&parsed[..n]);
+        if let Some(errno) = first_errno {
+            // Roll back EVERY change in this batch that succeeded (even those after a failure).
+            for (idx, ok) in succeeded.iter().enumerate().take(rollbacks.len()) {
+                if *ok && let Some(rollback) = rollbacks[idx] {
+                    let _ = apply_kqueue_changes(kq, &[rollback], true);
+                }
+            }
+            return Err(io::Error::from_raw_os_error(errno));
         }
+
+        Ok(())
     }
 }
 
@@ -2135,7 +2484,7 @@ mod backend {
 
     use super::{
         PollDeadline, ReactorEvent, ReactorInterest, ReactorToken, RegisteredEntry,
-        RegistrationTable, WsaPollFd,
+        RegistrationTable, WindowsWakeFlags, WsaPollFd,
     };
 
     const POLLRDNORM: i16 = 0x0100;
@@ -2150,13 +2499,6 @@ mod backend {
     unsafe extern "system" {
         fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
         fn WSAGetLastError() -> i32;
-    }
-
-    #[derive(Default)]
-    struct WindowsWakeFlags {
-        user_woken: bool,
-        reconfigure: bool,
-        signaled: bool,
     }
 
     struct WindowsWakerInner {
@@ -2174,29 +2516,12 @@ mod backend {
                 return Ok(());
             };
             let mut flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
-            if is_user_wake {
-                if flags.user_woken && flags.signaled {
-                    return Ok(());
-                }
-                flags.user_woken = true;
-            } else {
-                flags.reconfigure = true;
-            }
-            if flags.signaled {
-                return Ok(());
-            }
-            match sock.send(&[1u8]) {
-                Ok(_) => {
-                    flags.signaled = true;
-                    Ok(())
-                }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    // Socket buffer is already full, meaning a wakeup packet is already queued.
-                    flags.signaled = true;
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
+            flags.signal_with(is_user_wake, || sock.send(&[1u8]))
+        }
+
+        fn take_unsignaled(&self) -> (bool, bool) {
+            let mut flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
+            flags.take_unsignaled()
         }
 
         fn drain(&self) -> io::Result<(bool, bool)> {
@@ -2214,12 +2539,7 @@ mod backend {
                     Err(err) => return Err(err),
                 }
             }
-            let was_user = flags.user_woken;
-            let was_reconf = flags.reconfigure;
-            flags.user_woken = false;
-            flags.reconfigure = false;
-            flags.signaled = false;
-            Ok((was_user, was_reconf))
+            Ok(flags.clear_after_drain())
         }
     }
 
@@ -2251,7 +2571,7 @@ mod backend {
         /// Cached raw `SOCKET` handle for the wakeup UDP socket, valid for the lifetime of `&self`.
         waker_raw: usize,
         waker: Arc<WindowsWakerInner>,
-        registrations: Mutex<RegistrationTable<usize>>,
+        registrations: Mutex<RegistrationTable<usize, RegisteredEntry>>,
         poll_scratch: Mutex<WindowsPollScratch>,
         polling: AtomicBool,
     }
@@ -2310,7 +2630,11 @@ mod backend {
                 }
                 table.insert(key, RegisteredEntry { token, interest });
             }
-            self.notify_if_polling();
+            if let Err(err) = self.notify_if_polling() {
+                let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = table.remove_key(key);
+                return Err(err);
+            }
             Ok(())
         }
 
@@ -2321,17 +2645,21 @@ mod backend {
             interest: ReactorInterest,
         ) -> io::Result<()> {
             let key = raw_socket_to_usize(raw_socket)?;
-            {
+            let prev = {
                 let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
-                if !table.contains_key(&key) {
+                let Some(prev) = table.update(key, RegisteredEntry { token, interest }) else {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         "socket is not registered in reactor",
                     ));
-                }
-                table.update(key, RegisteredEntry { token, interest });
+                };
+                prev
+            };
+            if let Err(err) = self.notify_if_polling() {
+                let mut table = self.registrations.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = table.update(key, prev);
+                return Err(err);
             }
-            self.notify_if_polling();
             Ok(())
         }
 
@@ -2342,7 +2670,7 @@ mod backend {
                 table.remove_key(key).is_some()
             };
             if removed {
-                self.notify_if_polling();
+                self.notify_if_polling()?;
             }
             Ok(())
         }
@@ -2353,16 +2681,17 @@ mod backend {
                 !table.remove_token(token).is_empty()
             };
             if removed {
-                self.notify_if_polling();
+                self.notify_if_polling()?;
             }
             Ok(())
         }
 
         #[inline]
-        fn notify_if_polling(&self) {
+        fn notify_if_polling(&self) -> io::Result<()> {
             if self.polling.load(Ordering::SeqCst) {
-                let _ = self.waker.signal(false);
+                self.waker.signal(false)?;
             }
+            Ok(())
         }
 
         pub(super) fn poll(
@@ -2414,6 +2743,14 @@ mod backend {
                         });
                         scratch.tokens.push(entry.token);
                     }
+                }
+
+                let (unsig_user, unsig_reconf) = self.waker.take_unsignaled();
+                if unsig_user {
+                    return Ok(0);
+                }
+                if unsig_reconf {
+                    continue;
                 }
 
                 let fds_len = u32::try_from(scratch.poll_fds.len()).map_err(|_| {
@@ -2629,13 +2966,10 @@ mod tests {
 
     #[test]
     fn registration_table_handles_unique_and_shared_tokens() {
-        let mut table = RegistrationTable::<u32>::new();
+        let mut table = RegistrationTable::<u32, RegisteredEntry>::new();
         let mk = |tok: u64, interest: ReactorInterest| RegisteredEntry {
             token: ReactorToken(tok),
-            #[cfg(not(target_os = "linux"))]
             interest,
-            #[cfg(target_os = "linux")]
-            active_in_kernel: !interest.is_empty(),
         };
 
         table.insert(10, mk(1, ReactorInterest::READABLE));
@@ -2645,7 +2979,9 @@ mod tests {
 
         // Reassign handle 20 from token 1 to token 3.
         table.update(20, mk(3, ReactorInterest::BOTH));
-        assert_eq!(table.get(&20).unwrap().token, ReactorToken(3));
+        let updated = table.get(&20).unwrap();
+        assert_eq!(updated.token, ReactorToken(3));
+        assert_eq!(updated.interest, ReactorInterest::BOTH);
 
         // Removing token 1 should remove only handle 10 now.
         let removed_1 = table.remove_token(ReactorToken(1));
@@ -2663,6 +2999,85 @@ mod tests {
         assert_eq!(removed_3.len(), 1);
         assert_eq!(removed_3[0].0, 20);
         assert_eq!(table.len(), 0);
+    }
+
+    #[test]
+    fn kqueue_receipt_classifier_rolls_back_all_successful_changes_even_after_first_error() {
+        // Change 0 fails with EBADF while change 1 succeeds: change 1 MUST be marked for rollback.
+        let (err, succeeded) = classify_kqueue_receipts(&[(0, true, 9), (1, false, 0)]);
+        assert_eq!(err, Some(9));
+        assert_eq!(succeeded, [false, true]);
+
+        // Change 0 succeeds while change 1 fails: change 0 MUST be marked for rollback.
+        let (err2, succeeded2) = classify_kqueue_receipts(&[(0, false, 0), (1, true, 22)]);
+        assert_eq!(err2, Some(22));
+        assert_eq!(succeeded2, [true, false]);
+
+        // Out-of-order receipt indices still map accurately.
+        let (err3, succeeded3) = classify_kqueue_receipts(&[(1, true, 2), (0, false, 0)]);
+        assert_eq!(err3, Some(2));
+        assert_eq!(succeeded3, [true, false]);
+
+        // All succeed -> no error.
+        let (err4, succeeded4) = classify_kqueue_receipts(&[(0, false, 0), (1, false, 0)]);
+        assert_eq!(err4, None);
+        assert_eq!(succeeded4, [true, true]);
+    }
+
+    #[test]
+    fn windows_wake_flags_never_sets_signaled_on_would_block_and_retries_cleanly() {
+        let mut flags = WindowsWakeFlags::default();
+
+        // Persistent WouldBlock MUST propagate error and keep `signaled == false`.
+        let err = flags
+            .signal_with(true, || Err(io::Error::from(io::ErrorKind::WouldBlock)))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            !flags.signaled,
+            "WSAEWOULDBLOCK must never falsely mark waker as signaled"
+        );
+        assert!(flags.user_woken);
+
+        // Subsequent wake retries `send` (was not permanently wedged!) and succeeds after 2
+        // transient WouldBlock responses.
+        let mut attempts = 0usize;
+        flags
+            .signal_with(true, || {
+                attempts += 1;
+                if attempts <= 2 {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                } else {
+                    Ok(1)
+                }
+            })
+            .expect("retry after transient WouldBlock must succeed");
+        assert_eq!(attempts, 3);
+        assert!(flags.signaled);
+
+        // Coalesced wake while already signaled does not send again.
+        let mut extra_sends = 0usize;
+        flags
+            .signal_with(true, || {
+                extra_sends += 1;
+                Ok(1)
+            })
+            .unwrap();
+        assert_eq!(extra_sends, 0);
+
+        // Drain clears all flags.
+        assert_eq!(flags.clear_after_drain(), (true, false));
+        assert!(!flags.signaled);
+        assert!(!flags.user_woken);
+
+        // Unsignaled reconfigure recorded on WouldBlock is immediately observed by `take_unsignaled`.
+        let err2 = flags
+            .signal_with(false, || Err(io::Error::from(io::ErrorKind::WouldBlock)))
+            .unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::WouldBlock);
+        assert!(!flags.signaled);
+        assert_eq!(flags.take_unsignaled(), (false, true));
+        assert_eq!(flags.take_unsignaled(), (false, false));
     }
 
     #[test]
