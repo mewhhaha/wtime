@@ -177,7 +177,7 @@ struct ActiveTimer {
 
 enum ReactorBackend {
     Os {
-        reactor: OsReactor,
+        reactor: Box<OsReactor>,
         waker: ReactorWaker,
     },
     Fallback {
@@ -218,7 +218,10 @@ impl ReactorHub {
         let backend = match OsReactor::new() {
             Ok(reactor) => {
                 let waker = reactor.waker();
-                ReactorBackend::Os { reactor, waker }
+                ReactorBackend::Os {
+                    reactor: Box::new(reactor),
+                    waker,
+                }
             }
             Err(err) => ReactorBackend::Fallback {
                 cvar: Condvar::new(),
