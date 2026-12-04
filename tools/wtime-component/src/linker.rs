@@ -399,3 +399,527 @@ pub(crate) fn func_types_compatible(
             .all(|((_, ta), (_, tb))| val_types_compatible(ta, tb))
         && opt_val_compatible(actual.result.as_ref(), expected.result.as_ref())
 }
+
+// -----------------------------------------------------------------------------
+// Component Model SemVer Interface Resolution
+// -----------------------------------------------------------------------------
+
+/// Parsed Component Model SemVer 2.0.0 version (`MAJOR.MINOR.PATCH[-prerelease][+build]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SemVer<'a> {
+    /// Major version number.
+    pub major: u64,
+    /// Minor version number.
+    pub minor: u64,
+    /// Patch version number.
+    pub patch: u64,
+    /// Optional pre-release tag (without leading `-`).
+    pub pre: Option<&'a str>,
+    /// Optional build metadata (without leading `+`).
+    pub build: Option<&'a str>,
+}
+
+fn parse_semver_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn valid_prerelease(pre: &str) -> bool {
+    if pre.is_empty() {
+        return false;
+    }
+    pre.split('.').all(|ident| {
+        if ident.is_empty()
+            || !ident
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        let all_digits = ident.bytes().all(|b| b.is_ascii_digit());
+        !(all_digits && ident.len() > 1 && ident.starts_with('0'))
+    })
+}
+
+fn valid_build_metadata(build: &str) -> bool {
+    if build.is_empty() {
+        return false;
+    }
+    build.split('.').all(|ident| {
+        !ident.is_empty()
+            && ident
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+impl<'a> SemVer<'a> {
+    /// Parses a strict SemVer 2.0.0 version string (`MAJOR.MINOR.PATCH[-pre][+build]`).
+    pub fn parse(s: &'a str) -> Option<Self> {
+        let (without_build, build) = match s.split_once('+') {
+            Some((rest, b)) => {
+                if !valid_build_metadata(b) {
+                    return None;
+                }
+                (rest, Some(b))
+            }
+            None => (s, None),
+        };
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => {
+                if !valid_prerelease(p) {
+                    return None;
+                }
+                (c, Some(p))
+            }
+            None => (without_build, None),
+        };
+        let mut parts = core.split('.');
+        let major = parse_semver_u64(parts.next()?)?;
+        let minor = parse_semver_u64(parts.next()?)?;
+        let patch = parse_semver_u64(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            major,
+            minor,
+            patch,
+            pre,
+            build,
+        })
+    }
+
+    /// Returns `true` if `self` and `other` belong to the same Component Model SemVer
+    /// compatibility range:
+    /// - `X.Y.Z` (`X >= 1`) matches `X.*.*`
+    /// - `0.Y.Z` (`Y >= 1`) matches `0.Y.*`
+    /// - `0.0.Z` matches only exact `0.0.Z`
+    /// - Pre-release versions match only exact `(major, minor, patch, pre)`.
+    pub fn is_compatible_with(&self, other: &Self) -> bool {
+        if self.pre.is_some() || other.pre.is_some() {
+            return self.major == other.major
+                && self.minor == other.minor
+                && self.patch == other.patch
+                && self.pre == other.pre;
+        }
+        if self.major >= 1 {
+            self.major == other.major
+        } else if self.minor >= 1 {
+            other.major == 0 && self.minor == other.minor
+        } else {
+            other.major == 0 && other.minor == 0 && self.patch == other.patch
+        }
+    }
+}
+
+/// Splits a versioned Component Model interface name (`ns:pkg/iface@MAJOR.MINOR.PATCH...`) into
+/// its unversioned prefix and parsed [`SemVer`].
+///
+/// Returns `None` for unversioned names or malformed SemVer suffixes.
+pub fn split_versioned_interface(name: &str) -> Option<(&str, SemVer<'_>)> {
+    let (prefix, ver_str) = name.split_once('@')?;
+    if prefix.is_empty() {
+        return None;
+    }
+    let ver = SemVer::parse(ver_str)?;
+    Some((prefix, ver))
+}
+
+/// Returns `true` if two Component Model interface names match either identically or via
+/// SemVer-compatible versions sharing the exact same `ns:pkg/iface` prefix.
+pub fn semver_interfaces_compatible(requested: &str, candidate: &str) -> bool {
+    if requested == candidate {
+        return true;
+    }
+    let (Some((req_prefix, req_ver)), Some((cand_prefix, cand_ver))) = (
+        split_versioned_interface(requested),
+        split_versioned_interface(candidate),
+    ) else {
+        return false;
+    };
+    req_prefix == cand_prefix && req_ver.is_compatible_with(&cand_ver)
+}
+
+/// Looks up `name` in `map` using exact match first, then falling back to the highest
+/// SemVer-compatible registered interface whose value satisfies `predicate`.
+///
+/// Unversioned names only match exact keys and never fall back to versioned entries (and vice
+/// versa).
+pub fn lookup_semver_compatible_by<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    name: &str,
+    mut predicate: impl FnMut(&V) -> bool,
+) -> Option<(&'a str, &'a V)> {
+    if let Some((k, v)) = map.get_key_value(name)
+        && predicate(v)
+    {
+        return Some((k.as_str(), v));
+    }
+    let (req_prefix, req_ver) = split_versioned_interface(name)?;
+    let search_prefix = &name[..req_prefix.len() + 1];
+    let mut best: Option<(SemVer<'a>, &'a str, &'a V)> = None;
+    for (k, v) in map.range::<str, _>((
+        std::ops::Bound::Included(search_prefix),
+        std::ops::Bound::Unbounded,
+    )) {
+        if !k.starts_with(search_prefix) {
+            break;
+        }
+        if !predicate(v) {
+            continue;
+        }
+        let Some((cand_prefix, cand_ver)) = split_versioned_interface(k) else {
+            continue;
+        };
+        if cand_prefix != req_prefix || !req_ver.is_compatible_with(&cand_ver) {
+            continue;
+        }
+        let is_higher = match &best {
+            None => true,
+            Some((best_ver, _, _)) => {
+                (cand_ver.major, cand_ver.minor, cand_ver.patch)
+                    > (best_ver.major, best_ver.minor, best_ver.patch)
+            }
+        };
+        if is_higher {
+            best = Some((cand_ver, k.as_str(), v));
+        }
+    }
+    best.map(|(_, k, v)| (k, v))
+}
+
+/// Looks up `name` in `map` using exact match first, then falling back to the highest
+/// SemVer-compatible registered key.
+pub fn lookup_semver_compatible<'a, V>(
+    map: &'a BTreeMap<String, V>,
+    name: &str,
+) -> Option<(&'a str, &'a V)> {
+    lookup_semver_compatible_by(map, name, |_| true)
+}
+
+#[cfg(test)]
+mod semver_tests {
+    use super::*;
+
+    #[test]
+    fn semver_compatibility_rules() {
+        assert!(semver_interfaces_compatible(
+            "wasi:io/poll@0.2.12",
+            "wasi:io/poll@0.2.0"
+        ));
+        assert!(semver_interfaces_compatible(
+            "wasi:io/poll@0.2.0",
+            "wasi:io/poll@0.2.12"
+        ));
+        assert!(semver_interfaces_compatible(
+            "demo:math/ops@1.0.0",
+            "demo:math/ops@1.9.4"
+        ));
+        assert!(semver_interfaces_compatible(
+            "demo:math/ops@1.9.4",
+            "demo:math/ops@1.0.0"
+        ));
+        assert!(semver_interfaces_compatible(
+            "demo:math/ops@0.0.1",
+            "demo:math/ops@0.0.1"
+        ));
+        assert!(semver_interfaces_compatible(
+            "wasi:clocks/monotonic-clock@0.3.0-rc-2026-03-15",
+            "wasi:clocks/monotonic-clock@0.3.0-rc-2026-03-15"
+        ));
+
+        // Incompatible ranges MUST be rejected.
+        assert!(!semver_interfaces_compatible(
+            "wasi:io/poll@0.2.0",
+            "wasi:io/poll@0.3.0"
+        ));
+        assert!(!semver_interfaces_compatible(
+            "wasi:io/poll@0.2.0",
+            "wasi:io/poll@1.0.0"
+        ));
+        assert!(!semver_interfaces_compatible(
+            "demo:math/ops@1.0.0",
+            "demo:math/ops@2.0.0"
+        ));
+        assert!(!semver_interfaces_compatible(
+            "demo:math/ops@0.0.1",
+            "demo:math/ops@0.0.2"
+        ));
+        assert!(!semver_interfaces_compatible(
+            "wasi:io/poll@0.2.0",
+            "wasi:io/poll@0.2.0-rc.1"
+        ));
+        assert!(!semver_interfaces_compatible(
+            "wasi:clocks/monotonic-clock@0.3.0-rc-2026-03-15",
+            "wasi:clocks/monotonic-clock@0.3.0-rc-2026-03-16"
+        ));
+        // Unversioned never matches versioned and vice versa.
+        assert!(!semver_interfaces_compatible(
+            "wasi:io/poll",
+            "wasi:io/poll@0.2.0"
+        ));
+        assert!(!semver_interfaces_compatible(
+            "wasi:io/poll@0.2.0",
+            "wasi:io/poll"
+        ));
+        // Different interface prefix never matches.
+        assert!(!semver_interfaces_compatible(
+            "wasi:io/poll@0.2.0",
+            "wasi:io/streams@0.2.0"
+        ));
+    }
+
+    #[test]
+    fn semver_lookup_prefers_exact_then_highest_compatible() {
+        let mut map = BTreeMap::new();
+        map.insert("wasi:io/poll@0.2.0".to_owned(), 20);
+        map.insert("wasi:io/poll@0.2.12".to_owned(), 212);
+        map.insert("wasi:io/poll@0.2.5".to_owned(), 25);
+        map.insert("wasi:io/poll@0.3.0".to_owned(), 30);
+        map.insert("wasi:io/poll@1.0.0".to_owned(), 100);
+        map.insert("wasi:io/poll@1.4.2".to_owned(), 142);
+        map.insert("wasi:io/poll@2.0.0".to_owned(), 200);
+
+        // Exact match wins over higher compatible versions.
+        assert_eq!(
+            lookup_semver_compatible(&map, "wasi:io/poll@0.2.5"),
+            Some(("wasi:io/poll@0.2.5", &25))
+        );
+        // Non-exact 0.2.x selects highest compatible 0.2.12 (NOT 0.3.0 or 1.x).
+        assert_eq!(
+            lookup_semver_compatible(&map, "wasi:io/poll@0.2.8"),
+            Some(("wasi:io/poll@0.2.12", &212))
+        );
+        // Non-exact 1.x selects highest compatible 1.4.2 (NOT 2.0.0).
+        assert_eq!(
+            lookup_semver_compatible(&map, "wasi:io/poll@1.1.0"),
+            Some(("wasi:io/poll@1.4.2", &142))
+        );
+        // Unregistered incompatible minor/major returns None.
+        assert_eq!(lookup_semver_compatible(&map, "wasi:io/poll@0.4.0"), None);
+        assert_eq!(lookup_semver_compatible(&map, "wasi:io/poll@3.0.0"), None);
+        assert_eq!(lookup_semver_compatible(&map, "wasi:io/poll"), None);
+    }
+
+    fn push_leb(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        push_leb(out, s.len() as u32);
+        out.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_sec(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_leb(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    fn build_interp_semver_comp(import_iface: &str, export_iface: &str) -> Vec<u8> {
+        let mut core = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        push_sec(&mut core, 1, &[1, 0x60, 2, 0x7f, 0x7f, 1, 0x7f]);
+        {
+            let mut p = vec![1];
+            push_str(&mut p, "env");
+            push_str(&mut p, "add");
+            p.push(0x00);
+            p.push(0x00);
+            push_sec(&mut core, 2, &p);
+        }
+        push_sec(&mut core, 3, &[1, 0]);
+        {
+            let mut p = vec![1];
+            push_str(&mut p, "compute");
+            p.push(0x00);
+            p.push(0x01);
+            push_sec(&mut core, 7, &p);
+        }
+        {
+            let body = vec![0x00, 0x20, 0x00, 0x20, 0x01, 0x10, 0x00, 0x0b];
+            let mut p = vec![1];
+            push_leb(&mut p, body.len() as u32);
+            p.extend_from_slice(&body);
+            push_sec(&mut core, 10, &p);
+        }
+
+        let mut comp = crate::binary::COMPONENT_HEADER.to_vec();
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 2);
+            p.push(0x42);
+            push_leb(&mut p, 2);
+            p.push(0x01);
+            p.push(0x40);
+            push_leb(&mut p, 2);
+            push_str(&mut p, "a");
+            p.push(0x79);
+            push_str(&mut p, "b");
+            p.push(0x79);
+            p.push(0x00);
+            p.push(0x79);
+            p.push(0x04);
+            p.push(0x00);
+            push_str(&mut p, "add");
+            p.push(0x01);
+            push_leb(&mut p, 0);
+            p.push(0x40);
+            push_leb(&mut p, 2);
+            push_str(&mut p, "a");
+            p.push(0x79);
+            push_str(&mut p, "b");
+            p.push(0x79);
+            p.push(0x00);
+            p.push(0x79);
+            push_sec(&mut comp, 7, &p);
+        }
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            push_str(&mut p, import_iface);
+            p.push(0x05);
+            push_leb(&mut p, 0);
+            push_sec(&mut comp, 10, &p);
+        }
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x01);
+            p.push(0x00);
+            push_leb(&mut p, 0);
+            push_str(&mut p, "add");
+            push_sec(&mut comp, 6, &p);
+        }
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x01);
+            p.push(0x00);
+            push_leb(&mut p, 0);
+            push_leb(&mut p, 0);
+            push_sec(&mut comp, 8, &p);
+        }
+        push_sec(&mut comp, 1, &core);
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 2);
+            p.push(0x01);
+            push_leb(&mut p, 1);
+            push_str(&mut p, "add");
+            p.push(0x00);
+            push_leb(&mut p, 0);
+            p.push(0x00);
+            push_leb(&mut p, 0);
+            push_leb(&mut p, 1);
+            push_str(&mut p, "env");
+            p.push(0x12);
+            push_leb(&mut p, 0);
+            push_sec(&mut comp, 2, &p);
+        }
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            p.push(0x00);
+            p.push(0x01);
+            push_leb(&mut p, 1);
+            push_str(&mut p, "compute");
+            push_sec(&mut comp, 6, &p);
+        }
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            p.push(0x00);
+            push_leb(&mut p, 1);
+            push_leb(&mut p, 0);
+            push_leb(&mut p, 1);
+            push_sec(&mut comp, 8, &p);
+        }
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x01);
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            push_str(&mut p, "compute");
+            p.push(0x01);
+            push_leb(&mut p, 1);
+            push_sec(&mut comp, 5, &p);
+        }
+        {
+            let mut p = Vec::new();
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            push_str(&mut p, export_iface);
+            p.push(0x05);
+            push_leb(&mut p, 1);
+            p.push(0x00);
+            push_sec(&mut comp, 11, &p);
+        }
+        comp
+    }
+
+    #[test]
+    fn interpreter_linker_and_instance_semver_resolution() {
+        let engine = Engine::new(wtime_runtime::Config::default()).unwrap();
+        let mut linker = ComponentLinker::new(&engine);
+        let add_ty = ComponentFuncType::new(
+            vec![("a".into(), ValType::U32), ("b".into(), ValType::U32)],
+            Some(ValType::U32),
+        );
+        linker
+            .instance("demo:calc/ops@0.2.0")
+            .func("add", add_ty, |_ctx, args| {
+                let (ComponentVal::U32(a), ComponentVal::U32(b)) = (&args[0], &args[1]) else {
+                    unreachable!();
+                };
+                Ok(Some(ComponentVal::U32(a + b)))
+            })
+            .unwrap();
+
+        let ok_comp = Component::from_binary(&build_interp_semver_comp(
+            "demo:calc/ops@0.2.12",
+            "demo:calc/out@0.2.12",
+        ))
+        .unwrap();
+        let mut store = Store::new(&engine);
+        let inst = linker.instantiate(&mut store, &ok_comp).unwrap();
+        assert_eq!(
+            inst.call_interface(
+                &mut store,
+                "demo:calc/out@0.2.0",
+                "compute",
+                &[ComponentVal::U32(19), ComponentVal::U32(23)],
+            )
+            .unwrap(),
+            Some(ComponentVal::U32(42))
+        );
+        assert!(
+            inst.get_interface_func("demo:calc/out@0.3.0", "compute")
+                .is_err()
+        );
+
+        let bad_comp = Component::from_binary(&build_interp_semver_comp(
+            "demo:calc/ops@0.3.0",
+            "demo:calc/out@0.3.0",
+        ))
+        .unwrap();
+        assert!(linker.instantiate(&mut store, &bad_comp).is_err());
+    }
+}

@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex};
 use wtime_aot_host::{
     AsContext, AsContextMut, Engine, Module, Result, StoreContext, StoreContextMut,
 };
+pub use wtime_component::linker::{
+    SemVer, lookup_semver_compatible, lookup_semver_compatible_by, semver_interfaces_compatible,
+    split_versioned_interface,
+};
 use wtime_component::{
     ComponentError, ComponentFuncType, ComponentLimits, ComponentResult, ComponentType,
     ComponentVal, ResourceTable, ResourceTypeId, ValType, fresh_resource_type_id,
@@ -20,7 +24,10 @@ use crate::async_canon::{
 use crate::async_rt::{
     AsyncCoreLowerer, NativeAsyncHostCallContext, NativeAsyncHostCallback, make_async_core_lowerer,
 };
-use crate::instance::{NativeComponent, NativeComponentInstance, instantiate_with_linker};
+use crate::instance::{
+    NativeComponent, NativeComponentInstance, NativeComponentInstancePre,
+    instantiate_pre_with_linker, instantiate_with_linker,
+};
 use crate::resource::{NativeResourceDestructor, component_err};
 
 /// Context passed to every host component function registered on a [`NativeComponentLinker`].
@@ -520,6 +527,21 @@ impl<T: 'static> NativeComponentLinker<T> {
         }
         self.core_modules.insert(name, module);
         Ok(self)
+    }
+
+    /// Pre-validates `component` against this linker's current host bindings and returns a
+    /// cheaply cloneable [`NativeComponentInstancePre<T>`] template.
+    ///
+    /// Engine compatibility and all component imports (including SemVer-compatible interface
+    /// resolution and structural/nominal type checking) are validated once upfront. Subsequent
+    /// calls to [`NativeComponentInstancePre::instantiate`] reuse the snapshotted bindings with
+    /// zero re-linking overhead, and later mutations to this linker do not affect the returned
+    /// template.
+    pub fn instantiate_pre(
+        &self,
+        component: &NativeComponent,
+    ) -> Result<NativeComponentInstancePre<T>> {
+        instantiate_pre_with_linker(self, component)
     }
 
     /// Instantiates a compiled [`NativeComponent`] into `store`, resolving all imports from this

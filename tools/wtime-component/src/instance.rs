@@ -27,6 +27,7 @@ use crate::canon::{
 };
 use crate::linker::{
     ComponentLinker, HostCallContext, HostFunc, HostInstance, func_types_compatible,
+    lookup_semver_compatible, lookup_semver_compatible_by,
 };
 use crate::resource::{
     ActiveCallScope, CallBorrowScope, ResourceDestructor, ResourceTable, fresh_resource_type_id,
@@ -206,34 +207,50 @@ pub struct ComponentInstanceBag {
 }
 
 impl ComponentInstanceBag {
-    /// Looks up a named export inside this instance bag.
+    /// Looks up a named export inside this instance bag, falling back to the highest
+    /// SemVer-compatible versioned export when no exact match exists.
     pub fn get(&self, name: &str) -> Option<&ComponentExport> {
-        self.exports.get(name)
+        lookup_semver_compatible(&self.exports, name).map(|(_, v)| v)
     }
 
-    /// Looks up an exported component function by name.
+    /// Looks up an exported component function by name, using SemVer-compatible lookup for
+    /// versioned names.
     pub fn get_func(&self, name: &str) -> Option<&ComponentFunc> {
-        match self.exports.get(name) {
-            Some(ComponentExport::Func(f)) => Some(f),
+        lookup_semver_compatible_by(&self.exports, name, |v| {
+            matches!(v, ComponentExport::Func(_))
+        })
+        .and_then(|(_, v)| match v {
+            ComponentExport::Func(f) => Some(f),
             _ => None,
-        }
+        })
     }
 
-    /// Looks up an exported nested instance by name.
+    /// Looks up an exported nested instance by name, using SemVer-compatible lookup for
+    /// versioned interface names (e.g., `wasi:cli/run@0.2.0` matches `wasi:cli/run@0.2.12`).
     pub fn get_instance(&self, name: &str) -> Option<&ComponentInstanceBag> {
-        match self.exports.get(name) {
-            Some(ComponentExport::Instance(i)) => Some(i),
+        lookup_semver_compatible_by(&self.exports, name, |v| {
+            matches!(v, ComponentExport::Instance(_))
+        })
+        .and_then(|(_, v)| match v {
+            ComponentExport::Instance(i) => Some(i),
             _ => None,
-        }
+        })
     }
 
     /// Looks up an exported nominal resource type ID by name.
     pub fn get_resource_type(&self, name: &str) -> Option<ResourceTypeId> {
-        match self.exports.get(name) {
-            Some(ComponentExport::ResourceType(id)) => Some(*id),
-            Some(ComponentExport::Type(ComponentType::Resource(id))) => Some(*id),
+        lookup_semver_compatible_by(&self.exports, name, |v| {
+            matches!(
+                v,
+                ComponentExport::ResourceType(_)
+                    | ComponentExport::Type(ComponentType::Resource(_))
+            )
+        })
+        .and_then(|(_, v)| match v {
+            ComponentExport::ResourceType(id) => Some(*id),
+            ComponentExport::Type(ComponentType::Resource(id)) => Some(*id),
             _ => None,
-        }
+        })
     }
 
     /// Lists all export names in lexicographical order.
@@ -308,6 +325,21 @@ impl ComponentInstance {
         func.call(store, &self.resources, args)
     }
 
+    /// Looks up a function exported inside a named interface instance (e.g. `wasi:cli/run@0.2.0`,
+    /// `"run"`), using Component Model SemVer-compatible interface lookup.
+    pub fn get_interface_func(
+        &self,
+        interface: &str,
+        func_name: &str,
+    ) -> ComponentResult<&ComponentFunc> {
+        let iface = self.get_instance(interface)?;
+        iface.get_func(func_name).ok_or_else(|| {
+            ComponentError::link(format!(
+                "unknown function '{func_name}' on exported interface '{interface}'"
+            ))
+        })
+    }
+
     /// Invokes a function exported inside a named interface instance (e.g. `wasi:cli/run@0.2.0`, `"run"`).
     pub fn call_interface(
         &self,
@@ -316,15 +348,7 @@ impl ComponentInstance {
         func_name: &str,
         args: &[ComponentVal],
     ) -> ComponentResult<Option<ComponentVal>> {
-        let iface = self.get_instance(interface)?;
-        let func = iface
-            .get_func(func_name)
-            .ok_or_else(|| {
-                ComponentError::link(format!(
-                    "unknown function '{func_name}' on exported interface '{interface}'"
-                ))
-            })?
-            .clone();
+        let func = self.get_interface_func(interface, func_name)?.clone();
         func.call(store, &self.resources, args)
     }
 
@@ -705,12 +729,13 @@ fn eval_component(
             }
             DecodedSection::Imports(imp_list) => {
                 for imp in imp_list {
-                    let binding = imports.get(&imp.name.name).ok_or_else(|| {
-                        ComponentError::link(format!(
-                            "missing component import '{}'",
-                            imp.name.name
-                        ))
-                    })?;
+                    let (_, binding) = lookup_semver_compatible(imports, &imp.name.name)
+                        .ok_or_else(|| {
+                            ComponentError::link(format!(
+                                "missing component import '{}'",
+                                imp.name.name
+                            ))
+                        })?;
                     apply_import(&mut scope, outer, &imp.name.name, imp.desc, binding)?;
                 }
             }
@@ -1043,7 +1068,7 @@ fn eval_alias(alias: &Alias, scope: &mut EvalScope, outer: &[EvalScope]) -> Comp
             let bag = scope.instances.get(*instance as usize).ok_or_else(|| {
                 ComponentError::link(format!("component instance {instance} out of bounds"))
             })?;
-            let exp = bag.exports.get(name).ok_or_else(|| {
+            let exp = bag.get(name).ok_or_else(|| {
                 ComponentError::link(format!(
                     "component instance {instance} has no export '{name}'"
                 ))

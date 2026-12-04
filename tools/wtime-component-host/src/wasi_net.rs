@@ -1833,6 +1833,7 @@ pub(crate) fn register_wasi_sockets<T: 'static>(
     // 3. wasi:sockets/tcp-create-socket@0.2.0
     {
         let inst = linker.instance(WASI_SOCKETS_TCP_CREATE_SOCKET);
+        inst.resource("network", st.network, NativeResourceDestructor::None)?;
         inst.resource("tcp-socket", st.tcp_socket, NativeResourceDestructor::None)?;
         inst.ty("ip-address-family", ComponentType::Val(fam_ty.clone()));
         inst.ty("error-code", ComponentType::Val(err_ty.clone()));
@@ -1876,6 +1877,7 @@ pub(crate) fn register_wasi_sockets<T: 'static>(
     // 5. wasi:sockets/udp-create-socket@0.2.0
     {
         let inst = linker.instance(WASI_SOCKETS_UDP_CREATE_SOCKET);
+        inst.resource("network", st.network, NativeResourceDestructor::None)?;
         inst.resource("udp-socket", st.udp_socket, NativeResourceDestructor::None)?;
         inst.ty("ip-address-family", ComponentType::Val(fam_ty.clone()));
         inst.ty("error-code", ComponentType::Val(err_ty.clone()));
@@ -1935,6 +1937,7 @@ fn register_tcp_interface<T: 'static>(
     let fam_ty = ip_address_family_type();
     let sock_addr_ty = ip_socket_address_type();
     let shutdown_ty = shutdown_type_enum();
+    inst.ty("duration", ComponentType::Val(ValType::U64));
     inst.ty("error-code", ComponentType::Val(err_ty.clone()));
     inst.ty("ip-address-family", ComponentType::Val(fam_ty.clone()));
     inst.ty(

@@ -4152,7 +4152,8 @@ fn register_io_streams_remaining<T: 'static>(
                 let len = expect_u64(args.get(2))?;
 
                 let (dst_fd_opt, dst_tcp_opt, dst_closed) = ctx.with_resources(|res| {
-                    let s = res.get_payload::<WasiOutputStream>(out_ty, dst_h.table_id)?;
+                    let s = res.get_payload_mut::<WasiOutputStream>(out_ty, dst_h.table_id)?;
+                    s.set_write_permit(0);
                     let tcp = match s {
                         WasiOutputStream::Tcp { stream, .. } => Some(Arc::clone(stream)),
                         _ => None,
@@ -4683,6 +4684,24 @@ fn output_stream_write_raw<T: 'static>(
                 return Ok(Err(stream_closed_val()));
             }
             if bytes.is_empty() {
+                if blocking {
+                    match stream.flush_blocking(io_timeout) {
+                        Ok(()) => return Ok(Ok(())),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::ConnectionReset
+                            ) =>
+                        {
+                            return Ok(Err(stream_closed_val()));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                            return Ok(Err(make_stream_failed(ctx, err_ty, Errno::TimedOut)?));
+                        }
+                        Err(_) => return Ok(Err(make_stream_failed(ctx, err_ty, Errno::Io)?)),
+                    }
+                }
                 return Ok(Ok(()));
             }
             let res = if blocking {
@@ -5216,28 +5235,50 @@ fn register_cli<T: 'static>(
         )?;
     }
 
-    // wasi:cli/exit@0.2.0
+    // wasi:cli/exit@0.2.0 (including additive 0.2.12 `exit-with-code`)
     {
         let exit = linker.instance(WASI_CLI_EXIT);
-        let fac = Arc::clone(factory);
-        exit.func(
-            "exit",
-            ComponentFuncType::new(vec![("status".into(), ValType::result(None, None))], None),
-            move |ctx, args| {
-                let code = match args.first() {
-                    Some(ComponentVal::Result(Ok(_))) => 0,
-                    Some(ComponentVal::Result(Err(_))) => 1,
-                    _ => {
-                        return Err(component_err(ComponentError::canon(
-                            "exit expected result<_, _>",
-                        )));
-                    }
-                };
-                let (mut store, resources) = ctx.split();
-                let handles = fac.handles_for(&mut store, resources)?;
-                Err(handles.proc_exit(&mut store, &fac.get_ctx, code))
-            },
-        )?;
+        {
+            let fac = Arc::clone(factory);
+            exit.func(
+                "exit",
+                ComponentFuncType::new(vec![("status".into(), ValType::result(None, None))], None),
+                move |ctx, args| {
+                    let code = match args.first() {
+                        Some(ComponentVal::Result(Ok(_))) => 0,
+                        Some(ComponentVal::Result(Err(_))) => 1,
+                        _ => {
+                            return Err(component_err(ComponentError::canon(
+                                "exit expected result<_, _>",
+                            )));
+                        }
+                    };
+                    let (mut store, resources) = ctx.split();
+                    let handles = fac.handles_for(&mut store, resources)?;
+                    Err(handles.proc_exit(&mut store, &fac.get_ctx, code))
+                },
+            )?;
+        }
+        {
+            let fac = Arc::clone(factory);
+            exit.func(
+                "exit-with-code",
+                ComponentFuncType::new(vec![("status-code".into(), ValType::U8)], None),
+                move |ctx, args| {
+                    let code = match args.first() {
+                        Some(ComponentVal::U8(c)) => i32::from(*c),
+                        _ => {
+                            return Err(component_err(ComponentError::canon(
+                                "exit-with-code expected u8",
+                            )));
+                        }
+                    };
+                    let (mut store, resources) = ctx.split();
+                    let handles = fac.handles_for(&mut store, resources)?;
+                    Err(handles.proc_exit(&mut store, &fac.get_ctx, code))
+                },
+            )?;
+        }
     }
 
     // wasi:cli/stdin@0.2.0
@@ -5353,6 +5394,7 @@ fn register_filesystem<T: 'static>(
         fs_types.resource("error", err_ty, NativeResourceDestructor::None)?;
         fs_types.ty("datetime", ComponentType::Val(datetime_type()));
         fs_types.ty("filesize", ComponentType::Val(ValType::U64));
+        fs_types.ty("link-count", ComponentType::Val(ValType::U64));
         fs_types.ty(
             "descriptor-type",
             ComponentType::Val(descriptor_type_enum()),

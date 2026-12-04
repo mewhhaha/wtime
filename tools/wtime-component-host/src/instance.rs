@@ -38,7 +38,8 @@ use crate::canon::{
 };
 use crate::linker::{
     NativeComponentLinker, NativeHostCallContext, NativeHostFunc, NativeHostInstance,
-    func_types_compatible, val_types_compatible,
+    NativeHostResource, func_types_compatible, lookup_semver_compatible,
+    lookup_semver_compatible_by, val_types_compatible,
 };
 use crate::resource::{
     NativeResourceDestructor, NativeResources, component_err, trap_uncaught_wasm_exception,
@@ -405,34 +406,50 @@ impl<T> Clone for NativeComponentInstanceBag<T> {
 }
 
 impl<T> NativeComponentInstanceBag<T> {
-    /// Looks up a named export inside this instance bag.
+    /// Looks up a named export inside this instance bag, falling back to the highest
+    /// SemVer-compatible versioned export when no exact match exists.
     pub fn get(&self, name: &str) -> Option<&NativeComponentExport<T>> {
-        self.exports.get(name)
+        lookup_semver_compatible(&self.exports, name).map(|(_, v)| v)
     }
 
-    /// Looks up an exported component function by name.
+    /// Looks up an exported component function by name, using SemVer-compatible lookup for
+    /// versioned names.
     pub fn get_func(&self, name: &str) -> Option<&NativeComponentFunc<T>> {
-        match self.exports.get(name) {
-            Some(NativeComponentExport::Func(f)) => Some(f),
+        lookup_semver_compatible_by(&self.exports, name, |v| {
+            matches!(v, NativeComponentExport::Func(_))
+        })
+        .and_then(|(_, v)| match v {
+            NativeComponentExport::Func(f) => Some(f),
             _ => None,
-        }
+        })
     }
 
-    /// Looks up an exported nested instance by name.
+    /// Looks up an exported nested instance by name, using SemVer-compatible lookup for versioned
+    /// interface names (e.g., `wasi:cli/run@0.2.0` matches `wasi:cli/run@0.2.12`).
     pub fn get_instance(&self, name: &str) -> Option<&NativeComponentInstanceBag<T>> {
-        match self.exports.get(name) {
-            Some(NativeComponentExport::Instance(i)) => Some(i),
+        lookup_semver_compatible_by(&self.exports, name, |v| {
+            matches!(v, NativeComponentExport::Instance(_))
+        })
+        .and_then(|(_, v)| match v {
+            NativeComponentExport::Instance(i) => Some(i),
             _ => None,
-        }
+        })
     }
 
     /// Looks up an exported nominal resource type ID by name.
     pub fn get_resource_type(&self, name: &str) -> Option<ResourceTypeId> {
-        match self.exports.get(name) {
-            Some(NativeComponentExport::ResourceType(id)) => Some(*id),
-            Some(NativeComponentExport::Type(ComponentType::Resource(id))) => Some(*id),
+        lookup_semver_compatible_by(&self.exports, name, |v| {
+            matches!(
+                v,
+                NativeComponentExport::ResourceType(_)
+                    | NativeComponentExport::Type(ComponentType::Resource(_))
+            )
+        })
+        .and_then(|(_, v)| match v {
+            NativeComponentExport::ResourceType(id) => Some(*id),
+            NativeComponentExport::Type(ComponentType::Resource(id)) => Some(*id),
             _ => None,
-        }
+        })
     }
 
     /// Lists all export names in lexicographical order.
@@ -531,20 +548,31 @@ impl<T> NativeComponentInstance<T> {
         TypedComponentFunc::from_component_func(store, func)
     }
 
+    /// Looks up a component function exported inside a named interface instance (e.g.
+    /// `wasi:cli/run@0.2.0`, `"run"`), using Component Model SemVer-compatible interface lookup.
+    pub fn get_interface_func(
+        &self,
+        interface: &str,
+        func_name: &str,
+    ) -> Result<&NativeComponentFunc<T>> {
+        let iface = self.get_instance(interface)?;
+        iface.get_func(func_name).ok_or_else(|| {
+            component_err(ComponentError::link(format!(
+                "unknown function '{func_name}' on exported interface '{interface}'"
+            )))
+        })
+    }
+
     /// Validates and resolves a statically typed function handle exported inside a named interface
-    /// instance (e.g. `demo:math/ops@0.1.0`, `"add"`).
+    /// instance (e.g. `demo:math/ops@0.1.0`, `"add"`), using Component Model SemVer-compatible
+    /// interface lookup.
     pub fn get_interface_typed_func<P: ComponentLower, R: ComponentLift>(
         &self,
         store: impl AsContext,
         interface: &str,
         func_name: &str,
     ) -> Result<TypedComponentFunc<P, R>> {
-        let iface = self.get_instance(interface)?;
-        let func = iface.get_func(func_name).ok_or_else(|| {
-            component_err(ComponentError::link(format!(
-                "unknown function '{func_name}' on exported interface '{interface}'"
-            )))
-        })?;
+        let func = self.get_interface_func(interface, func_name)?;
         TypedComponentFunc::from_component_func(store, func)
     }
 
@@ -576,7 +604,7 @@ impl<T> NativeComponentInstance<T> {
     }
 
     /// Invokes a function exported inside a named interface instance (e.g. `wasi:cli/run@0.2.0`,
-    /// `"run"`).
+    /// `"run"`), using Component Model SemVer-compatible interface lookup.
     pub fn call_interface(
         &self,
         store: impl AsContextMut<Data = T>,
@@ -584,20 +612,12 @@ impl<T> NativeComponentInstance<T> {
         func_name: &str,
         args: &[ComponentVal],
     ) -> Result<Option<ComponentVal>> {
-        let iface = self.get_instance(interface)?;
-        let func = iface
-            .get_func(func_name)
-            .ok_or_else(|| {
-                component_err(ComponentError::link(format!(
-                    "unknown function '{func_name}' on exported interface '{interface}'"
-                )))
-            })?
-            .clone();
+        let func = self.get_interface_func(interface, func_name)?.clone();
         func.call(store, &self.resources, args)
     }
 
     /// Invokes a function exported inside a named interface instance asynchronously on a managed
-    /// guest fiber.
+    /// guest fiber, using Component Model SemVer-compatible interface lookup.
     pub fn call_interface_async<'a>(
         &self,
         store: &'a mut Store<T>,
@@ -608,17 +628,7 @@ impl<T> NativeComponentInstance<T> {
     where
         T: Send + 'static,
     {
-        let func = self.get_instance(interface).and_then(|iface| {
-            iface
-                .get_func(func_name)
-                .ok_or_else(|| {
-                    component_err(ComponentError::link(format!(
-                        "unknown function '{func_name}' on exported interface '{interface}'"
-                    )))
-                })
-                .cloned()
-        });
-        match func {
+        match self.get_interface_func(interface, func_name).cloned() {
             Ok(f) => f.call_async(store, &self.resources, args),
             Err(err) => ComponentCallAsync::new(async move { Err(err) }),
         }
@@ -709,40 +719,82 @@ enum ImportBinding<T> {
     CoreModule(Module),
 }
 
-pub(crate) fn instantiate_with_linker<T: 'static>(
+struct PreState<T> {
+    engine: Engine,
+    component: NativeComponent,
+    limits: ComponentLimits,
+    bindings: BTreeMap<String, ImportBinding<T>>,
+    resources: Vec<NativeHostResource<T>>,
+    waitable_wait_lowerer: Option<WaitableWaitLowerer<T>>,
+}
+
+/// Pre-validated, cheaply cloneable instantiation template for a [`NativeComponent`].
+///
+/// Created once via [`NativeComponentLinker::instantiate_pre`], which validates [`Engine`]
+/// compatibility and all component imports (including Component Model SemVer-compatible interface
+/// resolution and structural/nominal type matching) upfront. The compiled component and snapshotted
+/// linker bindings live behind an [`Arc`], so [`Clone::clone`] is O(1) and [`Self::instantiate`]
+/// can safely instantiate fresh component instances concurrently across independent [`Store`]s.
+pub struct NativeComponentInstancePre<T> {
+    inner: Arc<PreState<T>>,
+}
+
+impl<T> Clone for NativeComponentInstancePre<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for NativeComponentInstancePre<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeComponentInstancePre")
+            .field("component", &self.inner.component)
+            .field("limits", &self.inner.limits)
+            .field("bindings", &self.inner.bindings.len())
+            .finish()
+    }
+}
+
+impl<T: 'static> NativeComponentInstancePre<T> {
+    /// Returns the [`Engine`] bound to this pre-instantiated component template.
+    pub fn engine(&self) -> &Engine {
+        &self.inner.engine
+    }
+
+    /// Returns the underlying compiled [`NativeComponent`].
+    pub fn component(&self) -> &NativeComponent {
+        &self.inner.component
+    }
+
+    /// Returns the effective [`ComponentLimits`] enforced when instantiating this template.
+    pub fn limits(&self) -> ComponentLimits {
+        self.inner.limits
+    }
+
+    /// Instantiates this pre-validated component into `store`, creating fresh per-instance core
+    /// module instances, resource tables, and async state tables while reusing the snapshotted
+    /// host bindings.
+    pub fn instantiate(
+        &self,
+        store: impl AsContextMut<Data = T>,
+    ) -> Result<NativeComponentInstance<T>> {
+        instantiate_from_snapshot(
+            &self.inner.engine,
+            self.inner.waitable_wait_lowerer.as_ref(),
+            self.inner.limits,
+            &self.inner.resources,
+            &self.inner.bindings,
+            store,
+            &self.inner.component,
+        )
+    }
+}
+
+fn build_linker_bindings<T>(
     linker: &NativeComponentLinker<T>,
-    mut store: impl AsContextMut<Data = T>,
-    component: &NativeComponent,
-) -> Result<NativeComponentInstance<T>> {
-    if !Engine::same(linker.engine(), component.engine()) {
-        return Err(component_err(ComponentError::link(
-            "NativeComponent was compiled with a different Engine than NativeComponentLinker",
-        )));
-    }
-    if !Engine::same(linker.engine(), store.as_context().engine()) {
-        return Err(component_err(ComponentError::link(
-            "Store belongs to a different Engine than NativeComponentLinker",
-        )));
-    }
-
-    let comp_limits = component.limits();
-    let mut limits = linker.limits;
-    limits.max_resource_handles = limits
-        .max_resource_handles
-        .min(comp_limits.max_resource_handles);
-    limits.max_list_elements = limits.max_list_elements.min(comp_limits.max_list_elements);
-    limits.max_string_bytes = limits.max_string_bytes.min(comp_limits.max_string_bytes);
-
-    let resources = NativeResources::new(limits.max_resource_handles);
-    for hr in linker.collect_all_resources() {
-        resources.register_type(hr.type_id, Some(hr.name), false, hr.dtor)?;
-    }
-    let async_state = Arc::new(Mutex::new(AsyncStateTable::new(
-        limits.max_resource_handles,
-        limits.max_list_elements.min(65_536),
-    )));
-    let pending_io = PendingNativeAsyncIo::new();
-
+) -> BTreeMap<String, ImportBinding<T>> {
     let mut bindings = BTreeMap::new();
     for (name, hf) in &linker.funcs {
         bindings.insert(
@@ -767,14 +819,281 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
     for (name, m) in &linker.core_modules {
         bindings.insert(name.clone(), ImportBinding::CoreModule(m.clone()));
     }
+    bindings
+}
+
+fn effective_limits(
+    linker_limits: ComponentLimits,
+    comp_limits: ComponentLimits,
+) -> ComponentLimits {
+    let mut limits = linker_limits;
+    limits.max_resource_handles = limits
+        .max_resource_handles
+        .min(comp_limits.max_resource_handles);
+    limits.max_list_elements = limits.max_list_elements.min(comp_limits.max_list_elements);
+    limits.max_string_bytes = limits.max_string_bytes.min(comp_limits.max_string_bytes);
+    limits
+}
+
+/// Dry-run static validation of a component's top-level imports against snapshotted linker
+/// bindings, preserving type/alias/resource index spaces without touching a [`Store`].
+fn pre_validate_component_imports<T>(
+    engine: &Engine,
+    compiled: &CompiledComponent,
+    imports: &BTreeMap<String, ImportBinding<T>>,
+) -> Result<()> {
+    let mut scope = EvalScope::<T>::default();
+    let dummy_resources =
+        NativeResources::<T>::new(ComponentLimits::default().max_resource_handles);
+    let mut next_core_mod = 0usize;
+    let mut next_nested_comp = 0usize;
+    let mut synthetic_instances: Vec<bool> = Vec::new();
+
+    for section in &compiled.decoded.sections {
+        match section {
+            DecodedSection::Custom(_)
+            | DecodedSection::CoreInstances(_)
+            | DecodedSection::Canonicals(_)
+            | DecodedSection::Start(_) => {}
+            DecodedSection::CoreModule(_) => {
+                let module = compiled
+                    .core_modules
+                    .get(next_core_mod)
+                    .ok_or_else(|| {
+                        component_err(ComponentError::link("precompiled core module missing"))
+                    })?
+                    .clone();
+                next_core_mod += 1;
+                scope.core_modules.push(module);
+            }
+            DecodedSection::CoreTypes(cts) => {
+                scope.core_types.extend(cts.iter().cloned());
+            }
+            DecodedSection::Component(_) => {
+                let nested = compiled
+                    .nested_components
+                    .get(next_nested_comp)
+                    .ok_or_else(|| {
+                        component_err(ComponentError::link("precompiled nested component missing"))
+                    })?
+                    .clone();
+                next_nested_comp += 1;
+                scope.components.push(nested);
+            }
+            DecodedSection::Types(raw_types) => {
+                for raw in raw_types {
+                    let resolved = match raw {
+                        RawComponentType::Resource { .. } => {
+                            ResolvedType::Resource(fresh_resource_type_id())
+                        }
+                        other => resolve_raw_type(other, &scope, &dummy_resources, None, None)?,
+                    };
+                    scope.types.push(resolved);
+                }
+            }
+            DecodedSection::Instances(exprs) => {
+                for expr in exprs {
+                    match expr {
+                        InstanceExpr::Instantiate { .. } => {
+                            scope.instances.push(NativeComponentInstanceBag::default());
+                            synthetic_instances.push(true);
+                        }
+                        InstanceExpr::FromExports(items) => {
+                            let mut exports = BTreeMap::new();
+                            for (name, sort, idx) in items {
+                                if let Ok(exp) = export_from_sort(&scope, *sort, *idx) {
+                                    exports.insert(name.name.clone(), exp);
+                                }
+                            }
+                            scope.instances.push(NativeComponentInstanceBag { exports });
+                            synthetic_instances.push(false);
+                        }
+                    }
+                }
+            }
+            DecodedSection::Aliases(aliases) => {
+                for alias in aliases {
+                    match alias {
+                        Alias::CoreInstanceExport { .. } => {}
+                        Alias::InstanceExport {
+                            sort,
+                            instance,
+                            name,
+                        } => {
+                            if synthetic_instances
+                                .get(*instance as usize)
+                                .copied()
+                                .unwrap_or(false)
+                            {
+                                // Exports of a nested instantiated component cannot be statically
+                                // evaluated without instantiating core modules; stop pre-validation
+                                // here and let `instantiate()` perform full runtime checks.
+                                return Ok(());
+                            }
+                            if matches!(sort, Sort::Func | Sort::Value) {
+                                continue;
+                            }
+                            eval_alias(
+                                engine,
+                                &Alias::InstanceExport {
+                                    sort: *sort,
+                                    instance: *instance,
+                                    name: name.clone(),
+                                },
+                                &mut scope,
+                                &[],
+                            )?;
+                            if matches!(sort, Sort::Instance) {
+                                synthetic_instances.push(false);
+                            }
+                        }
+                        Alias::Outer { .. } => {
+                            eval_alias(engine, alias, &mut scope, &[])?;
+                        }
+                    }
+                }
+            }
+            DecodedSection::Imports(imp_list) => {
+                for imp in imp_list {
+                    let (_, binding) = lookup_semver_compatible(imports, &imp.name.name)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "missing component import '{}'",
+                                imp.name.name
+                            )))
+                        })?;
+                    let prev_insts = scope.instances.len();
+                    apply_import(&mut scope, &[], &imp.name.name, imp.desc, binding)?;
+                    if scope.instances.len() > prev_insts {
+                        synthetic_instances.push(false);
+                    }
+                }
+            }
+            DecodedSection::Exports(exp_list) => {
+                for exp in exp_list {
+                    match exp.sort {
+                        Sort::Instance => {
+                            let is_synth = synthetic_instances
+                                .get(exp.index as usize)
+                                .copied()
+                                .unwrap_or(true);
+                            let bag = scope
+                                .instances
+                                .get(exp.index as usize)
+                                .cloned()
+                                .unwrap_or_default();
+                            scope.instances.push(bag);
+                            synthetic_instances.push(is_synth);
+                        }
+                        Sort::Type => {
+                            if let Some(rt) = scope.types.get(exp.index as usize).cloned() {
+                                scope.types.push(rt);
+                            }
+                        }
+                        Sort::Component => {
+                            if let Some(c) = scope.components.get(exp.index as usize).cloned() {
+                                scope.components.push(c);
+                            }
+                        }
+                        Sort::Core(CoreSort::Module) => {
+                            if let Some(m) = scope.core_modules.get(exp.index as usize).cloned() {
+                                scope.core_modules.push(m);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn instantiate_pre_with_linker<T: 'static>(
+    linker: &NativeComponentLinker<T>,
+    component: &NativeComponent,
+) -> Result<NativeComponentInstancePre<T>> {
+    if !Engine::same(linker.engine(), component.engine()) {
+        return Err(component_err(ComponentError::link(
+            "NativeComponent was compiled with a different Engine than NativeComponentLinker",
+        )));
+    }
+
+    let limits = effective_limits(linker.limits, component.limits());
+    let resources = linker.collect_all_resources();
+    let bindings = build_linker_bindings(linker);
+
+    pre_validate_component_imports(linker.engine(), &component.compiled, &bindings)?;
+
+    Ok(NativeComponentInstancePre {
+        inner: Arc::new(PreState {
+            engine: linker.engine().clone(),
+            component: component.clone(),
+            limits,
+            bindings,
+            resources,
+            waitable_wait_lowerer: linker.waitable_wait_lowerer.as_ref().map(Arc::clone),
+        }),
+    })
+}
+
+pub(crate) fn instantiate_with_linker<T: 'static>(
+    linker: &NativeComponentLinker<T>,
+    store: impl AsContextMut<Data = T>,
+    component: &NativeComponent,
+) -> Result<NativeComponentInstance<T>> {
+    if !Engine::same(linker.engine(), component.engine()) {
+        return Err(component_err(ComponentError::link(
+            "NativeComponent was compiled with a different Engine than NativeComponentLinker",
+        )));
+    }
+    let limits = effective_limits(linker.limits, component.limits());
+    let resources = linker.collect_all_resources();
+    let bindings = build_linker_bindings(linker);
+    instantiate_from_snapshot(
+        linker.engine(),
+        linker.waitable_wait_lowerer.as_ref(),
+        limits,
+        &resources,
+        &bindings,
+        store,
+        component,
+    )
+}
+
+fn instantiate_from_snapshot<T: 'static>(
+    engine: &Engine,
+    waitable_wait_lowerer: Option<&WaitableWaitLowerer<T>>,
+    limits: ComponentLimits,
+    host_resources: &[NativeHostResource<T>],
+    bindings: &BTreeMap<String, ImportBinding<T>>,
+    mut store: impl AsContextMut<Data = T>,
+    component: &NativeComponent,
+) -> Result<NativeComponentInstance<T>> {
+    if !Engine::same(engine, store.as_context().engine()) {
+        return Err(component_err(ComponentError::link(
+            "Store belongs to a different Engine than NativeComponentLinker",
+        )));
+    }
+
+    let resources = NativeResources::new(limits.max_resource_handles);
+    for hr in host_resources {
+        resources.register_type(hr.type_id, Some(hr.name.clone()), false, hr.dtor.clone())?;
+    }
+    let async_state = Arc::new(Mutex::new(AsyncStateTable::new(
+        limits.max_resource_handles,
+        limits.max_list_elements.min(65_536),
+    )));
+    let pending_io = PendingNativeAsyncIo::new();
 
     let mut ctx = store.as_context_mut();
     let mut outer = Vec::new();
     let exports = eval_component(
-        linker,
+        engine,
+        waitable_wait_lowerer,
         &mut ctx,
         &component.compiled,
-        &bindings,
+        bindings,
         &resources,
         &async_state,
         &pending_io,
@@ -842,7 +1161,8 @@ fn resolved_type_to_export<T>(rt: &ResolvedType) -> NativeComponentExport<T> {
 
 #[allow(clippy::too_many_arguments)]
 fn eval_component<T: 'static>(
-    linker: &NativeComponentLinker<T>,
+    engine: &Engine,
+    waitable_wait_lowerer: Option<&WaitableWaitLowerer<T>>,
     store: &mut StoreContextMut<'_, T>,
     compiled: &CompiledComponent,
     imports: &BTreeMap<String, ImportBinding<T>>,
@@ -897,7 +1217,7 @@ fn eval_component<T: 'static>(
                                     )))
                                 })?
                                 .clone();
-                            let mut core_linker: CoreLinker<T> = CoreLinker::new(linker.engine());
+                            let mut core_linker: CoreLinker<T> = CoreLinker::new(engine);
                             for (mod_name, inst_idx) in args {
                                 let arg_bag = scope
                                     .core_instances
@@ -1017,7 +1337,8 @@ fn eval_component<T: 'static>(
                             }
                             outer.push(scope.clone());
                             let res = eval_component(
-                                linker,
+                                engine,
+                                waitable_wait_lowerer,
                                 store,
                                 &nested,
                                 &nested_imports,
@@ -1045,7 +1366,7 @@ fn eval_component<T: 'static>(
             }
             DecodedSection::Aliases(aliases) => {
                 for alias in aliases {
-                    eval_alias(linker.engine(), alias, &mut scope, outer)?;
+                    eval_alias(engine, alias, &mut scope, outer)?;
                 }
             }
             DecodedSection::Types(raw_types) => {
@@ -1055,7 +1376,7 @@ fn eval_component<T: 'static>(
                         &scope,
                         resources,
                         Some(instance_id),
-                        Some((linker.engine(), store.as_context())),
+                        Some((engine, store.as_context())),
                     )?;
                     scope.types.push(resolved);
                 }
@@ -1063,7 +1384,7 @@ fn eval_component<T: 'static>(
             DecodedSection::Canonicals(canons) => {
                 for canon in canons {
                     eval_canon(
-                        linker.engine(),
+                        engine,
                         instance_id,
                         async_instance_id,
                         &may_leave,
@@ -1073,7 +1394,7 @@ fn eval_component<T: 'static>(
                         resources,
                         async_state,
                         pending_io,
-                        linker.waitable_wait_lowerer.as_ref(),
+                        waitable_wait_lowerer,
                         limits,
                     )?;
                 }
@@ -1114,12 +1435,13 @@ fn eval_component<T: 'static>(
             }
             DecodedSection::Imports(imp_list) => {
                 for imp in imp_list {
-                    let binding = imports.get(&imp.name.name).ok_or_else(|| {
-                        component_err(ComponentError::link(format!(
-                            "missing component import '{}'",
-                            imp.name.name
-                        )))
-                    })?;
+                    let (_, binding) = lookup_semver_compatible(imports, &imp.name.name)
+                        .ok_or_else(|| {
+                            component_err(ComponentError::link(format!(
+                                "missing component import '{}'",
+                                imp.name.name
+                            )))
+                        })?;
                     apply_import(&mut scope, outer, &imp.name.name, imp.desc, binding)?;
                 }
             }
@@ -1140,7 +1462,7 @@ fn eval_component<T: 'static>(
                             scope.types.push(rt);
                         }
                         NativeComponentExport::Component(c) => {
-                            let comp = compile_decoded_tree(linker.engine(), &c)?;
+                            let comp = compile_decoded_tree(engine, &c)?;
                             scope.components.push(comp);
                         }
                         NativeComponentExport::CoreModule(m) => scope.core_modules.push(m),
@@ -1599,7 +1921,7 @@ fn eval_alias<T>(
                     "component instance {instance} out of bounds"
                 )))
             })?;
-            let exp = bag.exports.get(name).ok_or_else(|| {
+            let exp = bag.get(name).ok_or_else(|| {
                 component_err(ComponentError::link(format!(
                     "component instance {instance} has no export '{name}'"
                 )))
