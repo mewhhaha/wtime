@@ -1,4 +1,4 @@
-# Release readiness (`v0.4.0`)
+# Release readiness (`v0.5.0`)
 
 The release decision is verified by `python3 -B tools/checks/release_audit.py`.
 It joins the frozen proposal/source lock ([spec-lock.json](architecture/spec-lock.json)),
@@ -12,23 +12,27 @@ built executables, and documentation hashes, no semantic ledger owner remains
 pending, and no excluded or unspecified behavior is claimed as supported. Any
 missing, stale, unsupported, empty, or hash-mismatched item exits nonzero.
 
-## `v0.4.0` Target Scope
+## `v0.5.0` Target Scope
 
 - **Supported target**: `x86_64-unknown-linux-gnu` (`rustc 1.99.0`).
 - **CI & release binaries**: Native `ubuntu-24.04` (`x86_64-unknown-linux-gnu`)
   and `ubuntu-24.04-arm` (`aarch64-unknown-linux-gnu`) CI checks run for
-  `core` (including multi-tier differential fuzzing), `wtime-aot`, `wtime-wasi`,
-  `wtime-wasi-host`, `wtime-component`, and `wtime-component-host` in
-  `.github/workflows/ci.yml`; `windows-latest` runs `core-windows` and
-  `wtime-aot-windows` (`wtime-aot` + native Windows x86-64 `wtime-aot-host` +
-  `wtime-wasi-host` + `wtime-component-host` + `wtime-run`); `macos-15`
-  (`aarch64-apple-darwin`) runs `wtime-aot-host` native Hardened Runtime +
-  `wtime-wasi` + `wtime-wasi-host` + `wtime-component` + `wtime-component-host`
-  + `wtime-run` smoke tests; and `.github/workflows/release.yml` publishes 13
-  checksum-verified assets across Linux x86-64, Linux ARM64, macOS Apple
-  Silicon, and Windows x86-64 (`wtime-aot`, `wtime-cli`, and `wtime-run` across
-  all 4 targets + `SHA256SUMS.txt`). Local `v0.4.0` release-manifest evidence
-  remains scoped to `x86_64-unknown-linux-gnu`.
+  `core` (including multi-tier differential fuzzing), `wtime-aot` (including
+  seeded native AOT differential fuzzing and `--features tls`), `wtime-wasi`,
+  `wtime-wasi-host`, `wtime-component`, `wtime-bindgen`, and
+  `wtime-component-host` in `.github/workflows/ci.yml`; `windows-latest` runs
+  `core-windows` (including `wtime-bindgen`) and `wtime-aot-windows`
+  (`wtime-aot` + native Windows x86-64 `wtime-aot-host` + `wtime-wasi-host` +
+  `wtime-component-host` default and `--features tls` + `wtime-run`);
+  `macos-15` (`aarch64-apple-darwin`) runs `wtime-aot-host` native Hardened
+  Runtime + `wtime-wasi` + `wtime-wasi-host` + `wtime-component` +
+  `wtime-bindgen` + `wtime-component-host` (default and `--features tls`) +
+  `wtime-run` & `wtime-bindgen` smoke tests; and `.github/workflows/release.yml`
+  publishes 17 checksum-verified assets across Linux x86-64, Linux ARM64, macOS
+  Apple Silicon, and Windows x86-64 (`wtime-aot`, `wtime-cli`, TLS-enabled
+  `wtime-run`, and `wtime-bindgen` across all 4 targets + `SHA256SUMS.txt`).
+  Local `v0.5.0` release-manifest evidence remains scoped to
+  `x86_64-unknown-linux-gnu`.
 - **Excluded scope**: JS/browser embedding APIs (`content-security-policy`,
   `ecmascript_module_integration`, `javascript_bigint_to_webassembly_i64_integration`,
   `js-promise-integration`, `js-string-builtins`), custom-descriptor JS

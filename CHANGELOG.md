@@ -2,6 +2,118 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.5.0] - 2026-12-04
+
+Zero-dependency cross-platform OS I/O reactor (`epoll`/`kqueue`/`WSAPoll`),
+reactor-driven HTTP/1.1 Keep-Alive server & pooled outbound HTTP/HTTPS client
+with opt-in `rustls` TLS 1.3, Component Model Async (`0.3` preview) binary
+decoding/execution aligned to upstream `wasmparser` opcodes, standalone
+zero-dependency WIT-to-Rust `wtime-bindgen` codegen & CLI, incremental Old-Gen
+GC sweeping, x64 vectorized GC array bulk ops, seeded native AOT differential
+fuzzing across 7 WebAssembly 3.0 families, and complete `register-executor`
+table op closure. Core crates (`wtime-types`, `wtime-decode`, `wtime-validate`,
+`wtime-runtime`) and `wtime-cli` remain `#![forbid(unsafe_code)]` with zero
+external production dependencies.
+
+### Cross-Platform OS I/O Reactor, HTTP/1.1 Keep-Alive, & Opt-In TLS 1.3 (`tools/wtime-wasi-host`, `tools/wtime-component-host`)
+- **Zero-dependency native OS I/O reactor (`tools/wtime-wasi-host/src/os_reactor.rs`)**:
+  - Added `OsReactor` backed by `epoll` + `eventfd` on Linux (with reactor-owned
+    `F_DUPFD_CLOEXEC` descriptors and monotonic registration IDs), `kqueue` +
+    `EVFILT_USER` on macOS/FreeBSD/OpenBSD/NetBSD (with full `EV_RECEIPT`
+    rollback and 32-bit-safe registration IDs), and `ws2_32` `WSAPoll` +
+    loopback UDP waker on Windows.
+- **Event-driven `AsyncComponentRuntime` & WASI Preview 2 (`async_rt.rs`, `wasi_net.rs`, `wasi_p2.rs`)**:
+  - Replaced timer threads and 1–5 ms polling loops with `OsReactor` + a
+    cancellable `BinaryHeap` timer wheel (`TimerRegistration`), zero-timeout
+    reactor polling between bounded runnable batches (anti-starvation),
+    per-waiter `Waker` capture for combinators, `Weak<ReactorHub>` task wakers,
+    non-panicking Condvar fallback, deduplicated sync WASI `poll`, cooperative
+    async TCP `blocking-write-and-flush` / `blocking-flush`, and unified
+    `io_timeout` deadlines on async `blocking-read`.
+  - Multiplexes **64 concurrent WASI P2 components** (`32 × 5 ms` monotonic
+    timers + `32 ×` loopback TCP echo clients) on a single reactor thread in
+    **5.95 ms** median (**92.9 µs/component** effective).
+- **Non-blocking `serve_wasi_http`, HTTP/1.1 Keep-Alive Pooling, & Opt-In `rustls` TLS 1.3 (`wasi_http.rs`)**:
+  - Added non-blocking reactor-driven `serve_wasi_http` with HTTP/1.1
+    Keep-Alive, `Expect: 100-continue` handling, RFC 9112 HTTP/1.0 no-chunked
+    framing, lone-`1xx` final status rejection, and removable `idle_wakers`.
+  - Added bounded outbound `HttpConnectionPool` for HTTP/1.1 and HTTPS
+    Keep-Alive reuse with case-sensitive idempotent retry, `CONNECT` tunnel
+    exclusion, and stale-connection retry (**2.13×** speedup on HTTP/1.1:
+    `154.4 µs/req` → `72.6 µs/req`).
+  - Added opt-in `tls` Cargo feature (`rustls 0.23` + `ring` + `webpki-roots` +
+    `rustls-pemfile`) with deadline-aware TLS handshake & first-byte I/O,
+    keeping default features 100% zero external deps and
+    `#![forbid(unsafe_code)]` (**25.77×** speedup on TLS 1.3 Keep-Alive:
+    `1,774.1 µs/req` → `68.9 µs/req` across 502 requests on 1 TLS session).
+
+### Component Model Async (`0.3` Preview) & Standalone `wtime-bindgen` (`tools/wtime-component`, `tools/wtime-component-host`, `tools/wtime-bindgen`)
+- **Component Model Async (`0.3` preview) binary format, WIT parser, & dual runtimes**:
+  - Added `ValType::{Future, Stream, ErrorContext}`, `ComponentFuncType::is_async`,
+    `CanonOpt::{Async, Callback}`, `MAX_FLAT_ASYNC_PARAMS = 4`, and all upstream
+    `wasmparser-0.264.0`-aligned async canonical built-ins (`task.cancel`,
+    `task.return`, `context.{get,set}`, `thread.yield`, `subtask.{cancel,drop}`,
+    `stream.*`, `future.*`, `error-context.*`, `waitable-set.*`, `waitable.join`,
+    `backpressure.{inc,dec}`) with transitive `borrow<R>` rejection, required
+    `memory`/`realloc` validation, and `is_async` linker matching.
+  - Implemented per-instance async handle namespaces, per-task `task.return`
+    stacks, upfront buffer validation, blocked read payload commits, cooperative
+    fiber/callback `waitable-set.wait`, `func_async` routing for native
+    `canon lower (async)`, `may_leave` checks on all built-ins, and journaled
+    owned-resource rollback across both `wtime-component` and
+    `wtime-component-host`.
+- **Standalone zero-dependency `#![forbid(unsafe_code)]` WIT-to-Rust `wtime-bindgen` (`tools/wtime-bindgen`)**:
+  - Generates strongly-typed Rust structs/enums/variants/flags/resources,
+    WASI 0.3 async handles (`FutureHandle<T>`, `StreamHandle<T>`,
+    `ErrorContextHandle`), `Host`/`AsyncHost` traits, canonical package-qualified
+    `add_to_linker`/`add_to_linker_async` helpers (including named type and
+    resource registrations), and pre-bound `TypedComponentFunc<P, R>` world
+    export wrappers with dynamic fallback and collision-free identifier hygiene,
+    verified by compiling and executing generated bindings directly against
+    `libwtime_component_host.rlib`.
+
+### Incremental Old-Gen GC Sweeping, Vectorized GC Array Ops, Native AOT Differential Fuzzer, & `register-executor` (`tools/wtime-aot`, `tools/wtime-aot/host`, `crates/wtime-runtime`)
+- **Incremental Old-Gen GC Sweeping (`IncrementalPhase::Sweeping`, `Store::gc_incremental_active`)**:
+  - Decoupled STW Remark from full-heap Old-Gen sweeping so subsequent
+    `Store::gc_incremental_step(budget)` slices sweep Old Space incrementally
+    with full swept-range card finalization, Remark bump-promotion card
+    recording, O(1) cross-slice free-list coalescing and dead-suffix tail
+    trimming, mid-sweep Minor GC promotion safety, and fallible snapshot-restore
+    preservation (**3.58 µs** median slice, **45.5 µs** max Remark pause vs
+    `284.9 µs` STW and `68.7 µs` `v0.4.0` Remark+Sweep on 20k live Old-Gen
+    structs).
+- **x64 Vectorized GC `array.fill` (`i16`/`i32`) & Non-Overlapping `array.copy`**:
+  - Packed `i16`/`i32` GC array fills into 64-bit `rep stosq` runs with exact
+    tail stores, routed non-overlapping `array.copy` to fast forward copy, and
+    removed the `movq xmm14, r10` bump-probe round trip (**7.52 GB/s** effective
+    array write throughput).
+- **Seeded Native AOT Differential Fuzzer (`tools/wtime-aot/host/tests/aot_diff_fuzz.rs`, `tools/checks/fuzz_aot.py`)**:
+  - 7-family deterministic generator (scalar/wide-arith/tail-call,
+    multi-memory/memory64/custom-page-sizes, SIMD/relaxed-SIMD, WasmGC/descriptors,
+    exceptions, shared atomics, polymorphic `call_indirect`/`call_ref`/PGO/`stack-switching`)
+    verifying bit-exact returns, quiet-NaN rules, normalized trap codes, uncaught
+    exception payloads, and exported memory/global state across `Decoded`,
+    `Register`, `wtime-aot-host` (`None`/`Speed`/`SpeedAndSize`/PGO/incremental GC),
+    and AArch64 IR verification in CI on both x86-64 and ARM64.
+- **Safe-Rust `register-executor` Closure & `table32` Bounds (`crates/wtime-runtime`)**:
+  - Added inline `table.grow` (`0xfc0f`) and `table.fill` (`0xfc11`) fast paths
+    (`size_of::<RegOp>() == 12`, `#![forbid(unsafe_code)]`, **2.81×** faster
+    than `Decoded`) and shared `u32::MAX` enforcement for 32-bit tables across
+    both `Decoded` and `Register`.
+- **Multi-OS CI & 17-Asset Release Matrix**:
+  - Added `wtime-bindgen`, `wtime-component-host --features tls`, and
+    `tools/checks/fuzz_aot.py` across Linux x86-64/ARM64, macOS Apple Silicon,
+    and Windows x86-64 CI jobs; `.github/workflows/release.yml` ships
+    TLS-enabled `wtime-run` plus `wtime-bindgen`, `wtime-aot`, and `wtime-cli`
+    across all 4 targets (16 archives + `SHA256SUMS.txt`).
+
+### Audit & Hardening
+- Completed dual GPT-6.2 Daybreak `xhigh` (`gpt-6.2-sol` and `gpt-6.2-astra`)
+  code reviews across the entire `v0.4.0..v0.5.0` diff and remediated all 51
+  verified findings (21 in OS reactor / async runtime / HTTP & TLS, 18 in
+  Component Model Async 0.3 / `wtime-bindgen`, and 12 in incremental Old-Gen GC
+  / `table32` / AOT differential fuzzer) with dedicated regression tests.
+
 ## [0.4.0] - 2026-12-04
 
 Full-stack native AOT `stack-switching`, live `WTPGO2` instrumentation, AArch64
