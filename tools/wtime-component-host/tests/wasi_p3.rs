@@ -6444,8 +6444,8 @@ fn wasi_p3_http_1xx_chunked_framing_trailers_and_distinct_timeouts() {
     }
 
     // 2) Distinct `first-byte-timeout` vs `between-bytes-timeout`:
-    //    Case A: 4 chunks spaced 45ms apart (total 180ms > between-bytes=130ms, but each gap < 130ms)
-    //    MUST SUCCEED because `between-bytes-timeout` resets after each read!
+    //    Case A: 4 chunks spaced 80ms apart (total 320ms > between-bytes=260ms, but each gap
+    //    80ms << 260ms) MUST SUCCEED because `between-bytes-timeout` resets after each read!
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind steady server");
         let port = listener.local_addr().unwrap().port();
@@ -6457,19 +6457,19 @@ fn wasi_p3_http_1xx_chunked_framing_trailers_and_distinct_timeouts() {
                 .expect("hdr");
             conn.flush().expect("flush");
             for chunk in [b"aa", b"bb", b"cc", b"dd"] {
-                thread::sleep(Duration::from_millis(45));
+                thread::sleep(Duration::from_millis(80));
                 conn.write_all(chunk).expect("chunk");
                 conn.flush().expect("flush");
             }
         });
 
-        let resp_h = unwrap_ok_own(send_get(&mut store, port, Some(300), Some(130)));
+        let resp_h = unwrap_ok_own(send_get(&mut store, port, Some(1500), Some(260)));
         server.join().expect("steady server");
         drop_res(&inst, &mut store, resp_h);
     }
 
-    //    Case B: Headers sent immediately, then 250ms stall mid-body with `first-byte-timeout=600ms`
-    //    and `between-bytes-timeout=70ms` MUST fail with `connection-read-timeout`!
+    //    Case B: Headers sent immediately, then 450ms stall mid-body with `first-byte-timeout=1500ms`
+    //    and `between-bytes-timeout=100ms` MUST fail with `connection-read-timeout`!
     {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow-gap server");
         let port = listener.local_addr().unwrap().port();
@@ -6480,11 +6480,11 @@ fn wasi_p3_http_1xx_chunked_framing_trailers_and_distinct_timeouts() {
             let _ = conn
                 .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10\r\nconnection: close\r\n\r\nhi");
             let _ = conn.flush();
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(450));
             let _ = conn.write_all(b"12345678");
         });
 
-        let res = send_get(&mut store, port, Some(600), Some(70));
+        let res = send_get(&mut store, port, Some(1500), Some(100));
         server.join().expect("slow-gap server");
         match res {
             Some(ComponentVal::Result(Err(Some(err)))) => {

@@ -7125,6 +7125,8 @@ struct SharedServerCoordinator {
     internal_stop: AtomicBool,
     worker_accept_wakers: Mutex<Vec<Option<Waker>>>,
     worker_idle_maps: Vec<Arc<Mutex<HashMap<u64, Waker>>>>,
+    #[cfg(any(windows, test))]
+    acceptor_waker: Mutex<Option<Waker>>,
 }
 
 impl SharedServerCoordinator {
@@ -7142,6 +7144,8 @@ impl SharedServerCoordinator {
             internal_stop: AtomicBool::new(false),
             worker_accept_wakers: Mutex::new(accept_wakers),
             worker_idle_maps: idle_maps,
+            #[cfg(any(windows, test))]
+            acceptor_waker: Mutex::new(None),
         })
     }
 
@@ -7162,8 +7166,15 @@ impl SharedServerCoordinator {
         self.reached_max_requests() || self.is_shutdown()
     }
 
+    #[cfg(any(windows, test))]
+    fn has_external_shutdown(&self) -> bool {
+        self.external_shutdown.is_some()
+    }
+
     fn notify_all_stop(&self) {
         self.internal_stop.store(true, Ordering::Release);
+        #[cfg(any(windows, test))]
+        self.wake_acceptor();
         let accept_wakers: Vec<Waker> = {
             let mut g = self
                 .worker_accept_wakers
@@ -7182,6 +7193,36 @@ impl SharedServerCoordinator {
             for w in idle_wakers {
                 w.wake();
             }
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn set_acceptor_waker(&self, waker: &Waker) {
+        let mut g = self
+            .acceptor_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        store_waker(&mut g, waker);
+    }
+
+    #[cfg(any(windows, test))]
+    fn clear_acceptor_waker(&self) {
+        let mut g = self
+            .acceptor_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *g = None;
+    }
+
+    #[cfg(any(windows, test))]
+    fn wake_acceptor(&self) {
+        let w = self
+            .acceptor_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(w) = w {
+            w.wake();
         }
     }
 
@@ -7343,15 +7384,80 @@ impl ServerControl {
     }
 }
 
+#[cfg(any(windows, test))]
+struct WorkerStreamQueue {
+    queue: Mutex<VecDeque<TcpStream>>,
+    in_flight: AtomicUsize,
+    max_conns: usize,
+}
+
+#[cfg(any(windows, test))]
+impl WorkerStreamQueue {
+    fn new(max_conns: usize) -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(VecDeque::new()),
+            in_flight: AtomicUsize::new(0),
+            max_conns: max_conns.max(1),
+        })
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) < self.max_conns
+    }
+
+    fn try_push(&self, stream: TcpStream) -> std::result::Result<(), TcpStream> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if self.in_flight.load(Ordering::Acquire) >= self.max_conns {
+            return Err(stream);
+        }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        q.push_back(stream);
+        Ok(())
+    }
+
+    fn try_pop(&self) -> Option<TcpStream> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.pop_front()
+    }
+
+    fn release_slot(&self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum WorkerAcceptSource {
+    Listener(TcpListener),
+    #[cfg(any(windows, test))]
+    Channel(Arc<WorkerStreamQueue>),
+}
+
+impl WorkerAcceptSource {
+    #[cfg(any(windows, test))]
+    fn channel_queue(&self) -> Option<Arc<WorkerStreamQueue>> {
+        match self {
+            Self::Listener(_) => None,
+            Self::Channel(q) => Some(Arc::clone(q)),
+        }
+    }
+}
+
 struct ActiveConnGuard {
     ctrl: Rc<ServerControl>,
+    #[cfg(any(windows, test))]
+    channel_queue: Option<Arc<WorkerStreamQueue>>,
 }
 
 impl ActiveConnGuard {
-    fn new(ctrl: Rc<ServerControl>) -> Self {
+    fn new(ctrl: Rc<ServerControl>, source: &WorkerAcceptSource) -> Self {
         ctrl.active_connections
             .set(ctrl.active_connections.get().saturating_add(1));
-        Self { ctrl }
+        #[cfg(not(any(windows, test)))]
+        let _ = source;
+        Self {
+            ctrl,
+            #[cfg(any(windows, test))]
+            channel_queue: source.channel_queue(),
+        }
     }
 }
 
@@ -7360,12 +7466,17 @@ impl Drop for ActiveConnGuard {
         self.ctrl
             .active_connections
             .set(self.ctrl.active_connections.get().saturating_sub(1));
+        #[cfg(any(windows, test))]
+        if let Some(q) = &self.channel_queue {
+            q.release_slot();
+            self.ctrl.coordinator.wake_acceptor();
+        }
         self.ctrl.wake_accept();
     }
 }
 
 struct AsyncAcceptFuture<'a> {
-    listener: &'a TcpListener,
+    source: &'a WorkerAcceptSource,
     ctrl: &'a Rc<ServerControl>,
     io_guard: Option<ReactorIoGuard>,
     timer: TimerRegistration,
@@ -7406,21 +7517,174 @@ impl Future for AsyncAcceptFuture<'_> {
             }
             return Poll::Pending;
         }
-        loop {
-            match self.listener.accept() {
-                Ok((stream, _peer)) => {
+        match self.source {
+            WorkerAcceptSource::Listener(listener) => loop {
+                match listener.accept() {
+                    Ok((stream, _peer)) => {
+                        self.timer.cancel();
+                        self.ctrl.clear_accept_waker();
+                        return Poll::Ready(Ok(Some(stream)));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        self.ctrl.set_accept_waker(cx.waker());
+                        if self.ctrl.should_stop_accepting() {
+                            self.timer.cancel();
+                            self.ctrl.clear_accept_waker();
+                            self.ctrl.notify_stop();
+                            return Poll::Ready(Ok(None));
+                        }
+                        let now = Instant::now();
+                        let mut wake_at: Option<Instant> = None;
+                        if let Some(Ok(guard)) =
+                            register_current_tcp_listener(listener, ReactorInterest::READABLE, cx)
+                        {
+                            self.io_guard = Some(guard);
+                        } else {
+                            wake_at = Some(now + Duration::from_millis(5));
+                        }
+                        if self.ctrl.has_external_shutdown() {
+                            let shutdown_poll = now + Duration::from_millis(25);
+                            wake_at = Some(match wake_at {
+                                Some(prev) => prev.min(shutdown_poll),
+                                None => shutdown_poll,
+                            });
+                        }
+                        if let Some(dl) = wake_at {
+                            self.timer.arm(cx, dl);
+                        } else {
+                            self.timer.cancel();
+                        }
+                        return Poll::Pending;
+                    }
+                    Err(e) => {
+                        self.timer.cancel();
+                        self.ctrl.clear_accept_waker();
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            },
+            #[cfg(any(windows, test))]
+            WorkerAcceptSource::Channel(queue) => {
+                if let Some(stream) = queue.try_pop() {
                     self.timer.cancel();
                     self.ctrl.clear_accept_waker();
                     return Poll::Ready(Ok(Some(stream)));
                 }
+                self.ctrl.set_accept_waker(cx.waker());
+                if self.ctrl.should_stop_accepting() {
+                    self.timer.cancel();
+                    self.ctrl.clear_accept_waker();
+                    self.ctrl.notify_stop();
+                    return Poll::Ready(Ok(None));
+                }
+                if let Some(stream) = queue.try_pop() {
+                    self.timer.cancel();
+                    self.ctrl.clear_accept_waker();
+                    return Poll::Ready(Ok(Some(stream)));
+                }
+                if self.ctrl.has_external_shutdown() {
+                    self.timer
+                        .arm(cx, Instant::now() + Duration::from_millis(25));
+                } else {
+                    self.timer.cancel();
+                }
+                Poll::Pending
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+struct DedicatedAcceptorFuture<'a> {
+    listener: &'a TcpListener,
+    coordinator: &'a Arc<SharedServerCoordinator>,
+    queues: &'a [Arc<WorkerStreamQueue>],
+    next_worker: usize,
+    io_guard: Option<ReactorIoGuard>,
+    timer: TimerRegistration,
+}
+
+#[cfg(any(windows, test))]
+impl DedicatedAcceptorFuture<'_> {
+    fn any_has_capacity(&self) -> bool {
+        self.queues.iter().any(|q| q.has_capacity())
+    }
+
+    fn dispatch_stream(&mut self, mut stream: TcpStream) {
+        let n = self.queues.len();
+        for offset in 0..n {
+            let idx = (self.next_worker + offset) % n;
+            match self.queues[idx].try_push(stream) {
+                Ok(()) => {
+                    self.next_worker = (idx + 1) % n;
+                    self.coordinator.wake_accept(idx);
+                    return;
+                }
+                Err(returned) => {
+                    stream = returned;
+                }
+            }
+        }
+        // Unreachable while only the acceptor increments `in_flight`, because `any_has_capacity()`
+        // held before `accept()`. Drop `stream` cleanly as a defensive fallback.
+        drop(stream);
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for DedicatedAcceptorFuture<'_> {
+    fn drop(&mut self) {
+        self.io_guard = None;
+        self.timer.cancel();
+        self.coordinator.clear_acceptor_waker();
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Future for DedicatedAcceptorFuture<'_> {
+    type Output = std::result::Result<(), io::Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.io_guard = None;
+        loop {
+            if self.coordinator.should_stop_accepting() {
+                self.timer.cancel();
+                self.coordinator.clear_acceptor_waker();
+                self.coordinator.notify_all_stop();
+                return Poll::Ready(Ok(()));
+            }
+            if !self.any_has_capacity() {
+                self.coordinator.set_acceptor_waker(cx.waker());
+                if self.coordinator.should_stop_accepting() {
+                    self.timer.cancel();
+                    self.coordinator.clear_acceptor_waker();
+                    self.coordinator.notify_all_stop();
+                    return Poll::Ready(Ok(()));
+                }
+                if self.any_has_capacity() {
+                    continue;
+                }
+                if self.coordinator.has_external_shutdown() {
+                    self.timer
+                        .arm(cx, Instant::now() + Duration::from_millis(25));
+                } else {
+                    self.timer.cancel();
+                }
+                return Poll::Pending;
+            }
+            match self.listener.accept() {
+                Ok((stream, _peer)) => {
+                    self.dispatch_stream(stream);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    self.ctrl.set_accept_waker(cx.waker());
-                    if self.ctrl.should_stop_accepting() {
+                    self.coordinator.set_acceptor_waker(cx.waker());
+                    if self.coordinator.should_stop_accepting() {
                         self.timer.cancel();
-                        self.ctrl.clear_accept_waker();
-                        self.ctrl.notify_stop();
-                        return Poll::Ready(Ok(None));
+                        self.coordinator.clear_acceptor_waker();
+                        self.coordinator.notify_all_stop();
+                        return Poll::Ready(Ok(()));
                     }
                     let now = Instant::now();
                     let mut wake_at: Option<Instant> = None;
@@ -7431,7 +7695,7 @@ impl Future for AsyncAcceptFuture<'_> {
                     } else {
                         wake_at = Some(now + Duration::from_millis(5));
                     }
-                    if self.ctrl.has_external_shutdown() {
+                    if self.coordinator.has_external_shutdown() {
                         let shutdown_poll = now + Duration::from_millis(25);
                         wake_at = Some(match wake_at {
                             Some(prev) => prev.min(shutdown_poll),
@@ -7447,7 +7711,8 @@ impl Future for AsyncAcceptFuture<'_> {
                 }
                 Err(e) => {
                     self.timer.cancel();
-                    self.ctrl.clear_accept_waker();
+                    self.coordinator.clear_acceptor_waker();
+                    self.coordinator.notify_all_stop();
                     return Poll::Ready(Err(e));
                 }
             }
@@ -9841,7 +10106,7 @@ where
             0,
             engine,
             component,
-            listener,
+            WorkerAcceptSource::Listener(listener),
             &config,
             tls_cfg.as_ref(),
             &make_ctx,
@@ -9850,105 +10115,282 @@ where
         );
     }
 
-    // Pre-clone listeners for sibling workers upfront before spawning any OS threads so failures
-    // abort cleanly without leaking worker threads.
-    let mut worker_listeners = Vec::with_capacity(effective_workers);
-    for _ in 1..effective_workers {
-        let cloned = listener.try_clone().map_err(|e| {
-            component_err(ComponentError::canon(format!(
-                "failed to clone HTTP listener for worker thread: {e}"
-            )))
-        })?;
-        cloned.set_nonblocking(true).map_err(|e| {
-            component_err(ComponentError::canon(format!(
-                "failed to set cloned HTTP listener non-blocking: {e}"
-            )))
-        })?;
-        worker_listeners.push(cloned);
+    #[cfg(windows)]
+    {
+        serve_wasi_http_with_dedicated_acceptor(
+            engine,
+            component,
+            listener,
+            &config,
+            tls_cfg.as_ref(),
+            &make_ctx,
+            coordinator,
+            effective_workers,
+            total_max_conns,
+        )
     }
 
+    #[cfg(not(windows))]
+    {
+        // Pre-clone listeners for sibling workers upfront before spawning any OS threads so
+        // failures abort cleanly without leaking worker threads.
+        let mut worker_listeners = Vec::with_capacity(effective_workers);
+        for _ in 1..effective_workers {
+            let cloned = listener.try_clone().map_err(|e| {
+                component_err(ComponentError::canon(format!(
+                    "failed to clone HTTP listener for worker thread: {e}"
+                )))
+            })?;
+            cloned.set_nonblocking(true).map_err(|e| {
+                component_err(ComponentError::canon(format!(
+                    "failed to set cloned HTTP listener non-blocking: {e}"
+                )))
+            })?;
+            worker_listeners.push(cloned);
+        }
+
+        let base_conns = total_max_conns / effective_workers;
+        let extra_conns = total_max_conns % effective_workers;
+        let config_ref = &config;
+        let tls_ref = tls_cfg.as_ref();
+        let make_ctx_ref = &make_ctx;
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(effective_workers - 1);
+            let mut first_err: Option<wtime_aot_host::Error> = None;
+            for (offset, worker_listener) in worker_listeners.into_iter().enumerate() {
+                let worker_idx = offset + 1;
+                let worker_max_conns = base_conns + usize::from(worker_idx < extra_conns);
+                let worker_coord = Arc::clone(&coordinator);
+                let spawn_res = thread::Builder::new()
+                    .name(format!("wtime-http-worker-{worker_idx}"))
+                    .spawn_scoped(scope, move || {
+                        let mut unwind_guard = StopOnUnwindGuard::new(Arc::clone(&worker_coord));
+                        let res = run_http_worker(
+                            worker_idx,
+                            engine,
+                            component,
+                            WorkerAcceptSource::Listener(worker_listener),
+                            config_ref,
+                            tls_ref,
+                            make_ctx_ref,
+                            Arc::clone(&worker_coord),
+                            worker_max_conns,
+                        );
+                        if res.is_ok() {
+                            unwind_guard.disarm();
+                        }
+                        res
+                    });
+                match spawn_res {
+                    Ok(handle) => handles.push(handle),
+                    Err(e) => {
+                        coordinator.notify_all_stop();
+                        first_err = Some(component_err(ComponentError::canon(format!(
+                            "failed to spawn HTTP server worker thread {worker_idx}: {e}"
+                        ))));
+                        break;
+                    }
+                }
+            }
+
+            if first_err.is_none() {
+                let worker0_max_conns = base_conns + usize::from(0 < extra_conns);
+                let mut worker0_unwind_guard = StopOnUnwindGuard::new(Arc::clone(&coordinator));
+                let worker0_res = run_http_worker(
+                    0,
+                    engine,
+                    component,
+                    WorkerAcceptSource::Listener(listener),
+                    config_ref,
+                    tls_ref,
+                    make_ctx_ref,
+                    Arc::clone(&coordinator),
+                    worker0_max_conns,
+                );
+                if worker0_res.is_ok() {
+                    worker0_unwind_guard.disarm();
+                }
+                drop(worker0_unwind_guard);
+                if let Err(e) = worker0_res {
+                    first_err = Some(e);
+                }
+            }
+
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        coordinator.notify_all_stop();
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(_) => {
+                        coordinator.notify_all_stop();
+                        if first_err.is_none() {
+                            first_err = Some(component_err(ComponentError::canon(
+                                "HTTP server worker thread panicked",
+                            )));
+                        }
+                    }
+                }
+            }
+
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })
+    }
+}
+
+struct StopOnUnwindGuard {
+    coordinator: Arc<SharedServerCoordinator>,
+    armed: bool,
+}
+
+impl StopOnUnwindGuard {
+    fn new(coordinator: Arc<SharedServerCoordinator>) -> Self {
+        Self {
+            coordinator,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StopOnUnwindGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.coordinator.notify_all_stop();
+        }
+    }
+}
+
+/// Multi-worker HTTP/HTTPS server orchestration backed by a single non-blocking `OsReactor`
+/// acceptor thread dispatching accepted `TcpStream`s round-robin to per-worker queues.
+///
+/// Used on Windows (`workers > 1`) so Winsock never shares duplicated `TcpListener` handles
+/// (`WSADuplicateSocketW`) across multiple concurrent `WSAPoll` reactors, while preserving worker
+/// 0 execution on the calling thread and identical panic/shutdown coordination semantics.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+fn serve_wasi_http_with_dedicated_acceptor<F>(
+    engine: &Engine,
+    component: &NativeComponent,
+    listener: TcpListener,
+    config: &HttpServerConfig,
+    tls_cfg: Option<&SharedTlsServerConfig>,
+    make_ctx: &F,
+    coordinator: Arc<SharedServerCoordinator>,
+    effective_workers: usize,
+    total_max_conns: usize,
+) -> Result<()>
+where
+    F: Fn() -> Result<WasiHostCtx> + Sync,
+{
     let base_conns = total_max_conns / effective_workers;
     let extra_conns = total_max_conns % effective_workers;
-    let config_ref = &config;
-    let tls_ref = tls_cfg.as_ref();
-    let make_ctx_ref = &make_ctx;
-
-    struct StopOnUnwindGuard {
-        coordinator: Arc<SharedServerCoordinator>,
-        armed: bool,
-    }
-
-    impl StopOnUnwindGuard {
-        fn new(coordinator: Arc<SharedServerCoordinator>) -> Self {
-            Self {
-                coordinator,
-                armed: true,
-            }
-        }
-
-        fn disarm(&mut self) {
-            self.armed = false;
-        }
-    }
-
-    impl Drop for StopOnUnwindGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                self.coordinator.notify_all_stop();
-            }
-        }
+    let mut queues = Vec::with_capacity(effective_workers);
+    for worker_idx in 0..effective_workers {
+        let worker_max_conns = base_conns + usize::from(worker_idx < extra_conns);
+        queues.push(WorkerStreamQueue::new(worker_max_conns));
     }
 
     thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(effective_workers - 1);
+        let mut handles = Vec::with_capacity(effective_workers);
         let mut first_err: Option<wtime_aot_host::Error> = None;
-        for (offset, worker_listener) in worker_listeners.into_iter().enumerate() {
-            let worker_idx = offset + 1;
-            let worker_max_conns = base_conns + usize::from(worker_idx < extra_conns);
-            let worker_coord = Arc::clone(&coordinator);
-            let spawn_res = thread::Builder::new()
-                .name(format!("wtime-http-worker-{worker_idx}"))
-                .spawn_scoped(scope, move || {
-                    let mut unwind_guard = StopOnUnwindGuard::new(Arc::clone(&worker_coord));
-                    let res = run_http_worker(
-                        worker_idx,
-                        engine,
-                        component,
-                        worker_listener,
-                        config_ref,
-                        tls_ref,
-                        make_ctx_ref,
-                        Arc::clone(&worker_coord),
-                        worker_max_conns,
-                    );
-                    if res.is_ok() {
-                        unwind_guard.disarm();
-                    }
-                    res
+
+        // Spawn dedicated single-listener acceptor thread first.
+        let acceptor_coord = Arc::clone(&coordinator);
+        let acceptor_queues = queues.clone();
+        let acceptor_handle = match thread::Builder::new()
+            .name("wtime-http-acceptor".to_owned())
+            .spawn_scoped(scope, move || -> Result<()> {
+                let mut unwind_guard = StopOnUnwindGuard::new(Arc::clone(&acceptor_coord));
+                let rt = AsyncComponentRuntime::new();
+                let res = rt.block_on(DedicatedAcceptorFuture {
+                    listener: &listener,
+                    coordinator: &acceptor_coord,
+                    queues: &acceptor_queues,
+                    next_worker: 0,
+                    io_guard: None,
+                    timer: TimerRegistration::new(),
                 });
-            match spawn_res {
-                Ok(handle) => handles.push(handle),
-                Err(e) => {
-                    coordinator.notify_all_stop();
-                    first_err = Some(component_err(ComponentError::canon(format!(
-                        "failed to spawn HTTP server worker thread {worker_idx}: {e}"
-                    ))));
-                    break;
+                match res {
+                    Ok(()) => {
+                        unwind_guard.disarm();
+                        Ok(())
+                    }
+                    Err(e) => Err(component_err(ComponentError::canon(format!(
+                        "HTTP listener accept failed: {e}"
+                    )))),
+                }
+            }) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                coordinator.notify_all_stop();
+                first_err = Some(component_err(ComponentError::canon(format!(
+                    "failed to spawn HTTP server acceptor thread: {e}"
+                ))));
+                None
+            }
+        };
+
+        if first_err.is_none() {
+            for (worker_idx, queue) in queues.iter().enumerate().skip(1) {
+                let worker_max_conns = base_conns + usize::from(worker_idx < extra_conns);
+                let worker_coord = Arc::clone(&coordinator);
+                let worker_queue = Arc::clone(queue);
+                let spawn_res = thread::Builder::new()
+                    .name(format!("wtime-http-worker-{worker_idx}"))
+                    .spawn_scoped(scope, move || {
+                        let mut unwind_guard = StopOnUnwindGuard::new(Arc::clone(&worker_coord));
+                        let res = run_http_worker(
+                            worker_idx,
+                            engine,
+                            component,
+                            WorkerAcceptSource::Channel(worker_queue),
+                            config,
+                            tls_cfg,
+                            make_ctx,
+                            Arc::clone(&worker_coord),
+                            worker_max_conns,
+                        );
+                        if res.is_ok() {
+                            unwind_guard.disarm();
+                        }
+                        res
+                    });
+                match spawn_res {
+                    Ok(handle) => handles.push(handle),
+                    Err(e) => {
+                        coordinator.notify_all_stop();
+                        first_err = Some(component_err(ComponentError::canon(format!(
+                            "failed to spawn HTTP server worker thread {worker_idx}: {e}"
+                        ))));
+                        break;
+                    }
                 }
             }
         }
 
         if first_err.is_none() {
             let worker0_max_conns = base_conns + usize::from(0 < extra_conns);
+            let worker0_queue = Arc::clone(&queues[0]);
             let mut worker0_unwind_guard = StopOnUnwindGuard::new(Arc::clone(&coordinator));
             let worker0_res = run_http_worker(
                 0,
                 engine,
                 component,
-                listener,
-                config_ref,
-                tls_ref,
-                make_ctx_ref,
+                WorkerAcceptSource::Channel(worker0_queue),
+                config,
+                tls_cfg,
+                make_ctx,
                 Arc::clone(&coordinator),
                 worker0_max_conns,
             );
@@ -9959,6 +10401,10 @@ where
             if let Err(e) = worker0_res {
                 first_err = Some(e);
             }
+        }
+
+        if let Some(ah) = acceptor_handle {
+            handles.push(ah);
         }
 
         for handle in handles {
@@ -9993,7 +10439,7 @@ fn run_http_worker<F>(
     worker_idx: usize,
     engine: &Engine,
     component: &NativeComponent,
-    listener: TcpListener,
+    accept_source: WorkerAcceptSource,
     config: &HttpServerConfig,
     tls_cfg: Option<&SharedTlsServerConfig>,
     make_ctx: &F,
@@ -10018,7 +10464,7 @@ where
             let mut accept_err: Option<io::Error> = None;
             loop {
                 match (AsyncAcceptFuture {
-                    listener: &listener,
+                    source: &accept_source,
                     ctrl: &ctrl_root,
                     io_guard: None,
                     timer: TimerRegistration::new(),
@@ -10029,7 +10475,8 @@ where
                         let _ = stream.set_nonblocking(true);
                         let _ = stream.set_nodelay(true);
                         let conn_ctrl = Rc::clone(&ctrl_root);
-                        let conn_guard = ActiveConnGuard::new(Rc::clone(&conn_ctrl));
+                        let conn_guard =
+                            ActiveConnGuard::new(Rc::clone(&conn_ctrl), &accept_source);
                         let conn_tls = tls_cfg.cloned();
                         spawner.spawn(async move {
                             let _guard = conn_guard;
@@ -11263,6 +11710,142 @@ mod tests {
                 let err =
                     final_res.expect_err("unauthenticated TCP EOF without close_notify must fail");
                 assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            }
+        }
+    }
+
+    #[test]
+    fn dedicated_acceptor_dispatch_handles_concurrent_clients_shutdown_and_worker_panics() {
+        use wtime_aot_host::Config;
+
+        // Minimal empty component (invoking `handle` yields 500 error cleanly without needing Wasm
+        // handler bytecode — sufficient to exercise full multi-worker accept, dispatch, keep-alive,
+        // max_requests, shutdown, and panic unwind coordination).
+        let engine = Engine::new(&Config::new()).unwrap();
+        let comp = NativeComponent::from_binary(&engine, &crate::COMPONENT_HEADER).unwrap();
+
+        // (A) 4 workers with dedicated single-listener acceptor serving 32 concurrent clients
+        //     under `max_requests` coordination.
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let cfg = HttpServerConfig {
+                workers: 4,
+                max_requests: Some(32),
+                max_concurrent_connections: 16,
+                read_timeout: Duration::from_secs(5),
+                keep_alive_timeout: Duration::from_secs(5),
+                ..HttpServerConfig::default()
+            };
+            let coord = SharedServerCoordinator::new(&cfg, 4);
+            let srv_engine = engine.clone();
+            let srv_comp = comp.clone();
+            let srv = thread::spawn(move || {
+                serve_wasi_http_with_dedicated_acceptor(
+                    &srv_engine,
+                    &srv_comp,
+                    listener,
+                    &cfg,
+                    None,
+                    &|| Ok(wtime_wasi_host::WasiHostCtxBuilder::new().build()),
+                    coord,
+                    4,
+                    16,
+                )
+                .unwrap();
+            });
+
+            let mut clients = Vec::new();
+            for _ in 0..32 {
+                clients.push(thread::spawn(move || {
+                    let mut s = TcpStream::connect(addr).unwrap();
+                    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    s.write_all(
+                        b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                    let mut resp = Vec::new();
+                    s.read_to_end(&mut resp).unwrap();
+                    assert!(
+                        resp.starts_with(b"HTTP/1.1 500 "),
+                        "unexpected response: {:?}",
+                        String::from_utf8_lossy(&resp)
+                    );
+                }));
+            }
+            for c in clients {
+                c.join().unwrap();
+            }
+            srv.join().unwrap();
+        }
+
+        // (B) Worker panic (both spawned worker and worker 0) with idle open client wakes acceptor
+        //     and all siblings promptly without hanging.
+        for panic_on_spawned in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let panicked_once = Arc::new(AtomicBool::new(false));
+            let panicked_srv = Arc::clone(&panicked_once);
+            let cfg = HttpServerConfig {
+                workers: 4,
+                read_timeout: Duration::from_secs(10),
+                keep_alive_timeout: Duration::from_secs(10),
+                ..HttpServerConfig::default()
+            };
+            let coord = SharedServerCoordinator::new(&cfg, 4);
+            let srv_engine = engine.clone();
+            let srv_comp = comp.clone();
+            let srv = thread::spawn(move || {
+                serve_wasi_http_with_dedicated_acceptor(
+                    &srv_engine,
+                    &srv_comp,
+                    listener,
+                    &cfg,
+                    None,
+                    &move || {
+                        let is_spawned = thread::current()
+                            .name()
+                            .is_some_and(|n| n.starts_with("wtime-http-worker-"));
+                        if is_spawned == panic_on_spawned
+                            && !panicked_srv.swap(true, Ordering::AcqRel)
+                        {
+                            panic!("simulated dedicated-acceptor worker panic");
+                        }
+                        Ok(wtime_wasi_host::WasiHostCtxBuilder::new().build())
+                    },
+                    coord,
+                    4,
+                    16,
+                )
+            });
+
+            let _idle = TcpStream::connect(addr).unwrap();
+            let start = Instant::now();
+            for _ in 0..32 {
+                if panicked_once.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Ok(mut s) = TcpStream::connect(addr) {
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = s.write_all(
+                        b"GET /panic HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    );
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf);
+                }
+            }
+            assert!(panicked_once.load(Ordering::Acquire));
+            let res = srv.join();
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "dedicated acceptor hung after panic (spawned={panic_on_spawned})"
+            );
+            if panic_on_spawned {
+                assert!(res.expect("main thread ok").is_err());
+            } else {
+                assert!(res.is_err());
             }
         }
     }
