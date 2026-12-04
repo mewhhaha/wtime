@@ -436,6 +436,7 @@ pub struct WasmFeatures {
     pub memory64: bool,
     pub custom_page_sizes: bool,
     pub custom_descriptors: bool,
+    pub stack_switching: bool,
 }
 
 impl WasmFeatures {
@@ -475,6 +476,9 @@ impl WasmFeatures {
     pub fn custom_descriptors(&self) -> bool {
         self.custom_descriptors
     }
+    pub fn stack_switching(&self) -> bool {
+        self.stack_switching
+    }
 }
 
 /// Configuration builder for `Engine`.
@@ -501,6 +505,7 @@ pub struct Config {
     pub(crate) wasm_memory64: bool,
     pub(crate) wasm_custom_page_sizes: bool,
     pub(crate) wasm_custom_descriptors: bool,
+    pub(crate) wasm_stack_switching: bool,
     pub(crate) pgo_profile: Option<Arc<wtime_aot::pgo::PgoProfile>>,
     pub(crate) cross_module_inlines: Vec<wtime_aot::x64::CrossModuleInline>,
     pub(crate) gc_heap_initial_size: u64,
@@ -557,6 +562,7 @@ impl Config {
             wasm_memory64: true,
             wasm_custom_page_sizes: true,
             wasm_custom_descriptors: true,
+            wasm_stack_switching: true,
             pgo_profile: None,
             cross_module_inlines: Vec::new(),
             gc_heap_initial_size: 4 << 20,
@@ -727,6 +733,13 @@ impl Config {
         self
     }
 
+    /// Enables or disables the WebAssembly `stack-switching` proposal (`cont.new`, `cont.bind`,
+    /// `suspend`, `resume`, `resume_throw`, `resume_throw_ref`, `switch`). Default is `true`.
+    pub fn wasm_stack_switching(&mut self, enable: bool) -> &mut Self {
+        self.wasm_stack_switching = enable;
+        self
+    }
+
     /// Attaches an optional `WTPGO1`/`WTPGO2` profile (`PgoProfile`) used by x86-64 and AArch64
     /// `StoreCdylib` compilation for polymorphic 2–3 target indirect-call inline caches, hot/cold
     /// inlining budgets, cold-loop unroll suppression, and branch block ordering.
@@ -735,7 +748,7 @@ impl Config {
         self
     }
 
-    /// Configures opt-in cross-module pure leaf inlining specs for x86-64 `StoreCdylib` builds.
+    /// Configures opt-in cross-module pure leaf inlining specs for x86-64 and AArch64 `StoreCdylib` builds.
     ///
     /// Every callee is strictly validated against the imported function signature and a pure
     /// scalar/SIMD/control IR allowlist (`<= 48` ops; no memory, table, global, GC, call, EH, or
@@ -891,9 +904,9 @@ impl Config {
         self
     }
 
-    /// Attaches a resident in-RAM `wtime_aot::x64::WtimeAotSession` to the [`Engine`] so
-    /// repeated `Module::new` rebuilds on x86-64 reuse unchanged compiled functions directly
-    /// from memory without disk cache reload I/O.
+    /// Attaches a resident in-RAM incremental compilation session (`WtimeAotSession` on x86-64,
+    /// `A64AotSession` on AArch64) to the [`Engine`] so repeated `Module::new` rebuilds reuse
+    /// unchanged compiled functions directly from memory without disk cache reload I/O.
     pub fn enable_resident_incremental_cache(&mut self, enable: bool) -> &mut Self {
         self.resident_incremental_cache = enable;
         self
@@ -1068,6 +1081,9 @@ pub(crate) struct EngineInner {
     /// Opt-in resident in-RAM incremental compilation session (`Config::enable_resident_incremental_cache`).
     #[cfg(target_arch = "x86_64")]
     pub(crate) aot_session: Option<wtime_aot::x64::WtimeAotSession>,
+    /// Opt-in resident in-RAM AArch64 incremental compilation session (`Config::enable_resident_incremental_cache`).
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) a64_session: Option<wtime_aot::A64AotSession>,
     /// Cached compiled `.so` modules keyed by blake/fnv/sha hash when needed.
     pub(crate) _extra: Mutex<HashMap<u64, ()>>,
 }
@@ -1126,6 +1142,7 @@ impl Engine {
         config.wasm_function_references &= config.wasm_reference_types;
         config.wasm_gc &= config.gc_support && config.wasm_function_references;
         config.wasm_custom_descriptors &= config.wasm_gc;
+        config.wasm_stack_switching &= config.wasm_function_references && config.wasm_exceptions;
         config.wasm_relaxed_simd &= config.wasm_simd;
         config.shared_memory &= config.wasm_threads;
         let (pool, mpk_mode, max_mpk_keys) = match &config.allocation_strategy {
@@ -1168,6 +1185,10 @@ impl Engine {
         let aot_session = config
             .resident_incremental_cache
             .then(wtime_aot::x64::WtimeAotSession::new);
+        #[cfg(target_arch = "aarch64")]
+        let a64_session = config
+            .resident_incremental_cache
+            .then(wtime_aot::A64AotSession::new);
         Ok(Self {
             inner: Arc::new(EngineInner {
                 id,
@@ -1181,6 +1202,8 @@ impl Engine {
                 epoch_stores: Mutex::new(Vec::new()),
                 #[cfg(target_arch = "x86_64")]
                 aot_session,
+                #[cfg(target_arch = "aarch64")]
+                a64_session,
                 _extra: Mutex::new(HashMap::new()),
             }),
         })
@@ -1236,6 +1259,10 @@ impl Engine {
         if let Some(ref session) = self.inner.aot_session {
             return session.last_reused_funcs();
         }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(ref session) = self.inner.a64_session {
+            return session.last_reused_funcs();
+        }
         0
     }
 
@@ -1243,6 +1270,10 @@ impl Engine {
     pub fn clear_resident_incremental_cache(&self) {
         #[cfg(target_arch = "x86_64")]
         if let Some(ref session) = self.inner.aot_session {
+            session.clear();
+        }
+        #[cfg(target_arch = "aarch64")]
+        if let Some(ref session) = self.inner.a64_session {
             session.clear();
         }
     }
@@ -1377,6 +1408,8 @@ impl Engine {
             memory64: c.wasm_memory64,
             custom_page_sizes: c.wasm_custom_page_sizes,
             custom_descriptors: c.wasm_custom_descriptors,
+            compact_imports: true,
+            stack_switching: c.wasm_stack_switching,
             ..wtime_aot::x64::module::x64_validate_features()
         }
     }
@@ -1399,6 +1432,7 @@ impl Engine {
             memory64: c.wasm_memory64,
             custom_page_sizes: c.wasm_custom_page_sizes,
             custom_descriptors: c.wasm_custom_descriptors,
+            stack_switching: c.wasm_stack_switching,
         }
     }
 
@@ -1464,6 +1498,9 @@ impl Engine {
         }
         if !c.wasm_custom_descriptors {
             b"no-custom-descriptors-v1".hash(&mut h);
+        }
+        if !c.wasm_stack_switching {
+            b"no-stack-switching-v1".hash(&mut h);
         }
         if c.spectre_mitigations {
             b"spectre-mitigations-v1".hash(&mut h);

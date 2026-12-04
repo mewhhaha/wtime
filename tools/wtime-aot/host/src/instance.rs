@@ -1629,7 +1629,8 @@ impl Instance {
                 0 => GcRefFamily::Func,
                 1 => GcRefFamily::Extern,
                 2 => GcRefFamily::Any,
-                _ => GcRefFamily::Exn,
+                3 => GcRefFamily::Exn,
+                _ => GcRefFamily::Cont,
             };
             let pool_guard = inner.engine.acquire_table_slot()?;
             let mut data =
@@ -2615,7 +2616,7 @@ fn make_dynamic_host_callback<T: 'static>(
             *slot = Val::from_abi_words(inner, vt, words)?;
         }
         for (slot, &vt) in out_vals.iter_mut().zip(&wresults) {
-            *slot = default_val_for(vt);
+            *slot = default_val_for(inner, vt);
         }
         func(Caller { inner, data }, in_vals, out_vals)?;
 
@@ -2732,7 +2733,7 @@ fn make_unchecked_host_callback<T: 'static>(
     })
 }
 
-fn default_val_for(vt: wtime_types::ValType) -> Val {
+fn default_val_for(inner: &StoreInner, vt: wtime_types::ValType) -> Val {
     match vt {
         wtime_types::ValType::I32 => Val::I32(0),
         wtime_types::ValType::I64 => Val::I64(0),
@@ -2743,6 +2744,20 @@ fn default_val_for(vt: wtime_types::ValType) -> Val {
             wtime_types::HeapType::Extern | wtime_types::HeapType::NoExtern => Val::ExternRef(None),
             wtime_types::HeapType::Func | wtime_types::HeapType::NoFunc => Val::FuncRef(None),
             wtime_types::HeapType::Exn | wtime_types::HeapType::NoExn => Val::ExnRef(None),
+            wtime_types::HeapType::Cont | wtime_types::HeapType::NoCont => Val::ContRef(None),
+            wtime_types::HeapType::Defined(idx) | wtime_types::HeapType::ExactDefined(idx) => {
+                let reg = inner
+                    .engine
+                    .inner
+                    .types
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                match reg.infos.get(idx.0 as usize).map(|i| &i.composite) {
+                    Some(CanonComposite::Func { .. }) => Val::FuncRef(None),
+                    Some(CanonComposite::Cont { .. }) => Val::ContRef(None),
+                    _ => Val::AnyRef(None),
+                }
+            }
             _ => Val::AnyRef(None),
         },
     }
@@ -2782,7 +2797,7 @@ fn is_wasm_val_traced(inner: &StoreInner, vt: wtime_types::ValType) -> bool {
                     .unwrap_or_else(|e| e.into_inner());
                 !matches!(
                     reg.infos[idx.0 as usize].composite,
-                    CanonComposite::Func { .. }
+                    CanonComposite::Func { .. } | CanonComposite::Cont { .. }
                 )
             }
             _ => false,
@@ -2798,6 +2813,9 @@ fn ref_family_of_reftype(inner: &StoreInner, rt: &crate::types::RefType) -> GcRe
         | crate::types::HeapType::ConcreteFunc(_) => GcRefFamily::Func,
         crate::types::HeapType::Extern | crate::types::HeapType::NoExtern => GcRefFamily::Extern,
         crate::types::HeapType::Exn | crate::types::HeapType::NoExn => GcRefFamily::Exn,
+        crate::types::HeapType::Cont
+        | crate::types::HeapType::NoCont
+        | crate::types::HeapType::ConcreteCont(_) => GcRefFamily::Cont,
         _ => {
             let _ = inner;
             GcRefFamily::Any
@@ -2819,7 +2837,9 @@ fn write_val_to_cell(
             wtime_types::HeapType::Func
             | wtime_types::HeapType::NoFunc
             | wtime_types::HeapType::Exn
-            | wtime_types::HeapType::NoExn => false,
+            | wtime_types::HeapType::NoExn
+            | wtime_types::HeapType::Cont
+            | wtime_types::HeapType::NoCont => false,
             wtime_types::HeapType::Defined(idx) | wtime_types::HeapType::ExactDefined(idx) => {
                 let reg = inner
                     .engine
@@ -2830,6 +2850,7 @@ fn write_val_to_cell(
                 !matches!(
                     reg.infos[idx.0 as usize].composite,
                     crate::types::CanonComposite::Func { .. }
+                        | crate::types::CanonComposite::Cont { .. }
                 )
             }
             _ => true,

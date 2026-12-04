@@ -2737,7 +2737,8 @@ fn aarch64_compact_imports_and_stack_switching_store_emulated_and_inc_parity() {
         TRAP_UNREACHABLE,
     };
 
-    assert_eq!(STORE_OFF_CONT_OP_FN, STORE_STATE_BYTES as i32);
+    assert_eq!(STORE_OFF_CONT_OP_FN, 240);
+    assert_eq!(STORE_STATE_BYTES, 248);
 
     // 1. Compact import section (`0x7e` + `0x7f`) on AArch64 StoreCdylib.
     let compact_wasm = crate::x64::tests_unit::gc_store::build_compact_import_store_fixture();

@@ -6,6 +6,7 @@
 
 pub mod abi;
 pub mod config;
+pub(crate) mod cont;
 pub mod error;
 pub mod fiber;
 pub mod gc;
@@ -50,9 +51,9 @@ pub use store::{
     AsContext, AsContextMut, Store, StoreContext, StoreContextMut, StoreLimits, StoreLimitsBuilder,
 };
 pub use types::{
-    ArrayType, ExnType, ExportType, ExternType, FieldType, FuncType, GlobalType, HeapType,
-    ImportType, MemoryType, ModuleExport, Mutability, RefType, StorageType, StructType, TableType,
-    TagType, ValType,
+    ArrayType, ContType, ExnType, ExportType, ExternType, FieldType, FuncType, GlobalType,
+    HeapType, ImportType, MemoryType, ModuleExport, Mutability, RefType, StorageType, StructType,
+    TableType, TagType, ValType,
 };
 pub use wtime_aot::pgo::{CiSiteProfile, PgoProfile, module_hash_lo as pgo_module_hash_lo};
 pub use wtime_aot::x64::{

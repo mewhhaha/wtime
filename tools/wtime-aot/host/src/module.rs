@@ -21,15 +21,17 @@ use wtime_aot::x64::X64CompileOptions;
 use wtime_aot::x64::lower::TargetIsa;
 use wtime_aot::x64::module::{GC_HDR_KIND_ARRAY, GC_HDR_KIND_STRUCT, X64Target};
 use wtime_aot::x64::store_rt::{
-    STORE_ABI_VERSION, STORE_CALLEE_SAFEPOINT_BIT, STORE_COMPACT_MAP_DESC, STORE_HEADER_TABLE_BIT,
-    StoreModuleMeta, decode_store_metadata, ty_to_code, val_type_to_machine_ty,
+    STORE_ABI_VERSION, STORE_CALLEE_SAFEPOINT_BIT, STORE_COMPACT_MAP_DESC, STORE_CONT_SUPPORT_BIT,
+    STORE_HEADER_TABLE_BIT, StoreModuleMeta, decode_store_metadata, ty_to_code,
+    val_type_to_machine_ty,
 };
 
 #[inline]
 fn is_supported_store_abi(desc_version: u32) -> bool {
     const ALLOWED_CAPS: u32 = (STORE_COMPACT_MAP_DESC ^ STORE_ABI_VERSION)
         | STORE_HEADER_TABLE_BIT
-        | STORE_CALLEE_SAFEPOINT_BIT;
+        | STORE_CALLEE_SAFEPOINT_BIT
+        | STORE_CONT_SUPPORT_BIT;
     (desc_version & !ALLOWED_CAPS) == STORE_ABI_VERSION
 }
 
@@ -417,6 +419,12 @@ impl Module {
                 "StoreCdylib ABI version mismatch: got {}, expected {STORE_ABI_VERSION}",
                 meta.abi_version
             )));
+        }
+
+        if meta.uses_continuations && !engine.config().wasm_stack_switching {
+            return Err(Error::msg(
+                "Wasm stack-switching continuations are disabled on this Engine",
+            ));
         }
 
         if let crate::InstanceAllocationStrategy::Pooling(pool) =
@@ -1459,7 +1467,7 @@ fn aarch64_store_options(engine: &Engine, policy: crate::StoreContextRestore) ->
         .cache
         .as_ref()
         .and_then(|c| c.config().directory().map(|p| p.join("a64-inc")));
-    let gen_fingerprint = if inc_cache_dir.is_some() {
+    let gen_fingerprint = if inc_cache_dir.is_some() || cfg.resident_incremental_cache {
         host_cache_salt()
     } else {
         [0u8; 32]
@@ -1479,6 +1487,7 @@ fn aarch64_store_options(engine: &Engine, policy: crate::StoreContextRestore) ->
         gc_initial_heap_bytes: cfg.gc_heap_initial_size,
         gc_max_heap_bytes: max_gc_bytes,
         pgo_profile: cfg.pgo_profile.clone(),
+        cross_module_inlines: cfg.cross_module_inlines.clone(),
         ..A64CompileOptions::default()
     }
 }
@@ -1531,9 +1540,18 @@ pub(crate) fn compile_wasm_so(
     }
     #[cfg(target_arch = "aarch64")]
     {
+        let opts = aarch64_store_options(engine, policy);
+        if defined_order.is_empty()
+            && outline.is_empty()
+            && let Some(ref session) = engine.inner.a64_session
+        {
+            return session
+                .compile_aarch64(wasm_bytes, &opts)
+                .map_err(|e| Error::msg(format!("wtime-aot aarch64 compile failed: {e}")));
+        }
         compile_wasm_to_aarch64_so_with_layout_and_outline(
             wasm_bytes,
-            &aarch64_store_options(engine, policy),
+            &opts,
             defined_order,
             outline,
         )

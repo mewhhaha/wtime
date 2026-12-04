@@ -101,7 +101,7 @@ pub const OFF_STORE_SKIP_START: i32 = 224;
 /// 16-byte aligned header size (`240 + 8` padded to `256` so subsequent `v128` globals stay aligned).
 pub const CTX_HEADER_BYTES: usize = 256;
 
-// ---- Shared `StoreState` (`#[repr(C)]`, 240 bytes) byte offsets ----
+// ---- Shared `StoreState` (`#[repr(C)]`, 248 bytes) byte offsets ----
 // `+0..+112` is identical to `gc_rt::GC_OFF_*` (`GcState`).
 pub const STORE_OFF_TYPE_DESCS_PTR: i32 = 112;
 pub const STORE_OFF_TYPE_DESCS_LEN: i32 = 120;
@@ -126,12 +126,11 @@ pub const STORE_OFF_FUEL_YIELD_FN: i32 = 224;
 /// Shared Store-wide remaining native fuel budget (`i64`) decremented at function entry and loop
 /// backedges when `consume_fuel` is enabled on `StoreCdylib`.
 pub const STORE_OFF_FUEL: i32 = 232;
-pub const STORE_STATE_BYTES: usize = 240;
-/// Optional stack-switching continuation dispatch callback appended after `StoreState`
+/// Optional stack-switching continuation dispatch callback appended to `StoreState`
 /// (`Option<extern "C" fn(*mut StoreState, *mut u8, u32, u64, *mut u64, u64) -> u64>`).
-/// Returns `(status_or_handler_idx << 32) | trap_code`. Kept at `STORE_STATE_BYTES` so existing
-/// `StoreState` layouts remain ABI-compatible until host wiring enables `STORE_CONT_SUPPORT_BIT`.
-pub const STORE_OFF_CONT_OP_FN: i32 = STORE_STATE_BYTES as i32;
+/// Returns `(status_or_handler_idx << 32) | trap_code`.
+pub const STORE_OFF_CONT_OP_FN: i32 = 240;
+pub const STORE_STATE_BYTES: usize = 248;
 
 /// Operation discriminants passed as `op_kind: u32` to `StoreContOpFn` (`HELPER_STORE_CONT_OP`).
 pub const STORE_CONT_OP_NEW: u32 = 0;

@@ -13,11 +13,11 @@ use wtime_aot::x64::gc_rt::{
 };
 use wtime_aot::x64::module::GC_DISPLAY_LEN;
 use wtime_aot::x64::{
-    STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN, STORE_OFF_EXN_ACTIVE,
-    STORE_OFF_EXN_ALLOC_FN, STORE_OFF_FUEL, STORE_OFF_FUEL_YIELD_FN, STORE_OFF_GC_COLLECT_FN,
-    STORE_OFF_HOST_CALL_FN, STORE_OFF_LAST_TRAP_CODE, STORE_OFF_MEM_GROW_FN,
-    STORE_OFF_RET_SPILL_PTR, STORE_OFF_TABLE_GROW_FN, STORE_OFF_TYPE_DESCS_LEN,
-    STORE_OFF_TYPE_DESCS_PTR, STORE_STATE_BYTES,
+    STORE_OFF_ATOMIC_NOTIFY_FN, STORE_OFF_ATOMIC_WAIT_FN, STORE_OFF_CONT_OP_FN,
+    STORE_OFF_EXN_ACTIVE, STORE_OFF_EXN_ALLOC_FN, STORE_OFF_FUEL, STORE_OFF_FUEL_YIELD_FN,
+    STORE_OFF_GC_COLLECT_FN, STORE_OFF_HOST_CALL_FN, STORE_OFF_LAST_TRAP_CODE,
+    STORE_OFF_MEM_GROW_FN, STORE_OFF_RET_SPILL_PTR, STORE_OFF_TABLE_GROW_FN,
+    STORE_OFF_TYPE_DESCS_LEN, STORE_OFF_TYPE_DESCS_PTR, STORE_STATE_BYTES,
 };
 
 pub const STORE_ABI_VERSION: u32 = wtime_aot::x64::store_rt::STORE_ABI_VERSION;
@@ -121,7 +121,15 @@ pub type StoreFuelYieldFn = extern "sysv64" fn(*mut StoreState, *mut u8, u64, u6
 #[cfg(not(target_arch = "x86_64"))]
 pub type StoreFuelYieldFn = extern "C" fn(*mut StoreState, *mut u8, u64, u64) -> u32;
 
-/// Shared `StoreState` (`240` bytes), pointed to by `Ctx + OFF_STORE_PTR (144)`.
+/// `StoreState::cont_op_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(target_arch = "x86_64")]
+pub type StoreContOpFn =
+    extern "sysv64" fn(*mut StoreState, *mut u8, u32, u64, *mut u64, u64) -> u64;
+/// `StoreState::cont_op_fn` guest-to-host callback ABI (`sysv64` on x86-64, `C` elsewhere).
+#[cfg(not(target_arch = "x86_64"))]
+pub type StoreContOpFn = extern "C" fn(*mut StoreState, *mut u8, u32, u64, *mut u64, u64) -> u64;
+
+/// Shared `StoreState` (`248` bytes), pointed to by `Ctx + OFF_STORE_PTR (144)`.
 /// `+0..+112` matches `gc_rt::GcState` byte-for-byte.
 #[repr(C)]
 pub struct StoreState {
@@ -156,6 +164,7 @@ pub struct StoreState {
     pub tail_arg_buf: *mut u8,
     pub fuel_yield_fn: Option<StoreFuelYieldFn>,
     pub fuel: i64,
+    pub cont_op_fn: Option<StoreContOpFn>,
 }
 
 const _: () = {
@@ -168,6 +177,7 @@ const _: () = {
     );
     assert!(offset_of!(StoreState, fuel_yield_fn) == STORE_OFF_FUEL_YIELD_FN as usize);
     assert!(offset_of!(StoreState, fuel) == STORE_OFF_FUEL as usize);
+    assert!(offset_of!(StoreState, cont_op_fn) == STORE_OFF_CONT_OP_FN as usize);
     assert!(offset_of!(StoreState, gc_alloc_ptr) == GC_OFF_ALLOC_PTR as usize);
     assert!(offset_of!(StoreState, gc_alloc_limit) == GC_OFF_ALLOC_LIMIT as usize);
     assert!(offset_of!(StoreState, gc_from_base) == GC_OFF_FROM_BASE as usize);
@@ -200,7 +210,7 @@ const _: () = {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct StoreTypeDesc {
-    /// `0 = Func`, `1 = Struct`, `2 = Array`
+    /// `0 = Func`, `1 = Struct`, `2 = Array`, `3 = Cont`
     pub kind: u8,
     /// For arrays: `GcRefKind` (`0 = Untraced`, `1 = Gc`, `2 = Extern`).
     pub elem_ref_kind: u8,

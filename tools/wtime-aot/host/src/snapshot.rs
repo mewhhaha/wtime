@@ -1343,6 +1343,12 @@ where
     R: RootedRef<EqRef>,
     F: FnMut(&dyn Any) -> Result<Vec<u8>>,
 {
+    if store.conts.has_live_continuations() {
+        return Err(Error::msg(
+            "cannot capture StoreSnapshot while live stack-switching continuations or suspended fibers exist",
+        ));
+    }
+
     // 1. Run a compacting Major GC so ALL live GC objects are packed densely into contiguous
     //    active Old Space (no free-list holes), Nursery is empty, and all unreachable
     //    ExternRefs / WeakRefs / Ephemerons are swept.
@@ -2004,7 +2010,7 @@ impl<'a> SnapshotValidator<'a> {
                         }
                     }
                 }
-                CanonComposite::Func { .. } => unreachable!(),
+                CanonComposite::Func { .. } | CanonComposite::Cont { .. } => unreachable!(),
             }
         }
         patches.finish()?;

@@ -149,6 +149,7 @@ pub(crate) fn host_type_to_wasm(store: &StoreInner, ty: &ValType) -> Result<WV> 
             HeapType::ConcreteFunc(ty) => &ty.engine,
             HeapType::ConcreteStruct(ty) => &ty.engine,
             HeapType::ConcreteArray(ty) => &ty.engine,
+            HeapType::ConcreteCont(ty) => &ty.engine,
             _ => return Ok(ty.to_wasm()),
         };
         if engine.id != store.engine.inner.id {
@@ -164,6 +165,7 @@ pub(crate) fn heap_family(types: &[CanonTypeInfo], heap: WH) -> Option<WH> {
             CanonComposite::Func { .. } => Some(WH::Func),
             CanonComposite::Struct { .. } => Some(WH::Struct),
             CanonComposite::Array { .. } => Some(WH::Array),
+            CanonComposite::Cont { .. } => Some(WH::Cont),
         },
         _ => Some(heap),
     }
@@ -197,7 +199,7 @@ pub(crate) fn ref_type_matches(types: &[CanonTypeInfo], sub: WR, sup: WR) -> boo
         }
         (_, WH::Defined(_) | WH::ExactDefined(_)) => matches!(
             (sub.heap, sup_family),
-            (WH::NoFunc, WH::Func) | (WH::None, WH::Struct | WH::Array)
+            (WH::NoFunc, WH::Func) | (WH::NoCont, WH::Cont) | (WH::None, WH::Struct | WH::Array)
         ),
         _ => {
             matches!(
@@ -208,6 +210,7 @@ pub(crate) fn ref_type_matches(types: &[CanonTypeInfo], sub: WR, sup: WR) -> boo
                 ) | (WH::NoFunc, WH::Func)
                     | (WH::NoExtern, WH::Extern)
                     | (WH::NoExn, WH::Exn)
+                    | (WH::NoCont, WH::Cont)
                     | (WH::Eq, WH::Any)
                     | (WH::I31 | WH::Struct | WH::Array, WH::Any | WH::Eq)
             ) || sub_family == sup_family
@@ -321,6 +324,18 @@ impl Val {
                         let word = r.map(|r| r.read_abi_word(store)).transpose()?.unwrap_or(0);
                         (word, if word == 0 { WH::NoExn } else { WH::Exn })
                     }
+                    Self::ContRef(None) => (0, WH::NoCont),
+                    Self::ContRef(Some(handle)) => {
+                        let Some(cid) = store.conts.cont_type_of(handle) else {
+                            return Err(mismatch());
+                        };
+                        let heap = if cid == u32::MAX {
+                            WH::Cont
+                        } else {
+                            WH::ExactDefined(TypeIdx(cid))
+                        };
+                        (handle, heap)
+                    }
                     Self::AnyRef(r) => {
                         let word = r.map(|r| r.read_abi_word(store)).transpose()?.unwrap_or(0);
                         let heap = if word == 0 {
@@ -394,26 +409,25 @@ impl Val {
                     } else {
                         Some(Rooted::from_abi_word(store, w, false, true))
                     })),
+                    WH::Cont | WH::NoCont => Ok(Self::ContRef(if w == 0 { None } else { Some(w) })),
                     WH::Defined(idx) | WH::ExactDefined(idx) => {
-                        let is_func = matches!(
-                            store.ensure_type_info(idx.0).composite,
-                            CanonComposite::Func { .. }
-                        );
-                        if is_func {
-                            Ok(Self::FuncRef(if w == 0 {
+                        match store.ensure_type_info(idx.0).composite {
+                            CanonComposite::Func { .. } => Ok(Self::FuncRef(if w == 0 {
                                 None
                             } else {
                                 Some(crate::instance::Func::from_raw_ptr(
                                     store.id,
                                     w as *const crate::abi::StoreFuncRef,
                                 ))
-                            }))
-                        } else {
-                            Ok(Self::AnyRef(if w == 0 {
+                            })),
+                            CanonComposite::Cont { .. } => {
+                                Ok(Self::ContRef(if w == 0 { None } else { Some(w) }))
+                            }
+                            _ => Ok(Self::AnyRef(if w == 0 {
                                 None
                             } else {
                                 Some(Rooted::from_abi_word(store, w, false, false))
-                            }))
+                            })),
                         }
                     }
                     _ => Ok(Self::AnyRef(if w == 0 {

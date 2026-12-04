@@ -621,4 +621,5 @@ pub enum Val {
     ExternRef(Option<Rooted<ExternRef>>),
     AnyRef(Option<Rooted<AnyRef>>),
     ExnRef(Option<Rooted<ExnRef>>),
+    ContRef(Option<u64>),
 }

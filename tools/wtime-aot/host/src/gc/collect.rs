@@ -417,6 +417,7 @@ unsafe fn trace_all_strong_roots<T: GcTracer>(
     tables: &[crate::store::DynamicTableData],
     host_roots: &mut [HostRootSlot],
     exn_objects: &[StoreExnBox],
+    conts: &mut crate::cont::ContArena,
     code_ranges: &[RegisteredCodeRange],
     gc_call_ret_rsp: u64,
     is_minor: bool,
@@ -547,6 +548,19 @@ unsafe fn trace_all_strong_roots<T: GcTracer>(
             }
         }
     }
+
+    // (i) Live Wasm stack-switching continuations (bound args + suspended fiber stacks).
+    if !conts.is_empty() {
+        unsafe {
+            conts.visit_roots(|root| match root {
+                crate::cont::ContRoot::Slot(slot) => col.trace_slot(slot),
+                crate::cont::ContRoot::StackSegment {
+                    paused_ret_rsp,
+                    stop_rsp,
+                } => col.walk_stack_segment(code_ranges, &mut pc_cache, paused_ret_rsp, stop_rsp),
+            });
+        }
+    }
 }
 
 /// Scans all objects starting in dirty Old Space card `card_idx`.
@@ -643,6 +657,7 @@ pub(super) unsafe fn collect_minor_gc(
             &store.tables,
             &mut store.gc.host_roots,
             &store.gc.exn_objects,
+            &mut store.conts,
             &store.pinned_code_ranges,
             gc_call_ret_rsp,
             true,
@@ -1106,6 +1121,7 @@ unsafe fn collect_major_copying(
             &store.tables,
             &mut store.gc.host_roots,
             &store.gc.exn_objects,
+            &mut store.conts,
             &store.pinned_code_ranges,
             gc_call_ret_rsp,
             false,
@@ -1959,6 +1975,7 @@ unsafe fn start_incremental_mark(store: &mut StoreInner, gc_call_ret_rsp: u64) {
                 &store.tables,
                 &mut store.gc.host_roots,
                 &store.gc.exn_objects,
+                &mut store.conts,
                 &store.pinned_code_ranges,
                 gc_call_ret_rsp,
                 false,
@@ -2291,6 +2308,7 @@ unsafe fn collect_major_mark_sweep_inner(
             &store.tables,
             &mut store.gc.host_roots,
             &store.gc.exn_objects,
+            &mut store.conts,
             &store.pinned_code_ranges,
             gc_call_ret_rsp,
             false,

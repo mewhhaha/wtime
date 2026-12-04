@@ -268,7 +268,7 @@ std::arch::global_asm!(
     all(target_os = "windows", target_arch = "x86_64")
 ))]
 unsafe extern "C" {
-    fn wtime_fiber_switch(old_sp: *mut usize, new_sp: usize);
+    pub(crate) fn wtime_fiber_switch(old_sp: *mut usize, new_sp: usize);
     fn wtime_fiber_trampoline();
 }
 
@@ -293,9 +293,9 @@ pub(crate) fn compute_fiber_stack_floor(lo: usize, hi: usize, max_wasm_stack: us
 /// are active (`os_windows::is_cet_shadow_stack_active()`), so Windows natively allocates and
 /// switches the fiber's shadow stack alongside its data stack across every `SwitchToFiber`.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-struct WinOsFiber {
-    guest_fiber: *mut std::ffi::c_void,
-    pool: Option<Arc<EnginePool>>,
+pub(crate) struct WinOsFiber {
+    pub(crate) guest_fiber: *mut std::ffi::c_void,
+    pub(crate) pool: Option<Arc<EnginePool>>,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
@@ -318,14 +318,14 @@ impl Drop for WinOsFiber {
 /// RAII guard ensuring the current Windows OS thread is converted to a fiber before calling
 /// `SwitchToFiber`, and converting it back on drop iff this guard performed the conversion.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-struct WinThreadFiberGuard {
-    host_fiber: *mut std::ffi::c_void,
+pub(crate) struct WinThreadFiberGuard {
+    pub(crate) host_fiber: *mut std::ffi::c_void,
     converted_here: bool,
 }
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 impl WinThreadFiberGuard {
-    fn ensure() -> Result<Self> {
+    pub(crate) fn ensure() -> Result<Self> {
         if unsafe { crate::os_windows::IsThreadAFiber() != 0 } {
             let cur = unsafe { crate::os_windows::get_current_fiber() };
             if cur.is_null() {
@@ -487,10 +487,10 @@ impl FiberStack {
     /// `entry(arg)` with strict ABI stack alignment (`rsp % 16 == 8` on x86-64, `sp % 16 == 0`
     /// on AArch64) and default FP control state.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
-    pub(crate) unsafe fn init_context(
+    pub(crate) unsafe fn init_context<T>(
         &mut self,
-        entry: extern "C" fn(*mut FiberRunState) -> !,
-        arg: *mut FiberRunState,
+        entry: extern "C" fn(*mut T) -> !,
+        arg: *mut T,
     ) -> usize {
         let hi = self.usable_hi();
         debug_assert_eq!(hi & 15, 0);
@@ -511,10 +511,10 @@ impl FiberStack {
     }
 
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    pub(crate) unsafe fn init_context(
+    pub(crate) unsafe fn init_context<T>(
         &mut self,
-        entry: extern "C" fn(*mut FiberRunState) -> !,
-        arg: *mut FiberRunState,
+        entry: extern "C" fn(*mut T) -> !,
+        arg: *mut T,
     ) -> usize {
         let hi = self.usable_hi();
         let lo = self.usable_lo();
@@ -544,10 +544,10 @@ impl FiberStack {
     }
 
     #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
-    pub(crate) unsafe fn init_context(
+    pub(crate) unsafe fn init_context<T>(
         &mut self,
-        entry: extern "C" fn(*mut FiberRunState) -> !,
-        arg: *mut FiberRunState,
+        entry: extern "C" fn(*mut T) -> !,
+        arg: *mut T,
     ) -> usize {
         let hi = self.usable_hi();
         debug_assert_eq!(hi & 15, 0);
@@ -657,6 +657,16 @@ thread_local! {
 pub(crate) fn current_fiber_control() -> Option<*mut FiberControl> {
     let ptr = ACTIVE_FIBER.with(Cell::get);
     if ptr.is_null() { None } else { Some(ptr) }
+}
+
+#[inline]
+pub(crate) fn replace_active_fiber(ctrl: *mut FiberControl) -> *mut FiberControl {
+    ACTIVE_FIBER.with(|slot| slot.replace(ctrl))
+}
+
+#[inline]
+pub(crate) fn set_active_fiber(ctrl: *mut FiberControl) {
+    ACTIVE_FIBER.with(|slot| slot.set(ctrl));
 }
 
 /// Returns `(stack_lo, stack_hi, stack_floor)` when executing on a managed guest fiber.
@@ -1110,7 +1120,9 @@ fn root_traced_call_args(
                     wtime_types::HeapType::Func
                     | wtime_types::HeapType::NoFunc
                     | wtime_types::HeapType::Exn
-                    | wtime_types::HeapType::NoExn => (false, false),
+                    | wtime_types::HeapType::NoExn
+                    | wtime_types::HeapType::Cont
+                    | wtime_types::HeapType::NoCont => (false, false),
                     wtime_types::HeapType::Defined(idx)
                     | wtime_types::HeapType::ExactDefined(idx) => {
                         let reg = store
@@ -1119,11 +1131,12 @@ fn root_traced_call_args(
                             .types
                             .read()
                             .unwrap_or_else(|e| e.into_inner());
-                        let is_func = matches!(
+                        let is_untraced = matches!(
                             reg.infos[idx.0 as usize].composite,
                             crate::types::CanonComposite::Func { .. }
+                                | crate::types::CanonComposite::Cont { .. }
                         );
-                        (!is_func, false)
+                        (!is_untraced, false)
                     }
                     _ => (true, false),
                 };

@@ -54,6 +54,9 @@ pub enum CanonComposite {
         mutable: bool,
         wasm_storage: WStorageType,
     },
+    Cont {
+        func_cid: u32,
+    },
 }
 
 /// Host-side canonical type record aligned 1:1 with `StoreTypeDesc[canon_id]`.
@@ -239,9 +242,7 @@ impl CanonicalTypeRegistry {
                     CompositeType::Func(_) => 0,
                     CompositeType::Struct(_) => 1,
                     CompositeType::Array(_) => 2,
-                    CompositeType::Cont(_) => {
-                        return Err(Error::msg("continuation types are not supported"));
-                    }
+                    CompositeType::Cont(_) => 3,
                 });
             }
 
@@ -261,6 +262,7 @@ impl CanonicalTypeRegistry {
                         CanonComposite::Func { .. } => 0,
                         CanonComposite::Struct { .. } => 1,
                         CanonComposite::Array { .. } => 2,
+                        CanonComposite::Cont { .. } => 3,
                     }
                 }
             };
@@ -315,7 +317,7 @@ impl CanonicalTypeRegistry {
                             | WHeapType::Cont
                             | WHeapType::NoCont => GcStorageKind::OtherRef,
                             WHeapType::Defined(idx) | WHeapType::ExactDefined(idx) => {
-                                if kind_of_global(idx.0, infos) == 0 {
+                                if matches!(kind_of_global(idx.0, infos), 0 | 3) {
                                     GcStorageKind::OtherRef
                                 } else {
                                     GcStorageKind::GcRef
@@ -406,7 +408,9 @@ impl CanonicalTypeRegistry {
                             wasm_storage: wst,
                         }
                     }
-                    CompositeType::Cont(_) => unreachable!(),
+                    CompositeType::Cont(c) => CanonComposite::Cont {
+                        func_cid: resolve_norm(c.function),
+                    },
                 };
                 self.infos.push(CanonTypeInfo {
                     canon_id: cid,
@@ -474,6 +478,7 @@ impl CanonicalTypeRegistry {
                             };
                             (2u8, rk, elem.byte_size(), 0u32)
                         }
+                        CanonComposite::Cont { .. } => (3u8, 0u8, 0u32, 0u32),
                     };
                 let desc = StoreTypeDesc {
                     kind,
@@ -525,6 +530,7 @@ impl CanonicalTypeRegistry {
                 CanonComposite::Func { .. } => 0,
                 CanonComposite::Struct { .. } => 1,
                 CanonComposite::Array { .. } => 2,
+                CanonComposite::Cont { .. } => 3,
             }
         };
         let storage_gc_kind = |st: WStorageType, infos: &[CanonTypeInfo]| -> GcStorageKind {
@@ -552,7 +558,7 @@ impl CanonicalTypeRegistry {
                         | WHeapType::Cont
                         | WHeapType::NoCont => GcStorageKind::OtherRef,
                         WHeapType::Defined(idx) | WHeapType::ExactDefined(idx) => {
-                            if kind_of_global(idx.0, infos) == 0 {
+                            if matches!(kind_of_global(idx.0, infos), 0 | 3) {
                                 GcStorageKind::OtherRef
                             } else {
                                 GcStorageKind::GcRef
@@ -624,8 +630,18 @@ impl CanonicalTypeRegistry {
                     wasm_storage: a.field.storage,
                 }
             }
-            CompositeType::Cont(_) => {
-                return Err(Error::msg("continuation types are not supported"));
+            CompositeType::Cont(c) => {
+                if !matches!(
+                    self.infos.get(c.function.0 as usize).map(|i| &i.composite),
+                    Some(CanonComposite::Func { .. })
+                ) {
+                    return Err(Error::msg(
+                        "continuation type must reference a canonical function type",
+                    ));
+                }
+                CanonComposite::Cont {
+                    func_cid: c.function.0,
+                }
             }
         };
         let mut display = [u32::MAX; GC_DISPLAY_LEN];
@@ -651,6 +667,7 @@ impl CanonicalTypeRegistry {
                 };
                 (2u8, rk, elem.byte_size(), 0u32)
             }
+            CanonComposite::Cont { .. } => (3u8, 0u8, 0u32, 0u32),
         };
         self.infos.push(CanonTypeInfo {
             canon_id: cid,
@@ -678,6 +695,60 @@ impl CanonicalTypeRegistry {
         }
         self.group_to_canon.insert(key, vec![cid]);
         Ok(cid)
+    }
+
+    /// Fast read-only lookup for an already-interned final `(cont (func (param ..) (result ..)))`
+    /// canonical type ID.
+    pub fn lookup_final_cont_cid(&self, params: &[WValType], results: &[WValType]) -> Option<u32> {
+        let func_key = vec![SubType {
+            final_: true,
+            supertype: None,
+            composite: CompositeType::Func(WFuncType {
+                params: params.to_vec(),
+                results: results.to_vec(),
+            }),
+            descriptor: None,
+            describes: None,
+        }];
+        let func_cid = *self.group_to_canon.get(&func_key)?.first()?;
+        let cont_key = vec![SubType {
+            final_: true,
+            supertype: None,
+            composite: CompositeType::Cont(wtime_types::ContType {
+                function: TypeIdx(func_cid),
+            }),
+            descriptor: None,
+            describes: None,
+        }];
+        self.group_to_canon.get(&cont_key)?.first().copied()
+    }
+}
+
+impl EngineInner {
+    /// Looks up or registers the canonical type ID of a standalone final continuation type
+    /// `(cont (func (param params...) (result results...)))`.
+    pub(crate) fn intern_final_cont_cid(
+        &self,
+        params: &[WValType],
+        results: &[WValType],
+    ) -> Option<u32> {
+        {
+            let reg = self.types.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(cid) = reg.lookup_final_cont_cid(params, results) {
+                return Some(cid);
+            }
+        }
+        let mut reg = self.types.write().unwrap_or_else(|e| e.into_inner());
+        let func_cid = reg
+            .register_single_final(CompositeType::Func(WFuncType {
+                params: params.to_vec(),
+                results: results.to_vec(),
+            }))
+            .ok()?;
+        reg.register_single_final(CompositeType::Cont(wtime_types::ContType {
+            function: TypeIdx(func_cid),
+        }))
+        .ok()
     }
 }
 
@@ -1111,6 +1182,73 @@ impl ArrayType {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct ContType {
+    pub(crate) engine: Arc<EngineInner>,
+    pub(crate) canon_id: u32,
+}
+
+impl PartialEq for ContType {
+    fn eq(&self, other: &Self) -> bool {
+        self.engine.id == other.engine.id && self.canon_id == other.canon_id
+    }
+}
+impl Eq for ContType {}
+
+impl ContType {
+    /// Creates a canonical continuation type wrapping `func_ty` on `engine`.
+    pub fn new(engine: &Engine, func_ty: &FuncType) -> Result<Self> {
+        if func_ty.engine.id != engine.inner.id {
+            return Err(Error::msg("FuncType belongs to another Engine"));
+        }
+        let mut reg = engine
+            .inner
+            .types
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let cid = reg.register_single_final(CompositeType::Cont(wtime_types::ContType {
+            function: TypeIdx(func_ty.canon_id),
+        }))?;
+        engine.inner.publish_types_snapshot(&reg);
+        Ok(Self {
+            engine: Arc::clone(&engine.inner),
+            canon_id: cid,
+        })
+    }
+
+    pub(crate) fn from_canon(engine: Arc<EngineInner>, canon_id: u32) -> Self {
+        Self { engine, canon_id }
+    }
+
+    pub fn canon_id(&self) -> u32 {
+        self.canon_id
+    }
+
+    #[allow(clippy::should_implement_trait)]
+    pub fn eq(a: &Self, b: &Self) -> bool {
+        a == b
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        if self.engine.id != other.engine.id {
+            return false;
+        }
+        let reg = self.engine.types.read().unwrap_or_else(|e| e.into_inner());
+        reg.is_subtype(self.canon_id, other.canon_id)
+    }
+
+    /// Returns the underlying canonical [`FuncType`] of this continuation type.
+    pub fn func_type(&self) -> FuncType {
+        let reg = self.engine.types.read().unwrap_or_else(|e| e.into_inner());
+        let func_cid = match &reg.infos[self.canon_id as usize].composite {
+            CanonComposite::Cont { func_cid } => *func_cid,
+            _ => unreachable!("ContType canon_id does not reference CanonComposite::Cont"),
+        };
+        drop(reg);
+        FuncType::from_canon(Arc::clone(&self.engine), func_cid)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeapType {
     Func,
@@ -1121,13 +1259,16 @@ pub enum HeapType {
     Struct,
     Array,
     Exn,
+    Cont,
     None,
     NoFunc,
     NoExtern,
     NoExn,
+    NoCont,
     ConcreteFunc(FuncType),
     ConcreteStruct(StructType),
     ConcreteArray(ArrayType),
+    ConcreteCont(ContType),
 }
 
 impl HeapType {
@@ -1157,6 +1298,13 @@ impl HeapType {
         }
     }
 
+    pub fn as_concrete_cont(&self) -> Option<&ContType> {
+        match self {
+            Self::ConcreteCont(c) => Some(c),
+            _ => None,
+        }
+    }
+
     pub fn unwrap_concrete_func(&self) -> &FuncType {
         self.as_concrete_func()
             .expect("HeapType::unwrap_concrete_func")
@@ -1172,6 +1320,11 @@ impl HeapType {
             .expect("HeapType::unwrap_concrete_array")
     }
 
+    pub fn unwrap_concrete_cont(&self) -> &ContType {
+        self.as_concrete_cont()
+            .expect("HeapType::unwrap_concrete_cont")
+    }
+
     pub fn matches(&self, other: &Self) -> bool {
         if self == other {
             return true;
@@ -1182,15 +1335,18 @@ impl HeapType {
             (Self::NoFunc, Self::Func | Self::ConcreteFunc(_)) => true,
             (Self::NoExtern, Self::Extern) => true,
             (Self::NoExn, Self::Exn) => true,
+            (Self::NoCont, Self::Cont | Self::ConcreteCont(_)) => true,
             (Self::Eq | Self::I31 | Self::Struct | Self::Array, Self::Any) => true,
             (Self::ConcreteStruct(_) | Self::ConcreteArray(_), Self::Any | Self::Eq) => true,
             (Self::ConcreteStruct(_), Self::Struct) => true,
             (Self::ConcreteArray(_), Self::Array) => true,
             (Self::I31 | Self::Struct | Self::Array, Self::Eq) => true,
             (Self::ConcreteFunc(_), Self::Func) => true,
+            (Self::ConcreteCont(_), Self::Cont) => true,
             (Self::ConcreteFunc(a), Self::ConcreteFunc(b)) => a.matches(b),
             (Self::ConcreteStruct(a), Self::ConcreteStruct(b)) => a.matches(b),
             (Self::ConcreteArray(a), Self::ConcreteArray(b)) => a.matches(b),
+            (Self::ConcreteCont(a), Self::ConcreteCont(b)) => a.matches(b),
             _ => false,
         }
     }
@@ -1205,13 +1361,16 @@ impl HeapType {
             Self::Struct => WHeapType::Struct,
             Self::Array => WHeapType::Array,
             Self::Exn => WHeapType::Exn,
+            Self::Cont => WHeapType::Cont,
             Self::None => WHeapType::None,
             Self::NoFunc => WHeapType::NoFunc,
             Self::NoExtern => WHeapType::NoExtern,
             Self::NoExn => WHeapType::NoExn,
+            Self::NoCont => WHeapType::NoCont,
             Self::ConcreteFunc(f) => WHeapType::Defined(TypeIdx(f.canon_id)),
             Self::ConcreteStruct(s) => WHeapType::Defined(TypeIdx(s.canon_id)),
             Self::ConcreteArray(a) => WHeapType::Defined(TypeIdx(a.canon_id)),
+            Self::ConcreteCont(c) => WHeapType::Defined(TypeIdx(c.canon_id)),
         }
     }
 
@@ -1225,23 +1384,26 @@ impl HeapType {
             WHeapType::Struct => Self::Struct,
             WHeapType::Array => Self::Array,
             WHeapType::Exn => Self::Exn,
+            WHeapType::Cont => Self::Cont,
             WHeapType::None => Self::None,
             WHeapType::NoFunc => Self::NoFunc,
             WHeapType::NoExtern => Self::NoExtern,
             WHeapType::NoExn => Self::NoExn,
-            WHeapType::Cont | WHeapType::NoCont => Self::Func,
+            WHeapType::NoCont => Self::NoCont,
             WHeapType::Defined(idx) | WHeapType::ExactDefined(idx) => {
                 let reg = engine.types.read().unwrap_or_else(|e| e.into_inner());
                 let kind = match &reg.infos[idx.0 as usize].composite {
                     CanonComposite::Func { .. } => 0,
                     CanonComposite::Struct { .. } => 1,
                     CanonComposite::Array { .. } => 2,
+                    CanonComposite::Cont { .. } => 3,
                 };
                 drop(reg);
                 match kind {
                     0 => Self::ConcreteFunc(FuncType::from_canon(Arc::clone(engine), idx.0)),
                     1 => Self::ConcreteStruct(StructType::from_canon(Arc::clone(engine), idx.0)),
-                    _ => Self::ConcreteArray(ArrayType::from_canon(Arc::clone(engine), idx.0)),
+                    2 => Self::ConcreteArray(ArrayType::from_canon(Arc::clone(engine), idx.0)),
+                    _ => Self::ConcreteCont(ContType::from_canon(Arc::clone(engine), idx.0)),
                 }
             }
         }
@@ -1281,6 +1443,11 @@ impl RefType {
         heap_type: HeapType::Exn,
         exact: false,
     };
+    pub const CONTREF: Self = Self {
+        nullable: true,
+        heap_type: HeapType::Cont,
+        exact: false,
+    };
 
     pub const fn new(nullable: bool, heap_type: HeapType) -> Self {
         Self {
@@ -1294,7 +1461,10 @@ impl RefType {
     pub fn new_exact(nullable: bool, heap_type: HeapType) -> Result<Self> {
         if matches!(
             heap_type,
-            HeapType::ConcreteFunc(_) | HeapType::ConcreteStruct(_) | HeapType::ConcreteArray(_)
+            HeapType::ConcreteFunc(_)
+                | HeapType::ConcreteStruct(_)
+                | HeapType::ConcreteArray(_)
+                | HeapType::ConcreteCont(_)
         ) {
             Ok(Self {
                 nullable,
@@ -1303,7 +1473,7 @@ impl RefType {
             })
         } else {
             Err(Error::msg(
-                "exact reference type requires a concrete func, struct, or array heap type",
+                "exact reference type requires a concrete func, struct, array, or cont heap type",
             ))
         }
     }
@@ -1334,6 +1504,7 @@ impl RefType {
                     HeapType::None,
                     HeapType::ConcreteStruct(_) | HeapType::ConcreteArray(_)
                 ) | (HeapType::NoFunc, HeapType::ConcreteFunc(_))
+                    | (HeapType::NoCont, HeapType::ConcreteCont(_))
             ),
         }
     }
@@ -1375,6 +1546,7 @@ impl ValType {
     pub const ANYREF: Self = Self::Ref(RefType::ANYREF);
     pub const EQREF: Self = Self::Ref(RefType::EQREF);
     pub const EXNREF: Self = Self::Ref(RefType::EXNREF);
+    pub const CONTREF: Self = Self::Ref(RefType::CONTREF);
 
     pub fn as_ref(&self) -> Option<&RefType> {
         match self {

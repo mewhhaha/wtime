@@ -1,0 +1,1429 @@
+//! End-to-end native integration tests for Wasm `stack-switching` continuations and
+//! `compact-import-section` modules through `wtime-aot-host`.
+
+use wtime_aot_host::{
+    AsContextMut, Config, ContType, Engine, ExnRef, FuncType, Global, GlobalType, HeapType,
+    InstanceAllocationStrategy, Linker, Memory, MemoryType, Module, ModuleVersionStrategy,
+    Mutability, OptLevel, PoolConcurrencyLimitError, PoolingAllocationConfig, RefType, Store, Trap,
+    Val, ValType,
+};
+
+fn default_engine(opt: OptLevel) -> Engine {
+    let mut cfg = Config::new();
+    cfg.opt_level(opt);
+    Engine::new(&cfg).expect("engine")
+}
+
+// =========================================================================
+// 1. Basic `cont.new` + `resume` (scalar, multi-value, `v128`)
+// =========================================================================
+
+#[test]
+fn cont_new_resume_scalar_multivalue_and_v128() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f_scalar (func (param i32 i64) (result i64)))
+          (type $c_scalar (cont $f_scalar))
+          (type $f_multi  (func (param i32 f64) (result i32 i64 f64)))
+          (type $c_multi  (cont $f_multi))
+          (type $f_v128   (func (param v128 i32) (result v128 i32)))
+          (type $c_v128   (cont $f_v128))
+
+          (elem declare func $w_scalar $w_multi $w_v128)
+
+          (func $w_scalar (type $f_scalar) (param $a i32) (param $b i64) (result i64)
+            (i64.add (i64.extend_i32_s (local.get $a)) (i64.mul (local.get $b) (i64.const 10)))
+          )
+
+          (func $w_multi (type $f_multi) (param $x i32) (param $y f64) (result i32 i64 f64)
+            (i32.add (local.get $x) (i32.const 7))
+            (i64.mul (i64.extend_i32_s (local.get $x)) (i64.const 100))
+            (f64.add (local.get $y) (f64.const 2.5))
+          )
+
+          (func $w_v128 (type $f_v128) (param $v v128) (param $k i32) (result v128 i32)
+            (i32x4.add (local.get $v) (i32x4.splat (local.get $k)))
+            (i32.mul (local.get $k) (i32.const 3))
+          )
+
+          (func (export "run_scalar") (param i32 i64) (result i64)
+            (local.get 0)
+            (local.get 1)
+            (cont.new $c_scalar (ref.func $w_scalar))
+            (resume $c_scalar)
+          )
+
+          (func (export "run_multi") (param i32 f64) (result i32 i64 f64)
+            (local.get 0)
+            (local.get 1)
+            (cont.new $c_multi (ref.func $w_multi))
+            (resume $c_multi)
+          )
+
+          (func (export "run_v128") (param i32 i32) (result i32 i32 i32 i32 i32)
+            (local $vec v128)
+            (local $tag i32)
+            (i32x4.splat (local.get 0))
+            (local.get 1)
+            (cont.new $c_v128 (ref.func $w_v128))
+            (resume $c_v128)
+            (local.set $tag)
+            (local.set $vec)
+            (i32x4.extract_lane 0 (local.get $vec))
+            (i32x4.extract_lane 1 (local.get $vec))
+            (i32x4.extract_lane 2 (local.get $vec))
+            (i32x4.extract_lane 3 (local.get $vec))
+            (local.get $tag)
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    for opt in [OptLevel::None, OptLevel::Speed] {
+        let engine = default_engine(opt);
+        assert!(engine.get_wasm_features().stack_switching());
+        let module = Module::new(&engine, &wasm).expect("compile");
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .expect("instantiate");
+
+        let run_scalar = inst
+            .get_typed_func::<(i32, i64), i64>(&mut store, "run_scalar")
+            .unwrap();
+        assert_eq!(run_scalar.call(&mut store, (5, 42)).unwrap(), 425);
+
+        let run_multi = inst
+            .get_typed_func::<(i32, f64), (i32, i64, f64)>(&mut store, "run_multi")
+            .unwrap();
+        let (r0, r1, r2) = run_multi.call(&mut store, (9, 1.25)).unwrap();
+        assert_eq!((r0, r1), (16, 900));
+        assert!((r2 - 3.75).abs() < 1e-12);
+
+        let run_v128 = inst
+            .get_typed_func::<(i32, i32), (i32, i32, i32, i32, i32)>(&mut store, "run_v128")
+            .unwrap();
+        assert_eq!(
+            run_v128.call(&mut store, (10, 4)).unwrap(),
+            (14, 14, 14, 14, 12)
+        );
+    }
+}
+
+// =========================================================================
+// 2. `cont.bind` partial application (GC structs + chained bind + v128)
+// =========================================================================
+
+#[test]
+fn cont_bind_chained_with_gc_structs_and_v128() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $box (struct (field (mut i32))))
+          (type $f3 (func (param (ref $box) v128 i32 (ref $box)) (result i32)))
+          (type $c3 (cont $f3))
+          (type $f2 (func (param v128 i32 (ref $box)) (result i32)))
+          (type $c2 (cont $f2))
+          (type $f1 (func (param (ref $box)) (result i32)))
+          (type $c1 (cont $f1))
+
+          (import "env" "gc" (func $host_gc))
+          (elem declare func $worker)
+
+          (func $worker (type $f3)
+            (param $b1 (ref $box)) (param $v v128) (param $k i32) (param $b2 (ref $box))
+            (result i32)
+            (i32.add
+              (i32.add
+                (struct.get $box 0 (local.get $b1))
+                (struct.get $box 0 (local.get $b2)))
+              (i32.add
+                (i32x4.extract_lane 2 (local.get $v))
+                (local.get $k)))
+          )
+
+          (func (export "run") (param $a i32) (param $b i32) (param $c i32) (param $d i32) (result i32)
+            (local $k3 (ref null $c3))
+            (local $k2 (ref null $c2))
+            (local $k1 (ref null $c1))
+            (local $box1 (ref $box))
+            (local $box2 (ref $box))
+
+            (local.set $box1 (struct.new $box (local.get $a)))
+            (local.set $box2 (struct.new $box (local.get $d)))
+
+            ;; Create k3, bind box1 -> k2, trigger full GC, bind (v128, c) -> k1, trigger full GC, resume(box2)!
+            (local.set $k3 (cont.new $c3 (ref.func $worker)))
+            (local.set $k2 (cont.bind $c3 $c2 (local.get $box1) (local.get $k3)))
+            (call $host_gc)
+            (local.set $k1
+              (cont.bind $c2 $c1
+                (i32x4.splat (local.get $b))
+                (local.get $c)
+                (local.get $k2)))
+            (call $host_gc)
+            (resume $c1 (local.get $box2) (local.get $k1))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap("env", "gc", |mut caller: wtime_aot_host::Caller<'_, ()>| {
+            caller.gc(None).unwrap();
+        })
+        .unwrap();
+    let inst = linker
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+    let run = inst
+        .get_typed_func::<(i32, i32, i32, i32), i32>(&mut store, "run")
+        .unwrap();
+    assert_eq!(run.call(&mut store, (11, 22, 33, 44)).unwrap(), 110);
+    assert!(store.gc_count() >= 2);
+}
+
+// =========================================================================
+// 3. Coroutine generator (`suspend` + `resume` loop)
+// =========================================================================
+
+#[test]
+fn coroutine_generator_multiple_yields_and_replies() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f_gen (func (param i32) (result i32)))
+          (type $c_gen (cont $f_gen))
+          (type $f_rem (func (param i32) (result i32)))
+          (type $c_rem (cont $f_rem))
+
+          (tag $yield (param i32) (result i32))
+          (elem declare func $gen)
+
+          ;; Yields i = 1..=n, summing the replies returned by the driver.
+          (func $gen (type $f_gen) (param $n i32) (result i32)
+            (local $i i32)
+            (local $sum i32)
+            (local.set $i (i32.const 1))
+            (loop $lp
+              (if (i32.le_s (local.get $i) (local.get $n))
+                (then
+                  (local.set $sum
+                    (i32.add
+                      (local.get $sum)
+                      (suspend $yield (local.get $i))))
+                  (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                  (br $lp)
+                )
+              )
+            )
+            (local.get $sum)
+          )
+
+          (func (export "drive") (param $n i32) (result i32)
+            (local $k (ref null $c_gen))
+            (local $arg i32)
+            (local $yielded i32)
+            (local $seen i32)
+            (local.set $k (cont.new $c_gen (ref.func $gen)))
+            (local.set $arg (local.get $n))
+            (loop $step (result i32)
+              (block $on_yield (result i32 (ref $c_rem))
+                (return
+                  (i32.add
+                    (local.get $seen)
+                    (resume $c_gen (on $yield $on_yield)
+                      (local.get $arg)
+                      (local.get $k))))
+              )
+              (local.set $k)
+              (local.set $yielded)
+              (local.set $seen (i32.add (local.get $seen) (local.get $yielded)))
+              ;; Reply with yielded * 10
+              (local.set $arg (i32.mul (local.get $yielded) (i32.const 10)))
+              (br $step)
+            )
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+    let drive = inst
+        .get_typed_func::<i32, i32>(&mut store, "drive")
+        .unwrap();
+    // For n = 10: seen = sum(1..=10) = 55; replies sum = 550; total = 605.
+    assert_eq!(drive.call(&mut store, 10).unwrap(), 605);
+    assert_eq!(drive.call(&mut store, 0).unwrap(), 0);
+}
+
+// =========================================================================
+// 4. Nested `resume` bubbling (inner ignores `$outer`, outer handles & resumes)
+// =========================================================================
+
+#[test]
+fn nested_resume_bubbling_inner_and_outer_tags() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $f1 (func (param i32) (result i32)))
+          (type $c1 (cont $f1))
+
+          (tag $outer (param i32) (result i32))
+          (tag $inner (param i32) (result i32))
+          (elem declare func $leaf $middle)
+
+          (func $leaf (type $f0) (result i32)
+            (local $a i32)
+            (local $b i32)
+            ;; First suspend on $outer (bubbles past $middle's resume!)
+            (local.set $a (suspend $outer (i32.const 10)))
+            ;; Then suspend on $inner (handled by $middle's resume!)
+            (local.set $b (suspend $inner (i32.const 20)))
+            ;; Then suspend on $outer a second time!
+            (i32.add
+              (i32.add (local.get $a) (local.get $b))
+              (suspend $outer (i32.const 30)))
+          )
+
+          (func $middle (type $f0) (result i32)
+            (local $k (ref null $c1))
+            (local $v i32)
+            (block $got_inner (result i32 (ref $c1))
+              (return
+                (resume $c0 (on $inner $got_inner)
+                  (cont.new $c0 (ref.func $leaf))))
+            )
+            (local.set $k)
+            (local.set $v)
+            ;; Resume leaf with $inner reply = v * 2 (40), still under $inner handler
+            (resume $c1 (i32.mul (local.get $v) (i32.const 2)) (local.get $k))
+          )
+
+          (func (export "run") (result i32)
+            (local $k1 (ref null $c1))
+            (local $k2 (ref null $c1))
+            (local $v1 i32)
+            (local $v2 i32)
+            (block $got_outer1 (result i32 (ref $c1))
+              (return
+                (resume $c0 (on $outer $got_outer1)
+                  (cont.new $c0 (ref.func $middle))))
+            )
+            (local.set $k1)
+            (local.set $v1)
+            (block $got_outer2 (result i32 (ref $c1))
+              ;; Resume bubbled continuation with v1 + 100 (110)
+              (return
+                (resume $c1 (on $outer $got_outer2)
+                  (i32.add (local.get $v1) (i32.const 100))
+                  (local.get $k1)))
+            )
+            (local.set $k2)
+            (local.set $v2)
+            ;; Resume second bubbled continuation with v2 + 1000 (1030)
+            (resume $c1 (i32.add (local.get $v2) (i32.const 1000)) (local.get $k2))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+    let run = inst.get_typed_func::<(), i32>(&mut store, "run").unwrap();
+    // 110 + 40 + 1030 = 1180
+    assert_eq!(run.call(&mut store, ()).unwrap(), 1180);
+}
+
+// =========================================================================
+// 5. `resume_throw` & `resume_throw_ref` (caught, uncaught, and unstarted!)
+// =========================================================================
+
+#[test]
+fn resume_throw_and_resume_throw_ref_caught_uncaught_and_unstarted() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $f1 (func (param i32) (result i32)))
+          (type $c1 (cont $f1))
+
+          (tag $yield (result i32))
+          (tag $boom (param i32))
+          (global $entered (mut i32) (i32.const 0))
+
+          (elem declare func $catcher $uncaught_worker $never_start)
+
+          (func $catcher (type $f0) (result i32)
+            (block $caught (result i32)
+              (try_table (result i32) (catch $boom $caught)
+                (i32.add (suspend $yield) (i32.const 1))
+              )
+              (return)
+            )
+            (i32.add (i32.const 1000))
+          )
+
+          (func $uncaught_worker (type $f0) (result i32)
+            (drop (suspend $yield))
+            (i32.const 999)
+          )
+
+          (func $never_start (type $f0) (result i32)
+            (global.set $entered (i32.const 1))
+            (i32.const 777)
+          )
+
+          (func (export "throw_caught") (param $code i32) (result i32)
+            (local $k (ref null $c1))
+            (block $on_yield (result (ref $c1))
+              (return
+                (resume $c0 (on $yield $on_yield)
+                  (cont.new $c0 (ref.func $catcher))))
+            )
+            (local.set $k)
+            (resume_throw $c1 $boom (local.get $code) (local.get $k))
+          )
+
+          (func (export "throw_ref_caught") (param $code i32) (result i32)
+            (local $k (ref null $c1))
+            (local $ex exnref)
+            ;; Capture an exnref via catch_all_ref
+            (block $got_ex (result exnref)
+              (try_table (catch_all_ref $got_ex)
+                (throw $boom (local.get $code))
+              )
+              (unreachable)
+            )
+            (local.set $ex)
+            (block $on_yield (result (ref $c1))
+              (return
+                (resume $c0 (on $yield $on_yield)
+                  (cont.new $c0 (ref.func $catcher))))
+            )
+            (local.set $k)
+            (resume_throw_ref $c1 (local.get $ex) (local.get $k))
+          )
+
+          (func (export "throw_uncaught_caught_by_resumer") (param $code i32) (result i32)
+            (local $k (ref null $c1))
+            (block $on_yield (result (ref $c1))
+              (return
+                (resume $c0 (on $yield $on_yield)
+                  (cont.new $c0 (ref.func $uncaught_worker))))
+            )
+            (local.set $k)
+            (block $caught (result i32)
+              (try_table (result i32) (catch $boom $caught)
+                (resume_throw $c1 $boom (local.get $code) (local.get $k))
+              )
+              (return)
+            )
+            (i32.add (i32.const 5000))
+          )
+
+          (func (export "throw_escapes_to_host") (param $code i32) (result i32)
+            (local $k (ref null $c1))
+            (block $on_yield (result (ref $c1))
+              (return
+                (resume $c0 (on $yield $on_yield)
+                  (cont.new $c0 (ref.func $uncaught_worker))))
+            )
+            (local.set $k)
+            (resume_throw $c1 $boom (local.get $code) (local.get $k))
+          )
+
+          ;; Throwing into a freshly created (not yet started) continuation must NOT enter its body!
+          (func (export "throw_unstarted") (param $code i32) (result i32)
+            (global.set $entered (i32.const 0))
+            (block $caught (result i32)
+              (try_table (result i32) (catch $boom $caught)
+                (resume_throw $c0 $boom
+                  (local.get $code)
+                  (cont.new $c0 (ref.func $never_start)))
+              )
+              (return)
+            )
+            (i32.add (i32.mul (global.get $entered) (i32.const 10000)))
+          )
+
+          (func (export "throw_ref_null") (result i32)
+            (resume_throw_ref $c0
+              (ref.null noexn)
+              (cont.new $c0 (ref.func $never_start)))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+
+    let throw_caught = inst
+        .get_typed_func::<i32, i32>(&mut store, "throw_caught")
+        .unwrap();
+    assert_eq!(throw_caught.call(&mut store, 42).unwrap(), 1042);
+
+    let throw_ref_caught = inst
+        .get_typed_func::<i32, i32>(&mut store, "throw_ref_caught")
+        .unwrap();
+    assert_eq!(throw_ref_caught.call(&mut store, 88).unwrap(), 1088);
+
+    let throw_uncaught_outer = inst
+        .get_typed_func::<i32, i32>(&mut store, "throw_uncaught_caught_by_resumer")
+        .unwrap();
+    assert_eq!(throw_uncaught_outer.call(&mut store, 73).unwrap(), 5073);
+
+    let throw_escapes = inst
+        .get_typed_func::<i32, i32>(&mut store, "throw_escapes_to_host")
+        .unwrap();
+    assert!(throw_escapes.call(&mut store, 19).is_err());
+    let pending: Option<wtime_aot_host::Rooted<ExnRef>> = store.take_pending_exception();
+    assert!(
+        pending.is_some(),
+        "uncaught resume_throw exception must be pending on Store"
+    );
+
+    let throw_unstarted = inst
+        .get_typed_func::<i32, i32>(&mut store, "throw_unstarted")
+        .unwrap();
+    assert_eq!(
+        throw_unstarted.call(&mut store, 55).unwrap(),
+        55,
+        "unstarted continuation body must not execute on resume_throw"
+    );
+
+    let throw_ref_null = inst
+        .get_typed_func::<(), i32>(&mut store, "throw_ref_null")
+        .unwrap();
+    let err = throw_ref_null.call(&mut store, ()).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<Trap>(),
+        Some(&Trap::NullReference),
+        "resume_throw_ref with null exnref must trap NullReference, got {err:?}"
+    );
+}
+
+// =========================================================================
+// 6. `switch` ping-pong between two cooperative continuations (500 rounds!)
+// =========================================================================
+
+#[test]
+fn switch_ping_pong_cooperative_continuations() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (rec
+            (type $f_ping (func (param i32 (ref null $c_pong)) (result i32)))
+            (type $c_ping (cont $f_ping))
+            (type $f_pong (func (param i32 (ref null $c_ping)) (result i32)))
+            (type $c_pong (cont $f_pong))
+          )
+
+          (tag $sw (result i32))
+          (elem declare func $ping $pong)
+
+          ;; Ping increments counter by 1 and switches to pong until counter >= 500.
+          (func $ping (type $f_ping) (param $n i32) (param $peer (ref null $c_pong)) (result i32)
+            (loop $lp
+              (if (i32.ge_s (local.get $n) (i32.const 500))
+                (then (return (local.get $n)))
+              )
+              (i32.add (local.get $n) (i32.const 1))
+              (local.get $peer)
+              (switch $c_pong $sw)
+              (local.set $peer)
+              (local.set $n)
+              (br $lp)
+            )
+            (unreachable)
+          )
+
+          ;; Pong increments counter by 2 and switches back to ping until counter >= 500.
+          (func $pong (type $f_pong) (param $n i32) (param $peer (ref null $c_ping)) (result i32)
+            (loop $lp
+              (if (i32.ge_s (local.get $n) (i32.const 500))
+                (then (return (local.get $n)))
+              )
+              (i32.add (local.get $n) (i32.const 2))
+              (local.get $peer)
+              (switch $c_ping $sw)
+              (local.set $peer)
+              (local.set $n)
+              (br $lp)
+            )
+            (unreachable)
+          )
+
+          (func (export "run") (param $start i32) (result i32)
+            (local $kp (ref $c_ping))
+            (local $kq (ref $c_pong))
+            (local.set $kp (cont.new $c_ping (ref.func $ping)))
+            (local.set $kq (cont.new $c_pong (ref.func $pong)))
+            (resume $c_ping (on $sw switch)
+              (local.get $start)
+              (local.get $kq)
+              (local.get $kp))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+    let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+    // 0 -> 1 -> 3 -> 4 -> 6 -> ...: 167 cycles: 3*166 = 498 -> ping: 499 -> pong: 501!
+    assert_eq!(run.call(&mut store, 0).unwrap(), 501);
+}
+
+// =========================================================================
+// 7. Live WasmGC relocation across suspended continuation + bound args
+//    (both standard Cheney Minor+Major GC AND incremental tri-color SATB GC!)
+// =========================================================================
+
+#[test]
+fn gc_relocation_across_suspended_continuation_and_bound_args() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $node (struct (field (mut i32)) (field (mut i64))))
+          (type $f_work (func (param (ref $node) i32) (result i32)))
+          (type $c_work (cont $f_work))
+          (type $f_bound (func (param i32) (result i32)))
+          (type $c_bound (cont $f_bound))
+          (type $f_rem (func (param (ref $node)) (result i32)))
+          (type $c_rem (cont $f_rem))
+
+          (import "env" "gc_and_churn" (func $gc_and_churn))
+          (tag $pause (param (ref $node)) (result (ref $node)))
+          (elem declare func $worker)
+
+          ;; Escaping sink global so optimizer cannot scalar-replace struct allocations.
+          (global $sink (mut (ref null $node)) (ref.null $node))
+
+          (func $worker (type $f_work) (param $bound_node (ref $node)) (param $seed i32) (result i32)
+            (local $local_a (ref $node))
+            (local $local_b (ref $node))
+            (local $resumed_node (ref $node))
+
+            ;; Allocate two young GC structs on THIS continuation fiber stack!
+            (local.set $local_a
+              (struct.new $node
+                (i32.add (local.get $seed) (i32.const 100))
+                (i64.const 1000)))
+            (local.set $local_b
+              (struct.new $node
+                (i32.add (local.get $seed) (i32.const 200))
+                (i64.const 2000)))
+            (global.set $sink (local.get $local_a))
+
+            ;; Suspend while holding $bound_node, $local_a, and $local_b live on the fiber stack!
+            (local.set $resumed_node (suspend $pause (local.get $local_b)))
+
+            ;; Trigger GC AGAIN while active inside the resumed continuation fiber (with resumer paused)!
+            (call $gc_and_churn)
+
+            ;; Verify ALL FOUR structs survived intact after multiple Cheney Minor+Major relocations!
+            (i32.add
+              (i32.add
+                (struct.get $node 0 (local.get $bound_node))
+                (struct.get $node 0 (local.get $local_a)))
+              (i32.add
+                (struct.get $node 0 (local.get $local_b))
+                (struct.get $node 0 (local.get $resumed_node))))
+          )
+
+          (func (export "run") (param $seed i32) (result i32)
+            (local $resumer_box (ref $node))
+            (local $bound_box (ref $node))
+            (local $yielded_box (ref $node))
+            (local $reply_box (ref $node))
+            (local $k_raw (ref null $c_work))
+            (local $k_bound (ref null $c_bound))
+            (local $k_rem (ref null $c_rem))
+            (local $work_sum i32)
+
+            (local.set $resumer_box
+              (struct.new $node (i32.add (local.get $seed) (i32.const 10)) (i64.const 77)))
+            (local.set $bound_box
+              (struct.new $node (i32.add (local.get $seed) (i32.const 20)) (i64.const 88)))
+            (global.set $sink (local.get $resumer_box))
+
+            ;; Bind $bound_box into $k_bound and force GC BEFORE starting the fiber!
+            (local.set $k_raw (cont.new $c_work (ref.func $worker)))
+            (local.set $k_bound (cont.bind $c_work $c_bound (local.get $bound_box) (local.get $k_raw)))
+            (call $gc_and_churn)
+
+            (block $on_pause (result (ref $node) (ref $c_rem))
+              (return (resume $c_bound (on $pause $on_pause) (local.get $seed) (local.get $k_bound)))
+            )
+            (local.set $k_rem)
+            (local.set $yielded_box)
+
+            ;; Allocate reply_box, then force MULTIPLE Minor + Major GCs while $k_rem is SUSPENDED!
+            (local.set $reply_box
+              (struct.new $node (i32.add (local.get $seed) (i32.const 300)) (i64.const 3000)))
+            (global.set $sink (ref.null $node))
+            (call $gc_and_churn)
+            (call $gc_and_churn)
+
+            ;; Resume $k_rem with $reply_box, then verify $resumer_box & $yielded_box are also intact!
+            (local.set $work_sum (resume $c_rem (local.get $reply_box) (local.get $k_rem)))
+            (i32.add
+              (local.get $work_sum)
+              (i32.add
+                (struct.get $node 0 (local.get $resumer_box))
+                (struct.get $node 0 (local.get $yielded_box))))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    for inc_gc in [false, true] {
+        let mut cfg = Config::new();
+        cfg.opt_level(OptLevel::Speed)
+            .incremental_gc_marking(inc_gc)
+            .incremental_gc_mark_slice_objects(4);
+        let engine = Engine::new(&cfg).expect("engine");
+        let module = Module::new(&engine, &wasm).expect("compile");
+        let mut store = Store::new(&engine, ());
+        let mut linker = Linker::new(&engine);
+        linker
+            .func_wrap(
+                "env",
+                "gc_and_churn",
+                move |mut caller: wtime_aot_host::Caller<'_, ()>| {
+                    if inc_gc {
+                        let _ = caller.as_context_mut().gc_incremental_step(4).unwrap();
+                        let _ = caller.as_context_mut().gc_incremental_step(1024).unwrap();
+                    }
+                    // Force full Cheney Major GC (moves surviving objects across semi-spaces!).
+                    caller.gc(None).unwrap();
+                },
+            )
+            .unwrap();
+        let inst = linker
+            .instantiate(&mut store, &module)
+            .expect("instantiate");
+        let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+        // seed = 5:
+        //   bound_node = 25, local_a = 105, local_b = 205, reply_box = 305 -> work_sum = 640
+        //   resumer_box = 15, yielded_box (= local_b) = 205
+        //   total = 640 + 15 + 205 = 860!
+        assert_eq!(
+            run.call(&mut store, 5).unwrap(),
+            860,
+            "GC relocation across suspended continuation failed (inc_gc={inc_gc})"
+        );
+        assert!(store.gc_count() >= 4);
+    }
+}
+
+// =========================================================================
+// 8. Linearity traps, null traps, feature gate, snapshot rejection, & pooling
+// =========================================================================
+
+#[test]
+fn linearity_and_null_and_unhandled_traps() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $f1 (func (param i32) (result i32)))
+          (type $c1 (cont $f1))
+
+          (tag $t (result i32))
+          (elem declare func $noop $one $susp)
+
+          (func $noop (type $f0) (result i32) (i32.const 1))
+          (func $one (type $f1) (param i32) (result i32) (local.get 0))
+          (func $susp (type $f0) (result i32) (suspend $t))
+
+          (func (export "resume_twice") (result i32)
+            (local $k (ref null $c0))
+            (local.set $k (cont.new $c0 (ref.func $noop)))
+            (drop (resume $c0 (local.get $k)))
+            (resume $c0 (local.get $k))
+          )
+
+          (func (export "cont_new_null") (result i32)
+            (drop (cont.new $c0 (ref.null $f0)))
+            (i32.const 0)
+          )
+
+          (func (export "cont_bind_null") (result i32)
+            (drop (cont.bind $c1 $c0 (i32.const 1) (ref.null $c1)))
+            (i32.const 0)
+          )
+
+          (func (export "cont_bind_consumed") (result i32)
+            (local $k (ref null $c1))
+            (local.set $k (cont.new $c1 (ref.func $one)))
+            (drop (cont.bind $c1 $c0 (i32.const 1) (local.get $k)))
+            (drop (cont.bind $c1 $c0 (i32.const 2) (local.get $k)))
+            (i32.const 0)
+          )
+
+          (func (export "resume_null") (result i32)
+            (resume $c0 (ref.null $c0))
+          )
+
+          (func (export "unhandled_suspend_top") (result i32)
+            (suspend $t)
+          )
+
+          (func (export "unhandled_suspend_in_resume") (result i32)
+            (resume $c0 (cont.new $c0 (ref.func $susp)))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+
+    let cases: [(&str, Trap); 7] = [
+        ("resume_twice", Trap::ContinuationAlreadyConsumed),
+        ("cont_new_null", Trap::NullReference),
+        ("cont_bind_null", Trap::NullReference),
+        ("cont_bind_consumed", Trap::ContinuationAlreadyConsumed),
+        ("resume_null", Trap::NullReference),
+        ("unhandled_suspend_top", Trap::UnhandledTag),
+        ("unhandled_suspend_in_resume", Trap::UnhandledTag),
+    ];
+    for (name, expected_trap) in cases {
+        let f = inst.get_typed_func::<(), i32>(&mut store, name).unwrap();
+        let err = f.call(&mut store, ()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<Trap>(),
+            Some(&expected_trap),
+            "case `{name}` expected trap {expected_trap:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn feature_gate_rejects_new_and_deserialize_when_disabled() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f (func (result i32)))
+          (type $c (cont $f))
+          (elem declare func $w)
+          (func $w (type $f) (result i32) (i32.const 7))
+          (func (export "run") (result i32)
+            (resume $c (cont.new $c (ref.func $w)))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let mut cfg_on = Config::new();
+    cfg_on.wasm_stack_switching(true);
+    let engine_on = Engine::new(&cfg_on).unwrap();
+    assert!(engine_on.get_wasm_features().stack_switching());
+
+    let mut cfg_off = Config::new();
+    cfg_off.wasm_stack_switching(false);
+    let engine_off = Engine::new(&cfg_off).unwrap();
+    assert!(!engine_off.get_wasm_features().stack_switching());
+    assert_ne!(
+        engine_on.precompile_compatibility_hash(),
+        engine_off.precompile_compatibility_hash(),
+        "wasm_stack_switching must affect precompile_compatibility_hash"
+    );
+
+    // 1. `Module::new` rejected when `wasm_stack_switching(false)`.
+    assert!(
+        Module::new(&engine_off, &wasm).is_err(),
+        "Module::new must reject continuations when wasm_stack_switching(false)"
+    );
+
+    // 2. `Module::deserialize` rejected when `wasm_stack_switching(false)` (default versioning).
+    let module_on = Module::new(&engine_on, &wasm).unwrap();
+    let serialized = module_on.serialize().unwrap();
+    assert!(
+        unsafe { Module::deserialize(&engine_off, &serialized) }.is_err(),
+        "Module::deserialize must reject continuations when wasm_stack_switching(false)"
+    );
+
+    // 3. Even with `ModuleVersionStrategy::None`, metadata gate in `from_loaded_so` still rejects!
+    let mut cfg_on_none = Config::new();
+    cfg_on_none
+        .wasm_stack_switching(true)
+        .module_version(ModuleVersionStrategy::None)
+        .unwrap();
+    let engine_on_none = Engine::new(&cfg_on_none).unwrap();
+    let serialized_none = Module::new(&engine_on_none, &wasm)
+        .unwrap()
+        .serialize()
+        .unwrap();
+
+    let mut cfg_off_none = Config::new();
+    cfg_off_none
+        .wasm_stack_switching(false)
+        .module_version(ModuleVersionStrategy::None)
+        .unwrap();
+    let engine_off_none = Engine::new(&cfg_off_none).unwrap();
+    assert!(
+        unsafe { Module::deserialize(&engine_off_none, &serialized_none) }.is_err(),
+        "Module::deserialize with ModuleVersionStrategy::None must still reject uses_continuations"
+    );
+
+    // 4. Verify `ContType` canonical API works on `engine_on`.
+    let ft = FuncType::new(&engine_on, [ValType::I32], [ValType::I32]);
+    let ct1 = ContType::new(&engine_on, &ft).unwrap();
+    let ct2 = ContType::new(&engine_on, &ft).unwrap();
+    assert_eq!(ct1, ct2);
+    assert_eq!(ct1.func_type(), ft);
+    let rt = RefType::new(true, HeapType::ConcreteCont(ct1.clone()));
+    assert!(rt.matches(&RefType::CONTREF));
+    assert!(RefType::new(false, HeapType::NoCont).matches(&rt));
+}
+
+#[test]
+fn pooling_total_stacks_enforced_and_reclaimed_on_abandoned_drop_and_snapshot_guard() {
+    // Module that suspends a nested 2-fiber continuation (consuming 2 fiber stacks!) and stores it
+    // in a global WITHOUT resuming it, plus an entry that tries to nest 3 deep.
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+
+          (tag $pause)
+          (global $saved (mut (ref null $c0)) (ref.null $c0))
+          (elem declare func $leaf $mid $deep)
+
+          (func $leaf (type $f0) (result i32)
+            (suspend $pause)
+            (i32.const 42)
+          )
+
+          (func $mid (type $f0) (result i32)
+            (resume $c0 (cont.new $c0 (ref.func $leaf)))
+          )
+
+          (func $deep (type $f0) (result i32)
+            (resume $c0 (cont.new $c0 (ref.func $mid)))
+          )
+
+          ;; Captures a 2-fiber bubbled continuation into $saved and returns without resuming it!
+          (func (export "park_two_fibers") (result i32)
+            (block $on_pause (result (ref $c0))
+              (return
+                (resume $c0 (on $pause $on_pause)
+                  (cont.new $c0 (ref.func $mid))))
+            )
+            (global.set $saved)
+            (i32.const 1)
+          )
+
+          ;; Resumes the parked 2-fiber continuation to completion (releasing both stacks!).
+          (func (export "finish_parked") (result i32)
+            (local $k (ref null $c0))
+            (local.set $k (global.get $saved))
+            (global.set $saved (ref.null $c0))
+            (resume $c0 (local.get $k))
+          )
+
+          ;; Attempts to run 3 nested continuation fibers simultaneously (exceeds total_stacks = 2!).
+          (func (export "exceed_three_fibers") (result i32)
+            (resume $c0 (cont.new $c0 (ref.func $deep)))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let mut pool_cfg = PoolingAllocationConfig::new();
+    pool_cfg.total_stacks(2).async_stack_keep_resident(0);
+    let mut cfg = Config::new();
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_cfg))
+        .async_stack_size(256 * 1024);
+    let engine = Engine::new(&cfg).expect("pooled engine");
+    let module = Module::new(&engine, &wasm).expect("compile");
+
+    // (a) Verify exceeding `total_stacks(2)` fails cleanly with `PoolConcurrencyLimitError`
+    //     and leaks 0 active stacks!
+    {
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .expect("instantiate");
+        let exceed = inst
+            .get_typed_func::<(), i32>(&mut store, "exceed_three_fibers")
+            .unwrap();
+        let err = exceed.call(&mut store, ()).unwrap_err();
+        assert!(
+            err.downcast_ref::<PoolConcurrencyLimitError>().is_some(),
+            "expected PoolConcurrencyLimitError, got {err:?}"
+        );
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+    }
+
+    // (b) Park 2 nested fibers, verify active_stacks == 2 and snapshot capture rejects,
+    //     then finish them and verify active_stacks == 0 and snapshot capture succeeds!
+    {
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .expect("instantiate");
+        let park = inst
+            .get_typed_func::<(), i32>(&mut store, "park_two_fibers")
+            .unwrap();
+        let finish = inst
+            .get_typed_func::<(), i32>(&mut store, "finish_parked")
+            .unwrap();
+        assert_eq!(park.call(&mut store, ()).unwrap(), 1);
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 2);
+
+        // Snapshot MUST fail while live suspended continuation fibers exist.
+        let snap_err = store
+            .capture_snapshot::<wtime_aot_host::OwnedRooted<wtime_aot_host::EqRef>>(&[])
+            .err()
+            .expect("snapshot must fail while suspended continuation exists");
+        assert!(
+            snap_err.to_string().contains("continuation"),
+            "expected explicit continuation snapshot error, got: {snap_err}"
+        );
+
+        // Finish parked continuation -> both stacks return cleanly to pool!
+        assert_eq!(finish.call(&mut store, ()).unwrap(), 42);
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 0);
+
+        // Now snapshot succeeds!
+        let _snap = store
+            .capture_snapshot::<wtime_aot_host::OwnedRooted<wtime_aot_host::EqRef>>(&[])
+            .expect("snapshot after continuation completion");
+    }
+
+    // (c) Park 2 nested fibers and ABANDON the Store without ever resuming them ->
+    //     `Store::drop` must cooperatively unwind & return ALL stacks (`active_stacks == 0`)!
+    {
+        let mut store = Store::new(&engine, ());
+        let inst = Linker::new(&engine)
+            .instantiate(&mut store, &module)
+            .expect("instantiate");
+        let park = inst
+            .get_typed_func::<(), i32>(&mut store, "park_two_fibers")
+            .unwrap();
+        assert_eq!(park.call(&mut store, ()).unwrap(), 1);
+        assert_eq!(engine.pooling_allocator_metrics().unwrap().stacks(), 2);
+        drop(store);
+    }
+    assert_eq!(
+        engine.pooling_allocator_metrics().unwrap().stacks(),
+        0,
+        "abandoned suspended continuation fibers must return to 0 active stacks on Store::drop"
+    );
+}
+
+// =========================================================================
+// 9. `compact-import-section` (`0x7e` shared-kind + `0x7f` mixed-kind)
+// =========================================================================
+
+fn leb_u32(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn enc_str(out: &mut Vec<u8>, s: &str) {
+    leb_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn section(id: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 8);
+    out.push(id);
+    leb_u32(&mut out, payload.len() as u32);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_compact_import_wasm() -> Vec<u8> {
+    // Type 0: (func (param i32) (result i32))
+    let ty_sec = section(1, &[1, 0x60, 1, 0x7f, 1, 0x7f]);
+
+    // Compact import section:
+    //   Group 1 (`0x7e` shared-kind): module "env", funcs ("f0", "f1") of type 0
+    //   Group 2 (`0x7f` mixed-kind):  module "host", func "f2" (type 0), global "g0" (i32 immut), mem "m0" (min 1)
+    let mut imp = Vec::new();
+    leb_u32(&mut imp, 2);
+    enc_str(&mut imp, "env");
+    enc_str(&mut imp, "");
+    imp.push(0x7e);
+    imp.extend_from_slice(&[0x00, 0x00]); // func type 0
+    leb_u32(&mut imp, 2);
+    enc_str(&mut imp, "f0");
+    enc_str(&mut imp, "f1");
+
+    enc_str(&mut imp, "host");
+    enc_str(&mut imp, "");
+    imp.push(0x7f);
+    leb_u32(&mut imp, 3);
+    enc_str(&mut imp, "f2");
+    imp.extend_from_slice(&[0x00, 0x00]); // func type 0
+    enc_str(&mut imp, "g0");
+    imp.extend_from_slice(&[0x03, 0x7f, 0x00]); // global i32 immut
+    enc_str(&mut imp, "m0");
+    imp.extend_from_slice(&[0x02, 0x00, 0x01]); // memory min=1
+
+    let fn_sec = section(3, &[1, 0]);
+    let mut exp = Vec::new();
+    leb_u32(&mut exp, 1);
+    enc_str(&mut exp, "run");
+    exp.push(0x00);
+    leb_u32(&mut exp, 3);
+    let exp_sec = section(7, &exp);
+
+    // Body of func 3: f0(x) + f1(x) + f2(x) + g0 + i32.load(0)
+    let insns: &[u8] = &[
+        0x00, // 0 local decls
+        0x20, 0, 0x10, 0, // call f0
+        0x20, 0, 0x10, 1,    // call f1
+        0x6a, // i32.add
+        0x20, 0, 0x10, 2,    // call f2
+        0x6a, // i32.add
+        0x23, 0,    // global.get 0
+        0x6a, // i32.add
+        0x41, 0, 0x28, 2, 0,    // i32.load align=2 off=0
+        0x6a, // i32.add
+        0x0b, // end
+    ];
+    let mut code = Vec::new();
+    leb_u32(&mut code, 1);
+    leb_u32(&mut code, insns.len() as u32);
+    code.extend_from_slice(insns);
+    let code_sec = section(10, &code);
+
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    wasm.extend_from_slice(&ty_sec);
+    wasm.extend_from_slice(&section(2, &imp));
+    wasm.extend_from_slice(&fn_sec);
+    wasm.extend_from_slice(&exp_sec);
+    wasm.extend_from_slice(&code_sec);
+    wasm
+}
+
+#[test]
+fn compact_import_section_compiles_and_runs_natively() {
+    let wasm = build_compact_import_wasm();
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile compact-import module");
+    assert_eq!(module.imports().len(), 5);
+
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap("env", "f0", |x: i32| x + 1)
+        .unwrap()
+        .func_wrap("env", "f1", |x: i32| x * 2)
+        .unwrap()
+        .func_wrap("host", "f2", |x: i32| x * 3)
+        .unwrap();
+    let g0 = Global::new(
+        &mut store,
+        GlobalType::new(ValType::I32, Mutability::Const),
+        Val::I32(100),
+    )
+    .unwrap();
+    let m0 = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+    m0.write(&mut store, 0, &50i32.to_le_bytes()).unwrap();
+    linker.define(&store, "host", "g0", g0).unwrap();
+    linker.define(&store, "host", "m0", m0).unwrap();
+
+    let inst = linker
+        .instantiate(&mut store, &module)
+        .expect("instantiate compact-import module");
+    let run = inst.get_typed_func::<i32, i32>(&mut store, "run").unwrap();
+    // x = 7: f0(7)=8 + f1(7)=14 + f2(7)=21 + g0=100 + mem[0]=50 = 193!
+    assert_eq!(run.call(&mut store, 7).unwrap(), 193);
+}
+
+#[test]
+fn suspend_skips_switch_prompt_switch_bubbles_and_switch_traps() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (rec
+            (type $f_a (func (param i32 (ref null $c_b)) (result i32)))
+            (type $c_a (cont $f_a))
+            (type $f_b (func (param i32 (ref null $c_a)) (result i32)))
+            (type $c_b (cont $f_b))
+          )
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $f1 (func (param i32) (result i32)))
+          (type $c1 (cont $f1))
+
+          (tag $t (result i32))
+          (tag $sw (result i32))
+          (elem declare func $susp_t $mid_sw_t $leaf_switch $mid_no_sw $peer_b $noop_b)
+
+          ;; 1. `suspend $t` skips inner `(on $t switch)` prompt and reaches outer `(on $t $lbl)`!
+          (func $susp_t (type $f0) (result i32)
+            (suspend $t)
+          )
+          (func $mid_sw_t (type $f0) (result i32)
+            (resume $c0 (on $t switch) (cont.new $c0 (ref.func $susp_t)))
+          )
+          (func (export "suspend_skips_switch") (result i32)
+            (local $k (ref null $c1))
+            (block $got (result (ref $c1))
+              (return (resume $c0 (on $t $got) (cont.new $c0 (ref.func $mid_sw_t))))
+            )
+            (local.set $k)
+            (resume $c1 (i32.const 77) (local.get $k))
+          )
+
+          ;; 2. `switch $c_b $sw` bubbles past inner `resume` (without `$sw`) to outer `(on $sw switch)`!
+          (func $leaf_switch (type $f_a) (param $x i32) (param $peer (ref null $c_b)) (result i32)
+            (local $back_peer (ref null $c_b))
+            (local $v i32)
+            (i32.add (local.get $x) (i32.const 10))
+            (local.get $peer)
+            (switch $c_b $sw)
+            (local.set $back_peer)
+            (local.set $v)
+            (i32.add (local.get $v) (i32.const 100))
+          )
+          (func $mid_no_sw (type $f_a) (param $x i32) (param $peer (ref null $c_b)) (result i32)
+            (resume $c_a (local.get $x) (local.get $peer) (cont.new $c_a (ref.func $leaf_switch)))
+          )
+          (func $peer_b (type $f_b) (param $y i32) (param $back (ref null $c_a)) (result i32)
+            (local $unused (ref null $c_a))
+            (local $res i32)
+            ;; Receive y = x + 10, switch back with y * 2!
+            (i32.mul (local.get $y) (i32.const 2))
+            (local.get $back)
+            (switch $c_a $sw)
+            (local.set $unused)
+            (local.set $res)
+            (local.get $res)
+          )
+          (func (export "switch_bubbles") (param $x i32) (result i32)
+            (resume $c_a (on $sw switch)
+              (local.get $x)
+              (cont.new $c_b (ref.func $peer_b))
+              (cont.new $c_a (ref.func $mid_no_sw)))
+          )
+
+          ;; 3. `switch` error traps: null target, consumed target, unhandled tag.
+          (func $noop_b (type $f_b) (param i32 (ref null $c_a)) (result i32) (i32.const 0))
+          (func (export "switch_null") (result i32)
+            (resume $c_a (on $sw switch)
+              (i32.const 1)
+              (ref.null $c_b)
+              (cont.new $c_a (ref.func $leaf_switch)))
+          )
+          (func (export "switch_consumed") (result i32)
+            (local $kb (ref null $c_b))
+            (local.set $kb (cont.new $c_b (ref.func $noop_b)))
+            (drop (resume $c_b (i32.const 0) (ref.null $c_a) (local.get $kb)))
+            (resume $c_a (on $sw switch)
+              (i32.const 1)
+              (local.get $kb)
+              (cont.new $c_a (ref.func $leaf_switch)))
+          )
+          (func (export "switch_unhandled") (result i32)
+            (resume $c_a
+              (i32.const 1)
+              (cont.new $c_b (ref.func $noop_b))
+              (cont.new $c_a (ref.func $leaf_switch)))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let inst = Linker::new(&engine)
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+
+    let skip = inst
+        .get_typed_func::<(), i32>(&mut store, "suspend_skips_switch")
+        .unwrap();
+    assert_eq!(skip.call(&mut store, ()).unwrap(), 77);
+
+    let bubble = inst
+        .get_typed_func::<i32, i32>(&mut store, "switch_bubbles")
+        .unwrap();
+    // x=5 -> leaf sends 15 to peer_b -> peer_b sends 30 back -> leaf returns 130!
+    assert_eq!(bubble.call(&mut store, 5).unwrap(), 130);
+
+    for (name, expected) in [
+        ("switch_null", Trap::NullReference),
+        ("switch_consumed", Trap::ContinuationAlreadyConsumed),
+        ("switch_unhandled", Trap::UnhandledTag),
+    ] {
+        let f = inst.get_typed_func::<(), i32>(&mut store, name).unwrap();
+        let err = f.call(&mut store, ()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<Trap>(),
+            Some(&expected),
+            "case `{name}` expected {expected:?}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn cont_bind_on_suspended_and_host_func_in_cont_new_and_gc_throw() {
+    let wasm = wat::parse_str(
+        r#"
+        (module
+          (type $box (struct (field (mut i32))))
+          (type $f_host (func (param i32 i32) (result i32)))
+          (type $c_host (cont $f_host))
+          (type $f0 (func (result i32)))
+          (type $c0 (cont $f0))
+          (type $f2 (func (param (ref $box) i32) (result i32)))
+          (type $c2 (cont $f2))
+          (type $f1 (func (param i32) (result i32)))
+          (type $c1 (cont $f1))
+
+          (import "env" "host_add" (func $host_add (type $f_host)))
+          (import "env" "gc" (func $gc))
+          (tag $ask (result (ref $box) i32))
+          (tag $ex_box (param (ref $box)))
+          (elem declare func $host_add $susp_two $catch_box)
+
+          (func $susp_two (type $f0) (result i32)
+            (local $b (ref $box))
+            (local $n i32)
+            (suspend $ask)
+            (local.set $n)
+            (local.set $b)
+            (i32.add (struct.get $box 0 (local.get $b)) (local.get $n))
+          )
+
+          (func (export "bind_suspended") (param $a i32) (param $b i32) (result i32)
+            (local $k2 (ref null $c2))
+            (local $k1 (ref null $c1))
+            (block $on_ask (result (ref $c2))
+              (return (resume $c0 (on $ask $on_ask) (cont.new $c0 (ref.func $susp_two))))
+            )
+            (local.set $k2)
+            ;; Bind a GC struct onto the SUSPENDED continuation, force GC, then resume with i32!
+            (local.set $k1
+              (cont.bind $c2 $c1 (struct.new $box (local.get $a)) (local.get $k2)))
+            (call $gc)
+            (resume $c1 (local.get $b) (local.get $k1))
+          )
+
+          (func (export "host_cont") (param $x i32) (param $y i32) (result i32)
+            (resume $c_host
+              (local.get $x)
+              (local.get $y)
+              (cont.new $c_host (ref.func $host_add)))
+          )
+
+          (func $catch_box (type $f0) (result i32)
+            (local $b (ref $box))
+            (block $caught (result (ref $box))
+              (try_table (result i32) (catch $ex_box $caught)
+                (drop (suspend $ask))
+                (drop)
+                (i32.const 0)
+              )
+              (return)
+            )
+            (local.set $b)
+            (call $gc)
+            (struct.get $box 0 (local.get $b))
+          )
+
+          (func (export "throw_gc_box") (param $v i32) (result i32)
+            (local $k2 (ref null $c2))
+            (block $on_ask (result (ref $c2))
+              (return (resume $c0 (on $ask $on_ask) (cont.new $c0 (ref.func $catch_box))))
+            )
+            (local.set $k2)
+            (resume_throw $c2 $ex_box (struct.new $box (local.get $v)) (local.get $k2))
+          )
+        )
+        "#,
+    )
+    .expect("parse wat");
+
+    let engine = default_engine(OptLevel::Speed);
+    let module = Module::new(&engine, &wasm).expect("compile");
+    let mut store = Store::new(&engine, ());
+    let mut linker = Linker::new(&engine);
+    linker
+        .func_wrap("env", "host_add", |a: i32, b: i32| a * 10 + b)
+        .unwrap()
+        .func_wrap("env", "gc", |mut caller: wtime_aot_host::Caller<'_, ()>| {
+            caller.gc(None).unwrap();
+        })
+        .unwrap();
+    let inst = linker
+        .instantiate(&mut store, &module)
+        .expect("instantiate");
+
+    let bind_suspended = inst
+        .get_typed_func::<(i32, i32), i32>(&mut store, "bind_suspended")
+        .unwrap();
+    assert_eq!(bind_suspended.call(&mut store, (123, 45)).unwrap(), 168);
+
+    let host_cont = inst
+        .get_typed_func::<(i32, i32), i32>(&mut store, "host_cont")
+        .unwrap();
+    assert_eq!(host_cont.call(&mut store, (7, 8)).unwrap(), 78);
+
+    let throw_gc_box = inst
+        .get_typed_func::<i32, i32>(&mut store, "throw_gc_box")
+        .unwrap();
+    assert_eq!(throw_gc_box.call(&mut store, 999).unwrap(), 999);
+}

@@ -333,6 +333,7 @@ pub struct StoreInner {
     /// Store-wide table of `(cell_ptr, GlobalType)` backing `Copy` [`crate::instance::Global`] handles.
     pub(crate) global_handles: Vec<(*mut u8, GlobalType)>,
     pub(crate) host_funcs: Vec<HostFuncEntry>,
+    pub(crate) conts: crate::cont::ContArena,
     pub(crate) dropped_owned_roots: Arc<Mutex<Vec<(u32, u32)>>>,
     pub(crate) pending_host_error: Option<Error>,
     pub(crate) pending_host_panic: Option<Box<dyn std::any::Any + Send>>,
@@ -374,6 +375,16 @@ pub struct StoreInner {
 
 // SAFETY: `StoreInner` is owned exclusively by `Store<T>` (moved across threads only when `T: Send`).
 unsafe impl Send for StoreInner {}
+
+impl Drop for StoreInner {
+    fn drop(&mut self) {
+        if !self.conts.is_empty() {
+            let store_ptr = self as *mut StoreInner;
+            let mut conts = std::mem::take(&mut self.conts);
+            conts.abort_all(store_ptr);
+        }
+    }
+}
 
 impl StoreInner {
     pub(crate) fn new(engine: &Engine, user_data_ptr: *mut ()) -> Result<Box<Self>> {
@@ -436,6 +447,11 @@ impl StoreInner {
             tail_arg_buf: std::ptr::null_mut(),
             fuel_yield_fn: None,
             fuel: 0,
+            cont_op_fn: if cfg.wasm_stack_switching {
+                Some(crate::cont::store_cont_op_cb)
+            } else {
+                None
+            },
             _pad: 0,
         };
 
@@ -474,6 +490,7 @@ impl StoreInner {
             standalone_globals: Vec::new(),
             global_handles: Vec::new(),
             host_funcs: Vec::new(),
+            conts: crate::cont::ContArena::new(),
             dropped_owned_roots: Arc::new(Mutex::new(Vec::new())),
             pending_host_error: None,
             pending_host_panic: None,
@@ -983,6 +1000,7 @@ impl StoreInner {
                         if matches!(
                             reg.infos[idx.0 as usize].composite,
                             crate::types::CanonComposite::Func { .. }
+                                | crate::types::CanonComposite::Cont { .. }
                         ) {
                             0u8
                         } else {
@@ -1464,7 +1482,7 @@ extern "C" fn store_exn_alloc_cb(
 }
 
 #[inline(always)]
-fn store_exn_alloc_impl(
+pub(crate) fn store_exn_alloc_impl(
     store_ptr: *mut StoreState,
     global_tag_id: u32,
     size_bytes: u32,
