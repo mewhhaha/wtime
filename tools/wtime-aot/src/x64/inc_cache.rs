@@ -26,14 +26,14 @@ use super::asm::{Asm, JumpTablePatch, Reloc, RelocTarget, SafepointRecord};
 use super::ir::Ty;
 use super::lower::TargetIsa;
 use super::module::{
-    GcCompositeInfo, GcStorageKind, MAX_FN_CODE_BYTES, MAX_FN_LOCAL_RODATA_BYTES, MAX_FRAME_BYTES,
-    MAX_TOTAL_CODE_BYTES, MAX_TOTAL_RODATA_BYTES, X64ConstVal, X64Module,
+    GcCompositeInfo, GcRefFamily, GcStorageKind, MAX_FN_CODE_BYTES, MAX_FN_LOCAL_RODATA_BYTES,
+    MAX_FRAME_BYTES, MAX_TOTAL_CODE_BYTES, MAX_TOTAL_RODATA_BYTES, X64ConstVal, X64Module,
 };
 use super::opt::{FnElideInputRef, FnOwnEffectsRef, ModuleEffects};
 use super::{CtxLayout, RodataConsts};
 
 const MAGIC: &[u8; 8] = b"WTX64INC";
-const FORMAT_VERSION: u32 = 48;
+const FORMAT_VERSION: u32 = 49;
 const DELTA_MAGIC: &[u8; 8] = b"WTX64DLT";
 const DELTA_VERSION: u32 = 2;
 const DELTA_HEADER_BYTES: usize = 89;
@@ -581,6 +581,16 @@ fn gc_storage_tag(s: GcStorageKind) -> u8 {
     s as u8
 }
 
+fn gc_ref_family_tag(f: GcRefFamily) -> u8 {
+    match f {
+        GcRefFamily::Any => 0,
+        GcRefFamily::Extern => 1,
+        GcRefFamily::Func => 2,
+        GcRefFamily::Exn => 3,
+        GcRefFamily::Cont => 4,
+    }
+}
+
 /// Derives the x64 cache salt binding all compilation options that affect `.vidx` and `.bin`
 /// namespace isolation (`FORMAT_VERSION`, size mode, `store_context_restore`, `guard_pages`,
 /// and GC heap sizing).
@@ -672,6 +682,9 @@ pub fn compute_abi_hash(
     hash_u32(&mut h, layout.passive_data_table_off);
     hash_u32(&mut h, module.data_seg_count as u32);
     hash_u32(&mut h, module.elem_segs.len() as u32);
+    for seg in &module.elem_segs {
+        h.update(&[u8::from(seg.is_passive), gc_ref_family_tag(seg.ref_family)]);
+    }
     hash_u32(&mut h, layout.table_lens.len() as u32);
     for &tlen in &layout.table_lens {
         hash_u32(&mut h, tlen);
@@ -924,6 +937,16 @@ pub fn compute_abi_hash(
         hash_i32(&mut h, off);
         hash_u32(&mut h, min_l);
         hash_u32(&mut h, max_l);
+        if let Some(meta) = module.dyn_tables.get(&tbl) {
+            h.update(&[
+                gc_ref_family_tag(meta.ref_family),
+                u8::from(meta.is_funcref),
+                u8::from(meta.is_table64),
+            ]);
+            hash_u64(&mut h, meta.init_val);
+        } else {
+            h.update(&[0xff]);
+        }
     }
     hash_i32(&mut h, layout.data_dropped_off.unwrap_or(-1));
     hash_i32(&mut h, layout.elem_dropped_off.unwrap_or(-1));

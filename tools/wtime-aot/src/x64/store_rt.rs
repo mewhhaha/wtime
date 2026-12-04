@@ -1342,7 +1342,8 @@ pub fn emit_store_get_desc(
         } else {
             0
         };
-    let desc_version = (if module.uses_gc {
+    let has_safepoints = module.needs_safepoints();
+    let desc_version = (if has_safepoints {
         STORE_COMPACT_MAP_DESC | STORE_HEADER_TABLE_BIT | STORE_CALLEE_SAFEPOINT_BIT
     } else {
         STORE_ABI_VERSION
@@ -1360,7 +1361,7 @@ pub fn emit_store_get_desc(
     a.mov_mr(true, Mem::base_disp(Gp::Rdi, 16), Gp::Rax);
     a.lea_rip(Gp::Rax, RelocTarget::GuestCodeEnd);
     a.mov_mr(true, Mem::base_disp(Gp::Rdi, 24), Gp::Rax);
-    if module.uses_gc {
+    if has_safepoints {
         a.lea_rip(Gp::Rax, RelocTarget::GcSafepointHeader);
     } else {
         a.xor_rr(false, Gp::Rax, Gp::Rax);

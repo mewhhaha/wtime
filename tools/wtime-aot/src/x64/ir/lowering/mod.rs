@@ -298,7 +298,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
     let mut b = Builder::new(
         func_index,
         module.memory64,
-        module.uses_gc,
+        module.needs_safepoints(),
         result_tys.clone(),
         true,
         opt,
@@ -1357,7 +1357,7 @@ pub fn lower_wasm_to_ir_with_budget_and_scratch(
                 b.emit_void(Op::TableSet { table: t, idx, val });
             }
             0xd0 => {
-                let v = if module.uses_gc
+                let v = if module.needs_safepoints()
                     && let Immediate::Heap(ht) = insn.immediate
                 {
                     match module.heap_ref_family(ht) {

@@ -3107,7 +3107,7 @@ fn compile_wasm_to_aarch64_detailed(
             points.append(&mut cold.asm.safepoints);
         }
     }
-    let gc_safepoint_ro_off: Option<u32> = if module.uses_gc {
+    let gc_safepoint_ro_off: Option<u32> = if module.needs_safepoints() {
         let sp_bytes = store_rt::planned_a64_safepoint_table_bytes(&fn_asms)
             .map_err(X64CompileError::Failed)?;
         let off =

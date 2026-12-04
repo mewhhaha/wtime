@@ -2792,3 +2792,168 @@ fn x64_and_a64_store_cdylib_pgo_ci_check_target_uses_store_tables() {
     .unwrap();
     assert!(!a64_img.elf.is_empty());
 }
+
+#[test]
+fn x64_store_cdylib_table64_spilled_ci_check_target_preserves_table_desc_ptr() {
+    use crate::pgo::{CiSiteProfile, PgoProfile, module_hash_lo};
+    use crate::x64::module::X64Target;
+
+    // `StoreCdylib` with a `table64` funcref table and high GP register pressure (14 live i64
+    // params across a PGO-speculated `call_indirect`) so `Op::CiCheckTarget` spills its boolean
+    // result (`d == SCRATCH_GP1` = R11). Must NEVER clobber `SCRATCH_GP1` (`StoreTableDesc*`)
+    // via `mov r11d, [r11 + 8]` (`45 8b 5b 08`); must instead test upper 32 bits in-place on
+    // `SCRATCH_GP2` (`ror r10, 32` / `shr r10, 32`).
+    let mut type_bytes = vec![
+        2, // 2 types
+        0x60, 1, 0x7e, 1, 0x7e, // type 0: (i64) -> i64
+        0x60, 15, // type 1: (15 x i64) -> i64
+    ];
+    type_bytes.extend(std::iter::repeat_n(0x7e, 15));
+    type_bytes.extend([1, 0x7e]);
+    let types = section(1, &type_bytes);
+    let funcs = func_sec(&[0, 0, 1]);
+    // table 0: table64 (`0x04` flags), min=2, funcref (`0x70`)
+    let table = section(4, &[1, 0x70, 0x04, 2]);
+    let exps = export_sec(&[("dispatch64", 0, 2)]);
+    // Active elem on table64 at i64.const 0: [f0, f1]
+    let elem = section(9, &[1, 0x00, 0x42, 0, 0x0b, 2, 0, 1]);
+    let f0 = enc_body(&[], &[0x20, 0, 0x42, 7, 0x7c]); // x + 7
+    let f1 = enc_body(&[], &[0x20, 0, 0x42, 13, 0x7c]); // x + 13
+    // f2(p0..p14): keep p0..p13 live across `call_indirect` using p14 as table64 index, then sum.
+    let mut f2_ops = vec![0x20, 0, 0x20, 14, 0x11, 0, 0];
+    for p in 1u8..=13 {
+        f2_ops.extend([0x20, p, 0x7c]); // i64.add
+    }
+    let f2 = enc_body(&[], &f2_ops);
+    let wasm = wasm_module(&[types, funcs, table, exps, elem, code_sec(&[f0, f1, f2])]);
+
+    let prof = Arc::new(
+        PgoProfile::from_v2(
+            module_hash_lo(&wasm),
+            vec![1000, 500, 1500],
+            vec![CiSiteProfile::polymorphic(1500, &[(0, 1000), (1, 500)])],
+            Default::default(),
+        )
+        .unwrap(),
+    );
+    let so = compile_wasm_to_x64_so(
+        &wasm,
+        &X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            pgo_profile: Some(prof),
+            ..Default::default()
+        },
+    )
+    .expect("x64 table64 StoreCdylib PGO compile must succeed");
+    let text = x64_elf_text(&so);
+    // `mov r11d, dword ptr [r11 + 8]` is `45 8b 5b 08`; must NEVER appear.
+    assert!(
+        !text.windows(4).any(|w| w == [0x45, 0x8b, 0x5b, 0x08]),
+        "table64 CiCheckTarget must never overwrite R11 (StoreTableDesc*) with cur_len"
+    );
+    // `ror r10, 32` (`49 c1 ca 20`) and `shr r10, 32` (`49 c1 ea 20`) must be emitted.
+    assert!(
+        text.windows(4).any(|w| w == [0x49, 0xc1, 0xca, 0x20])
+            && text.windows(4).any(|w| w == [0x49, 0xc1, 0xea, 0x20]),
+        "table64 StoreCdylib CiCheckTarget must emit in-place ror/shr upper-32 check on R10"
+    );
+}
+
+#[test]
+fn inc_cache_distinguishes_swapped_table_ref_families_x64_and_aarch64() {
+    use crate::x64::module::X64Target;
+
+    // Two StoreCdylib modules identical in every way (same table counts, limits, layouts, and
+    // function bodies) EXCEPT table 0 and table 1 swap `funcref` vs `anyref`. Swapping ref
+    // families changes whether `table.get 0` produces a GC-traced value in safepoint maps, so
+    // incremental caches on BOTH x64 and AArch64 MUST NOT reuse stale function artifacts.
+    let build_mod = |t0: u8, t1: u8| -> Vec<u8> {
+        let types = section(
+            1,
+            &[
+                2, // 2 types
+                0x60, 0, 0, // type 0: () -> ()
+                0x60, 1, 0x7f, 1, 0x7f, // type 1: (i32) -> i32
+            ],
+        );
+        let funcs = func_sec(&[0, 1]);
+        let tables = section(
+            4,
+            &[
+                2, // 2 tables, both min=4 max=8
+                t0, 0x01, 4, 8, t1, 0x01, 4, 8,
+            ],
+        );
+        let exps = export_sec(&[("check", 0, 1)]);
+        let f0 = enc_body(&[], &[]);
+        // f1(i: i32) -> i32: keep `table.get 0` live across `call 0`, then `ref.is_null`!
+        let f1 = enc_body(
+            &[(1, t0)],
+            &[
+                0x20, 0, // local.get 0
+                0x25, 0, // table.get 0
+                0x21, 1, // local.set 1
+                0x10, 0, // call 0 (safepoint while local 1 is live!)
+                0x20, 1,    // local.get 1
+                0xd1, // ref.is_null
+            ],
+        );
+        wasm_module(&[types, funcs, tables, exps, code_sec(&[f0, f1])])
+    };
+
+    let wasm_func_first = build_mod(0x70, 0x6e); // table 0 = funcref, table 1 = anyref
+    let wasm_any_first = build_mod(0x6e, 0x70); // table 0 = anyref,  table 1 = funcref
+
+    // x86-64: warm rebuild in shared inc_cache_dir must be byte-identical to cold.
+    let root_x64 = crate::build::create_fresh_test_root("wtime-aot-inc-swap-tbl-x64");
+    let opts_x64_warm = X64CompileOptions {
+        target: X64Target::StoreCdylib,
+        opt: true,
+        verify: true,
+        inc_cache_dir: Some(root_x64.0.clone()),
+        ..Default::default()
+    };
+    let opts_x64_cold = X64CompileOptions {
+        target: X64Target::StoreCdylib,
+        opt: true,
+        verify: true,
+        ..Default::default()
+    };
+    let _ = compile_wasm_to_x64_so(&wasm_func_first, &opts_x64_warm).expect("x64 seed");
+    let warm_x64 = compile_wasm_to_x64_so(&wasm_any_first, &opts_x64_warm).expect("x64 warm");
+    let cold_x64 = compile_wasm_to_x64_so(&wasm_any_first, &opts_x64_cold).expect("x64 cold");
+    assert_eq!(
+        warm_x64, cold_x64,
+        "x64 inc_cache must not reuse safepoint map when table ref_families are swapped"
+    );
+
+    // AArch64: warm rebuild in shared inc_cache_dir must be byte-identical to cold.
+    let root_a64 = crate::build::create_fresh_test_root("wtime-aot-inc-swap-tbl-a64");
+    let opts_a64_warm = crate::aarch64::A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: true,
+        verify: true,
+        inc_cache_dir: Some(root_a64.0.clone()),
+        ..Default::default()
+    };
+    let opts_a64_cold = crate::aarch64::A64CompileOptions {
+        target: X64Target::StoreCdylib,
+        optimize: true,
+        verify: true,
+        ..Default::default()
+    };
+    let _ = crate::aarch64::compile_wasm_to_aarch64_for_test(&wasm_func_first, &opts_a64_warm)
+        .expect("a64 seed");
+    let warm_a64 =
+        crate::aarch64::compile_wasm_to_aarch64_for_test(&wasm_any_first, &opts_a64_warm)
+            .expect("a64 warm");
+    let cold_a64 =
+        crate::aarch64::compile_wasm_to_aarch64_for_test(&wasm_any_first, &opts_a64_cold)
+            .expect("a64 cold");
+    assert_eq!(
+        warm_a64.elf, cold_a64.elf,
+        "aarch64 inc_cache must not reuse safepoint map when table ref_families are swapped"
+    );
+}

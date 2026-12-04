@@ -1586,12 +1586,16 @@ impl<'a> Lower<'a> {
                         self.asm
                             .mov_rm(true, SCRATCH_GP1, Mem::base_disp(SCRATCH_GP1, tbl * 8));
                         if ci.table_is64 {
-                            self.asm.mov_rm(false, d, Mem::base_disp(SCRATCH_GP1, 8));
-                            self.asm.cmp_rr(true, SCRATCH_GP2, d);
-                        } else {
-                            self.asm
-                                .cmp_rm(false, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 8));
+                            // Keep `SCRATCH_GP1` (`StoreTableDesc*`) intact even when `r`
+                            // is spilled (`d == SCRATCH_GP1`): test upper 32 bits in-place
+                            // via `ror`/`shr`, then compare low 32 bits against `cur_len`.
+                            self.asm.ror_imm(true, SCRATCH_GP2, 32);
+                            self.asm.test_rr(false, SCRATCH_GP2, SCRATCH_GP2);
+                            self.asm.jcc(Cond::Ne, lbl_false);
+                            self.asm.shr_imm(true, SCRATCH_GP2, 32);
                         }
+                        self.asm
+                            .cmp_rm(false, SCRATCH_GP2, Mem::base_disp(SCRATCH_GP1, 8));
                         self.asm.jcc(Cond::Ae, lbl_false);
                         self.emit_speculation_barrier();
                         self.asm

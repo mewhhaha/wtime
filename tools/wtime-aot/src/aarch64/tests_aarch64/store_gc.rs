@@ -3156,3 +3156,103 @@ fn aarch64_compact_imports_and_stack_switching_store_emulated_and_inc_parity() {
     );
     let _ = STORE_CONT_SUPPORT_BIT;
 }
+
+#[test]
+fn a64_cont_only_module_emits_unwindable_safepoints_and_traces_externref() {
+    use crate::x64::store_rt::{
+        STORE_ABI_VERSION, STORE_CALLEE_SAFEPOINT_BIT, STORE_CONT_SUPPORT_BIT,
+        STORE_FLAG_USES_CONTINUATIONS, STORE_HEADER_TABLE_BIT,
+    };
+    use crate::x64::tests_unit::{code_sec, enc_body, export_sec, func_sec, section, wasm_module};
+
+    // Continuation-only StoreCdylib (`uses_gc == false`, `uses_continuations == true`) holding
+    // a live `externref` across `cont.new` + an imported `call` (cannot be inlined).
+    let types = section(
+        1,
+        &[
+            2, // 2 types
+            0x60, 1, 0x6f, 1, 0x6f, // type 0: (externref) -> externref
+            0x5d, 0, // type 1: (cont 0)
+        ],
+    );
+    let imps = section(
+        2,
+        &[1, 3, b'e', b'n', b'v', 4, b's', b'i', b'n', b'k', 0x00, 0],
+    );
+    let funcs = func_sec(&[0]);
+    let exps = export_sec(&[("driver", 0, 1)]);
+    let elems = section(9, &[1, 0x03, 0x00, 1, 0]);
+    let f1 = enc_body(
+        &[],
+        &[
+            0xd2, 0, // ref.func 0
+            0xe0, 1,    // cont.new $c
+            0x1a, // drop
+            0x20, 0, // local.get 0 (live externref across cont.new!)
+            0x10, 0, // call 0 (imported func — never inlined!)
+        ],
+    );
+    let wasm = wasm_module(&[types, imps, funcs, exps, elems, code_sec(&[f1])]);
+
+    let img = compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("aarch64 compile cont-only StoreCdylib");
+
+    let mut vm = A64Vm::new(&img);
+    let desc_addr = vm.alloc_seg(128);
+    let get_desc = img
+        .export_vaddrs
+        .iter()
+        .find(|(n, _)| n == "wt_store_get_desc")
+        .expect("wt_store_get_desc export")
+        .1;
+    vm.x[0] = desc_addr;
+    vm.run_until_ret(get_desc, 10_000).unwrap();
+
+    let desc_abi = vm.read_u32(desc_addr).unwrap();
+    let desc_flags = vm.read_u32(desc_addr + 4).unwrap();
+    let code_start = vm.read_u64(desc_addr + 16).unwrap();
+    let sp_hdr = vm.read_u64(desc_addr + 32).unwrap();
+
+    let expected_abi = STORE_ABI_VERSION
+        | STORE_HEADER_TABLE_BIT
+        | STORE_CALLEE_SAFEPOINT_BIT
+        | STORE_CONT_SUPPORT_BIT;
+    assert_eq!(
+        desc_abi, expected_abi,
+        "AArch64 cont-only ABI word mismatch"
+    );
+    assert_eq!(
+        desc_flags, STORE_FLAG_USES_CONTINUATIONS,
+        "AArch64 cont-only flags must keep uses_gc == 0 and uses_continuations == 1"
+    );
+    assert_ne!(
+        sp_hdr, 0,
+        "AArch64 cont-only StoreCdylib must emit a non-null SafepointHeader"
+    );
+
+    let (sp_maps, sp_slots) = decode_a64_safepoint_map(&vm, code_start, sp_hdr);
+    assert!(
+        sp_maps.len() >= 2,
+        "expected >= 2 AArch64 safepoints (cont.new + call), got {}",
+        sp_maps.len()
+    );
+    // At least one safepoint (the `cont.new` call site) must trace the live `externref`
+    // in either a stack slot or a callee-saved register (`live_callee_mask != 0`).
+    let has_traced_externref = sp_maps.values().any(|&(_frame, _first, packed)| {
+        let n_slots = (packed & ((1 << 22) - 1)) as usize;
+        let live_callee = (packed >> 22) & 0x1f;
+        n_slots > 0 || live_callee != 0
+    });
+    assert!(
+        has_traced_externref,
+        "AArch64 cont-only safepoint at cont.new must trace live externref (slots={sp_slots:?})"
+    );
+}

@@ -288,7 +288,8 @@ pub fn emit_a64_store_get_desc(
         } else {
             0
         };
-    let desc_version = (if module.uses_gc {
+    let has_safepoints = module.needs_safepoints();
+    let desc_version = (if has_safepoints {
         STORE_ABI_VERSION
             | crate::x64::store_rt::STORE_HEADER_TABLE_BIT
             | crate::x64::store_rt::STORE_CALLEE_SAFEPOINT_BIT
@@ -310,7 +311,7 @@ pub fn emit_a64_store_get_desc(
     a.str_uimm(true, Reg::X1, Reg::X0, 16);
     a.adr_reloc(Reg::X1, A64RelocTarget::GuestCodeEnd);
     a.str_uimm(true, Reg::X1, Reg::X0, 24);
-    if module.uses_gc {
+    if has_safepoints {
         a.adr_reloc(Reg::X1, A64RelocTarget::GcSafepointHeader);
     } else {
         a.movz(true, Reg::X1, 0, 0);

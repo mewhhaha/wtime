@@ -428,7 +428,7 @@ impl ImageSections {
             planned_text_len
         };
 
-        let safepoint_table = if module.uses_gc {
+        let safepoint_table = if module.needs_safepoints() {
             let table = if let Some(ref cache_arc) = link_cache {
                 let pools = &cache_arc.pools;
                 gc_rt::build_safepoint_table_from_views(

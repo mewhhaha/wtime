@@ -895,10 +895,18 @@ impl X64Module {
         &self.gc_canon_types[cid]
     }
 
-    /// Maps a Wasm `ValType` to its SSA IR `ValRefKind` (always `None` when `!self.uses_gc`).
+    /// Returns `true` when compiled code must emit unwindable GC safepoint metadata
+    /// (`uses_gc` or `uses_continuations`, since continuation frames can sit on a GC stack
+    /// and bridge a GC caller or hold traced `externref` values across calls and `cont.*` ops).
+    #[inline]
+    pub const fn needs_safepoints(&self) -> bool {
+        self.uses_gc || self.uses_continuations
+    }
+
+    /// Maps a Wasm `ValType` to its SSA IR `ValRefKind` (always `None` when `!self.needs_safepoints()`).
     #[inline]
     pub fn val_ref_kind(&self, vt: ValType) -> super::ir::ValRefKind {
-        if !self.uses_gc {
+        if !self.needs_safepoints() {
             return super::ir::ValRefKind::None;
         }
         match vt {
@@ -3204,6 +3212,9 @@ fn admit_x64_module_for_target_inner(
         check_heap_type(elem.ty.heap, n_types)?;
         if is_gc_heap_type(elem.ty.heap, &type_kinds) {
             uses_gc = true;
+        }
+        if is_cont_heap_type(elem.ty.heap, &type_kinds) {
+            uses_continuations = true;
         }
         let ref_family = ref_family_from_heap(elem.ty.heap, &type_kinds)?;
         match &elem.mode {

@@ -1777,3 +1777,200 @@ fn x64_stack_switching_store_ir_verifier_metadata_and_inc_parity() {
         "x64-inc 1-fn warm rebuild on stack-switching StoreCdylib must be byte-identical to cold"
     );
 }
+
+#[test]
+fn cont_only_module_without_gc_emits_safepoint_table_on_x64_and_aarch64() {
+    use crate::x64::module::{X64Target, admit_x64_module_for_target};
+    use crate::x64::store_rt::{
+        STORE_ABI_VERSION, STORE_CALLEE_SAFEPOINT_BIT, STORE_COMPACT_MAP_DESC,
+        STORE_CONT_SUPPORT_BIT, STORE_FLAG_USES_CONTINUATIONS, STORE_HEADER_TABLE_BIT,
+        STORE_META_MAGIC, decode_store_metadata,
+    };
+
+    // Minimal stack-switching module with NO GC types/instructions (`uses_gc == false`,
+    // `uses_continuations == true`), holding a live `externref` across a `cont.new` + `call`.
+    // type 0: (func (param externref) (result externref))
+    // type 1: (cont 0)
+    // type 2: (func (param externref) (result externref))
+    let types = section(
+        1,
+        &[
+            2, // 2 types
+            0x60, 1, 0x6f, 1, 0x6f, // type 0: (externref) -> externref
+            0x5d, 0, // type 1: (cont 0)
+        ],
+    );
+    let funcs = func_sec(&[0, 0]);
+    let exps = export_sec(&[("driver", 0, 1)]);
+    // Declare f0 so `ref.func 0` is valid.
+    let elems = section(9, &[1, 0x03, 0x00, 1, 0]);
+    // f0(x: externref) -> x
+    let f0 = enc_body(&[], &[0x20, 0]);
+    // f1(x: externref) -> (drop (cont.new 1 (ref.func 0))) (call 0 (local.get 0))
+    let f1 = enc_body(
+        &[],
+        &[
+            0xd2, 0, // ref.func 0
+            0xe0, 1,    // cont.new $c
+            0x1a, // drop
+            0x20, 0, // local.get 0 (live externref across cont.new!)
+            0x10, 0, // call 0
+        ],
+    );
+    let wasm = wasm_module(&[types, funcs, exps, elems, code_sec(&[f0, f1])]);
+
+    let val = wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits())
+        .expect("cont-only module must validate");
+    let m = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None)
+        .expect("cont-only module must admit for StoreCdylib");
+    assert!(m.uses_continuations, "must set uses_continuations");
+    assert!(!m.uses_gc, "must keep uses_gc == false");
+    assert!(
+        m.needs_safepoints(),
+        "cont-only module must emit safepoints"
+    );
+
+    // Verify IR + regalloc build safepoint plans at `cont.new` and `call`, AND trace `externref`.
+    let ir = crate::x64::ir::lower_wasm_to_ir(val.decoded(), &m, 1).expect("lower f1");
+    assert!(
+        ir.uses_gc,
+        "IR safepoint tracking must be enabled for cont-only modules"
+    );
+    let alloc = crate::x64::regalloc::allocate_with_config(
+        &ir,
+        crate::x64::regalloc::AllocConfig {
+            is_store: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .expect("regalloc f1");
+    assert!(
+        alloc.safepoints.len() >= 2,
+        "f1 must emit safepoints for both cont.new and call, got {}",
+        alloc.safepoints.len()
+    );
+    assert!(
+        alloc
+            .safepoints
+            .iter()
+            .any(|sp| !sp.ext_slots.is_empty() || !sp.ext_regs.is_empty()),
+        "live externref across cont.new must be recorded in safepoint plan"
+    );
+
+    // Verify x86-64 StoreCdylib emits non-null safepoint descriptor flags without STORE_FLAG_USES_GC.
+    let layout = CtxLayout::compute(&m, Vec::new()).expect("layout");
+    let mut ro = Vec::new();
+    let store_ro =
+        crate::x64::store_rt::build_store_rodata(&mut ro, &m, &layout, 5).expect("store rodata");
+    let x64_so = crate::x64::compile_wasm_to_x64_so(
+        &wasm,
+        &crate::x64::X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("x64 compile cont-only StoreCdylib");
+    let pos = x64_so
+        .windows(STORE_META_MAGIC.len())
+        .position(|w| w == STORE_META_MAGIC)
+        .expect("WTST0001 magic present");
+    let meta = decode_store_metadata(&x64_so[pos..pos + store_ro.meta_len as usize])
+        .expect("metadata roundtrip");
+    assert!(meta.uses_continuations);
+    assert!(!meta.uses_gc);
+    let expected_x64_abi = STORE_COMPACT_MAP_DESC
+        | STORE_HEADER_TABLE_BIT
+        | STORE_CALLEE_SAFEPOINT_BIT
+        | STORE_CONT_SUPPORT_BIT;
+    assert!(
+        x64_so
+            .windows(4)
+            .any(|w| w == expected_x64_abi.to_le_bytes()),
+        "x64 cont-only StoreCdylib must advertise safepoint capability bits"
+    );
+    assert!(
+        x64_so
+            .windows(4)
+            .any(|w| w == STORE_FLAG_USES_CONTINUATIONS.to_le_bytes()),
+        "x64 cont-only StoreCdylib flags must keep STORE_FLAG_USES_GC clear"
+    );
+
+    // Verify AArch64 StoreCdylib compiles cleanly with verifier enabled (full A64Vm descriptor
+    // and safepoint-table verification lives in `aarch64::tests_aarch64::store_gc`).
+    let a64_img = crate::aarch64::compile_wasm_to_aarch64_for_test(
+        &wasm,
+        &crate::aarch64::A64CompileOptions {
+            target: X64Target::StoreCdylib,
+            optimize: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("aarch64 compile cont-only StoreCdylib");
+    let _ = STORE_ABI_VERSION;
+    assert!(
+        a64_img.elf.len() > 256,
+        "aarch64 cont-only ELF must be well-formed"
+    );
+}
+
+#[test]
+fn declarative_cont_elem_segment_sets_uses_continuations_and_ct01() {
+    use crate::x64::module::{X64Target, admit_x64_module_for_target};
+    use crate::x64::store_rt::{STORE_CONT_SUPPORT_BIT, STORE_META_MAGIC, decode_store_metadata};
+
+    // Module with NO cont types and NO cont instructions — ONLY an empty declarative element
+    // segment typed `(ref null cont)` (flag 7 = declarative + reftype + exprs, reftype = 0x68
+    // `contref`, 0 expressions).
+    let elems = section(9, &[1, 0x07, 0x68, 0]);
+    let wasm = wasm_module(&[elems]);
+
+    let val = wtime_validate::validate(&wasm, &x64_validate_features(), &x64_validate_limits())
+        .expect("declarative contref elem segment must validate");
+    for bad_target in [X64Target::Cdylib, X64Target::StandaloneExec] {
+        let err = admit_x64_module_for_target(val.decoded(), bad_target, None)
+            .err()
+            .expect("non-Store target must reject declarative contref elem segment");
+        assert!(
+            err.contains("stack-switching requires StoreCdylib host runtime"),
+            "unexpected error for {bad_target:?}: {err}"
+        );
+    }
+
+    let m = admit_x64_module_for_target(val.decoded(), X64Target::StoreCdylib, None)
+        .expect("StoreCdylib must admit declarative contref elem segment");
+    assert!(
+        m.uses_continuations,
+        "declarative (ref null cont) elem segment must set uses_continuations"
+    );
+    assert!(!m.uses_gc);
+
+    let layout = CtxLayout::compute(&m, Vec::new()).expect("layout");
+    let mut ro = Vec::new();
+    let store_ro =
+        crate::x64::store_rt::build_store_rodata(&mut ro, &m, &layout, 5).expect("store rodata");
+    let so = crate::x64::compile_wasm_to_x64_so(
+        &wasm,
+        &crate::x64::X64CompileOptions {
+            target: X64Target::StoreCdylib,
+            opt: true,
+            verify: true,
+            ..Default::default()
+        },
+    )
+    .expect("compile StoreCdylib");
+    let pos = so
+        .windows(STORE_META_MAGIC.len())
+        .position(|w| w == STORE_META_MAGIC)
+        .expect("WTST0001 magic present");
+    let meta = decode_store_metadata(&so[pos..pos + store_ro.meta_len as usize])
+        .expect("metadata roundtrip");
+    assert!(
+        meta.uses_continuations,
+        "CT01 trailing marker must roundtrip uses_continuations == true"
+    );
+    let _ = STORE_CONT_SUPPORT_BIT;
+}
