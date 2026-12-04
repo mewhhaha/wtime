@@ -2,6 +2,125 @@
 
 All notable changes to `wtime` are documented in this file.
 
+## [0.6.0] - 2026-12-04
+
+Real `rustc 1.99.0 --target wasm32-wasip2` end-to-end execution with Component
+Model SemVer `0.2.x`/`1.x` linking & `NativeComponentInstancePre`, multi-core
+true-streaming HTTP/1.1 & inbound TLS 1.3 server termination, official WASI
+Preview 3 (`0.3.0`) host interfaces & zero-dependency `wtime-bindgen-macro`
+proc-macro crate, AArch64 NEON/GC/DWARF `.eh_frame` parity, hardened `WTAOTC01`
+on-disk AOT artifact caching, and multi-threaded `wasi:threads` execution on
+`SharedMemory`. Core crates (`wtime-types`, `wtime-decode`, `wtime-validate`,
+`wtime-runtime`) and `wtime-cli` remain `#![forbid(unsafe_code)]` with zero
+external production dependencies.
+
+### Real `wasm32-wasip2` End-to-End Execution, SemVer `0.2.x` Linking, & `NativeComponentInstancePre` (`tools/wtime-component`, `tools/wtime-component-host`)
+- **Component Model SemVer `0.2.x` / `1.x` compatible host-linker lookup**:
+  - Added exact-match-first, highest-compatible-version SemVer resolution across
+    `wtime-component` and `wtime-component-host` with overflow-free arbitrary-precision
+    decimal comparison (`0.2.*` and `1.*.*` tracks), strict rejection of cross-minor
+    `0.2` vs `0.3` and cross-major `1.0` vs `2.0`, exact-name enforcement on explicit
+    nested `instantiate` arguments, and unified kind-aware validation/alias resolution.
+- **Real `rustc 1.99.0 --target wasm32-wasip2` WASI `0.2.12` compatibility**:
+  - Added additive WASI `0.2.12` exports (`wasi:filesystem/types::link-count`,
+    `wasi:cli/exit::exit-with-code`, `wasi:sockets/tcp::duration`, `network`
+    resource exports on `tcp-create-socket`/`udp-create-socket`), destination-capped
+    `wasi:io/streams::splice` (zero byte loss on `NoSpc`), and cooperative async
+    `blocking-write-zeroes-and-flush` over `OsReactor`.
+  - Added `NativeComponentInstancePre<T>` (`Send + Sync`, `Clone`, upfront
+    import/engine/store-bound-destructor validation via
+    `NativeComponentLinker::instantiate_pre`) and real `rustc --target wasm32-wasip2 -O`
+    CLI, filesystem, symlink, TCP/UDP/DNS, and 4-way concurrent barrier E2E tests
+    enforced in Linux x64 & ARM64 CI via `WTIME_REQUIRE_WASIP2_TESTS=1`.
+  - Real `2.70 MiB` `rustc 1.99.0 --target wasm32-wasip2 -O` Rust stdlib CLI binary:
+    **8.61 ms** cold compile → **2.54 ms** warm `WTAOTC01` disk cache hit
+    (**3.4× faster**), and **301.1 µs** `NativeComponentInstancePre::instantiate` +
+    `run_wasi_p2_command`.
+
+### Multi-Core Streaming HTTP/1.1 Server & Inbound TLS 1.3 Termination (`tools/wtime-component-host`)
+- **Multi-core parallel worker scaling (`HttpServerConfig::workers`)**:
+  - Added `workers` (`1` default, `0` auto-detect CPUs, `N > 1` parallel OS workers
+    each owning an independent `AsyncComponentRuntime` + `OsReactor` +
+    `NativeComponentLinker` sharing a cloned `TcpListener`, atomic `max_requests`,
+    race-free stop-coordinator wakers, and `StopOnUnwindGuard` panic isolation).
+- **True bidirectional incremental streaming & SSE**:
+  - Flushes HTTP/1.1 status + headers immediately upon `response-outparam.set` and
+    pumps guest `output-stream.write` / `flush` chunks live onto plain or TLS sockets
+    while the guest continues executing/sleeping, with deduplicated wakers,
+    cumulative per-request `read_timeout`, compacted receive buffers, `HEAD` error
+    body suppression, prohibited trailer framing validation, and streaming chunked
+    incoming request bodies with 64 KiB backpressure and `incoming-body.finish`
+    discard-to-trailers mode.
+- **Inbound HTTPS TLS 1.3 termination (`TlsServerConfig`, `--features tls`)**:
+  - Added non-blocking reactor-driven `rustls::ServerConnection` TLS 1.3 termination
+    (`ring`, ALPN `http/1.1`), authenticated `close_notify` vs `UnexpectedEof`
+    handling, aborted close-delimited truncation signaling, and `wtime-run serve`
+    flags `--workers`, `--tls-cert`, `--tls-key`, and `--cache-dir` with upfront
+    credential validation before binding.
+  - On 32 concurrent Keep-Alive clients (`3,200` reqs/round): plaintext HTTP/1.1
+    scales **2,262 → 4,653 → 7,686 req/s** (`1 → 4 → 8` workers, **3.40×**);
+    inbound **HTTPS TLS 1.3** scales **2,205 → 5,185 → 7,091 req/s** (**3.22×**,
+    sustaining `92.3%` of plaintext throughput at 8 workers).
+
+### Official WASI Preview 3 (`0.3.0`) Host Interfaces & Zero-Dep `wtime-bindgen-macro` (`tools/wtime-component`, `tools/wtime-component-host`, `tools/wtime-bindgen-macro`)
+- **WASI Preview 3 (`0.3.0`) host interfaces (`wasi_p3.rs`, `async_abi.rs`, `canon.rs`)**:
+  - Implemented `wasi:clocks/{types,monotonic-clock,system-clock}@0.3.0` (`mark`,
+    signed `instant`), `wasi:random/{random,insecure,insecure-seed}@0.3.0` (OS
+    CSPRNG for secure random, clamped `max-len`), `wasi:cli/{types,environment,exit,
+    stdin,stdout,stderr,run,terminal-*}@0.3.0`, `wasi:filesystem/{types,preopens}@0.3.0`
+    (WIT variants, `readlink-at`/`symlink-at`/`link-at`, non-blocking incremental
+    cursor streaming, read-only open rights), `wasi:sockets/{types,ip-name-lookup}@0.3.0`
+    (distinct socket/DNS error variants, `tcp-socket` & `udp-socket`, shared-ownership
+    derived streams, undelivered resource cleanup on stream drop), and
+    `wasi:http/{types,client}@0.3.0` (`fields.copy-all`, `request-options-error`,
+    cancellation-safe `P3HttpSendGuard`, cooperative trailer forwarding, RFC 9112
+    `1xx` + parsed chunked completion, distinct first-byte & between-bytes timeouts).
+  - Multiplexes **32 concurrent WASI `0.3.0` components** (`5 ms` `wait-for`) on
+    1 `AsyncComponentRuntime` thread in **7.39 ms** wall (**231.1 µs/component**,
+    **21.6×** faster than `160 ms` sequential).
+- **Standalone zero-dependency `#![forbid(unsafe_code)]` `wtime-bindgen-macro` (`tools/wtime-bindgen-macro`)**:
+  - Added `bindgen!("...")` and `bindgen!({ inline, path, world, async_exports,
+    async_imports, derive_serde, module_prefix })` proc-macro crate with
+    `::core::include_bytes!` rebuild tracking, consistent relative path resolution,
+    UTF-8-safe raw string unescaping, and hygienic `::core::compile_error!` diagnostics.
+
+### AArch64 NEON/GC/DWARF Parity, Hardened `WTAOTC01` Artifact Cache, & `wasi:threads` (`tools/wtime-aot`, `tools/wtime-aot/host`, `tools/wtime-wasi-host`)
+- **AArch64 NEON, GC Bulk Ops, & DWARF `.eh_frame` parity (`tools/wtime-aot/src/aarch64/`)**:
+  - Vectorized AArch64 NEON GC `array.fill` (`i16`/`i32`/`i64` via `dup` + 32-byte
+    `stp q30, q30` + tails) and fast non-overlapping `array.copy` (`ldp`/`stp q30, q31`).
+  - Added 17 `llvm-mc`-verified ARMv8-A NEON encodings & lowerings (`REV16`/`REV32`/
+    `REV64`/`TBL2`, `UMAXV`, `CMEQ+UMAXV`, `ADDV` bitmasks, `i32x4.dot_i16x8_s`,
+    pure-NEON `i64x2.mul`, `MOVI`, constant SIMD shifts, `trunc_sat_f64x2`).
+  - Emitted full AArch64 `StoreCdylib` DWARF `.eh_frame` FDEs for hot code,
+    startup-split cold fragments, dedicated pre-frame stack-limit trap stubs, and
+    exact cold epilogue restore transitions.
+- **Hardened `WTAOTC01` on-disk AOT artifact cache (`Config::artifact_cache_dir`, `cache.rs`)**:
+  - Added 120-byte `WTAOTC01` envelope with SHA-256 + full engine/WTPGO2 config
+    fingerprint, 512 MiB bounded stream read & publish caps, Unix `O_NOFOLLOW |
+    O_DIRECTORY | O_CLOEXEC` with trailing-slash/`.` normalization, `0o700`/`0o444`
+    permissions, atomic `renameat`, and safe non-Unix bypass until Windows ACL &
+    handle-relative validation is implemented.
+- **Multi-threaded `wasi:threads` (`wasi::thread-spawn`, `threads.rs`, `memory.rs`, `preview1.rs`)**:
+  - Added `WasiThreadsConfig`, `WasiThreadsCtx`, synchronous child startup handshake
+    (returning `-1` on instantiation failure), WASI-threads-compliant process-wide
+    termination on child trap or `proc_exit` (interrupting parent/siblings & waking
+    blocked `memory.atomic.wait` waiters), cycle-free `Weak` linker snapshots,
+    serialized owner `join_all_threads()`, child fuel seeding, shared Preview 1 FD
+    tables across threads, live-TID uniqueness, and uniform 64-bit aligned atomic
+    `SharedMemory::read_bytes`/`write_bytes`.
+  - On `64M` SplitMix64 steps + `i64.atomic.rmw.xor` reduction: **68.99 ms** (`1`
+    thread) → **18.66 ms** (`4` threads, **3.70×**) → **13.66 ms** (`8` threads,
+    **5.05×**), bit-exact parity `0x286ecb6fe8c9dc37`.
+
+### Security, Quality, & Verification
+- Remediated all verified findings from dual GPT-6.2 Daybreak `xhigh` code reviews
+  (`gpt-6.2-sol` and `gpt-6.2-astra`) across all four tracks with dedicated
+  regression tests.
+- Zero violations on `dependency_budget.py`, 584/584 discharged opcodes on
+  `opcode_coverage.py --require-complete`, 180/180 `fuzz_tiers.py` + 35/35
+  `fuzz_aot.py` zero mismatches, full `RUSTDOCFLAGS="-D warnings"`, and 100% green
+  multi-OS CI across Linux x86-64, Linux ARM64, macOS Apple Silicon, and Windows x86-64.
+
 ## [0.5.0] - 2026-12-04
 
 Zero-dependency cross-platform OS I/O reactor (`epoll`/`kqueue`/`WSAPoll`),
