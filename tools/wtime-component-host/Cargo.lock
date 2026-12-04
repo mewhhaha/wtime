@@ -441,6 +441,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "wtime-bindgen"
+version = "0.4.0"
+dependencies = [
+ "wtime-component",
+]
+
+[[package]]
 name = "wtime-component"
 version = "0.4.0"
 dependencies = [
@@ -462,6 +469,7 @@ dependencies = [
  "rustls-pki-types",
  "webpki-roots",
  "wtime-aot-host",
+ "wtime-bindgen",
  "wtime-component",
  "wtime-types",
  "wtime-wasi-host",

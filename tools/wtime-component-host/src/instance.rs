@@ -14,14 +14,20 @@ use wtime_aot_host::{
     Module, Result, Store, StoreContext, StoreContextMut, Table, Val,
 };
 use wtime_component::{
-    ActiveCallScope, Alias, CanonFunc, Component, ComponentError, ComponentFuncType,
-    ComponentLimits, ComponentType, ComponentVal, CoreInstanceExpr, CoreSort, CoreType,
-    DecodedComponent, DecodedSection, ExternDesc, InstanceExpr, InstanceTypeDecl, RawComponentType,
-    RawDefinedType, RawFuncType, RawValType, ResourceHandle, ResourceTable, ResourceTypeId, Sort,
-    TypeBound, ValType, VariantCase, fresh_resource_type_id, validate_canon_options,
+    ActiveCallScope, Alias, AsyncStateTable, CanonFunc, Component, ComponentError,
+    ComponentFuncType, ComponentLimits, ComponentType, ComponentVal, CoreInstanceExpr, CoreSort,
+    CoreType, DecodedComponent, DecodedSection, ExternDesc, InstanceExpr, InstanceTypeDecl,
+    RawComponentType, RawDefinedType, RawFuncType, RawValType, ResourceHandle, ResourceTable,
+    ResourceTypeId, Sort, TypeBound, ValType, VariantCase, fresh_resource_type_id,
+    validate_canon_options,
 };
 use wtime_types::{FuncType as CoreFuncType, ValType as CoreValType};
 
+use crate::async_canon::{
+    eval_async_builtin, eval_async_lower, invoke_async_lifted_async,
+    invoke_async_lifted_with_native_resources, validate_async_callback_func,
+    validate_async_lifted_core_func,
+};
 use crate::async_rt::{ComponentCallAsync, NativeAsyncHostCallContext, invoke_lifted_async};
 use crate::canon::{
     MAX_FLAT_PARAMS, NativeCanonOptions, canonicalize_f32, canonicalize_f64,
@@ -157,9 +163,15 @@ pub enum NativeComponentFunc<T> {
         /// Component function signature.
         ty: ComponentFuncType,
         /// Resolved canonical options (memory, realloc, post-return, string encoding).
-        opts: NativeCanonOptions,
+        opts: Box<NativeCanonOptions>,
         /// Shared component resource table and native destructors.
         resources: NativeResources<T>,
+        /// `true` when lifted with the Component Model Async `async` option.
+        is_async: bool,
+        /// Optional Component Model Async stackless callback core function.
+        callback: Option<Func>,
+        /// Shared Component Model Async handle/waitable table for this instance.
+        async_state: Arc<Mutex<AsyncStateTable>>,
     },
 }
 
@@ -172,11 +184,17 @@ impl<T> Clone for NativeComponentFunc<T> {
                 ty,
                 opts,
                 resources,
+                is_async,
+                callback,
+                async_state,
             } => Self::Lifted {
                 core_func: *core_func,
                 ty: ty.clone(),
                 opts: opts.clone(),
                 resources: resources.clone(),
+                is_async: *is_async,
+                callback: *callback,
+                async_state: Arc::clone(async_state),
             },
         }
     }
@@ -243,12 +261,32 @@ impl<T> NativeComponentFunc<T> {
                 ty,
                 opts,
                 resources: res,
+                is_async: false,
+                ..
             } => invoke_lifted_async(
                 store,
                 *core_func,
                 ty.clone(),
-                opts.clone(),
+                (**opts).clone(),
                 res.clone(),
+                args.to_vec(),
+            ),
+            Self::Lifted {
+                core_func,
+                ty,
+                opts,
+                resources: res,
+                is_async: true,
+                callback,
+                async_state,
+            } => invoke_async_lifted_async(
+                store,
+                *core_func,
+                *callback,
+                ty.clone(),
+                (**opts).clone(),
+                res.clone(),
+                Arc::clone(async_state),
                 args.to_vec(),
             ),
         }
@@ -270,7 +308,27 @@ impl<T> NativeComponentFunc<T> {
                 ty,
                 opts,
                 resources: res,
+                is_async: false,
+                ..
             } => invoke_lifted_with_native_resources(store, *core_func, ty, opts, res, args),
+            Self::Lifted {
+                core_func,
+                ty,
+                opts,
+                resources: res,
+                is_async: true,
+                callback,
+                async_state,
+            } => invoke_async_lifted_with_native_resources(
+                store,
+                *core_func,
+                *callback,
+                ty,
+                opts,
+                res,
+                async_state,
+                args,
+            ),
         }
     }
 }
@@ -380,6 +438,7 @@ impl<T> NativeComponentInstanceBag<T> {
 pub struct NativeComponentInstance<T> {
     exports: NativeComponentInstanceBag<T>,
     resources: NativeResources<T>,
+    async_state: Arc<Mutex<AsyncStateTable>>,
 }
 
 impl<T> Clone for NativeComponentInstance<T> {
@@ -387,6 +446,7 @@ impl<T> Clone for NativeComponentInstance<T> {
         Self {
             exports: self.exports.clone(),
             resources: self.resources.clone(),
+            async_state: Arc::clone(&self.async_state),
         }
     }
 }
@@ -408,6 +468,12 @@ impl<T> NativeComponentInstance<T> {
     /// Returns the native resource registry (pairing [`ResourceTable`] with native destructors).
     pub fn native_resources(&self) -> &NativeResources<T> {
         &self.resources
+    }
+
+    /// Returns the shared [`AsyncStateTable`] backing Component Model Async (`0.3` preview)
+    /// futures, streams, waitable sets, subtasks, and error contexts in this instance.
+    pub fn async_state(&self) -> &Arc<Mutex<AsyncStateTable>> {
+        &self.async_state
     }
 
     /// Returns the top-level export bag of this component instance.
@@ -663,6 +729,10 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
     for hr in linker.collect_all_resources() {
         resources.register_type(hr.type_id, Some(hr.name), false, hr.dtor)?;
     }
+    let async_state = Arc::new(Mutex::new(AsyncStateTable::new(
+        limits.max_resource_handles,
+        limits.max_list_elements.min(65_536),
+    )));
 
     let mut bindings = BTreeMap::new();
     for (name, hf) in &linker.funcs {
@@ -697,11 +767,16 @@ pub(crate) fn instantiate_with_linker<T: 'static>(
         &component.compiled,
         &bindings,
         &resources,
+        &async_state,
         &mut outer,
         limits,
     )?;
 
-    Ok(NativeComponentInstance { exports, resources })
+    Ok(NativeComponentInstance {
+        exports,
+        resources,
+        async_state,
+    })
 }
 
 fn host_instance_to_bag<T>(hi: &NativeHostInstance<T>) -> NativeComponentInstanceBag<T> {
@@ -754,12 +829,14 @@ fn resolved_type_to_export<T>(rt: &ResolvedType) -> NativeComponentExport<T> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_component<T: 'static>(
     linker: &NativeComponentLinker<T>,
     store: &mut StoreContextMut<'_, T>,
     compiled: &CompiledComponent,
     imports: &BTreeMap<String, ImportBinding<T>>,
     resources: &NativeResources<T>,
+    async_state: &Arc<Mutex<AsyncStateTable>>,
     outer: &mut Vec<EvalScope<T>>,
     limits: ComponentLimits,
 ) -> Result<NativeComponentInstanceBag<T>> {
@@ -922,6 +999,7 @@ fn eval_component<T: 'static>(
                                 &nested,
                                 &nested_imports,
                                 resources,
+                                async_state,
                                 outer,
                                 limits,
                             );
@@ -967,6 +1045,7 @@ fn eval_component<T: 'static>(
                         &mut scope,
                         store,
                         resources,
+                        async_state,
                         limits,
                     )?;
                 }
@@ -1630,7 +1709,7 @@ fn resolve_raw_func_type<T>(rf: &RawFuncType, scope: &EvalScope<T>) -> Result<Co
         }
         Some(ValType::Record(fields))
     };
-    Ok(ComponentFuncType::new(params, result))
+    Ok(ComponentFuncType::new(params, result).with_async(rf.is_async))
 }
 
 fn resolved_types_equal(actual: &ResolvedType, expected: &ResolvedType) -> bool {
@@ -1706,6 +1785,21 @@ fn resolve_raw_type<T>(
                     let res_id = expect_resource_type(scope, *idx)?;
                     ValType::Borrow(res_id)
                 }
+                RawDefinedType::Future(inner) => {
+                    let inner_ty = match inner {
+                        Some(t) => Some(resolve_valtype(*t, scope)?),
+                        None => None,
+                    };
+                    ValType::future(inner_ty)
+                }
+                RawDefinedType::Stream(inner) => {
+                    let inner_ty = match inner {
+                        Some(t) => Some(resolve_valtype(*t, scope)?),
+                        None => None,
+                    };
+                    ValType::stream(inner_ty)
+                }
+                RawDefinedType::ErrorContext => ValType::ErrorContext,
             };
             Ok(ResolvedType::Val(vt))
         }
@@ -1756,6 +1850,7 @@ fn eval_canon<T: 'static>(
     scope: &mut EvalScope<T>,
     store: &mut StoreContextMut<'_, T>,
     resources: &NativeResources<T>,
+    async_state: &Arc<Mutex<AsyncStateTable>>,
     limits: ComponentLimits,
 ) -> Result<()> {
     match canon {
@@ -1813,7 +1908,19 @@ fn eval_canon<T: 'static>(
                         "canon lift core func {core_func} out of bounds"
                     )))
                 })?;
-            validate_lifted_core_func(engine, &*store, cf, &ty)?;
+            let callback = match validated.callback {
+                Some(f) => {
+                    let cb = scope.core_funcs[f as usize];
+                    validate_async_callback_func(engine, &*store, cb)?;
+                    Some(cb)
+                }
+                None => None,
+            };
+            if validated.is_async {
+                validate_async_lifted_core_func(engine, &*store, cf, &ty, callback.is_some())?;
+            } else {
+                validate_lifted_core_func(engine, &*store, cf, &ty)?;
+            }
             let runtime_opts = NativeCanonOptions {
                 encoding: validated.encoding,
                 memory,
@@ -1827,8 +1934,11 @@ fn eval_canon<T: 'static>(
             let func = NativeComponentFunc::Lifted {
                 core_func: cf,
                 ty,
-                opts: runtime_opts,
+                opts: Box::new(runtime_opts),
                 resources: resources.clone(),
+                is_async: validated.is_async,
+                callback,
+                async_state: Arc::clone(async_state),
             };
             scope.funcs.push(func);
         }
@@ -1878,6 +1988,13 @@ fn eval_canon<T: 'static>(
                 may_leave: Some(Arc::clone(may_leave)),
             };
 
+            if validated.is_async {
+                let core_fn =
+                    eval_async_lower(engine, store, target, func_ty, runtime_opts, resources)?;
+                scope.core_funcs.push(core_fn);
+                return Ok(());
+            }
+
             // Fast path 1: Async host function registered via `func_async` -> lower directly
             // through `wtime_aot_host::Linker::func_wrap_async` so guest fibers can suspend.
             if let NativeComponentFunc::Host(ref hf) = target
@@ -1900,6 +2017,7 @@ fn eval_canon<T: 'static>(
             if let NativeComponentFunc::Lifted {
                 core_func: callee_core,
                 opts: ref callee_opts,
+                is_async: false,
                 ..
             } = target
                 && callee_opts.post_return.is_none()
@@ -2073,6 +2191,37 @@ fn eval_canon<T: 'static>(
                 };
                 res_handle.drop_handle(&mut caller, res_id, *handle as u32)
             })?;
+            scope.core_funcs.push(core_fn);
+        }
+        other => {
+            let resolve_vt = |vt: RawValType| resolve_valtype(vt, scope);
+            let expect_stream = |ty_idx: u32| match scope.types.get(ty_idx as usize) {
+                Some(ResolvedType::Val(ValType::Stream(elem))) => Ok(elem.as_deref().cloned()),
+                _ => Err(component_err(ComponentError::validation(format!(
+                    "type index {ty_idx} is not a stream type"
+                )))),
+            };
+            let expect_future = |ty_idx: u32| match scope.types.get(ty_idx as usize) {
+                Some(ResolvedType::Val(ValType::Future(elem))) => Ok(elem.as_deref().cloned()),
+                _ => Err(component_err(ComponentError::validation(format!(
+                    "type index {ty_idx} is not a future type"
+                )))),
+            };
+            let core_fn = eval_async_builtin(
+                engine,
+                instance_id,
+                may_leave,
+                other,
+                &scope.core_memories,
+                &scope.core_funcs,
+                &resolve_vt,
+                &expect_stream,
+                &expect_future,
+                store,
+                resources,
+                async_state,
+                limits,
+            )?;
             scope.core_funcs.push(core_fn);
         }
     }

@@ -1023,7 +1023,10 @@ pub(crate) fn make_async_core_lowerer<T: Send + 'static>(
 
 /// RAII guard protecting call-scoped borrows and transferred `own<R>` handles across `.await`
 /// points so cancelling/dropping a pending async future never strands a resource table entry.
-struct AsyncTransferRollbackGuard<T> {
+/// RAII rollback guard for `own<R>` handle transfers and active borrow scopes across async `.await`
+/// points. If the future is dropped/cancelled before handoff, pending borrows are released and any
+/// unhanded-off transferred handles are disposed cleanly so zero resource table entries leak.
+pub(crate) struct AsyncTransferRollbackGuard<T> {
     resources: NativeResources<T>,
     borrow_guard: Option<ActiveCallScope>,
     transfers: OwnTransferJournal,
@@ -1031,7 +1034,7 @@ struct AsyncTransferRollbackGuard<T> {
 }
 
 impl<T> AsyncTransferRollbackGuard<T> {
-    fn new(
+    pub(crate) fn new(
         resources: NativeResources<T>,
         borrow_guard: ActiveCallScope,
         transfers: OwnTransferJournal,
@@ -1044,7 +1047,7 @@ impl<T> AsyncTransferRollbackGuard<T> {
         }
     }
 
-    fn release_borrows(&mut self) {
+    pub(crate) fn release_borrows(&mut self) {
         if let Some(bg) = self.borrow_guard.take() {
             bg.release();
         }
@@ -1058,7 +1061,7 @@ impl<T> AsyncTransferRollbackGuard<T> {
         }
     }
 
-    fn disarm_transfers(&mut self) {
+    pub(crate) fn disarm_transfers(&mut self) {
         self.armed = false;
     }
 }

@@ -1250,6 +1250,11 @@ fn lift_flat_inner<T>(
             })?;
             Ok(ComponentVal::Char(ch))
         }
+        ValType::Future(_) => Ok(ComponentVal::Future(expect_i32(cursor.next_val()?)? as u32)),
+        ValType::Stream(_) => Ok(ComponentVal::Stream(expect_i32(cursor.next_val()?)? as u32)),
+        ValType::ErrorContext => Ok(ComponentVal::ErrorContext(
+            expect_i32(cursor.next_val()?)? as u32
+        )),
         ValType::String => {
             let ptr = expect_i32(cursor.next_val()?)? as u32;
             let len = expect_i32(cursor.next_val()?)? as u32;
@@ -1705,6 +1710,11 @@ fn lower_flat_inner<T>(
             transfers.record(*type_id, h.table_id, transferred.table_id);
             out.push(Val::I32(transferred.table_id as i32));
         }
+        (ValType::Future(_), ComponentVal::Future(h))
+        | (ValType::Stream(_), ComponentVal::Stream(h))
+        | (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
+            out.push(Val::I32(*h as i32));
+        }
         (ValType::Borrow(type_id), ComponentVal::Borrow(h) | ComponentVal::Own(h)) => {
             if h.type_id != *type_id {
                 return Err(component_err(ComponentError::resource(
@@ -1869,6 +1879,9 @@ fn load_from_memory_inner<T>(
             })?;
             Ok(ComponentVal::Char(ch))
         }
+        ValType::Future(_) => Ok(ComponentVal::Future(read_u32(ctx, mem, ptr)?)),
+        ValType::Stream(_) => Ok(ComponentVal::Stream(read_u32(ctx, mem, ptr)?)),
+        ValType::ErrorContext => Ok(ComponentVal::ErrorContext(read_u32(ctx, mem, ptr)?)),
         ValType::String => {
             let data_ptr = read_u32(ctx, mem, ptr)?;
             let data_len = read_u32(ctx, mem, checked_ptr_add(ptr, 4)?)?;
@@ -2342,6 +2355,11 @@ fn store_to_memory_inner<T>(
                 .map_err(component_err)?;
             transfers.record(*type_id, h.table_id, transferred.table_id);
             write_bytes(&mut *store, mem, ptr, &transferred.table_id.to_le_bytes())
+        }
+        (ValType::Future(_), ComponentVal::Future(h))
+        | (ValType::Stream(_), ComponentVal::Stream(h))
+        | (ValType::ErrorContext, ComponentVal::ErrorContext(h)) => {
+            write_bytes(&mut *store, mem, ptr, &h.to_le_bytes())
         }
         (ValType::Borrow(type_id), ComponentVal::Borrow(h) | ComponentVal::Own(h)) => {
             if h.type_id != *type_id {

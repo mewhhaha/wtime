@@ -2281,6 +2281,7 @@ impl<P: ComponentLower, R: ComponentLift> TypedComponentFunc<P, R> {
             core_func,
             ty,
             opts,
+            is_async,
             ..
         } = func
         else {
@@ -2288,6 +2289,11 @@ impl<P: ComponentLower, R: ComponentLift> TypedComponentFunc<P, R> {
                 "TypedComponentFunc requires a canon-lifted guest component function",
             )));
         };
+        if *is_async {
+            return Err(component_err(ComponentError::link(
+                "TypedComponentFunc does not support async canon lift (task.return) functions; use call_async instead",
+            )));
+        }
 
         if !P::matches_params(&ty.params) {
             return Err(component_err(ComponentError::canon(format!(
@@ -2336,7 +2342,7 @@ impl<P: ComponentLower, R: ComponentLift> TypedComponentFunc<P, R> {
             dispatch,
             realloc,
             post_return,
-            opts: opts.clone(),
+            opts: (**opts).clone(),
             ty: ty.clone(),
             _marker: PhantomData,
         })

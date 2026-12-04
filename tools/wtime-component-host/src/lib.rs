@@ -51,6 +51,7 @@
 //! # Ok::<(), wtime_component_host::ComponentError>(())
 //! ```
 
+pub mod async_canon;
 pub mod async_rt;
 pub mod canon;
 pub mod instance;
@@ -133,11 +134,13 @@ pub use wasi_p2::{
     add_wasi_p2_to_linker, add_wasi_p2_with_config_async_to_linker,
     add_wasi_p2_with_config_to_linker, run_wasi_p2_command, run_wasi_p2_command_async,
 };
+pub use wtime_aot_host::{Error, Result, Store, StoreContext, StoreContextMut, TypedFunc};
 pub use wtime_component::{
-    ActiveCallScope, COMPONENT_HEADER, CallBorrowScope, Component, ComponentError,
-    ComponentErrorKind, ComponentFuncType, ComponentLimits, ComponentResult, ComponentType,
-    ComponentVal, DecodedComponent, DecodedSection, HostDestructor, PendingDtor, PendingHostDtor,
-    ResourceHandle, ResourceTable, ResourceTypeId, StringEncoding, ValType, VariantCase,
-    WasiP2Types, fresh_resource_type_id, wit,
+    ActiveCallScope, AsyncEventCode, AsyncResultCode, AsyncStateTable, COMPONENT_HEADER,
+    CallBorrowScope, Component, ComponentError, ComponentErrorKind, ComponentFuncType,
+    ComponentLimits, ComponentResult, ComponentType, ComponentVal, DecodedComponent,
+    DecodedSection, HostDestructor, PendingDtor, PendingHostDtor, ResourceHandle, ResourceTable,
+    ResourceTypeId, StringEncoding, SubtaskState, ValType, VariantCase, WaitableEvent, WasiP2Types,
+    fresh_resource_type_id, pack_handle_pair, unpack_handle_pair, wit,
 };
 pub use wtime_wasi_host::{DirPerms, FilePerms, WasiExit, WasiHostCtx, WasiHostCtxBuilder};
