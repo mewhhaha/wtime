@@ -60,6 +60,7 @@ mod clock;
 mod os_fs;
 #[cfg(any(test, windows))]
 mod os_fs_windows;
+pub mod os_reactor;
 mod preview1;
 mod random;
 mod state;
@@ -76,6 +77,7 @@ use wtime_aot_host::{AsContextMut, Error, Instance, Linker, Memory, Result as Ho
 
 pub use clock::{DeterministicClock, WasiClock};
 pub use os_fs::DirReadEntry;
+pub use os_reactor::{OsReactor, ReactorEvent, ReactorInterest, ReactorToken, ReactorWaker};
 pub use random::RandomSource;
 pub use stdio::{DEFAULT_MAX_PIPE_BYTES, MemoryPipe, StdinStream, StdoutStream};
 pub use types::{
