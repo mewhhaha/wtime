@@ -13,7 +13,7 @@ use wtime_aot_host::{Caller, Error, Extern, Linker, Memory, Result as HostResult
 
 use crate::clock::WasiClock;
 use crate::os_fs::{FileStat, OpenPathOptions, OpenedPath};
-use crate::state::{DirEntry, FdEntry, FileEntry, WasiState};
+use crate::state::{DirEntry, FdEntry, FileEntry, ReaddirStreamCache, WasiState};
 use crate::stdio::{StdinStream, StdoutStream};
 use crate::types::{
     ClockId, DirPerms, Errno, FilePerms, FileType, WASI_SNAPSHOT_PREVIEW1, fdflags, lookupflags,
@@ -1696,47 +1696,159 @@ fn fd_readdir<T>(
     let mem = resolve_memory(caller, get_ctx)?;
     check_mem_range(caller, mem, buf_ptr, buf_len)?;
 
-    let entries = {
-        let state = &get_ctx(caller.data_mut()).state;
-        let entry = state.fds.get(&fd).ok_or(Errno::Badf)?;
-        match entry {
-            FdEntry::Dir(d) => {
-                if (d.rights_base & rights::FD_READDIR) == 0 {
-                    return Err(Errno::NotCapable.into());
-                }
-                d.os_dir.readdir()?
+    let cap = buf_len as usize;
+    let out = {
+        let state = &mut get_ctx(caller.data_mut()).state;
+        let entry = state.fds.get_mut(&fd).ok_or(Errno::Badf)?;
+        let FdEntry::Dir(d) = entry else {
+            return Err(Errno::NotDir.into());
+        };
+        if (d.rights_base & rights::FD_READDIR) == 0 {
+            return Err(Errno::NotCapable.into());
+        }
+        if cap == 0 {
+            // Fast path: empty output buffer requires no OS directory enumeration.
+            Vec::new()
+        } else {
+            let mut out = Vec::with_capacity(cap.min(4096));
+            let mut cur_cookie = cookie;
+
+            if cur_cookie == 0 {
+                // Cookie 0 restarts enumeration from the beginning of the directory.
+                d.readdir_cache = None;
             }
-            _ => return Err(Errno::NotDir.into()),
+
+            // Synthesize "." (cookie 0 -> d_next 1) and ".." (cookie 1 -> d_next 2) first.
+            if cur_cookie < 2 {
+                let dir_ino = d.os_dir.stat_self()?.ino;
+                for (idx, name) in [(0u64, b"." as &[u8]), (1u64, b".." as &[u8])] {
+                    if cur_cookie > idx {
+                        continue;
+                    }
+                    if out.len() >= cap {
+                        break;
+                    }
+                    let d_next = idx + 1;
+                    let mut header = [0u8; 24];
+                    header[0..8].copy_from_slice(&d_next.to_le_bytes());
+                    header[8..16].copy_from_slice(&dir_ino.to_le_bytes());
+                    header[16..20].copy_from_slice(&(name.len() as u32).to_le_bytes());
+                    header[20] = FileType::Directory as u8;
+
+                    let total = 24usize + name.len();
+                    if out.len().saturating_add(total) <= cap {
+                        out.extend_from_slice(&header);
+                        out.extend_from_slice(name);
+                        cur_cookie = d_next;
+                    } else {
+                        let take_hdr = (cap - out.len()).min(header.len());
+                        out.extend_from_slice(&header[..take_hdr]);
+                        if out.len() < cap {
+                            let take_name = (cap - out.len()).min(name.len());
+                            out.extend_from_slice(&name[..take_name]);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if out.len() < cap && cur_cookie >= 2 {
+                let needs_reset = match d.readdir_cache.as_ref() {
+                    None => true,
+                    Some(cache) => cur_cookie < cache.next_cookie,
+                };
+                if needs_reset {
+                    let cursor = d.os_dir.open_cursor()?;
+                    d.readdir_cache = Some(ReaddirStreamCache {
+                        cursor,
+                        next_cookie: 2,
+                        buffered: std::collections::VecDeque::new(),
+                        eof: false,
+                    });
+                }
+                let cache = d.readdir_cache.as_mut().unwrap();
+
+                // Advance forward in bounded batches if caller jumped ahead of `cache.next_cookie`.
+                while cache.next_cookie < cur_cookie {
+                    if !cache.buffered.is_empty() {
+                        let drop_n = (cur_cookie - cache.next_cookie)
+                            .min(cache.buffered.len() as u64)
+                            as usize;
+                        for _ in 0..drop_n {
+                            let _ = cache.buffered.pop_front();
+                        }
+                        cache.next_cookie = cache.next_cookie.saturating_add(drop_n as u64);
+                        continue;
+                    }
+                    if cache.eof {
+                        break;
+                    }
+                    let want_skip = (cur_cookie - cache.next_cookie).min(256) as usize;
+                    let (batch, eof) = cache.cursor.read_dirent_batch(want_skip, 64 * 1024)?;
+                    cache.eof = eof;
+                    if batch.is_empty() && eof {
+                        break;
+                    }
+                    let skip_now =
+                        (cur_cookie - cache.next_cookie).min(batch.len() as u64) as usize;
+                    cache.next_cookie = cache.next_cookie.saturating_add(skip_now as u64);
+                    if skip_now < batch.len() {
+                        cache.buffered.extend(batch.into_iter().skip(skip_now));
+                    }
+                }
+
+                // Stream entries directly into `out` up to `cap`.
+                while out.len() < cap && cache.next_cookie == cur_cookie {
+                    if cache.buffered.is_empty() && !cache.eof {
+                        let rem = cap - out.len();
+                        let max_entries = (rem / 24).clamp(1, 256);
+                        let max_bytes = rem.clamp(64, 64 * 1024);
+                        let (batch, eof) =
+                            cache.cursor.read_dirent_batch(max_entries, max_bytes)?;
+                        cache.buffered.extend(batch);
+                        cache.eof = eof;
+                    }
+                    let Some(item) = cache.buffered.front() else {
+                        break;
+                    };
+                    let d_next = cur_cookie.saturating_add(1);
+                    let namlen = u32::try_from(item.name.len()).map_err(|_| Errno::Overflow)?;
+                    let mut header = [0u8; 24];
+                    header[0..8].copy_from_slice(&d_next.to_le_bytes());
+                    header[8..16].copy_from_slice(&item.ino.to_le_bytes());
+                    header[16..20].copy_from_slice(&namlen.to_le_bytes());
+                    header[20] = item.filetype as u8;
+
+                    let entry_len = 24usize.saturating_add(item.name.len());
+                    if out.len().saturating_add(entry_len) <= cap {
+                        out.extend_from_slice(&header);
+                        out.extend_from_slice(&item.name);
+                        let _ = cache.buffered.pop_front();
+                        cur_cookie = d_next;
+                        cache.next_cookie = cur_cookie;
+                    } else {
+                        // Entry does not fit completely: emit partial bytes (`bufused == buf_len`)
+                        // while retaining `item` at the front of `buffered` so the caller's next
+                        // paginated call resumes from `cur_cookie` in O(1) without rewinding.
+                        let take_hdr = (cap - out.len()).min(header.len());
+                        out.extend_from_slice(&header[..take_hdr]);
+                        if out.len() < cap {
+                            let take_name = (cap - out.len()).min(item.name.len());
+                            out.extend_from_slice(&item.name[..take_name]);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            out
         }
     };
 
-    let cap = buf_len as usize;
-    let mut out = Vec::new();
-    let start_idx = usize::try_from(cookie).unwrap_or(usize::MAX);
-
-    for (idx, item) in entries.iter().enumerate().skip(start_idx) {
-        if out.len() >= cap {
-            break;
-        }
-        let d_next = (idx as u64).saturating_add(1);
-        let namlen = u32::try_from(item.name.len()).map_err(|_| Errno::Overflow)?;
-        let mut header = [0u8; 24];
-        header[0..8].copy_from_slice(&d_next.to_le_bytes());
-        header[8..16].copy_from_slice(&item.ino.to_le_bytes());
-        header[16..20].copy_from_slice(&namlen.to_le_bytes());
-        header[20] = item.filetype as u8;
-
-        let take_hdr = (cap - out.len()).min(header.len());
-        out.extend_from_slice(&header[..take_hdr]);
-        if out.len() >= cap {
-            break;
-        }
-        let take_name = (cap - out.len()).min(item.name.len());
-        out.extend_from_slice(&item.name[..take_name]);
-    }
-
     let used = u32::try_from(out.len()).map_err(|_| Errno::Overflow)?;
-    write_mem(caller, mem, buf_ptr, &out)?;
+    if !out.is_empty() {
+        write_mem(caller, mem, buf_ptr, &out)?;
+    }
     write_u32(caller, mem, bufused_ptr, used)
 }
 
@@ -1953,6 +2065,7 @@ fn path_open<T>(
                     rights_base: eff_base,
                     rights_inheriting: eff_inh,
                     flags: fdflags,
+                    readdir_cache: None,
                 }))?
             }
             OpenedPath::File(os_file) => {

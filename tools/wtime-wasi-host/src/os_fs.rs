@@ -15,10 +15,12 @@
 //!   `renameat`, `linkat`, `symlinkat`, `readlinkat`) with `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`,
 //!   strictly rejecting `..` past root, absolute paths, and symlink escapes.
 //! - **Windows**: retains an open Win32 directory handle (`CreateFileW` with
-//!   `FILE_FLAG_BACKUP_SEMANTICS`) and its canonical extended-length path
-//!   (`GetFinalPathNameByHandleW`), lexically normalizes guest paths (rejecting `..` escapes,
-//!   drive prefixes, UNC paths, NUL bytes, DOS device names, and NTFS ADS), and walks
-//!   component by component verifying `GetFinalPathNameByHandleW` stays strictly beneath root.
+//!   `FILE_FLAG_BACKUP_SEMANTICS`), tokenizes guest paths into ordered raw components without
+//!   lexically cancelling `..` (rejecting drive prefixes, UNC paths, NUL bytes, DOS device names,
+//!   and NTFS ADS), walks component by component via handle-anchored `NtCreateFile(RootDirectory,
+//!   FILE_OPEN_REPARSE_POINT)` over a retained directory handle stack, and executes mutations
+//!   atomically relative to verified parent handles (`NtCreateFile`, `SetFileInformationByHandle`,
+//!   `NtSetInformationFile`, `FSCTL_SET_REPARSE_POINT`).
 //! - **Other non-Unix**: minimal fallback so crates check cleanly on unsupported targets.
 
 #[cfg(not(windows))]
@@ -1097,117 +1099,6 @@ mod unix_impl {
             Ok(OsDirCursor { dirp, eof: false })
         }
 
-        /// Reads entries directly from the retained directory descriptor via `openat(".")` +
-        /// `fdopendir` + `readdir`, without touching host path strings.
-        pub(crate) fn readdir(&self) -> Result<Vec<DirEntryInfo>, Errno> {
-            let dir_st = fstat_fd(self.as_fd())?;
-            let dir_stat = stat_to_filestat(&dir_st);
-
-            let fresh_fd = openat_raw(
-                self.as_fd(),
-                c".",
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                0,
-            )
-            .map_err(raw_os_errno_to_wasi)?;
-
-            let raw_fd = std::os::fd::IntoRawFd::into_raw_fd(fresh_fd);
-            // SAFETY: `raw_fd` is a fresh open directory FD whose ownership transfers to `fdopendir`.
-            let dirp = unsafe { libc::fdopendir(raw_fd) };
-            if dirp.is_null() {
-                let err = last_errno();
-                // SAFETY: `fdopendir` failed so we still own `raw_fd` and must close it.
-                unsafe {
-                    libc::close(raw_fd);
-                }
-                return Err(raw_os_errno_to_wasi(err));
-            }
-
-            struct DirGuard(*mut libc::DIR);
-            impl Drop for DirGuard {
-                fn drop(&mut self) {
-                    // SAFETY: `self.0` is a valid `DIR*` returned by `fdopendir`.
-                    unsafe {
-                        libc::closedir(self.0);
-                    }
-                }
-            }
-            let _guard = DirGuard(dirp);
-
-            let mut entries = vec![
-                DirEntryInfo {
-                    name: b".".to_vec(),
-                    filetype: FileType::Directory,
-                    ino: dir_stat.ino,
-                },
-                DirEntryInfo {
-                    name: b"..".to_vec(),
-                    filetype: FileType::Directory,
-                    ino: dir_stat.ino,
-                },
-            ];
-
-            let mut children = Vec::new();
-            loop {
-                clear_errno();
-                // SAFETY: `dirp` is a valid open directory stream.
-                let ent = unsafe { libc::readdir(dirp) };
-                if ent.is_null() {
-                    let err = last_errno();
-                    if err != 0 {
-                        return Err(raw_os_errno_to_wasi(err));
-                    }
-                    break;
-                }
-                // SAFETY: `ent` is a valid non-null `dirent` pointer from `readdir`.
-                let (name_bytes, d_ino, d_type) = unsafe {
-                    let cstr = CStr::from_ptr((*ent).d_name.as_ptr());
-                    #[allow(clippy::unnecessary_cast)]
-                    let ino = (*ent).d_ino as u64;
-                    (cstr.to_bytes().to_vec(), ino, (*ent).d_type)
-                };
-                if name_bytes == b"." || name_bytes == b".." {
-                    continue;
-                }
-                let filetype = match d_type {
-                    libc::DT_REG => FileType::RegularFile,
-                    libc::DT_DIR => FileType::Directory,
-                    libc::DT_LNK => FileType::SymbolicLink,
-                    libc::DT_CHR => FileType::CharacterDevice,
-                    libc::DT_BLK => FileType::BlockDevice,
-                    libc::DT_SOCK => FileType::SocketStream,
-                    _ => {
-                        if let Ok(c_name) = CString::new(name_bytes.as_slice())
-                            && let Ok(st) = fstatat_nofollow(self.as_fd(), &c_name)
-                        {
-                            let fs = stat_to_filestat(&st);
-                            match fs.filetype {
-                                1 => FileType::BlockDevice,
-                                2 => FileType::CharacterDevice,
-                                3 => FileType::Directory,
-                                4 => FileType::RegularFile,
-                                5 => FileType::SocketDgram,
-                                6 => FileType::SocketStream,
-                                7 => FileType::SymbolicLink,
-                                _ => FileType::Unknown,
-                            }
-                        } else {
-                            FileType::Unknown
-                        }
-                    }
-                };
-                children.push(DirEntryInfo {
-                    name: name_bytes,
-                    filetype,
-                    ino: d_ino,
-                });
-            }
-
-            children.sort_by(|a, b| a.name.cmp(&b.name));
-            entries.extend(children);
-            Ok(entries)
-        }
-
         /// Opens a file or subdirectory strictly confined beneath this directory FD.
         pub(crate) fn open_path(
             &self,
@@ -1601,11 +1492,11 @@ mod unix_impl {
             self.eof = true;
         }
 
-        pub(crate) fn read_batch(
+        pub(crate) fn read_dirent_batch(
             &mut self,
             max_entries: usize,
             max_bytes: usize,
-        ) -> Result<(Vec<DirReadEntry>, bool), Errno> {
+        ) -> Result<(Vec<DirEntryInfo>, bool), Errno> {
             if self.eof || self.dirp.is_null() {
                 return Ok((Vec::new(), true));
             }
@@ -1628,9 +1519,11 @@ mod unix_impl {
                 }
                 // SAFETY: `ent` is a valid non-null `dirent` pointer from `readdir`, copied out
                 // before the next `readdir`/`closedir` call.
-                let (name_bytes, d_type) = unsafe {
+                let (name_bytes, d_ino, d_type) = unsafe {
                     let cstr = CStr::from_ptr((*ent).d_name.as_ptr());
-                    (cstr.to_bytes().to_vec(), (*ent).d_type)
+                    #[allow(clippy::unnecessary_cast)]
+                    let ino = (*ent).d_ino as u64;
+                    (cstr.to_bytes().to_vec(), ino, (*ent).d_type)
                 };
                 if name_bytes == b"." || name_bytes == b".." {
                     continue;
@@ -1667,13 +1560,32 @@ mod unix_impl {
                         }
                     }
                 };
-                let name = String::from_utf8_lossy(&name_bytes).into_owned();
-                total_bytes = total_bytes.saturating_add(24usize.saturating_add(name.len()));
-                batch.push(DirReadEntry { name, filetype });
+                total_bytes = total_bytes.saturating_add(24usize.saturating_add(name_bytes.len()));
+                batch.push(DirEntryInfo {
+                    name: name_bytes,
+                    filetype,
+                    ino: d_ino,
+                });
                 if batch.len() >= max_entries || total_bytes >= max_bytes {
                     return Ok((batch, false));
                 }
             }
+        }
+
+        pub(crate) fn read_batch(
+            &mut self,
+            max_entries: usize,
+            max_bytes: usize,
+        ) -> Result<(Vec<DirReadEntry>, bool), Errno> {
+            let (raw, eof) = self.read_dirent_batch(max_entries, max_bytes)?;
+            let mapped = raw
+                .into_iter()
+                .map(|entry| DirReadEntry {
+                    name: String::from_utf8_lossy(&entry.name).into_owned(),
+                    filetype: entry.filetype,
+                })
+                .collect();
+            Ok((mapped, eof))
         }
     }
 
@@ -1984,10 +1896,6 @@ mod non_unix_impl {
             Err(Errno::NotSup)
         }
 
-        pub(crate) fn readdir(&self) -> Result<Vec<DirEntryInfo>, Errno> {
-            Err(Errno::NotSup)
-        }
-
         pub(crate) fn open_path(
             &self,
             guest_path: &str,
@@ -2072,6 +1980,14 @@ mod non_unix_impl {
     pub(crate) struct OsDirCursor;
 
     impl OsDirCursor {
+        pub(crate) fn read_dirent_batch(
+            &mut self,
+            _max_entries: usize,
+            _max_bytes: usize,
+        ) -> Result<(Vec<DirEntryInfo>, bool), Errno> {
+            Err(Errno::NotSup)
+        }
+
         pub(crate) fn read_batch(
             &mut self,
             _max_entries: usize,

@@ -1,17 +1,29 @@
 //! Internal WASI Preview 1 host state: capability-confined FD table, args, env, clocks, and RNG.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use wtime_aot_host::Memory;
 
 use crate::clock::WasiClock;
-use crate::os_fs::{OsDir, OsFile};
+use crate::os_fs::{DirEntryInfo, OsDir, OsDirCursor, OsFile};
 use crate::random::RandomEngine;
 use crate::stdio::{MemoryPipe, StdinStream, StdoutStream};
 use crate::types::{DirPerms, Errno, FilePerms, FileType, rights};
 
 /// Maximum number of open file descriptors permitted simultaneously per [`crate::WasiHostCtx`].
 pub(crate) const MAX_OPEN_FDS: usize = 4096;
+
+/// Cached incremental `fd_readdir` stream anchored to an open [`OsDirCursor`].
+///
+/// Sequential paginated WASI `fd_readdir` calls continue from this cached cursor in `O(batch)`
+/// without re-enumerating or sorting the full directory on every page, retaining any trailing
+/// entry that was truncated at the previous page's buffer boundary.
+pub(crate) struct ReaddirStreamCache {
+    pub cursor: OsDirCursor,
+    pub next_cookie: u64,
+    pub buffered: VecDeque<DirEntryInfo>,
+    pub eof: bool,
+}
 
 pub(crate) struct DirEntry {
     /// Retained OS directory descriptor bounding all handle-relative operations.
@@ -28,6 +40,8 @@ pub(crate) struct DirEntry {
     pub rights_inheriting: u64,
     /// Descriptor flags (`fdflags`).
     pub flags: u16,
+    /// Cached incremental cursor for paginated `fd_readdir` calls.
+    pub readdir_cache: Option<ReaddirStreamCache>,
 }
 
 pub(crate) struct FileEntry {
@@ -218,6 +232,7 @@ impl WasiState {
                     rights_base,
                     rights_inheriting,
                     flags: 0,
+                    readdir_cache: None,
                 }),
             );
             next_fd += 1;

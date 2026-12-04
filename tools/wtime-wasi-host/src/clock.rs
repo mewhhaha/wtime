@@ -7,10 +7,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::types::ClockId;
 
+/// Converts a pair of Windows `FILETIME` durations (`kernel` and `user`, each measured in
+/// 100-nanosecond ticks) into total CPU time in nanoseconds, saturating on overflow.
+#[cfg(any(test, windows))]
+#[inline]
+pub(crate) const fn cpu_filetimes_to_ns(
+    kernel_lo: u32,
+    kernel_hi: u32,
+    user_lo: u32,
+    user_hi: u32,
+) -> u64 {
+    let kernel_ticks = ((kernel_hi as u64) << 32) | (kernel_lo as u64);
+    let user_ticks = ((user_hi as u64) << 32) | (user_lo as u64);
+    kernel_ticks.saturating_add(user_ticks).saturating_mul(100)
+}
+
 #[cfg(windows)]
 mod win_clock {
+    use std::ffi::c_void;
     use std::sync::OnceLock;
 
+    use super::cpu_filetimes_to_ns;
     use crate::os_fs_windows::filetime_to_unix_ns;
 
     #[repr(C)]
@@ -25,6 +42,22 @@ mod win_clock {
         fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
         fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
         fn GetSystemTimePreciseAsFileTime(lp_system_time_as_file_time: *mut FileTime);
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentThread() -> *mut c_void;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn GetThreadTimes(
+            h_thread: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
     }
 
     fn qpc_frequency() -> u64 {
@@ -48,6 +81,10 @@ mod win_clock {
         100
     }
 
+    pub(super) fn cpu_time_resolution_ns() -> u64 {
+        100
+    }
+
     pub(super) fn realtime_now_ns() -> u64 {
         let mut ft = FileTime::default();
         unsafe { GetSystemTimePreciseAsFileTime(&mut ft) };
@@ -63,6 +100,56 @@ mod win_clock {
         let freq = u128::from(qpc_frequency());
         let ns = (u128::from(counter as u64) * 1_000_000_000u128) / freq;
         u64::try_from(ns).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn process_cpu_time_now_ns() -> u64 {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return 0;
+        }
+        cpu_filetimes_to_ns(
+            kernel.dw_low_date_time,
+            kernel.dw_high_date_time,
+            user.dw_low_date_time,
+            user.dw_high_date_time,
+        )
+    }
+
+    pub(super) fn thread_cpu_time_now_ns() -> u64 {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return 0;
+        }
+        cpu_filetimes_to_ns(
+            kernel.dw_low_date_time,
+            kernel.dw_high_date_time,
+            user.dw_low_date_time,
+            user.dw_high_date_time,
+        )
     }
 }
 
@@ -159,7 +246,8 @@ impl DeterministicClock {
 #[derive(Clone, Debug)]
 pub enum WasiClock {
     /// Real host system clocks backed by [`std::time::SystemTime`] and [`Instant`] on Unix,
-    /// or `GetSystemTimePreciseAsFileTime` and `QueryPerformanceCounter` on Windows.
+    /// or `GetSystemTimePreciseAsFileTime`, `QueryPerformanceCounter`, `GetProcessTimes`, and
+    /// `GetThreadTimes` on Windows.
     System {
         /// Reference instant captured when the clock was created.
         origin: Instant,
@@ -200,8 +288,9 @@ impl WasiClock {
                 {
                     match clock {
                         ClockId::Realtime => win_clock::realtime_resolution_ns(),
-                        ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
-                            win_clock::monotonic_resolution_ns()
+                        ClockId::Monotonic => win_clock::monotonic_resolution_ns(),
+                        ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
+                            win_clock::cpu_time_resolution_ns()
                         }
                     }
                 }
@@ -226,9 +315,9 @@ impl WasiClock {
                     let _ = origin;
                     match clock {
                         ClockId::Realtime => win_clock::realtime_now_ns(),
-                        ClockId::Monotonic | ClockId::ProcessCpuTime | ClockId::ThreadCpuTime => {
-                            win_clock::monotonic_now_ns()
-                        }
+                        ClockId::Monotonic => win_clock::monotonic_now_ns(),
+                        ClockId::ProcessCpuTime => win_clock::process_cpu_time_now_ns(),
+                        ClockId::ThreadCpuTime => win_clock::thread_cpu_time_now_ns(),
                     }
                 }
                 #[cfg(not(windows))]
@@ -259,5 +348,24 @@ impl WasiClock {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cpu_filetimes_to_ns;
+
+    #[test]
+    fn cpu_filetimes_converts_kernel_plus_user_100ns_ticks() {
+        assert_eq!(cpu_filetimes_to_ns(0, 0, 0, 0), 0);
+        // 1_500_000 ticks (150 ms) kernel + 2_500_000 ticks (250 ms) user = 400 ms = 400_000_000 ns.
+        assert_eq!(cpu_filetimes_to_ns(1_500_000, 0, 2_500_000, 0), 400_000_000);
+        // High 32-bit carry: 1 << 32 ticks kernel + 10 ticks user.
+        assert_eq!(cpu_filetimes_to_ns(0, 1, 10, 0), ((1u64 << 32) + 10) * 100);
+        // Saturation on extreme overflow.
+        assert_eq!(
+            cpu_filetimes_to_ns(u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+            u64::MAX
+        );
     }
 }

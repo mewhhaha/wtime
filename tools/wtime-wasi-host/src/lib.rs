@@ -8,21 +8,25 @@
 //!   no command-line arguments, no environment variables, no preopened directories, null `stdin`
 //!   (immediate EOF), and bounded in-memory capturing `stdout`/`stderr` pipes.
 //! - **OS handle-relative filesystem confinement**: every preopened directory and every opened
-//!   subdirectory retains an open OS directory descriptor (`OwnedFd` on Unix, Win32 directory
-//!   handle + canonical `GetFinalPathNameByHandleW` root on Windows).
+//!   subdirectory retains an open OS directory descriptor (`OwnedFd` on Unix, Win32/NT directory
+//!   handle on Windows).
 //!   - On **Linux**, lookups use `openat2(..., RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` (falling
 //!     back to component-by-component dirfd-stack traversal only on `ENOSYS`).
 //!   - On **macOS**, lookups walk component by component with a stack of open directory descriptors
 //!     (`openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`), never passing `".."` to
 //!     the kernel and rejecting absolute paths, `..` escapes, and symlink escapes.
-//!   - On **Windows**, relative guest paths are lexically normalized (rejecting `..` escapes,
-//!     drive prefixes, UNC/extended prefixes, NUL bytes, DOS device names, and NTFS ADS) and
-//!     walked component by component with `FILE_FLAG_OPEN_REPARSE_POINT`, verifying
-//!     `GetFinalPathNameByHandleW` remains strictly beneath the retained preopen root.
+//!   - On **Windows**, relative guest paths are tokenized into ordered raw components without
+//!     lexically cancelling `..` (rejecting drive prefixes, UNC/extended prefixes, NUL bytes, DOS
+//!     device names including superscript forms, and NTFS ADS), walked component by component via
+//!     handle-anchored `NtCreateFile(RootDirectory, FILE_OPEN_REPARSE_POINT)` over a retained
+//!     directory handle stack (honoring per-directory `FileCaseSensitiveInfo`), and mutated
+//!     atomically relative to verified parent handles (`NtCreateFile`, `SetFileInformationByHandle`,
+//!     `NtSetInformationFile`, `FSCTL_SET_REPARSE_POINT`).
 //! - **Native `wtime-aot-host` integration**: registers all 46 `wasi_snapshot_preview1` imports on
 //!   [`wtime_aot_host::Linker`] via [`add_to_linker`], uses real OS polling (`poll(2)` on Unix,
-//!   `PeekNamedPipe` / `WaitForSingleObject` / `Sleep` on Windows) in `poll_oneoff`, and surfaces
-//!   `proc_exit` cleanly via a downcastable [`WasiExit`] error.
+//!   `PeekNamedPipe` / `NtQueryInformationFile(FilePipeLocalInformation)` / `WaitForSingleObject`
+//!   / `Sleep` on Windows) in `poll_oneoff`, and surfaces `proc_exit` cleanly via a downcastable
+//!   [`WasiExit`] error.
 //!
 //! # Example
 //!

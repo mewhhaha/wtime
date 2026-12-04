@@ -12,13 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use wtime_aot_host::{Config, Engine, Linker, Module, Store, Trap};
+#[cfg(unix)]
+use wtime_wasi_host::lookupflags;
 use wtime_wasi_host::{
-    DeterministicClock, DirPerms, FilePerms, FileType, MemoryPipe, RandomSource, WasiClock,
+    DeterministicClock, DirPerms, Errno, FilePerms, FileType, MemoryPipe, RandomSource, WasiClock,
     WasiExit, WasiHostCtx, WasiHostCtxBuilder, add_to_linker, fdflags, fstflags, oflags, poll,
     rights, run_wasi_start, whence,
 };
-#[cfg(unix)]
-use wtime_wasi_host::{Errno, lookupflags};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -587,11 +587,13 @@ fn full_directory_and_file_lifecycle_including_symlink_set_times() {
         names.push((name, ftype));
         cursor += 24 + namlen;
     }
+    assert!(names.len() == 4, "expected 4 entries, got {names:?}");
+    assert_eq!(names[0], (".".to_owned(), FileType::Directory as u8));
+    assert_eq!(names[1], ("..".to_owned(), FileType::Directory as u8));
+    names[2..].sort();
     assert_eq!(
-        names,
-        vec![
-            (".".to_owned(), FileType::Directory as u8),
-            ("..".to_owned(), FileType::Directory as u8),
+        &names[2..],
+        &[
             ("renamed.txt".to_owned(), FileType::RegularFile as u8),
             ("sym.txt".to_owned(), FileType::SymbolicLink as u8),
         ]
@@ -1443,7 +1445,164 @@ fn fdstat_rights_truncate_allocate_link_renumber_and_readdir_pagination() {
         names.push(String::from_utf8(data[base + 24..base + 24 + namlen].to_vec()).unwrap());
         cursor += 24 + namlen;
     }
+    names.sort();
     assert_eq!(names, vec!["a.txt".to_owned(), "b.txt".to_owned()]);
+}
+
+/// Regression test for streaming `fd_readdir`: verifies `buf_len == 0` fast path (including fd and
+/// rights validation) and bounded paginated cookie iteration across tight truncation boundaries,
+/// cookie restarts, and past-EOF cookies.
+#[test]
+fn fd_readdir_zero_len_and_paginated_streaming_cookies() {
+    let temp = TempDirGuard::new("readdir-stream");
+    let total_files = 35usize;
+    let mut expected_files = Vec::with_capacity(total_files);
+    for i in 0..total_files {
+        let name = format!("entry_{i:02}_page.txt");
+        fs::write(temp.path().join(&name), b"x").unwrap();
+        expected_files.push(name);
+    }
+    expected_files.sort();
+
+    let wat_src = r#"
+(module
+  (import "wasi_snapshot_preview1" "fd_readdir" (func $fd_readdir (param i32 i32 i32 i64 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "fd_fdstat_set_rights" (func $fd_set_rights (param i32 i64 i64) (result i32)))
+  (memory (export "memory") 1)
+
+  (func (export "readdir") (param $fd i32) (param $buf i32) (param $len i32) (param $cookie i64) (param $used i32) (result i32)
+    (call $fd_readdir (local.get $fd) (local.get $buf) (local.get $len) (local.get $cookie) (local.get $used))
+  )
+
+  (func (export "narrow_rights") (param $fd i32) (param $base i64) (result i32)
+    (call $fd_set_rights (local.get $fd) (local.get $base) (i64.const 0))
+  )
+)
+"#;
+
+    let (engine, module) = compile_wat(wat_src);
+    let ctx = WasiHostCtxBuilder::new()
+        .preopened_dir(temp.path(), "/work", DirPerms::READ, FilePerms::READ)
+        .unwrap()
+        .build();
+    let (mut store, instance) = instantiate_wasi(&engine, &module, ctx);
+    let mem = instance
+        .get_export(&mut store, "memory")
+        .unwrap()
+        .into_memory()
+        .unwrap();
+    let readdir = instance
+        .get_export(&mut store, "readdir")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i32, i32, i64, i32), i32>(&store)
+        .unwrap();
+    let narrow_rights = instance
+        .get_export(&mut store, "narrow_rights")
+        .unwrap()
+        .into_func()
+        .unwrap()
+        .typed::<(i32, i64), i32>(&store)
+        .unwrap();
+
+    let read_used = |store: &Store<WasiHostCtx>| -> usize {
+        let data = mem.data(store);
+        u32::from_le_bytes(data[100..104].try_into().unwrap()) as usize
+    };
+
+    // 1. `buf_len == 0` succeeds with `bufused == 0` on valid directory FD, and validates bad/non-dir FDs.
+    mem.write(&mut store, 100, &0xDEAD_BEEFu32.to_le_bytes())
+        .unwrap();
+    assert_eq!(readdir.call(&mut store, (3, 1024, 0, 0, 100)).unwrap(), 0);
+    assert_eq!(read_used(&store), 0);
+    assert_eq!(
+        readdir.call(&mut store, (99, 1024, 0, 0, 100)).unwrap(),
+        Errno::Badf.as_i32()
+    );
+    assert_eq!(
+        readdir.call(&mut store, (1, 1024, 0, 0, 100)).unwrap(),
+        Errno::NotDir.as_i32()
+    );
+
+    // Helper to collect all entries via paginated `fd_readdir` calls with a fixed page buffer size.
+    let collect_paginated = |store: &mut Store<WasiHostCtx>,
+                             start_cookie: u64,
+                             page_len: i32|
+     -> (Vec<String>, usize) {
+        let mut cookie = start_cookie;
+        let mut collected = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            assert_eq!(
+                readdir
+                    .call(&mut *store, (3, 1024, page_len, cookie as i64, 100))
+                    .unwrap(),
+                0
+            );
+            let used = read_used(store);
+            pages += 1;
+            let data = mem.data(&*store);
+            let mut pos = 0usize;
+            while pos + 24 <= used {
+                let base = 1024 + pos;
+                let d_next = u64::from_le_bytes(data[base..base + 8].try_into().unwrap());
+                let namlen =
+                    u32::from_le_bytes(data[base + 16..base + 20].try_into().unwrap()) as usize;
+                if pos + 24 + namlen > used {
+                    break;
+                }
+                let name = String::from_utf8(data[base + 24..base + 24 + namlen].to_vec()).unwrap();
+                collected.push(name);
+                cookie = d_next;
+                pos += 24 + namlen;
+            }
+            if used < page_len as usize {
+                break;
+            }
+        }
+        (collected, pages)
+    };
+
+    // 2. Paginate from cookie=0 with a tight 96-byte buffer (forces truncation on almost every page).
+    let (all_entries, pages) = collect_paginated(&mut store, 0, 96);
+    assert!(pages >= 10, "expected multi-page iteration, got {pages}");
+    assert_eq!(all_entries.len(), total_files + 2);
+    assert_eq!(all_entries[0], ".");
+    assert_eq!(all_entries[1], "..");
+    let mut child_names = all_entries[2..].to_vec();
+    child_names.sort();
+    assert_eq!(child_names, expected_files);
+
+    // 3. Restart from cookie=2 (skipping "." and "..") and verify identical set of child entries.
+    let (children_only, pages2) = collect_paginated(&mut store, 2, 110);
+    assert!(pages2 >= 8);
+    let mut sorted_children = children_only.clone();
+    sorted_children.sort();
+    assert_eq!(sorted_children, expected_files);
+
+    // 4. Past-EOF cookie returns bufused=0 cleanly.
+    assert_eq!(
+        readdir.call(&mut store, (3, 1024, 256, 999, 100)).unwrap(),
+        0
+    );
+    assert_eq!(read_used(&store), 0);
+
+    // 5. Rewinding to an intermediate cookie (cookie=5) returns the exact remaining suffix.
+    let (tail, _) = collect_paginated(&mut store, 5, 128);
+    assert_eq!(tail.len(), total_files - 3);
+
+    // 6. Removing `FD_READDIR` right causes `buf_len == 0` to fail with `ENOTCAPABLE`.
+    assert_eq!(
+        narrow_rights
+            .call(&mut store, (3, rights::FD_FILESTAT_GET as i64))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        readdir.call(&mut store, (3, 1024, 0, 0, 100)).unwrap(),
+        Errno::NotCapable.as_i32()
+    );
 }
 
 /// Regression test for paths ending in `/.`: ensures `path_filestat_get`,
