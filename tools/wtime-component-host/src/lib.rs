@@ -61,6 +61,7 @@ pub mod typed;
 pub mod wasi_http;
 pub mod wasi_net;
 pub mod wasi_p2;
+pub mod wasi_p3;
 
 /// Standard 8-byte Core WebAssembly module binary header (`\0asm`, version `1`).
 pub const CORE_WASM_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -133,6 +134,15 @@ pub use wasi_p2::{
     WASI_RANDOM, WASI_RANDOM_INSECURE, WASI_RANDOM_INSECURE_SEED, add_wasi_p2_async_to_linker,
     add_wasi_p2_to_linker, add_wasi_p2_with_config_async_to_linker,
     add_wasi_p2_with_config_to_linker, run_wasi_p2_command, run_wasi_p2_command_async,
+};
+pub use wasi_p3::{
+    WASI_P3_CLI_ENVIRONMENT, WASI_P3_CLI_EXIT, WASI_P3_CLI_RUN, WASI_P3_CLI_STDERR,
+    WASI_P3_CLI_STDIN, WASI_P3_CLI_STDOUT, WASI_P3_CLI_TYPES, WASI_P3_CLOCKS_MONOTONIC,
+    WASI_P3_CLOCKS_TYPES, WASI_P3_CLOCKS_WALL, WASI_P3_FILESYSTEM_PREOPENS,
+    WASI_P3_FILESYSTEM_TYPES, WASI_P3_HTTP_CLIENT, WASI_P3_HTTP_TYPES, WASI_P3_RANDOM,
+    WASI_P3_RANDOM_INSECURE, WASI_P3_RANDOM_INSECURE_SEED, WASI_P3_SOCKETS_IP_NAME_LOOKUP,
+    WASI_P3_SOCKETS_TYPES, WasiP3Types, add_wasi_p3_to_linker, add_wasi_p3_with_config_to_linker,
+    attach_wasi_p3_instance, run_wasi_p3_command_async,
 };
 pub use wtime_aot_host::{Error, Result, Store, StoreContext, StoreContextMut, TypedFunc};
 pub use wtime_component::{

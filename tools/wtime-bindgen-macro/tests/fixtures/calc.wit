@@ -1,0 +1,15 @@
+package demo:calc@0.1.0;
+
+interface host-ops {
+    record pair {
+        left: u32,
+        right: u32,
+    }
+
+    scale: func(p: pair, factor: u32) -> u32;
+}
+
+world calculator {
+    import host-ops;
+    export compute: func(a: u32, b: u32) -> u32;
+}
